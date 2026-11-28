@@ -45,6 +45,19 @@ describe("managed process output", () => {
     expect(endless.lines).toEqual([]);
   });
 
+  test("the limit counts bytes, not characters, on a line that has not ended", async () => {
+    // 400 three-byte characters with no newline: 400 characters but 1200 bytes, over a 1024-byte limit.
+    const partial = await run(`process.stdout.write("\\u20ac".repeat(400)); setTimeout(() => {}, 5000);`, 1024);
+    await partial.exit;
+    expect(partial.overflows).toBe(1);
+    expect(partial.lines).toEqual([]);
+
+    // The same, made only of multi-byte whitespace, which trim() would otherwise hide at end of output.
+    const blank = await run(`process.stdout.write("\\u3000".repeat(400));`, 1024);
+    await blank.exit;
+    expect(blank.overflows).toBe(1);
+  });
+
   test("multi-byte text within the byte limit is not refused early", async () => {
     // 300 three-byte characters: 900 bytes, under a 1024-byte limit.
     const result = await run(`process.stdout.write("\\u20ac".repeat(300) + "\\n");`, 1024);

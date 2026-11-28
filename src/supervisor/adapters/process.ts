@@ -165,27 +165,34 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
 /** UTF-8 decoding is stream-aware; an oversized or partial EOF frame is fatal. */
 function readBoundedLines(child: ChildProcessWithoutNullStreams, maxBytes: number,
   onLine: (line: string) => void, onOverflow: () => void): void {
-  let buffered = "";
-  // Where the search for the next newline resumes, so a long line is scanned once, not once per chunk.
-  let scanned = 0;
+  // The current line's pieces and their UTF-8 size. Each piece is measured once,
+  // as it arrives, so a long line costs linear work and is refused as soon as it passes the limit.
+  let pieces: string[] = [];
+  let bytes = 0;
   let failed = false;
+  const fail = () => { failed = true; pieces = []; bytes = 0; onOverflow(); };
+  const add = (piece: string): boolean => {
+    bytes += Buffer.byteLength(piece);
+    if (bytes > maxBytes) { fail(); return false; }
+    if (piece) pieces.push(piece);
+    return true;
+  };
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
     if (failed) return;
-    buffered += chunk;
+    let start = 0;
     let end: number;
-    while ((end = buffered.indexOf("\n", scanned)) !== -1) {
-      const line = buffered.slice(0, end);
-      buffered = buffered.slice(end + 1);
-      scanned = 0;
-      if (Buffer.byteLength(line) > maxBytes) { failed = true; buffered = ""; onOverflow(); return; }
+    while ((end = chunk.indexOf("\n", start)) !== -1) {
+      if (!add(chunk.slice(start, end))) return;
+      const line = pieces.length === 1 ? pieces[0] : pieces.join("");
+      pieces = [];
+      bytes = 0;
+      start = end + 1;
       if (line.trim()) {
-        try { onLine(line); } catch { failed = true; onOverflow(); return; }
+        try { onLine(line); } catch { fail(); return; }
       }
     }
-    scanned = buffered.length;
-    // A string is never longer than its UTF-8 bytes, so this cheap check cannot refuse a line within the limit.
-    if (buffered.length > maxBytes) { failed = true; buffered = ""; onOverflow(); }
+    if (start < chunk.length) add(chunk.slice(start));
   });
-  child.stdout.on("end", () => { if (!failed && buffered.trim()) { failed = true; onOverflow(); } });
+  child.stdout.on("end", () => { if (!failed && pieces.some((piece) => piece.trim())) fail(); });
 }
