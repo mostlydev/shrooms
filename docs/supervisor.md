@@ -502,8 +502,9 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   - The supervisor never runs a second copy of a worker, or adopts a process it didn't record.
 - **The tick** (every 30 s) compares desired and observed state. It starts, stops and probes.
   - A quiet boot starts at most two desired-running workers at once. After that, each tick
-    starts one, including when a slow tick left several already due. The rest wait three seconds
-    apart, and the daemon wakes for that wait instead of leaving them until the next 30 s tick.
+    starts one, including when a slow tick left several already due. The next waits three seconds
+    after that start, even if its earlier deadline was only a moment away, and the daemon wakes
+    for that wait instead of leaving it until the next 30 s tick.
     A held or stopped worker stays that way. A worker whose folder is missing is held as
     `folder_missing` and the record is kept. Its process stops unless that signal would hit a
     process group another desired-running checkout still shares. It is not started again until

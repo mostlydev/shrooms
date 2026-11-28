@@ -232,15 +232,22 @@ export class Supervisor {
     // A quiet boot may start a pair together. Once any worker is up, a tick adds
     // one, so a late tick cannot launch every overdue worker at once.
     const limit = this.handles.size === 0 ? BOOT_START_CAP : 1;
-    const due = this.store.workers().filter(worker => {
+    const waiting = this.store.workers().filter(worker => {
       if (worker.desired !== "running" || worker.hold_reason) return false;
       if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
           this.starting.has(worker.worker_id) || this.stopping.has(worker.worker_id)) return false;
-      return !worker.next_start_at || Date.parse(worker.next_start_at) <= now;
+      return true;
     }).sort((a, b) => a.worker_id.localeCompare(b.worker_id));
+    const due = waiting.filter(worker => !worker.next_start_at || Date.parse(worker.next_start_at) <= now);
     const room = Math.max(0, limit - inflight);
-    due.slice(room).forEach((worker, index) => {
-      this.store.setNextStart(worker.worker_id, new Date(now + BOOT_STAGGER_MS * (index + 1)).toISOString());
+    const startingNow = new Set(due.slice(0, room).map(worker => worker.worker_id));
+    if (startingNow.size === 0) return;
+    // The start made now is the previous start. A deadline that is still a
+    // moment in the future moves back if it would land inside the gap.
+    waiting.filter(worker => !startingNow.has(worker.worker_id)).forEach((worker, index) => {
+      const earliest = now + BOOT_STAGGER_MS * (index + 1);
+      const current = worker.next_start_at ? Date.parse(worker.next_start_at) : 0;
+      if (current < earliest) this.store.setNextStart(worker.worker_id, new Date(earliest).toISOString());
     });
   }
 

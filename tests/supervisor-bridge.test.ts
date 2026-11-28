@@ -990,6 +990,20 @@ describe("boot queue", () => {
     expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + 9_000 + BOOT_STAGGER_MS).toISOString());
   });
 
+  test("a tick just before the next deadline keeps three seconds after the worker it starts", async () => {
+    const { store, supervisor, project, advance } = await setup();
+    for (const id of ["w2", "w3", "w4"]) store.addWorker(specFor(project, id), OP, "t");
+    const startedAt = Date.parse("2026-10-26T09:00:00.000Z");
+    await supervisor.tick();
+    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS).toISOString());
+    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 2).toISOString());
+    advance(5_900);
+    expect(await supervisor.tick()).toBe(BOOT_STAGGER_MS);
+    expect(supervisor.handle("w3")?.generation).toBe(1);
+    expect(supervisor.handle("w4")).toBeUndefined();
+    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + 5_900 + BOOT_STAGGER_MS).toISOString());
+  });
+
   test("a start already in flight counts once toward the boot cap", async () => {
     const { store, supervisor, adapter, project } = await setup();
     let release = () => {};
