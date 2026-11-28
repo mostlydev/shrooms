@@ -15,7 +15,7 @@ import { supervisorPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../sup
 import { STOP_GRACE_MS } from "../supervisor/daemon.js";
 import { inspectSupervisorState } from "../supervisor/root.js";
 import { readSupervisorSnapshot } from "../supervisor/snapshot.js";
-import { SupervisorStore } from "../supervisor/state.js";
+import { SupervisorStore, type WorkerRow } from "../supervisor/state.js";
 import type { WorkerSpec } from "../supervisor/adapter.js";
 import { openSqlite } from "../sqlite.js";
 import { HUMAN_CHAT_SESSION_KIND, type PathRoom } from "../types.js";
@@ -97,7 +97,9 @@ function checkDeclaration(source: string, destination: string, copy = false): vo
   }
 }
 
-function readHeadlessSpecs(dataDir: string): Map<string, WorkerSpec> {
+type WorkerRecord = Pick<WorkerRow, "worker_id" | "spec_json" | "created_at">;
+
+function readHeadlessRecords(dataDir: string): Map<string, WorkerRecord> {
   const state = inspectSupervisorState(dataDir);
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error("Move the existing supervisor state with tt supervisor migrate before moving the room.");
@@ -105,8 +107,8 @@ function readHeadlessSpecs(dataDir: string): Map<string, WorkerSpec> {
   if (state.kind !== "ready") return new Map();
   const db = openSqlite(supervisorPaths(state.root.dir).database, { readonly: true, timeout: 1000 });
   try {
-    return new Map(db.prepare<[], { worker_id: string; spec_json: string }>("SELECT worker_id, spec_json FROM workers")
-      .all().map(row => [row.worker_id, JSON.parse(row.spec_json) as WorkerSpec]));
+    return new Map(db.prepare<[], WorkerRecord>("SELECT worker_id, spec_json, created_at FROM workers")
+      .all().map(row => [row.worker_id, row]));
   } finally { db.close(); }
 }
 
@@ -124,7 +126,7 @@ function makePlan(runtime: Runtime, source: PathRoom, destination: string, dataD
     const entry = recorded?.agents[agent];
     return Boolean(entry?.state === "confirmed" && entry.member_id && members.has(entry.member_id));
   });
-  const specs = readHeadlessSpecs(dataDir);
+  const records = readHeadlessRecords(dataDir);
   const sourceWorkers = (snapshot.kind === "ready" ? snapshot.workers : []).filter(worker =>
     realDirectory(worker.cwd) === source.canonical_path && (worker.desired === "running" || worker.stop_reason === "room_down"));
   const verifiedMembers = new Set(panes.map(agent => recorded!.agents[agent].member_id));
@@ -140,13 +142,14 @@ function makePlan(runtime: Runtime, source: PathRoom, destination: string, dataD
     throw new Error(`Cannot restore the launch mode for ${unknown.map(member => member.agent_id).join(", ")}. Stop those sessions before moving the room.`);
   }
   const workers = sourceWorkers.map(worker => {
-    const original = specs.get(worker.worker_id);
-    if (!original) throw new Error(`Cannot read the saved launch settings for ${worker.worker_id}.`);
-    const { resume_session_id: _session, supervisor_env: _transport, state_dir: _state, ...settings } = original;
+    const record = records.get(worker.worker_id);
+    if (!record) throw new Error(`Cannot read the saved launch settings for ${worker.worker_id}.`);
+    const { resume_session_id: _session, supervisor_env: _transport, state_dir: _state, ...settings } = JSON.parse(record.spec_json) as WorkerSpec;
     const spec: WorkerSpec = { ...settings, worker_id: `${headlessPrefix(path.basename(destination))}-${worker.harness === "antigravity" ? "agy" : worker.harness}`,
       cwd: destination, env: settings.env.filter(ref => ref.name !== "TT_ROOM") };
     if (panes.includes(spec.harness)) throw new Error(`Both pane and headless launch records exist for ${spec.harness}.`);
-    return { source_id: worker.worker_id, spec };
+    return { source_id: worker.worker_id, spec, ...(spec.worker_id === worker.worker_id
+      ? { source_record: { created_at: record.created_at, spec_json: record.spec_json } } : {}) };
   });
   if (new Set(workers.map(worker => worker.spec.worker_id)).size !== workers.length) {
     throw new Error("Several source workers would use the same destination worker name.");
@@ -163,10 +166,20 @@ function checkLaunch(plan: RoomMovePlan, destination: string, dataDir: string, m
   if (snapshot.kind !== "ready" || snapshot.daemon !== "running") {
     throw new Error("The source uses headless workers. Start the supervisor before moving the room.");
   }
-  const specs = readHeadlessSpecs(dataDir);
+  const records = readHeadlessRecords(dataDir);
+  for (const target of plan.workers) {
+    if (target.source_record && !records.has(target.source_id)) {
+      throw new Error(`The source worker ${target.source_id} was removed during the move.`);
+    }
+  }
   for (const worker of snapshot.workers) {
     const target = plan.workers.find(item => item.spec.worker_id === worker.worker_id);
-    if (target && moving && isDeepStrictEqual(target.spec, specs.get(worker.worker_id))) continue;
+    const record = records.get(worker.worker_id);
+    if (target?.source_record) {
+      if (record?.created_at === target.source_record.created_at &&
+          (record.spec_json === target.source_record.spec_json ||
+           (moving && isDeepStrictEqual(target.spec, JSON.parse(record.spec_json))))) continue;
+    } else if (target && moving && record && isDeepStrictEqual(target.spec, JSON.parse(record.spec_json))) continue;
     if (target || realDirectory(worker.cwd) === destination) {
       throw new Error(`The destination conflicts with existing worker ${worker.worker_id}.`);
     }
@@ -227,12 +240,25 @@ function queueHeadless(move: RoomMove, dataDir: string, actor: string): void {
     try {
       store.transaction(() => {
         checkLaunch(move.plan, move.destination_path, dataDir, true);
-        for (const { spec } of move.plan.workers) {
+        const at = new Date().toISOString();
+        for (const { spec, source_record } of move.plan.workers) {
           const existing = store.worker(spec.worker_id);
-          if (existing && !isDeepStrictEqual(spec, JSON.parse(existing.spec_json))) {
+          if (source_record) {
+            if (existing?.created_at !== source_record.created_at) {
+              throw new Error(`The source worker ${spec.worker_id} was replaced or removed during the move.`);
+            }
+            if (isDeepStrictEqual(spec, JSON.parse(existing.spec_json))) continue;
+            const generation = store.latestGeneration(spec.worker_id);
+            const lingeringProcess = generation?.pid && (!generation.process_started_at ||
+              systemProcessLiveness()(generation.pid, generation.process_started_at) !== "gone");
+            if (lingeringProcess || !store.relocateStoppedWorker(spec, source_record, actor, at)) {
+              throw new Error(`Source worker ${spec.worker_id} changed or has not stopped. Check it before retrying the move.`);
+            }
+          } else if (!existing) {
+            store.addWorker(spec, actor, at);
+          } else if (!isDeepStrictEqual(spec, JSON.parse(existing.spec_json))) {
             throw new Error(`Worker ${spec.worker_id} changed since the move was planned.`);
           }
-          if (!existing) store.addWorker(spec, actor, new Date().toISOString());
         }
       });
     } finally { store.close(); }

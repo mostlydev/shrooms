@@ -206,7 +206,9 @@ the move.
 
 The move shuts down the source, carries its declaration, logbook and overseer
 designation, then starts the verified roster in the destination. Headless
-workers use fresh sessions with their saved launch settings. Pane workers use
+workers use fresh sessions with their saved launch settings. If both checkouts
+produce the same worker ID, the move keeps the stopped worker's ID and generation
+history. Pane workers use
 the existing pane launcher and require a Herdr or tmux pane. A destination
 conflict or an unverified source stop leaves the destination unstarted. The
 same move command resumes after an interrupted launch. On a join timeout, the

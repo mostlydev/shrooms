@@ -18,11 +18,13 @@ import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
-function setup() {
+function setup(sameBasename = false) {
   const root = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-move-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
-  const source = path.join(root, "source");
-  const destination = path.join(root, "destination");
+  const source = path.join(root, "source", ...(sameBasename ? ["project"] : []));
+  const destination = path.join(root, "destination", ...(sameBasename ? ["project"] : []));
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
   const dataDir = path.join(root, "data");
   const env = { ...process.env, TALKING_STICK_DATA_DIR: dataDir,
     TT_SUPERVISOR_STATE_DIR: path.join(root, "supervisor"),
@@ -138,8 +140,9 @@ async function startFixtureProcess() {
   return { child, exited, pid, started };
 }
 
-test.skipIf(process.platform === "win32")("resumes a one-time headless move and verifies the destination joined", async () => {
-  const { source, destination, room, service, cliAsync, dataDir, env } = setup();
+test.skipIf(process.platform === "win32").each([false, true])(
+  "resumes a one-time headless move and verifies the destination joined (same basename %s)", async (sameBasename) => {
+  const { source, destination, room, service, cliAsync, dataDir, env } = setup(sameBasename);
   const state = prepareSupervisorRoot(dataDir, env);
   const paths = supervisorPaths(state.dir);
   const unlock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness());
@@ -150,12 +153,15 @@ test.skipIf(process.platform === "win32")("resumes a one-time headless move and 
   const next = await startFixtureProcess();
   const operator = "human:operator";
   const now = new Date().toISOString();
-  store.addWorker({ worker_id: "source-codex", harness: "codex", cwd: source, model: "fixture-model",
+  const sourceWorker = sameBasename ? "project-codex" : "source-codex";
+  const destinationWorker = sameBasename ? sourceWorker : "destination-codex";
+  const destinationGeneration = sameBasename ? 2 : 1;
+  store.addWorker({ worker_id: sourceWorker, harness: "codex", cwd: source, model: "fixture-model",
     permissions: { harness: "codex", sandbox: "read-only", approval: "never" },
     resume_session_id: "old-native-session", env: [{ name: "PATH", from: "inherit" }] }, operator, now);
-  const join = (id: string, directory: string, process: Awaited<ReturnType<typeof startFixtureProcess>>, worker: string, session: string) => {
+  const join = (id: string, directory: string, process: Awaited<ReturnType<typeof startFixtureProcess>>, worker: string, session: string, generation = 1) => {
     const secret = "fixture-token";
-    store.recordGeneration({ worker_id: worker, generation: 1, pgid: process.pid,
+    store.recordGeneration({ worker_id: worker, generation, pgid: process.pid,
       pid: process.pid, process_started_at: process.started, session_id: session,
       started_at: now, state: "idle", delivery_token_hash: deliveryTokenHash(secret) });
     const member = service.joinPath({ context_path: directory, agent_id: id, process_metadata: {
@@ -163,30 +169,55 @@ test.skipIf(process.platform === "win32")("resumes a one-time headless move and 
       harness_process_started_at: process.started, harness_session_id: `harness:${session}`, session_kind: "harness_cli"
     } });
     service.registerNativeWakeEndpoint({ room_id: member.room_id, agent_id: id, transport: "supervisor",
-      address: `${paths.socket}#${worker}@1`, secret, host_id: os.hostname(),
+      address: `${paths.socket}#${worker}@${generation}`, secret, host_id: os.hostname(),
       harness_session_id: `harness:${session}` });
   };
-  join("codex:source", source, previous, "source-codex", "old-native-session");
+  join("codex:source", source, previous, sourceWorker, "old-native-session");
 
   const first = cliAsync("move", destination, "--timeout", "400ms").catch(error => error);
-  await expect.poll(() => store.worker("source-codex")?.desired).toBe("stopped");
+  await expect.poll(() => store.worker(sourceWorker)?.desired).toBe("stopped");
   previous.child.kill("SIGTERM");
   await previous.exited;
-  store.endGeneration("source-codex", 1, new Date().toISOString(), { reason: "stopped" });
+  store.endGeneration(sourceWorker, 1, new Date().toISOString(), { reason: "stopped" });
   const incomplete = await first;
   expect(incomplete.stderr).toContain("Destination workers have not joined");
   const saved = service.getRoomMove(room.room_id);
   expect(saved?.destination_room_id).toBeTruthy();
   expect(saved?.completed_at).toBeNull();
-  expect(JSON.parse(store.worker("destination-codex")!.spec_json)).toEqual({
-    worker_id: "destination-codex", harness: "codex", cwd: destination, model: "fixture-model",
+  expect(JSON.parse(store.worker(destinationWorker)!.spec_json)).toEqual({
+    worker_id: destinationWorker, harness: "codex", cwd: destination, model: "fixture-model",
     permissions: { harness: "codex", sandbox: "read-only", approval: "never" }, env: [{ name: "PATH", from: "inherit" }]
   });
 
-  join("codex:destination", destination, next, "destination-codex", "fresh-native-session");
+  const queued = store.worker(destinationWorker)!;
+  if (sameBasename) {
+    expect(queued).toMatchObject({ created_at: now, desired: "running", fresh_next: 1 });
+    expect(store.generation(sourceWorker, 1)?.ended_at).toBeTruthy();
+  }
+  join("codex:destination", destination, next, destinationWorker, "fresh-native-session", destinationGeneration);
   const complete = await cliAsync("move", destination, "--timeout", "400ms");
   expect(JSON.parse(complete.stdout)).toMatchObject({ status: "moved", room_id: saved?.destination_room_id,
-    roster: { panes: [], headless: [{ harness: "codex", worker: "destination-codex" }] } });
-  expect(store.workers()).toHaveLength(2);
-  expect(store.latestGeneration("destination-codex")?.generation).toBe(1);
+    roster: { panes: [], headless: [{ harness: "codex", worker: destinationWorker }] } });
+  expect(store.workers()).toHaveLength(sameBasename ? 1 : 2);
+  expect(store.latestGeneration(destinationWorker)?.generation).toBe(destinationGeneration);
+  expect(store.worker(destinationWorker)?.desired_version).toBe(queued.desired_version);
 }, 12_000);
+
+test("a worker ID belonging to another checkout still blocks a headless move before shutdown", () => {
+  const { source, destination, dataDir, env, cli, room, service } = setup();
+  const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
+  const unlock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness());
+  cleanup.push(unlock);
+  const store = new SupervisorStore(paths.database);
+  cleanup.push(() => store.close());
+  const at = new Date().toISOString();
+  for (const [worker_id, cwd] of [["source-codex", source], ["destination-codex", path.dirname(destination)]]) {
+    store.addWorker({ worker_id, cwd, harness: "codex", env: [],
+      permissions: { harness: "codex", sandbox: "read-only", approval: "never" } }, "human:operator", at);
+  }
+  const move = cli("move", destination);
+  expect(move.status).toBe(1);
+  expect(move.stderr).toContain("The destination conflicts with existing worker destination-codex.");
+  expect(service.getRoomDown(room.room_id)).toBeNull();
+  expect(store.worker("source-codex")?.desired).toBe("running");
+});

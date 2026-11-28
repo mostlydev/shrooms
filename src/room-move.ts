@@ -4,7 +4,7 @@ import type { WorkerSpec } from "./supervisor/adapter.js";
 
 export interface RoomMovePlan {
   panes: LaunchAgent[];
-  workers: Array<{ source_id: string; spec: WorkerSpec }>;
+  workers: Array<{ source_id: string; spec: WorkerSpec; source_record?: { created_at: string; spec_json: string } }>;
 }
 
 export interface RoomMove {
