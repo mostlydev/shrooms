@@ -639,9 +639,11 @@ The daemon starts a turn only for an idle worker. It steers only a Codex turn it
 - It opens one socket, `<state>/intake.sock`, which takes tt deliveries only.
 - It writes its own log, `logs/daemon.log`, appending by path so rotation at 5 MB (three older
   files kept) takes effect at once.
-- On SIGTERM it stops its workers' process groups; that's a stop, not a crash. Starts still in
-  their handshake are cancelled. A failure at any point after taking ownership closes what was
-  opened and releases the lock.
+- On SIGTERM the daemon closes worker stdin and stops its owned process groups. If a group
+  signal is refused, the daemon waits for the group to exit after stdin closes and records
+  the refused signal if the group stays alive. Worker exits during daemon shutdown add no crash
+  backoff. Starts still in their handshake are cancelled. A failure after taking ownership
+  closes what was opened and releases the lock.
 
 `install` and `uninstall` add and remove a macOS user agent that keeps `run` going, with a 077
 umask. `tt up --headless` installs the same agent when no supervisor is running (see

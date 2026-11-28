@@ -112,20 +112,31 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
     // The group can outlive its leader: check it, rather than just child.exitCode.
     return !groupAlive();
   };
-  const signalGroup = (signal: NodeJS.Signals) => {
-    if (!child.pid || !groupAlive()) return;
-    try { process.kill(-child.pid, signal); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  const signalGroup = (signal: NodeJS.Signals): boolean => {
+    if (!child.pid || !groupAlive()) return true;
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return true;
+      if (code === "EPERM") return false;
+      throw error;
+    }
   };
   function stop(graceMs: number): Promise<void> {
     if (stopping) return stopping;
     stopping = (async () => {
       child.stdin.end();
       if (await wait(Math.min(200, Math.max(0, graceMs)))) return;
-      signalGroup("SIGTERM");
+      const termAllowed = signalGroup("SIGTERM");
+      // EOF can still stop the harness even when the group signal is refused.
       if (await wait(Math.max(0, graceMs))) return;
-      signalGroup("SIGKILL");
-      if (!await wait(1_000)) throw new Error("Owned worker process group did not exit.");
+      if (!termAllowed) throw new Error("SIGTERM was refused (EPERM) and the owned worker process group did not exit after stdin closed.");
+      const killAllowed = signalGroup("SIGKILL");
+      if (await wait(1_000)) return;
+      if (!killAllowed) throw new Error("SIGKILL was refused (EPERM) and the owned worker process group did not exit after stdin closed.");
+      throw new Error("Owned worker process group did not exit.");
     })();
     return stopping;
   }

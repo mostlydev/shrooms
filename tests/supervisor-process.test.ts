@@ -1,4 +1,7 @@
-import { describe, expect, test } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, test, vi } from "vitest";
 import { MAX_PROTOCOL_LINE_BYTES, spawnManagedProcess, type ManagedProcess } from "../src/supervisor/adapters/process.js";
 
 interface Run { lines: string[]; overflows: number; exit: Promise<void>; child: ManagedProcess }
@@ -66,3 +69,45 @@ describe("managed process output", () => {
     expect(result.lines).toEqual(["€".repeat(300)]);
   });
 });
+
+test.skipIf(process.platform === "win32").each([true, false])(
+  "waits for the owned group after a refused signal (exits after EOF %s)", async (exits) => {
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "tt-managed-eperm-"));
+    const release = path.join(fixture, "release");
+    const realKill = process.kill.bind(process);
+    const child = await run(`
+      const fs = require("node:fs");
+      process.stdin.on("end", () => {
+        const poll = setInterval(() => {
+          if (fs.existsSync(${JSON.stringify(release)})) clearInterval(poll);
+        }, 10);
+      });
+      process.stdin.resume();
+      process.stdout.write("ready\\n");
+    `);
+    const signals: NodeJS.Signals[] = [];
+    const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid !== -child.child.pid || (signal !== "SIGTERM" && signal !== "SIGKILL")) return realKill(pid, signal);
+      signals.push(signal);
+      if (exits) fs.writeFileSync(release, "");
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    });
+    try {
+      await expect.poll(() => child.lines).toEqual(["ready"]);
+      const stop = child.child.stop(600);
+      if (exits) {
+        await expect(stop).resolves.toBeUndefined();
+        await child.exit;
+      } else {
+        await expect(stop).rejects.toThrow("SIGTERM was refused (EPERM)");
+        expect(child.child.alive()).toBe(true);
+      }
+      expect(signals).toEqual(["SIGTERM"]);
+    } finally {
+      kill.mockRestore();
+      if (child.child.alive()) realKill(-child.child.pid, "SIGKILL");
+      await child.exit;
+      fs.rmSync(fixture, { recursive: true, force: true });
+    }
+  }
+);

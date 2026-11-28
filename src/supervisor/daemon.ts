@@ -727,7 +727,7 @@ export class Supervisor {
     if (!worker?.fresh_next && this.store.db.prepare(`SELECT 1 FROM inputs WHERE worker_id = ? AND generation = ?
       AND source = 'bootstrap' AND (state != 'completed' OR turn_outcome != 'success')`)
       .get(workerId, handle.generation)) this.store.hold(workerId, "bootstrap_failed", this.at());
-    const requested = exit.reason === "stopped" || this.stopping.has(workerId);
+    const requested = this.shuttingDown || exit.reason === "stopped" || this.stopping.has(workerId);
     if (worker?.desired === "running" && !requested) this.crashed(workerId, exit);
   }
 
