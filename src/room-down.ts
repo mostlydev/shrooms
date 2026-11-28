@@ -45,10 +45,12 @@ interface MemberRow {
   stop_detail: string | null;
 }
 
+type RoomDownIdentity = KickMemberProof & { display_name?: string | null };
+
 export interface RoomDownMember {
   agent_id: string;
   request_event_seq: number | null;
-  identity: KickMemberProof | null;
+  identity: RoomDownIdentity | null;
   supervisor_address: string | null;
   park_status: ParkStatus;
   report: ParkReport | null;
@@ -106,7 +108,7 @@ export class RoomDownStore {
       ...attempt, wait_for_stories: Boolean(wait_for_stories), missing_stories: JSON.parse(missing_stories_json) as string[],
       members: members.map(({ identity_json, report_json, ...member }) => ({
         ...member,
-        identity: identity_json ? JSON.parse(identity_json) as KickMemberProof : null,
+        identity: identity_json ? JSON.parse(identity_json) as RoomDownIdentity : null,
         report: report_json ? JSON.parse(report_json) as ParkReport : null
       }))
     };
@@ -118,7 +120,7 @@ export class RoomDownStore {
       .run(attempt.attempt_id, attempt.room_id, attempt.actor, attempt.started_at, attempt.deadline_at);
   }
 
-  addMember(attemptId: string, agentId: string, request: { seq: number; identity: KickMemberProof; supervisorAddress: string | null } | null): void {
+  addMember(attemptId: string, agentId: string, request: { seq: number; identity: RoomDownIdentity; supervisorAddress: string | null } | null): void {
     this.db.prepare(`INSERT OR IGNORE INTO room_down_members
       (attempt_id, agent_id, request_event_seq, identity_json, supervisor_address, park_status) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(attemptId, agentId, request?.seq ?? null, request ? JSON.stringify(request.identity) : null,

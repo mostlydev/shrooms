@@ -131,7 +131,7 @@ const STATE_CHANGE_EVENTS = new Set<EventType>([
   "release",
   "pass",
   "takeover",
-  "reservation_expired", "room_closing", "down_requested", "room_parked", "room_down_cancelled", "room_down", "room_reopened"
+  "reservation_expired", "room_closing", "down_requested", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened"
 ]);
 const OWNERSHIP_EVENTS: EventType[] = ["claim", "takeover"];
 const CONVERSATION_EVENTS: EventType[] = [
@@ -140,7 +140,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "leave",
   "kick",
   "invite",
-  "close", "room_closing", "room_parked", "room_down_cancelled", "room_down", "room_reopened"
+  "close", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened"
 ];
 
 // Shared across room switches within one `tt chat` process.
@@ -1387,13 +1387,18 @@ export async function runChatSession(
         if (user) displayNames.set(id, user);
       }
     }
+    const shutdownIds = (downProgress?.members ?? []).map(member => {
+      const label = member.identity?.display_name ?? (member.agent_id.startsWith("human:") ? member.agent_id.split(":")[1] : null);
+      if (label) displayNames.set(member.agent_id, label);
+      return member.agent_id;
+    });
     for (const member of members) {
       if (member.agent_id.startsWith("human:") && member.display_name) {
         displayNames.set(member.agent_id, member.display_name);
       }
     }
     nameOf = buildNameResolver(
-      [...members.map((member) => member.agent_id), ...lostMembers.map((member) => member.agent_id), ...inviterIds, selfId],
+      [...members.map((member) => member.agent_id), ...lostMembers.map((member) => member.agent_id), ...inviterIds, ...shutdownIds, selfId],
       selfId,
       displayNames
     );
@@ -1504,7 +1509,9 @@ export async function runChatSession(
     const lost = describeLostMembers(lostMembers.filter((member) => member.agent_id !== selfId),
       (agentId) => coloredName(agentId), new Date());
     const shutdown = downProgress && downProgress.phase !== "cancelled" ? formatRoomDown(downProgress, nameOf).join("\n") : "";
-    return [`In the room: ${who} · ${stick}${endedNote}`, lost, shutdown].filter(Boolean).join("\n");
+    const membership = downProgress?.phase === "down" && present.length === 0
+      ? "Room is down. Live membership is cleared." : `In the room: ${who} · ${stick}${endedNote}`;
+    return [membership, lost, shutdown].filter(Boolean).join("\n");
   };
 
   // This room's supervisor workers, joined or not, each with its state and the

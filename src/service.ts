@@ -429,6 +429,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "room_closing",
   "down_requested",
   "room_parked",
+  "room_stopping",
   "room_down_cancelled",
   "room_down",
   "room_reopened"
@@ -3936,7 +3937,7 @@ export class TalkingStickService {
         const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
         const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body);
         const supervisorAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "supervisor")?.address ?? null;
-        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: memberStopProof(member), supervisorAddress });
+        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, supervisorAddress });
         this.queueStandbyWake(room_id, member.agent_id);
         this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
       }
@@ -4012,6 +4013,8 @@ export class TalkingStickService {
       this.db.prepare(`UPDATE path_rooms SET state = 'idle', owner = NULL, reserved_for = NULL,
         lease_id = NULL, lease_expires_at = NULL, pending_handoff_event_seq = NULL,
         claim_expires_at = NULL, updated_at = ? WHERE room_id = ?`).run(now.toISOString(), roomId);
+      const parked = progress.members.filter(member => member.park_status === "parked").length;
+      this.roomLifecycleEvent(room, actor, "room_stopping", now, null, `Stopping · ${parked}/${progress.members.length} parked`);
       return this.roomDown.progress(roomId)!;
     });
   }
@@ -8601,7 +8604,7 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const payload =
       (row.event_type === "message_sent" || row.event_type === "down_requested" ||
-       row.event_type === "room_closing" || row.event_type === "room_parked") && row.payload_json
+       row.event_type === "room_closing" || row.event_type === "room_parked" || row.event_type === "room_stopping") && row.payload_json
         ? (JSON.parse(row.payload_json) as MessagePayload)
         : null;
 

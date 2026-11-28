@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { acquireLaunchLock } from "../launch-record.js";
 import { resolveDataDir } from "../config.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
-import type { ParkReport, RoomDownProgress } from "../room-down.js";
+import type { ParkReport, RoomDownMember, RoomDownProgress } from "../room-down.js";
 import { readSupervisorSnapshot } from "../supervisor/snapshot.js";
 import type { PathRoom } from "../types.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -51,14 +51,21 @@ function unmatchedSupervisorTargets(runtime: Runtime, room: PathRoom, agents: st
   });
 }
 
+function hasNoRecordedProcess(member: RoomDownMember): boolean {
+  return member.stop_status === "manual" && !!member.identity &&
+    !member.identity.pid && !member.identity.harness_pid && !member.supervisor_address;
+}
+
 export function roomDownStatusLine(progress: RoomDownProgress | null): string | null {
   if (!progress || progress.phase === "cancelled" || progress.phase === "reopened") return null;
   const parked = progress.members.filter(member => member.park_status === "parked").length;
   const requested = progress.members.filter(member => member.park_status !== "not_joined").length;
   if (progress.phase === "down") {
     const stopped = progress.members.filter(member => member.stop_status === "stopped").length;
-    const unconfirmed = progress.members.length - stopped;
+    const noProcess = progress.members.filter(hasNoRecordedProcess).length;
+    const unconfirmed = progress.members.length - stopped - noProcess;
     return ["Down", requested ? `${parked}/${requested} parked` : null, `${stopped} stopped`,
+      noProcess ? `${noProcess} without a recorded process` : null,
       unconfirmed ? `${unconfirmed} stops unconfirmed` : null].filter(Boolean).join(" · ");
   }
   return `${progress.phase === "closing" ? "Closing" : "Stopping"} · ${parked}/${requested} parked`;
@@ -71,7 +78,7 @@ export function formatRoomDown(progress: RoomDownProgress, label: (id: string) =
     const report = member.report;
     const git = report ? [`Git ${report.git_state}`, ...report.unpushed.map(ref => `unpushed ${ref}`),
       ...(report.status ? [report.status] : []), ...(report.next_action ? [`Next action · ${report.next_action}`] : [])] : [];
-    const stop = member.stop_status === "pending" ? [] : [`${member.stop_status}${member.stop_detail ? ` · ${member.stop_detail}` : ""}`];
+    const stop = hasNoRecordedProcess(member) ? ["no process recorded"] : member.stop_status === "pending" ? [] : [`${member.stop_status}${member.stop_detail ? ` · ${member.stop_detail}` : ""}`];
     return `  ${sanitizeChatText(label(member.agent_id))} · ${sanitizeChatText([park, ...git, ...stop].join(" · "))}`;
   }), ...(progress.missing_stories.length ? [`  Missing handoff stories from ${sanitizeChatText(progress.missing_stories.join(", "))}`] : [])];
 }

@@ -66,7 +66,9 @@ tt join --agent human:park-unpushed --json >/dev/null
 ) </dev/null >"$TRY_WORK/room-down.log" 2>&1 &
 
 cat <<'TEXT'
-The transcript keeps “Closing · 0/2 parked” and both named park updates. The footer ends at “Down · 2/2 parked · 0 stopped · 2 stops unconfirmed”.
+The opening member list has park-clean and park-unpushed. Only the second join gets a transcript line.
+The transcript keeps “Closing · 0/2 parked”, both park updates, and “Stopping · 2/2 parked”.
+The footer ends at “Down · 2/2 parked · 0 stopped · 2 without a recorded process”.
 Enter /who to see both park reports and unpushed refs/heads/try-unpushed. These simulated members have no processes for rooms down to stop.
 Fail if a park update or the ref is missing, the footer reports fewer than two parks, or a live room appears under /rooms.
 TEXT

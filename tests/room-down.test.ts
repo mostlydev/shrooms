@@ -70,6 +70,8 @@ test("closing preserves an existing lease, wakes the holder, and accepts a repor
   expect(() => service.joinPath({ agent_id: "codex:late", context_path: project }))
     .toThrow(expect.objectContaining({ code: "room_closing" }));
   expect(service.getRoomState({ room_id: room }).room.owner).toBe(WORKER);
+  expect(() => service.createRoomInvite({ room_id: room, invited_by: OPERATOR, harness: "codex", mode: "headless" }))
+    .toThrow(expect.objectContaining({ code: "room_closing" }));
   service.parkRoomDown({ room_id: room, agent_id: WORKER, attempt_id: closing.attempt_id,
     report: { git_state: "dirty", unpushed: ["refs/heads/work"] } });
   const stopping = service.prepareRoomDownStops(room, OPERATOR, closing.attempt_id, []);
@@ -77,11 +79,12 @@ test("closing preserves an existing lease, wakes the holder, and accepts a repor
     { park_status: "parked", report: { git_state: "dirty", unpushed: ["refs/heads/work"] } }
   ] });
   const transcript = service.getRoomEvents({ room_id: room, include_all: true })
-    .filter(event => event.event_type === "room_closing" || event.event_type === "room_parked");
+    .filter(event => ["room_closing", "room_parked", "room_stopping"].includes(event.event_type));
   const formatter = { self_agent_id: OPERATOR, name_of: (id: string) => id, color: false, show_turn_events: false };
   expect(transcript.map(event => formatChatEvent(event, formatter))).toEqual([
     expect.stringContaining("Closing · 0/1 parked"),
-    expect.stringContaining(`${WORKER} parked · Closing · 1/1 parked`)
+    expect.stringContaining(`${WORKER} parked · Closing · 1/1 parked`),
+    expect.stringContaining("Stopping · 1/1 parked")
   ]);
   expect(service.getRoomState({ room_id: room }).room.owner).toBeNull();
   expect(service.claimRoomDownStop(room, OPERATOR, closing.attempt_id, WORKER, "first")).toBe(true);
@@ -105,6 +108,8 @@ test("cancel resumes admission, while down is durable, chat is observational, an
   const reloaded = new TalkingStickService({ dataDir });
   try {
     expect(reloaded.openRoom({ context_path: project })).toMatchObject({ room_id: room, lifecycle: "down" });
+    expect(() => reloaded.createRoomInvite({ room_id: room, invited_by: OPERATOR, harness: "codex", mode: "headless" }))
+      .toThrow(expect.objectContaining({ code: "room_down" }));
     expect(() => reloaded.joinPath({ agent_id: WORKER, context_path: project }))
       .toThrow(expect.objectContaining({ code: "room_down" }));
     await expect(reloaded.waitForTurn({ room_id: room, agent_id: WORKER })).resolves.toMatchObject({ status: "closed" });

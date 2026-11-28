@@ -154,6 +154,7 @@ export type EventType =
   | "room_closing"
   | "down_requested"
   | "room_parked"
+  | "room_stopping"
   | "room_down_cancelled"
   | "room_down"
   | "room_reopened"
