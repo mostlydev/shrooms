@@ -362,6 +362,12 @@ function describeSystemEvent(
       return `${name(event.to_agent_id)} was removed by ${name(event.from_agent_id)}`;
     case "kick_stop":
       return `${name(event.to_agent_id)} · ${sanitizeChatText(event.reason ?? "Stop result recorded")}`;
+    case "invite": {
+      const target = event.invite
+        ? `${event.invite.harness === "antigravity" ? "agy" : event.invite.harness} (${event.invite.mode})`
+        : "an agent";
+      return `${name(event.from_agent_id)} invited ${target}`;
+    }
     case "close":
       return "room closed";
     case "session_superseded":

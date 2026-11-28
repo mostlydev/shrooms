@@ -1,5 +1,18 @@
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
-import type { GoalOutcome, OverseerInboxSummary, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomOverseerSummary } from "./types.js";
+import type {
+  CreateRoomInviteInput,
+  CreateRoomInviteResult,
+  GoalOutcome,
+  InviteMode,
+  OverseerInboxSummary,
+  RoomBlocker,
+  RoomBlockerEvent,
+  RoomGoal,
+  RoomGoalEvent,
+  RoomInvite,
+  RoomInviteEvent,
+  RoomOverseerSummary
+} from "./types.js";
 import { PROFILE_NOTICES } from "./profile-notices.js";
 import { humanAttentionIdentity, humanAttentionWhere, isHumanDirected } from "./human-attention.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -185,6 +198,21 @@ interface RoomMemberRow {
   wake_interrupt_delivered_at: string | null;
   receiver_generation: number;
   status: "active" | "inactive";
+  invited_by: string | null;
+}
+
+interface RoomInviteRow {
+  invite_id: string;
+  room_id: string;
+  harness: string;
+  mode: InviteMode;
+  invited_by: string;
+  worker_id: string | null;
+  model: string | null;
+  restricted: number;
+  joined_agent_id: string | null;
+  joined_at: string | null;
+  created_at: string;
 }
 
 interface RoomEventRow {
@@ -387,6 +415,8 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "takeover",
   "close",
   "kick",
+  "kick_stop",
+  "invite",
   "blocker_added",
   "blocker_withdrawn",
   "goal_added",
@@ -644,6 +674,139 @@ export class TalkingStickService {
     return { notes: rows.reverse().map((row) => mapNoteRow(row)), total };
   }
 
+  assertRoomAdmission(roomId: string): PathRoom {
+    const room = this.requireRoom(roomId);
+    if (room.state === "closed") {
+      throw new ProtocolError("room_closed", "Room is closed.", { room_id: roomId });
+    }
+    return this.mapRoom(this.inspectRoom(room, this.now()), this.now());
+  }
+
+  createRoomInvite(input: CreateRoomInviteInput): CreateRoomInviteResult {
+    assertNonEmpty(input.room_id, "room_id");
+    assertNonEmpty(input.invited_by, "invited_by");
+    assertNonEmpty(input.harness, "harness");
+    if (input.mode !== "headless" && input.mode !== "pane") {
+      throw new ProtocolError("invalid_input", `Unsupported invite mode ${JSON.stringify(input.mode)}.`);
+    }
+    const now = this.now();
+    const createdAt = now.toISOString();
+    const inviteId = input.invite_id?.trim() || randomUUID();
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      if (room.state === "closed") {
+        throw new ProtocolError("room_closed", "Room is closed.", { room_id: input.room_id });
+      }
+      const workerId = input.worker_id?.trim() || null;
+      const model = input.model?.trim() || null;
+      const restricted = input.restricted === true;
+      this.db.prepare(
+        `INSERT INTO room_invites (
+          invite_id, room_id, harness, mode, invited_by, worker_id, model, restricted, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(inviteId, room.room_id, input.harness, input.mode, input.invited_by, workerId, model, restricted ? 1 : 0, createdAt);
+      const inviteEvent: RoomInviteEvent = {
+        invite_id: inviteId,
+        harness: input.harness,
+        mode: input.mode,
+        ...(workerId ? { worker_id: workerId } : {}),
+        ...(model ? { model } : {}),
+        ...(restricted ? { restricted: true } : {})
+      };
+      const eventSeq = input.emit_event === false
+        ? null
+        : this.appendEvent({
+          room_id: room.room_id,
+          turn_id: room.turn_id,
+          event_type: "invite",
+          from_agent_id: input.invited_by,
+          to_agent_id: null,
+          handoff: null,
+          reason: null,
+          created_at: createdAt,
+          invite: inviteEvent
+        });
+      const row = this.db.prepare<[string], RoomInviteRow>(
+        "SELECT * FROM room_invites WHERE invite_id = ?"
+      ).get(inviteId)!;
+      return { invite: mapInviteRow(row), event_seq: eventSeq };
+    });
+  }
+
+  publishRoomInviteEvent(roomId: string, inviteId: string): number {
+    const createdAt = this.now().toISOString();
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      const row = this.db.prepare<[string, string], RoomInviteRow>(
+        "SELECT * FROM room_invites WHERE room_id = ? AND invite_id = ?"
+      ).get(roomId, inviteId);
+      if (!row) throw new ProtocolError("invalid_input", `No room invite ${inviteId} in room ${roomId}.`);
+      const inviteEvent: RoomInviteEvent = {
+        invite_id: row.invite_id,
+        harness: row.harness,
+        mode: row.mode,
+        ...(row.worker_id ? { worker_id: row.worker_id } : {}),
+        ...(row.model ? { model: row.model } : {}),
+        ...(row.restricted === 1 ? { restricted: true } : {})
+      };
+      return this.appendEvent({
+        room_id: room.room_id,
+        turn_id: room.turn_id,
+        event_type: "invite",
+        from_agent_id: row.invited_by,
+        to_agent_id: null,
+        handoff: null,
+        reason: null,
+        created_at: createdAt,
+        invite: inviteEvent
+      });
+    });
+  }
+
+  deleteUnjoinedRoomInvite(roomId: string, inviteId: string): boolean {
+    return this.writeTransaction(() =>
+      this.db.prepare("DELETE FROM room_invites WHERE room_id = ? AND invite_id = ? AND joined_agent_id IS NULL")
+        .run(roomId, inviteId).changes > 0
+    );
+  }
+
+  listRoomInvites(input: { room_id: string; pending_only?: boolean }): RoomInvite[] {
+    assertNonEmpty(input.room_id, "room_id");
+    this.requireRoom(input.room_id);
+    const where = input.pending_only ? "AND joined_agent_id IS NULL" : "";
+    const rows = this.db.prepare<[string], RoomInviteRow>(
+      `SELECT * FROM room_invites WHERE room_id = ? ${where} ORDER BY created_at DESC, rowid DESC`
+    ).all(input.room_id);
+    return rows.map(mapInviteRow);
+  }
+
+  private claimRoomInviteForJoin(
+    roomId: string,
+    agentId: AgentId,
+    harnessName: string,
+    explicitInviteId: string | undefined,
+    now: Date
+  ): void {
+    const token = explicitInviteId?.trim();
+    if (!token) return;
+    const timestamp = now.toISOString();
+    // Only an explicit invite token matching this exact room, harness, and still unclaimed links invited_by.
+    const invite = this.db.prepare<[string, string, string], RoomInviteRow>(
+      `SELECT * FROM room_invites
+       WHERE invite_id = ? AND room_id = ? AND harness = ? AND joined_agent_id IS NULL`
+    ).get(token, roomId, harnessName);
+    if (!invite) return;
+    const claimed = this.db.prepare(
+      `UPDATE room_invites SET joined_agent_id = ?, joined_at = ?
+       WHERE invite_id = ? AND joined_agent_id IS NULL`
+    ).run(agentId, timestamp, invite.invite_id);
+    if (claimed.changes === 0) return;
+    this.db.prepare(
+      `UPDATE room_members SET invited_by = ?
+       WHERE room_id = ? AND agent_id = ? AND invited_by IS NULL`
+    ).run(invite.invited_by, roomId, agentId);
+  }
+
   joinPath(input: JoinPathInput): JoinPathResult {
     assertNonEmpty(input.agent_id, "agent_id");
     assertNonEmpty(input.context_path, "context_path");
@@ -708,6 +871,15 @@ export class TalkingStickService {
       // An observer opening chat must not wake every waiting agent.
       const joiningObserver =
         input.process_metadata?.session_kind === HUMAN_CHAT_SESSION_KIND;
+      if (!joiningObserver && joinMetadata.harness_name && (!existingMember || !existingMember.invited_by)) {
+        this.claimRoomInviteForJoin(
+          freshRoom.room_id,
+          input.agent_id,
+          joinMetadata.harness_name,
+          input.invite_id,
+          now
+        );
+      }
       if (!existingMember && hadOtherMembers && !joiningObserver) {
         this.appendEvent({
           room_id: freshRoom.room_id,
@@ -7222,6 +7394,7 @@ export class TalkingStickService {
     payload?: MessagePayload | null;
     goal?: RoomGoalEvent;
     blocker?: RoomBlockerEvent;
+    invite?: RoomInviteEvent;
   }): number {
     const result = this.db
       .prepare(
@@ -7251,7 +7424,9 @@ export class TalkingStickService {
         input.handoff ? JSON.stringify(input.handoff) : null,
         input.reason,
         input.created_at,
-        input.payload || input.goal || input.blocker ? JSON.stringify(input.payload ?? input.goal ?? input.blocker) : null
+        input.payload || input.goal || input.blocker || input.invite
+          ? JSON.stringify(input.payload ?? input.goal ?? input.blocker ?? input.invite)
+          : null
       );
 
     return Number(result.lastInsertRowid);
@@ -8222,9 +8397,27 @@ export class TalkingStickService {
       ...((row.event_type === "goal_added" || row.event_type === "goal_closed") && row.payload_json
         ? { goal: JSON.parse(row.payload_json) as RoomGoalEvent } : {}),
       ...((row.event_type === "blocker_added" || row.event_type === "blocker_withdrawn") && row.payload_json
-        ? { blocker: JSON.parse(row.payload_json) as RoomBlockerEvent } : {})
+        ? { blocker: JSON.parse(row.payload_json) as RoomBlockerEvent } : {}),
+      ...(row.event_type === "invite" && row.payload_json
+        ? { invite: JSON.parse(row.payload_json) as RoomInviteEvent } : {})
     };
   }
+}
+
+function mapInviteRow(row: RoomInviteRow): RoomInvite {
+  return {
+    invite_id: row.invite_id,
+    room_id: row.room_id,
+    harness: row.harness,
+    mode: row.mode,
+    invited_by: row.invited_by,
+    worker_id: row.worker_id,
+    model: row.model,
+    restricted: row.restricted === 1,
+    joined_agent_id: row.joined_agent_id,
+    joined_at: row.joined_at,
+    created_at: row.created_at
+  };
 }
 
 function mapNoteRow(row: NoteRow): Note {

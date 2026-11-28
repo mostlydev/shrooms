@@ -32,6 +32,7 @@ const BOOLEAN_FLAGS = new Set([
   "fullscreen",
   "headless",
   "operator-requested",
+  "pane",
   "park",
   "print",
   "project",

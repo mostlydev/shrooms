@@ -138,6 +138,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "join",
   "leave",
   "kick",
+  "invite",
   "close"
 ];
 
@@ -1371,17 +1372,25 @@ export async function runChatSession(
     }
     owner = state.room.owner ?? null;
     reservedFor = state.room.reserved_for ?? null;
+    const inviterIds = members
+      .map((member) => member.invited_by)
+      .filter((id): id is string => Boolean(id));
+    const displayNames = new Map<string, string>();
+    for (const id of inviterIds) {
+      if (id.startsWith("human:")) {
+        const user = id.split(":")[1];
+        if (user) displayNames.set(id, user);
+      }
+    }
+    for (const member of members) {
+      if (member.agent_id.startsWith("human:") && member.display_name) {
+        displayNames.set(member.agent_id, member.display_name);
+      }
+    }
     nameOf = buildNameResolver(
-      [...members.map((member) => member.agent_id), ...lostMembers.map((member) => member.agent_id), selfId],
+      [...members.map((member) => member.agent_id), ...lostMembers.map((member) => member.agent_id), ...inviterIds, selfId],
       selfId,
-      new Map(
-        members
-          .filter(
-            (member) =>
-              member.agent_id.startsWith("human:") && member.display_name
-          )
-          .map((member) => [member.agent_id, member.display_name!])
-      )
+      displayNames
     );
     const signature = JSON.stringify(
       members
@@ -1472,7 +1481,13 @@ export async function runChatSession(
     const joinedHeadless = new Set(headless.workers.map((worker) => worker.agent_id).filter(Boolean));
     const who =
       present.length > 0
-        ? present.map((member) => coloredName(member.agent_id) + (joinedHeadless.has(member.agent_id) ? " (headless)" : "")).join(", ")
+        ? present.map((member) => {
+            const tags = [
+              joinedHeadless.has(member.agent_id) ? "headless" : null,
+              member.invited_by ? `invited by ${sanitizeChatText(nameOf(member.invited_by))}` : null
+            ].filter((tag): tag is string => tag !== null);
+            return coloredName(member.agent_id) + (tags.length > 0 ? ` (${tags.join(", ")})` : "");
+          }).join(", ")
         : "no agents yet";
     const stick = owner
       ? `${coloredName(owner)} has the stick`

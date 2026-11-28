@@ -85,7 +85,7 @@ export interface HeadlessUpResult {
   next_steps: string[];
 }
 
-function agentLabel(agent: LaunchAgent): string {
+export function agentLabel(agent: LaunchAgent): string {
   return agent === "antigravity" ? "agy" : agent;
 }
 
@@ -99,7 +99,7 @@ export function headlessPrefix(roomName: string): string {
   return slug || "room";
 }
 
-function realDirectory(dir: string): string {
+export function realDirectory(dir: string): string {
   try { return fs.realpathSync(dir); } catch { return path.resolve(dir); }
 }
 
@@ -163,7 +163,7 @@ export function mergeSearchPaths(primary: string | undefined, secondary: string 
   return entries.length > 0 ? entries.join(path.delimiter) : undefined;
 }
 
-function matchingServiceSearchPath(
+export function matchingServiceSearchPath(
   dataDir: string,
   root: SupervisorRoot,
   platform: NodeJS.Platform,
@@ -179,7 +179,7 @@ function matchingServiceSearchPath(
   return installed.searchPath;
 }
 
-function servicePathCoversAgent(
+export function servicePathCoversAgent(
   agent: LaunchAgent,
   servicePath: string,
   env: NodeJS.ProcessEnv,
@@ -199,6 +199,28 @@ function servicePathCoversAgent(
   return launchUnavailableReason(agent, serviceEnv, homeDir, platform) === null;
 }
 
+/** Checks whether one harness can start headlessly on workerEnv, returning its OpenCode V2 path when applicable. */
+export function checkHeadlessAgentAvailability(
+  agent: LaunchAgent,
+  workerEnv: NodeJS.ProcessEnv,
+  homeDir: string | undefined,
+  platform: NodeJS.Platform
+): { ok: true; openCodeExecutable?: string } | { ok: false; reason: string } {
+  if (agent === "opencode") {
+    const skill = resolvePrimarySkillTargetPath("opencode", { homeDir });
+    if (!fs.existsSync(path.join(skill, "SKILL.md"))) {
+      return { ok: false, reason: "skill missing · tt install opencode" };
+    }
+    try {
+      return { ok: true, openCodeExecutable: resolveOpenCodeV2Executable(workerEnv) };
+    } catch {
+      return { ok: false, reason: "OpenCode 2.4+ is required" };
+    }
+  }
+  const reason = launchUnavailableReason(agent, workerEnv, homeDir, platform);
+  return reason ? { ok: false, reason } : { ok: true };
+}
+
 function serviceLoaded(launchctl: LaunchctlRunner): boolean {
   try {
     launchctl(["print", `gui/${process.getuid?.() ?? 0}/${LAUNCHD_LABEL}`]);
@@ -216,7 +238,7 @@ function serviceLoaded(launchctl: LaunchctlRunner): boolean {
  * loaded and still starting (another launch may have just installed it) is
  * never booted out.
  */
-function planService(daemon: SupervisorDaemonStatus, dataDir: string, root: SupervisorRoot, platform: NodeJS.Platform,
+export function planService(daemon: SupervisorDaemonStatus, dataDir: string, root: SupervisorRoot, platform: NodeJS.Platform,
   homeDir: string | undefined, launchctl: LaunchctlRunner): HeadlessService {
   const checkStatus = "Could not tell whether the supervisor is running; check tt supervisor status.";
   if (daemon === "running") return { state: "running" };
@@ -423,7 +445,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
  * and rechecked under the lock, so two launches at once, even for different
  * data directories, never restart a service the other one just installed.
  */
-function ensureService(dataDir: string, root: SupervisorRoot, platform: NodeJS.Platform, options: HeadlessUpOptions,
+export function ensureService(dataDir: string, root: SupervisorRoot, platform: NodeJS.Platform, options: HeadlessUpOptions,
   launchctl: LaunchctlRunner, searchPath: string | undefined): HeadlessService {
   if (platform !== "darwin") return planService(readSupervisorDaemonStatus(supervisorPaths(root.dir).lock, options.liveness),
     dataDir, root, platform, options.homeDir, launchctl);
@@ -448,7 +470,7 @@ function ensureService(dataDir: string, root: SupervisorRoot, platform: NodeJS.P
   }
 }
 
-function describeService(service: HeadlessService): string {
+export function describeService(service: HeadlessService): string {
   switch (service.state) {
     case "running": return "Supervisor: already running.";
     case "starting": return `Supervisor: its macOS user agent is loaded and starting (${service.plist}).`;

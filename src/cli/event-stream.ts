@@ -165,6 +165,15 @@ export function formatEventLine(event: RoomEvent): string {
       event.payload?.delivery_hint === "interrupt" ? " [interrupt]" : "";
     return `[${event.created_at}] ${event.from_agent_id ?? "-"} -> ${target}${hint}: ${event.payload?.body ?? ""}`;
   }
+  if (event.event_type === "invite" && event.invite) {
+    const harness = event.invite.harness === "antigravity" ? "agy" : event.invite.harness;
+    const details = [
+      event.invite.mode,
+      event.invite.model ? `model=${event.invite.model}` : null,
+      event.invite.restricted ? "restricted" : null
+    ].filter(Boolean).join(", ");
+    return `[${event.created_at}] invite ${event.from_agent_id ?? "-"} -> ${harness} (${details})`;
+  }
 
   const reason = event.reason ? ` (${event.reason})` : "";
   const target =

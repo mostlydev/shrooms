@@ -76,6 +76,7 @@ export interface LaunchAgentPlan {
   skill_path: string;
   prompt_delivery: "initial_argument" | "agent_prompt";
   prompt: string;
+  model?: string;
   opencode_v2?: { executable: string; session_id: string };
 }
 
@@ -126,6 +127,12 @@ export interface PlanWorkspaceLaunchInput {
   inspector?: ProcessInspector;
   hostId?: string;
   record?: LaunchRecord | null;
+  /** Skip opening a chat console (used by single-agent invite). */
+  skip_chat?: boolean;
+  /** Optional per-agent --model overrides for pane launches. */
+  agent_models?: Partial<Record<LaunchAgent, string>>;
+  /** Optional extra environment variables passed to each agent's pane split. */
+  agent_env?: Partial<Record<LaunchAgent, Record<string, string>>>;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -259,6 +266,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
 
     const herdrName = herdrAgentName(agent, canonicalPath);
     const decision = decideAgent(agent, adapter, herdrName, input, herdrAgents);
+    const model = input.agent_models?.[agent];
     return {
       agent,
       ...decision,
@@ -267,6 +275,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       skill_path: skillPath,
       prompt_delivery: adapter.initial_prompt ? "initial_argument" : "agent_prompt",
       prompt,
+      ...(model ? { model } : {}),
       ...(opencodeV2 ? { opencode_v2: opencodeV2 } : {})
     };
   });
@@ -301,7 +310,9 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
   // The invoking pane is running `tt up`, so it cannot already host chat.
   const chatMember = input.topology === "here" ? undefined
     : input.record?.chat_pane_id ? chatMembers.find((member) => proveChatMemberInPane(member, input.record!.chat_pane_id!, input)) : undefined;
-  let chat: WorkspaceLaunchPlan["chat"] = chatMember
+  let chat: WorkspaceLaunchPlan["chat"] = input.skip_chat
+    ? { action: "skip", reason: "Single-agent invite does not open a new chat console." }
+    : chatMember
     ? chatMember.process_liveness === "alive"
       ? { action: "skip", reason: `${chatMember.agent_id} is a live chat console in this room.` }
       : { action: "inspect", reason: `${chatMember.agent_id} has unconfirmed console liveness.` }
@@ -309,20 +320,20 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
   const oldAgentOnlyAnchor = input.topology !== "here" && input.record?.anchor?.state === "created" &&
     !input.record.chat_state && !input.record.chat_pane_id &&
     Object.values(input.record.agents).some((agent) => agent.pane_id === input.record!.anchor!.pane_id);
-  if (input.topology !== "here" && !chatMember && !oldAgentOnlyAnchor && input.record?.anchor && input.record.anchor.state !== "failed" &&
+  if (!input.skip_chat && input.topology !== "here" && !chatMember && !oldAgentOnlyAnchor && input.record?.anchor && input.record.anchor.state !== "failed" &&
       (!input.record.anchor.pane_id || paneExists(input.runner, input.record.anchor.pane_id) !== false)) {
     chat = { action: "inspect", reason: `An earlier launch created or may have created an anchor${input.record.anchor.pane_id ? ` in pane ${input.record.anchor.pane_id}` : ""}; inspect it before opening another console. Use --forget only after checking the old panes.` };
   }
-  if (input.topology !== "here" && !chatMember && input.record?.chat_state && input.record.chat_state !== "failed" &&
+  if (!input.skip_chat && input.topology !== "here" && !chatMember && input.record?.chat_state && input.record.chat_state !== "failed" &&
       (!input.record.chat_pane_id || paneExists(input.runner, input.record.chat_pane_id) !== false)) {
     chat = { action: "inspect", reason: `An earlier chat submission (${input.record.chat_state}) is still unconfirmed${input.record.chat_pane_id ? ` in pane ${input.record.chat_pane_id}` : ""}. Inspect it; use --forget only after checking the old panes.` };
   }
-  if (input.topology !== "here" && chat.action === "launch" && !agents.some((agent) => agent.action === "launch")) {
+  if (!input.skip_chat && input.topology !== "here" && chat.action === "launch" && !agents.some((agent) => agent.action === "launch")) {
     chat = { action: "inspect", reason: "No agents need launching, so a new layout would contain only a console. Run tt chat in the existing agents' tab, or close the old agents and use --forget for a fresh layout." };
   }
   const steps = input.herdr
     ? planSteps(input.topology, input.herdr, canonicalPath, chat.action === "launch", agents,
-        input.pin_room_id ?? input.room?.room_id ?? "<room-id>")
+        input.pin_room_id ?? input.room?.room_id ?? "<room-id>", input.agent_env)
     : [];
 
   return {
@@ -390,7 +401,8 @@ function planSteps(
   canonicalPath: string,
   openChat: boolean,
   agents: LaunchAgentPlan[],
-  pinRoomId: string
+  pinRoomId: string,
+  agentEnv?: Partial<Record<LaunchAgent, Record<string, string>>>
 ): LaunchStep[] {
   const steps: LaunchStep[] = [];
   // Every tt command in a launched pane inherits the pinned room.
@@ -430,23 +442,25 @@ function planSteps(
     // Splitting the bottom pane at 50% each time makes later agents tiny.
     // The old pane takes one equal share of the remaining column instead.
     const ratio = first ? [] : ["--ratio", String(1 / (launching.length - index + 1))];
+    const extraEnv = Object.entries(agentEnv?.[agent.agent] ?? {}).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
     if (!reuseAnchor) {
       steps.push({
         kind: "split",
         agent: agent.agent,
         produces: pane,
         description: `Create a fresh shell pane for ${agent.agent}.`,
-        argv: ["herdr", "pane", "split", "--pane", previous, "--direction", direction, ...ratio, "--cwd", canonicalPath, ...pin, "--no-focus"]
+        argv: ["herdr", "pane", "split", "--pane", previous, "--direction", direction, ...ratio, "--cwd", canonicalPath, ...pin, ...extraEnv, "--no-focus"]
       });
     }
     const start = [
       "herdr", "agent", "start", agent.herdr_name, "--kind", LAUNCH_ADAPTERS[agent.agent].herdr_kind,
       "--pane", pane, "--timeout", String(AGENT_START_TIMEOUT_MS)
     ];
-    const cliArgs = LAUNCH_ADAPTERS[agent.agent].cli_args;
+    const modelArgs = agent.model ? ["--model", agent.model] : [];
+    const cliArgs = [...modelArgs, ...LAUNCH_ADAPTERS[agent.agent].cli_args];
     if (agent.opencode_v2) {
       const v2 = agent.opencode_v2;
-      const command = [v2.executable, "--standalone", "--session", v2.session_id, "--prompt", agent.prompt]
+      const command = [v2.executable, "--standalone", "--session", v2.session_id, ...modelArgs, "--prompt", agent.prompt]
         .map(quotePosixArgument).join(" ");
       // Herdr agent start uses a canonical executable from the pane's PATH.
       // Submit the exact binary that passed preflight instead.

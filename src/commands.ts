@@ -61,6 +61,7 @@ export interface JoinPathCommandInput {
   force_new?: boolean;
   recover?: boolean;
   recovery_credentials?: Record<string, string>;
+  invite_id?: string;
 }
 
 export interface LeaveRoomCommandInput {
@@ -271,6 +272,29 @@ export class TalkingStickCommands {
     return this.service.openRoom(input);
   }
 
+  assertRoomAdmission(roomId: string): PathRoom {
+    return this.service.assertRoomAdmission(roomId);
+  }
+
+  createRoomInvite(
+    identity: DerivedIdentity,
+    input: Omit<Parameters<TalkingStickService["createRoomInvite"]>[0], "invited_by">
+  ) {
+    return this.service.createRoomInvite({ ...input, invited_by: identity.agent_id });
+  }
+
+  publishRoomInviteEvent(roomId: string, inviteId: string): number {
+    return this.service.publishRoomInviteEvent(roomId, inviteId);
+  }
+
+  deleteUnjoinedRoomInvite(roomId: string, inviteId: string): boolean {
+    return this.service.deleteUnjoinedRoomInvite(roomId, inviteId);
+  }
+
+  listRoomInvites(input: Parameters<TalkingStickService["listRoomInvites"]>[0]) {
+    return this.service.listRoomInvites(input);
+  }
+
   retireUnoccupiedRoom(input: { room_id: string }): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);
   }
@@ -325,7 +349,8 @@ export class TalkingStickCommands {
       room_id: input.room_id,
       force_new: input.force_new,
       process_metadata: identity.process_metadata,
-      ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {})
+      ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {}),
+      ...(input.invite_id ? { invite_id: input.invite_id } : {})
     });
   }
 

@@ -37,6 +37,16 @@ tt up --headless --path <dir> --agents claude,codex --json
 
 For visible agents in Herdr or tmux panes instead, use `tt up --path <dir> --agents <list>`. Starting rooms never joins one or changes your membership.
 
+To add one harness to an already open room without re-running `tt up`, use:
+
+```sh
+tt invite <harness> --in <room> [--headless | --pane] [--model M] [--restricted] [--print] [--json]
+```
+
+- Also available as `tt room invite`. Outside a Herdr or tmux pane host it starts a headless worker and says so; `--pane` outside a pane host refuses.
+- Refuses if that harness already has a live member or an active/starting headless worker in the room, or if the room is closed.
+- Passes `--restricted` for standard harness rules on headless workers (anything the harness would ask about is refused, not prompted). Never joins the caller.
+
 ## Status: what is a room doing?
 
 1. `tt room list --all --json`. Match what the user said against each room's `name` or the end of its `canonical_path`; if several match, ask which. A room appears while an agent or console is in it, or while it has open blockers.

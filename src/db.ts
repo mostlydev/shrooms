@@ -725,6 +725,25 @@ const migrations: Migration[] = [
     id: 41,
     name: "operator_stop_version",
     up: "ALTER TABLE managed_room_memberships ADD COLUMN operator_version INTEGER;"
+  },
+  {
+    id: 42,
+    name: "room_invites",
+    up: `CREATE TABLE room_invites (
+      invite_id TEXT PRIMARY KEY,
+      room_id TEXT NOT NULL REFERENCES path_rooms (room_id) ON DELETE CASCADE,
+      harness TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      invited_by TEXT NOT NULL,
+      worker_id TEXT,
+      model TEXT,
+      restricted INTEGER NOT NULL DEFAULT 0,
+      joined_agent_id TEXT,
+      joined_at TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX room_invites_pending ON room_invites (room_id, harness, joined_agent_id);
+    ALTER TABLE room_members ADD COLUMN invited_by TEXT;`
   }
 ];
 
