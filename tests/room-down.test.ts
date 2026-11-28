@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService } from "../src/service.js";
+import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
 import { prepareSupervisorRoot } from "../src/supervisor/root.js";
 import { supervisorPaths } from "../src/supervisor/run.js";
 import { SupervisorStore } from "../src/supervisor/state.js";
@@ -39,6 +40,20 @@ function setup() {
     return JSON.parse(stdout);
   };
   return { root, dataDir, project, room, service, env, cli };
+}
+
+async function startTestProcess() {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 100)"], { stdio: "ignore" });
+  const exit = once(child, "exit");
+  cleanup.push(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exit;
+  });
+  await once(child, "spawn");
+  const pid = child.pid!;
+  const processStart = createSystemProcessInspector({ cacheTtlMs: 0 }).inspect(pid)?.startTime;
+  if (!processStart) throw new Error("Missing start time for the test process.");
+  return { pid, processStart, exit, child };
 }
 
 test("closing preserves an existing lease, wakes the holder, and accepts a report before release", async () => {
@@ -120,16 +135,7 @@ test("compiled CLI reports timeout and an unmatched live generation in an isolat
 
 test.skipIf(process.platform === "win32")("compiled shutdown requests a park and stops the exact test process", async () => {
   const { project, service, cli, room } = setup();
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 100)"], { stdio: "ignore" });
-  const exit = once(child, "exit");
-  cleanup.push(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    await exit;
-  });
-  await once(child, "spawn");
-  const pid = child.pid!;
-  const processStart = createSystemProcessInspector({ cacheTtlMs: 0 }).inspect(pid)?.startTime;
-  expect(processStart).toBeTruthy();
+  const { pid, processStart, exit } = await startTestProcess();
   service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: {
     harness_name: "claude", harness_session_id: "harness:shutdown-process-fixture", harness_pid: pid,
     harness_host_id: os.hostname(), harness_process_started_at: processStart, session_kind: "harness_cli"
@@ -144,6 +150,39 @@ test.skipIf(process.platform === "win32")("compiled shutdown requests a park and
   expect(record.members[0]).toMatchObject({ park_status: "parked", report: { unpushed: ["refs/heads/a", "refs/heads/b"] } });
   expect(await pending).toMatchObject({ phase: "down", members: [{ agent_id: WORKER, stop_status: "stopped" }] });
   expect(await exit).toEqual([null, "SIGTERM"]);
+});
+
+test.skipIf(process.platform === "win32")("a joined supervisor generation appears once and its stop is queued", async () => {
+  const { project, dataDir, service, env, cli, room } = setup();
+  const { pid, processStart, child } = await startTestProcess();
+  const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
+  const store = new SupervisorStore(paths.database);
+  cleanup.push(() => store.close());
+  const workerId = "shutdown-test-joined";
+  const sessionId = "joined-fixture";
+  const token = "fixture-token";
+  const host = os.hostname();
+  const now = new Date().toISOString();
+  store.addWorker({ worker_id: workerId, harness: "claude", cwd: project, env: [],
+    permissions: { harness: "claude", mode: "default" } }, OPERATOR, now);
+  store.recordGeneration({ worker_id: workerId, generation: 1, state: "idle", started_at: now,
+    pid, pgid: pid, process_started_at: processStart, session_id: sessionId, delivery_token_hash: deliveryTokenHash(token) });
+  service.joinPath({ agent_id: WORKER, context_path: project, process_metadata: {
+    harness_name: "claude", harness_session_id: `harness:${sessionId}`, harness_pid: pid,
+    harness_host_id: host, harness_process_started_at: processStart, session_kind: "harness_cli"
+  } });
+  service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "supervisor",
+    address: `${paths.socket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
+
+  const preview = await cli("room", "down", "--print", "--agent", OPERATOR, "--json");
+  expect(preview.unmatched_workers).toEqual([]);
+  const result = await cli("room", "down", "--timeout", "0ms", "--agent", OPERATOR, "--json");
+  expect(result).toMatchObject({ phase: "down", members: [
+    { agent_id: WORKER, park_status: "timed_out", stop_status: "queued" }
+  ] });
+  expect(store.worker(workerId)?.desired).toBe("stopped");
+  expect(child.exitCode).toBeNull();
+  expect(child.signalCode).toBeNull();
 });
 
 test("chat preserves the lifecycle label at narrow widths", () => {

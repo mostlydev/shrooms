@@ -43,7 +43,7 @@ function unmatchedSupervisorTargets(runtime: Runtime, room: PathRoom, agents: st
     if (realDirectory(worker.cwd) !== directory || (!generation || generation.ended_at) && worker.desired !== "running") return [];
     const name = `${worker.worker_id}${generation ? `#${generation.generation}` : ""}`;
     const matched = generation && !generation.ended_at && attached.some(target =>
-      target.managed?.address.endsWith(`#${name}`) &&
+      target.managed?.address.endsWith(`#${worker.worker_id}@${generation.generation}`) &&
       target.member?.harness_pid === generation.pid &&
       target.member?.harness_process_started_at?.trim() === worker.generation_process_started_at?.trim() &&
       target.member?.harness_session_id === `harness:${generation.session_id}`);
