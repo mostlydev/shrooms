@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Try a pull request in a terminal without touching live rooms.
+#
+#   scripts/try-pr <pr-number> [scenario] [--no-chat]
+#
+# Builds the PR's head in its own clone under /tmp, points tt at a throwaway
+# data directory, seeds a mock room, and opens `tt chat` on it. The live
+# database, the live supervisor and every other workspace are left alone.
+#
+# A scenario is a script at scripts/try/<scenario>.sh in the PR's head. It
+# seeds whatever state the test needs and prints what to look for. When the PR
+# adds or changes exactly one scenario, that one is picked automatically.
+set -euo pipefail
+
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+pr="" scenario="" open_chat=1
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage 0 ;;
+    --no-chat) open_chat=0 ;;
+    -*) echo "Unknown option $arg" >&2; usage 2 ;;
+    *) if [ -z "$pr" ]; then pr="$arg"; elif [ -z "$scenario" ]; then scenario="$arg"; else usage 2; fi ;;
+  esac
+done
+case "$pr" in ''|*[!0-9]*) echo "Give a pull request number." >&2; usage 2 ;; esac
+case "$scenario" in */*|.*) echo "A scenario is a plain name." >&2; exit 2 ;; esac
+
+need() { command -v "$1" >/dev/null 2>&1 || { echo "try-pr needs $1 on PATH." >&2; exit 1; }; }
+need git; need node; need npm
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' ||
+  { echo "try-pr needs Node 22 or newer (found $(node --version))." >&2; exit 1; }
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+origin="$(git -C "$repo_root" remote get-url origin)"
+# /tmp, not $TMPDIR: socket paths under the data directory have a short length limit.
+base="/tmp"
+clone="$base/shrooms-try-$pr"
+
+echo "Building pull request #$pr in $clone ..."
+rm -rf "$clone"
+git clone --quiet "$origin" "$clone"
+git -C "$clone" fetch --quiet origin "pull/$pr/head"
+git -C "$clone" checkout --quiet --detach FETCH_HEAD
+head_sha="$(git -C "$clone" rev-parse HEAD)"
+# Install under the node on PATH, so the native SQLite module matches it.
+(cd "$clone" && npm ci --silent --no-audit --no-fund >/dev/null && npm run build --silent >/dev/null)
+
+if [ -z "$scenario" ]; then
+  # Pick the scenario this pull request adds or changes, if there is exactly one.
+  merge_base="$(git -C "$clone" merge-base origin/HEAD HEAD)"
+  changed="$(git -C "$clone" diff --name-only --diff-filter=AM "$merge_base" HEAD -- 'scripts/try/*.sh')"
+  count="$(printf '%s' "$changed" | grep -c . || true)"
+  if [ "$count" -eq 1 ]; then
+    scenario="$(basename "$changed" .sh)"
+  elif [ "$count" -gt 1 ]; then
+    echo "This pull request has several scenarios; name one:" >&2
+    printf '%s\n' "$changed" | sed 's|.*/||; s|\.sh$||; s|^|  |' >&2
+    exit 2
+  fi
+fi
+
+work="$(mktemp -d "$base/shrooms-try-$pr-run.XXXXXX")"
+mkdir -p "$work/data" "$work/supervisor" "$work/bin" "$work/room"
+node_bin="$(command -v node)"
+for name in tt rooms; do
+  printf '#!/bin/sh\nexec "%s" "%s/dist/cli.js" "$@"\n' "$node_bin" "$clone" > "$work/bin/$name"
+  chmod +x "$work/bin/$name"
+done
+git -C "$work/room" init --quiet
+
+# Everything tt stores goes under the throwaway directory. Harness markers are
+# cleared so the person at the keyboard is the operator, not an agent.
+export TALKING_STICK_DATA_DIR="$work/data"
+export TT_SUPERVISOR_STATE_DIR="$work/supervisor"
+export PATH="$work/bin:$PATH"
+unset TT_ROOM TT_HARNESS_AGENT_ID TT_HARNESS_EXPORT CLAUDECODE CODEX_THREAD_ID OPENCODE \
+  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID CMUX_AGENT_LAUNCH_KIND
+export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work"
+
+echo "Pull request #$pr at $head_sha"
+echo "Mock room:  $work/room"
+echo "Data:       $work/data (throwaway; live rooms are untouched)"
+if [ -n "$scenario" ]; then
+  seed="$clone/scripts/try/$scenario.sh"
+  [ -f "$seed" ] || { echo "No scenario $scenario in this pull request (scripts/try/$scenario.sh)." >&2; exit 2; }
+  echo "Scenario:   $scenario"
+  echo
+  (cd "$work/room" && bash "$seed")
+else
+  echo "Scenario:   none (an empty room)"
+fi
+echo
+echo "When you are done: rm -rf '$work' '$clone'"
+
+if [ "$open_chat" -eq 1 ]; then
+  cd "$work/room"
+  exec tt chat
+fi
