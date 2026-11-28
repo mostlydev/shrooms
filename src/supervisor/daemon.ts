@@ -380,7 +380,10 @@ export class Supervisor {
         this.shuttingDown || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
         worker.desired !== "running" || worker.hold_reason || this.reportedState.get(workerId) !== "idle") return;
     const inputId = this.newId();
-    if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at())) return;
+    // A resumed session that is already in the room keeps its one prompt.
+    // One that is not gets that prompt again; an uncertain attempt still does not.
+    const replaceCompleted = !this.hasEnrolled(workerId, handle);
+    if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceCompleted })) return;
     const text = `Use the rooms skill (${resolveBundledSkillPath()}/SKILL.md). ` +
       "Run these as separate commands: `tt join --json`, then `tt instructions show --json`. " +
       "You have no task yet: use `tt standby --json`, or one `tt wait --park --json` if it cannot self-wake. " +
