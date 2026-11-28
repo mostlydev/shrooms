@@ -58,7 +58,7 @@ For visible agents in Herdr or tmux panes instead, use `tt up --path <dir> --age
 
 ## Questions, instructions, and approvals
 
-Use `tt room ask` for anything you send: a question, a follow-up, a task, or an approval. Address a named agent (`--to codex`, or an exact id) when you can; the stick holder usually knows the most. `--to room` wakes only the room's liaison, so one voice answers.
+Use `tt room ask` for anything you send: a question, a follow-up, a task, or an approval. Send tasks, instructions, approvals and anything else the whole room acts on with `--to room`. It wakes only the room's liaison (the pinned member, else a live architect), who answers for the room and coordinates the others inside it. Name an agent (`--to codex`, or an exact id) only when the question is truly for that one agent. Never list every member to reach the room: a direct request bypasses the liaison, so each named agent answers you separately.
 
 Write each message so it stands alone, since recipients have not seen your conversation. A task is a brief the room must be able to work from on its own, even if you were gone:
 
