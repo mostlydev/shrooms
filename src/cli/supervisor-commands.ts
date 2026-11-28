@@ -384,15 +384,15 @@ function previewMembershipGc(dataDir: string, paths: ReturnType<typeof superviso
     if (!rooms.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'managed_room_memberships'").get()) return empty;
     const supervisor = openSqlite(paths.database, { readonly: true, timeout: 1_000 });
     try {
-      const generations = supervisor.prepare<[], GenerationRow & { desired: string; restart_next: number }>(`
-        SELECT g.*, w.desired, w.restart_next FROM generations g JOIN workers w ON w.worker_id = g.worker_id
+      const generations = supervisor.prepare<[], GenerationRow & { desired: string; restart_next: number; desired_version: number }>(`
+        SELECT g.*, w.desired, w.restart_next, w.desired_version FROM generations g JOIN workers w ON w.worker_id = g.worker_id
         WHERE g.ended_at IS NULL ORDER BY g.worker_id`).all();
       const host = os.hostname();
       const liveness = systemProcessLiveness();
       const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
       const targetOf = (generation: typeof generations[number]) => {
         if (generation.desired !== "running" || generation.restart_next) return null;
-        const target = findWorkerGcTarget(rooms, host, paths.socket, generation, new Date());
+        const target = findWorkerGcTarget(rooms, host, paths.socket, generation, new Date(), generation.desired_version);
         return target && liveness(target.pid, target.process_started_at) === "alive" ? target : null;
       };
       // A shared host is listed only when every live generation on it is a target.

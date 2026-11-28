@@ -244,6 +244,7 @@ export class Supervisor {
       else this.probeUnknown.delete(worker.worker_id);
       if (liveness === "alive") {
         this.recoverMembership(worker, handle);
+        this.retractOperatorDeparture(worker, handle);
         if (this.requestMembershipStop(worker, handle) || this.requestJoinTimeout(worker, handle)) {
           await this.stopHandle(worker.worker_id, handle);
           return;
@@ -275,7 +276,9 @@ export class Supervisor {
     try {
       const live = this.store.liveGenerations();
       const census = this.sharedCensus(generation, live);
-      return this.bridge.withGcTarget(this.socketPath, generation, live, this.now(), (target) =>
+      const versionOf = (row: GenerationRow) => row.worker_id === worker.worker_id
+        ? worker.desired_version : census.find(peer => peer.worker_id === row.worker_id && peer.generation === row.generation)?.desired_version;
+      return this.bridge.withGcTarget(this.socketPath, generation, live, this.now(), versionOf, (target) =>
         this.store.requestGenerationStop({ ...target, desired_version: worker.desired_version }, "supervisor", this.at(), target, census));
     } catch (error) {
       this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
@@ -311,6 +314,19 @@ export class Supervisor {
     }, this.at());
   }
 
+  /** A resume of this generation drops the operator marker. A real leave or kick stays. */
+  private retractOperatorDeparture(worker: WorkerRow, handle: WorkerHandle): void {
+    if (worker.desired !== "running" || worker.restart_next || !this.socketPath || !this.bridge?.retractOperatorDeparture) return;
+    const generation = this.store.generation(worker.worker_id, handle.generation);
+    if (!generation?.delivery_token_hash) return;
+    try {
+      this.bridge.retractOperatorDeparture(`${this.socketPath}#${worker.worker_id}@${handle.generation}`,
+        generation.delivery_token_hash, worker.desired_version);
+    } catch (error) {
+      this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
+    }
+  }
+
   /** Operator stop marks the membership departed. A restart leaves it for the next generation. */
   private noteOperatorDeparture(worker: WorkerRow, handle: WorkerHandle): void {
     if (worker.desired !== "stopped" || worker.restart_next || !this.socketPath || !this.bridge?.recordStoppedDeparture) return;
@@ -318,7 +334,7 @@ export class Supervisor {
     if (!generation?.delivery_token_hash) return;
     try {
       this.bridge.recordStoppedDeparture(`${this.socketPath}#${worker.worker_id}@${handle.generation}`,
-        generation.delivery_token_hash, this.at());
+        generation.delivery_token_hash, this.at(), worker.desired_version);
     } catch (error) {
       this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
     }

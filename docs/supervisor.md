@@ -72,9 +72,11 @@ another live generation shares its process. That stop is recorded as
 `join_timeout`, not as a room departure, so `tt supervisor resume` can start
 it again. The decision re-reads the worker after its probe, so a restart or
 resume during the probe is not overwritten. `tt supervisor stop` records a
-departure for the generation it stops. `tt supervisor restart` does not. The
-departure matches that generation's process, so a later generation started
-after the process exits is not a room departure and does not need `--fresh`.
+departure for the desired version it stops. Resuming that same generation
+removes the marker. A real leave or kick is kept, and `tt supervisor restart`
+does not record one. The departure matches that generation's process, so a
+later generation started after the process exits is not a room departure and
+does not need `--fresh`.
 A shared process is stopped only when every live generation on it is itself
 eligible for this cleanup. One generation that is still a member keeps the
 group.

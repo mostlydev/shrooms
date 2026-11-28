@@ -720,6 +720,11 @@ const migrations: Migration[] = [
       body TEXT NOT NULL,
       PRIMARY KEY (snapshot_id, agent_id)
     );`
+  },
+  {
+    id: 41,
+    name: "operator_stop_version",
+    up: "ALTER TABLE managed_room_memberships ADD COLUMN operator_version INTEGER;"
   }
 ];
 

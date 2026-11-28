@@ -33,9 +33,11 @@ export interface RoomBridge {
    * then commit the stop before that lock is released.
    */
   withGcTarget?(socket: string, generation: GenerationRow, peers: GenerationRow[], now: Date,
-    stop: (target: WorkerGcTarget) => boolean): boolean;
+    desiredVersion: (row: GenerationRow) => number | undefined, stop: (target: WorkerGcTarget) => boolean): boolean;
   /** An operator stop marks this generation's memberships departed without a room leave. */
-  recordStoppedDeparture?(address: string, tokenHash: string, at: string): void;
+  recordStoppedDeparture?(address: string, tokenHash: string, at: string, desiredVersion: number): void;
+  /** Drops that marker once the same generation is resumed at a newer desired version. */
+  retractOperatorDeparture?(address: string, tokenHash: string, desiredVersion: number): void;
   forgetGeneration?(address: string, tokenHash: string): void;
   releasedGuards?(socket: string): ManagedGuard[];
   forgetGuard?(guard: ManagedGuard): void;
@@ -104,18 +106,24 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     lostSessions(input) {
       return service.findLostMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` });
     },
-    withGcTarget(socket, generation, peers, now, stop) {
+    withGcTarget(socket, generation, peers, now, desiredVersion, stop) {
       return withImmediateTransaction(service.db, () => {
-        const target = findWorkerGcTarget(service.db, hostId, socket, generation, now);
+        const target = findWorkerGcTarget(service.db, hostId, socket, generation, now, desiredVersion(generation));
         if (!target || sharingGenerations(peers, generation).some(peer =>
-          !findWorkerGcTarget(service.db, hostId, socket, peer, now))) return false;
+          !findWorkerGcTarget(service.db, hostId, socket, peer, now, desiredVersion(peer)))) return false;
         return stop(target);
       });
     },
-    recordStoppedDeparture(address, tokenHash, at) {
-      service.db.prepare(`UPDATE managed_room_memberships SET departure = 'left', departed_at = ?
+    recordStoppedDeparture(address, tokenHash, at, desiredVersion) {
+      service.db.prepare(`UPDATE managed_room_memberships SET departure = 'left', departed_at = ?, operator_version = ?
         WHERE host_id = ? AND address = ? AND token_hash = ? AND departure IS NULL`)
-        .run(at, hostId, address, tokenHash);
+        .run(at, desiredVersion, hostId, address, tokenHash);
+    },
+    retractOperatorDeparture(address, tokenHash, desiredVersion) {
+      service.db.prepare(`UPDATE managed_room_memberships SET departure = NULL, departed_at = NULL, operator_version = NULL
+        WHERE host_id = ? AND address = ? AND token_hash = ? AND departure = 'left'
+          AND operator_version IS NOT NULL AND operator_version != ?`)
+        .run(hostId, address, tokenHash, desiredVersion);
     },
     forgetGeneration(address, tokenHash) {
       service.db.prepare("DELETE FROM managed_room_memberships WHERE host_id = ? AND address = ? AND token_hash = ?")

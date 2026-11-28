@@ -589,6 +589,57 @@ describe("headless membership cleanup", () => {
     expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(false);
   });
 
+  test("resuming the same generation after a failed operator stop keeps it running", async () => {
+    const { service, store, supervisor, roomId, workerJoins, startWorker } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    failStopOnce(handle);
+    const at = new Date().toISOString();
+    store.setDesired("w1", "stopped", OP, at);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(departures(service)).toEqual(["left"]);
+    store.setDesired("w1", "running", OP, at, true);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")).toMatchObject({ desired: "running" });
+    expect(store.latestGeneration("w1")?.generation).toBe(1);
+    expect(departures(service)).toEqual([null]);
+    expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(false);
+  });
+
+  test("a real leave still stops a generation whose operator stop was resumed", async () => {
+    const { service, store, supervisor, roomId, workerJoins, startWorker } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    failStopOnce(handle);
+    const at = new Date().toISOString();
+    store.setDesired("w1", "stopped", OP, at);
+    await supervisor.tick();
+    service.leaveRoom({ room_id: roomId, agent_id: "claude:wk" });
+    store.setDesired("w1", "running", OP, at, true);
+    expect(departures(service)).toEqual(["left"]);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")?.desired).toBe("stopped");
+  });
+
+  test("a kick is kept when the failed operator stop is resumed", async () => {
+    const { service, store, supervisor, roomId, workerJoins, startWorker } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    failStopOnce(handle);
+    const at = new Date().toISOString();
+    store.setDesired("w1", "stopped", OP, at);
+    await supervisor.tick();
+    service.kickMember({ room_id: roomId, agent_id: OP, target_agent_id: "claude:wk", force: true });
+    store.setDesired("w1", "running", OP, at, true);
+    expect(departures(service)).toEqual(["kicked"]);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")?.desired).toBe("stopped");
+  });
+
   test("a restart does not record a departure", async () => {
     const { service, store, supervisor, workerJoins, startWorker } = await setup({ gcClock: true });
     const handle = await startWorker();
