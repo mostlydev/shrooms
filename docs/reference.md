@@ -380,7 +380,9 @@ refreshes anyone's presence.
 
 A visitor can also ask a room's agents a question. `tt room ask <room> --to <agent|room>` takes
 the question as arguments or with `--stdin`. `--to` names agents by id, or by harness name when
-exactly one agent matches; `room` wakes only the liaison. `tt liaison set <agent>` pins that
+exactly one agent matches; `room` wakes only the liaison. Send room-wide tasks, instructions and
+approvals to `room`, and name an agent only for a question that is truly for that agent: a direct
+request bypasses the liaison, so each named agent answers separately. `tt liaison set <agent>` pins that
 member, and `tt liaison clear` returns to the default: a live architect, then the last live stick
 holder, then the lowest-ordinal live agent. A member asking its own room this way keeps its presence unchanged.
 The recipients are fixed when the question is asked and are woken like any directed message.
