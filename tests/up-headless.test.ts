@@ -288,6 +288,68 @@ describe("tt up --headless", () => {
       env: expect.arrayContaining([{ name: "OPENCODE_EXECUTABLE", from: "literal", value: binary }]) });
   });
 
+  test("uses the matching supervisor plist PATH when caller PATH lacks a harness and inherits daemon PATH", async () => {
+    const t = setup({ installed: [] });
+    const daemonBin = path.join(t.root, "daemon-bin");
+    fs.mkdirSync(daemonBin, { recursive: true });
+    for (const name of ["tt", "codex"]) fs.writeFileSync(path.join(daemonBin, name), "#!/bin/sh\n", { mode: 0o755 });
+    const stateRoot = prepareSupervisorRoot(t.dataDir, t.env);
+    t.store();
+    fs.writeFileSync(supervisorPaths(stateRoot.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
+    const plist = launchAgentPath(t.home);
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>${t.dataDir}</string>\n` +
+      `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>${path.dirname(stateRoot.dir)}</string>\n` +
+      `<key>PATH</key>\n    <string>${daemonBin}:/usr/bin:/bin</string>\n`);
+    t.setLoaded(true);
+
+    const preview = await t.up(["--agents", "codex", "--print"], { liveness: () => "alive" });
+    expect(preview).toMatchObject({ status: "preview", workers: [{ agent: "codex", worker: "shrooms-codex", action: "add" }],
+      service: { state: "running" } });
+
+    const started = await t.up(["--agents", "codex"], { liveness: () => "alive" });
+    expect(started).toMatchObject({ status: "started", workers: [{ agent: "codex", worker: "shrooms-codex", action: "added" }],
+      service: { state: "running" } });
+    // Daemon PATH covers both tt and codex, so the worker inherits the daemon's PATH instead of pinning the caller's.
+    expect(t.spec("shrooms-codex").env).toEqual([]);
+  });
+
+  test("pins merged daemon + caller PATH when the harness exists only on the caller PATH", async () => {
+    const t = setup({ installed: ["claude"] });
+    const daemonBin = path.join(t.root, "daemon-bin");
+    fs.mkdirSync(daemonBin, { recursive: true });
+    fs.writeFileSync(path.join(daemonBin, "tt"), "#!/bin/sh\n", { mode: 0o755 });
+    const stateRoot = prepareSupervisorRoot(t.dataDir, t.env);
+    t.store();
+    fs.writeFileSync(supervisorPaths(stateRoot.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
+    const plist = launchAgentPath(t.home);
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>${t.dataDir}</string>\n` +
+      `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>${path.dirname(stateRoot.dir)}</string>\n` +
+      `<key>PATH</key>\n    <string>${daemonBin}:/usr/bin:/bin</string>\n`);
+    t.setLoaded(true);
+
+    const started = await t.up(["--agents", "claude"], { liveness: () => "alive" });
+    expect(started).toMatchObject({ status: "started", workers: [{ agent: "claude", worker: "shrooms-claude", action: "added" }] });
+    expect(t.spec("shrooms-claude").env).toEqual([
+      { name: "PATH", from: "literal", value: `${daemonBin}:/usr/bin:/bin:${t.bin}` }
+    ]);
+  });
+
+  test("ignores plist PATH when the installed user agent serves another data directory", async () => {
+    const t = setup({ installed: [] });
+    const daemonBin = path.join(t.root, "daemon-bin");
+    fs.mkdirSync(daemonBin, { recursive: true });
+    fs.writeFileSync(path.join(daemonBin, "codex"), "#!/bin/sh\n", { mode: 0o755 });
+    const plist = launchAgentPath(t.home);
+    fs.mkdirSync(path.dirname(plist), { recursive: true });
+    fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>/somewhere/else</string>\n` +
+      `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>/somewhere/state</string>\n` +
+      `<key>PATH</key>\n    <string>${daemonBin}</string>\n`);
+
+    await expect(t.up(["--agents", "codex", "--print"])).rejects.toThrow("Cannot start codex (not installed) here.");
+  });
+
   test("Linux prints how to run the supervisor instead of installing one", async () => {
     const t = setup();
     const result = await t.up(["--agents", "claude"], { platform: "linux" });
