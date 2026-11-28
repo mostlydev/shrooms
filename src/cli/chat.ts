@@ -140,7 +140,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "leave",
   "kick",
   "invite",
-  "close", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_moved"
+  "close", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_handoff_saved", "room_moved"
 ];
 
 // Shared across room switches within one `tt chat` process.

@@ -434,6 +434,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "room_down_cancelled",
   "room_down",
   "room_reopened",
+  "room_handoff_saved",
   "room_moved"
 ];
 
@@ -3871,8 +3872,11 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
       if (!this.getMember(roomId, agentId)) throw new ProtocolError("unknown_member", "Join the room before contributing a story.");
-      return new RoomHandoffStore(this.db).add(room.canonical_path, roomId,
-        { agent_id: agentId, created_at: this.now().toISOString(), body }, snapshotId);
+      const now = this.now();
+      const { story, added } = new RoomHandoffStore(this.db).add(room.canonical_path, roomId,
+        { agent_id: agentId, created_at: now.toISOString(), body }, snapshotId);
+      if (added) this.roomLifecycleEvent(room, agentId, "room_handoff_saved", now);
+      return story;
     });
   }
 
@@ -4172,8 +4176,9 @@ export class TalkingStickService {
       const destination = this.requireRoom(move.destination_room_id);
       const now = this.now();
       this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`);
+      const emptyRoster = move.plan.panes.length === 0 && move.plan.workers.length === 0 ? " · no agents to relaunch" : "";
       this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
-        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook`);
+        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });

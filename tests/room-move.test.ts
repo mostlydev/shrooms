@@ -55,7 +55,11 @@ test("moves a room, exposes the pinned logbook in chat, and records the transiti
   const { source, destination, room, service, cli } = setup();
   service.joinPath({ context_path: source, agent_id: "human:operator" });
   const logbook = service.startRoomHandoff(room.room_id, "human:operator");
-  service.addRoomHandoffStory(room.room_id, "human:operator", "Handoff story from the source room.", logbook.snapshot_id);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    service.addRoomHandoffStory(room.room_id, "human:operator", "Handoff story from the source room.", logbook.snapshot_id);
+  }
+  expect(service.getRoomEvents({ room_id: room.room_id, include_all: true })
+    .filter(event => event.event_type === "room_handoff_saved")).toHaveLength(1);
   service.registerOverseer({ alias: "fixture-overseer", agent_id: "codex:fixture-overseer", endpoint: {
     transport: "codex_queue", address: "fixture-overseer", secret: null, harness_session_id: "harness:fixture-overseer",
     host_id: os.hostname(), pid: process.pid, process_started_at: getCurrentProcessStartedAt()
@@ -90,6 +94,7 @@ test("moves a room, exposes the pinned logbook in chat, and records the transiti
     context_path: destination, input, output, terminal: false, color: false, history: 20, show_turn_events: false, poll_ms: 5 });
   try {
     await expect.poll(() => transcript).toContain("/handoff for the inherited logbook");
+    expect(transcript).toContain("no agents to relaunch");
     input.write("/handoff\n");
     await expect.poll(() => transcript).toContain("Handoff story from the source room.");
     expect(transcript).toContain("Room logbook · source");

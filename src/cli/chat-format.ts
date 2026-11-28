@@ -382,6 +382,8 @@ function describeSystemEvent(
       return "Room shutdown cancelled";
     case "room_reopened":
       return "Room reopened";
+    case "room_handoff_saved":
+      return `${sanitizeChatText(name(event.from_agent_id))} saved a handoff story · /handoff`;
     case "room_moved":
       return `${sanitizeChatText(event.payload?.body ?? "Room moved")} · /rooms`;
     case "session_superseded":

@@ -154,7 +154,7 @@ export class RoomHandoffStore {
     return { ...source, snapshot_id: snapshotId };
   }
 
-  add(directory: string, roomId: string, story: RoomHandoffStory, snapshotId?: string): RoomHandoffStory {
+  add(directory: string, roomId: string, story: RoomHandoffStory, snapshotId?: string): { story: RoomHandoffStory; added: boolean } {
     const snapshot = this.lookup(directory, snapshotId, roomId);
     if (!snapshot || snapshot.source_room_id !== roomId) {
       throw new ProtocolError("invalid_input", "Start a room handoff here before contributing a story.");
@@ -163,11 +163,11 @@ export class RoomHandoffStore {
       "SELECT agent_id, created_at, body FROM room_handoff_stories WHERE snapshot_id = ? AND agent_id = ?")
       .get(snapshot.snapshot_id, story.agent_id);
     if (prior) {
-      if (prior.body === story.body) return prior;
+      if (prior.body === story.body) return { story: prior, added: false };
       throw new ProtocolError("invalid_input", "This member already contributed to the snapshot. Start another handoff for a new story.");
     }
     this.saveStory(snapshot.snapshot_id, story);
-    return story;
+    return { story, added: true };
   }
 
   private saveStory(snapshotId: string, story: RoomHandoffStory): void {

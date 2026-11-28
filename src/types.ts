@@ -159,6 +159,7 @@ export type EventType =
   | "room_down_cancelled"
   | "room_down"
   | "room_reopened"
+  | "room_handoff_saved"
   | "room_moved"
   | "blocker_added"
   | "blocker_withdrawn"
