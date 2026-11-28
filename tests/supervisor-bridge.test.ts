@@ -977,6 +977,55 @@ describe("boot queue", () => {
     expect(supervisor.handle("w3")).toBeUndefined();
   });
 
+  test("a late tick starts one overdue worker and leaves the next a stagger behind", async () => {
+    const { store, supervisor, project, advance } = await setup();
+    for (const id of ["w2", "w3", "w4"]) store.addWorker(specFor(project, id), OP, "t");
+    await supervisor.tick();
+    expect(["w1", "w2"].every(id => supervisor.handle(id)?.generation === 1)).toBe(true);
+    advance(9_000);
+    await supervisor.tick();
+    expect(supervisor.handle("w3")?.generation).toBe(1);
+    expect(supervisor.handle("w4")).toBeUndefined();
+    const startedAt = Date.parse("2026-10-26T09:00:00.000Z");
+    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + 9_000 + BOOT_STAGGER_MS).toISOString());
+  });
+
+  test("a start already in flight counts once toward the boot cap", async () => {
+    const { store, supervisor, adapter, project } = await setup();
+    let release = () => {};
+    adapter.holdStart = new Promise<void>(resolve => { release = resolve; });
+    const first = supervisor.tick();
+    await until(() => store.latestGeneration("w1")?.state === "starting");
+    store.addWorker(specFor(project, "w2"), OP, "t");
+    const second = supervisor.tick();
+    await until(() => store.latestGeneration("w2")?.state === "starting");
+    release();
+    await first;
+    await second;
+    expect(supervisor.handle("w1")?.generation).toBe(1);
+    expect(supervisor.handle("w2")?.generation).toBe(1);
+    expect(store.worker("w2")?.next_start_at).toBeNull();
+  });
+
+  test("a missing folder does not stop a worker sharing a process group with a live checkout", async () => {
+    const { store, supervisor, adapter, project } = await setup();
+    const other = path.join(path.dirname(project), "other");
+    fs.mkdirSync(other);
+    store.addWorker(specFor(other, "w2"), OP, "t");
+    await supervisor.tick();
+    const first = adapter.handles.find(handle => handle.spec.worker_id === "w1")!;
+    const second = adapter.handles.find(handle => handle.spec.worker_id === "w2")!;
+    store.db.prepare("UPDATE generations SET pgid = 42 WHERE ended_at IS NULL").run();
+    fs.rmSync(project, { recursive: true });
+    await supervisor.tick();
+    expect(first.stopped).toBe(false);
+    expect(second.stopped).toBe(false);
+    expect(supervisor.handle("w1")).toBe(first);
+    expect(supervisor.handle("w2")).toBe(second);
+    expect(store.worker("w1")).toMatchObject({ desired: "running", hold_reason: "folder_missing" });
+    expect(store.worker("w2")).toMatchObject({ desired: "running", hold_reason: null });
+  });
+
   test("a running worker whose folder disappears is held without a crash and starts again when it returns", async () => {
     const { store, supervisor, adapter, project } = await setup();
     await supervisor.tick();
