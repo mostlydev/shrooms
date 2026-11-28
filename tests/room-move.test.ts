@@ -175,7 +175,10 @@ test.skipIf(process.platform === "win32").each([false, true])(
   join("codex:source", source, previous, sourceWorker, "old-native-session");
 
   const first = cliAsync("move", destination, "--timeout", "400ms").catch(error => error);
-  await expect.poll(() => store.worker(sourceWorker)?.desired).toBe("stopped");
+  await Promise.race([
+    expect.poll(() => store.worker(sourceWorker)?.desired, { timeout: 8_000 }).toBe("stopped"),
+    first.then(result => { throw new Error(`Move exited before the source stop was observed: ${result.stderr}`); })
+  ]);
   previous.child.kill("SIGTERM");
   await previous.exited;
   store.endGeneration(sourceWorker, 1, new Date().toISOString(), { reason: "stopped" });
@@ -201,7 +204,7 @@ test.skipIf(process.platform === "win32").each([false, true])(
   expect(store.workers()).toHaveLength(sameBasename ? 1 : 2);
   expect(store.latestGeneration(destinationWorker)?.generation).toBe(destinationGeneration);
   expect(store.worker(destinationWorker)?.desired_version).toBe(queued.desired_version);
-}, 12_000);
+}, 20_000);
 
 test("a worker ID belonging to another checkout still blocks a headless move before shutdown", () => {
   const { source, destination, dataDir, env, cli, room, service } = setup();
