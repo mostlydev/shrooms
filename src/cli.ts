@@ -61,10 +61,11 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     throw new Error(`Unknown command: ${parsed.name}. Run ${invokedCommandName()} --help for the commands.`);
   }
 
-  const shutdownPreview = hasOption(parsed, "print") &&
-    (command.name === "down" || (command.name === "room" && parsed.positionals[0] === "down"));
+  const lifecyclePreview = hasOption(parsed, "print") &&
+    (["down", "move"].includes(command.name) ||
+      (command.name === "room" && ["down", "move"].includes(parsed.positionals[0])));
   if (await runStartupUpdate(parsed)) return;
-  if (!shutdownPreview) await runStartupMaintenance(parsed, import.meta.url);
+  if (!lifecyclePreview) await runStartupMaintenance(parsed, import.meta.url);
 
   if (!command.needsRuntime) {
     await command.handler({ parsed, cliEntryUrl: import.meta.url });
@@ -75,7 +76,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   try {
     await command.handler({ parsed, runtime, cliEntryUrl: import.meta.url });
     // After the command's own output, so a notice never mixes into it.
-    if (!shutdownPreview && profileNoticeAllowed({ json: shouldUseJson(parsed), stdoutTTY: Boolean(process.stdout.isTTY),
+    if (!lifecyclePreview && profileNoticeAllowed({ json: shouldUseJson(parsed), stdoutTTY: Boolean(process.stdout.isTTY),
       stderrTTY: Boolean(process.stderr.isTTY), internal: command.internal, command: command.name,
       insideHarness: () => runningInsideHarness() })) {
       try {
@@ -83,7 +84,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
       } catch { /* A notice must never fail the command it follows. */ }
     }
   } finally {
-    try { if (!shutdownPreview) await runtime.commands.flushWakes(); } finally { runtime.close(); }
+    try { if (!lifecyclePreview) await runtime.commands.flushWakes(); } finally { runtime.close(); }
   }
 }
 

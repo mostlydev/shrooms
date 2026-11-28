@@ -98,6 +98,7 @@ export interface PathRoom {
   state: RoomState;
   updated_at: string;
   lifecycle?: RoomDownPhase;
+  move?: "moving" | "moved" | "destination";
 }
 
 export interface RoomMember {
@@ -158,6 +159,7 @@ export type EventType =
   | "room_down_cancelled"
   | "room_down"
   | "room_reopened"
+  | "room_moved"
   | "blocker_added"
   | "blocker_withdrawn"
   | "goal_added"

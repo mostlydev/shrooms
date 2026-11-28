@@ -1,0 +1,192 @@
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, expect, test } from "vitest";
+import { TalkingStickService } from "../src/service.js";
+import { acquireOwnerLock } from "../src/supervisor/daemon.js";
+import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
+import { prepareSupervisorRoot } from "../src/supervisor/root.js";
+import { supervisorPaths, systemProcessLiveness } from "../src/supervisor/run.js";
+import { SupervisorStore } from "../src/supervisor/state.js";
+import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
+import { writeLaunchRecord } from "../src/launch-record.js";
+import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
+
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+
+function setup() {
+  const root = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-move-"));
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "source");
+  const destination = path.join(root, "destination");
+  const dataDir = path.join(root, "data");
+  const env = { ...process.env, TALKING_STICK_DATA_DIR: dataDir,
+    TT_SUPERVISOR_STATE_DIR: path.join(root, "supervisor"),
+    TALKING_STICK_DISABLE_SKILL_SYNC: "1", TT_NO_AUTO_UPDATE: "1" };
+  for (const key of ["TT_ROOM", "TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_HARNESS_AGENT_ID", "CODEX_THREAD_ID", "CODEX_MANAGED_BY_NPM", "TMUX", "TMUX_PANE", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"]) {
+    delete (env as NodeJS.ProcessEnv)[key];
+  }
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, stdio: "ignore" });
+  git("init", "-q", source);
+  git("-C", source, "-c", "user.name=Move fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "Base");
+  git("clone", "-q", source, destination);
+  const service = new TalkingStickService({ dataDir });
+  cleanup.push(() => service.close());
+  const room = service.openRoom({ context_path: source });
+  const argumentsFor = (args: string[]) => [path.join(process.cwd(), "dist/cli.js"),
+    ...args, "--agent", "human:operator", "--json"];
+  const cli = (...args: string[]) => spawnSync(process.execPath, argumentsFor(args), { cwd: source, env, encoding: "utf8" });
+  const cliAsync = (...args: string[]) => promisify(execFile)(process.execPath, argumentsFor(args), { cwd: source, env });
+  return { source: fs.realpathSync(source), destination: fs.realpathSync(destination), room, service, cli, cliAsync, dataDir, env };
+}
+
+test("moves a room with a pinned logbook and records the transition once", () => {
+  const { source, destination, room, service, cli } = setup();
+  const logbook = service.startRoomHandoff(room.room_id, "human:operator");
+  service.registerOverseer({ alias: "fixture-overseer", agent_id: "codex:fixture-overseer", endpoint: {
+    transport: "codex_queue", address: "fixture-overseer", secret: null, harness_session_id: "harness:fixture-overseer",
+    host_id: os.hostname(), pid: process.pid, process_started_at: getCurrentProcessStartedAt()
+  } });
+  service.setRoomOverseer({ room_id: room.room_id, agent_id: "human:operator", alias: "fixture-overseer" });
+  const preview = cli("move", destination, "--print");
+  expect(preview.status, preview.stderr).toBe(0);
+  expect(JSON.parse(preview.stdout)).toMatchObject({ status: "preview", source, destination });
+  expect(service.getRoomMove(room.room_id)).toBeNull();
+  expect(fs.existsSync(path.join(destination, ROOM_DECLARATION_FILE))).toBe(false);
+
+  const moved = cli("move", destination, "--timeout", "0ms");
+  expect(moved.status, moved.stderr).toBe(0);
+  const result = JSON.parse(moved.stdout);
+  expect(result).toMatchObject({ status: "moved", source, destination, handoff: logbook.snapshot_id });
+  expect(fs.readFileSync(path.join(destination, ROOM_DECLARATION_FILE), "utf8"))
+    .toBe(fs.readFileSync(path.join(source, ROOM_DECLARATION_FILE), "utf8"));
+  expect(service.getRoomDown(room.room_id)?.phase).toBe("down");
+  const joined = service.joinPath({ context_path: destination, agent_id: "claude:new" });
+  expect(joined.room_id).toBe(result.room_id);
+  expect(joined.room_handoff).toMatchObject({ snapshot_id: logbook.snapshot_id, inherited: true });
+  expect(service.showRoomHandoff(result.room_id)?.snapshot_id).toBe(logbook.snapshot_id);
+  expect(service.getRoomOverseer(result.room_id)?.alias).toBe("fixture-overseer");
+  expect(service.getRoomOverseer(room.room_id)?.alias).toBe("fixture-overseer");
+
+  const repeat = cli("room", "move", destination, "--timeout", "0ms");
+  expect(repeat.status, repeat.stderr).toBe(0);
+  expect(JSON.parse(repeat.stdout).room_id).toBe(result.room_id);
+  for (const id of [room.room_id, result.room_id]) {
+    expect(service.getRoomEvents({ room_id: id, include_all: true }).filter(event => event.event_type === "room_moved")).toHaveLength(1);
+  }
+});
+
+test("refuses a mismatched destination declaration before putting the source down", () => {
+  const { destination, room, service, cli } = setup();
+  service.startRoomHandoff(room.room_id, "human:operator");
+  const file = path.join(destination, ROOM_DECLARATION_FILE);
+  fs.mkdirSync(path.dirname(file));
+  const content = 'id = "682636d6-a073-4ccc-a3fd-f1d47dffd39a"\n';
+  fs.writeFileSync(file, content);
+  const result = cli("move", destination, "--timeout", "0ms");
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("different room ID");
+  expect(service.getRoomDown(room.room_id)).toBeNull();
+  expect(service.getRoomMove(room.room_id)).toBeNull();
+  expect(fs.readFileSync(file, "utf8")).toBe(content);
+});
+
+test("a pane roster without a pane host leaves the source active", () => {
+  const { destination, room, source, service, cli, dataDir } = setup();
+  service.joinPath({ context_path: source, agent_id: "claude:pane-fixture", process_metadata: {
+    harness_name: "claude", harness_session_id: "harness:pane-fixture"
+  } });
+  writeLaunchRecord(dataDir, { canonical_path: source, chat_pane_id: null, updated_at: new Date().toISOString(),
+    agents: { claude: { herdr_name: "fixture", pane_id: "%123", state: "confirmed",
+      member_id: "claude:pane-fixture", updated_at: new Date().toISOString() } } });
+  const result = cli("move", destination, "--timeout", "0ms");
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("Herdr or tmux pane");
+  expect(service.getRoomDown(room.room_id)).toBeNull();
+  expect(service.getRoomMove(room.room_id)).toBeNull();
+});
+
+test("a second checkout cannot shadow a live room's logbook", () => {
+  const { source, destination, room, service } = setup();
+  service.joinPath({ context_path: source, agent_id: "claude:live" });
+  const original = service.startRoomHandoff(room.room_id, "human:operator");
+  const file = path.join(destination, ROOM_DECLARATION_FILE);
+  fs.mkdirSync(path.dirname(file));
+  fs.copyFileSync(path.join(source, ROOM_DECLARATION_FILE), file);
+  const clone = service.joinPath({ context_path: destination, agent_id: "codex:clone" });
+  expect(() => service.startRoomHandoff(clone.room_id, "human:operator")).toThrow("already owns this logbook");
+  expect(service.showRoomHandoff(room.room_id)?.snapshot_id).toBe(original.snapshot_id);
+});
+
+
+async function startFixtureProcess() {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 100)"], { stdio: "ignore" });
+  const exited = once(child, "exit");
+  cleanup.push(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  });
+  await once(child, "spawn");
+  const pid = child.pid!;
+  const started = createSystemProcessInspector({ cacheTtlMs: 0 }).inspect(pid)?.startTime;
+  if (!started) throw new Error("Missing fixture process start time.");
+  return { child, exited, pid, started };
+}
+
+test.skipIf(process.platform === "win32")("resumes a one-time headless move and verifies the destination joined", async () => {
+  const { source, destination, room, service, cliAsync, dataDir, env } = setup();
+  const state = prepareSupervisorRoot(dataDir, env);
+  const paths = supervisorPaths(state.dir);
+  const unlock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness());
+  cleanup.push(unlock);
+  const store = new SupervisorStore(paths.database);
+  cleanup.push(() => store.close());
+  const previous = await startFixtureProcess();
+  const next = await startFixtureProcess();
+  const operator = "human:operator";
+  const now = new Date().toISOString();
+  store.addWorker({ worker_id: "source-codex", harness: "codex", cwd: source, model: "fixture-model",
+    permissions: { harness: "codex", sandbox: "read-only", approval: "never" },
+    resume_session_id: "old-native-session", env: [{ name: "PATH", from: "inherit" }] }, operator, now);
+  const join = (id: string, directory: string, process: Awaited<ReturnType<typeof startFixtureProcess>>, worker: string, session: string) => {
+    const secret = "fixture-token";
+    store.recordGeneration({ worker_id: worker, generation: 1, pgid: process.pid,
+      pid: process.pid, process_started_at: process.started, session_id: session,
+      started_at: now, state: "idle", delivery_token_hash: deliveryTokenHash(secret) });
+    const member = service.joinPath({ context_path: directory, agent_id: id, process_metadata: {
+      harness_name: "codex", harness_host_id: os.hostname(), harness_pid: process.pid,
+      harness_process_started_at: process.started, harness_session_id: `harness:${session}`, session_kind: "harness_cli"
+    } });
+    service.registerNativeWakeEndpoint({ room_id: member.room_id, agent_id: id, transport: "supervisor",
+      address: `${paths.socket}#${worker}@1`, secret, host_id: os.hostname(),
+      harness_session_id: `harness:${session}` });
+  };
+  join("codex:source", source, previous, "source-codex", "old-native-session");
+
+  const first = cliAsync("move", destination, "--timeout", "400ms").catch(error => error);
+  await expect.poll(() => store.worker("source-codex")?.desired).toBe("stopped");
+  previous.child.kill("SIGTERM");
+  await previous.exited;
+  store.endGeneration("source-codex", 1, new Date().toISOString(), { reason: "stopped" });
+  const incomplete = await first;
+  expect(incomplete.stderr).toContain("Destination workers have not joined");
+  const saved = service.getRoomMove(room.room_id);
+  expect(saved?.destination_room_id).toBeTruthy();
+  expect(saved?.completed_at).toBeNull();
+  expect(JSON.parse(store.worker("destination-codex")!.spec_json)).toEqual({
+    worker_id: "destination-codex", harness: "codex", cwd: destination, model: "fixture-model",
+    permissions: { harness: "codex", sandbox: "read-only", approval: "never" }, env: [{ name: "PATH", from: "inherit" }]
+  });
+
+  join("codex:destination", destination, next, "destination-codex", "fresh-native-session");
+  const complete = await cliAsync("move", destination, "--timeout", "400ms");
+  expect(JSON.parse(complete.stdout)).toMatchObject({ status: "moved", room_id: saved?.destination_room_id,
+    roster: { panes: [], headless: [{ harness: "codex", worker: "destination-codex" }] } });
+  expect(store.workers()).toHaveLength(2);
+  expect(store.latestGeneration("destination-codex")?.generation).toBe(1);
+}, 12_000);

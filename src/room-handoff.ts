@@ -97,18 +97,20 @@ export function enableRoomHandoff(directory: string): RoomHandoffDeclarationChan
 export class RoomHandoffStore {
   constructor(private readonly db: SqliteDatabase) {}
 
-  private lookup(directory: string, snapshotId?: string): SnapshotRow | undefined {
+  private lookup(directory: string, snapshotId?: string, roomId?: string): SnapshotRow | undefined {
     const identity = declarationIdentity(directory);
     if (!identity) return undefined;
-    return this.db.prepare<[string, string, string | null, string | null], SnapshotRow>(`
+    return this.db.prepare<[string, string, string | null, string | null, string | null, string | null], SnapshotRow>(`
       SELECT * FROM room_handoff_snapshots
       WHERE declaration_id = ? AND room_scope = ? AND (? IS NULL OR snapshot_id = ?)
-      ORDER BY rowid DESC LIMIT 1`)
-      .get(identity.id, identity.scope, snapshotId ?? null, snapshotId ?? null);
+      ORDER BY CASE WHEN source_room_id = ? THEN 0
+        WHEN snapshot_id = (SELECT snapshot_id FROM room_moves WHERE destination_room_id = ?) THEN 1
+        ELSE 2 END, rowid DESC LIMIT 1`)
+      .get(identity.id, identity.scope, snapshotId ?? null, snapshotId ?? null, roomId ?? null, roomId ?? null);
   }
 
   pointer(directory: string, roomId: string): RoomHandoffPointer | null {
-    const snapshot = this.lookup(directory);
+    const snapshot = this.lookup(directory, undefined, roomId);
     if (!snapshot) return null;
     const stories = this.stories(snapshot.snapshot_id);
     const authors = new Set(stories.map(story => story.agent_id));
@@ -118,8 +120,8 @@ export class RoomHandoffStore {
       inherited: snapshot.source_room_id !== roomId };
   }
 
-  show(directory: string, snapshotId?: string): RoomHandoffLogbook | null {
-    const snapshot = this.lookup(directory, snapshotId);
+  show(directory: string, snapshotId?: string, roomId?: string): RoomHandoffLogbook | null {
+    const snapshot = this.lookup(directory, snapshotId, roomId);
     if (!snapshot) return null;
     const { snapshot_id, source_path, created_at, context, requested_json } = snapshot;
     return { snapshot_id, source_path, created_at, context, requested: JSON.parse(requested_json) as string[],
@@ -134,6 +136,14 @@ export class RoomHandoffStore {
   insert(directory: string, roomId: string, source: Omit<RoomHandoffLogbook, "snapshot_id">): RoomHandoffLogbook {
     const identity = declarationIdentity(directory);
     if (!identity) throw new ProtocolError("invalid_input", "Enable a shrooms declaration for this room first.");
+    const liveSource = this.db.prepare<[string, string, string], { canonical_path: string }>(`
+      SELECT r.canonical_path FROM room_handoff_snapshots s JOIN path_rooms r ON r.room_id = s.source_room_id
+      WHERE s.declaration_id = ? AND s.room_scope = ? AND s.source_room_id != ? AND r.state != 'closed'
+        AND EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = r.room_id AND m.session_kind != 'human_chat')
+      LIMIT 1`).get(identity.id, identity.scope, roomId);
+    if (liveSource) {
+      throw new ProtocolError("target_active", `The live room at ${liveSource.canonical_path} already owns this logbook. Move that room or use a separate declaration ID.`);
+    }
     const snapshotId = randomUUID();
     this.db.prepare(`INSERT INTO room_handoff_snapshots
       (snapshot_id, declaration_id, room_scope, source_room_id, source_path, created_at, context, requested_json)
@@ -145,7 +155,7 @@ export class RoomHandoffStore {
   }
 
   add(directory: string, roomId: string, story: RoomHandoffStory, snapshotId?: string): RoomHandoffStory {
-    const snapshot = this.lookup(directory, snapshotId);
+    const snapshot = this.lookup(directory, snapshotId, roomId);
     if (!snapshot || snapshot.source_room_id !== roomId) {
       throw new ProtocolError("invalid_input", "Start a room handoff here before contributing a story.");
     }

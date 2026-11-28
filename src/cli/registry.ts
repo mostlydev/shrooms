@@ -1,3 +1,4 @@
+import { ROOM_MOVE_USAGE } from "./room-move.js";
 import { handlePark, PARK_USAGE, ROOM_DOWN_USAGE } from "./room-down.js";
 import { ROOM_HANDOFF_USAGE, handleRoomHandoffCommand } from "./room-handoff-commands.js";
 import { runOpencodeHookCommand } from "./opencode-hook.js";
@@ -68,7 +69,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "invite", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -271,6 +272,17 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     description: "Ask members to park, then shut down a room. Also available as tt room down.",
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), {
       ...parsed, positionals: ["down", ...parsed.positionals]
+    })
+  },
+  {
+    name: "move",
+    needsRuntime: true,
+    startupMaintenance: true,
+    internal: false,
+    usage: ROOM_MOVE_USAGE,
+    description: "Move the current room to another checkout. Also available as tt room move.",
+    handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), {
+      ...parsed, positionals: ["move", ...parsed.positionals]
     })
   },
   {

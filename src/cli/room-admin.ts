@@ -1,3 +1,4 @@
+import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -30,6 +31,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
     case "create": return createRoom(runtime, parsed, target);
     case "ensure": return ensureRoom(runtime, parsed, target);
     case "list": return hasOption(parsed, "all") ? listHostRooms(runtime, parsed) : listRooms(runtime, parsed, target);
+    case "move": return handleRoomMove(runtime, parsed, target, () => briefTarget(runtime, parsed, undefined, true));
     case "down": return handleRoomDown(runtime, parsed, () => briefTarget(runtime, parsed, target, hasOption(parsed, "print")));
     case "brief": return briefRoom(runtime, parsed, target);
     case "adopt": return adoptRoom(runtime, parsed, target);
@@ -41,7 +43,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
         () => briefTarget(runtime, parsed, undefined)
       );
     default:
-      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}`);
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\n${ROOM_MOVE_USAGE}`);
   }
 }
 
@@ -511,6 +513,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
   const hasOlder = oldest !== undefined && runtime.commands.getRecentRoomEvents({ room_id: room.room_id, limit: 1,
     event_types: eventTypes, before_event_seq: oldest }).length > 0;
   const goals = runtime.commands.listGoals({ room_id: room.room_id, limit: BRIEF_GOALS + 1 });
+  const move = runtime.commands.getRoomMove(room.room_id);
   const brief = {
     name: roomShortName(room),
     room_id: room.room_id,
@@ -533,6 +536,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
     last_handoff: activity.last_handoff,
     room_handoff: runtime.commands.roomHandoffPointer(room.room_id),
     shutdown: runtime.commands.getRoomDown(room.room_id),
+    move: move && { destination: move.destination_path, completed_at: move.completed_at },
     notes: notes.notes.map((note) => ({
       note_id: note.note_id, author_agent_id: note.author_agent_id, created_at: note.created_at,
       body: clip(note.body, BRIEF_BODY_CHARS).text
@@ -558,6 +562,7 @@ function formatBrief(brief: {
   last_handoff: RoomActivity["last_handoff"];
   room_handoff: ReturnType<Runtime["commands"]["roomHandoffPointer"]>;
   shutdown: ReturnType<Runtime["commands"]["getRoomDown"]>;
+  move: { destination: string; completed_at: string | null } | null;
   notes: { author_agent_id: string; body: string }[]; notes_total: number;
   overseer: RoomOverseerSummary | null;
   goals: RoomGoal[];
@@ -576,6 +581,7 @@ function formatBrief(brief: {
   lines.push(...formatLostMembers(brief.lost_members));
   if (brief.overseer) lines.push(formatOverseer(brief.overseer));
   if (brief.shutdown && brief.shutdown.phase !== "cancelled") lines.push(...formatRoomDown(brief.shutdown));
+  if (brief.move) lines.push(`${brief.move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(brief.move.destination)}`);
   if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);
   if (brief.goals.length) lines.push("", "Open goals", ...brief.goals.map(goal =>
     `  ${goal.goal_id} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));
