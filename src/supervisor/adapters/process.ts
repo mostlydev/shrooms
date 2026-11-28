@@ -53,6 +53,14 @@ export interface ManagedProcess extends SpawnedProcess {
   alive(): boolean;
 }
 
+/**
+ * The longest single line of harness output a worker may send. Harness
+ * protocols put a whole tool result in one line, so reading one large source
+ * file produces a line of several hundred kilobytes. The limit only bounds
+ * memory against a harness that never ends a line.
+ */
+export const MAX_PROTOCOL_LINE_BYTES = 32 * 1024 * 1024;
+
 export interface ManagedProcessOptions {
   command: string;
   args: string[];
@@ -84,7 +92,7 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
     options.onOverflow();
     void stop(100).catch(() => {});
   };
-  readBoundedLines(child, options.maxLineBytes ?? 256 * 1024, options.onLine, overflow);
+  readBoundedLines(child, options.maxLineBytes ?? MAX_PROTOCOL_LINE_BYTES, options.onLine, overflow);
   const abort = () => { void stop(100).catch(() => {}); };
   options.signal?.addEventListener("abort", abort, { once: true });
   child.once("exit", (code, signal) => {
@@ -158,21 +166,26 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
 function readBoundedLines(child: ChildProcessWithoutNullStreams, maxBytes: number,
   onLine: (line: string) => void, onOverflow: () => void): void {
   let buffered = "";
+  // Where the search for the next newline resumes, so a long line is scanned once, not once per chunk.
+  let scanned = 0;
   let failed = false;
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
     if (failed) return;
     buffered += chunk;
     let end: number;
-    while ((end = buffered.indexOf("\n")) !== -1) {
+    while ((end = buffered.indexOf("\n", scanned)) !== -1) {
       const line = buffered.slice(0, end);
       buffered = buffered.slice(end + 1);
-      if (Buffer.byteLength(line) > maxBytes) { failed = true; onOverflow(); return; }
+      scanned = 0;
+      if (Buffer.byteLength(line) > maxBytes) { failed = true; buffered = ""; onOverflow(); return; }
       if (line.trim()) {
         try { onLine(line); } catch { failed = true; onOverflow(); return; }
       }
     }
-    if (Buffer.byteLength(buffered) > maxBytes) { failed = true; buffered = ""; onOverflow(); }
+    scanned = buffered.length;
+    // A string is never longer than its UTF-8 bytes, so this cheap check cannot refuse a line within the limit.
+    if (buffered.length > maxBytes) { failed = true; buffered = ""; onOverflow(); }
   });
   child.stdout.on("end", () => { if (!failed && buffered.trim()) { failed = true; onOverflow(); } });
 }

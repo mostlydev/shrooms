@@ -174,6 +174,8 @@ An adapter speaks one harness's headless protocol. The interface is `src/supervi
 - `stop(grace)`: stdin EOF, then the process group, then SIGKILL.
 - Adapters drain the child's output continuously and bound their queues. An overflow of protocol
   events is reported as `overflow`, and the supervisor holds the worker. Events are never dropped.
+  One line of harness output may be up to 32 MiB, because a harness sends a whole tool result,
+  such as a large file it read, as a single line. A longer line is an `overflow`.
 
 ### Permissions and environment
 
