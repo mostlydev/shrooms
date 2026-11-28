@@ -684,7 +684,7 @@ export class TalkingStickService {
     const room = this.requireRoom(roomId);
     const phase = this.roomDown.phase(roomId);
     if (phase === "down") {
-      throw new ProtocolError("room_down", "The room is down. Run tt up or open it in tt chat.", { room_id: roomId });
+      throw new ProtocolError("room_down", "The room is down. Run rooms up to bring it back.", { room_id: roomId });
     }
     if (phase) {
       throw new ProtocolError("room_closing", "The room is closing.", { room_id: roomId });
@@ -840,9 +840,7 @@ export class TalkingStickService {
       );
       const joinMetadata = normalizeProcessMetadata(input.process_metadata);
       const phase = this.roomDown.phase(roomSelection.room.room_id);
-      if (joinMetadata.session_kind === HUMAN_CHAT_SESSION_KIND) {
-        if (input.activate_down && phase === "down") this.activateRoomLocked(roomSelection.room, input.agent_id);
-      } else if (phase) {
+      if (phase && joinMetadata.session_kind !== HUMAN_CHAT_SESSION_KIND) {
         // tt wait refreshes an existing membership through joinPath. During
         // closing it must still be able to receive its directed park request.
         const sameMember = existingMember && (["harness_session_id", "harness_host_id",

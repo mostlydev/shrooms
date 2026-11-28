@@ -84,7 +84,7 @@ test("closing preserves an existing lease, wakes the holder, and accepts a repor
   expect(service.finishRoomDown(room, OPERATOR, closing.attempt_id).phase).toBe("down");
 });
 
-test("cancel resumes admission, while down is durable and only explicit chat activation reopens", async () => {
+test("cancel resumes admission, while down is durable, chat is observational, and up can reopen", async () => {
   const { project, dataDir, room, service } = setup();
   const first = service.startRoomDown({ agent_id: OPERATOR, room_id: room, timeout_ms: 1000 });
   expect(service.cancelRoomDown(room, OPERATOR)).toMatchObject({ phase: "cancelled", attempt_id: first.attempt_id });
@@ -103,7 +103,7 @@ test("cancel resumes admission, while down is durable and only explicit chat act
     const observer = { agent_id: "human:operator:chat:test", context_path: project, process_metadata: { session_kind: "human_chat" } };
     reloaded.joinPath(observer);
     expect(reloaded.getRoomDown(room)?.phase).toBe("down");
-    reloaded.joinPath({ ...observer, activate_down: true });
+    reloaded.activateRoom(room, OPERATOR);
     expect(reloaded.getRoomDown(room)?.phase).toBe("reopened");
     reloaded.leaveRoom({ room_id: room, agent_id: observer.agent_id });
     expect(reloaded.getRoomDown(room)?.phase).toBe("reopened");

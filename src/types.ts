@@ -248,8 +248,6 @@ export interface JoinPathInput {
   /** Join exactly this existing room instead of resolving context_path. */
   room_id?: string;
   force_new?: boolean;
-  /** Explicit chat navigation can reopen a deliberately down room. */
-  activate_down?: boolean;
   process_metadata?: ProcessMetadata;
   /** An explicit join may restore this session's lost membership. */
   recover?: boolean;

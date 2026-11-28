@@ -339,8 +339,7 @@ export async function runChatSession(
   const selfId = identity.agent_id;
   const joined = runtime.commands.joinPath(identity, {
     context_path: options.context_path,
-    room_id: options.room_id,
-    activate_down: true
+    room_id: options.room_id
   });
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);

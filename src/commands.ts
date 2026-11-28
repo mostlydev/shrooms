@@ -59,7 +59,6 @@ export interface JoinPathCommandInput {
   context_path: string;
   room_id?: string;
   force_new?: boolean;
-  activate_down?: boolean;
   recover?: boolean;
   recovery_credentials?: Record<string, string>;
   invite_id?: string;
@@ -359,7 +358,6 @@ export class TalkingStickCommands {
       context_path: input.context_path,
       room_id: input.room_id,
       force_new: input.force_new,
-      activate_down: input.activate_down,
       process_metadata: identity.process_metadata,
       ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {}),
       ...(input.invite_id ? { invite_id: input.invite_id } : {})

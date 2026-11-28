@@ -192,9 +192,9 @@ and the room transcript remain available.
 Use `--print` for a preview, `--timeout 90s` to change the wait, or
 `--cancel` while the room is still collecting reports. Repeating the shutdown
 command resumes the same attempt. Watch progress in the chat footer, `/who`,
-or `/rooms`. A deliberate shutdown prevents an agent from reopening the room
-by joining. Use `tt up` (with its normal pane or headless options) to bring
-workers back, or explicitly open the room from chat to resume admission.
+or `/rooms`. You can open a down room in chat to inspect its transcript and
+stop reports. Run `rooms up` with its normal pane or headless options to
+bring the room back.
 
 ### Herdr launch (`tt up`)
 
