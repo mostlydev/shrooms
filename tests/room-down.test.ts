@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService } from "../src/service.js";
 import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
+import { createRoomBridge } from "../src/supervisor/room-bridge.js";
 import { prepareSupervisorRoot } from "../src/supervisor/root.js";
 import { supervisorPaths } from "../src/supervisor/run.js";
 import { SupervisorStore } from "../src/supervisor/state.js";
@@ -152,7 +153,7 @@ test.skipIf(process.platform === "win32")("compiled shutdown requests a park and
   expect(await exit).toEqual([null, "SIGTERM"]);
 });
 
-test.skipIf(process.platform === "win32")("a joined supervisor generation appears once and its stop is queued", async () => {
+test.skipIf(process.platform === "win32")("a joined supervisor generation appears once and its departure does not prove it stopped", async () => {
   const { project, dataDir, service, env, cli, room } = setup();
   const { pid, processStart, child } = await startTestProcess();
   const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
@@ -180,7 +181,17 @@ test.skipIf(process.platform === "win32")("a joined supervisor generation appear
   expect(result).toMatchObject({ phase: "down", members: [
     { agent_id: WORKER, park_status: "timed_out", stop_status: "queued" }
   ] });
-  expect(store.worker(workerId)?.desired).toBe("stopped");
+  const stopped = store.worker(workerId)!;
+  expect(stopped.desired).toBe("stopped");
+  expect(store.db.prepare("SELECT json_extract(detail, '$.reason') AS reason FROM audit WHERE worker_id = ? AND action = 'membership_stop'")
+    .get(workerId)).toEqual({ reason: "room_down" });
+  createRoomBridge(service).recordStoppedDeparture!(
+    `${paths.socket}#${workerId}@1`, deliveryTokenHash(token), now, stopped.desired_version);
+  expect(service.db.prepare("SELECT departure, operator_version FROM managed_room_memberships WHERE room_id = ?").get(room))
+    .toEqual({ departure: "left", operator_version: stopped.desired_version });
+  expect(await cli("down", "--agent", OPERATOR, "--json")).toMatchObject({
+    attempt_id: result.attempt_id, members: [{ agent_id: WORKER, stop_status: "queued" }]
+  });
   expect(child.exitCode).toBeNull();
   expect(child.signalCode).toBeNull();
 });
