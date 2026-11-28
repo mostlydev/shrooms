@@ -5,7 +5,8 @@ import { runCodexInboxHookCommand } from "./codex-inbox-hook.js";
 import { runSessionHookCommand } from "./session-hook.js";
 import { runAntigravityHookCommand } from "./antigravity-hook.js";
 import { runInterruptHookCommand } from "./interrupt-hook.js";
-import { GOAL_USAGE, OVERSEER_USAGE, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleOverseerCommand, handleRoomCommand } from "./room-admin.js";
+import { GOAL_USAGE, OVERSEER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleOverseerCommand, handleRoomCommand } from "./room-admin.js";
+import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 import { handleRolesCommand } from "./role-commands.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
@@ -66,7 +67,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "invite", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -251,11 +252,21 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ runtime, parsed }) => handleRolesCommand(requireRuntime(runtime), parsed)
   },
   {
+    name: "invite",
+    needsRuntime: true,
+    startupMaintenance: true,
+    internal: false,
+    usage: ROOM_INVITE_USAGE,
+    description: "Add one harness to a running room (pane inside Herdr or tmux, headless outside). Also available as tt room invite.",
+    handler: ({ runtime, parsed }) =>
+      handleInviteCommand(requireRuntime(runtime), parsed, () => briefTarget(requireRuntime(runtime), parsed, undefined))
+  },
+  {
     name: "room",
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> [--stdin] [--request-key KEY] | send <room> --resolves ID <text> | replies <request-id> [--after SEQ] [--limit N] [--timeout S] | adopt [path] [--name NAME] | remove [path]",
+    usage: "tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> [--stdin] [--request-key KEY] | send <room> --resolves ID <text> | replies <request-id> [--after SEQ] [--limit N] [--timeout S] | adopt [path] [--name NAME] | remove [path]\n" + ROOM_INVITE_USAGE + " (also tt room invite)",
     description: "Declare, list, adopt, or remove rooms inside a repository (remove deletes an agent-free room and its history). ensure returns the declaring directory as pin for launchers to set TT_ROOM=<pin>. list --all shows every room on this host with live or lost members, open goals, or open blockers; brief shows what one room is doing, without joining it; ask puts a question to its agents and replies reads their answers.",
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), parsed)
   },

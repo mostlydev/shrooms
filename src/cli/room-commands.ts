@@ -69,13 +69,15 @@ export function handleJoinCommand(
   const contextPath = parsed.positionals[0] ?? process.cwd();
   const identity = deriveCliIdentity(parsed);
   const explicit = selectedRoom(runtime, parsed, process.env, { reopen: true });
+  const inviteId = process.env.TT_INVITE_ID?.trim() || undefined;
   // Only this explicit join may restore a membership the harness lost.
   const joined = runtime.commands.joinPath(identity, {
     context_path: contextPath,
     room_id: explicit?.room_id,
     force_new: parsed.options.has("force-new"),
     recover: true,
-    recovery_credentials: cachedRecoveryCredentials(identity)
+    recovery_credentials: cachedRecoveryCredentials(identity),
+    ...(inviteId ? { invite_id: inviteId } : {})
   });
   upsertSessionFromJoin(identity, joined);
   registerNativeWake(runtime, identity, joined.room_id);

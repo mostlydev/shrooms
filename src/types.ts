@@ -135,6 +135,7 @@ export interface RoomMember {
   // Whether the member's harness process is still running on this host;
   // unknown for other hosts or missing process identity.
   process_liveness: "alive" | "gone" | "unknown";
+  invited_by?: AgentId | null;
 }
 
 export type EventType =
@@ -147,6 +148,7 @@ export type EventType =
   | "close"
   | "kick"
   | "kick_stop"
+  | "invite"
   | "blocker_added"
   | "blocker_withdrawn"
   | "goal_added"
@@ -173,6 +175,49 @@ export interface MessagePayload {
   resolves?: string;
 }
 
+export type InviteMode = "headless" | "pane";
+
+export interface RoomInvite {
+  invite_id: string;
+  room_id: string;
+  harness: string;
+  mode: InviteMode;
+  invited_by: AgentId;
+  worker_id: string | null;
+  model: string | null;
+  restricted: boolean;
+  joined_agent_id: AgentId | null;
+  joined_at: string | null;
+  created_at: string;
+}
+
+export interface RoomInviteEvent {
+  invite_id: string;
+  harness: string;
+  mode: InviteMode;
+  worker_id?: string | null;
+  model?: string | null;
+  restricted?: boolean;
+}
+
+export interface CreateRoomInviteInput {
+  invite_id?: string;
+  room_id: string;
+  invited_by: AgentId;
+  harness: string;
+  mode: InviteMode;
+  worker_id?: string | null;
+  model?: string | null;
+  restricted?: boolean;
+  /** When false, reserves the room_invites row without emitting the transcript event yet. */
+  emit_event?: boolean;
+}
+
+export interface CreateRoomInviteResult {
+  invite: RoomInvite;
+  event_seq: number | null;
+}
+
 export interface RoomEvent {
   event_seq: number;
   event_id: string;
@@ -187,6 +232,7 @@ export interface RoomEvent {
   payload: MessagePayload | null;
   goal?: RoomGoalEvent;
   blocker?: RoomBlockerEvent;
+  invite?: RoomInviteEvent;
 }
 
 export interface JoinPathInput {
@@ -200,6 +246,8 @@ export interface JoinPathInput {
   recover?: boolean;
   /** Credentials from earlier joins, by room id. */
   recovery_credentials?: Record<string, string>;
+  /** Optional invite token passed from tt room invite; never trusted if unmatched. */
+  invite_id?: string;
 }
 
 /** How a lost membership was restored by its own session's join. */

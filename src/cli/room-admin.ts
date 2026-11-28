@@ -13,6 +13,7 @@ import { deriveCliIdentity } from "./identity.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
+import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 
 // `tt room create|list|adopt|remove`. Declarations are files in the checkout;
 // the database row for a declared room appears on its first join.
@@ -31,8 +32,14 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
     case "brief": return briefRoom(runtime, parsed, target);
     case "adopt": return adoptRoom(runtime, parsed, target);
     case "remove": return removeRoom(runtime, parsed, target);
+    case "invite":
+      return handleInviteCommand(
+        runtime,
+        { ...parsed, positionals: parsed.positionals.slice(1) },
+        () => briefTarget(runtime, parsed, undefined)
+      );
     default:
-      throw new Error("Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path]");
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}`);
   }
 }
 
@@ -516,7 +523,8 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       status: member.status,
       process_liveness: member.process_liveness,
       wait_intent: member.wait_intent,
-      last_seen_at: member.last_seen_at
+      last_seen_at: member.last_seen_at,
+      ...(member.invited_by ? { invited_by: member.invited_by } : {})
     })),
     lost_members: (state.lost_members ?? []).map(listedLostMember),
     last_handoff: activity.last_handoff,
@@ -541,7 +549,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
 
 function formatBrief(brief: {
   name: string; canonical_path: string; room_id: string; state: string; owner: string | null; reserved_for: string | null;
-  members: { agent_id: string; kind: string; live: boolean; process_liveness: string }[];
+  members: { agent_id: string; kind: string; live: boolean; process_liveness: string; invited_by?: string | null }[];
   lost_members: ListedLostMember[];
   last_handoff: RoomActivity["last_handoff"];
   room_handoff: ReturnType<Runtime["commands"]["roomHandoffPointer"]>;
@@ -559,7 +567,7 @@ function formatBrief(brief: {
     : brief.reserved_for ? `nobody, reserved for ${brief.reserved_for}` : `nobody (${brief.state})`;
   lines.push(`stick: ${stick}`);
   lines.push(`members: ${brief.members.map((member) =>
-    `${member.agent_id}${member.kind === "console" ? " (console)" : ""}${memberPresence(member)}`).join(", ") || "none"}`);
+    `${member.agent_id}${member.kind === "console" ? " (console)" : ""}${memberPresence(member)}${member.invited_by ? ` (invited by ${member.invited_by})` : ""}`).join(", ") || "none"}`);
   lines.push(...formatLostMembers(brief.lost_members));
   if (brief.overseer) lines.push(formatOverseer(brief.overseer));
   if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);

@@ -133,6 +133,7 @@ export async function executeWorkspaceLaunch(
       state,
       detail,
       ...(outcome.member_id ? { member_id: outcome.member_id } : {}),
+      ...(agentPlan.model ? { model: agentPlan.model } : {}),
       ...(agentPlan.opencode_v2 ? { opencode_session_id: agentPlan.opencode_v2.session_id } : {}),
       updated_at: new Date(now()).toISOString()
     };
