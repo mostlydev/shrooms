@@ -1,7 +1,7 @@
 // The full native request behind an approval, kept whole so a human can read
 // exactly what they would allow. A summary is only a short line of it.
 
-// Below the 256 KiB protocol line cap, so a request too large to review is refused, not an overflow.
+// Far below the protocol line cap, so a request too large to review is refused, not an overflow.
 export const APPROVAL_DETAIL_MAX_BYTES = 128 * 1024;
 
 // Anything that can hide, reorder or control text on a terminal: C1 and DEL, every format

@@ -53,6 +53,14 @@ export interface ManagedProcess extends SpawnedProcess {
   alive(): boolean;
 }
 
+/**
+ * The longest single line of harness output a worker may send. Harness
+ * protocols put a whole tool result in one line, so reading one large source
+ * file produces a line of several hundred kilobytes. The limit only bounds
+ * memory against a harness that never ends a line.
+ */
+export const MAX_PROTOCOL_LINE_BYTES = 32 * 1024 * 1024;
+
 export interface ManagedProcessOptions {
   command: string;
   args: string[];
@@ -84,7 +92,7 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
     options.onOverflow();
     void stop(100).catch(() => {});
   };
-  readBoundedLines(child, options.maxLineBytes ?? 256 * 1024, options.onLine, overflow);
+  readBoundedLines(child, options.maxLineBytes ?? MAX_PROTOCOL_LINE_BYTES, options.onLine, overflow);
   const abort = () => { void stop(100).catch(() => {}); };
   options.signal?.addEventListener("abort", abort, { once: true });
   child.once("exit", (code, signal) => {
@@ -157,22 +165,34 @@ export async function spawnManagedProcess(options: ManagedProcessOptions): Promi
 /** UTF-8 decoding is stream-aware; an oversized or partial EOF frame is fatal. */
 function readBoundedLines(child: ChildProcessWithoutNullStreams, maxBytes: number,
   onLine: (line: string) => void, onOverflow: () => void): void {
-  let buffered = "";
+  // The current line's pieces and their UTF-8 size. Each piece is measured once,
+  // as it arrives, so a long line costs linear work and is refused as soon as it passes the limit.
+  let pieces: string[] = [];
+  let bytes = 0;
   let failed = false;
+  const fail = () => { failed = true; pieces = []; bytes = 0; onOverflow(); };
+  const add = (piece: string): boolean => {
+    bytes += Buffer.byteLength(piece);
+    if (bytes > maxBytes) { fail(); return false; }
+    if (piece) pieces.push(piece);
+    return true;
+  };
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
     if (failed) return;
-    buffered += chunk;
+    let start = 0;
     let end: number;
-    while ((end = buffered.indexOf("\n")) !== -1) {
-      const line = buffered.slice(0, end);
-      buffered = buffered.slice(end + 1);
-      if (Buffer.byteLength(line) > maxBytes) { failed = true; onOverflow(); return; }
+    while ((end = chunk.indexOf("\n", start)) !== -1) {
+      if (!add(chunk.slice(start, end))) return;
+      const line = pieces.length === 1 ? pieces[0] : pieces.join("");
+      pieces = [];
+      bytes = 0;
+      start = end + 1;
       if (line.trim()) {
-        try { onLine(line); } catch { failed = true; onOverflow(); return; }
+        try { onLine(line); } catch { fail(); return; }
       }
     }
-    if (Buffer.byteLength(buffered) > maxBytes) { failed = true; buffered = ""; onOverflow(); }
+    if (start < chunk.length) add(chunk.slice(start));
   });
-  child.stdout.on("end", () => { if (!failed && buffered.trim()) { failed = true; onOverflow(); } });
+  child.stdout.on("end", () => { if (!failed && pieces.some((piece) => piece.trim())) fail(); });
 }
