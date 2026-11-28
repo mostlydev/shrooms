@@ -527,6 +527,23 @@ test("shutdown cancels a start still in its handshake, so no child outlives the 
   expect(store.crashesSince("w1", "2000-01-01")).toBe(0);
 });
 
+test.each([false, true])("a daemon shutdown exit adds no crash or backoff (stop refused %s)", async (refused) => {
+  const { store, adapter, supervisor, spec } = setup();
+  store.addWorker(spec, "human:op", "t");
+  await supervisor.tick();
+  const handle = adapter.last;
+  if (refused) handle.stop = async () => { throw Object.assign(new Error("kill EPERM"), { code: "EPERM" }); };
+  await supervisor.shutdown();
+  if (refused) {
+    expect(supervisor.handle("w1")).toBe(handle);
+    handle.emit({ type: "exited", code: 0, signal: null });
+  }
+  expect(store.worker("w1")).toMatchObject({ desired: "running", next_start_at: null, hold_reason: null });
+  expect(store.crashesSince("w1", "2000-01-01")).toBe(0);
+  expect(store.auditRows("w1").some(row => row.action === "backoff")).toBe(false);
+  expect(store.auditRows("w1").filter(row => row.action === "exit")).toHaveLength(1);
+});
+
 describe("ownership through a crash", () => {
   test("a supervisor crash during the handshake leaves an owned child that holds, not a duplicate", async () => {
     const { store, adapter, supervisor, spec, make } = setup({ liveness: () => "alive" });
