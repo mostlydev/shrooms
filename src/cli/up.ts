@@ -40,7 +40,7 @@ import { pickDeepestRoom } from "./session.js";
 import { handleHeadlessUp, type HeadlessUpOptions } from "./up-headless.js";
 
 export const UP_USAGE = [
-  "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--forget] [--timeout 120s] [--json]",
+  "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--restricted] [--print] [--forget] [--timeout 120s] [--json]",
   "tt up --headless [--path DIR] [--agents claude,codex,grok,agy] [--prefix NAME] [--restricted] [--print] [--json]"
 ].join("\n");
 
@@ -82,9 +82,10 @@ export async function handleUpCommand(
     await handleHeadlessUp(runtime, parsed, { env, homeDir: options.homeDir, ...options.headless });
     return;
   }
-  if (hasOption(parsed, "prefix") || hasOption(parsed, "restricted")) {
-    throw new Error("--prefix and --restricted apply to headless workers: add --headless.");
+  if (hasOption(parsed, "prefix")) {
+    throw new Error("--prefix applies to headless workers: add --headless.");
   }
+  const restricted = hasOption(parsed, "restricted");
   const requestedAgents = getStringOption(parsed, "agents");
   const requested = requestedAgents === undefined ? undefined : parseLaunchAgents(requestedAgents);
   const choose = hasOption(parsed, "choose");
@@ -197,7 +198,8 @@ export async function handleUpCommand(
         readStartTime,
         record,
         env,
-        homeDir: options.homeDir
+        homeDir: options.homeDir,
+        restricted
       });
       if (ignoredPin) plan.checks.push(pinWarning);
       plan.checks.push({ name: "agent choice", status: "ok", detail: `${agents.join(", ")} (${describeChoice(choice.source, dataDir)})` });
@@ -317,6 +319,7 @@ export function renderPlan(plan: WorkspaceLaunchPlan): string {
       : `${agent.action} — ${agent.reason}`;
     lines.push(`  ${agent.agent}${experimental}: ${outcome}`);
   }
+  if (plan.agents.some((agent) => agent.action === "launch")) lines.push("", permissionsNote(plan));
   if (plan.status === "ready" && plan.steps.length === 0) {
     lines.push("", "Nothing to launch: every requested agent and the chat console are already in this room.");
   }
@@ -349,10 +352,18 @@ export function renderResult(plan: WorkspaceLaunchPlan, result: WorkspaceLaunchR
     const member = agent.member_id ? ` as ${agent.member_id}` : "";
     lines.push(`  ${agent.agent}: ${agent.state}${pane}${member}${agent.detail ? ` — ${agent.detail}` : ""}`);
   }
+  if (result.status !== "blocked" && plan.agents.some((agent) => agent.action === "launch")) lines.push("", permissionsNote(plan));
   if (result.next_steps.length > 0) {
     lines.push("", "Next:", ...result.next_steps.map((step) => `  - ${step}`));
   }
   return lines.join("\n");
+}
+
+/** The same sentence a headless launch prints, so both modes describe permissions alike. */
+function permissionsNote(plan: WorkspaceLaunchPlan): string {
+  return plan.permissions === "unrestricted"
+    ? "New agents approve their own tool use and run with your account's access; --restricted keeps each harness's own rules."
+    : "New agents are restricted: each harness keeps its own permission rules.";
 }
 
 function shellQuote(value: string): string {

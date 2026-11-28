@@ -256,7 +256,8 @@ To see what a room and its workers are doing:
   `eval "$(rooms prompt init zsh)"`, `eval "$(rooms prompt init bash)"`, or
   `rooms prompt init fish | source`. [Shell prompt](docs/reference.md#shell-prompt)
 - **Pane launcher.** Inside Herdr or tmux, `rooms up` opens agents beside chat. Use `rooms up --print`
-  to preview it. Herdr needs the session integration for each agent. [Launcher setup](docs/reference.md#herdr-launch-tt-up)
+  to preview it. Agents started this way approve their own tool use, as headless workers do; add
+  `--restricted` to keep each harness's own permission rules. Herdr needs the session integration for each agent. [Launcher setup](docs/reference.md#herdr-launch-tt-up)
 
 Claude Code, Codex, Grok Build, Antigravity (`agy`), and OpenCode have room skills and native hooks.
 Managed OpenCode workers require 2.4 or newer and an Anthropic or OpenAI OAuth login.

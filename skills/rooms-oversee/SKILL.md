@@ -35,7 +35,7 @@ tt up --headless --path <dir> --agents claude,codex --json
 - Add `--print` to preview the workers and service without changing anything.
 - After a minute, check `tt supervisor status --json` for startup and `tt room list --all --json` for the joins. Report each worker by name, with anything that blocks it.
 
-For visible agents in Herdr or tmux panes instead, use `tt up --path <dir> --agents <list>`. Starting rooms never joins one or changes your membership.
+For visible agents in Herdr or tmux panes instead, use `tt up --path <dir> --agents <list>`. Pane agents also approve their own tool use by default; add `--restricted` when the operator asks for each harness's own rules. Starting rooms never joins one or changes your membership.
 
 ## Status: what is a room doing?
 

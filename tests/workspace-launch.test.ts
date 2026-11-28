@@ -117,9 +117,9 @@ describe("tt up planning", () => {
     expect(plan.agents[0].prompt).toMatch(/Do not claim the stick/);
     expect(plan.steps.map((step) => step.argv)).toEqual([
       ["herdr", "pane", "split", "--pane", "w1:p1", "--direction", "right", "--cwd", repo, "--env", "TT_ROOM=<room-id>", "--no-focus"],
-      ["herdr", "agent", "start", plan.agents[0].herdr_name, "--kind", "claude", "--pane", "<claude-pane>", "--timeout", "60000", "--", plan.agents[0].prompt],
+      ["herdr", "agent", "start", plan.agents[0].herdr_name, "--kind", "claude", "--pane", "<claude-pane>", "--timeout", "60000", "--", "--dangerously-skip-permissions", plan.agents[0].prompt],
       ["herdr", "pane", "split", "--pane", "<claude-pane>", "--direction", "down", "--ratio", "0.5", "--cwd", repo, "--env", "TT_ROOM=<room-id>", "--no-focus"],
-      ["herdr", "agent", "start", plan.agents[1].herdr_name, "--kind", "codex", "--pane", "<codex-pane>", "--timeout", "60000", "--", "--no-daemon", plan.agents[1].prompt]
+      ["herdr", "agent", "start", plan.agents[1].herdr_name, "--kind", "codex", "--pane", "<codex-pane>", "--timeout", "60000", "--", "--dangerously-bypass-approvals-and-sandbox", "--no-daemon", plan.agents[1].prompt]
     ]);
   });
 
@@ -166,20 +166,46 @@ describe("tt up planning", () => {
     expect(plan.status).toBe("ready");
     const argv = plan.steps.map((step) => step.argv.slice(0, 3).join(" "));
     expect(argv.at(-1)).toEqual("herdr agent start");
-    expect(plan.steps.at(-1)?.argv.slice(-2)).toEqual(["--", plan.agents[0].prompt]);
+    expect(plan.steps.at(-1)?.argv.slice(-4)).toEqual(["--", "--permission-mode", "bypassPermissions", plan.agents[0].prompt]);
     expect(plan.steps.at(-1)?.argv).not.toContain("--single");
   });
 
   test.each([
-    ["opencode", "opencode", "--prompt"],
-    ["antigravity", "agy", "--prompt-interactive"]
-  ] as const)("%s starts its interactive TUI with a bootstrap prompt", (agent, kind, promptFlag) => {
+    ["opencode", "opencode", "--prompt", "--auto"],
+    ["antigravity", "agy", "--prompt-interactive", "--dangerously-skip-permissions"]
+  ] as const)("%s starts its interactive TUI with a bootstrap prompt", (agent, kind, promptFlag, bypass) => {
     const { base } = fixture({ executables: ["tt", "opencode", "agy"] });
     const plan = planWorkspaceLaunch({ ...base, agents: [agent] });
     expect(plan.status).toBe("ready");
     const start = plan.steps.find((step) => step.kind === "start")!;
     expect(start.argv).toContain(kind);
-    expect(start.argv.slice(-3)).toEqual(["--", promptFlag, plan.agents[0].prompt]);
+    // The prompt flag takes the prompt as its value, so the permission flag goes before it.
+    expect(start.argv.slice(-4)).toEqual(["--", bypass, promptFlag, plan.agents[0].prompt]);
+  });
+
+  test.each([
+    ["claude", ["--dangerously-skip-permissions"]],
+    ["codex", ["--dangerously-bypass-approvals-and-sandbox"]],
+    ["grok", ["--permission-mode", "bypassPermissions"]],
+    ["opencode", ["--auto"]],
+    ["antigravity", ["--dangerously-skip-permissions"]]
+  ] as const)("%s panes approve their own tool use by default and keep the harness's rules with restricted", (agent, bypass) => {
+    const { base } = fixture({ executables: ["tt", "claude", "codex", "grok", "opencode", "agy"] });
+    const argsAfterSeparator = (restricted?: boolean) => {
+      const plan = planWorkspaceLaunch({ ...base, agents: [agent], ...(restricted === undefined ? {} : { restricted }) });
+      const start = plan.steps.find((step) => step.kind === "start")!;
+      return { plan, args: start.argv.slice(start.argv.indexOf("--") + 1, -1) };
+    };
+
+    const unrestricted = argsAfterSeparator();
+    expect(unrestricted.plan.permissions).toBe("unrestricted");
+    expect(unrestricted.args.slice(0, bypass.length)).toEqual([...bypass]);
+
+    const restricted = argsAfterSeparator(true);
+    expect(restricted.plan.permissions).toBe("restricted");
+    for (const flag of bypass) expect(restricted.args).not.toContain(flag);
+    // Restricted is exactly the unrestricted launch minus the permission flags.
+    expect(restricted.args).toEqual(unrestricted.args.slice(bypass.length));
   });
 
   test("requires identity confirmation for active agent candidates and opens chat in the caller", () => {

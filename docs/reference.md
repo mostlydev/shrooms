@@ -53,7 +53,7 @@ tt health [path] [--verbose|--all]                        # concise safety/actio
 tt status [path] [--verbose|--all]                        # alias for health
 tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
-tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--forget] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
+tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--restricted] [--print] [--forget] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
 tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # supervised headless workers
 tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
@@ -182,6 +182,13 @@ require `--reason` unless the command includes `--operator-requested`.
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
 the side column. `--print` previews the selected agents and where that choice came from;
 `--new-tab` or `--new-workspace` opens a separate tab or workspace.
+
+Agents started in panes approve their own tool use and run with your account's access, the same
+default as headless workers. `tt up` passes each harness its own flag for that: Claude and
+Antigravity `--dangerously-skip-permissions`, Codex `--dangerously-bypass-approvals-and-sandbox`,
+Grok `--permission-mode bypassPermissions`, OpenCode `--auto`. `--restricted` leaves those flags
+out, so each harness keeps its own permission rules and asks in its pane. The preview and the
+launch summary say which applies. An agent that is already running is not restarted to change it.
 
 In Herdr, install its session integrations for the agents you will launch, for example
 `herdr integration install claude` and `herdr integration install codex`. These let Herdr report
@@ -1389,8 +1396,9 @@ blocked worker in the current room. A terminal or a harness with the needed OS a
 `run` starts the daemon, and `install`/`uninstall` manage its macOS user agent.
 `tt up --headless --path DIR --agents claude,codex` adds a worker per agent in one step and
 installs the user agent on macOS when no supervisor runs. New workers auto-approve tools;
-`--restricted` keeps each harness's own rules. Pane launches with `tt up` and terminal agents
-work the same with or without the supervisor.
+`--restricted` keeps each harness's own rules. Pane launches with `tt up` start the same way:
+each agent approves its own tool use unless `--restricted` is given. Pane launches and terminal
+agents work the same with or without the supervisor.
 
 Claude and Codex workers are available on macOS and Linux. Both require a supported subscription
 login before taking a prompt. A signed-out Claude worker is held as `auth_required`. Codex waits

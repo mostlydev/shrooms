@@ -37,19 +37,22 @@ export interface LaunchAdapter {
   // Interactive positional prompt accepted after Herdr's `--`.
   initial_prompt: boolean;
   cli_args: string[];
+  // What makes the harness approve its own tool use, as a headless worker does.
+  // Placed before cli_args, which can end in a flag that takes the prompt.
+  unrestricted_args: string[];
   experimental: boolean;
   default_enabled: boolean;
 }
 
 // Explicit per-harness adapters; other Herdr kinds are not implied support.
 const LAUNCH_ADAPTERS: Record<LaunchAgent, LaunchAdapter> = {
-  claude: { herdr_kind: "claude", harness: "claude-code", executable: "claude", initial_prompt: true, cli_args: [], experimental: false, default_enabled: true },
+  claude: { herdr_kind: "claude", harness: "claude-code", executable: "claude", initial_prompt: true, cli_args: [], unrestricted_args: ["--dangerously-skip-permissions"], experimental: false, default_enabled: true },
   // With the shared daemon, Codex tools and hooks inherit the daemon's stale
   // Herdr pane and PID, so neither Herdr nor tt can prove the new pane joined.
-  codex: { herdr_kind: "codex", harness: "codex", executable: "codex", initial_prompt: true, cli_args: ["--no-daemon"], experimental: false, default_enabled: true },
-  grok: { herdr_kind: "grok", harness: "grok", executable: "grok", initial_prompt: true, cli_args: [], experimental: true, default_enabled: false },
-  opencode: { herdr_kind: "opencode", harness: "opencode", executable: "opencode", initial_prompt: true, cli_args: ["--prompt"], experimental: true, default_enabled: false },
-  antigravity: { herdr_kind: "agy", harness: "antigravity", executable: "agy", initial_prompt: true, cli_args: ["--prompt-interactive"], experimental: true, default_enabled: true }
+  codex: { herdr_kind: "codex", harness: "codex", executable: "codex", initial_prompt: true, cli_args: ["--no-daemon"], unrestricted_args: ["--dangerously-bypass-approvals-and-sandbox"], experimental: false, default_enabled: true },
+  grok: { herdr_kind: "grok", harness: "grok", executable: "grok", initial_prompt: true, cli_args: [], unrestricted_args: ["--permission-mode", "bypassPermissions"], experimental: true, default_enabled: false },
+  opencode: { herdr_kind: "opencode", harness: "opencode", executable: "opencode", initial_prompt: true, cli_args: ["--prompt"], unrestricted_args: ["--auto"], experimental: true, default_enabled: false },
+  antigravity: { herdr_kind: "agy", harness: "antigravity", executable: "agy", initial_prompt: true, cli_args: ["--prompt-interactive"], unrestricted_args: ["--dangerously-skip-permissions"], experimental: true, default_enabled: true }
 };
 
 export const LAUNCH_AGENTS = Object.keys(LAUNCH_ADAPTERS) as LaunchAgent[];
@@ -99,6 +102,9 @@ export interface WorkspaceLaunchPlan {
   canonical_path: string;
   room_id: string | null;
   topology: LaunchTopology;
+  // What newly started agents get: unrestricted agents approve their own tool
+  // use; restricted ones keep each harness's own rules.
+  permissions: "unrestricted" | "restricted";
   herdr: HerdrContext | null;
   // Which pane manager runs the steps; tmux performs Herdr's verbs itself.
   backend: PaneBackend | null;
@@ -129,6 +135,8 @@ export interface PlanWorkspaceLaunchInput {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
+  /** Start agents with each harness's own permission rules instead of approving their own tool use. */
+  restricted?: boolean;
 }
 
 export function parseLaunchAgents(value: string | undefined): LaunchAgent[] {
@@ -322,7 +330,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
   }
   const steps = input.herdr
     ? planSteps(input.topology, input.herdr, canonicalPath, chat.action === "launch", agents,
-        input.pin_room_id ?? input.room?.room_id ?? "<room-id>")
+        input.pin_room_id ?? input.room?.room_id ?? "<room-id>", input.restricted === true)
     : [];
 
   return {
@@ -331,6 +339,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     canonical_path: canonicalPath,
     room_id: input.room?.room_id ?? null,
     topology: input.topology,
+    permissions: input.restricted ? "restricted" : "unrestricted",
     herdr: input.herdr,
     backend,
     checks,
@@ -390,7 +399,8 @@ function planSteps(
   canonicalPath: string,
   openChat: boolean,
   agents: LaunchAgentPlan[],
-  pinRoomId: string
+  pinRoomId: string,
+  restricted: boolean
 ): LaunchStep[] {
   const steps: LaunchStep[] = [];
   // Every tt command in a launched pane inherits the pinned room.
@@ -443,10 +453,12 @@ function planSteps(
       "herdr", "agent", "start", agent.herdr_name, "--kind", LAUNCH_ADAPTERS[agent.agent].herdr_kind,
       "--pane", pane, "--timeout", String(AGENT_START_TIMEOUT_MS)
     ];
-    const cliArgs = LAUNCH_ADAPTERS[agent.agent].cli_args;
+    const adapter = LAUNCH_ADAPTERS[agent.agent];
+    const permissionArgs = restricted ? [] : adapter.unrestricted_args;
+    const cliArgs = [...permissionArgs, ...adapter.cli_args];
     if (agent.opencode_v2) {
       const v2 = agent.opencode_v2;
-      const command = [v2.executable, "--standalone", "--session", v2.session_id, "--prompt", agent.prompt]
+      const command = [v2.executable, "--standalone", ...permissionArgs, "--session", v2.session_id, "--prompt", agent.prompt]
         .map(quotePosixArgument).join(" ");
       // Herdr agent start uses a canonical executable from the pane's PATH.
       // Submit the exact binary that passed preflight instead.

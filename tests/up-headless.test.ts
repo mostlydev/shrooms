@@ -372,9 +372,9 @@ describe("tt up --headless", () => {
     expect(t.installs).toHaveLength(0);
   });
 
-  test("plain tt up refuses the headless-only flags", async () => {
+  test("plain tt up refuses the headless-only flag", async () => {
     const t = setup();
-    await expect(handleUpCommand({} as Runtime, parseCommand(["up", "--restricted"]), { env: t.env, homeDir: t.home }))
+    await expect(handleUpCommand({} as Runtime, parseCommand(["up", "--prefix", "team"]), { env: t.env, homeDir: t.home }))
       .rejects.toThrow("add --headless");
   });
 

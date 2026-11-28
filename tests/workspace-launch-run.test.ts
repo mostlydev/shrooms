@@ -216,7 +216,7 @@ describe("tt up execution", () => {
         if (args[0] === "pane" && args[1] === "run") {
           const attempt = readLaunchRecord(dataDir, repo)?.agents.opencode;
           expect(attempt).toMatchObject({ pane_id: args[2], state: "starting", opencode_session_id: expect.stringMatching(/^ses_/) });
-          expect(args[3]).toContain(`'${executable}' '--standalone' '--session' '${attempt!.opencode_session_id}' '--prompt'`);
+          expect(args[3]).toContain(`'${executable}' '--standalone' '--auto' '--session' '${attempt!.opencode_session_id}' '--prompt'`);
           const identity = deriveHarnessCliIdentity({ env: { OPENCODE: "1", OPENCODE_SESSION_ID: attempt!.opencode_session_id },
             inspector, parentPid: shellProcessPid, hostId: "local" })!;
           expect(identity.process_metadata.harness_pid).toBe(serverPid);
