@@ -520,7 +520,64 @@ describe("launchd", () => {
         if (args[0] === "bootstrap") throw new Error("Bootstrap failed: 5");
         return "";
       }
-    })).toThrow(new RegExp(`reloading the previous plist also failed.*service is now unloaded.*launchctl bootstrap ${domain}`));
+    })).toThrow(new RegExp(`reloading the previous plist also failed.*previous plist has been restored.*service is now unloaded.*launchctl bootstrap ${domain}`));
+    expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
+  });
+
+  test("aborts before overwriting plist when previous job stays loaded past bootout wait timeout", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const target = launchAgentPath(root);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const previousPlist = launchAgentPlist({
+      program: [process.execPath, "/old/cli.js", "supervisor", "run"],
+      dataDir: "/old/data",
+      logPath: path.join(root, "log", "old.log")
+    });
+    fs.writeFileSync(target, previousPlist, { mode: 0o644 });
+    const calls: string[][] = [];
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      bootoutWaitMs: 0,
+      pollIntervalMs: 1,
+      sleep: () => {},
+      launchctl: (args) => {
+        calls.push(args);
+        if (args[0] === "print") return "state = running\npid = 999\n";
+        return "";
+      }
+    })).toThrow(/previous supervisor user agent was still loaded after 1s; aborted before overwriting/);
+    expect(calls.map((args) => args[0])).toEqual(["bootout", "print"]);
+    expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
+  });
+
+  test("replace:false restores the previous plist when bootstrap fails", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const target = launchAgentPath(root);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const previousPlist = launchAgentPlist({
+      program: [process.execPath, "/old/cli.js", "supervisor", "run"],
+      dataDir: "/old/data",
+      logPath: path.join(root, "log", "old.log")
+    });
+    fs.writeFileSync(target, previousPlist, { mode: 0o644 });
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      replace: false,
+      launchctl: (args) => {
+        if (args[0] === "bootstrap") throw new Error("Bootstrap failed: 5");
+        return "";
+      }
+    })).toThrow("Bootstrap failed: 5");
     expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
   });
 
@@ -718,7 +775,7 @@ describe("launchd", () => {
       status: "installed",
       previous: { pid: 52002 },
       current: { pid: 63003 },
-      workers_restarted: 1
+      workers_restarting: 1
     });
   });
 });

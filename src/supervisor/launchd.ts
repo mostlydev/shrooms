@@ -9,7 +9,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 // directory; only tt supervisor uninstall removes it.
 
 export const LAUNCHD_LABEL = "com.talking-stick.supervisor";
-export const DEFAULT_BOOTOUT_WAIT_MS = 5_000;
+export const DEFAULT_BOOTOUT_WAIT_MS = 30_000;
 export const DEFAULT_POLL_INTERVAL_MS = 100;
 export const DEFAULT_BOOTSTRAP_RETRIES = 3;
 export const DEFAULT_BOOTSTRAP_RETRY_DELAY_MS = 250;
@@ -251,15 +251,23 @@ export function installLaunchAgent(input: InstallLaunchAgentOptions): string {
   const launchctl = input.launchctl ?? systemLaunchctl;
   const sleep = input.sleep ?? defaultSleepSync;
   const replace = input.replace !== false;
+  const bootoutWaitMs = input.bootoutWaitMs ?? DEFAULT_BOOTOUT_WAIT_MS;
   const retries = input.bootstrapRetries ?? DEFAULT_BOOTSTRAP_RETRIES;
   const retryDelayMs = input.bootstrapRetryDelayMs ?? DEFAULT_BOOTSTRAP_RETRY_DELAY_MS;
   if (replace) {
     try { launchctl(["bootout", `${domain}/${LAUNCHD_LABEL}`]); } catch { /* not loaded */ }
-    waitForLaunchAgentAbsent(launchctl, domain, {
-      timeoutMs: input.bootoutWaitMs ?? DEFAULT_BOOTOUT_WAIT_MS,
+    const absent = waitForLaunchAgentAbsent(launchctl, domain, {
+      timeoutMs: bootoutWaitMs,
       pollIntervalMs: input.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
       sleep
     });
+    if (!absent) {
+      const waitedSeconds = Math.max(1, Math.round(bootoutWaitMs / 1000));
+      throw new Error(
+        `The previous supervisor user agent was still loaded after ${waitedSeconds}s; aborted before overwriting ${file}. ` +
+        `Check its status with: launchctl print ${domain}/${LAUNCHD_LABEL}`
+      );
+    }
   }
   writeFileAtomic(file, nextPlist, 0o644);
   try {
@@ -270,7 +278,13 @@ export function installLaunchAgent(input: InstallLaunchAgentOptions): string {
     });
     return file;
   } catch (bootstrapError) {
-    if (!replace) throw bootstrapError;
+    if (!replace) {
+      try {
+        if (previousPlist !== null) writeFileAtomic(file, previousPlist, 0o644);
+        else fs.rmSync(file, { force: true });
+      } catch { /* best-effort restore */ }
+      throw bootstrapError;
+    }
     if (previousPlist !== null) {
       writeFileAtomic(file, previousPlist, 0o644);
       try {
@@ -283,7 +297,8 @@ export function installLaunchAgent(input: InstallLaunchAgentOptions): string {
         throw new Error(
           `Failed to load the new supervisor user agent (${formatLaunchctlError(bootstrapError)}), ` +
           `and reloading the previous plist also failed (${formatLaunchctlError(rollbackError)}). ` +
-          `The supervisor service is now unloaded. Load it manually with: launchctl bootstrap ${domain} ${file}`
+          `The previous plist has been restored at ${file}, and the supervisor service is now unloaded. ` +
+          `Load that previous plist manually with: launchctl bootstrap ${domain} ${file}`
         );
       }
       throw new Error(

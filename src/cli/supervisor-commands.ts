@@ -513,7 +513,7 @@ export async function handleSupervisorCommand(parsed: ParsedCommand, options: Su
       state_dir: root.dir,
       previous,
       current,
-      workers_restarted: before.workersToRestart
+      workers_restarting: before.workersToRestart
     };
     printResult(parsed, result, () => {
       const workersNote = before.workersToRestart > 0
