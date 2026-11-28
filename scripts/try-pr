@@ -34,11 +34,11 @@ node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 origin="$(git -C "$repo_root" remote get-url origin)"
 # /tmp, not $TMPDIR: socket paths under the data directory have a short length limit.
-base="/tmp"
-clone="$base/shrooms-try-$pr"
+# A fresh directory every run, so nothing that already exists is ever removed.
+work="$(mktemp -d "/tmp/shrooms-try-$pr.XXXXXX")"
+clone="$work/clone"
 
 echo "Building pull request #$pr in $clone ..."
-rm -rf "$clone"
 git clone --quiet "$origin" "$clone"
 git -C "$clone" fetch --quiet origin "pull/$pr/head"
 git -C "$clone" checkout --quiet --detach FETCH_HEAD
@@ -60,7 +60,6 @@ if [ -z "$scenario" ]; then
   fi
 fi
 
-work="$(mktemp -d "$base/shrooms-try-$pr-run.XXXXXX")"
 mkdir -p "$work/data" "$work/supervisor" "$work/bin" "$work/room"
 node_bin="$(command -v node)"
 for name in tt rooms; do
@@ -69,13 +68,19 @@ for name in tt rooms; do
 done
 git -C "$work/room" init --quiet
 
-# Everything tt stores goes under the throwaway directory. Harness markers are
-# cleared so the person at the keyboard is the operator, not an agent.
+# Clear every marker that ties tt to a harness session, a room or a running
+# supervisor, so the person at the keyboard is the operator and nothing here
+# can reach a live worker. Then point everything tt stores at the scratch directory.
+for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+  case "$name" in
+    TT_*|TALKING_STICK_*|CLAUDECODE|CLAUDE_CODE_*|CLAUDE_SESSION_ID|CODEX_THREAD_ID|CODEX_MANAGED_BY_NPM|\
+    CMUX_*|HERDR_*|GROK_AGENT|GROK_SESSION_ID|ANTIGRAVITY_*|OPENCODE|OPENCODE_SESSION_ID|OPENCODE_PID|OPENCODE_RUN_ID)
+      unset "$name" ;;
+  esac
+done
 export TALKING_STICK_DATA_DIR="$work/data"
 export TT_SUPERVISOR_STATE_DIR="$work/supervisor"
 export PATH="$work/bin:$PATH"
-unset TT_ROOM TT_HARNESS_AGENT_ID TT_HARNESS_EXPORT CLAUDECODE CODEX_THREAD_ID OPENCODE \
-  ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID ANTIGRAVITY_TRAJECTORY_ID CMUX_AGENT_LAUNCH_KIND
 export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work"
 
 echo "Pull request #$pr at $head_sha"
@@ -91,7 +96,7 @@ else
   echo "Scenario:   none (an empty room)"
 fi
 echo
-echo "When you are done: rm -rf '$work' '$clone'"
+echo "When you are done: rm -rf '$work'"
 
 if [ "$open_chat" -eq 1 ]; then
   cd "$work/room"
