@@ -7,11 +7,23 @@ import type { EnvReference, Harness, WorkerPermissions, WorkerSpec } from "../su
 import { parseOpenCodeModelRef } from "../supervisor/adapters/opencode-gate.js";
 import { preflightWorkerExecutable } from "../supervisor/executable.js";
 import { builtinAdapters } from "../supervisor/adapters/index.js";
-import { installLaunchAgent, launchAgentPath, supervisorProgram, uninstallLaunchAgent, type LaunchctlRunner } from "../supervisor/launchd.js";
+import {
+  defaultSleepSync,
+  installLaunchAgent,
+  launchAgentPath,
+  launchAgentPlist,
+  readInstalledLaunchAgent,
+  readLaunchAgentRuntime,
+  supervisorProgram,
+  uninstallLaunchAgent,
+  type InstallLaunchAgentOptions,
+  type LaunchctlRunner,
+  type ParsedLaunchAgentPlist
+} from "../supervisor/launchd.js";
 import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-mode.js";
 import { createFileLog, runSupervisor, supervisorPaths, systemProcessLiveness } from "../supervisor/run.js";
-import { acquireOwnerLock } from "../supervisor/daemon.js";
-import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
+import { acquireOwnerLock, readSupervisorOwnerLock, type ProcessLivenessReader } from "../supervisor/daemon.js";
+import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { SupervisorStore, type GenerationRow } from "../supervisor/state.js";
 import { findWorkerGcTarget, hasSharedGeneration, listReleasedManagedGuards } from "../supervisor/membership-gc.js";
 import { resolveDatabasePath } from "../db.js";
@@ -21,7 +33,7 @@ import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../supervisor/approval-detail.js";
-import { inspectSupervisorState, migrateSupervisorState, prepareSupervisorRoot, type SupervisorRoot } from "../supervisor/root.js";
+import { inspectSupervisorState, migrateSupervisorState, prepareSupervisorRoot, supervisorRootFor, type SupervisorRoot } from "../supervisor/root.js";
 import { isModelCredential, MODEL_CREDENTIAL_MESSAGE } from "../supervisor/adapters/process.js";
 
 // tt supervisor: the optional managed headless supervisor (docs/supervisor.md).
@@ -34,7 +46,7 @@ export const SUPERVISOR_USAGE = [
   "tt supervisor pause|resume|stop|remove <worker>",
   "tt supervisor restart <worker> [--fresh]",
   "tt supervisor approvals [show <approval-id>]",
-  "tt supervisor run | install | uninstall | migrate | logs [--lines N]"
+  "tt supervisor run | install [--print] | uninstall [--print] | migrate | logs [--lines N]"
 ].join("\n");
 
 export class SupervisorCommandError extends Error {}
@@ -42,8 +54,35 @@ export class SupervisorCommandError extends Error {}
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "remove",
   "run", "install", "uninstall", "migrate"]);
+const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
+  status: new Set(["json", "text", "agent"]),
+  approvals: new Set(["json", "text", "agent"]),
+  logs: new Set(["json", "text", "agent", "lines"]),
+  gc: new Set(["json", "text", "agent", "dry-run"]),
+  add: new Set(["json", "text", "harness", "cwd", "model", "restricted", "permission-mode", "sandbox", "approval", "env", "resume"]),
+  pause: new Set(["json", "text"]),
+  resume: new Set(["json", "text"]),
+  stop: new Set(["json", "text"]),
+  remove: new Set(["json", "text"]),
+  restart: new Set(["json", "text", "fresh"]),
+  run: new Set(["json", "text"]),
+  install: new Set(["json", "text", "print"]),
+  uninstall: new Set(["json", "text", "print"]),
+  migrate: new Set(["json", "text"])
+};
 /** Removed with the human gate: a headless worker's prompts are denied at once, and nothing is left to decide. */
 const REMOVED_ACTIONS = new Set(["approve", "deny", "interrupt", "reconcile"]);
+
+export interface SupervisorCommandOptions {
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  program?: string[];
+  launchctl?: LaunchctlRunner;
+  liveness?: ProcessLivenessReader;
+  inspector?: ProcessInspector;
+  sleep?: (ms: number) => void;
+  startupWaitMs?: number;
+}
 
 function fail(message: string): never {
   throw new SupervisorCommandError(message);
@@ -143,17 +182,197 @@ function cliEntry(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "cli.js");
 }
 
+function currentSupervisorProgram(): string[] {
+  return supervisorProgram({
+    standalone: isStandalone(),
+    execPath: process.execPath,
+    cliEntry: cliEntry(),
+    releaseRoot: isStandalone() && isInstalledRelease() ? standaloneRoot() : null
+  });
+}
+
 /**
  * Installs and starts the macOS user agent for this data directory's prepared
  * root, as tt supervisor install does. Returns the plist path.
  */
 export function installSupervisorService(dataDir: string, root: SupervisorRoot,
-  options: { launchctl?: LaunchctlRunner; homeDir?: string; searchPath?: string; replace?: boolean } = {}): string {
-  const program = supervisorProgram({ standalone: isStandalone(), execPath: process.execPath, cliEntry: cliEntry(),
-    releaseRoot: isStandalone() && isInstalledRelease() ? standaloneRoot() : null });
+  options: Omit<InstallLaunchAgentOptions, "program" | "dataDir" | "logPath" | "stateBase"> & { program?: string[] } = {}): string {
+  const program = options.program ?? currentSupervisorProgram();
   // The agent resolves the very root installed here, whatever its HOME or default base would be.
   return installLaunchAgent({ program, dataDir, logPath: supervisorPaths(root.dir).launchdLog,
     stateBase: path.dirname(root.dir), searchPath: process.env.PATH, ...options });
+}
+
+interface DaemonSummary {
+  pid: number | null;
+  program: string | null;
+  program_args: string[] | null;
+  data_dir: string | null;
+  state_dir: string | null;
+}
+
+function countActiveWorkersInDb(databasePath: string): number {
+  if (!fs.existsSync(databasePath)) return 0;
+  try {
+    const db = openSqlite(databasePath, { readonly: true, timeout: 1_000 });
+    try {
+      const row = db.prepare<[], { n: number }>(`
+        SELECT COUNT(DISTINCT w.worker_id) AS n
+        FROM workers w
+        LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.ended_at IS NULL
+        WHERE w.desired = 'running' OR g.generation IS NOT NULL
+      `).get();
+      return row?.n ?? 0;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return 0;
+  }
+}
+
+function resolvePlistRoot(plist: ParsedLaunchAgentPlist): SupervisorRoot | null {
+  if (!plist.dataDir) return null;
+  try {
+    const env = plist.stateBase
+      ? { ...process.env, TT_SUPERVISOR_STATE_DIR: plist.stateBase }
+      : process.env;
+    return supervisorRootFor(plist.dataDir, env);
+  } catch {
+    return null;
+  }
+}
+
+function inspectRunningDaemon(
+  root: SupervisorRoot,
+  existing: { parsed: ParsedLaunchAgentPlist } | null,
+  options: SupervisorCommandOptions
+): {
+  running: (DaemonSummary & { process_started_at: string | null }) | null;
+  loaded: boolean;
+  workersToRestart: number;
+} {
+  const platform = options.platform ?? process.platform;
+  const liveness = options.liveness ?? systemProcessLiveness();
+  const inspector = options.inspector ?? createSystemProcessInspector({ cacheTtlMs: 0 });
+  const runtime = platform === "darwin" || options.launchctl
+    ? readLaunchAgentRuntime(options.launchctl)
+    : { loaded: false, pid: null, program: null };
+
+  const candidates: Array<{ root: SupervisorRoot; fromPlist: boolean }> = [];
+  const plistRoot = existing ? resolvePlistRoot(existing.parsed) : null;
+  if (plistRoot) candidates.push({ root: plistRoot, fromPlist: true });
+  if (!plistRoot || plistRoot.dir !== root.dir) candidates.push({ root, fromPlist: false });
+
+  let running: (DaemonSummary & { process_started_at: string | null }) | null = null;
+  let runningDb: string | null = null;
+  for (const candidate of candidates) {
+    const candidatePaths = supervisorPaths(candidate.root.dir);
+    const owner = readSupervisorOwnerLock(candidatePaths.lock);
+    if (owner !== "missing" && owner !== "unknown" && liveness(owner.pid, owner.process_started_at) === "alive") {
+      const inspected = inspector.inspect(owner.pid);
+      const programArgs = candidate.fromPlist && existing?.parsed.program.length ? existing.parsed.program : null;
+      running = {
+        pid: owner.pid,
+        process_started_at: owner.process_started_at,
+        program: inspected?.command?.trim() || (programArgs ? programArgs.join(" ") : null) || runtime.program,
+        program_args: programArgs,
+        data_dir: candidate.root.dataDir,
+        state_dir: candidate.root.dir
+      };
+      runningDb = candidatePaths.database;
+      break;
+    }
+  }
+
+  if (!running && runtime.loaded && runtime.pid !== null) {
+    const inspected = inspector.inspect(runtime.pid);
+    const programArgs = existing?.parsed.program.length ? existing.parsed.program : null;
+    running = {
+      pid: runtime.pid,
+      process_started_at: inspected?.startTime?.trim() ?? null,
+      program: inspected?.command?.trim() || (programArgs ? programArgs.join(" ") : null) || runtime.program,
+      program_args: programArgs,
+      data_dir: existing?.parsed.dataDir ?? null,
+      state_dir: plistRoot?.dir ?? null
+    };
+    runningDb = plistRoot ? supervisorPaths(plistRoot.dir).database : supervisorPaths(root.dir).database;
+  }
+
+  const workersToRestart = running && runningDb
+    ? countActiveWorkersInDb(runningDb)
+    : runtime.loaded && plistRoot
+      ? countActiveWorkersInDb(supervisorPaths(plistRoot.dir).database)
+      : 0;
+
+  return { running, loaded: runtime.loaded, workersToRestart };
+}
+
+function waitForStartedDaemon(
+  root: SupervisorRoot,
+  previous: { pid: number | null; process_started_at: string | null } | null,
+  program: string[],
+  options: SupervisorCommandOptions
+): DaemonSummary {
+  const paths = supervisorPaths(root.dir);
+  const liveness = options.liveness ?? systemProcessLiveness();
+  const inspector = options.inspector ?? createSystemProcessInspector({ cacheTtlMs: 0 });
+  const sleep = options.sleep ?? defaultSleepSync;
+  const waitMs = options.startupWaitMs ?? (options.launchctl ? 0 : 2_500);
+  const deadline = Date.now() + Math.max(0, waitMs);
+  const fallbackProgram = program.join(" ");
+
+  for (;;) {
+    const owner = readSupervisorOwnerLock(paths.lock);
+    if (owner !== "missing" && owner !== "unknown") {
+      const isSameAsPrevious = previous !== null && previous.pid === owner.pid &&
+        (previous.process_started_at === null || previous.process_started_at.trim() === owner.process_started_at.trim());
+      if (!isSameAsPrevious && liveness(owner.pid, owner.process_started_at) === "alive") {
+        const inspected = inspector.inspect(owner.pid);
+        return {
+          pid: owner.pid,
+          program: inspected?.command?.trim() || fallbackProgram,
+          program_args: program,
+          data_dir: root.dataDir,
+          state_dir: root.dir
+        };
+      }
+    }
+    const runtime = readLaunchAgentRuntime(options.launchctl);
+    if (runtime.loaded && runtime.pid !== null && runtime.pid !== previous?.pid) {
+      const inspected = inspector.inspect(runtime.pid);
+      return {
+        pid: runtime.pid,
+        program: inspected?.command?.trim() || fallbackProgram,
+        program_args: program,
+        data_dir: root.dataDir,
+        state_dir: root.dir
+      };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return {
+        pid: null,
+        program: fallbackProgram,
+        program_args: program,
+        data_dir: root.dataDir,
+        state_dir: root.dir
+      };
+    }
+    sleep(Math.min(100, remaining));
+  }
+}
+
+function formatDaemon(daemon: DaemonSummary | null): string {
+  if (!daemon) return "not running";
+  const program = daemon.program ?? daemon.program_args?.join(" ") ?? "unknown program";
+  return daemon.pid !== null ? `pid ${daemon.pid} (${program})` : `starting (${program})`;
+}
+
+function stripStartTime(daemon: (DaemonSummary & { process_started_at: string | null }) | null): DaemonSummary | null {
+  if (!daemon) return null;
+  const { process_started_at: _startedAt, ...summary } = daemon;
+  return summary;
 }
 
 function previewMembershipGc(dataDir: string, paths: ReturnType<typeof supervisorPaths>) {
@@ -185,7 +404,7 @@ function previewMembershipGc(dataDir: string, paths: ReturnType<typeof superviso
   } finally { rooms.close(); }
 }
 
-export async function handleSupervisorCommand(parsed: ParsedCommand): Promise<void> {
+export async function handleSupervisorCommand(parsed: ParsedCommand, options: SupervisorCommandOptions = {}): Promise<void> {
   const dataDir = resolveDataDir();
   const action = parsed.positionals[0] ?? "status";
   const actor = deriveCliIdentity(parsed).agent_id;
@@ -199,9 +418,19 @@ export async function handleSupervisorCommand(parsed: ParsedCommand): Promise<vo
   if (!["status", "approvals", "logs", "gc"].includes(action) && getStringOption(parsed, "agent")) {
     fail(`Change the supervisor (${action}) does not accept --agent.`);
   }
+  const allowed = ALLOWED_OPTIONS[action];
+  for (const key of parsed.options.keys()) {
+    if (!allowed.has(key)) {
+      fail(`Unknown option --${key} for tt supervisor ${action}.\n${SUPERVISOR_USAGE}`);
+    }
+  }
+  if ((action === "install" || action === "uninstall") && parsed.positionals.length !== 1) {
+    fail(`tt supervisor ${action} does not take positional arguments.`);
+  }
   // Reading never creates state; writing prepares the protected root, and both
   // refuse while older state in the data directory still waits to move.
-  const readOnly = ["status", "approvals", "logs", "gc"].includes(action);
+  const preview = (action === "install" || action === "uninstall") && hasOption(parsed, "print");
+  const readOnly = ["status", "approvals", "logs", "gc"].includes(action) || preview;
   const state = inspectSupervisorState(dataDir);
   if (readOnly && (state.kind === "legacy" || state.kind === "migrating")) {
     fail(`Supervisor state in ${state.root.dataDir} must move to ${state.root.dir} first: run \`tt supervisor migrate\`.`);
@@ -223,13 +452,82 @@ export async function handleSupervisorCommand(parsed: ParsedCommand): Promise<vo
     return;
   }
   if (action === "install") {
-    const file = installSupervisorService(dataDir, root);
-    printResult(parsed, { status: "installed", plist: file, log: paths.log }, () => `Installed ${file}; the supervisor now runs as a user agent.`);
+    const program = options.program ?? currentSupervisorProgram();
+    const stateBase = path.dirname(root.dir);
+    const searchPath = process.env.PATH;
+    const plistPath = launchAgentPath(options.homeDir);
+    const existing = readInstalledLaunchAgent(options.homeDir);
+    const before = inspectRunningDaemon(root, existing, options);
+    if (preview) {
+      const plist = launchAgentPlist({ program, dataDir, logPath: paths.launchdLog, stateBase, searchPath });
+      const result = {
+        status: "preview" as const,
+        action: "install" as const,
+        plist_path: plistPath,
+        plist,
+        program,
+        data_dir: dataDir,
+        state_dir: root.dir,
+        state_base: stateBase,
+        path: searchPath ?? null,
+        log: paths.launchdLog,
+        daemon_log: paths.log,
+        existing_plist: existing ? {
+          program: existing.parsed.program,
+          data_dir: existing.parsed.dataDir,
+          state_base: existing.parsed.stateBase,
+          path: existing.parsed.searchPath
+        } : null,
+        running_daemon: stripStartTime(before.running),
+        workers_to_restart: before.workersToRestart
+      };
+      printResult(parsed, result, () => [
+        "Supervisor install preview (nothing was written or restarted):",
+        `  Plist:     ${result.plist_path}`,
+        `  Program:   ${result.program.join(" ")}`,
+        `  Data dir:  ${result.data_dir}`,
+        `  State dir: ${result.state_dir}`,
+        `  PATH:      ${result.path ?? "(unset)"}`,
+        `  Running:   ${formatDaemon(result.running_daemon)}`,
+        `  Workers:   ${result.workers_to_restart} ${result.workers_to_restart === 1 ? "worker" : "workers"} would restart`,
+        "",
+        result.plist.trimEnd()
+      ].join("\n"));
+      return;
+    }
+    const file = installSupervisorService(dataDir, root, {
+      program,
+      launchctl: options.launchctl,
+      homeDir: options.homeDir,
+      sleep: options.sleep
+    });
+    const current = waitForStartedDaemon(root, before.running, program, options);
+    const previous = stripStartTime(before.running);
+    const result = {
+      status: "installed" as const,
+      plist: file,
+      log: paths.log,
+      launchd_log: paths.launchdLog,
+      program,
+      data_dir: dataDir,
+      state_dir: root.dir,
+      previous,
+      current,
+      workers_restarting: before.workersToRestart
+    };
+    printResult(parsed, result, () => {
+      const workersNote = before.workersToRestart > 0
+        ? ` (${before.workersToRestart} ${before.workersToRestart === 1 ? "worker" : "workers"} restarting)`
+        : "";
+      return previous
+        ? `Installed ${file}; restarted supervisor (${formatDaemon(previous)} -> ${formatDaemon(current)})${workersNote}.`
+        : `Installed ${file}; started supervisor (${formatDaemon(current)}).`;
+    });
     return;
   }
   if (action === "migrate") {
     // launchd would restart a daemon on the old paths, so its agent goes first.
-    if (fs.existsSync(launchAgentPath())) fail("Run `tt supervisor uninstall` first; install again after migrating.");
+    if (fs.existsSync(launchAgentPath(options.homeDir))) fail("Run `tt supervisor uninstall` first; install again after migrating.");
     const startedAt = getCurrentProcessStartedAt();
     if (!startedAt?.trim()) fail("Can't read this process's start time, so it can't hold the supervisor's locks.");
     const liveness = systemProcessLiveness();
@@ -241,8 +539,37 @@ export async function handleSupervisorCommand(parsed: ParsedCommand): Promise<vo
     return;
   }
   if (action === "uninstall") {
-    const removed = uninstallLaunchAgent();
-    printResult(parsed, { status: removed ? "uninstalled" : "not_installed", plist: launchAgentPath() },
+    const plistPath = launchAgentPath(options.homeDir);
+    const existing = readInstalledLaunchAgent(options.homeDir);
+    if (preview) {
+      const before = inspectRunningDaemon(root, existing, options);
+      const result = {
+        status: "preview" as const,
+        action: "uninstall" as const,
+        plist_path: plistPath,
+        installed: Boolean(existing || before.loaded),
+        loaded: before.loaded,
+        existing_plist: existing ? {
+          program: existing.parsed.program,
+          data_dir: existing.parsed.dataDir,
+          state_base: existing.parsed.stateBase,
+          path: existing.parsed.searchPath
+        } : null,
+        running_daemon: stripStartTime(before.running),
+        workers_to_stop: before.workersToRestart
+      };
+      printResult(parsed, result, () => [
+        "Supervisor uninstall preview (nothing was stopped or removed):",
+        `  Plist:     ${result.plist_path}${result.installed ? "" : " (not installed)"}`,
+        `  Loaded:    ${result.loaded ? "yes" : "no"}`,
+        ...(result.existing_plist?.program.length ? [`  Program:   ${result.existing_plist.program.join(" ")}`] : []),
+        `  Running:   ${formatDaemon(result.running_daemon)}`,
+        `  Workers:   ${result.workers_to_stop} ${result.workers_to_stop === 1 ? "worker" : "workers"} would stop`
+      ].join("\n"));
+      return;
+    }
+    const removed = uninstallLaunchAgent({ homeDir: options.homeDir, launchctl: options.launchctl });
+    printResult(parsed, { status: removed ? "uninstalled" : "not_installed", plist: plistPath },
       () => removed ? "Uninstalled the supervisor's user agent." : "The supervisor's user agent was not installed.");
     return;
   }

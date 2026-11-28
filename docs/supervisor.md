@@ -288,7 +288,9 @@ tt supervisor add coder --harness codex --cwd /absolute/repository \
   --env CODEX_EXECUTABLE=literal:/absolute/native/codex \
   --env PATH=literal:/absolute/tt-bin:/usr/bin:/bin:/usr/sbin:/sbin
 tt supervisor run
-# Or install the macOS user service explicitly: tt supervisor install
+# Or preview and install the macOS user service explicitly:
+tt supervisor install --print
+tt supervisor install
 ```
 
 The PATH must include `tt` and any tools the worker needs. A Node-linked development install

@@ -3,11 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { handleSupervisorCommand, parseEnvReference } from "../src/cli/supervisor-commands.js";
+import { handleSupervisorCommand, parseEnvReference, type SupervisorCommandOptions } from "../src/cli/supervisor-commands.js";
 import type { ParsedCommand } from "../src/cli/parser.js";
 import { TalkingStickService } from "../src/index.js";
 import { SupervisorStore } from "../src/supervisor/state.js";
-import { launchAgentPlist, installLaunchAgent, supervisorProgram, uninstallLaunchAgent } from "../src/supervisor/launchd.js";
+import { launchAgentPath, launchAgentPlist, installLaunchAgent, parseLaunchAgentPlist, supervisorProgram, uninstallLaunchAgent } from "../src/supervisor/launchd.js";
 import { createFileLog, rotateLog, runSupervisor, supervisorPaths, systemProcessLiveness, LOG_ROTATE_BYTES } from "../src/supervisor/run.js";
 import { FakeAdapter } from "./fixtures/supervisor-fake.js";
 import { prepareSupervisorRoot, supervisorRootFor } from "../src/supervisor/root.js";
@@ -56,13 +56,14 @@ function setup() {
     return true;
   });
   cleanup.push(() => write.mockRestore());
-  const run = async (args: string[], options: Record<string, string | true> = {}, inside: string | null = null) => {
+  const run = async (args: string[], options: Record<string, string | true> = {}, inside: string | null = null,
+    commandOptions?: SupervisorCommandOptions) => {
     const parsed: ParsedCommand = { name: "supervisor", positionals: args,
       options: new Map<string, string | true>([["json", true], ...Object.entries(options)]) };
     output.length = 0;
     const previous = process.env.TT_HARNESS_AGENT_ID;
     if (inside) process.env.TT_HARNESS_AGENT_ID = `${inside}:test`;
-    try { await handleSupervisorCommand(parsed); } finally {
+    try { await handleSupervisorCommand(parsed, commandOptions); } finally {
       if (previous === undefined) delete process.env.TT_HARNESS_AGENT_ID;
       else process.env.TT_HARNESS_AGENT_ID = previous;
     }
@@ -73,10 +74,11 @@ function setup() {
     cleanup.push(() => opened.close());
     return opened;
   };
-  const runText = async (args: string[], options: Record<string, string | true> = {}) => {
+  const runText = async (args: string[], options: Record<string, string | true> = {},
+    commandOptions?: SupervisorCommandOptions) => {
     const parsed: ParsedCommand = { name: "supervisor", positionals: args, options: new Map<string, string | true>(Object.entries(options)) };
     output.length = 0;
-    await handleSupervisorCommand(parsed);
+    await handleSupervisorCommand(parsed, commandOptions);
     return output.join("");
   };
   return { root, dataDir, cwd, run, runText, store };
@@ -368,6 +370,13 @@ describe("launchd", () => {
     expect(plist).toContain("<key>Umask</key>\n  <integer>63</integer>");
     expect(plist).toContain("/tmp/d&lt;1&gt;.log");
     const calls: string[][] = [];
+    let loaded = false;
+    const launchctl = (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "bootout") loaded = false;
+      else if (args[0] === "bootstrap") loaded = true;
+      else if (args[0] === "print" && !loaded) throw new Error("Could not find service");
+    };
     expect(() => installLaunchAgent({ program: [path.join(root, "missing-tt"), "supervisor", "run"], dataDir,
       logPath: path.join(root, "log", "d.log"), homeDir: root, launchctl: () => {} })).toThrow("does not exist");
     expect(() => installLaunchAgent({ program: [process.execPath, "/$bunfs/root/cli.js", "supervisor", "run"], dataDir,
@@ -375,11 +384,399 @@ describe("launchd", () => {
     const entry = path.join(root, "cli.js");
     fs.writeFileSync(entry, "");
     const file = installLaunchAgent({ program: [process.execPath, entry, "supervisor", "run"], dataDir, logPath: path.join(root, "log", "d.log"),
-      homeDir: root, launchctl: (args) => { calls.push(args); } });
+      homeDir: root, launchctl, sleep: () => {} });
     expect(fs.existsSync(file)).toBe(true);
-    expect(calls.map((args) => args[0])).toEqual(["bootout", "bootstrap"]);
+    expect(calls.map((args) => args[0])).toEqual(["bootout", "print", "bootstrap"]);
+    expect(parseLaunchAgentPlist(fs.readFileSync(file, "utf8"))).toMatchObject({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir
+    });
     expect(uninstallLaunchAgent({ homeDir: root, launchctl: (args) => { calls.push(args); } })).toBe(true);
     expect(fs.existsSync(file)).toBe(false);
+  });
+
+  test("waits for bootout teardown and retries transient bootstrap failures", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const calls: string[][] = [];
+    const sleeps: number[] = [];
+    let printChecksBeforeAbsent = 2;
+    let bootstrapFailuresRemaining = 2;
+    const file = installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      pollIntervalMs: 10,
+      bootoutWaitMs: 500,
+      bootstrapRetries: 3,
+      bootstrapRetryDelayMs: 25,
+      sleep: (ms) => { sleeps.push(ms); },
+      launchctl: (args) => {
+        calls.push(args);
+        if (args[0] === "print") {
+          if (printChecksBeforeAbsent > 0) {
+            printChecksBeforeAbsent -= 1;
+            return "state = running\npid = 999\n";
+          }
+          throw new Error("Could not find service");
+        }
+        if (args[0] === "bootstrap" && bootstrapFailuresRemaining > 0) {
+          bootstrapFailuresRemaining -= 1;
+          const error = new Error("Command failed") as Error & { stderr?: string };
+          error.stderr = "Bootstrap failed: 5: Input/output error";
+          throw error;
+        }
+        return "";
+      }
+    });
+    expect(fs.existsSync(file)).toBe(true);
+    expect(calls.map((args) => args[0])).toEqual([
+      "bootout", "print", "print", "print", "bootstrap", "bootstrap", "bootstrap"
+    ]);
+    expect(sleeps).toEqual([10, 10, 25, 50]);
+  });
+
+  test("restores and reloads the previous plist if bootstrapping the new plist fails", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const target = launchAgentPath(root);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const previousPlist = launchAgentPlist({
+      program: [process.execPath, "/old/cli.js", "supervisor", "run"],
+      dataDir: "/old/data",
+      logPath: path.join(root, "log", "old.log")
+    });
+    fs.writeFileSync(target, previousPlist, { mode: 0o644 });
+    let failNewPlist = true;
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      bootstrapRetries: 1,
+      bootstrapRetryDelayMs: 5,
+      sleep: () => {},
+      launchctl: (args) => {
+        if (args[0] === "print") throw new Error("not loaded");
+        if (args[0] === "bootstrap") {
+          const content = fs.readFileSync(args[2], "utf8");
+          if (failNewPlist && content.includes(entry)) {
+            const error = new Error("Command failed") as Error & { stderr?: string };
+            error.stderr = "Bootstrap failed: 5: Input/output error";
+            throw error;
+          }
+        }
+        return "";
+      }
+    })).toThrow(/Restored and reloaded the previous plist/);
+    expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
+  });
+
+  test("reports exact recovery command when bootstrap fails and no service stays loaded", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const target = launchAgentPath(root);
+    const domain = `gui/${process.getuid?.() ?? 0}`;
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      bootstrapRetries: 1,
+      bootstrapRetryDelayMs: 5,
+      sleep: () => {},
+      launchctl: (args) => {
+        if (args[0] === "print") throw new Error("not loaded");
+        if (args[0] === "bootstrap") {
+          const error = new Error("Command failed") as Error & { stderr?: string };
+          error.stderr = "Bootstrap failed: 5: Input/output error";
+          throw error;
+        }
+        return "";
+      }
+    })).toThrow(new RegExp(`service is now unloaded.*launchctl bootstrap ${domain} ${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+
+    // When a previous plist existed and reloading it also fails, report both and give the load command.
+    const previousPlist = launchAgentPlist({
+      program: [process.execPath, "/old/cli.js", "supervisor", "run"],
+      dataDir: "/old/data",
+      logPath: path.join(root, "log", "old.log")
+    });
+    fs.writeFileSync(target, previousPlist, { mode: 0o644 });
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      bootstrapRetries: 0,
+      bootstrapRetryDelayMs: 5,
+      sleep: () => {},
+      launchctl: (args) => {
+        if (args[0] === "print") throw new Error("not loaded");
+        if (args[0] === "bootstrap") throw new Error("Bootstrap failed: 5");
+        return "";
+      }
+    })).toThrow(new RegExp(`reloading the previous plist also failed.*previous plist has been restored.*service is now unloaded.*launchctl bootstrap ${domain}`));
+    expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
+  });
+
+  test("aborts before overwriting plist when previous job stays loaded past bootout wait timeout", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const target = launchAgentPath(root);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const previousPlist = launchAgentPlist({
+      program: [process.execPath, "/old/cli.js", "supervisor", "run"],
+      dataDir: "/old/data",
+      logPath: path.join(root, "log", "old.log")
+    });
+    fs.writeFileSync(target, previousPlist, { mode: 0o644 });
+    const calls: string[][] = [];
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      bootoutWaitMs: 0,
+      pollIntervalMs: 1,
+      sleep: () => {},
+      launchctl: (args) => {
+        calls.push(args);
+        if (args[0] === "print") return "state = running\npid = 999\n";
+        return "";
+      }
+    })).toThrow(/previous supervisor user agent was still loaded after 1s; aborted before overwriting/);
+    expect(calls.map((args) => args[0])).toEqual(["bootout", "print"]);
+    expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
+  });
+
+  test("replace:false restores the previous plist when bootstrap fails", () => {
+    const { root, dataDir } = setup();
+    const entry = path.join(root, "cli.js");
+    fs.writeFileSync(entry, "");
+    const target = launchAgentPath(root);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const previousPlist = launchAgentPlist({
+      program: [process.execPath, "/old/cli.js", "supervisor", "run"],
+      dataDir: "/old/data",
+      logPath: path.join(root, "log", "old.log")
+    });
+    fs.writeFileSync(target, previousPlist, { mode: 0o644 });
+    expect(() => installLaunchAgent({
+      program: [process.execPath, entry, "supervisor", "run"],
+      dataDir,
+      logPath: path.join(root, "log", "d.log"),
+      homeDir: root,
+      replace: false,
+      launchctl: (args) => {
+        if (args[0] === "bootstrap") throw new Error("Bootstrap failed: 5");
+        return "";
+      }
+    })).toThrow("Bootstrap failed: 5");
+    expect(fs.readFileSync(target, "utf8")).toBe(previousPlist);
+  });
+
+  test("tt supervisor install --print and uninstall --print preview without mutating disk or launchd", async () => {
+    const { root, dataDir, cwd, run, runText, store } = setup();
+    const home = path.join(root, "home");
+    const db = store();
+    db.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
+    db.addWorker({ worker_id: "w2", harness: "codex", cwd, permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, "human:op", "t");
+    db.setDesired("w2", "stopped", "human:op", "t");
+    const stateRoot = supervisorRootFor(dataDir);
+    const paths = supervisorPaths(stateRoot.dir);
+    fs.writeFileSync(paths.lock, JSON.stringify({ pid: 43210, process_started_at: "Sat Nov 28 10:00:00 2026" }));
+    const existingPlistPath = launchAgentPath(home);
+    fs.mkdirSync(path.dirname(existingPlistPath), { recursive: true });
+    const existingPlist = launchAgentPlist({
+      program: ["/old/node", "/old/dist/cli.js", "supervisor", "run"],
+      dataDir,
+      stateBase: path.dirname(stateRoot.dir),
+      logPath: paths.launchdLog,
+      searchPath: "/old/bin"
+    });
+    fs.writeFileSync(existingPlistPath, existingPlist, { mode: 0o644 });
+
+    const calls: string[][] = [];
+    const commandOptions: SupervisorCommandOptions = {
+      homeDir: home,
+      platform: "darwin",
+      launchctl: (args) => {
+        calls.push(args);
+        if (args[0] === "print") return "state = running\npid = 43210\nprogram = /old/node\n";
+        throw new Error(`unexpected launchctl write: ${args.join(" ")}`);
+      },
+      liveness: (pid) => pid === 43210 ? "alive" : "gone",
+      inspector: {
+        inspect: (pid) => pid === 43210
+          ? { pid: 43210, ppid: 1, command: "/old/node /old/dist/cli.js supervisor run", startTime: "Sat Nov 28 10:00:00 2026" }
+          : null
+      }
+    };
+
+    const preview = await run(["install"], { print: true }, null, commandOptions);
+    expect(preview).toMatchObject({
+      status: "preview",
+      action: "install",
+      plist_path: existingPlistPath,
+      data_dir: dataDir,
+      state_dir: stateRoot.dir,
+      path: process.env.PATH,
+      running_daemon: {
+        pid: 43210,
+        program: "/old/node /old/dist/cli.js supervisor run"
+      },
+      workers_to_restart: 1
+    });
+    expect(preview.plist).toContain("<key>ProgramArguments</key>");
+    expect(fs.readFileSync(existingPlistPath, "utf8")).toBe(existingPlist);
+    expect(calls.every((args) => args[0] === "print")).toBe(true);
+
+    const textPreview = await runText(["install"], { print: true }, commandOptions);
+    expect(textPreview).toContain("Supervisor install preview (nothing was written or restarted):");
+    expect(textPreview).toContain("pid 43210 (/old/node /old/dist/cli.js supervisor run)");
+    expect(textPreview).toContain("1 worker would restart");
+
+    calls.length = 0;
+    const uninstallPreview = await run(["uninstall"], { print: true }, null, commandOptions);
+    expect(uninstallPreview).toMatchObject({
+      status: "preview",
+      action: "uninstall",
+      plist_path: existingPlistPath,
+      installed: true,
+      loaded: true,
+      running_daemon: { pid: 43210 },
+      workers_to_stop: 1
+    });
+    expect(fs.existsSync(existingPlistPath)).toBe(true);
+    expect(calls.every((args) => args[0] === "print")).toBe(true);
+  });
+
+  test("tt supervisor install --print does not create state on an empty data dir", async () => {
+    const { root, dataDir, run } = setup();
+    const home = path.join(root, "empty-home");
+    const preview = await run(["install"], { print: true }, null, {
+      homeDir: home,
+      platform: "darwin",
+      launchctl: () => { throw new Error("not loaded"); }
+    });
+    expect(preview).toMatchObject({ status: "preview", running_daemon: null, workers_to_restart: 0 });
+    expect(fs.existsSync(supervisorRootFor(dataDir).dir)).toBe(false);
+    expect(fs.existsSync(launchAgentPath(home))).toBe(false);
+  });
+
+  test("tt supervisor refuses unknown options before mutating anything", async () => {
+    const { root, run } = setup();
+    const home = path.join(root, "home");
+    const calls: string[][] = [];
+    const opts: SupervisorCommandOptions = {
+      homeDir: home,
+      platform: "darwin",
+      launchctl: (args) => { calls.push(args); }
+    };
+    await expect(run(["install"], { bogus: true }, null, opts)).rejects.toThrow("Unknown option --bogus for tt supervisor install");
+    await expect(run(["uninstall"], { bogus: true }, null, opts)).rejects.toThrow("Unknown option --bogus for tt supervisor uninstall");
+    await expect(run(["status"], { print: true }, null, opts)).rejects.toThrow("Unknown option --print for tt supervisor status");
+    await expect(run(["install", "extra"], {}, null, opts)).rejects.toThrow("does not take positional arguments");
+    expect(calls).toEqual([]);
+    expect(fs.existsSync(launchAgentPath(home))).toBe(false);
+  });
+
+  test("tt supervisor install reports old pid/program to new pid/program when restarting", async () => {
+    const { root, dataDir, cwd, run, runText, store } = setup();
+    const home = path.join(root, "home");
+    const db = store();
+    db.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
+    const stateRoot = supervisorRootFor(dataDir);
+    const paths = supervisorPaths(stateRoot.dir);
+    fs.writeFileSync(paths.lock, JSON.stringify({ pid: 41001, process_started_at: "Sat Nov 28 10:00:00 2026" }));
+    const existingPlistPath = launchAgentPath(home);
+    fs.mkdirSync(path.dirname(existingPlistPath), { recursive: true });
+    fs.writeFileSync(existingPlistPath, launchAgentPlist({
+      program: ["/old/node", "/old/dist/cli.js", "supervisor", "run"],
+      dataDir,
+      stateBase: path.dirname(stateRoot.dir),
+      logPath: paths.launchdLog
+    }), { mode: 0o644 });
+
+    let loaded = true;
+    let currentPid = 41001;
+    const entry = path.join(root, "dist-cli.js");
+    fs.writeFileSync(entry, "");
+    const opts: SupervisorCommandOptions = {
+      homeDir: home,
+      platform: "darwin",
+      program: [process.execPath, entry, "supervisor", "run"],
+      sleep: () => {},
+      startupWaitMs: 50,
+      launchctl: (args) => {
+        if (args[0] === "bootout") {
+          loaded = false;
+          return "";
+        }
+        if (args[0] === "bootstrap") {
+          loaded = true;
+          currentPid = 52002;
+          fs.writeFileSync(paths.lock, JSON.stringify({ pid: 52002, process_started_at: "Sat Nov 28 10:05:00 2026" }));
+          return "";
+        }
+        if (args[0] === "print") {
+          if (!loaded) throw new Error("not loaded");
+          return `state = running\npid = ${currentPid}\n`;
+        }
+        return "";
+      },
+      liveness: (pid) => pid === currentPid ? "alive" : "gone",
+      inspector: {
+        inspect: (pid) => pid === 41001
+          ? { pid: 41001, ppid: 1, command: "/old/node /old/dist/cli.js supervisor run", startTime: "Sat Nov 28 10:00:00 2026" }
+          : pid === 52002
+            ? { pid: 52002, ppid: 1, command: `${process.execPath} /new/dist/cli.js supervisor run`, startTime: "Sat Nov 28 10:05:00 2026" }
+            : null
+      }
+    };
+
+    const text = await runText(["install"], {}, opts);
+    expect(text).toContain("restarted supervisor (pid 41001 (/old/node /old/dist/cli.js supervisor run) -> pid 52002 (");
+    expect(text).toContain("1 worker restarting");
+
+    // Verify JSON shape as well.
+    currentPid = 52002;
+    const jsonResult = await run(["install"], {}, null, {
+      ...opts,
+      launchctl: (args) => {
+        if (args[0] === "bootout") { loaded = false; return ""; }
+        if (args[0] === "bootstrap") {
+          loaded = true;
+          currentPid = 63003;
+          fs.writeFileSync(paths.lock, JSON.stringify({ pid: 63003, process_started_at: "Sat Nov 28 10:06:00 2026" }));
+          return "";
+        }
+        if (args[0] === "print") {
+          if (!loaded) throw new Error("not loaded");
+          return `state = running\npid = ${currentPid}\n`;
+        }
+        return "";
+      },
+      inspector: {
+        inspect: (pid) => pid === 52002
+          ? { pid: 52002, ppid: 1, command: `${process.execPath} /new/dist/cli.js supervisor run`, startTime: "Sat Nov 28 10:05:00 2026" }
+          : pid === 63003
+            ? { pid: 63003, ppid: 1, command: `${process.execPath} /new2/dist/cli.js supervisor run`, startTime: "Sat Nov 28 10:06:00 2026" }
+            : null
+      }
+    });
+    expect(jsonResult).toMatchObject({
+      status: "installed",
+      previous: { pid: 52002 },
+      current: { pid: 63003 },
+      workers_restarting: 1
+    });
   });
 });
 

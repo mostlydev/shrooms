@@ -251,14 +251,21 @@ describe("tt up --headless", () => {
   test("the automatic install never boots out a loaded agent; an explicit one replaces it", () => {
     const t = setup();
     const calls: string[][] = [];
+    let loaded = false;
+    const launchctl = (args: string[]) => {
+      calls.push(args);
+      if (args[0] === "bootout") loaded = false;
+      else if (args[0] === "bootstrap") loaded = true;
+      else if (args[0] === "print" && !loaded) throw new Error("Could not find service");
+    };
     const install = (replace?: boolean) => installLaunchAgent({ program: [process.execPath, "supervisor", "run"],
       dataDir: t.dataDir, logPath: path.join(t.root, "logs", "launchd.log"), homeDir: t.home,
-      launchctl: (args) => { calls.push(args); }, ...(replace === undefined ? {} : { replace }) });
+      launchctl, sleep: () => {}, ...(replace === undefined ? {} : { replace }) });
     install(false);
     expect(calls.map((args) => args[0])).toEqual(["bootstrap"]);
     calls.length = 0;
     install();
-    expect(calls.map((args) => args[0])).toEqual(["bootout", "bootstrap"]);
+    expect(calls.map((args) => args[0])).toEqual(["bootout", "print", "bootstrap"]);
   });
 
   test("a failed install keeps the workers and names the remedy", async () => {
