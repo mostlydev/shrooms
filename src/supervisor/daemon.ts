@@ -9,7 +9,7 @@ import { resolveBundledSkillPath } from "../skill-install.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
-import { MEMBERSHIP_RECOVERY_MS, sharingGenerations } from "./membership-gc.js";
+import { MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
 
 // The reconcile loop: it compares each worker's desired state with what is
 // running and acts. Its probes never prompt a worker or touch room presence. The
@@ -28,6 +28,9 @@ export const ANSWER_TIMEOUT_MS = 10_000;
 /** No one worker's start, probe or stop may hold up a tick longer than this. */
 export const TICK_WAIT_MS = 15_000;
 export const PROBE_TIMEOUT_MS = 5_000;
+/** How many desired-running workers a tick may start. The rest wait a few seconds. */
+export const BOOT_START_CAP = 2;
+export const BOOT_STAGGER_MS = 3_000;
 
 export type ProcessLivenessReader = (pid: number, processStartedAt: string) => "alive" | "gone" | "unknown";
 
@@ -200,10 +203,85 @@ export class Supervisor {
   }
 
   /** Each worker is reconciled independently and boundedly: one hung handshake freezes no other. */
-  async tick(): Promise<void> {
+  async tick(): Promise<number | null> {
     if (!this.reconciled) throw new SupervisorError("Reconcile recorded generations before the first tick.");
+    this.refreshFolderHolds();
+    this.scheduleStarts();
     await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
     if (!this.shuttingDown) this.reapGuards();
+    return this.nextStartDelay();
+  }
+
+  /** A missing folder holds the worker. A returned folder clears only that hold. */
+  private refreshFolderHolds(): void {
+    for (const worker of this.store.workers()) {
+      if (worker.desired !== "running") continue;
+      if (this.folderMissing(worker)) {
+        if (!worker.hold_reason) this.store.hold(worker.worker_id, "folder_missing", this.at());
+      } else if (worker.hold_reason === "folder_missing") {
+        this.store.releaseHold(worker.worker_id, "folder_missing", this.at());
+      }
+    }
+  }
+
+  /** Starts a bounded number of due workers. The rest are spread a few seconds apart. */
+  private scheduleStarts(): void {
+    const now = this.now().getTime();
+    // A worker sits in both sets while its start is awaited. Count it once.
+    const inflight = new Set([...this.pendingStarts.keys(), ...this.starting]).size;
+    // A quiet boot may start a pair together. Once any worker is up, a tick adds
+    // one, so a late tick cannot launch every overdue worker at once.
+    const limit = this.handles.size === 0 ? BOOT_START_CAP : 1;
+    const waiting = this.store.workers().filter(worker => {
+      if (worker.desired !== "running" || worker.hold_reason) return false;
+      if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
+          this.starting.has(worker.worker_id) || this.stopping.has(worker.worker_id)) return false;
+      return true;
+    }).sort((a, b) => a.worker_id.localeCompare(b.worker_id));
+    const due = waiting.filter(worker => !worker.next_start_at || Date.parse(worker.next_start_at) <= now);
+    if (due.length === 0) return;
+    const room = Math.max(0, limit - inflight);
+    const startingNow = new Set(due.slice(0, room).map(worker => worker.worker_id));
+    // Push deadlines past the next gap even if every slot is occupied.
+    // Reconciliation reads these deadlines again before it starts a worker.
+    waiting.filter(worker => !startingNow.has(worker.worker_id)).forEach((worker, index) => {
+      const earliest = now + BOOT_STAGGER_MS * (index + 1);
+      const current = worker.next_start_at ? Date.parse(worker.next_start_at) : 0;
+      if (current < earliest) this.store.setNextStart(worker.worker_id, new Date(earliest).toISOString());
+    });
+  }
+
+  private nextStartDelay(): number | null {
+    const now = this.now().getTime();
+    let soonest: number | null = null;
+    for (const worker of this.store.workers()) {
+      if (worker.desired !== "running" || worker.hold_reason || !worker.next_start_at || this.handles.has(worker.worker_id)) continue;
+      const delay = Date.parse(worker.next_start_at) - now;
+      if (delay < 0) continue;
+      soonest = soonest === null ? delay : Math.min(soonest, delay);
+    }
+    return soonest;
+  }
+
+  /** A missing folder must not signal a process group another live checkout still needs. */
+  private sharedFolderStopBlocked(workerId: string, handle: WorkerHandle): boolean {
+    const live = this.store.liveGenerations();
+    const current = live.find(row => row.worker_id === workerId && row.generation === handle.generation);
+    if (!current) return false;
+    return sharedHostBlocks(live, current, (other) => {
+      if (other.worker_id === workerId) return true;
+      const sibling = this.store.worker(other.worker_id);
+      return !sibling || sibling.desired !== "running" || this.folderMissing(sibling);
+    });
+  }
+
+  private folderMissing(worker: WorkerRow): boolean {
+    try {
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      return !spec.cwd || !fs.existsSync(spec.cwd);
+    } catch {
+      return true;
+    }
   }
 
   private reapGuards(): void {
@@ -220,6 +298,14 @@ export class Supervisor {
 
   private async reconcileWorker(worker: WorkerRow): Promise<void> {
     const handle = this.handles.get(worker.worker_id);
+    if (worker.desired === "running" && this.folderMissing(worker)) {
+      const current = this.store.worker(worker.worker_id);
+      if (current && !current.hold_reason) this.store.hold(worker.worker_id, "folder_missing", this.at());
+      if (handle && !this.stopping.has(worker.worker_id) && !this.sharedFolderStopBlocked(worker.worker_id, handle)) {
+        await this.stopHandle(worker.worker_id, handle);
+      }
+      return;
+    }
     if (worker.desired !== "running") {
       if (handle && !this.stopping.has(worker.worker_id)) {
         this.noteOperatorDeparture(worker, handle);

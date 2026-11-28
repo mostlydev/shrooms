@@ -39,7 +39,8 @@ describe("headless worker state", () => {
       overflow: "tt supervisor status",
       start_failed: "tt supervisor status",
       protocol_error: "tt supervisor status",
-      gate_ineligible: "tt supervisor status"
+      gate_ineligible: "tt supervisor status",
+      folder_missing: "restore the folder; the supervisor starts it again"
     };
     for (const [reason, remedy] of Object.entries(remedies) as Array<[HoldReason, string]>) {
       expect(holdRemedy("w1", reason)).toBe(remedy);
