@@ -11,7 +11,7 @@ import {
   type ProcessMetadata
 } from "../src/index.js";
 import { SupervisorStore, supervisorDatabasePath } from "../src/supervisor/state.js";
-import { Supervisor } from "../src/supervisor/daemon.js";
+import { BOOT_STAGGER_MS, Supervisor } from "../src/supervisor/daemon.js";
 import type { ProcessInspection } from "../src/process-utils.js";
 import { startIntakeServer } from "../src/supervisor/intake.js";
 import { MEMBERSHIP_RECOVERY_MS, recordManagedGuard, listReleasedManagedGuards } from "../src/supervisor/membership-gc.js";
@@ -904,5 +904,95 @@ describe("headless membership cleanup", () => {
     await supervisor.tick();
     expect(listReleasedManagedGuards(service.db, HOST, socketPath)).toEqual([]);
     expect(store.auditRows().filter(row => row.action === "orphan_guard_term_sent")).toHaveLength(1);
+  });
+});
+
+describe("boot queue", () => {
+  const specFor = (cwd: string, workerId: string): WorkerSpec => ({
+    worker_id: workerId, harness: "claude", cwd,
+    permissions: { harness: "claude", mode: "default" }, env: []
+  });
+
+  test("starts two desired-running workers and staggers the rest", async () => {
+    const { store, supervisor, project, advance } = await setup();
+    for (const id of ["w2", "w3", "w4"]) store.addWorker(specFor(project, id), OP, "t");
+    const startedAt = Date.parse("2026-10-26T09:00:00.000Z");
+    expect(await supervisor.tick()).toBe(BOOT_STAGGER_MS);
+    expect(["w1", "w2"].map(id => supervisor.handle(id)?.generation)).toEqual([1, 1]);
+    expect(supervisor.handle("w3")).toBeUndefined();
+    expect(supervisor.handle("w4")).toBeUndefined();
+    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS).toISOString());
+    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 2).toISOString());
+    advance(BOOT_STAGGER_MS);
+    expect(await supervisor.tick()).toBe(BOOT_STAGGER_MS);
+    expect(supervisor.handle("w3")?.generation).toBe(1);
+    expect(supervisor.handle("w4")).toBeUndefined();
+    advance(BOOT_STAGGER_MS);
+    expect(await supervisor.tick()).toBeNull();
+    expect(supervisor.handle("w4")?.generation).toBe(1);
+  });
+
+  test("a held worker stays held and a future backoff is not pulled forward", async () => {
+    const { store, supervisor, project } = await setup();
+    store.addWorker(specFor(project, "w2"), OP, "t");
+    store.addWorker(specFor(project, "w3"), OP, "t");
+    store.hold("w2", "crash_loop", "t");
+    const later = "2026-10-26T09:05:00.000Z";
+    store.setNextStart("w3", later);
+    await supervisor.tick();
+    expect(supervisor.handle("w1")?.generation).toBe(1);
+    expect(supervisor.handle("w2")).toBeUndefined();
+    expect(supervisor.handle("w3")).toBeUndefined();
+    expect(store.worker("w2")).toMatchObject({ desired: "running", hold_reason: "crash_loop", next_start_at: null });
+    expect(store.worker("w3")?.next_start_at).toBe(later);
+  });
+
+  test("a missing folder holds the worker until the folder returns", async () => {
+    const { store, supervisor, project } = await setup();
+    const missing = path.join(path.dirname(project), "gone");
+    store.addWorker(specFor(missing, "w2"), OP, "t");
+    await supervisor.tick();
+    expect(supervisor.handle("w1")?.generation).toBe(1);
+    expect(supervisor.handle("w2")).toBeUndefined();
+    expect(store.worker("w2")).toMatchObject({ desired: "running", hold_reason: "folder_missing" });
+    fs.mkdirSync(missing);
+    await supervisor.tick();
+    expect(supervisor.handle("w2")?.generation).toBe(1);
+    expect(store.worker("w2")?.hold_reason).toBeNull();
+  });
+
+  test("a missing folder does not replace another hold or a stop", async () => {
+    const { store, supervisor, project } = await setup();
+    const missing = path.join(path.dirname(project), "gone");
+    store.addWorker(specFor(missing, "w2"), OP, "t");
+    store.addWorker(specFor(missing, "w3"), OP, "t");
+    store.hold("w2", "crash_loop", "t");
+    store.setDesired("w3", "stopped", OP, "t");
+    await supervisor.tick();
+    fs.mkdirSync(missing);
+    await supervisor.tick();
+    expect(store.worker("w2")).toMatchObject({ desired: "running", hold_reason: "crash_loop" });
+    expect(store.worker("w3")).toMatchObject({ desired: "stopped", hold_reason: null });
+    expect(supervisor.handle("w2")).toBeUndefined();
+    expect(supervisor.handle("w3")).toBeUndefined();
+  });
+
+  test("a running worker whose folder disappears is held without a crash and starts again when it returns", async () => {
+    const { store, supervisor, adapter, project } = await setup();
+    await supervisor.tick();
+    const first = adapter.handles[0];
+    expect(first.generation).toBe(1);
+    fs.rmSync(project, { recursive: true });
+    await supervisor.tick();
+    expect(first.stopped).toBe(true);
+    expect(supervisor.handle("w1")).toBeUndefined();
+    expect(store.worker("w1")).toMatchObject({ desired: "running", hold_reason: "folder_missing" });
+    const crashes = () => store.db.prepare("SELECT COUNT(*) AS count FROM crashes WHERE worker_id = 'w1'").get();
+    expect(crashes()).toEqual({ count: 0 });
+    fs.mkdirSync(project);
+    await supervisor.tick();
+    expect(supervisor.handle("w1")?.generation).toBe(2);
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+    expect(crashes()).toEqual({ count: 0 });
   });
 });

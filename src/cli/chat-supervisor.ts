@@ -116,6 +116,7 @@ export function unopenedHeadlessRooms(openPaths: ReadonlySet<string>, view: Head
 }
 
 export function holdRemedy(workerId: string, reason: HoldReason): string {
+  if (reason === "folder_missing") return "restore the folder; the supervisor starts it again";
   if (RESUME_HOLDS.has(reason)) return `tt supervisor resume ${workerId}`;
   if (FRESH_HOLDS.has(reason)) return `tt supervisor restart ${workerId} --fresh`;
   return "tt supervisor status";

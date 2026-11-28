@@ -23,7 +23,9 @@ export type HoldReason =
   /** A permission prompt's denial couldn't be delivered, so the worker may still be waiting on it. */
   | "deny_undelivered"
   /** Recorded by an earlier version's human gate; a resume clears it like any other hold. */
-  | "gate_ineligible";
+  | "gate_ineligible"
+  /** The worker's folder is gone. The record stays, and it starts again when the folder returns. */
+  | "folder_missing";
 
 export interface WorkerRow {
   worker_id: string;
@@ -385,6 +387,15 @@ export class SupervisorStore {
   hold(workerId: string, reason: HoldReason, at: string): void {
     this.db.prepare("UPDATE workers SET hold_reason = ?, next_start_at = NULL WHERE worker_id = ?").run(reason, workerId);
     this.audit(at, "supervisor", "hold", workerId, { reason });
+  }
+
+  /** Drops one hold reason when its condition has cleared. Other holds stay. */
+  releaseHold(workerId: string, reason: HoldReason, at: string): boolean {
+    const changed = this.db.prepare("UPDATE workers SET hold_reason = NULL WHERE worker_id = ? AND hold_reason = ?")
+      .run(workerId, reason);
+    if (changed.changes !== 1) return false;
+    this.audit(at, "supervisor", "hold_released", workerId, { reason });
+    return true;
   }
 
   setNextStart(workerId: string, at: string | null): void {

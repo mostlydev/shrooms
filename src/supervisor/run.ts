@@ -128,20 +128,23 @@ export async function runSupervisor(options: RunSupervisorOptions): Promise<void
     log(`supervisor running (pid ${process.pid}, ${paths.socket})`);
     // launchd reopens its file at each spawn, so rotating it here applies from the next one.
     rotateLog(paths.launchdLog);
+    const interval = options.tickIntervalMs ?? TICK_INTERVAL_MS;
     const tick = async () => {
       if (stopping) return;
+      let delay = interval;
       try {
-        await supervisor.tick();
+        const sooner = await supervisor.tick();
+        if (sooner != null && sooner < delay) delay = Math.max(0, sooner);
       } catch (error) {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+      if (!stopping) timer = setTimeout(() => { void tick(); }, delay);
     };
     void tick();
-    timer = setInterval(() => { void tick(); }, options.tickIntervalMs ?? TICK_INTERVAL_MS);
     await stopped;
   } finally {
     stopping = true;
-    if (timer) clearInterval(timer);
+    if (timer) clearTimeout(timer);
     for (const cleanup of cleanups.splice(0).reverse()) {
       try { await cleanup(); } catch (error) { log(`cleanup failed: ${error instanceof Error ? error.message : String(error)}`); }
     }

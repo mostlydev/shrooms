@@ -28,6 +28,9 @@ export const ANSWER_TIMEOUT_MS = 10_000;
 /** No one worker's start, probe or stop may hold up a tick longer than this. */
 export const TICK_WAIT_MS = 15_000;
 export const PROBE_TIMEOUT_MS = 5_000;
+/** How many desired-running workers a tick may start. The rest wait a few seconds. */
+export const BOOT_START_CAP = 2;
+export const BOOT_STAGGER_MS = 3_000;
 
 export type ProcessLivenessReader = (pid: number, processStartedAt: string) => "alive" | "gone" | "unknown";
 
@@ -200,10 +203,62 @@ export class Supervisor {
   }
 
   /** Each worker is reconciled independently and boundedly: one hung handshake freezes no other. */
-  async tick(): Promise<void> {
+  async tick(): Promise<number | null> {
     if (!this.reconciled) throw new SupervisorError("Reconcile recorded generations before the first tick.");
+    this.refreshFolderHolds();
+    this.scheduleStarts();
     await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
     if (!this.shuttingDown) this.reapGuards();
+    return this.nextStartDelay();
+  }
+
+  /** A missing folder holds the worker. A returned folder clears only that hold. */
+  private refreshFolderHolds(): void {
+    for (const worker of this.store.workers()) {
+      if (worker.desired !== "running") continue;
+      if (this.folderMissing(worker)) {
+        if (!worker.hold_reason) this.store.hold(worker.worker_id, "folder_missing", this.at());
+      } else if (worker.hold_reason === "folder_missing") {
+        this.store.releaseHold(worker.worker_id, "folder_missing", this.at());
+      }
+    }
+  }
+
+  /** Starts at most BOOT_START_CAP due workers. The rest are spread a few seconds apart. */
+  private scheduleStarts(): void {
+    const now = this.now().getTime();
+    const inflight = this.pendingStarts.size + this.starting.size;
+    const due = this.store.workers().filter(worker => {
+      if (worker.desired !== "running" || worker.hold_reason) return false;
+      if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
+          this.starting.has(worker.worker_id) || this.stopping.has(worker.worker_id)) return false;
+      return !worker.next_start_at || Date.parse(worker.next_start_at) <= now;
+    }).sort((a, b) => a.worker_id.localeCompare(b.worker_id));
+    const room = Math.max(0, BOOT_START_CAP - inflight);
+    due.slice(room).forEach((worker, index) => {
+      this.store.setNextStart(worker.worker_id, new Date(now + BOOT_STAGGER_MS * (index + 1)).toISOString());
+    });
+  }
+
+  private nextStartDelay(): number | null {
+    const now = this.now().getTime();
+    let soonest: number | null = null;
+    for (const worker of this.store.workers()) {
+      if (worker.desired !== "running" || worker.hold_reason || !worker.next_start_at || this.handles.has(worker.worker_id)) continue;
+      const delay = Date.parse(worker.next_start_at) - now;
+      if (delay < 0) continue;
+      soonest = soonest === null ? delay : Math.min(soonest, delay);
+    }
+    return soonest;
+  }
+
+  private folderMissing(worker: WorkerRow): boolean {
+    try {
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      return !spec.cwd || !fs.existsSync(spec.cwd);
+    } catch {
+      return true;
+    }
   }
 
   private reapGuards(): void {
@@ -220,6 +275,12 @@ export class Supervisor {
 
   private async reconcileWorker(worker: WorkerRow): Promise<void> {
     const handle = this.handles.get(worker.worker_id);
+    if (worker.desired === "running" && this.folderMissing(worker)) {
+      const current = this.store.worker(worker.worker_id);
+      if (current && !current.hold_reason) this.store.hold(worker.worker_id, "folder_missing", this.at());
+      if (handle && !this.stopping.has(worker.worker_id)) await this.stopHandle(worker.worker_id, handle);
+      return;
+    }
     if (worker.desired !== "running") {
       if (handle && !this.stopping.has(worker.worker_id)) {
         this.noteOperatorDeparture(worker, handle);
