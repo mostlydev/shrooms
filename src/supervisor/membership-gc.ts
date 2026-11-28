@@ -109,6 +109,10 @@ export function hasSharedGeneration(generations: GenerationRow[], target: Genera
   return generations.some(other => sharesHost(target, other));
 }
 
+export function sharingGenerations(generations: GenerationRow[], target: GenerationRow): GenerationRow[] {
+  return generations.filter(other => sharesHost(target, other));
+}
+
 /**
  * A shared host blocks cleanup while any live generation on it is not itself a
  * cleanup target. When every one of them is, the last session can stop.

@@ -650,6 +650,81 @@ describe("headless membership cleanup", () => {
     expect(store.worker("w2")?.desired).toBe("stopped");
   });
 
+  test("an enrolled sibling survives another generation's join timeout", async () => {
+    const { service, store, supervisor, adapter, roomId, project, advance } = await setup({ gcClock: true });
+    store.addWorker({ worker_id: "w2", harness: "claude", cwd: project,
+      permissions: { harness: "claude", mode: "default" }, env: [] }, OP, "t");
+    await supervisor.tick();
+    const enrolled = adapter.handles.find(handle => handle.spec.worker_id === "w1");
+    const pending = adapter.handles.find(handle => handle.spec.worker_id === "w2");
+    expect(enrolled).toBeDefined();
+    expect(pending).toBeDefined();
+    const join = (handle: FakeHandle, agent: string, session: string) => {
+      handle.emit({ type: "session", session_id: session });
+      const meta: ProcessMetadata = { host_id: HOST, pid: handle.pid, process_started_at: handle.processStartedAt,
+        session_kind: "harness_cli", display_name: "claude", harness_name: "claude", harness_session_id: `harness:${session}`,
+        harness_host_id: HOST, harness_pid: handle.pid, harness_process_started_at: handle.processStartedAt };
+      service.joinPath({ agent_id: agent, context_path: project, process_metadata: meta });
+      new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id: agent, process_metadata: meta },
+        { room_id: roomId, env: handle.spec.supervisor_env ?? {}, host_id: HOST });
+    };
+    join(enrolled!, "claude:a", "s1");
+    pending!.emit({ type: "session", session_id: "s2" });
+    store.db.prepare("UPDATE generations SET pgid = 42 WHERE ended_at IS NULL").run();
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await supervisor.tick();
+    expect(enrolled!.stopped).toBe(false);
+    expect(pending!.stopped).toBe(false);
+    expect(store.worker("w1")?.desired).toBe("running");
+    expect(store.worker("w2")?.desired).toBe("running");
+    expect(store.auditRows().some(row => row.action === "join_timeout")).toBe(false);
+  });
+
+  test("a restart during the join-timeout probe is not overwritten", async () => {
+    const { store, supervisor, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    advance(MEMBERSHIP_RECOVERY_MS);
+    const probe = handle.probe.bind(handle);
+    handle.probe = async () => {
+      store.requestRestart("w1", false, OP, new Date().toISOString());
+      return probe();
+    };
+    await supervisor.tick();
+    expect(store.worker("w1")).toMatchObject({ desired: "running", restart_next: 1 });
+    expect(handle.stopped).toBe(false);
+    expect(store.auditRows("w1").some(row => row.action === "join_timeout")).toBe(false);
+  });
+
+  test("a shared stop refuses when sibling identity changes before commit", async () => {
+    const { store, supervisor, adapter, project } = await setup({ gcClock: true });
+    store.addWorker({ worker_id: "w2", harness: "claude", cwd: project,
+      permissions: { harness: "claude", mode: "default" }, env: [] }, OP, "t");
+    await supervisor.tick();
+    const first = adapter.handles.find(handle => handle.spec.worker_id === "w1")!;
+    const second = adapter.handles.find(handle => handle.spec.worker_id === "w2")!;
+    store.db.prepare("UPDATE generations SET pgid = 42 WHERE ended_at IS NULL").run();
+    const target = () => ({ worker_id: "w1", generation: first.generation, pid: first.pid,
+      process_started_at: first.processStartedAt, desired_version: store.worker("w1")!.desired_version });
+    const detail = { reason: "left", room_id: "room", agent_id: "claude:a" };
+    const sibling = () => ({ worker_id: "w2", generation: second.generation, pid: second.pid,
+      process_started_at: second.processStartedAt, desired_version: store.worker("w2")!.desired_version });
+    expect(store.requestGenerationStop(target(), "supervisor", "t", detail)).toBe(false);
+    expect(store.requestGenerationStop(target(), "supervisor", "t", detail,
+      [{ ...sibling(), desired_version: sibling().desired_version + 1 }])).toBe(false);
+    expect(store.requestGenerationStop(target(), "supervisor", "t", detail,
+      [{ ...sibling(), pid: second.pid + 1 }])).toBe(false);
+    const captured = sibling();
+    store.requestRestart("w2", false, OP, "t");
+    expect(store.requestGenerationStop(target(), "supervisor", "t", detail, [captured])).toBe(false);
+    expect(store.worker("w1")?.desired).toBe("running");
+    expect(store.worker("w2")).toMatchObject({ desired: "running", restart_next: 1 });
+    store.clearRestart("w2");
+    expect(store.requestGenerationStop(target(), "supervisor", "t", detail, [sibling()])).toBe(true);
+    expect(store.worker("w1")?.desired).toBe("stopped");
+    expect(store.worker("w2")?.desired).toBe("running");
+    expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(true);
+  });
+
   test("gives a lost membership time to recover and stops it after that window", async () => {
     const { service, store, supervisor, workerJoins, startWorker, advance } = await setup({ gcClock: true });
     const handle = await startWorker();

@@ -2,7 +2,7 @@ import os from "node:os";
 import type { TalkingStickService } from "../service.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
-import { findWorkerGcTarget, listReleasedManagedGuards, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
+import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
 import type { GenerationRow } from "./state.js";
 import type { Harness } from "./adapter.js";
 
@@ -28,10 +28,12 @@ export interface RoomBridge {
    */
   sessionStarted(input: { harness: Harness; session_id: string; pid: number; process_started_at: string }): void;
   lostSessions(input: { harness: Harness; session_id: string }): Array<{ room_id: string; agent_id: string }>;
-  /** Inspect the room and commit a stop while a concurrent recovery cannot replace that evidence. */
-  withGcTarget?(socket: string, generation: GenerationRow, now: Date, stop: (target: WorkerGcTarget) => boolean): boolean;
-  /** Whether this generation is already a membership-cleanup target. Does not stop it. */
-  gcTarget?(socket: string, generation: GenerationRow, now: Date): WorkerGcTarget | null;
+  /**
+   * Inspect this generation and every listed peer under one room write lock,
+   * then commit the stop before that lock is released.
+   */
+  withGcTarget?(socket: string, generation: GenerationRow, peers: GenerationRow[], now: Date,
+    stop: (target: WorkerGcTarget) => boolean): boolean;
   /** An operator stop marks this generation's memberships departed without a room leave. */
   recordStoppedDeparture?(address: string, tokenHash: string, at: string): void;
   forgetGeneration?(address: string, tokenHash: string): void;
@@ -102,13 +104,12 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     lostSessions(input) {
       return service.findLostMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` });
     },
-    gcTarget(socket, generation, now) {
-      return findWorkerGcTarget(service.db, hostId, socket, generation, now);
-    },
-    withGcTarget(socket, generation, now, stop) {
+    withGcTarget(socket, generation, peers, now, stop) {
       return withImmediateTransaction(service.db, () => {
         const target = findWorkerGcTarget(service.db, hostId, socket, generation, now);
-        return target ? stop(target) : false;
+        if (!target || sharingGenerations(peers, generation).some(peer =>
+          !findWorkerGcTarget(service.db, hostId, socket, peer, now))) return false;
+        return stop(target);
       });
     },
     recordStoppedDeparture(address, tokenHash, at) {

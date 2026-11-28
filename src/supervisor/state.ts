@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
-import { hasSharedGeneration } from "./membership-gc.js";
+import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
 import type { InputMode, InputOutcome, WorkerSpec } from "./adapter.js";
 
 // The supervisor's durable desired and observed state, in its own database
@@ -38,6 +38,15 @@ export interface WorkerRow {
   fresh_next: number;
   /** Set by an operator's restart: the running generation is stopped and started again. */
   restart_next: number;
+}
+
+/** A sibling generation the room already found eligible to stop, fenced by identity and desired version. */
+export interface SharedHostCensus {
+  worker_id: string;
+  generation: number;
+  pid: number | null;
+  process_started_at: string | null;
+  desired_version: number;
 }
 
 export interface GenerationRow {
@@ -320,12 +329,13 @@ export class SupervisorStore {
 
   /**
    * Request a stop only while the exact generation still owns this process.
-   * `permitShared` is set only when every other live generation on this host is
-   * also a cleanup target, so the last session of a shared host can stop.
+   * `census` is the sibling generations the room transaction found eligible.
+   * It is checked again here, including each sibling's desired version, so a
+   * change before this transaction commits does not stop a shared host.
    */
   requestGenerationStop(target: { worker_id: string; generation: number; pid: number; process_started_at: string;
     desired_version: number }, actor: string, at: string, detail: { reason: string; room_id: string; agent_id: string },
-    options?: { permitShared?: boolean }): boolean {
+    census: SharedHostCensus[] = []): boolean {
     return this.transaction(() => {
       const worker = this.worker(target.worker_id);
       const current = this.latestGeneration(target.worker_id);
@@ -333,11 +343,42 @@ export class SupervisorStore {
           worker.desired_version !== target.desired_version ||
           !current || current.ended_at || current.generation !== target.generation || current.pid !== target.pid ||
           current.process_started_at?.trim() !== target.process_started_at.trim() ||
-          (hasSharedGeneration(this.liveGenerations(), current) && !options?.permitShared)) return false;
+          !this.sharedCensusMatches(current, census)) return false;
       this.db.prepare(`UPDATE workers SET desired = 'stopped', desired_version = desired_version + 1,
         next_start_at = NULL WHERE worker_id = ?`).run(target.worker_id);
       this.audit(at, actor, "membership_stop", target.worker_id, { ...detail, generation: target.generation, pid: target.pid, desired_version: worker.desired_version + 1 });
       return true;
+    });
+  }
+
+  /** A managed generation that never enrolled. A live sibling on the same host keeps the process. */
+  stopForJoinTimeout(target: { worker_id: string; generation: number; pid: number; process_started_at: string;
+    desired_version: number }, at: string): boolean {
+    return this.transaction(() => {
+      const worker = this.worker(target.worker_id);
+      const current = this.generation(target.worker_id, target.generation);
+      if (!worker || worker.desired !== "running" || worker.restart_next || worker.hold_reason ||
+          worker.desired_version !== target.desired_version ||
+          !current || current.ended_at || current.pid !== target.pid ||
+          current.process_started_at?.trim() !== target.process_started_at.trim() ||
+          hasSharedGeneration(this.liveGenerations(), current)) return false;
+      this.db.prepare(`UPDATE workers SET desired = 'stopped', desired_version = desired_version + 1,
+        next_start_at = NULL WHERE worker_id = ?`).run(target.worker_id);
+      this.audit(at, "supervisor", "join_timeout", target.worker_id, { generation: target.generation, pid: target.pid });
+      return true;
+    });
+  }
+
+  private sharedCensusMatches(current: GenerationRow, census: SharedHostCensus[]): boolean {
+    const peers = sharingGenerations(this.liveGenerations(), current);
+    if (peers.length !== census.length) return false;
+    return peers.every(peer => {
+      const expected = census.find(row => row.worker_id === peer.worker_id && row.generation === peer.generation);
+      const worker = expected ? this.worker(expected.worker_id) : undefined;
+      return !!expected && !!worker && worker.desired === "running" && !worker.restart_next &&
+        !worker.hold_reason?.startsWith("prior_generation_") && worker.desired_version === expected.desired_version &&
+        peer.pid === expected.pid &&
+        (peer.process_started_at?.trim() ?? "") === (expected.process_started_at?.trim() ?? "");
     });
   }
 
