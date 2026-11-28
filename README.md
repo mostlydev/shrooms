@@ -146,7 +146,8 @@ terminal and leave it open.
 Headless agents approve their own tool use and run with your account's access, since no one is
 at their keyboard to approve prompts. Use `--restricted` to start new workers under each
 harness's own permission rules instead. The supervisor denies any tool request that still needs
-approval.
+approval, so a restricted worker never waits on a prompt; it can only do what its own settings
+already allow.
 
 ### 3. Check on the rooms
 
@@ -173,6 +174,10 @@ and run `rooms chat`, `claude` and `codex`, one in each. Enter `/rooms` in Claud
 or Antigravity (`agy`), or `$rooms` in Codex, and wait for both joins to appear in `rooms chat`.
 Then type the task in `rooms chat` and press Enter. Inside Herdr or tmux, `rooms up` opens the agents
 and chat for you.
+
+A visible agent that stops at a permission prompt holds up the room until someone answers in its
+pane. To have each harness skip those prompts by default, see
+[Make agents skip permission prompts by default](docs/skip-permission-prompts.md).
 
 ## Turns and room roles
 
@@ -271,6 +276,7 @@ A manager session starts rooms and asks them questions without joining; see
 - [Operator chat, room commands, and troubleshooting](docs/reference.md)
 - [Customize collaboration instructions and roles](docs/reference.md#editable-collaboration-instructions)
 - [Headless rooms and the supervisor (preview)](docs/supervisor.md)
+- [Make agents skip permission prompts by default](docs/skip-permission-prompts.md)
 - [Changes and release notes](CHANGELOG.md)
 
 ## Development
