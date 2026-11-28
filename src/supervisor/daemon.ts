@@ -2,13 +2,14 @@ import fs from "node:fs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { AuthModeError, WorkerExecutableError, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type WorkerEvent, type WorkerHandle,
   type WorkerSpec } from "./adapter.js";
-import type { GenerationState, SupervisorStore, WorkerRow } from "./state.js";
+import type { GenerationRow, GenerationState, SharedHostCensus, SupervisorStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import type { RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
+import { MEMBERSHIP_RECOVERY_MS, sharingGenerations } from "./membership-gc.js";
 
 // The reconcile loop: it compares each worker's desired state with what is
 // running and acts. Its probes never prompt a worker or touch room presence. The
@@ -220,7 +221,10 @@ export class Supervisor {
   private async reconcileWorker(worker: WorkerRow): Promise<void> {
     const handle = this.handles.get(worker.worker_id);
     if (worker.desired !== "running") {
-      if (handle && !this.stopping.has(worker.worker_id)) await this.stopHandle(worker.worker_id, handle);
+      if (handle && !this.stopping.has(worker.worker_id)) {
+        this.noteOperatorDeparture(worker, handle);
+        await this.stopHandle(worker.worker_id, handle);
+      }
       return;
     }
     if (handle) {
@@ -240,7 +244,8 @@ export class Supervisor {
       else this.probeUnknown.delete(worker.worker_id);
       if (liveness === "alive") {
         this.recoverMembership(worker, handle);
-        if (this.requestMembershipStop(worker, handle)) {
+        this.retractOperatorDeparture(worker, handle);
+        if (this.requestMembershipStop(worker, handle) || this.requestJoinTimeout(worker, handle)) {
           await this.stopHandle(worker.worker_id, handle);
           return;
         }
@@ -269,11 +274,80 @@ export class Supervisor {
     if (!generation || generation.pid !== handle.pid ||
         generation.process_started_at?.trim() !== handle.processStartedAt.trim()) return false;
     try {
-      return this.bridge.withGcTarget(this.socketPath, generation, this.now(), (target) =>
-        this.store.requestGenerationStop({ ...target, desired_version: worker.desired_version }, "supervisor", this.at(), target));
+      const live = this.store.liveGenerations();
+      const census = this.sharedCensus(generation, live);
+      const versionOf = (row: GenerationRow) => row.worker_id === worker.worker_id
+        ? worker.desired_version : census.find(peer => peer.worker_id === row.worker_id && peer.generation === row.generation)?.desired_version;
+      return this.bridge.withGcTarget(this.socketPath, generation, live, this.now(), versionOf, (target) =>
+        this.store.requestGenerationStop({ ...target, desired_version: worker.desired_version }, "supervisor", this.at(), target, census));
     } catch (error) {
       this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
       return false;
+    }
+  }
+
+  /** Sibling identity captured for the supervisor transaction that commits the stop. */
+  private sharedCensus(generation: GenerationRow, live: GenerationRow[]): SharedHostCensus[] {
+    return sharingGenerations(live, generation).map(peer => ({
+      worker_id: peer.worker_id, generation: peer.generation, pid: peer.pid,
+      process_started_at: peer.process_started_at,
+      desired_version: this.store.worker(peer.worker_id)?.desired_version ?? -1
+    }));
+  }
+
+  /** A managed worker that never joins is stopped after the recovery window. This is not a room departure. */
+  private requestJoinTimeout(stale: WorkerRow, handle: WorkerHandle): boolean {
+    if (!this.bridge || this.shuttingDown || !this.deliveryTokens.has(stale.worker_id) ||
+        this.stopping.has(stale.worker_id) || this.handles.get(stale.worker_id) !== handle) return false;
+    const worker = this.store.worker(stale.worker_id);
+    if (!worker || worker.desired !== "running" || worker.restart_next || worker.hold_reason ||
+        worker.desired_version !== stale.desired_version || !this.bridge.withUnenrolled) return false;
+    const session = handle.sessionId();
+    const token = this.deliveryTokens.get(worker.worker_id);
+    if (!token) return false;
+    const generation = this.store.generation(worker.worker_id, handle.generation);
+    const started = generation ? Date.parse(generation.started_at) : NaN;
+    if (!generation || generation.ended_at || generation.pid !== handle.pid ||
+        generation.process_started_at?.trim() !== handle.processStartedAt.trim() ||
+        !Number.isFinite(started) || started + MEMBERSHIP_RECOVERY_MS > this.now().getTime()) return false;
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    try {
+      return this.bridge.withUnenrolled({
+        harness: spec.harness, session_id: session, pid: handle.pid,
+        process_started_at: handle.processStartedAt, endpoint_address: token.address
+      }, () => this.store.stopForJoinTimeout({
+        worker_id: worker.worker_id, desired_version: worker.desired_version, generation: handle.generation,
+        pid: handle.pid, process_started_at: handle.processStartedAt
+      }, this.at()));
+    } catch (error) {
+      this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
+      return false;
+    }
+  }
+
+  /** A resume of this generation drops the operator marker. A real leave or kick stays. */
+  private retractOperatorDeparture(worker: WorkerRow, handle: WorkerHandle): void {
+    if (worker.desired !== "running" || worker.restart_next || !this.socketPath || !this.bridge?.retractOperatorDeparture) return;
+    const generation = this.store.generation(worker.worker_id, handle.generation);
+    if (!generation?.delivery_token_hash) return;
+    try {
+      this.bridge.retractOperatorDeparture(`${this.socketPath}#${worker.worker_id}@${handle.generation}`,
+        generation.delivery_token_hash, worker.desired_version);
+    } catch (error) {
+      this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
+    }
+  }
+
+  /** Operator stop marks the membership departed. A restart leaves it for the next generation. */
+  private noteOperatorDeparture(worker: WorkerRow, handle: WorkerHandle): void {
+    if (worker.desired !== "stopped" || worker.restart_next || !this.socketPath || !this.bridge?.recordStoppedDeparture) return;
+    const generation = this.store.generation(worker.worker_id, handle.generation);
+    if (!generation?.delivery_token_hash) return;
+    try {
+      this.bridge.recordStoppedDeparture(`${this.socketPath}#${worker.worker_id}@${handle.generation}`,
+        generation.delivery_token_hash, this.at(), worker.desired_version);
+    } catch (error) {
+      this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
     }
   }
 

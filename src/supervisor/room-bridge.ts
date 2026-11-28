@@ -2,7 +2,7 @@ import os from "node:os";
 import type { TalkingStickService } from "../service.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
-import { findWorkerGcTarget, listReleasedManagedGuards, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
+import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
 import type { GenerationRow } from "./state.js";
 import type { Harness } from "./adapter.js";
 
@@ -28,13 +28,27 @@ export interface RoomBridge {
    */
   sessionStarted(input: { harness: Harness; session_id: string; pid: number; process_started_at: string }): void;
   lostSessions(input: { harness: Harness; session_id: string }): Array<{ room_id: string; agent_id: string }>;
-  /** Inspect the room and commit a stop while a concurrent recovery cannot replace that evidence. */
-  withGcTarget?(socket: string, generation: GenerationRow, now: Date, stop: (target: WorkerGcTarget) => boolean): boolean;
+  /**
+   * Inspect this generation and every listed peer under one room write lock,
+   * then commit the stop before that lock is released.
+   */
+  withGcTarget?(socket: string, generation: GenerationRow, peers: GenerationRow[], now: Date,
+    desiredVersion: (row: GenerationRow) => number | undefined, stop: (target: WorkerGcTarget) => boolean): boolean;
+  /** An operator stop marks this generation's memberships departed without a room leave. */
+  recordStoppedDeparture?(address: string, tokenHash: string, at: string, desiredVersion: number): void;
+  /** Drops that marker once the same generation is resumed at a newer desired version. */
+  retractOperatorDeparture?(address: string, tokenHash: string, desiredVersion: number): void;
   forgetGeneration?(address: string, tokenHash: string): void;
   releasedGuards?(socket: string): ManagedGuard[];
   forgetGuard?(guard: ManagedGuard): void;
-  isEnrolled(input: { harness: Harness; session_id: string; pid: number; process_started_at: string;
+  isEnrolled(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }): boolean;
+  /**
+   * Holds the room write lock from the enrollment read through `stop`.
+   * A join commits before that read, or after the timeout, never between them.
+   */
+  withUnenrolled?(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
+    endpoint_address: string }, stop: () => boolean): boolean;
 }
 
 export function createRoomBridge(service: TalkingStickService, options: { dataDir?: string; hostId?: string } = {}): RoomBridge {
@@ -98,11 +112,24 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     lostSessions(input) {
       return service.findLostMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` });
     },
-    withGcTarget(socket, generation, now, stop) {
+    withGcTarget(socket, generation, peers, now, desiredVersion, stop) {
       return withImmediateTransaction(service.db, () => {
-        const target = findWorkerGcTarget(service.db, hostId, socket, generation, now);
-        return target ? stop(target) : false;
+        const target = findWorkerGcTarget(service.db, hostId, socket, generation, now, desiredVersion(generation));
+        if (!target || sharingGenerations(peers, generation).some(peer =>
+          !findWorkerGcTarget(service.db, hostId, socket, peer, now, desiredVersion(peer)))) return false;
+        return stop(target);
       });
+    },
+    recordStoppedDeparture(address, tokenHash, at, desiredVersion) {
+      service.db.prepare(`UPDATE managed_room_memberships SET departure = 'left', departed_at = ?, operator_version = ?
+        WHERE host_id = ? AND address = ? AND token_hash = ? AND departure IS NULL`)
+        .run(at, desiredVersion, hostId, address, tokenHash);
+    },
+    retractOperatorDeparture(address, tokenHash, desiredVersion) {
+      service.db.prepare(`UPDATE managed_room_memberships SET departure = NULL, departed_at = NULL, operator_version = NULL
+        WHERE host_id = ? AND address = ? AND token_hash = ? AND departure = 'left'
+          AND operator_version IS NOT NULL AND operator_version != ?`)
+        .run(hostId, address, tokenHash, desiredVersion);
     },
     forgetGeneration(address, tokenHash) {
       service.db.prepare("DELETE FROM managed_room_memberships WHERE host_id = ? AND address = ? AND token_hash = ?")
@@ -114,12 +141,25 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
         .run(hostId, guard.pid, guard.process_started_at);
     },
     isEnrolled(input) {
+      const started = input.process_started_at.trim();
+      if (!input.session_id) {
+        // A launch that never reported a native session is still enrolled when this
+        // generation's endpoint is bound to its exact process.
+        return !!service.db.prepare(`SELECT 1 FROM member_wake_endpoints e
+          JOIN room_members m ON m.room_id = e.room_id AND m.agent_id = e.agent_id
+          WHERE e.transport = 'supervisor' AND e.address = ? AND e.host_id = ?
+            AND m.harness_host_id = ? AND m.harness_pid = ? AND trim(m.harness_process_started_at) = ?
+          LIMIT 1`).get(input.endpoint_address, hostId, hostId, input.pid, started);
+      }
       return service.findMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` })
         .some(member => member.harness_pid === input.pid &&
-          member.harness_process_started_at?.trim() === input.process_started_at.trim() &&
+          member.harness_process_started_at?.trim() === started &&
           !!service.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ?
             AND transport = 'supervisor' AND address = ? AND host_id = ?`)
             .get(member.room_id, member.agent_id, input.endpoint_address, hostId));
+    },
+    withUnenrolled(input, stop) {
+      return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
     }
   };
 }

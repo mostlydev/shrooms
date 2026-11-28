@@ -70,24 +70,29 @@ export function recordManagedMembership(db: SqliteDatabase, input: {
 
 export function recordManagedDeparture(db: SqliteDatabase, roomId: string, agentId: string | null,
   departure: Departure, at: string): void {
-  db.prepare(`UPDATE managed_room_memberships SET departure = ?, departed_at = ?
-    WHERE room_id = ? AND (? IS NULL OR agent_id = ?) AND (departure IS NULL OR departure = 'lost')`)
-    .run(departure, at, roomId, agentId, agentId);
+  // A real leave or kick replaces an operator marker. A lost observation does not.
+  db.prepare(`UPDATE managed_room_memberships SET departure = ?, departed_at = ?, operator_version = NULL
+    WHERE room_id = ? AND (? IS NULL OR agent_id = ?)
+      AND (departure IS NULL OR departure = 'lost' OR (operator_version IS NOT NULL AND ? != 'lost'))`)
+    .run(departure, at, roomId, agentId, agentId, departure);
 }
 
 export function findWorkerGcTarget(db: SqliteDatabase, hostId: string, socket: string, generation: GenerationRow,
-  now: Date): WorkerGcTarget | null {
+  now: Date, desiredVersion?: number): WorkerGcTarget | null {
   const { worker_id, pid, process_started_at, session_id, delivery_token_hash, ended_at } = generation;
   if (ended_at || !pid || !process_started_at || !session_id || !delivery_token_hash) return null;
   const address = `${socket}#${worker_id}@${generation.generation}`;
   const session = `harness:${session_id}`;
-  const row = db.prepare<unknown[], { room_id: string; agent_id: string; departure: Departure; departed_at: string }>(`
-    SELECT room_id, agent_id, departure, departed_at FROM managed_room_memberships
+  const row = db.prepare<unknown[], { room_id: string; agent_id: string; departure: Departure; departed_at: string;
+    operator_version: number | null }>(`
+    SELECT room_id, agent_id, departure, departed_at, operator_version FROM managed_room_memberships
     WHERE host_id = ? AND address = ? AND token_hash = ? AND session_id = ? AND pid = ? AND process_started_at = ?
       AND departure IS NOT NULL
     ORDER BY departed_at DESC, departure = 'lost' DESC LIMIT 1`).get(hostId, address, delivery_token_hash, session, pid,
       process_started_at.trim());
   if (!row || (row.departure === "lost" && Date.parse(row.departed_at) + MEMBERSHIP_RECOVERY_MS > now.getTime())) return null;
+  // An operator stop is valid only for the desired version that recorded it.
+  if (row.operator_version != null && row.operator_version !== desiredVersion) return null;
   // A different session keeps the host alive. The worker can also move between
   // rooms, but a legacy CLI rejoining the exact membership it was kicked from
   // cannot undo the recorded departure before the next daemon tick.
@@ -99,10 +104,27 @@ export function findWorkerGcTarget(db: SqliteDatabase, hostId: string, socket: s
     reason: row.departure === "lost" ? "recovery_expired" : row.departure };
 }
 
-export function hasSharedGeneration(generations: GenerationRow[], target: GenerationRow): boolean {
-  return generations.some(other => (other.worker_id !== target.worker_id || other.generation !== target.generation) &&
+function sharesHost(target: GenerationRow, other: GenerationRow): boolean {
+  return (other.worker_id !== target.worker_id || other.generation !== target.generation) &&
     ((target.pid !== null && other.pid === target.pid) ||
-     (target.pgid !== null && other.pgid === target.pgid)));
+     (target.pgid !== null && other.pgid === target.pgid));
+}
+
+export function hasSharedGeneration(generations: GenerationRow[], target: GenerationRow): boolean {
+  return generations.some(other => sharesHost(target, other));
+}
+
+export function sharingGenerations(generations: GenerationRow[], target: GenerationRow): GenerationRow[] {
+  return generations.filter(other => sharesHost(target, other));
+}
+
+/**
+ * A shared host blocks cleanup while any live generation on it is not itself a
+ * cleanup target. When every one of them is, the last session can stop.
+ */
+export function sharedHostBlocks<T extends GenerationRow>(generations: T[], target: GenerationRow,
+  isStopping: (generation: T) => boolean): boolean {
+  return generations.some(other => sharesHost(target, other) && !isStopping(other));
 }
 
 export interface ManagedGuard {

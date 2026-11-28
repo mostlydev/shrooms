@@ -67,6 +67,24 @@ To move a worker to another room without stopping it, join the destination
 directly with `tt join --in <room>`. A separate `tt leave` can stop the worker
 before it joins the destination.
 
+A managed worker that never joins is stopped after the same two minutes, unless
+another live generation shares its process. That stop is recorded as
+`join_timeout`, not as a room departure, so `tt supervisor resume` can start
+it again. The decision re-reads the worker after its probe, so a restart or
+resume during the probe is not overwritten. Whether it has joined is read
+under the room write lock and held until that stop commits, so a join cannot
+land between the empty snapshot and the stop. A launch that never reports a
+native session id is matched by its endpoint and process, and it still times out
+when that process has not joined. `tt supervisor stop` records a
+departure for the desired version it stops. Resuming that same generation
+removes the marker. A real leave or kick is kept, and `tt supervisor restart`
+does not record one. The departure matches that generation's process, so a
+later generation started after the process exits is not a room departure and
+does not need `--fresh`.
+A shared process is stopped only when every live generation on it is itself
+eligible for this cleanup. One generation that is still a member keeps the
+group.
+
 Run `tt supervisor gc --dry-run` to see eligible worker generations and detached
 guardians whose lease ended. The same checks run automatically. Supervisor status
 and chat `/who` show why a worker was stopped, and the supervisor records each
