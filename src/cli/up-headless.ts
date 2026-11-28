@@ -33,7 +33,7 @@ import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import type { Runtime } from "./runtime.js";
 import { roomShortName } from "./room-selector.js";
 import { pickDeepestRoom } from "./session.js";
-import { defaultWorkerPermissions, installSupervisorService } from "./supervisor-commands.js";
+import { defaultWorkerPermissions, installSupervisorService, RESTRICTED_WORKER_NOTE } from "./supervisor-commands.js";
 
 // tt up --headless: one supervised worker per agent in a directory, plus the
 // supervisor itself when none runs. Workers join the room their directory
@@ -474,6 +474,9 @@ export function renderHeadless(result: HeadlessUpResult): string {
   lines.push("", describeService(result.service));
   if (result.workers.some((worker) => (worker.action === "add" || worker.action === "added") && worker.unrestricted)) {
     lines.push("New workers approve their own tool use and run with your account's access; --restricted keeps each harness's own rules.");
+  }
+  if (result.workers.some((worker) => (worker.action === "add" || worker.action === "added") && !worker.unrestricted)) {
+    lines.push(RESTRICTED_WORKER_NOTE);
   }
   lines.push("", "Next:", ...result.next_steps.map((step) => `  - ${step}`));
   return lines.join("\n");

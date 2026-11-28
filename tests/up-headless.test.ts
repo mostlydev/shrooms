@@ -5,7 +5,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseCommand } from "../src/cli/parser.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { handleUpCommand } from "../src/cli/up.js";
-import { headlessPrefix, workerSearchPath, type HeadlessUpOptions } from "../src/cli/up-headless.js";
+import { RESTRICTED_WORKER_NOTE } from "../src/cli/supervisor-commands.js";
+import { headlessPrefix, renderHeadless, workerSearchPath, type HeadlessUpOptions } from "../src/cli/up-headless.js";
 import { installLaunchAgent, launchAgentPath } from "../src/supervisor/launchd.js";
 import { prepareSupervisorRoot } from "../src/supervisor/root.js";
 import { supervisorPaths } from "../src/supervisor/run.js";
@@ -174,6 +175,17 @@ describe("tt up --headless", () => {
     expect(t.spec("shrooms-codex").permissions).toEqual({ harness: "codex", sandbox: "workspace-write", approval: "on-request" });
     expect(t.spec("shrooms-grok").permissions).toEqual({ harness: "grok", mode: "default" });
     expect(t.spec("shrooms-agy").permissions).toEqual({ harness: "antigravity", mode: "default" });
+    // A restricted worker never stops to ask, and the summary says so.
+    const text = renderHeadless(result);
+    expect(text).toContain(RESTRICTED_WORKER_NOTE);
+    expect(text).not.toContain("approve their own tool use");
+  });
+
+  test("an unrestricted launch does not print the restricted note", async () => {
+    const t = setup();
+    const text = renderHeadless(await t.up(["--agents", "claude"]));
+    expect(text).toContain("approve their own tool use");
+    expect(text).not.toContain(RESTRICTED_WORKER_NOTE);
   });
 
   test("--print previews the workers and the service and changes nothing", async () => {

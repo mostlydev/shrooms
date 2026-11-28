@@ -51,6 +51,10 @@ export const SUPERVISOR_USAGE = [
 
 export class SupervisorCommandError extends Error {}
 
+/** Said wherever a restricted worker is added, so nobody expects it to stop and ask. */
+export const RESTRICTED_WORKER_NOTE =
+  "Restricted: anything this harness would ask about is refused, not prompted. It can only do what its own settings already allow.";
+
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "remove",
   "run", "install", "uninstall", "migrate"]);
@@ -646,7 +650,7 @@ export async function handleSupervisorCommand(parsed: ParsedCommand, options: Su
       printResult(parsed, { status: "added", worker: row.worker_id, desired: row.desired,
         ...(unrestricted ? { unrestricted: true } : {}) },
         () => `Added ${row.worker_id}; the supervisor starts it on its next tick.` +
-          (unrestricted ? " It auto-approves tools with your account's access." : ""));
+          (unrestricted ? " It auto-approves tools with your account's access." : ` ${RESTRICTED_WORKER_NOTE}`));
       return;
     }
     if (action === "pause" || action === "resume" || action === "stop") {
