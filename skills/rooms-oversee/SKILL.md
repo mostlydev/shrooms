@@ -28,6 +28,12 @@ continues the same attempt. Use `tt room brief <room>` to read progress
 without joining. A parked or queued worker is still a live process until
 shutdown is confirmed.
 
+To move a room to another Git checkout with shared history, run
+`tt move <new-path> --in <room> [--print] [--timeout D]` (also `tt room move`).
+It shuts down the source, carries the room declaration, logbook, and overseer
+designation, and starts the verified roster in the destination; repeating the
+same command resumes an interrupted move.
+
 ## Start a room when the operator asks
 
 To start headless agents in a folder, run one command from your own session:

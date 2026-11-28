@@ -221,6 +221,21 @@ In chat, the source and destination show the move in the transcript. Use
 `/rooms` to open the destination across checkouts and `/handoff` to read the
 inherited logbook stories. The source remains down.
 
+### Invite a harness
+
+Run `rooms invite <harness>` (or `tt room invite <harness>`) to add one harness
+(`claude`, `codex`, `grok`, `agy`, or `opencode`) to an already open room
+without re-running `rooms up`. Pass `--in <room>` to target a room from outside
+its checkout, `--model <model>` to pick a model, `--restricted` for standard
+harness permission rules on headless workers, and `--print` to preview without
+starting anything.
+
+Inside Herdr or tmux, `rooms invite` opens a pane by default; outside a pane
+host it starts a headless worker and says so. Pass `--headless` or `--pane` to
+choose explicitly (`--pane` refuses outside a pane host). The command refuses
+when the room is closing, down, or closed, or when that harness already has a
+live member or an active/starting headless worker in the room.
+
 ### Herdr launch (`tt up`)
 
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
@@ -838,7 +853,8 @@ it. Scrolling, selection, and copying stay with the terminal.
 | Plain text or `/all <message>` | Broadcast to the room |
 | `@agent <message>` or `/to agent <message>` | Send to every matching ID or display-name prefix, ignoring case. Mention several agents anywhere in the text: `@claude @codex, review this`. `@everyone` (or `@all`) addresses every agent in the room. Leading mentions are stripped from the message; an unknown `@name` blocks the whole send; email addresses and `` `code` `` spans are not mentions |
 | `/interrupt [@agent] <message>`, `!@agent <message>`, or `!@ <message>` | Steer an agent now. A busy Claude Code session gets the prompt at its next tool step and changes course without stopping; Codex steers its active daemon-backed turn, or queues when steering is definitely unavailable. `!@` works anywhere a mention does, and any `!@` makes the whole message an interrupt |
-| `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, and this room's headless workers with their state and fix |
+| `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
+| `/handoff` | Show the room logbook and each member's saved handoff story |
 | `/members` | Choose a member to message, remove, or **Kick and stop**. The confirmation names the stop target |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |
