@@ -1884,6 +1884,21 @@ export async function runChatSession(
           });
         return;
       }
+      case "handoff": {
+        if (args.trim()) {
+          print("Usage: /handoff");
+          return;
+        }
+        const logbook = runtime.commands.showRoomHandoff(roomId);
+        if (!logbook) {
+          print("This room has no handoff logbook.");
+          return;
+        }
+        const stories = logbook.stories.flatMap(story => [`${nameOf(story.agent_id)} · handoff story`, story.body.trim()]);
+        print([`Room logbook · source ${logbook.source_path}`,
+          ...(stories.length ? stories : ["No stories have been submitted."])].map(sanitizeChatText).join("\n"));
+        return;
+      }
       case "who": {
         refreshMembers();
         refreshHeadless(true);

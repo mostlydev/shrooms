@@ -4172,7 +4172,8 @@ export class TalkingStickService {
       const destination = this.requireRoom(move.destination_room_id);
       const now = this.now();
       this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`);
-      this.roomLifecycleEvent(destination, actor, "room_moved", now, null, `Room moved from ${source.canonical_path}`);
+      this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
+        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook`);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });

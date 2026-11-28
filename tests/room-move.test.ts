@@ -1,11 +1,15 @@
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { PassThrough } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService } from "../src/service.js";
+import { TalkingStickCommands } from "../src/commands.js";
+import { runChatSession } from "../src/cli/chat.js";
+import { deriveHumanCliIdentity } from "../src/identity.js";
 import { acquireOwnerLock } from "../src/supervisor/daemon.js";
 import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
 import { prepareSupervisorRoot } from "../src/supervisor/root.js";
@@ -47,9 +51,11 @@ function setup(sameBasename = false) {
   return { source: fs.realpathSync(source), destination: fs.realpathSync(destination), room, service, cli, cliAsync, dataDir, env };
 }
 
-test("moves a room with a pinned logbook and records the transition once", () => {
+test("moves a room, exposes the pinned logbook in chat, and records the transition once", async () => {
   const { source, destination, room, service, cli } = setup();
+  service.joinPath({ context_path: source, agent_id: "human:operator" });
   const logbook = service.startRoomHandoff(room.room_id, "human:operator");
+  service.addRoomHandoffStory(room.room_id, "human:operator", "Handoff story from the source room.", logbook.snapshot_id);
   service.registerOverseer({ alias: "fixture-overseer", agent_id: "codex:fixture-overseer", endpoint: {
     transport: "codex_queue", address: "fixture-overseer", secret: null, harness_session_id: "harness:fixture-overseer",
     host_id: os.hostname(), pid: process.pid, process_started_at: getCurrentProcessStartedAt()
@@ -74,6 +80,23 @@ test("moves a room with a pinned logbook and records the transition once", () =>
   expect(service.showRoomHandoff(result.room_id)?.snapshot_id).toBe(logbook.snapshot_id);
   expect(service.getRoomOverseer(result.room_id)?.alias).toBe("fixture-overseer");
   expect(service.getRoomOverseer(room.room_id)?.alias).toBe("fixture-overseer");
+
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let transcript = "";
+  output.on("data", chunk => { transcript += chunk.toString(); });
+  const chat = runChatSession({ runtime: { commands: new TalkingStickCommands(service), close() {} },
+    identity: deriveHumanCliIdentity({ agentId: "human:operator", sessionKind: "human_chat" }),
+    context_path: destination, input, output, terminal: false, color: false, history: 20, show_turn_events: false, poll_ms: 5 });
+  try {
+    await expect.poll(() => transcript).toContain("/handoff for the inherited logbook");
+    input.write("/handoff\n");
+    await expect.poll(() => transcript).toContain("Handoff story from the source room.");
+    expect(transcript).toContain("Room logbook · source");
+  } finally {
+    input.write("/quit\n");
+    await chat;
+  }
 
   const repeat = cli("room", "move", destination, "--timeout", "0ms");
   expect(repeat.status, repeat.stderr).toBe(0);

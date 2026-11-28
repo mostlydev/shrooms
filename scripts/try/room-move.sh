@@ -40,7 +40,7 @@ printf '%s\n' 'Handoff story from the source room.' | tt handoff add --stdin --a
 ) </dev/null >"$TRY_WORK/room-move.log" 2>&1 &
 
 cat <<'TEXT'
-The fixture moves an isolated room when chat opens. Look for “Room moved to” and the source shutdown state.
-Enter /rooms moved-room. The destination should open and show “Room moved from” and the inherited room logbook.
-Fail if the destination cannot be opened, the source stays active, or a live room appears under /rooms.
+The fixture moves an isolated room when chat opens. Wait for “Room moved to” and the source’s Down footer.
+Enter /rooms moved-room. Look for “Room moved from” and the /handoff hint. The destination has no agents in this fixture.
+Enter /handoff and look for “Handoff story from the source room.” Fail if that story is missing, either move line is absent, or a live room outside the fixture appears under /rooms.
 TEXT

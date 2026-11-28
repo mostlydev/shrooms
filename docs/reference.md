@@ -218,7 +218,8 @@ The summary also includes reported dirty work and unpushed refs in the original
 checkout.
 
 In chat, the source and destination show the move in the transcript. Use
-`/rooms` to open the destination across checkouts. The source remains down.
+`/rooms` to open the destination across checkouts and `/handoff` to read the
+inherited logbook stories. The source remains down.
 
 ### Herdr launch (`tt up`)
 

@@ -51,6 +51,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },
+  { name: "handoff", usage: "/handoff", description: "read this room’s logbook and member stories" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "rooms", usage: "/rooms [room]", description: "browse host rooms or folders; / filter, Tab views (Ctrl+T)" },
   { name: "go", usage: "/go <room|dir>", description: "choose an open room with ↑↓ Enter; a directory opens its room" },
