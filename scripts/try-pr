@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
 # Try a pull request in a terminal without touching live rooms.
 #
-#   scripts/try-pr <pr-number> [scenario] [--no-chat]
+#   scripts/try-pr <pr-number>[@<full-sha>] [scenario] [--no-chat]
 #
 # Builds the PR's head in its own clone under /tmp, points tt at a throwaway
 # data directory, seeds a mock room, and opens `tt chat` on it. The live
 # database, the live supervisor and every other workspace are left alone.
+#
+# With @<full-sha>, the run stops unless the PR's head is exactly that commit,
+# so what is tried is what was reviewed.
 #
 # A scenario is a script at scripts/try/<scenario>.sh in the PR's head. It
 # seeds whatever state the test needs and prints what to look for. When the PR
 # adds or changes exactly one scenario, that one is picked automatically.
 set -euo pipefail
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 pr="" scenario="" open_chat=1
 for arg in "$@"; do
@@ -23,7 +26,12 @@ for arg in "$@"; do
     *) if [ -z "$pr" ]; then pr="$arg"; elif [ -z "$scenario" ]; then scenario="$arg"; else usage 2; fi ;;
   esac
 done
+expected_sha=""
+case "$pr" in *@*) expected_sha="${pr#*@}"; pr="${pr%%@*}" ;; esac
 case "$pr" in ''|*[!0-9]*) echo "Give a pull request number." >&2; usage 2 ;; esac
+if [ -n "$expected_sha" ] && ! printf '%s' "$expected_sha" | grep -Eq '^[0-9a-f]{40}$'; then
+  echo "Give the full 40-character commit after @." >&2; exit 2
+fi
 case "$scenario" in */*|.*) echo "A scenario is a plain name." >&2; exit 2 ;; esac
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "try-pr needs $1 on PATH." >&2; exit 1; }; }
@@ -43,6 +51,11 @@ git clone --quiet "$origin" "$clone"
 git -C "$clone" fetch --quiet origin "pull/$pr/head"
 git -C "$clone" checkout --quiet --detach FETCH_HEAD
 head_sha="$(git -C "$clone" rev-parse HEAD)"
+if [ -n "$expected_sha" ] && [ "$head_sha" != "$expected_sha" ]; then
+  echo "Pull request #$pr is now at $head_sha, not the reviewed $expected_sha. Nothing was built or run." >&2
+  rm -rf "$work"
+  exit 1
+fi
 # Install under the node on PATH, so the native SQLite module matches it.
 (cd "$clone" && npm ci --silent --no-audit --no-fund >/dev/null && npm run build --silent >/dev/null)
 
@@ -79,6 +92,8 @@ for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
   esac
 done
 export TALKING_STICK_DATA_DIR="$work/data"
+# Startup maintenance would otherwise refresh the skills installed in the real home directory.
+export TALKING_STICK_DISABLE_SKILL_SYNC=1
 export TT_SUPERVISOR_STATE_DIR="$work/supervisor"
 export PATH="$work/bin:$PATH"
 export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work"
