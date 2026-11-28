@@ -53,13 +53,14 @@ function unmatchedSupervisorTargets(runtime: Runtime, room: PathRoom, agents: st
 
 export function roomDownStatusLine(progress: RoomDownProgress | null): string | null {
   if (!progress || progress.phase === "cancelled" || progress.phase === "reopened") return null;
-  if (progress.phase === "down") {
-    const stopped = progress.members.filter(member => member.stop_status === "stopped").length;
-    const unresolved = progress.members.length - stopped;
-    return `Down · ${stopped} stopped${unresolved ? ` · ${unresolved} unresolved` : ""}`;
-  }
   const parked = progress.members.filter(member => member.park_status === "parked").length;
   const requested = progress.members.filter(member => member.park_status !== "not_joined").length;
+  if (progress.phase === "down") {
+    const stopped = progress.members.filter(member => member.stop_status === "stopped").length;
+    const unconfirmed = progress.members.length - stopped;
+    return ["Down", requested ? `${parked}/${requested} parked` : null, `${stopped} stopped`,
+      unconfirmed ? `${unconfirmed} stops unconfirmed` : null].filter(Boolean).join(" · ");
+  }
   return `${progress.phase === "closing" ? "Closing" : "Stopping"} · ${parked}/${requested} parked`;
 }
 

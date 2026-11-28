@@ -151,6 +151,7 @@ export type EventType =
   | "kick"
   | "kick_stop"
   | "invite"
+  | "room_closing"
   | "down_requested"
   | "room_parked"
   | "room_down_cancelled"

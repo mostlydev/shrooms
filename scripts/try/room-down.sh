@@ -33,37 +33,6 @@ test "$(git rev-list --count "refs/remotes/fixture/try-unpushed..$unpushed")" = 
 tt join --agent human:park-clean --json >/dev/null
 tt join --agent human:park-unpushed --json >/dev/null
 
-park_when_asked() {
-  local agent=$1 ref=$2 pause=$3 event attempt
-  for _ in 1 2 3; do
-    event=$(tt wait --park --timeout 25s --agent "$agent" --json)
-    if printf '%s' "$event" | node -e '
-      const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-      process.exit(data.events?.some(event => event.event_type === "down_requested") ? 0 : 1);
-    '; then
-      attempt=$(tt room brief --json | node -e '
-        const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-        if (!data.shutdown?.attempt_id) process.exit(1);
-        console.log(data.shutdown.attempt_id);
-      ')
-      sleep "$pause"
-      tt park --attempt "$attempt" --git-state clean --unpushed "$ref" --agent "$agent" --json
-      return
-    fi
-    # The first wait can receive another member's join. Any other result ends
-    # the fixture, including a timeout when the launcher runs with --no-chat.
-    if ! printf '%s' "$event" | node -e '
-      const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-      process.exit(data.events?.some(event => event.event_type === "join") ? 0 : 1);
-    '; then
-      return
-    fi
-  done
-}
-
-park_when_asked human:park-clean none 2 </dev/null >"$TRY_WORK/park-clean.log" 2>&1 &
-park_when_asked human:park-unpushed "$unpushed" 6 </dev/null >"$TRY_WORK/park-unpushed.log" 2>&1 &
-
 # Starting from chat membership lets the operator watch the whole transition.
 (
   for ((sample = 0; sample < 80; sample++)); do
@@ -71,16 +40,33 @@ park_when_asked human:park-unpushed "$unpushed" 6 </dev/null >"$TRY_WORK/park-un
       const data = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
       process.exit(data.members.some(member => member.kind === "console") ? 0 : 1);
     '; then
-      sleep 1
-      rooms down --timeout 15s --agent human:shutdown-rehearsal --text
-      exit
+      sleep 4
+      rooms down --timeout 90s --agent human:shutdown-rehearsal --text &
+      shutdown=$!
+      for ((poll = 0; poll < 80; poll++)); do
+        attempt=$(tt room brief --json | node -e '
+          const { shutdown } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          if (shutdown?.phase === "closing" && shutdown.members.length === 2) console.log(shutdown.attempt_id);
+        ')
+        if [ -n "$attempt" ]; then
+          sleep 4
+          tt park --attempt "$attempt" --git-state clean --unpushed none --agent human:park-clean --json >/dev/null
+          sleep 5
+          tt park --attempt "$attempt" --git-state clean --unpushed "$unpushed" --agent human:park-unpushed --json >/dev/null
+          wait "$shutdown"
+          exit
+        fi
+        sleep 0.25
+      done
+      echo "Fixture could not find both shutdown members." >&2
+      exit 1
     fi
     sleep 0.25
   done
 ) </dev/null >"$TRY_WORK/room-down.log" 2>&1 &
 
 cat <<'TEXT'
-The fixture runs rooms down as soon as chat opens. Watch Closing go from 0/2 to 1/2 parked, then Down.
-Enter /who after Down. Both members should be parked and one should show unpushed refs/heads/try-unpushed.
-Fail if a park is missing, the unpushed ref is absent, or a live room appears under /rooms.
+The transcript keeps “Closing · 0/2 parked” and both named park updates. The footer ends at “Down · 2/2 parked · 0 stopped · 2 stops unconfirmed”.
+Enter /who to see both park reports and unpushed refs/heads/try-unpushed. These simulated members have no processes for rooms down to stop.
+Fail if a park update or the ref is missing, the footer reports fewer than two parks, or a live room appears under /rooms.
 TEXT

@@ -426,6 +426,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "reservation_expired",
   "liaison_set",
   "message_sent",
+  "room_closing",
   "down_requested",
   "room_parked",
   "room_down_cancelled",
@@ -3939,7 +3940,9 @@ export class TalkingStickService {
         this.queueStandbyWake(room_id, member.agent_id);
         this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
       }
-      return this.roomDown.progress(room_id)!;
+      const progress = this.roomDown.progress(room_id)!;
+      this.roomLifecycleEvent(room, agent_id, "room_closing", now, null, `Closing · 0/${progress.members.length} parked`);
+      return progress;
     });
   }
 
@@ -3963,8 +3966,12 @@ export class TalkingStickService {
       }
       const now = this.now();
       this.roomDown.park(attempt_id, agent_id, report, now.toISOString());
-      this.roomLifecycleEvent(room, agent_id, "room_parked", now);
-      return this.roomDown.progress(room_id)!;
+      const updated = this.roomDown.progress(room_id)!;
+      if (requested.park_status !== "parked") {
+        const parked = updated.members.filter(member => member.park_status === "parked").length;
+        this.roomLifecycleEvent(room, agent_id, "room_parked", now, null, `Closing · ${parked}/${updated.members.length} parked`);
+      }
+      return updated;
     });
   }
 
@@ -8593,7 +8600,8 @@ export class TalkingStickService {
 
   private mapEvent(row: RoomEventRow): RoomEvent {
     const payload =
-      (row.event_type === "message_sent" || row.event_type === "down_requested") && row.payload_json
+      (row.event_type === "message_sent" || row.event_type === "down_requested" ||
+       row.event_type === "room_closing" || row.event_type === "room_parked") && row.payload_json
         ? (JSON.parse(row.payload_json) as MessagePayload)
         : null;
 

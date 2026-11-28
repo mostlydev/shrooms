@@ -131,7 +131,7 @@ const STATE_CHANGE_EVENTS = new Set<EventType>([
   "release",
   "pass",
   "takeover",
-  "reservation_expired", "down_requested", "room_parked", "room_down_cancelled", "room_down", "room_reopened"
+  "reservation_expired", "room_closing", "down_requested", "room_parked", "room_down_cancelled", "room_down", "room_reopened"
 ]);
 const OWNERSHIP_EVENTS: EventType[] = ["claim", "takeover"];
 const CONVERSATION_EVENTS: EventType[] = [
@@ -140,7 +140,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "leave",
   "kick",
   "invite",
-  "close", "room_down_cancelled", "room_down", "room_reopened"
+  "close", "room_closing", "room_parked", "room_down_cancelled", "room_down", "room_reopened"
 ];
 
 // Shared across room switches within one `tt chat` process.

@@ -370,6 +370,10 @@ function describeSystemEvent(
     }
     case "close":
       return "room closed";
+    case "room_closing":
+      return sanitizeChatText(event.payload?.body ?? "Room is closing");
+    case "room_parked":
+      return sanitizeChatText(`${name(event.from_agent_id)} parked${event.payload?.body ? ` · ${event.payload.body}` : ""}`);
     case "room_down":
       return "Room is down · /who for the stop summary";
     case "room_down_cancelled":

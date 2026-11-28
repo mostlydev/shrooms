@@ -12,7 +12,7 @@ import { prepareSupervisorRoot } from "../src/supervisor/root.js";
 import { supervisorPaths } from "../src/supervisor/run.js";
 import { SupervisorStore } from "../src/supervisor/state.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
-import { formatChatStatus } from "../src/cli/chat-format.js";
+import { formatChatEvent, formatChatStatus } from "../src/cli/chat-format.js";
 
 const OPERATOR = "human:operator";
 const WORKER = "claude:shutdown-test";
@@ -76,6 +76,13 @@ test("closing preserves an existing lease, wakes the holder, and accepts a repor
   expect(stopping).toMatchObject({ phase: "stopping", owner_at_stop: WORKER, members: [
     { park_status: "parked", report: { git_state: "dirty", unpushed: ["refs/heads/work"] } }
   ] });
+  const transcript = service.getRoomEvents({ room_id: room, include_all: true })
+    .filter(event => event.event_type === "room_closing" || event.event_type === "room_parked");
+  const formatter = { self_agent_id: OPERATOR, name_of: (id: string) => id, color: false, show_turn_events: false };
+  expect(transcript.map(event => formatChatEvent(event, formatter))).toEqual([
+    expect.stringContaining("Closing · 0/1 parked"),
+    expect.stringContaining(`${WORKER} parked · Closing · 1/1 parked`)
+  ]);
   expect(service.getRoomState({ room_id: room }).room.owner).toBeNull();
   expect(service.claimRoomDownStop(room, OPERATOR, closing.attempt_id, WORKER, "first")).toBe(true);
   expect(service.claimRoomDownStop(room, OPERATOR, closing.attempt_id, WORKER, "second")).toBe(false);
