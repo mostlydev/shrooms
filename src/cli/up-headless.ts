@@ -107,14 +107,17 @@ function unescapeXml(value: string): string {
   return value.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 
-type InstalledService = { kind: "absent" } | { kind: "unreadable" } | { kind: "serves"; dataDir: string; stateBase: string | null };
+type InstalledService =
+  | { kind: "absent" }
+  | { kind: "unreadable" }
+  | { kind: "serves"; dataDir: string; stateBase: string | null; searchPath: string | null };
 
 function plistValue(plist: string, key: string): string | null {
   const match = new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`).exec(plist);
   return match ? unescapeXml(match[1]) : null;
 }
 
-/** Which data directory and supervisor state folder the installed user agent serves, read from its plist. */
+/** Which data directory, supervisor state folder, and PATH the installed user agent serves, read from its plist. */
 function installedService(homeDir?: string): InstalledService {
   let plist: string;
   try {
@@ -123,7 +126,14 @@ function installedService(homeDir?: string): InstalledService {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "absent" } : { kind: "unreadable" };
   }
   const dataDir = plistValue(plist, "TALKING_STICK_DATA_DIR");
-  return dataDir === null ? { kind: "unreadable" } : { kind: "serves", dataDir, stateBase: plistValue(plist, "TT_SUPERVISOR_STATE_DIR") };
+  return dataDir === null
+    ? { kind: "unreadable" }
+    : {
+      kind: "serves",
+      dataDir,
+      stateBase: plistValue(plist, "TT_SUPERVISOR_STATE_DIR"),
+      searchPath: plistValue(plist, "PATH")
+    };
 }
 
 /**
@@ -136,6 +146,57 @@ export function workerSearchPath(env: NodeJS.ProcessEnv, homeDir: string | undef
   const candidates = [path.join(homeDir ?? os.homedir(), ".local", "bin"), path.dirname(process.execPath)];
   const dir = candidates.find((candidate) => findOnPath("tt", { PATH: candidate }, platform));
   return dir ? [dir, env.PATH].filter(Boolean).join(path.delimiter) : env.PATH;
+}
+
+/** Combines two PATH strings, preserving order and deduplicating entries. */
+export function mergeSearchPaths(primary: string | undefined, secondary: string | undefined): string | undefined {
+  const seen = new Set<string>();
+  const entries: string[] = [];
+  for (const raw of [primary, secondary]) {
+    if (!raw) continue;
+    for (const entry of raw.split(path.delimiter)) {
+      if (!entry || seen.has(entry)) continue;
+      seen.add(entry);
+      entries.push(entry);
+    }
+  }
+  return entries.length > 0 ? entries.join(path.delimiter) : undefined;
+}
+
+function matchingServiceSearchPath(
+  dataDir: string,
+  root: SupervisorRoot,
+  platform: NodeJS.Platform,
+  homeDir: string | undefined
+): string | undefined {
+  if (platform !== "darwin") return undefined;
+  const installed = installedService(homeDir);
+  if (installed.kind !== "serves" || !installed.searchPath) return undefined;
+  if (path.resolve(installed.dataDir) !== path.resolve(dataDir)) return undefined;
+  if (installed.stateBase === null || path.resolve(installed.stateBase) !== path.resolve(path.dirname(root.dir))) {
+    return undefined;
+  }
+  return installed.searchPath;
+}
+
+function servicePathCoversAgent(
+  agent: LaunchAgent,
+  servicePath: string,
+  env: NodeJS.ProcessEnv,
+  homeDir: string | undefined,
+  platform: NodeJS.Platform
+): boolean {
+  const serviceEnv = { ...env, PATH: servicePath };
+  if (!findOnPath("tt", serviceEnv, platform)) return false;
+  if (agent === "opencode") {
+    try {
+      resolveOpenCodeV2Executable(serviceEnv);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return launchUnavailableReason(agent, serviceEnv, homeDir, platform) === null;
 }
 
 function serviceLoaded(launchctl: LaunchctlRunner): boolean {
@@ -223,8 +284,15 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const prefix = prefixOption ?? headlessPrefix(roomName);
 
   const dataDir = resolveDataDir({ env });
-  const searchPath = workerSearchPath(env, options.homeDir, platform);
-  // Agents are looked up on the PATH the workers will run with, which may add tt's folder.
+  const state = inspectSupervisorState(dataDir, env);
+  if (state.kind === "legacy" || state.kind === "migrating") {
+    throw new Error(`Supervisor state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt supervisor migrate.`);
+  }
+  const callerPath = workerSearchPath(env, options.homeDir, platform);
+  const servicePath = matchingServiceSearchPath(dataDir, state.root, platform, options.homeDir);
+  // Prefer the matching supervisor service's PATH when present so callers without
+  // version-manager shims still resolve the harnesses and runtime the daemon uses.
+  const searchPath = servicePath ? mergeSearchPaths(servicePath, callerPath) : callerPath;
   const workerEnv = { ...env, PATH: searchPath };
   const defaults = requested ? {} : readLaunchDefaults(dataDir);
   const launchable: LaunchAgent[] = installedLaunchAgents(workerEnv, options.homeDir, true, platform).filter((agent) => agent !== "opencode");
@@ -256,11 +324,6 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     throw new Error(choice.source === "pair"
       ? `Neither ${DEFAULT_AGENT_PAIR.join(" nor ")} is installed with its rooms skill. Install one, or name agents with --agents.`
       : "None of the saved agents can run headless here. Name agents with --agents.");
-  }
-
-  const state = inspectSupervisorState(dataDir, env);
-  if (state.kind === "legacy" || state.kind === "migrating") {
-    throw new Error(`Supervisor state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt supervisor migrate.`);
   }
 
   const plan = (existing: readonly SupervisorWorkerStatus[]): HeadlessWorker[] => {
@@ -330,10 +393,13 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
         }
         if (worker.action !== "add") continue;
         const harness = worker.agent;
+        // If the matching supervisor service PATH already resolves both tt and this
+        // harness, let the worker inherit the daemon's PATH rather than pinning one.
+        const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
         const spec: WorkerSpec = { worker_id: worker.worker, harness, cwd,
           permissions: defaultWorkerPermissions(harness, { restricted }),
           env: [
-            ...(searchPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
+            ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
             ...(harness === "opencode" && openCodeExecutable
               ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: openCodeExecutable }] : [])
           ] };
