@@ -40,6 +40,8 @@ tt room list --all                                        # every room on this h
 tt room brief [room] [--limit N] [--before SEQ]           # room holder, members, last turn handoff, logbook, notes, and messages
 tt room ask <room> --to <agents|room> <body...> [--stdin] [--request-key KEY]
 tt room replies <request-id> [--after SEQ] [--limit N] [--timeout S] # read answers; --timeout waits up to 60s
+tt down [ROOM] [--print] [--timeout D] [--cancel]        # shut down a room; tt room down is an alias
+tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
 tt room remove [path]                                     # remove a declaration and delete its agent-free room
@@ -177,6 +179,22 @@ harness has recent `tt` activity, the lease is retained and keeps heartbeating; 
 and silent owner is surrendered as `harness_gone`. Human CLI `take` works without a required
 reason so an operator can step into a stuck room quickly; harness-aware CLI takeovers still
 require `--reason` unless the command includes `--operator-requested`.
+
+### Shut down a room
+
+Run `tt down` in the room, or name the room from another workspace. It
+asks members to report their Git state, waits up to ten minutes by default,
+and then stops the processes it can verify. The summary includes missing park
+reports, dirty work, unpushed refs, and any stops that still need verification.
+Queued supervisor stops are pending until the process exits. Files, branches,
+and the room transcript remain available.
+
+Use `--print` for a preview, `--timeout 90s` to change the wait, or
+`--cancel` while the room is still collecting reports. Repeating the shutdown
+command resumes the same attempt. Watch progress in the chat footer, `/who`,
+or `/rooms`. You can open a down room in chat to inspect its transcript and
+stop reports. Run `rooms up` with its normal pane or headless options to
+bring the room back.
 
 ### Herdr launch (`tt up`)
 

@@ -1,3 +1,4 @@
+import type { RoomDownPhase } from "./room-down.js";
 import type { RoomHandoffPointer } from "./room-handoff.js";
 import type { MessageAttachment } from "./attachments.js";
 import type { NativeWakeState, NativeWakeTransportName } from "./native-wake.js";
@@ -96,6 +97,7 @@ export interface PathRoom {
   claim_expires_at: string | null;
   state: RoomState;
   updated_at: string;
+  lifecycle?: RoomDownPhase;
 }
 
 export interface RoomMember {
@@ -149,6 +151,13 @@ export type EventType =
   | "kick"
   | "kick_stop"
   | "invite"
+  | "room_closing"
+  | "down_requested"
+  | "room_parked"
+  | "room_stopping"
+  | "room_down_cancelled"
+  | "room_down"
+  | "room_reopened"
   | "blocker_added"
   | "blocker_withdrawn"
   | "goal_added"
@@ -576,6 +585,7 @@ export interface TakeoverStickResult {
 
 export interface GetRoomStateInput {
   room_id: string;
+  read_only?: boolean;
   agent_id?: AgentId;
   process_metadata?: ProcessMetadata;
   include_all?: boolean;
@@ -950,6 +960,7 @@ export interface WaitForEventsResult {
 
 export interface ListRoomsInput {
   context_path?: string;
+  read_only?: boolean;
 }
 
 export interface ListRoomsResult {

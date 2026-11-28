@@ -1,3 +1,4 @@
+import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
 import type {
   CreateRoomInviteInput,
@@ -424,7 +425,14 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "session_superseded",
   "reservation_expired",
   "liaison_set",
-  "message_sent"
+  "message_sent",
+  "room_closing",
+  "down_requested",
+  "room_parked",
+  "room_stopping",
+  "room_down_cancelled",
+  "room_down",
+  "room_reopened"
 ];
 
 interface RoomInspection {
@@ -589,7 +597,7 @@ export class TalkingStickService {
 
   listRooms(input: ListRoomsInput = {}): ListRoomsResult {
     const now = this.now();
-    this.purgeExpiredIdleRooms(now);
+    if (!input.read_only) this.purgeExpiredIdleRooms(now);
 
     if (!input.context_path) {
       const rows = this.db
@@ -676,6 +684,13 @@ export class TalkingStickService {
 
   assertRoomAdmission(roomId: string): PathRoom {
     const room = this.requireRoom(roomId);
+    const phase = this.roomDown.phase(roomId);
+    if (phase === "down") {
+      throw new ProtocolError("room_down", "The room is down. Run rooms up to bring it back.", { room_id: roomId });
+    }
+    if (phase) {
+      throw new ProtocolError("room_closing", "The room is closing.", { room_id: roomId });
+    }
     if (room.state === "closed") {
       throw new ProtocolError("room_closed", "Room is closed.", { room_id: roomId });
     }
@@ -693,10 +708,7 @@ export class TalkingStickService {
     const createdAt = now.toISOString();
     const inviteId = input.invite_id?.trim() || randomUUID();
     return this.writeTransaction(() => {
-      const room = this.requireRoom(input.room_id);
-      if (room.state === "closed") {
-        throw new ProtocolError("room_closed", "Room is closed.", { room_id: input.room_id });
-      }
+      const room = this.assertRoomAdmission(input.room_id);
       const workerId = input.worker_id?.trim() || null;
       const model = input.model?.trim() || null;
       const restricted = input.restricted === true;
@@ -829,6 +841,16 @@ export class TalkingStickService {
         input.agent_id
       );
       const joinMetadata = normalizeProcessMetadata(input.process_metadata);
+      const phase = this.roomDown.phase(roomSelection.room.room_id);
+      if (phase && joinMetadata.session_kind !== HUMAN_CHAT_SESSION_KIND) {
+        // tt wait refreshes an existing membership through joinPath. During
+        // closing it must still be able to receive its directed park request.
+        const sameMember = existingMember && (["harness_session_id", "harness_host_id",
+          "harness_pid", "harness_process_started_at"] as const).every(key =>
+            joinMetadata[key] === null || (key === "harness_process_started_at"
+              ? joinMetadata[key]?.trim() === existingMember[key]?.trim() : joinMetadata[key] === existingMember[key]));
+        if (phase !== "closing" || !sameMember) this.assertRoomAdmission(roomSelection.room.room_id);
+      }
       this.requireNoOverseerInbox(input.agent_id, joinMetadata);
       const recovered = !existingMember && input.recover
         ? this.recoverLostMember(roomSelection.room.room_id, input.agent_id, joinMetadata,
@@ -921,7 +943,8 @@ export class TalkingStickService {
         requested_path: resolved.requested_path,
         workspace_root: resolved.workspace_root,
         joined_existing_room: roomSelection.joinedExistingRoom,
-        cursor_event_seq: this.latestEventSeq(freshRoom.room_id),
+        cursor_event_seq: (phase === "closing" ? this.roomDown.parkCursor(freshRoom.room_id, input.agent_id) : undefined)
+          ?? this.latestEventSeq(freshRoom.room_id),
         warning,
         members,
         policy: { ...this.policy },
@@ -1448,6 +1471,7 @@ export class TalkingStickService {
       const replaced = current.harness_pid !== input.prior_pid ||
         current.harness_process_started_at?.trim() !== input.prior_process_started_at.trim();
       if (replaced) {
+        this.assertRoomAdmission(input.room_id);
         this.releaseGrantLocked({ room_id: input.room_id, agent_id: input.agent_id, harness_pid: input.prior_pid,
           harness_process_started_at: input.prior_process_started_at });
         this.applyPresence(input.room_id, input.agent_id, this.now().toISOString(), {
@@ -1533,7 +1557,7 @@ export class TalkingStickService {
         // remaining agent rows, even stale ones, are left to idle purge.
         if (
           !remainingMembers.some((remaining) => !isObserverMember(remaining)) &&
-          !this.hasLiveObserver(remainingMembers) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)
+          !this.hasLiveObserver(remainingMembers) && !this.roomDown.retainRoom(input.room_id) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)
         ) {
           this.deleteRoom(input.room_id);
           return {
@@ -1550,7 +1574,7 @@ export class TalkingStickService {
           remaining_members: remainingMembers.length
         };
       }
-      if (!this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
+      if (!this.roomDown.retainRoom(input.room_id) && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
         this.deleteRoom(input.room_id);
         return {
           status: "room_deleted",
@@ -1748,7 +1772,7 @@ export class TalkingStickService {
       });
 
       const remainingMembers = this.getMembers(input.room_id);
-      if (!input.stop_target && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
+      if (!input.stop_target && !this.roomDown.retainRoom(input.room_id) && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
         this.deleteRoom(input.room_id);
         return {
           status: "room_deleted",
@@ -1815,6 +1839,8 @@ export class TalkingStickService {
     assertNonEmpty(input.agent_id, "agent_id");
     assertNonEmpty(input.room_id, "room_id");
     this.purgeExpiredIdleRooms(this.now());
+    const phase = this.roomDown.phase(input.room_id);
+    if (phase === "down" || phase === "stopping") return { status: "closed", room_id: input.room_id };
     this.assertTurnTakingMember(input.room_id, input.agent_id);
     this.recordWaitEntry(input);
 
@@ -2102,13 +2128,10 @@ export class TalkingStickService {
         created_at: timestamp
       });
 
-      const nextMember = this.findNextWaitingMember(
-        input.room_id,
-        input.agent_id,
-        now
-      );
+      const closing = Boolean(this.roomDown.phase(input.room_id));
+      const nextMember = this.findNextWaitingMember(input.room_id, input.agent_id, now);
       const reservedFor = nextMember?.agent_id ?? null;
-      const parkedHinted = this.getMembers(input.room_id)
+      const parkedHinted = (closing ? [] : this.getMembers(input.room_id))
         .filter(
           (member) =>
             member.agent_id !== input.agent_id &&
@@ -2241,6 +2264,7 @@ export class TalkingStickService {
 
     const result: PassStickResult = this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
+      this.assertRoomAdmission(input.room_id);
       this.assertOwnerMutation(room, input, now);
       this.touchMember(
         input.room_id,
@@ -2329,6 +2353,7 @@ export class TalkingStickService {
 
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
+      this.assertRoomAdmission(input.room_id);
       const inspection = this.inspectRoomForMutation(room, now);
       if (room.turn_id !== input.expected_turn_id) {
         throw new ProtocolError(
@@ -2417,14 +2442,11 @@ export class TalkingStickService {
   getRoomState(input: GetRoomStateInput): GetRoomStateResult {
     const now = this.now();
     const timestamp = now.toISOString();
-    this.purgeExpiredIdleRooms(now);
+    if (!input.read_only) {
+      this.purgeExpiredIdleRooms(now);
+      this.touchKnownMember(input.room_id, input.agent_id, timestamp, input.process_metadata);
+    }
     const room = this.requireRoom(input.room_id);
-    this.touchKnownMember(
-      input.room_id,
-      input.agent_id,
-      timestamp,
-      input.process_metadata
-    );
     const inspection = this.inspectRoom(room, now);
 
     const mappedMembers = inspection.members.map((member) =>
@@ -3806,37 +3828,41 @@ export class TalkingStickService {
   }
 
   startRoomHandoff(roomId: string, agentId: string): RoomHandoffLogbook & { declaration?: RoomHandoffDeclarationChange } {
-    const now = this.now();
-    const timestamp = now.toISOString();
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
       this.requireRoomHandoffWriter(room, agentId);
-      const declaration = enableRoomHandoff(room.canonical_path);
-      const requested = this.getMembers(roomId).filter(member => this.liaisonCandidate(member, now))
-        .map(member => member.agent_id);
-      const turn = this.getRoomActivity({ room_id: roomId }).last_handoff;
-      const goals = this.listGoals({ room_id: roomId }).filter(goal => goal.status === "open");
-      const blockers = this.listBlockers({ room_id: roomId });
-      const context = [
-        "## Shared facts",
-        `- Room: ${room.canonical_path}`,
-        `- Members: ${requested.join(", ") || "none"}`,
-        `- Stick holder: ${room.owner ?? "none"}`,
-        ...(turn?.handoff ? [`- Last turn handoff: ${turn.handoff.status}`, `- Next action: ${turn.handoff.next_action}`] : []),
-        "## Open goals", ...goals.map(goal => `- ${goal.goal_id}: ${goal.brief} (done when: ${goal.completion_criterion})`),
-        "## Open blockers", ...blockers.map(blocker => `- ${blocker.blocker_id}: ${blocker.body}`)
-      ].join("\n");
-      const snapshot = new RoomHandoffStore(this.db).insert(room.canonical_path, roomId,
-        { source_path: room.canonical_path, created_at: timestamp, context, requested, stories: [] });
-      const message = `Room handoff ${snapshot.snapshot_id}: write a short first-person account of your work, what you learned, and what the next session should know. Submit it with tt handoff add --in ${roomId} --snapshot ${snapshot.snapshot_id} --stdin. This is a room logbook and does not move the stick.`;
-      for (const recipient of requested) {
-        if (recipient !== agentId) {
-          this.sendMessageLocked({ room_id: roomId, agent_id: agentId, to_agent_id: recipient, body: message },
-            message, "normal", timestamp, "visitor");
-        }
-      }
-      return { ...snapshot, ...(declaration ? { declaration } : {}) };
+      return this.startRoomHandoffLocked(room, agentId, this.now());
     });
+  }
+
+  private startRoomHandoffLocked(room: PathRoomRow, agentId: string, now: Date) {
+    const roomId = room.room_id;
+    const timestamp = now.toISOString();
+    const declaration = enableRoomHandoff(room.canonical_path);
+    const requested = this.getMembers(roomId).filter(member => this.liaisonCandidate(member, now))
+      .map(member => member.agent_id);
+    const turn = this.getRoomActivity({ room_id: roomId }).last_handoff;
+    const goals = this.listGoals({ room_id: roomId }).filter(goal => goal.status === "open");
+    const blockers = this.listBlockers({ room_id: roomId });
+    const context = [
+      "## Shared facts",
+      `- Room: ${room.canonical_path}`,
+      `- Members: ${requested.join(", ") || "none"}`,
+      `- Stick holder: ${room.owner ?? "none"}`,
+      ...(turn?.handoff ? [`- Last turn handoff: ${turn.handoff.status}`, `- Next action: ${turn.handoff.next_action}`] : []),
+      "## Open goals", ...goals.map(goal => `- ${goal.goal_id}: ${goal.brief} (done when: ${goal.completion_criterion})`),
+      "## Open blockers", ...blockers.map(blocker => `- ${blocker.blocker_id}: ${blocker.body}`)
+    ].join("\n");
+    const snapshot = new RoomHandoffStore(this.db).insert(room.canonical_path, roomId,
+      { source_path: room.canonical_path, created_at: timestamp, context, requested, stories: [] });
+    const message = `Room handoff ${snapshot.snapshot_id}: write a short first-person account of your work, what you learned, and what the next session should know. Submit it with tt handoff add --in ${roomId} --snapshot ${snapshot.snapshot_id} --stdin. This is a room logbook and does not move the stick.`;
+    for (const recipient of requested) {
+      if (recipient !== agentId) {
+        this.sendMessageLocked({ room_id: roomId, agent_id: agentId, to_agent_id: recipient, body: message },
+          message, "normal", timestamp, "visitor");
+      }
+    }
+    return { ...snapshot, ...(declaration ? { declaration } : {}) };
   }
 
   addRoomHandoffStory(roomId: string, agentId: string, body: string, snapshotId?: string) {
@@ -3856,6 +3882,200 @@ export class TalkingStickService {
       const imported = new RoomHandoffStore(this.db).insert(room.canonical_path, roomId, logbook);
       return { ...imported, ...(declaration ? { declaration } : {}) };
     });
+  }
+
+  private get roomDown(): RoomDownStore {
+    return new RoomDownStore(this.db);
+  }
+
+  getRoomDown(roomId: string): RoomDownProgress | null {
+    return this.roomDown.progress(roomId);
+  }
+
+  private requireRoomLifecycleOperator(roomId: string, actor: string): void {
+    if (!actor.startsWith("human:") && this.designatedOverseer(roomId)?.agent_id !== actor) {
+      throw new ProtocolError("operator_only", "Only the operator or the room's designated overseer can change its lifecycle.");
+    }
+  }
+
+  private roomLifecycleEvent(room: PathRoomRow, actor: string, event: EventType, now: Date,
+    target: string | null = null, body?: string): number {
+    return this.appendEvent({
+      room_id: room.room_id, turn_id: room.turn_id, event_type: event,
+      from_agent_id: actor, to_agent_id: target, handoff: null, reason: null, created_at: now.toISOString(),
+      ...(body ? { payload: { body, delivery_hint: "normal" } } : {})
+    });
+  }
+
+  startRoomDown(input: { room_id: string; agent_id: string; timeout_ms: number; handoff?: boolean }): RoomDownProgress {
+    if (!Number.isSafeInteger(input.timeout_ms) || input.timeout_ms < 0 || input.timeout_ms > 86_400_000) {
+      throw new ProtocolError("invalid_input", "The shutdown timeout must be between zero and 24 hours.");
+    }
+    return this.writeTransaction(() => {
+      const { room_id, agent_id } = input;
+      const room = this.requireRoom(room_id);
+      this.requireRoomLifecycleOperator(room_id, agent_id);
+      if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
+      const now = this.now();
+      const attempt = randomUUID();
+      this.roomDown.start({ attempt_id: attempt, room_id, actor: agent_id,
+        started_at: now.toISOString(), deadline_at: this.expiresAt(now, input.timeout_ms) });
+      const latest = this.roomHandoffPointer(room_id);
+      if (input.handoff) {
+        const lastTurn = this.getRoomActivity({ room_id }).last_handoff;
+        const snapshot = latest && !latest.inherited && latest.created_at >= (lastTurn?.created_at ?? "")
+          ? latest : this.startRoomHandoffLocked(room, agent_id, now);
+        this.roomDown.setSnapshot(attempt, snapshot.snapshot_id, true);
+      } else if (latest) {
+        this.roomDown.setSnapshot(attempt, latest.snapshot_id, false);
+      }
+      this.db.prepare(`UPDATE path_rooms SET reserved_for = NULL, claim_expires_at = NULL,
+        state = CASE WHEN owner IS NULL THEN 'idle' ELSE state END WHERE room_id = ?`).run(room_id);
+      for (const member of this.getMembers(room_id).filter(member => !isObserverMember(member) &&
+          (member.agent_id === room.owner || this.isMemberActive(member, now)))) {
+        if (member.agent_id === agent_id && member.agent_id !== room.owner) continue;
+        const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
+        const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body);
+        const supervisorAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "supervisor")?.address ?? null;
+        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, supervisorAddress });
+        this.queueStandbyWake(room_id, member.agent_id);
+        this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
+      }
+      const progress = this.roomDown.progress(room_id)!;
+      this.roomLifecycleEvent(room, agent_id, "room_closing", now, null, `Closing · 0/${progress.members.length} parked`);
+      return progress;
+    });
+  }
+
+  parkRoomDown(input: { room_id: string; agent_id: string; attempt_id: string; report: ParkReport }): RoomDownProgress {
+    const { room_id, agent_id, attempt_id, report } = input;
+    if ((report.status?.length ?? 0) > 4096 || (report.next_action?.length ?? 0) > 4096 ||
+        !["clean", "dirty", "unknown"].includes(report.git_state) ||
+        report.unpushed.length > 100 || report.unpushed.some(ref => !ref.trim() || ref.length > 1024)) {
+      throw new ProtocolError("invalid_input", "Provide a Git state and valid unpushed refs. Keep any status and next action under 4096 characters.");
+    }
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(room_id);
+      const progress = this.roomDown.progress(room_id);
+      if (!progress || progress.attempt_id !== attempt_id || progress.phase !== "closing") {
+        throw new ProtocolError("stale_down_attempt", "This shutdown attempt is no longer accepting park reports.");
+      }
+      const requested = progress.members.find(member => member.agent_id === agent_id);
+      const current = this.getMember(room_id, agent_id);
+      if (!requested?.identity || !current || requested.identity.joined_at !== current.joined_at) {
+        throw new ProtocolError("park_not_requested", "The current membership was not asked to park.");
+      }
+      const now = this.now();
+      this.roomDown.park(attempt_id, agent_id, report, now.toISOString());
+      const updated = this.roomDown.progress(room_id)!;
+      if (requested.park_status !== "parked") {
+        const parked = updated.members.filter(member => member.park_status === "parked").length;
+        this.roomLifecycleEvent(room, agent_id, "room_parked", now, null, `Closing · ${parked}/${updated.members.length} parked`);
+      }
+      return updated;
+    });
+  }
+
+  cancelRoomDown(roomId: string, actor: string): RoomDownProgress {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const progress = this.roomDown.progress(roomId);
+      if (!progress || progress.phase !== "closing") {
+        throw new ProtocolError("down_not_cancellable", "There is no closing shutdown attempt to cancel.");
+      }
+      const now = this.now();
+      this.roomDown.finishPhase(progress.attempt_id, "cancelled", now.toISOString());
+      this.roomLifecycleEvent(room, actor, "room_down_cancelled", now);
+      return this.roomDown.progress(roomId)!;
+    });
+  }
+
+  prepareRoomDownStops(roomId: string, actor: string, attemptId: string, unmatchedWorkers: string[]): RoomDownProgress {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const progress = this.roomDown.progress(roomId);
+      if (!progress || progress.attempt_id !== attemptId) {
+        throw new ProtocolError("stale_down_attempt", "The room's current shutdown attempt changed.");
+      }
+      if (progress.phase !== "closing") return progress;
+      const now = this.now();
+      const snapshot = progress.snapshot_id ? this.showRoomHandoff(roomId, progress.snapshot_id) : null;
+      const missing = snapshot?.requested.filter(agent => !snapshot.stories.some(story => story.agent_id === agent)) ?? [];
+      if (now.toISOString() < progress.deadline_at &&
+          ((progress.wait_for_stories && missing.length) || progress.members.some(member => member.park_status === "requested"))) {
+        return progress;
+      }
+      for (const worker of unmatchedWorkers) this.roomDown.addMember(attemptId, worker, null);
+      this.roomDown.beginStops(attemptId, missing, room.owner);
+      // Fence both the former guardian and new claims before stopping any process.
+      this.db.prepare(`UPDATE path_rooms SET state = 'idle', owner = NULL, reserved_for = NULL,
+        lease_id = NULL, lease_expires_at = NULL, pending_handoff_event_seq = NULL,
+        claim_expires_at = NULL, updated_at = ? WHERE room_id = ?`).run(now.toISOString(), roomId);
+      const parked = progress.members.filter(member => member.park_status === "parked").length;
+      this.roomLifecycleEvent(room, actor, "room_stopping", now, null, `Stopping · ${parked}/${progress.members.length} parked`);
+      return this.roomDown.progress(roomId)!;
+    });
+  }
+
+  claimRoomDownStop(roomId: string, actor: string, attempt: string, agent: string, owner: string): boolean {
+    return this.writeTransaction(() => {
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const current = this.roomDown.progress(roomId);
+      return current?.attempt_id === attempt && current.phase === "stopping" &&
+        this.roomDown.claimStop(attempt, agent, owner, this.now().toISOString());
+    });
+  }
+
+  recordRoomDownStop(roomId: string, actor: string, attempt: string, agent: string, owner: string,
+    status: Exclude<StopStatus, "pending">, detail: string): void {
+    this.writeTransaction(() => {
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const current = this.roomDown.progress(roomId);
+      if (current?.attempt_id === attempt && current.phase === "stopping") {
+        this.roomDown.recordStop(attempt, agent, owner, status, detail);
+      }
+    });
+  }
+
+  finishRoomDown(roomId: string, actor: string, attempt: string): RoomDownProgress {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const current = this.roomDown.progress(roomId);
+      if (!current || current.attempt_id !== attempt) {
+        throw new ProtocolError("stale_down_attempt", "The room's current shutdown attempt changed.");
+      }
+      if (current.phase !== "stopping" || current.members.some(member => member.stop_status === "pending")) {
+        return current;
+      }
+      const now = this.now();
+      this.roomDown.finishPhase(attempt, "down", now.toISOString());
+      // Preserve observers and transcript. A later launch needs fresh membership,
+      // even if an external harness remains alive and must be stopped manually.
+      this.db.prepare("DELETE FROM room_members WHERE room_id = ? AND session_kind != ?")
+        .run(roomId, HUMAN_CHAT_SESSION_KIND);
+      this.roomLifecycleEvent(room, actor, "room_down", now);
+      return this.roomDown.progress(roomId)!;
+    });
+  }
+
+  activateRoom(roomId: string, actor: string): void {
+    this.writeTransaction(() => {
+      const phase = this.roomDown.phase(roomId);
+      if (!phase) return;
+      if (phase !== "down") this.assertRoomAdmission(roomId);
+      this.activateRoomLocked(this.requireRoom(roomId), actor);
+    });
+  }
+
+  private activateRoomLocked(room: PathRoomRow, actor: string): void {
+    this.requireRoomLifecycleOperator(room.room_id, actor);
+    const current = this.roomDown.progress(room.room_id)!;
+    const now = this.now();
+    this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
+    this.roomLifecycleEvent(room, actor, "room_reopened", now);
   }
 
   private requireRoomHandoffWriter(room: PathRoomRow, agentId: string): void {
@@ -5769,6 +5989,8 @@ export class TalkingStickService {
   private waitForTurnOnce(input: WaitForTurnInput): WaitForTurnResult {
     const now = this.now();
     let room = this.requireRoom(input.room_id);
+    const lifecycle = this.roomDown.phase(input.room_id);
+    if (lifecycle === "down" || lifecycle === "stopping") return { status: "closed", room_id: input.room_id };
     if (!this.getMember(input.room_id, input.agent_id)) {
       throw new ProtocolError(
         "unknown_member",
@@ -5778,7 +6000,8 @@ export class TalkingStickService {
     }
     let inspection = this.inspectRoomForMutation(room, now);
 
-    if (room.state === "closed") {
+    const phase = this.roomDown.phase(room.room_id);
+    if (room.state === "closed" || phase === "down" || phase === "stopping") {
       return { status: "closed", room_id: input.room_id };
     }
 
@@ -5797,6 +6020,10 @@ export class TalkingStickService {
         from_agent_id: null,
         reason: "already_owner"
       };
+    }
+
+    if (phase === "closing") {
+      return { status: "not_yet", room_state: inspection.state, turn_id: room.turn_id };
     }
 
     if (!room.owner && !room.reserved_for) {
@@ -5965,7 +6192,8 @@ export class TalkingStickService {
     const room = this.requireRoom(input.room_id);
     const inspection = this.inspectRoomForMutation(room, now);
 
-    if (room.state === "closed") {
+    const phase = this.roomDown.phase(room.room_id);
+    if (room.state === "closed" || phase === "down" || phase === "stopping") {
       return { status: "closed", room_id: input.room_id };
     }
 
@@ -6172,6 +6400,8 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room) return { retired: false };
+      const lifecycle = this.roomDown.phase(room.room_id);
+      if (lifecycle === "closing" || lifecycle === "stopping") this.assertRoomAdmission(room.room_id);
       const agents = this.getMembers(room.room_id).filter((member) => !isObserverMember(member));
       if (agents.length > 0 || room.owner) {
         throw new ProtocolError("target_active",
@@ -7264,6 +7494,7 @@ export class TalkingStickService {
     afterAgentId: AgentId,
     now: Date
   ): RoomMemberRow | null {
+    if (this.roomDown.phase(roomId)) return null;
     const bestKnownMember = this.findBestFairKnownMember(
       roomId,
       afterAgentId,
@@ -7693,7 +7924,7 @@ export class TalkingStickService {
           return !stored || stored.identity !== livenessIdentity(member) ||
             stored.first_gone_at !== observations.get(member.agent_id);
         })) return;
-        if (expire && !this.db.prepare(`SELECT 1 FROM room_goals
+        if (expire && !this.roomDown.retainRoom(room.room_id) && !this.db.prepare(`SELECT 1 FROM room_goals
           WHERE room_id = ? AND (status = 'open' OR closed_at > ?) LIMIT 1`)
           .get(room.room_id, new Date(cutoffMs).toISOString()) && !this.db.prepare(`SELECT 1 FROM room_blockers
           WHERE room_id = ? AND (closed_at IS NULL OR closed_at > ?) LIMIT 1`)
@@ -8123,10 +8354,8 @@ export class TalkingStickService {
         : "dormant";
     }
 
-    return {
-      ...room,
-      state
-    };
+    const lifecycle = this.roomDown.phase(room.room_id);
+    return { ...room, state, ...(lifecycle ? { lifecycle } : {}) };
   }
 
   private warmRoomTurnLiveness(roomId: string): void {
@@ -8217,10 +8446,8 @@ export class TalkingStickService {
 
   private mapRoom(inspection: RoomInspection, now: Date): PathRoom {
     const row = inspection.room;
-    return {
-      ...row,
-      state: inspection.state
-    };
+    const lifecycle = this.roomDown.phase(row.room_id);
+    return { ...row, state: inspection.state, ...(lifecycle ? { lifecycle } : {}) };
   }
 
   private mapMember(row: RoomMemberRow, now: Date): RoomMember {
@@ -8376,7 +8603,8 @@ export class TalkingStickService {
 
   private mapEvent(row: RoomEventRow): RoomEvent {
     const payload =
-      row.event_type === "message_sent" && row.payload_json
+      (row.event_type === "message_sent" || row.event_type === "down_requested" ||
+       row.event_type === "room_closing" || row.event_type === "room_parked" || row.event_type === "room_stopping") && row.payload_json
         ? (JSON.parse(row.payload_json) as MessagePayload)
         : null;
 

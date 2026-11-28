@@ -182,7 +182,7 @@ export function formatEventLine(event: RoomEvent): string {
       : event.to_agent_id
         ? `-> ${event.to_agent_id}`
         : event.from_agent_id ?? "-";
-  return `[${event.created_at}] ${event.event_type} ${target}${reason}`;
+  return `[${event.created_at}] ${event.event_type} ${target}${reason}${event.event_type === "down_requested" ? ` · ${event.payload?.body ?? ""}` : ""}`;
 }
 
 async function followEvents(

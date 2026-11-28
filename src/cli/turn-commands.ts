@@ -79,7 +79,8 @@ export async function handleWaitCommand(
   }
   const targetAgentId = "self" as const;
 
-  if (!park && !hasOption(parsed, "claim") && !joined.room_state.owner && !joined.room_state.reserved_for) {
+  if (!park && !hasOption(parsed, "claim") && !joined.room_state.lifecycle &&
+      !joined.room_state.owner && !joined.room_state.reserved_for) {
     const members = runtime.commands.getRoomState({ room_id: joined.room_id }).members;
     const hasPeer = members.some((member) => member.agent_id !== identity.agent_id &&
       member.status === "active" && member.session_kind !== "human_chat");

@@ -295,6 +295,16 @@ export class TalkingStickCommands {
     return this.service.listRoomInvites(input);
   }
 
+  getRoomDown(roomId: string) { return this.service.getRoomDown(roomId); }
+  startRoomDown(input: Parameters<TalkingStickService["startRoomDown"]>[0]) { return this.service.startRoomDown(input); }
+  parkRoomDown(input: Parameters<TalkingStickService["parkRoomDown"]>[0]) { return this.service.parkRoomDown(input); }
+  cancelRoomDown(roomId: string, actor: string) { return this.service.cancelRoomDown(roomId, actor); }
+  prepareRoomDownStops(...args: Parameters<TalkingStickService["prepareRoomDownStops"]>) { return this.service.prepareRoomDownStops(...args); }
+  claimRoomDownStop(...args: Parameters<TalkingStickService["claimRoomDownStop"]>) { return this.service.claimRoomDownStop(...args); }
+  recordRoomDownStop(...args: Parameters<TalkingStickService["recordRoomDownStop"]>) { return this.service.recordRoomDownStop(...args); }
+  finishRoomDown(...args: Parameters<TalkingStickService["finishRoomDown"]>) { return this.service.finishRoomDown(...args); }
+  activateRoom(roomId: string, actor: string) { this.service.activateRoom(roomId, actor); }
+
   retireUnoccupiedRoom(input: { room_id: string }): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);
   }

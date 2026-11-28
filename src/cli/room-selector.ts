@@ -62,10 +62,10 @@ export function resolveRoomSelector(rooms: readonly PathRoom[], selector: string
  * join brings the room back. Ids and short names never reopen, and read-only
  * commands never create a room. */
 export function selectedRoom(runtime: Runtime, parsed: ParsedCommand, env: NodeJS.ProcessEnv = process.env,
-  options: { reopen?: boolean } = {}): PathRoom | null {
+  options: { reopen?: boolean; readOnly?: boolean } = {}): PathRoom | null {
   const selector = roomSelectorFrom(parsed, env);
   if (!selector) return null;
-  const rooms = runtime.commands.listRooms({}).rooms;
+  const rooms = runtime.commands.listRooms({ read_only: options.readOnly }).rooms;
   try {
     return resolveRoomSelector(rooms, selector, getStringOption(parsed, "path") ?? process.cwd());
   } catch (error) {

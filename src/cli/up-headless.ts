@@ -397,41 +397,50 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   }
 
   const root = prepareSupervisorRoot(dataDir, env);
-  const store = new SupervisorStore(supervisorPaths(root.dir).database);
+  const release = acquireLaunchLock(dataDir, roomPath);
   let workers: HeadlessWorker[];
   try {
-    const actor = deriveCliIdentity(parsed).agent_id;
-    const at = new Date().toISOString();
-    // One transaction, so a conflict found late adds nothing at all.
-    workers = store.transaction(() => {
-      const planned = plan(readSupervisorWorkers(store.db));
-      for (const worker of planned) {
-        if (worker.action === "restart") {
-          const restarted = store.requestRestart(worker.worker, true, actor, at);
-          worker.action = "restart_queued";
-          worker.desired = restarted.desired;
-          worker.hold_reason = restarted.hold_reason;
-          continue;
+    const store = new SupervisorStore(supervisorPaths(root.dir).database);
+    try {
+      const actor = deriveCliIdentity(parsed).agent_id;
+      const at = new Date().toISOString();
+      // One transaction, so a conflict found late adds nothing at all.
+      // Validate the current roster before opening or reactivating a room.
+      plan(readSupervisorWorkers(store.db));
+      const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
+        ?? runtime.commands.openRoom({ context_path: cwd });
+      if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor);
+      workers = store.transaction(() => {
+        const planned = plan(readSupervisorWorkers(store.db));
+        for (const worker of planned) {
+          if (worker.action === "restart") {
+            const restarted = store.requestRestart(worker.worker, true, actor, at);
+            worker.action = "restart_queued";
+            worker.desired = restarted.desired;
+            worker.hold_reason = restarted.hold_reason;
+            continue;
+          }
+          if (worker.action !== "add") continue;
+          const harness = worker.agent;
+          // Inherit the matching service PATH when it resolves tt and the harness.
+          const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
+          const spec: WorkerSpec = { worker_id: worker.worker, harness, cwd,
+            permissions: defaultWorkerPermissions(harness, { restricted }),
+            env: [
+              ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
+              ...(harness === "opencode" && openCodeExecutable
+                ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: openCodeExecutable }] : [])
+            ] };
+          store.addWorker(spec, actor, at);
+          worker.action = "added";
         }
-        if (worker.action !== "add") continue;
-        const harness = worker.agent;
-        // If the matching supervisor service PATH already resolves both tt and this
-        // harness, let the worker inherit the daemon's PATH rather than pinning one.
-        const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
-        const spec: WorkerSpec = { worker_id: worker.worker, harness, cwd,
-          permissions: defaultWorkerPermissions(harness, { restricted }),
-          env: [
-            ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
-            ...(harness === "opencode" && openCodeExecutable
-              ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: openCodeExecutable }] : [])
-          ] };
-        store.addWorker(spec, actor, at);
-        worker.action = "added";
-      }
-      return planned;
-    });
+        return planned;
+      });
+    } finally {
+      store.close();
+    }
   } finally {
-    store.close();
+    release();
   }
 
   const service = ensureService(dataDir, root, platform, options, launchctl, searchPath);

@@ -1,3 +1,4 @@
+import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +30,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
     case "create": return createRoom(runtime, parsed, target);
     case "ensure": return ensureRoom(runtime, parsed, target);
     case "list": return hasOption(parsed, "all") ? listHostRooms(runtime, parsed) : listRooms(runtime, parsed, target);
+    case "down": return handleRoomDown(runtime, parsed, () => briefTarget(runtime, parsed, target, hasOption(parsed, "print")));
     case "brief": return briefRoom(runtime, parsed, target);
     case "adopt": return adoptRoom(runtime, parsed, target);
     case "remove": return removeRoom(runtime, parsed, target);
@@ -39,7 +41,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
         () => briefTarget(runtime, parsed, undefined)
       );
     default:
-      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}`);
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}`);
   }
 }
 
@@ -375,6 +377,7 @@ function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
         room_id: room.room_id,
         canonical_path: room.canonical_path,
         state: room.state,
+        lifecycle: room.lifecycle,
         owner: room.owner,
         open_blockers: counts.get(room.room_id) ?? 0,
         open_goals: goalCounts.get(room.room_id) ?? 0,
@@ -396,14 +399,14 @@ function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
         }
       };
     })
-    .filter((room) => room.agents.length > 0 || room.consoles.length > 0 || room.lost_members.length > 0 || room.open_blockers > 0 || room.open_goals > 0)
+    .filter((room) => room.lifecycle || room.agents.length > 0 || room.consoles.length > 0 || room.lost_members.length > 0 || room.open_blockers > 0 || room.open_goals > 0)
     .sort((left, right) => right.last_activity_at.localeCompare(left.last_activity_at));
   printResult(parsed, { rooms }, () => rooms.length === 0
     ? "No rooms on this host have live or lost members, open goals, or open blockers."
     : rooms.map((room) => {
       const who = [room.agents.join(", ") || "no agents", room.consoles.length > 0 ? `${room.consoles.length} console${room.consoles.length === 1 ? "" : "s"}` : null]
         .filter(Boolean).join(", ");
-      const lines = [`#${room.name}  ${who}${room.owner ? `  stick=${room.owner}${room.state === "stale_owner" ? " (stale)" : ""}` : ""}  active ${formatRelativeTime(room.last_activity_at)}`,
+      const lines = [`#${room.name}  ${who}${room.owner ? `  stick=${room.owner}${room.state === "stale_owner" ? " (stale)" : ""}` : ""}  ${room.lifecycle ? `${room.lifecycle} · ` : ""}active ${formatRelativeTime(room.last_activity_at)}`,
         `  ${room.canonical_path}  ${room.room_id}`];
       lines.push(...formatLostMembers(room.lost_members).map((line) => `  ${line}`));
       if (room.overseer) lines.push(`  ${formatOverseer(room.overseer)}`);
@@ -437,14 +440,14 @@ function isPathSyntax(target: string): boolean {
 }
 
 // The named room, the --in/TT_ROOM room, or the caller's directory's room.
-export function briefTarget(runtime: Runtime, parsed: ParsedCommand, target: string | undefined): PathRoom {
+export function briefTarget(runtime: Runtime, parsed: ParsedCommand, target: string | undefined, readOnly = false): PathRoom {
   if (target !== undefined && !isPathSyntax(target)) {
-    return resolveRoomSelector(runtime.commands.listRooms({}).rooms, target);
+    return resolveRoomSelector(runtime.commands.listRooms({ read_only: readOnly }).rooms, target);
   }
-  const selected = target === undefined ? selectedRoom(runtime, parsed) : null;
+  const selected = target === undefined ? selectedRoom(runtime, parsed, process.env, { readOnly }) : null;
   if (selected) return selected;
   const directory = resolveContextPath(target ?? process.cwd()).canonical_context_path;
-  const room = runtime.commands.listRooms({ context_path: directory }).rooms.find((candidate) => candidate.state !== "closed");
+  const room = runtime.commands.listRooms({ context_path: directory, read_only: readOnly }).rooms.find((candidate) => candidate.state !== "closed");
   if (!room) throw new Error(`No open room covers ${directory}. Run \`tt room list --all\` to see rooms.`);
   return room;
 }
@@ -529,6 +532,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
     lost_members: (state.lost_members ?? []).map(listedLostMember),
     last_handoff: activity.last_handoff,
     room_handoff: runtime.commands.roomHandoffPointer(room.room_id),
+    shutdown: runtime.commands.getRoomDown(room.room_id),
     notes: notes.notes.map((note) => ({
       note_id: note.note_id, author_agent_id: note.author_agent_id, created_at: note.created_at,
       body: clip(note.body, BRIEF_BODY_CHARS).text
@@ -553,6 +557,7 @@ function formatBrief(brief: {
   lost_members: ListedLostMember[];
   last_handoff: RoomActivity["last_handoff"];
   room_handoff: ReturnType<Runtime["commands"]["roomHandoffPointer"]>;
+  shutdown: ReturnType<Runtime["commands"]["getRoomDown"]>;
   notes: { author_agent_id: string; body: string }[]; notes_total: number;
   overseer: RoomOverseerSummary | null;
   goals: RoomGoal[];
@@ -570,6 +575,7 @@ function formatBrief(brief: {
     `${member.agent_id}${member.kind === "console" ? " (console)" : ""}${memberPresence(member)}${member.invited_by ? ` (invited by ${member.invited_by})` : ""}`).join(", ") || "none"}`);
   lines.push(...formatLostMembers(brief.lost_members));
   if (brief.overseer) lines.push(formatOverseer(brief.overseer));
+  if (brief.shutdown && brief.shutdown.phase !== "cancelled") lines.push(...formatRoomDown(brief.shutdown));
   if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);
   if (brief.goals.length) lines.push("", "Open goals", ...brief.goals.map(goal =>
     `  ${goal.goal_id} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));

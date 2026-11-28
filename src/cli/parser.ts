@@ -7,6 +7,7 @@ export interface ParsedCommand {
 const BOOLEAN_FLAGS = new Set([
   "all",
   "choose",
+  "cancel",
   "copy",
   "claim",
   "events",
@@ -109,7 +110,7 @@ function consumeLongOption(
 
 // Options given once per value (`--attach a.png --attach b.png`). Their
 // values are kept NUL-joined, which no path or argument can contain.
-const REPEATABLE_OPTIONS = new Set(["attach"]);
+const REPEATABLE_OPTIONS = new Set(["attach", "unpushed"]);
 
 export function getStringOptions(parsed: ParsedCommand, key: string): string[] {
   const value = parsed.options.get(key);

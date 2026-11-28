@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { memberStopProof, type StopStatus } from "../room-down.js";
 import { resolveDataDir } from "../config.js";
 import { createSystemHerdrRunner, listHerdrAgents, readPaneProcesses, runHerdrJson, type HerdrRunner } from "../herdr.js";
 import { proveMemberInPane, proveOpencodeV2MemberInPane } from "../launch-identity.js";
@@ -34,17 +35,15 @@ export interface KickStopPlan {
 
 interface ProcessRef { host: string; pid: number; process_started_at: string }
 
+interface StopResult {
+  status: Exclude<StopStatus, "pending">;
+  detail: string;
+}
+
 interface StopAction {
   plan: KickStopPlan;
   proof: KickMemberProof;
-  stop(): Promise<string>;
-}
-
-function proof(member: RoomMember): KickMemberProof {
-  return { joined_at: member.joined_at, harness_session_id: member.harness_session_id,
-    harness_host_id: member.harness_host_id, harness_pid: member.harness_pid,
-    harness_process_started_at: member.harness_process_started_at, host_id: member.host_id,
-    pid: member.pid, process_started_at: member.process_started_at };
+  stop(): Promise<StopResult>;
 }
 
 function exactProcess(member: RoomMember): ProcessRef | null {
@@ -67,15 +66,15 @@ function isOwnProcess(pid: number, inspector: ProcessInspector): boolean {
   return false;
 }
 
-async function observeSignal(ref: ProcessRef, inspector: ProcessInspector, description: string): Promise<string> {
+async function observeSignal(ref: ProcessRef, inspector: ProcessInspector, description: string): Promise<StopResult> {
   const deadline = Date.now() + 1_000;
   do {
     const current = inspector.inspect(ref.pid);
     if (current === null || (current?.startTime && current.startTime.trim() !== ref.process_started_at))
-      return `${description} The selected process exited.`;
+      return { status: "stopped", detail: `${description} The selected process exited.` };
     await sleep(50);
   } while (Date.now() < deadline);
-  return `${description} Exit is unconfirmed.`;
+  return { status: "unverified", detail: `${description} Exit is unconfirmed.` };
 }
 
 function runLocal(file: string, args: string[], env?: NodeJS.ProcessEnv): string {
@@ -164,7 +163,7 @@ function prepareOwnedPane(member: RoomMember, roomPath: string, dataDir: string,
 }
 
 function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, actor: string,
-  inspector = createSystemProcessInspector({ cacheTtlMs: 0 })): StopAction {
+  inspector = createSystemProcessInspector({ cacheTtlMs: 0 }), reason: "kicked" | "room_down" = "kicked"): StopAction {
   const evidence = runtime.commands.kickTarget(roomId, agentId);
   const member = evidence.member;
   if (!member) throw new Error("That member has left the room.");
@@ -178,15 +177,15 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
   const inspect = ref ? inspector.inspect(ref.pid) : null;
   const sharedHost = Boolean(affected.length || /\b(?:app-server|serve)\b/.test(inspect?.command ?? ""));
   const confirmations = (method: Method, description: string, group: string[]) => createHash("sha256")
-    .update(JSON.stringify([roomId, agentId, proof(member), method, description, group])).digest("hex").slice(0, 16);
-  const action = (method: Method, description: string, stop: () => Promise<string>, shared = false): StopAction => ({
-    proof: proof(member),
+    .update(JSON.stringify([roomId, agentId, memberStopProof(member), method, description, group])).digest("hex").slice(0, 16);
+  const action = (method: Method, description: string, stop: () => Promise<StopResult>, shared = false): StopAction => ({
+    proof: memberStopProof(member),
     plan: { method, target: agentId, description, affected_members: affected,
       confirmation: confirmations(method, description, affected),
       ...(shared && ref ? { shared_confirmation: confirmations("shared_process", `pid ${ref.pid}`, affected), shared_pid: ref.pid } : {}) },
     stop
   });
-  const blocked = (reason: string, shared = false) => action("none", reason, async () => reason, shared);
+  const blocked = (reason: string, shared = false) => action("none", reason, async () => ({ status: "manual", detail: reason }), shared);
   if (!ref || !live()) return blocked("No matching local process can be safely stopped.");
 
   const state = inspectSupervisorState(dataDir);
@@ -222,11 +221,17 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
         const store = new SupervisorStore(paths.database);
         try {
           return store.requestGenerationStop(expected, actor, new Date().toISOString(),
-            { reason: "kicked", room_id: roomId, agent_id: agentId });
+            { reason, room_id: roomId, agent_id: agentId });
         } finally { store.close(); }
       });
-      return queued ? `Supervisor stop queued for ${workerId}#${generationNumber}.`
-        : `Supervisor stop was not queued for ${workerId}#${generationNumber}; its status or process ownership changed.`;
+      if (!queued) return { status: "unverified",
+        detail: `Supervisor stop was not queued for ${workerId}#${generationNumber}; its status or process ownership changed.` };
+      const detail = `Supervisor stop queued for ${workerId}#${generationNumber}.`;
+      if (reason === "room_down") {
+        const observed = await observeSignal(ref, inspector, detail);
+        if (observed.status === "stopped") return observed;
+      }
+      return { status: "queued", detail };
     });
   }
 
@@ -245,15 +250,17 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
       return Boolean(startedAt && runtime.commands.kickProcessPeers(ref.host, pid, startedAt, roomId, agentId).length);
     });
     if (recorded) return action("pane", `Close verified ${recorded.backend} pane ${recorded.pane} (PID ${ref.pid})`, async () => {
-      if (!live() || peers().length || !recorded.verify()) return "The pane no longer matches the selected process.";
+      if (!live() || peers().length || !recorded.verify()) return { status: "unverified", detail: "The pane no longer matches the selected process." };
       runHerdrJson(recorded.runner, ["pane", "close", recorded.pane]);
-      return `Close requested for ${recorded.backend} pane ${recorded.pane}.`;
+      const detail = `Close requested for ${recorded.backend} pane ${recorded.pane}.`;
+      return reason === "room_down" ? observeSignal(ref, inspector, detail) : { status: "queued", detail };
     });
   }
   if (sharedHost) {
     const scope = prepareSessionStop(member, ref, inspect?.command ?? "");
     if (scope) return action("session", `Stop active work in ${member.harness_name} session ${member.harness_session_id!.slice(8)}`,
-      async () => live() ? scope() : "The selected session's host process changed.", affected.length > 0);
+      async () => live() ? { status: "manual", detail: await scope() }
+        : { status: "unverified", detail: "The selected session's host process changed." }, affected.length > 0);
     return blocked(affected.length ? `The process also hosts ${affected.join(", ")}; no verified session stop is available.`
       : "A shared harness host is running; no verified session stop is available.", affected.length > 0);
   }
@@ -261,7 +268,7 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
     const sent = runtime.commands.withKickProcessPeers(ref.host, ref.pid, ref.process_started_at, roomId, agentId, current =>
       !current.length && live() && terminateKnownProcess(ref, { inspector }));
     return sent ? observeSignal(ref, inspector, `SIGTERM sent to PID ${ref.pid}.`)
-      : "The process changed or is shared; no signal sent.";
+      : { status: "unverified", detail: "The process changed or is shared; no signal sent." };
   });
 }
 
@@ -290,13 +297,39 @@ export async function kickAndStop(runtime: Runtime, identity: DerivedIdentity, i
       const sent = ref && runtime.commands.withKickProcessPeers(ref.host, ref.pid, ref.process_started_at,
         input.room_id, input.target_agent_id, current => JSON.stringify(current) === JSON.stringify(expected) &&
           !isOwnProcess(ref.pid, inspector) && terminateKnownProcess(ref, { inspector }));
-      description = ref && sent ? await observeSignal(ref, inspector,
-        `SIGTERM sent to shared PID ${pid}, affecting ${expected.join(", ")}.`)
+      description = ref && sent ? (await observeSignal(ref, inspector,
+        `SIGTERM sent to shared PID ${pid}, affecting ${expected.join(", ")}.`)).detail
         : "The affected members or shared process changed; no signal sent.";
-    } else description = await action.stop();
+    } else description = (await action.stop()).detail;
   } catch {
     description = "The selected stop control failed; check the process before retrying.";
   }
   runtime.commands.recordKickStop(identity, input.room_id, input.target_agent_id, description);
   return { ...result, stop: { ...action.plan, method: shared ? "shared_process" as const : action.plan.method, result: description } };
+}
+
+/** The shutdown proof was captured before park. A different worker or process
+ * must never inherit an earlier shutdown's stop authority. */
+export async function stopRoomMember(runtime: Runtime, roomId: string, agentId: string, actor: string,
+  expected: KickMemberProof, supervisorAddress: string | null): Promise<StopResult> {
+  const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
+  const { member, managed } = runtime.commands.kickTarget(roomId, agentId);
+  const harness = Boolean(member?.harness_name || expected.harness_session_id);
+  const host = harness ? expected.harness_host_id : expected.host_id;
+  const pid = harness ? expected.harness_pid : expected.pid;
+  const started = (harness ? expected.harness_process_started_at : expected.process_started_at)?.trim();
+  if (host === os.hostname() && pid && started) {
+    const current = inspector.inspect(pid);
+    if (current === null || (current?.startTime && current.startTime.trim() !== started)) {
+      return { status: "stopped", detail: `The recorded process ${pid} has exited.` };
+    }
+  }
+  const sameProcess = member && member.joined_at === expected.joined_at && (harness
+    ? member.harness_session_id === expected.harness_session_id && member.harness_host_id === host &&
+      member.harness_pid === pid && member.harness_process_started_at?.trim() === started
+    : member.host_id === host && member.pid === pid && member.process_started_at?.trim() === started);
+  if (!sameProcess || (managed?.address ?? null) !== supervisorAddress) {
+    return { status: "unverified", detail: "The recorded membership or process identity changed. Check it before stopping manually." };
+  }
+  return prepareKickStop(runtime, roomId, agentId, actor, inspector, "room_down").stop();
 }
