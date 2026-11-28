@@ -560,6 +560,31 @@ describe("headless membership cleanup", () => {
     expect(store.worker("w1")?.desired).toBe("running");
   });
 
+  test("a join that commits after the empty enrollment snapshot is not timed out", async () => {
+    const { service, store, supervisor, workerJoins, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    const real = service.findMembersForSession.bind(service);
+    let arm = false;
+    service.findMembersForSession = (input) => {
+      const rows = real(input);
+      // The lookup before the room lock returns the empty snapshot it already captured.
+      if (arm && !service.db.inTransaction && rows.length === 0) {
+        arm = false;
+        workerJoins(handle);
+        return rows;
+      }
+      return real(input);
+    };
+    advance(MEMBERSHIP_RECOVERY_MS);
+    arm = true;
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")).toMatchObject({ desired: "running" });
+    expect(store.latestGeneration("w1")?.generation).toBe(1);
+    expect(store.auditRows("w1").some(row => row.action === "join_timeout")).toBe(false);
+    expect(service.findMembersForSession({ harness_name: "claude", harness_session_id: "harness:native-1" })).toHaveLength(1);
+  });
+
   test("an enrolled worker stays up past the join window", async () => {
     const { store, supervisor, workerJoins, startWorker, advance } = await setup({ gcClock: true });
     const handle = await startWorker();

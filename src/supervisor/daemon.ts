@@ -301,17 +301,28 @@ export class Supervisor {
         this.stopping.has(stale.worker_id) || this.handles.get(stale.worker_id) !== handle) return false;
     const worker = this.store.worker(stale.worker_id);
     if (!worker || worker.desired !== "running" || worker.restart_next || worker.hold_reason ||
-        worker.desired_version !== stale.desired_version) return false;
-    if (this.hasEnrolled(worker.worker_id, handle)) return false;
+        worker.desired_version !== stale.desired_version || !this.bridge.withUnenrolled) return false;
+    const session = handle.sessionId();
+    const token = this.deliveryTokens.get(worker.worker_id);
+    if (!session || !token) return false;
     const generation = this.store.generation(worker.worker_id, handle.generation);
     const started = generation ? Date.parse(generation.started_at) : NaN;
     if (!generation || generation.ended_at || generation.pid !== handle.pid ||
         generation.process_started_at?.trim() !== handle.processStartedAt.trim() ||
         !Number.isFinite(started) || started + MEMBERSHIP_RECOVERY_MS > this.now().getTime()) return false;
-    return this.store.stopForJoinTimeout({
-      worker_id: worker.worker_id, desired_version: worker.desired_version, generation: handle.generation,
-      pid: handle.pid, process_started_at: handle.processStartedAt
-    }, this.at());
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    try {
+      return this.bridge.withUnenrolled({
+        harness: spec.harness, session_id: session, pid: handle.pid,
+        process_started_at: handle.processStartedAt, endpoint_address: token.address
+      }, () => this.store.stopForJoinTimeout({
+        worker_id: worker.worker_id, desired_version: worker.desired_version, generation: handle.generation,
+        pid: handle.pid, process_started_at: handle.processStartedAt
+      }, this.at()));
+    } catch (error) {
+      this.store.audit(this.at(), "supervisor", "membership_cleanup_error", worker.worker_id, { error: String(error) });
+      return false;
+    }
   }
 
   /** A resume of this generation drops the operator marker. A real leave or kick stays. */

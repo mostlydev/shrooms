@@ -71,7 +71,9 @@ A managed worker that never joins is stopped after the same two minutes, unless
 another live generation shares its process. That stop is recorded as
 `join_timeout`, not as a room departure, so `tt supervisor resume` can start
 it again. The decision re-reads the worker after its probe, so a restart or
-resume during the probe is not overwritten. `tt supervisor stop` records a
+resume during the probe is not overwritten. Whether it has joined is read
+under the room write lock and held until that stop commits, so a join cannot
+land between the empty snapshot and the stop. `tt supervisor stop` records a
 departure for the desired version it stops. Resuming that same generation
 removes the marker. A real leave or kick is kept, and `tt supervisor restart`
 does not record one. The departure matches that generation's process, so a

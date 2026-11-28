@@ -43,6 +43,12 @@ export interface RoomBridge {
   forgetGuard?(guard: ManagedGuard): void;
   isEnrolled(input: { harness: Harness; session_id: string; pid: number; process_started_at: string;
     endpoint_address: string }): boolean;
+  /**
+   * Holds the room write lock from the enrollment read through `stop`.
+   * A join commits before that read, or after the timeout, never between them.
+   */
+  withUnenrolled?(input: { harness: Harness; session_id: string; pid: number; process_started_at: string;
+    endpoint_address: string }, stop: () => boolean): boolean;
 }
 
 export function createRoomBridge(service: TalkingStickService, options: { dataDir?: string; hostId?: string } = {}): RoomBridge {
@@ -141,6 +147,9 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
           !!service.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ?
             AND transport = 'supervisor' AND address = ? AND host_id = ?`)
             .get(member.room_id, member.agent_id, input.endpoint_address, hostId));
+    },
+    withUnenrolled(input, stop) {
+      return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
     }
   };
 }
