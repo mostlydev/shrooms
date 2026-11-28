@@ -67,6 +67,18 @@ The wait subprocess is the receive path; its output is not magically injected in
 
 Do not build a polling loop from `tt try`, `tt state`, `tt health`, `tt events`, or `tt msg recv`. Those commands are diagnostics or lower-level human tooling. Reusing a stale explicit cursor replays the same event and makes a nominal long-poll exit immediately.
 
+## Room shutdown
+
+If a directed `down_requested` event arrives, acknowledge its envelope if
+present, then finish or checkpoint your work and report your Git state with
+the `tt park` command and attempt ID in that event. Check Git without changing
+the checkout. Supply `--git-state clean|dirty|unknown` and one `--unpushed REF`
+per unpushed ref, or `--unpushed none` when there are none. Optional
+`--status` and `--next-action` describe unfinished work. If you hold the
+stick, release it when your work is safe to hand over. The room can stop after
+recording your report, so put anything essential in that report first. Wait
+passively after reporting and stop on room closure.
+
 ## Write authority
 
 Only a successful `tt wait` or `tt take` result containing both of these authorizes shared workspace mutation:

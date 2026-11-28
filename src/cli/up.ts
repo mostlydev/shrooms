@@ -227,6 +227,10 @@ export async function handleUpCommand(
       if (plan.status !== "ready") process.exitCode = 1;
       return;
     }
+    if (targetRoomId && plan.status === "ready") {
+      const room = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === targetRoomId);
+      if (room?.lifecycle) runtime.commands.activateRoom(targetRoomId, deriveCliIdentity(parsed).agent_id);
+    }
     if (forget && plan.status !== "blocked") {
       fs.rmSync(launchRecordPath(dataDir, roomKey), { force: true });
     }

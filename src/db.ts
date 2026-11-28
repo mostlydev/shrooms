@@ -744,6 +744,41 @@ const migrations: Migration[] = [
     );
     CREATE INDEX room_invites_pending ON room_invites (room_id, harness, joined_agent_id);
     ALTER TABLE room_members ADD COLUMN invited_by TEXT;`
+  },
+  {
+    id: 44,
+    name: "room_down",
+    up: `CREATE TABLE room_down_attempts (
+      attempt_id TEXT PRIMARY KEY,
+      room_id TEXT NOT NULL REFERENCES path_rooms (room_id) ON DELETE CASCADE,
+      actor TEXT NOT NULL,
+      phase TEXT NOT NULL CHECK (phase IN ('closing', 'stopping', 'down', 'cancelled', 'reopened')),
+      started_at TEXT NOT NULL,
+      deadline_at TEXT NOT NULL,
+      snapshot_id TEXT REFERENCES room_handoff_snapshots (snapshot_id) ON DELETE SET NULL,
+      wait_for_stories INTEGER NOT NULL DEFAULT 0,
+      missing_stories_json TEXT NOT NULL DEFAULT '[]',
+      owner_at_stop TEXT,
+      ended_at TEXT
+    );
+    CREATE UNIQUE INDEX room_down_current ON room_down_attempts (room_id)
+      WHERE phase IN ('closing', 'stopping', 'down');
+    CREATE TABLE room_down_members (
+      attempt_id TEXT NOT NULL REFERENCES room_down_attempts (attempt_id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      request_event_seq INTEGER,
+      identity_json TEXT,
+      supervisor_address TEXT,
+      park_status TEXT NOT NULL CHECK (park_status IN ('requested', 'parked', 'timed_out', 'not_joined')),
+      report_json TEXT,
+      parked_at TEXT,
+      stop_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (stop_status IN ('pending', 'stopped', 'queued', 'unverified', 'manual')),
+      stop_started_at TEXT,
+      stop_owner TEXT,
+      stop_detail TEXT,
+      PRIMARY KEY (attempt_id, agent_id)
+    );`
   }
 ];
 

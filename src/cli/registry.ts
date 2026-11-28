@@ -1,3 +1,4 @@
+import { handlePark, PARK_USAGE, ROOM_DOWN_USAGE } from "./room-down.js";
 import { ROOM_HANDOFF_USAGE, handleRoomHandoffCommand } from "./room-handoff-commands.js";
 import { runOpencodeHookCommand } from "./opencode-hook.js";
 import { runGrokInboxHookCommand } from "./grok-inbox-hook.js";
@@ -69,7 +70,7 @@ export const HELP_GROUPS = [
   { title: "Manage rooms",
     commands: ["chat", "up", "invite", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
-    commands: ["join", "leave", "wait", "standby", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
+    commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
   { title: "Setup", commands: ["install", "uninstall", "update", "prompt", "instructions", "whoami"] }
 ] as const;
@@ -266,7 +267,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> [--stdin] [--request-key KEY] | send <room> --resolves ID <text> | replies <request-id> [--after SEQ] [--limit N] [--timeout S] | adopt [path] [--name NAME] | remove [path]\n" + ROOM_INVITE_USAGE + " (also tt room invite)",
+    usage: "tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> [--stdin] [--request-key KEY] | send <room> --resolves ID <text> | replies <request-id> [--after SEQ] [--limit N] [--timeout S] | adopt [path] [--name NAME] | remove [path]\n" + ROOM_INVITE_USAGE + " (also tt room invite)\n" + ROOM_DOWN_USAGE,
     description: "Declare, list, adopt, or remove rooms inside a repository (remove deletes an agent-free room and its history). ensure returns the declaring directory as pin for launchers to set TT_ROOM=<pin>. list --all shows every room on this host with live or lost members, open goals, or open blockers; brief shows what one room is doing, without joining it; ask puts a question to its agents and replies reads their answers.",
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), parsed)
   },
@@ -352,6 +353,11 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     description: "Long-poll for ownership and room events using the saved cursor.",
     handler: ({ runtime, parsed, cliEntryUrl }) =>
       handleWaitCommand(requireRuntime(runtime), parsed, false, cliEntryUrl)
+  },
+  {
+    name: "park", needsRuntime: true, startupMaintenance: false, internal: false,
+    usage: PARK_USAGE, description: "Report work and Git state for an active room shutdown.",
+    handler: ({ runtime, parsed }) => handlePark(runtime!, parsed, () => briefTarget(runtime!, parsed, undefined))
   },
   {
     name: "standby",

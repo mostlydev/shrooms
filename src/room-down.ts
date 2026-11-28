@@ -1,0 +1,160 @@
+import type { SqliteDatabase } from "./sqlite.js";
+import type { KickMemberProof } from "./types.js";
+
+export type RoomDownPhase = "closing" | "stopping" | "down";
+type AttemptPhase = RoomDownPhase | "cancelled" | "reopened";
+export type ParkStatus = "requested" | "parked" | "timed_out" | "not_joined";
+export type StopStatus = "pending" | "stopped" | "queued" | "unverified" | "manual";
+
+export interface ParkReport {
+  status?: string;
+  next_action?: string;
+  git_state: "clean" | "dirty" | "unknown";
+  unpushed: string[];
+}
+
+export interface RoomDownAttempt {
+  attempt_id: string;
+  room_id: string;
+  actor: string;
+  phase: AttemptPhase;
+  started_at: string;
+  deadline_at: string;
+  snapshot_id: string | null;
+  wait_for_stories: boolean;
+  ended_at: string | null;
+  owner_at_stop: string | null;
+}
+
+interface AttemptRow extends Omit<RoomDownAttempt, "wait_for_stories"> {
+  wait_for_stories: number;
+  missing_stories_json: string;
+}
+
+interface MemberRow {
+  agent_id: string;
+  request_event_seq: number | null;
+  identity_json: string | null;
+  supervisor_address: string | null;
+  park_status: ParkStatus;
+  report_json: string | null;
+  parked_at: string | null;
+  stop_status: StopStatus;
+  stop_started_at: string | null;
+  stop_owner: string | null;
+  stop_detail: string | null;
+}
+
+export interface RoomDownMember {
+  agent_id: string;
+  request_event_seq: number | null;
+  identity: KickMemberProof | null;
+  supervisor_address: string | null;
+  park_status: ParkStatus;
+  report: ParkReport | null;
+  parked_at: string | null;
+  stop_status: StopStatus;
+  stop_started_at: string | null;
+  stop_owner: string | null;
+  stop_detail: string | null;
+}
+
+export interface RoomDownProgress extends RoomDownAttempt {
+  missing_stories: string[];
+  members: RoomDownMember[];
+}
+
+export function memberStopProof(member: KickMemberProof): KickMemberProof {
+  return {
+    joined_at: member.joined_at, harness_session_id: member.harness_session_id,
+    harness_host_id: member.harness_host_id, harness_pid: member.harness_pid,
+    harness_process_started_at: member.harness_process_started_at, host_id: member.host_id,
+    pid: member.pid, process_started_at: member.process_started_at
+  };
+}
+
+export class RoomDownStore {
+  constructor(private readonly db: SqliteDatabase) {}
+
+  phase(roomId: string): RoomDownPhase | undefined {
+    return this.db.prepare<[string], { phase: RoomDownPhase }>(`
+      SELECT phase FROM room_down_attempts WHERE room_id = ?
+      AND phase IN ('closing', 'stopping', 'down')`).get(roomId)?.phase;
+  }
+
+  retainRoom(roomId: string): boolean {
+    return Boolean(this.db.prepare<[string], { present: number }>(`
+      SELECT 1 AS present FROM room_down_attempts WHERE room_id = ? AND phase != 'cancelled' LIMIT 1`).get(roomId));
+  }
+
+  parkCursor(roomId: string, agentId: string): number | undefined {
+    const row = this.db.prepare<[string, string], { request_event_seq: number }>(`
+      SELECT m.request_event_seq FROM room_down_members m JOIN room_down_attempts a USING (attempt_id)
+      WHERE a.room_id = ? AND a.phase = 'closing' AND m.agent_id = ?
+        AND m.park_status = 'requested' AND m.request_event_seq IS NOT NULL`).get(roomId, agentId);
+    return row ? row.request_event_seq - 1 : undefined;
+  }
+
+  progress(roomId: string): RoomDownProgress | null {
+    const row = this.db.prepare<[string], AttemptRow>(`
+      SELECT * FROM room_down_attempts WHERE room_id = ? ORDER BY rowid DESC LIMIT 1`).get(roomId);
+    if (!row) return null;
+    const { missing_stories_json, wait_for_stories, ...attempt } = row;
+    const members = this.db.prepare<[string], MemberRow>(`
+      SELECT * FROM room_down_members WHERE attempt_id = ? ORDER BY rowid`).all(row.attempt_id);
+    return {
+      ...attempt, wait_for_stories: Boolean(wait_for_stories), missing_stories: JSON.parse(missing_stories_json) as string[],
+      members: members.map(({ identity_json, report_json, ...member }) => ({
+        ...member,
+        identity: identity_json ? JSON.parse(identity_json) as KickMemberProof : null,
+        report: report_json ? JSON.parse(report_json) as ParkReport : null
+      }))
+    };
+  }
+
+  start(attempt: Pick<RoomDownAttempt, "attempt_id" | "room_id" | "actor" | "started_at" | "deadline_at">): void {
+    this.db.prepare(`INSERT INTO room_down_attempts
+      (attempt_id, room_id, actor, phase, started_at, deadline_at) VALUES (?, ?, ?, 'closing', ?, ?)`)
+      .run(attempt.attempt_id, attempt.room_id, attempt.actor, attempt.started_at, attempt.deadline_at);
+  }
+
+  addMember(attemptId: string, agentId: string, request: { seq: number; identity: KickMemberProof; supervisorAddress: string | null } | null): void {
+    this.db.prepare(`INSERT OR IGNORE INTO room_down_members
+      (attempt_id, agent_id, request_event_seq, identity_json, supervisor_address, park_status) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(attemptId, agentId, request?.seq ?? null, request ? JSON.stringify(request.identity) : null,
+        request?.supervisorAddress ?? null, request ? "requested" : "not_joined");
+  }
+
+  park(attemptId: string, agentId: string, report: ParkReport, at: string): void {
+    this.db.prepare(`UPDATE room_down_members SET park_status = 'parked', report_json = ?, parked_at = ?
+      WHERE attempt_id = ? AND agent_id = ?`).run(JSON.stringify(report), at, attemptId, agentId);
+  }
+
+  setSnapshot(attemptId: string, snapshotId: string, waitForStories: boolean): void {
+    this.db.prepare("UPDATE room_down_attempts SET snapshot_id = ?, wait_for_stories = ? WHERE attempt_id = ?")
+      .run(snapshotId, Number(waitForStories), attemptId);
+  }
+
+  beginStops(attemptId: string, missing: string[], owner: string | null): void {
+    this.db.prepare("UPDATE room_down_members SET park_status = 'timed_out' WHERE attempt_id = ? AND park_status = 'requested'")
+      .run(attemptId);
+    this.db.prepare("UPDATE room_down_attempts SET phase = 'stopping', missing_stories_json = ?, owner_at_stop = ? WHERE attempt_id = ?")
+      .run(JSON.stringify(missing), owner, attemptId);
+  }
+
+  finishPhase(attemptId: string, phase: "down" | "cancelled" | "reopened", at: string): void {
+    this.db.prepare("UPDATE room_down_attempts SET phase = ?, ended_at = COALESCE(ended_at, ?) WHERE attempt_id = ?").run(phase, at, attemptId);
+  }
+
+  claimStop(attemptId: string, agentId: string, owner: string, at: string): boolean {
+    return this.db.prepare(`UPDATE room_down_members SET stop_started_at = ?, stop_owner = ?
+      WHERE attempt_id = ? AND agent_id = ? AND stop_status = 'pending' AND stop_owner IS NULL`)
+      .run(at, owner, attemptId, agentId).changes === 1;
+  }
+
+  recordStop(attemptId: string, agentId: string, owner: string, status: Exclude<StopStatus, "pending">, detail: string): void {
+    this.db.prepare(`UPDATE room_down_members SET stop_status = ?, stop_detail = ?
+      WHERE attempt_id = ? AND agent_id = ? AND stop_owner = ? AND stop_status = 'pending'`)
+      .run(status, detail, attemptId, agentId, owner);
+  }
+}

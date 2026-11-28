@@ -370,6 +370,12 @@ function describeSystemEvent(
     }
     case "close":
       return "room closed";
+    case "room_down":
+      return "Room is down · /who for the stop summary";
+    case "room_down_cancelled":
+      return "Room shutdown cancelled";
+    case "room_reopened":
+      return "Room reopened";
     case "session_superseded":
       return context.show_turn_events
         ? `${name(event.to_agent_id ?? event.from_agent_id)} restarted its session`
@@ -497,6 +503,7 @@ export interface ChatStatusInput {
   /** Members whose harness reported the session ended; each can still rejoin. */
   lost_members?: readonly LostMember[];
   busy_members?: ReadonlyMap<AgentId, BusyMemberInfo>;
+  lifecycle?: string | null;
 }
 
 // One dim line of room state for the operator: each agent
@@ -520,6 +527,10 @@ export function formatChatStatus(
     .sort((left, right) => rankMember(left, input) - rankMember(right, input));
 
   const budget = Math.max(0, input.columns - 1);
+  if (input.lifecycle) {
+    const label = input.lifecycle.slice(0, budget);
+    return paint(context, "2", label);
+  }
   const safeContext = {
     ...context,
     name_of: (id: AgentId) =>

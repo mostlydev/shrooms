@@ -59,6 +59,7 @@ export interface JoinPathCommandInput {
   context_path: string;
   room_id?: string;
   force_new?: boolean;
+  activate_down?: boolean;
   recover?: boolean;
   recovery_credentials?: Record<string, string>;
   invite_id?: string;
@@ -295,6 +296,16 @@ export class TalkingStickCommands {
     return this.service.listRoomInvites(input);
   }
 
+  getRoomDown(roomId: string) { return this.service.getRoomDown(roomId); }
+  startRoomDown(input: Parameters<TalkingStickService["startRoomDown"]>[0]) { return this.service.startRoomDown(input); }
+  parkRoomDown(input: Parameters<TalkingStickService["parkRoomDown"]>[0]) { return this.service.parkRoomDown(input); }
+  cancelRoomDown(roomId: string, actor: string) { return this.service.cancelRoomDown(roomId, actor); }
+  prepareRoomDownStops(...args: Parameters<TalkingStickService["prepareRoomDownStops"]>) { return this.service.prepareRoomDownStops(...args); }
+  claimRoomDownStop(...args: Parameters<TalkingStickService["claimRoomDownStop"]>) { return this.service.claimRoomDownStop(...args); }
+  recordRoomDownStop(...args: Parameters<TalkingStickService["recordRoomDownStop"]>) { return this.service.recordRoomDownStop(...args); }
+  finishRoomDown(...args: Parameters<TalkingStickService["finishRoomDown"]>) { return this.service.finishRoomDown(...args); }
+  activateRoom(roomId: string, actor: string) { this.service.activateRoom(roomId, actor); }
+
   retireUnoccupiedRoom(input: { room_id: string }): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);
   }
@@ -348,6 +359,7 @@ export class TalkingStickCommands {
       context_path: input.context_path,
       room_id: input.room_id,
       force_new: input.force_new,
+      activate_down: input.activate_down,
       process_metadata: identity.process_metadata,
       ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {}),
       ...(input.invite_id ? { invite_id: input.invite_id } : {})
