@@ -99,10 +99,23 @@ export function findWorkerGcTarget(db: SqliteDatabase, hostId: string, socket: s
     reason: row.departure === "lost" ? "recovery_expired" : row.departure };
 }
 
-export function hasSharedGeneration(generations: GenerationRow[], target: GenerationRow): boolean {
-  return generations.some(other => (other.worker_id !== target.worker_id || other.generation !== target.generation) &&
+function sharesHost(target: GenerationRow, other: GenerationRow): boolean {
+  return (other.worker_id !== target.worker_id || other.generation !== target.generation) &&
     ((target.pid !== null && other.pid === target.pid) ||
-     (target.pgid !== null && other.pgid === target.pgid)));
+     (target.pgid !== null && other.pgid === target.pgid));
+}
+
+export function hasSharedGeneration(generations: GenerationRow[], target: GenerationRow): boolean {
+  return generations.some(other => sharesHost(target, other));
+}
+
+/**
+ * A shared host blocks cleanup while any live generation on it is not itself a
+ * cleanup target. When every one of them is, the last session can stop.
+ */
+export function sharedHostBlocks<T extends GenerationRow>(generations: T[], target: GenerationRow,
+  isStopping: (generation: T) => boolean): boolean {
+  return generations.some(other => sharesHost(target, other) && !isStopping(other));
 }
 
 export interface ManagedGuard {

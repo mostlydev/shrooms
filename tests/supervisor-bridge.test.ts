@@ -19,6 +19,23 @@ import { createRoomBridge } from "../src/supervisor/room-bridge.js";
 import type { WorkerSpec } from "../src/supervisor/adapter.js";
 import { FakeAdapter, type FakeHandle } from "./fixtures/supervisor-fake.js";
 
+function failStopOnce(handle: FakeHandle): void {
+  const stop = handle.stop.bind(handle);
+  let failed = false;
+  handle.stop = async () => {
+    if (!failed) {
+      failed = true;
+      throw new Error("stop failed");
+    }
+    await stop();
+  };
+}
+
+function departures(service: TalkingStickService): Array<string | null> {
+  return (service.db.prepare("SELECT departure FROM managed_room_memberships ORDER BY agent_id")
+    .all() as Array<{ departure: string | null }>).map(row => row.departure);
+}
+
 // End to end over the real room database, the supervisor's database and its
 // intake socket: tt delivers to the supervisor, which fences, writes into a
 // fake worker, and leaves the acknowledgement to the model's own tt ack.
@@ -524,6 +541,65 @@ describe("headless membership cleanup", () => {
     expect(store.latestGeneration("w1")?.generation).toBe(1);
   });
 
+  test("stops a managed worker that never joins once the recovery window ends", async () => {
+    const { store, supervisor, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    advance(MEMBERSHIP_RECOVERY_MS - 1);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")?.desired).toBe("running");
+    advance(1);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")?.desired).toBe("stopped");
+    expect(store.auditRows("w1").map(row => row.action)).toContain("join_timeout");
+    expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(false);
+    store.setDesired("w1", "running", OP, new Date().toISOString(), true);
+    await supervisor.tick();
+    expect(store.latestGeneration("w1")?.generation).toBe(2);
+    expect(store.worker("w1")?.desired).toBe("running");
+  });
+
+  test("an enrolled worker stays up past the join window", async () => {
+    const { store, supervisor, workerJoins, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")?.desired).toBe("running");
+  });
+
+  test("operator stop records a departure without blocking a later generation", async () => {
+    const { service, store, supervisor, workerJoins, startWorker } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    failStopOnce(handle);
+    store.setDesired("w1", "stopped", OP, new Date().toISOString());
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(departures(service)).toEqual(["left"]);
+    expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(false);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(true);
+    store.setDesired("w1", "running", OP, new Date().toISOString(), true);
+    await supervisor.tick();
+    expect(store.latestGeneration("w1")?.generation).toBe(2);
+    expect(store.worker("w1")?.desired).toBe("running");
+    expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(false);
+  });
+
+  test("a restart does not record a departure", async () => {
+    const { service, store, supervisor, workerJoins, startWorker } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    failStopOnce(handle);
+    store.requestRestart("w1", false, OP, new Date().toISOString());
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(departures(service)).toEqual([null]);
+  });
+
   test("leaves a shared host alive until its other member leaves", async () => {
     const { service, supervisor, startWorker, roomId, project, identity } = await setup({ gcClock: true });
     const handle = await startWorker();
@@ -541,6 +617,37 @@ describe("headless membership cleanup", () => {
     service.leaveRoom({ room_id: roomId, agent_id: "claude:other" });
     await supervisor.tick();
     expect(handle.stopped).toBe(true);
+  });
+
+  test("stops every generation that shares a process group once each has left", async () => {
+    const { service, store, supervisor, adapter, roomId, project } = await setup({ gcClock: true });
+    store.addWorker({ worker_id: "w2", harness: "claude", cwd: project,
+      permissions: { harness: "claude", mode: "default" }, env: [] }, OP, "t");
+    await supervisor.tick();
+    const [first, second] = adapter.handles;
+    expect(adapter.handles).toHaveLength(2);
+    const join = (handle: FakeHandle, agent: string, session: string) => {
+      handle.emit({ type: "session", session_id: session });
+      const meta: ProcessMetadata = { host_id: HOST, pid: handle.pid, process_started_at: handle.processStartedAt,
+        session_kind: "harness_cli", display_name: "claude", harness_name: "claude", harness_session_id: `harness:${session}`,
+        harness_host_id: HOST, harness_pid: handle.pid, harness_process_started_at: handle.processStartedAt };
+      service.joinPath({ agent_id: agent, context_path: project, process_metadata: meta });
+      new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id: agent, process_metadata: meta },
+        { room_id: roomId, env: handle.spec.supervisor_env ?? {}, host_id: HOST });
+    };
+    join(first, "claude:a", "s1");
+    join(second, "claude:b", "s2");
+    store.db.prepare("UPDATE generations SET pgid = 42 WHERE ended_at IS NULL").run();
+    service.leaveRoom({ room_id: roomId, agent_id: "claude:a" });
+    await supervisor.tick();
+    expect(first.stopped).toBe(false);
+    expect(second.stopped).toBe(false);
+    service.leaveRoom({ room_id: roomId, agent_id: "claude:b" });
+    await supervisor.tick();
+    expect(first.stopped).toBe(true);
+    expect(second.stopped).toBe(true);
+    expect(store.worker("w1")?.desired).toBe("stopped");
+    expect(store.worker("w2")?.desired).toBe("stopped");
   });
 
   test("gives a lost membership time to recover and stops it after that window", async () => {

@@ -318,9 +318,14 @@ export class SupervisorStore {
     });
   }
 
-  /** Request a stop only while the exact generation still owns this process. */
+  /**
+   * Request a stop only while the exact generation still owns this process.
+   * `permitShared` is set only when every other live generation on this host is
+   * also a cleanup target, so the last session of a shared host can stop.
+   */
   requestGenerationStop(target: { worker_id: string; generation: number; pid: number; process_started_at: string;
-    desired_version: number }, actor: string, at: string, detail: { reason: string; room_id: string; agent_id: string }): boolean {
+    desired_version: number }, actor: string, at: string, detail: { reason: string; room_id: string; agent_id: string },
+    options?: { permitShared?: boolean }): boolean {
     return this.transaction(() => {
       const worker = this.worker(target.worker_id);
       const current = this.latestGeneration(target.worker_id);
@@ -328,7 +333,7 @@ export class SupervisorStore {
           worker.desired_version !== target.desired_version ||
           !current || current.ended_at || current.generation !== target.generation || current.pid !== target.pid ||
           current.process_started_at?.trim() !== target.process_started_at.trim() ||
-          hasSharedGeneration(this.liveGenerations(), current)) return false;
+          (hasSharedGeneration(this.liveGenerations(), current) && !options?.permitShared)) return false;
       this.db.prepare(`UPDATE workers SET desired = 'stopped', desired_version = desired_version + 1,
         next_start_at = NULL WHERE worker_id = ?`).run(target.worker_id);
       this.audit(at, actor, "membership_stop", target.worker_id, { ...detail, generation: target.generation, pid: target.pid, desired_version: worker.desired_version + 1 });

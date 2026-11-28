@@ -30,6 +30,10 @@ export interface RoomBridge {
   lostSessions(input: { harness: Harness; session_id: string }): Array<{ room_id: string; agent_id: string }>;
   /** Inspect the room and commit a stop while a concurrent recovery cannot replace that evidence. */
   withGcTarget?(socket: string, generation: GenerationRow, now: Date, stop: (target: WorkerGcTarget) => boolean): boolean;
+  /** Whether this generation is already a membership-cleanup target. Does not stop it. */
+  gcTarget?(socket: string, generation: GenerationRow, now: Date): WorkerGcTarget | null;
+  /** An operator stop marks this generation's memberships departed without a room leave. */
+  recordStoppedDeparture?(address: string, tokenHash: string, at: string): void;
   forgetGeneration?(address: string, tokenHash: string): void;
   releasedGuards?(socket: string): ManagedGuard[];
   forgetGuard?(guard: ManagedGuard): void;
@@ -98,11 +102,19 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     lostSessions(input) {
       return service.findLostMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` });
     },
+    gcTarget(socket, generation, now) {
+      return findWorkerGcTarget(service.db, hostId, socket, generation, now);
+    },
     withGcTarget(socket, generation, now, stop) {
       return withImmediateTransaction(service.db, () => {
         const target = findWorkerGcTarget(service.db, hostId, socket, generation, now);
         return target ? stop(target) : false;
       });
+    },
+    recordStoppedDeparture(address, tokenHash, at) {
+      service.db.prepare(`UPDATE managed_room_memberships SET departure = 'left', departed_at = ?
+        WHERE host_id = ? AND address = ? AND token_hash = ? AND departure IS NULL`)
+        .run(at, hostId, address, tokenHash);
     },
     forgetGeneration(address, tokenHash) {
       service.db.prepare("DELETE FROM managed_room_memberships WHERE host_id = ? AND address = ? AND token_hash = ?")
