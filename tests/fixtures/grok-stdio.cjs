@@ -71,7 +71,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
       update: { sessionUpdate: "agent_message_chunk" } } });
     if (mode === "permission") {
-      out({ jsonrpc: "2.0", id: 901, method: "session/request_permission", params: { sessionId } });
+      out({ jsonrpc: "2.0", id: 901, method: "session/request_permission", params: { sessionId, toolCall: { title: "Run rm -rf build" } } });
+    } else if (mode === "oversized-permission") {
+      out({ jsonrpc: "2.0", id: 901, method: "session/request_permission",
+        params: { sessionId, toolCall: { title: "Huge", input: "x".repeat(140 * 1024) } } });
     } else if (message.params.prompt[0].text !== "wait") {
       respond(message.id, { stopReason: "end_turn" });
       pending = undefined;

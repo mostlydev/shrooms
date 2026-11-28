@@ -8,6 +8,7 @@ import { builtinAdapters } from "../src/supervisor/adapters/index.js";
 import { GrokAdapter, resolveGrokExecutable, type GrokAdapterOptions } from "../src/supervisor/adapters/grok.js";
 import { createSystemProcessInspector } from "../src/process-utils.js";
 import { Supervisor } from "../src/supervisor/daemon.js";
+import { readSupervisorWorkers } from "../src/supervisor/snapshot.js";
 import { SupervisorStore, supervisorDatabasePath } from "../src/supervisor/state.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -180,14 +181,121 @@ describe("a running Grok worker", () => {
     await expect(handle.answerApproval("req-1", "allow")).rejects.toThrow(/no matching denial/);
   });
 
-  test("an unqualified Grok permission request is cancelled without waiting on the operator", async () => {
+  test("a Grok permission request is cancelled immediately and emits approval_refused without offering answerApproval", async () => {
     const f = fixture("permission");
     const handle = await f.start();
     expect(await handle.submit({ input_id: "i1", text: "permission", mode: "start_turn" })).toBe("written");
     await until(() => f.events.some(event => event.type === "turn_completed"));
-    expect(f.events).toContainEqual({ type: "request_refused", method: "session/request_permission" });
+    const refused = f.events.find(event => event.type === "approval_refused");
+    expect(refused).toMatchObject({
+      type: "approval_refused",
+      native_request_id: "901",
+      tool: "Grok tool",
+      summary: "Run rm -rf build"
+    });
+    expect(refused && "detail" in refused ? refused.detail : "").toContain("Run rm -rf build");
     expect(f.events.some(event => event.type === "approval_requested")).toBe(false);
     expect(f.lines().find(line => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+    await expect(handle.answerApproval("901", "deny")).rejects.toThrow(/no matching denial/);
+  });
+
+  test("an oversized Grok permission request still emits request_refused without storing raw detail", async () => {
+    const f = fixture("oversized-permission");
+    const handle = await f.start();
+    expect(await handle.submit({ input_id: "i1", text: "permission", mode: "start_turn" })).toBe("written");
+    await until(() => f.events.some(event => event.type === "turn_completed"));
+    expect(f.events).toContainEqual({ type: "request_refused", method: "session/request_permission" });
+    expect(f.events.some(event => event.type === "approval_refused")).toBe(false);
+    expect(f.events.some(event => event.type === "approval_requested")).toBe(false);
+    expect(f.lines().find(line => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
+  test("the supervisor records a refused Grok permission request as a denied approval and counts it in status", async () => {
+    const f = fixture("permission");
+    const store = new SupervisorStore(supervisorDatabasePath(f.dataDir));
+    cleanup.push(() => store.close());
+    const { supervisor_env: _ignored, ...stored } = f.spec;
+    store.addWorker(stored, "human:test", "2026-11-28T00:00:00.000Z");
+    const supervisor = new Supervisor({
+      store,
+      adapters: { grok: f.adapter },
+      dataDir: f.dataDir,
+      processLiveness: () => "alive"
+    });
+    cleanup.push(() => supervisor.shutdown());
+    supervisor.reconcileStartup();
+    await supervisor.tick();
+    await supervisor.submit("w1", "permission", "start_turn", "test");
+    await until(() => store.recentApprovals().length === 1);
+
+    expect(store.pendingApprovals()).toEqual([]);
+    const [approval] = store.recentApprovals();
+    expect(approval).toMatchObject({
+      worker_id: "w1",
+      generation: 1,
+      native_request_id: "901",
+      tool: "Grok tool",
+      summary: "Run rm -rf build",
+      status: "denied",
+      decided_by: "supervisor",
+      answer_status: "delivered"
+    });
+    expect(approval.detail).toContain("Run rm -rf build");
+    expect(approval.detail_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    const [workerStatus] = readSupervisorWorkers(store.db);
+    expect(workerStatus.denied_requests).toBe(1);
+    expect(store.auditRows("w1").some((row) => row.action === "approval_denied")).toBe(true);
+    expect(store.auditRows("w1").some((row) => row.action === "native_request_refused")).toBe(false);
+    expect(f.lines().find((line) => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  });
+
+  test("a failing cancelPermission write enters protocol_error and never records a delivered refusal", async () => {
+    const f = fixture("permission");
+    const store = new SupervisorStore(supervisorDatabasePath(f.dataDir));
+    cleanup.push(() => store.close());
+    const { supervisor_env: _ignored, ...stored } = f.spec;
+    store.addWorker(stored, "human:test", "2026-11-28T00:00:00.000Z");
+
+    let activeHandle: WorkerHandle | undefined;
+    const failingAdapter = {
+      harness: "grok" as const,
+      capabilities: () => f.adapter.capabilities(),
+      start: async (
+        spec: WorkerSpec,
+        generation: number,
+        onSpawn: (child: { pid: number; processStartedAt: string; pgid: number }) => void,
+        signal?: AbortSignal
+      ) => {
+        const handle = await f.adapter.start(spec, generation, onSpawn, signal);
+        activeHandle = handle;
+        const internal = handle as unknown as {
+          child: { write: (line: string) => Promise<void> };
+        };
+        const realWrite = internal.child.write.bind(internal.child);
+        internal.child.write = async (line: string) => {
+          if (line.includes('"cancelled"')) throw new Error("EPIPE: cancel write failed");
+          return realWrite(line);
+        };
+        return handle;
+      }
+    };
+
+    const supervisor = new Supervisor({
+      store,
+      adapters: { grok: failingAdapter },
+      dataDir: f.dataDir,
+      processLiveness: () => "alive"
+    });
+    cleanup.push(() => supervisor.shutdown());
+    supervisor.reconcileStartup();
+    await supervisor.tick();
+    expect(activeHandle).toBeDefined();
+    await supervisor.submit("w1", "permission", "start_turn", "test");
+    await until(() => store.worker("w1")?.hold_reason === "protocol_error");
+
+    expect(store.recentApprovals()).toEqual([]);
+    expect(store.auditRows("w1").some((row) => row.action === "approval_denied")).toBe(false);
   });
 
   test("a server request is refused without waiting for input", async () => {

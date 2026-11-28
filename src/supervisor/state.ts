@@ -538,6 +538,17 @@ export class SupervisorStore {
     return true;
   }
 
+  /**
+   * Records a permission request already cancelled by an adapter that does not
+   * expose answerApproval: stored directly as denied without creating a pending row.
+   */
+  recordRefusedApproval(row: Omit<ApprovalRow, "status" | "decided_by" | "decided_at" | "answer_status" | "detail_sha256">): void {
+    this.db.prepare(`INSERT INTO approvals (approval_id, worker_id, generation, native_request_id, tool, summary, detail, detail_sha256,
+      status, requested_at, decided_by, decided_at, answer_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'denied', ?, 'supervisor', ?, 'delivered')`)
+      .run(row.approval_id, row.worker_id, row.generation, row.native_request_id, row.tool, row.summary, row.detail,
+        createHash("sha256").update(row.detail).digest("hex"), row.requested_at, row.requested_at);
+  }
+
   approval(approvalId: string): ApprovalRow | null {
     return this.db.prepare<[string], ApprovalRow>("SELECT * FROM approvals WHERE approval_id = ?").get(approvalId) ?? null;
   }

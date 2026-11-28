@@ -152,6 +152,5 @@ refusal, and the worker carries on without that action:
 > its own settings already allow.
 
 Use it when you have set up that harness's allow rules on purpose. `rooms supervisor status` counts
-what each worker was refused, and `rooms supervisor approvals` lists the requests (a Grok
-worker's are not listed yet). See
+what each worker was refused, and `rooms supervisor approvals` lists the requests. See
 [Permission requests](supervisor.md#permission-requests).

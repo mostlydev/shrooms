@@ -109,17 +109,30 @@ export class AcpWorkerHandle implements WorkerHandle {
         this.fail({ type: "protocol_error" });
         return;
       }
-      const detail = this.native.journalPermissions ? approvalDetail(params) : null;
+      const detail = approvalDetail(params);
       if (!detail) {
         this.emit({ type: "request_refused", method: message.method });
         void this.cancelPermission(message.id).catch(() => this.fail({ type: "protocol_error" }));
         return;
       }
-      this.requested.set(key, message.id);
       const title = acpObject(params.toolCall).title;
-      this.emit({ type: "approval_requested", native_request_id: key, tool: `${this.native.name} tool`,
-        summary: approvalSummary(typeof title === "string" ? title : "Permission requested."),
-        detail });
+      const tool = `${this.native.name} tool`;
+      const summary = approvalSummary(typeof title === "string" ? title : "Permission requested.");
+      if (!this.native.journalPermissions) {
+        void this.cancelPermission(message.id).then(
+          () => {
+            if (!this.terminal) {
+              this.emit({ type: "approval_refused", native_request_id: key, tool, summary, detail });
+            }
+          },
+          () => {
+            this.fail({ type: "protocol_error" });
+          }
+        );
+        return;
+      }
+      this.requested.set(key, message.id);
+      this.emit({ type: "approval_requested", native_request_id: key, tool, summary, detail });
       return;
     }
     this.emit({ type: "request_refused", method: message.method });
