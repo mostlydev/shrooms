@@ -779,6 +779,21 @@ const migrations: Migration[] = [
       stop_detail TEXT,
       PRIMARY KEY (attempt_id, agent_id)
     );`
+  },
+  {
+    id: 45,
+    name: "room_move",
+    up: `CREATE TABLE room_moves (
+      source_room_id TEXT PRIMARY KEY REFERENCES path_rooms (room_id) ON DELETE CASCADE,
+      destination_path TEXT NOT NULL UNIQUE,
+      destination_room_id TEXT REFERENCES path_rooms (room_id) ON DELETE SET NULL,
+      snapshot_id TEXT REFERENCES room_handoff_snapshots (snapshot_id) ON DELETE SET NULL,
+      plan_json TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      completed_at TEXT
+    );
+    CREATE UNIQUE INDEX room_move_destination ON room_moves (destination_room_id)
+      WHERE destination_room_id IS NOT NULL;`
   }
 ];
 

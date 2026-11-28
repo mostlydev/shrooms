@@ -19,6 +19,7 @@ export interface NavigatorRoom extends TreeRoom {
   blocked?: number;
   open_blockers?: number;
   lifecycle?: "closing" | "stopping" | "down";
+  move?: "moving" | "moved" | "destination";
   /** False for a headless worker's room that isn't open yet; Enter opens it from `open_path`. */
   open?: boolean;
   /** An existing directory that resolves to this room, when `path` itself may not exist. */
@@ -166,7 +167,8 @@ export class RoomNavigator {
       const warn = (text: string) => paintStyle(color, themeStyle("warn"), text);
       const headless = room?.headless ? ` · ${room.headless} headless${room.blocked ? warn(` · ${room.blocked} blocked`) : ""}` : "";
       const blockers = room?.open_blockers ? warn(` · ${room.open_blockers} blocker${room.open_blockers === 1 ? "" : "s"}`) : "";
-      const lifecycle = room?.lifecycle ? warn(` · ${room.lifecycle}`) : "";
+      const state = room?.move ?? room?.lifecycle;
+      const lifecycle = state ? warn(` · ${state}`) : "";
       const counts = !room ? ""
         : room.open === false ? ` · not open${headless}${fs.existsSync(room.open_path ?? room.path) ? "" : " (unavailable)"}`
         : `${row.path === this.current ? " *" : ""} · ${room.agents} agents · ${room.consoles} consoles${headless}${room.unread ? ` · ${room.unread} for you` : ""}${fs.existsSync(room.path) ? "" : " (unavailable)"}${room.last_activity_at ? ` · ${formatRelativeTime(room.last_activity_at)}` : " · no events"}`;

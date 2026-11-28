@@ -762,7 +762,7 @@ describe("tt up execution", () => {
     const result = await run(["codex"]);
     expect(result.status).toBe("partial");
     expect(result.agents[0].state).toBe("started");
-    expect(result.agents[0].detail).toMatch(/no verified join within 10s/);
+    expect(result.agents[0]).toMatchObject({ join_timed_out: true, detail: expect.stringMatching(/no verified join within 10s/) });
     expect(result.next_steps.join("\n")).toContain("startup dialog");
   });
 

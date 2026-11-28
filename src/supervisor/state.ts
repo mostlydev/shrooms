@@ -256,6 +256,21 @@ export class SupervisorStore {
     });
   }
 
+  /** Reuse the source row only after shutdown, preserving its generation history. */
+  relocateStoppedWorker(spec: WorkerSpec, source: Pick<WorkerRow, "created_at" | "spec_json">,
+    actor: string, at: string): boolean {
+    return this.transaction(() => {
+      const changed = this.db.prepare(`UPDATE workers SET spec_json = ?
+        WHERE worker_id = ? AND created_at = ? AND spec_json = ? AND desired = 'stopped' AND restart_next = 0
+          AND NOT EXISTS (SELECT 1 FROM generations g WHERE g.worker_id = workers.worker_id AND g.ended_at IS NULL)`)
+        .run(JSON.stringify(spec), spec.worker_id, source.created_at, source.spec_json);
+      if (changed.changes !== 1) return false;
+      this.requestRestart(spec.worker_id, true, actor, at);
+      this.audit(at, actor, "room_move", spec.worker_id);
+      return true;
+    });
+  }
+
   worker(workerId: string): WorkerRow | null {
     return this.db.prepare<[string], WorkerRow>("SELECT * FROM workers WHERE worker_id = ?").get(workerId) ?? null;
   }

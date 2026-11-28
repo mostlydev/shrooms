@@ -295,6 +295,14 @@ export class TalkingStickCommands {
     return this.service.listRoomInvites(input);
   }
 
+  getRoomMove(roomId: string) { return this.service.getRoomMove(roomId); }
+  beginRoomMove(input: Parameters<TalkingStickService["beginRoomMove"]>[0]) { return this.service.beginRoomMove(input); }
+  moveSnapshot(roomId: string, actor: string) { return this.service.moveSnapshot(roomId, actor); }
+  openMoveDestination(roomId: string, actor: string, snapshot: string) {
+    return this.service.openMoveDestination(roomId, actor, snapshot);
+  }
+  finishRoomMove(roomId: string, actor: string) { return this.service.finishRoomMove(roomId, actor); }
+
   getRoomDown(roomId: string) { return this.service.getRoomDown(roomId); }
   startRoomDown(input: Parameters<TalkingStickService["startRoomDown"]>[0]) { return this.service.startRoomDown(input); }
   parkRoomDown(input: Parameters<TalkingStickService["parkRoomDown"]>[0]) { return this.service.parkRoomDown(input); }

@@ -1,3 +1,4 @@
+import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
 import type {
@@ -432,7 +433,9 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "room_stopping",
   "room_down_cancelled",
   "room_down",
-  "room_reopened"
+  "room_reopened",
+  "room_handoff_saved",
+  "room_moved"
 ];
 
 interface RoomInspection {
@@ -1557,7 +1560,7 @@ export class TalkingStickService {
         // remaining agent rows, even stale ones, are left to idle purge.
         if (
           !remainingMembers.some((remaining) => !isObserverMember(remaining)) &&
-          !this.hasLiveObserver(remainingMembers) && !this.roomDown.retainRoom(input.room_id) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)
+          !this.hasLiveObserver(remainingMembers) && !this.retainLifecycleRoom(room) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)
         ) {
           this.deleteRoom(input.room_id);
           return {
@@ -1574,7 +1577,7 @@ export class TalkingStickService {
           remaining_members: remainingMembers.length
         };
       }
-      if (!this.roomDown.retainRoom(input.room_id) && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
+      if (!this.retainLifecycleRoom(room) && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
         this.deleteRoom(input.room_id);
         return {
           status: "room_deleted",
@@ -1772,7 +1775,7 @@ export class TalkingStickService {
       });
 
       const remainingMembers = this.getMembers(input.room_id);
-      if (!input.stop_target && !this.roomDown.retainRoom(input.room_id) && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
+      if (!input.stop_target && !this.retainLifecycleRoom(room) && !this.shouldKeepRoom(remainingMembers, now) && !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id)) {
         this.deleteRoom(input.room_id);
         return {
           status: "room_deleted",
@@ -3824,7 +3827,7 @@ export class TalkingStickService {
   }
 
   showRoomHandoff(roomId: string, snapshotId?: string): RoomHandoffLogbook | null {
-    return new RoomHandoffStore(this.db).show(this.requireRoom(roomId).canonical_path, snapshotId);
+    return new RoomHandoffStore(this.db).show(this.requireRoom(roomId).canonical_path, snapshotId, roomId);
   }
 
   startRoomHandoff(roomId: string, agentId: string): RoomHandoffLogbook & { declaration?: RoomHandoffDeclarationChange } {
@@ -3869,8 +3872,11 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
       if (!this.getMember(roomId, agentId)) throw new ProtocolError("unknown_member", "Join the room before contributing a story.");
-      return new RoomHandoffStore(this.db).add(room.canonical_path, roomId,
-        { agent_id: agentId, created_at: this.now().toISOString(), body }, snapshotId);
+      const now = this.now();
+      const { story, added } = new RoomHandoffStore(this.db).add(room.canonical_path, roomId,
+        { agent_id: agentId, created_at: now.toISOString(), body }, snapshotId);
+      if (added) this.roomLifecycleEvent(room, agentId, "room_handoff_saved", now);
+      return story;
     });
   }
 
@@ -4072,10 +4078,110 @@ export class TalkingStickService {
 
   private activateRoomLocked(room: PathRoomRow, actor: string): void {
     this.requireRoomLifecycleOperator(room.room_id, actor);
+    const move = this.roomMoves.source(room.room_id);
+    if (move && !move.completed_at) {
+      throw new ProtocolError("room_closing", `The room is moving to ${move.destination_path}. Resume that move before bringing the source back.`);
+    }
     const current = this.roomDown.progress(room.room_id)!;
     const now = this.now();
     this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
     this.roomLifecycleEvent(room, actor, "room_reopened", now);
+  }
+
+  private retainLifecycleRoom(room: PathRoomRow): boolean {
+    return this.roomDown.retainRoom(room.room_id) ||
+      this.roomMoves.destination(room.canonical_path)?.destination_room_id === room.room_id;
+  }
+
+  private get roomMoves(): RoomMoveStore {
+    return new RoomMoveStore(this.db);
+  }
+
+  getRoomMove(roomId: string): RoomMove | null {
+    return this.roomMoves.source(roomId);
+  }
+
+  beginRoomMove(input: { room_id: string; actor: string; destination: string; plan: RoomMovePlan }): RoomMove {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      this.requireRoomLifecycleOperator(room.room_id, input.actor);
+      if (room.canonical_path === input.destination) {
+        throw new ProtocolError("invalid_input", "Choose a different checkout for the move.");
+      }
+      const previous = this.roomMoves.source(room.room_id);
+      if (previous) {
+        if (previous.destination_path !== input.destination) {
+          throw new ProtocolError("target_active", `This room already has a move to ${previous.destination_path}.`);
+        }
+        return previous;
+      }
+      if (this.roomMoves.destination(input.destination) || this.findRoomByCanonicalPath(input.destination)) {
+        throw new ProtocolError("target_active", `The destination already has a room at ${input.destination}.`);
+      }
+      this.roomMoves.begin(room.room_id, input.destination, input.plan, this.now().toISOString());
+      return this.roomMoves.source(room.room_id)!;
+    });
+  }
+
+  moveSnapshot(roomId: string, actor: string): string {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      if (!this.roomMoves.source(roomId) || this.roomDown.phase(roomId) !== "down") {
+        throw new ProtocolError("invalid_input", "Finish the source shutdown before moving the logbook.");
+      }
+      const progress = this.roomDown.progress(roomId);
+      const existing = progress?.snapshot_id
+        ? this.showRoomHandoff(roomId, progress.snapshot_id)
+        : this.showRoomHandoff(roomId);
+      return (existing ?? this.startRoomHandoffLocked(room, actor, this.now())).snapshot_id;
+    });
+  }
+
+  openMoveDestination(roomId: string, actor: string, snapshot: string): RoomMove {
+    return this.writeTransaction(() => {
+      const source = this.requireRoom(roomId);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const move = this.roomMoves.source(roomId);
+      if (!move || this.roomDown.phase(roomId) !== "down") {
+        throw new ProtocolError("invalid_input", "Finish the source shutdown before opening the destination.");
+      }
+      if (move.destination_room_id) return move;
+      const target = resolveContextPath(move.destination_path);
+      if (target.room_path !== move.destination_path ||
+          !new RoomHandoffStore(this.db).show(move.destination_path, snapshot) ||
+          !this.showRoomHandoff(roomId, snapshot)) {
+        throw new ProtocolError("invalid_input", "The destination no longer matches the source room and logbook.");
+      }
+      if (this.findRoomByCanonicalPath(move.destination_path)) {
+        throw new ProtocolError("target_active", `Another room opened at ${move.destination_path}. Use a different destination after resolving the conflict.`);
+      }
+      const destination = this.createRoom(move.destination_path, this.now().toISOString());
+      const inbox = this.designatedOverseer(source.room_id);
+      if (inbox) {
+        this.db.prepare("INSERT INTO room_overseers (room_id, inbox_id) VALUES (?, ?)").run(destination.room_id, inbox.inbox_id);
+      }
+      this.roomMoves.open(roomId, destination.room_id, snapshot);
+      return this.roomMoves.source(roomId)!;
+    });
+  }
+
+  finishRoomMove(roomId: string, actor: string): RoomMove {
+    return this.writeTransaction(() => {
+      const source = this.requireRoom(roomId);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      const move = this.roomMoves.source(roomId);
+      if (!move?.destination_room_id) throw new ProtocolError("invalid_input", "The destination has not opened.");
+      if (move.completed_at) return move;
+      const destination = this.requireRoom(move.destination_room_id);
+      const now = this.now();
+      this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`);
+      const emptyRoster = move.plan.panes.length === 0 && move.plan.workers.length === 0 ? " · no agents to relaunch" : "";
+      this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
+        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`);
+      this.roomMoves.complete(roomId, now.toISOString());
+      return this.roomMoves.source(roomId)!;
+    });
   }
 
   private requireRoomHandoffWriter(room: PathRoomRow, agentId: string): void {
@@ -7924,7 +8030,7 @@ export class TalkingStickService {
           return !stored || stored.identity !== livenessIdentity(member) ||
             stored.first_gone_at !== observations.get(member.agent_id);
         })) return;
-        if (expire && !this.roomDown.retainRoom(room.room_id) && !this.db.prepare(`SELECT 1 FROM room_goals
+        if (expire && !this.retainLifecycleRoom(room) && !this.db.prepare(`SELECT 1 FROM room_goals
           WHERE room_id = ? AND (status = 'open' OR closed_at > ?) LIMIT 1`)
           .get(room.room_id, new Date(cutoffMs).toISOString()) && !this.db.prepare(`SELECT 1 FROM room_blockers
           WHERE room_id = ? AND (closed_at IS NULL OR closed_at > ?) LIMIT 1`)
@@ -8355,7 +8461,8 @@ export class TalkingStickService {
     }
 
     const lifecycle = this.roomDown.phase(room.room_id);
-    return { ...room, state, ...(lifecycle ? { lifecycle } : {}) };
+    const move = this.roomMoves.relation(room.room_id);
+    return { ...room, state, ...(lifecycle ? { lifecycle } : {}), ...(move ? { move } : {}) };
   }
 
   private warmRoomTurnLiveness(roomId: string): void {
@@ -8604,7 +8711,7 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const payload =
       (row.event_type === "message_sent" || row.event_type === "down_requested" ||
-       row.event_type === "room_closing" || row.event_type === "room_parked" || row.event_type === "room_stopping") && row.payload_json
+       row.event_type === "room_closing" || row.event_type === "room_parked" || row.event_type === "room_stopping" || row.event_type === "room_moved") && row.payload_json
         ? (JSON.parse(row.payload_json) as MessagePayload)
         : null;
 

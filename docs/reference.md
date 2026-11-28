@@ -41,6 +41,7 @@ tt room brief [room] [--limit N] [--before SEQ]           # room holder, members
 tt room ask <room> --to <agents|room> <body...> [--stdin] [--request-key KEY]
 tt room replies <request-id> [--after SEQ] [--limit N] [--timeout S] # read answers; --timeout waits up to 60s
 tt down [ROOM] [--print] [--timeout D] [--cancel]        # shut down a room; tt room down is an alias
+tt move <new-path> [--print] [--timeout D]              # move the current room; tt room move is an alias
 tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
@@ -195,6 +196,30 @@ command resumes the same attempt. Watch progress in the chat footer, `/who`,
 or `/rooms`. You can open a down room in chat to inspect its transcript and
 stop reports. Run `rooms up` with its normal pane or headless options to
 bring the room back.
+
+### Move a room
+
+Run `rooms move <new-path>` in the source room. The destination must be a
+separate Git checkout with shared history and the same room path inside the
+checkout. `--print` shows the destination and launch roster without starting
+the move.
+
+The move shuts down the source, carries its declaration, logbook and overseer
+designation, then starts the verified roster in the destination. Headless
+workers use fresh sessions with their saved launch settings. If both checkouts
+produce the same worker ID, the move keeps the stopped worker's ID and generation
+history. Pane workers use
+the existing pane launcher and require a Herdr or tmux pane. A destination
+conflict or an unverified source stop leaves the destination unstarted. The
+same move command resumes after an interrupted launch. On a join timeout, the
+summary names each pane agent still waiting to enroll and flags a possible
+[first-time workspace trust prompt](skip-permission-prompts.md#workspace-trust-when-moving-a-pane-room).
+The summary also includes reported dirty work and unpushed refs in the original
+checkout.
+
+In chat, the source and destination show the move in the transcript. Use
+`/rooms` to open the destination across checkouts and `/handoff` to read the
+inherited logbook stories. The source remains down.
 
 ### Herdr launch (`tt up`)
 

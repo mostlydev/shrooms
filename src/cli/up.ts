@@ -57,6 +57,8 @@ export interface UpCommandOptions {
   homeDir?: string;
   stdinIsTTY?: boolean;
   stdoutIsTTY?: boolean;
+  onPreview?: (plan: WorkspaceLaunchPlan) => void;
+  onResult?: (result: WorkspaceLaunchResult) => void;
   startLocalChat?: (runtime: Runtime, contextPath: string, roomId: string) => Promise<void>;
   pickAgents?: AgentPickerPrompt;
   headless?: HeadlessUpOptions;
@@ -223,8 +225,11 @@ export async function handleUpCommand(
       plan = planFor(targetRoomId);
     }
     if (preview) {
-      printResult(parsed, plan, () => renderPlan(plan));
-      if (plan.status !== "ready") process.exitCode = 1;
+      if (options.onPreview) options.onPreview(plan);
+      else {
+        printResult(parsed, plan, () => renderPlan(plan));
+        if (plan.status !== "ready") process.exitCode = 1;
+      }
       return;
     }
     if (targetRoomId && plan.status === "ready") {
@@ -258,7 +263,7 @@ export async function handleUpCommand(
         joinTimeoutMs,
         sleep: options.sleep,
         now: options.now,
-        onProgress: (message) => { process.stderr.write(`[tt up] ${message}\n`); }
+        onProgress: options.onResult ? undefined : (message) => { process.stderr.write(`[tt up] ${message}\n`); }
       });
     } finally {
       process.off("SIGINT", cancelStartup);
@@ -273,8 +278,11 @@ export async function handleUpCommand(
         localChatRoomId = targetRoomId;
       }
     }
-    printResult(parsed, result, () => renderResult(plan, result));
-    if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
+    if (options.onResult) options.onResult(result);
+    else {
+      printResult(parsed, result, () => renderResult(plan, result));
+      if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
+    }
   } finally {
     release();
   }

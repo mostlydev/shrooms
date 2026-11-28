@@ -131,7 +131,7 @@ const STATE_CHANGE_EVENTS = new Set<EventType>([
   "release",
   "pass",
   "takeover",
-  "reservation_expired", "room_closing", "down_requested", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened"
+  "reservation_expired", "room_closing", "down_requested", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_moved"
 ]);
 const OWNERSHIP_EVENTS: EventType[] = ["claim", "takeover"];
 const CONVERSATION_EVENTS: EventType[] = [
@@ -140,7 +140,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "leave",
   "kick",
   "invite",
-  "close", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened"
+  "close", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_handoff_saved", "room_moved"
 ];
 
 // Shared across room switches within one `tt chat` process.
@@ -554,8 +554,8 @@ export async function runChatSession(
       const consoles = members.length - agents;
       const counts = headlessCounts(headlessInRoom(room));
       return { id: room.room_id, path: room.canonical_path, name: roomShortName(room), agents, consoles,
-        active: Boolean(room.lifecycle) || members.length > 0 || counts.headless > 0 || blockerCount(room.room_id) > 0,
-        lifecycle: room.lifecycle, ...counts,
+        active: Boolean(room.lifecycle || room.move) || members.length > 0 || counts.headless > 0 || blockerCount(room.room_id) > 0,
+        lifecycle: room.lifecycle, move: room.move, ...counts,
         open_blockers: blockerCount(room.room_id),
         last_activity_at: runtime.commands.getRoomActivity({ room_id: room.room_id }).last_event_at ?? "",
         unread: room.room_id === roomId ? 0 : personalUnread(room.room_id) };
@@ -1511,7 +1511,9 @@ export async function runChatSession(
     const shutdown = downProgress && downProgress.phase !== "cancelled" ? formatRoomDown(downProgress, nameOf).join("\n") : "";
     const membership = downProgress?.phase === "down" && present.length === 0
       ? "Room is down. Live membership is cleared." : `In the room: ${who} · ${stick}${endedNote}`;
-    return [membership, lost, shutdown].filter(Boolean).join("\n");
+    const move = runtime.commands.getRoomMove(roomId);
+    const moveLine = move ? `${move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(move.destination_path)} · /rooms` : "";
+    return [membership, lost, shutdown, moveLine].filter(Boolean).join("\n");
   };
 
   // This room's supervisor workers, joined or not, each with its state and the
@@ -1880,6 +1882,21 @@ export async function runChatSession(
           }).catch(error => {
             if (!closed) print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
           });
+        return;
+      }
+      case "handoff": {
+        if (args.trim()) {
+          print("Usage: /handoff");
+          return;
+        }
+        const logbook = runtime.commands.showRoomHandoff(roomId);
+        if (!logbook) {
+          print("This room has no handoff logbook.");
+          return;
+        }
+        const stories = logbook.stories.flatMap(story => [`${nameOf(story.agent_id)} · handoff story`, story.body.trim()]);
+        print([`Room logbook · source ${logbook.source_path}`,
+          ...(stories.length ? stories : ["No stories have been submitted."])].map(sanitizeChatText).join("\n"));
         return;
       }
       case "who": {

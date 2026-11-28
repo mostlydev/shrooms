@@ -11,6 +11,7 @@ For this task you are the user's manager of the shrooms rooms (formerly Talking 
 tt room list --all --json                     # every room with live or lost members
 tt room brief <room> --json                   # holder, members, latest turn handoff, logbook pointer, notes, recent messages
 tt down <room> [--print]                      # ask members to park, then stop the verified room targets
+tt move <new-path> --in <room> [--print]     # move a room to a checkout with shared Git history
 tt handoff show <room> --json                 # read a room's logbook and member stories without joining
 tt room ask <room> --to <agent|room> --request-key <key> --stdin --json <<'EOF'
 Your question or instruction.

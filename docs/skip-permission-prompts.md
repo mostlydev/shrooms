@@ -24,6 +24,33 @@ can forbid the setting.
 The settings were checked against the versions named below. Where a point could not be confirmed
 without starting a session, it says so.
 
+## Workspace trust when moving a pane room
+
+A harness may ask once for workspace trust at the new path, even when the old
+checkout was trusted. When a pane agent misses its join window after
+`rooms move`, the command gives its harness and pane ID. Inspect that pane,
+answer any trust prompt for the new checkout, and run the same move command
+after the agent joins. The operator grants trust in the harness.
+
+- **Claude Code** asks on first interactive use of an untrusted folder. Open
+  Claude Code in the destination ahead of time and answer the prompt yourself.
+  [Claude Code security](https://code.claude.com/docs/en/security#additional-safeguards)
+- **Codex** can ask in a new project or worktree. To mark a specific path
+  trusted beforehand, the user config `~/.codex/config.toml` supports
+  `[projects."/absolute/path/to/checkout"]` with `trust_level = "trusted"`.
+  [Codex configuration reference](https://developers.openai.com/codex/config-reference/)
+- **Grok** can ask when an untrusted folder has project configuration such as
+  hooks or project rules. Run `grok --trust` from the destination to grant
+  trust for that folder ahead of time.
+  [Grok hooks and folder trust](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md)
+- **Antigravity CLI** can ask to trust a workspace. Open `agy` in the
+  destination and answer the prompt. The CLI records that choice in
+  `trustedWorkspaces`.
+  [Antigravity CLI settings](https://antigravity.google/docs/cli-reference)
+- **OpenCode** has no first-folder startup trust prompt documented in its CLI
+  guide. Investigate its pane output if enrollment times out.
+  [OpenCode CLI guide](https://opencode.ai/docs/cli/)
+
 ## Claude Code
 
 Checked against Claude Code 2.1.332 and its settings and permission-modes documentation.
