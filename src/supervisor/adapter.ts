@@ -90,6 +90,8 @@ export type WorkerEvent =
   | { type: "turn_completed"; native_turn_id: string; outcome: "success" | "error" | "interrupted" }
   /** The summary is one short line; detail is the whole native request, as a human reviews it. */
   | { type: "approval_requested"; native_request_id: string; tool: string; summary: string; detail: string }
+  /** A permission request refused and cancelled directly by the adapter without offering an answer. */
+  | { type: "approval_refused"; native_request_id: string; tool: string; summary: string; detail: string }
   /** The harness settled a pending request itself, such as Codex's serverRequest/resolved after an interrupt. */
   | { type: "approval_resolved"; native_request_id: string }
   /** wrong_auth_mode: the harness is signed in with an API key, not a subscription; the supervisor holds it. */

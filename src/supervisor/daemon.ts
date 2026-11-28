@@ -568,6 +568,22 @@ export class Supervisor {
         });
         break;
       }
+      case "approval_refused": {
+        const approvalId = this.newId();
+        const tool = displayText(event.tool, 80);
+        this.store.recordRefusedApproval({
+          approval_id: approvalId,
+          worker_id: workerId,
+          generation,
+          native_request_id: event.native_request_id,
+          tool,
+          summary: displayText(event.summary, 500),
+          detail: safeDetail(event.detail),
+          requested_at: at
+        });
+        this.store.audit(at, "supervisor", "approval_denied", workerId, { generation, approval_id: approvalId, tool });
+        break;
+      }
       case "approval_resolved": {
         // Settled natively: a decision made afterwards can no longer reach it.
         const pending = this.store.pendingApproval(workerId, generation, event.native_request_id);
