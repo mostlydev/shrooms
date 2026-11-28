@@ -457,6 +457,9 @@ another base finds either the old state or the marker, never an empty data direc
 - `bootstrap_sessions`: the one enrolment input reserved per worker/native session, linked atomically
   to its journal row. Error, interruption or process death before successful completion holds
   `bootstrap_failed`, including after a daemon restart; it never causes automatic replay.
+  A later generation that resumes the same session and is not in the room is given a new
+  enrolment prompt. The same generation is not. The reserved row then points at the new
+  prompt. A session that is still in the room is not prompted again.
 - `crashes`, and an `audit` log of every operator action and denial.
 
 Supervisor migration 3 only adds the enrolment table; it does not change the room schema.

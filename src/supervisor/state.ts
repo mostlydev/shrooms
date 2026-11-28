@@ -253,9 +253,28 @@ export class SupervisorStore {
     return this.db.prepare<[], WorkerRow>("SELECT * FROM workers ORDER BY worker_id").all();
   }
 
-  claimBootstrap(workerId: string, sessionId: string, inputId: string, generation: number, at: string): boolean {
+  /**
+   * Reserves the one enrolment prompt for a native session.
+   * A second call is refused. `replaceCompleted` is the exception: a resumed
+   * session whose last enrolment finished successfully, and which is not in
+   * the room, gets a new prompt. An uncertain attempt is never replaced.
+   */
+  claimBootstrap(workerId: string, sessionId: string, inputId: string, generation: number, at: string,
+    options?: { replaceCompleted?: boolean }): boolean {
     return this.transaction(() => {
-      if (this.db.prepare("SELECT 1 FROM bootstrap_sessions WHERE worker_id = ? AND session_id = ?").get(workerId, sessionId)) return false;
+      const existing = this.db.prepare<[string, string], { input_id: string }>(
+        "SELECT input_id FROM bootstrap_sessions WHERE worker_id = ? AND session_id = ?").get(workerId, sessionId);
+      if (existing) {
+        if (!options?.replaceCompleted) return false;
+        const prior = this.db.prepare<[string], InputRow>("SELECT * FROM inputs WHERE input_id = ?").get(existing.input_id);
+        // The same generation's idle tick must not send the prompt again just because
+        // membership dropped. Only a later generation may replace a completed one.
+        if (!prior || prior.state !== "completed" || prior.turn_outcome !== "success" || prior.generation >= generation) return false;
+        this.journalInput({ input_id: inputId, worker_id: workerId, generation, mode: "start_turn", source: "bootstrap", created_at: at });
+        this.db.prepare("UPDATE bootstrap_sessions SET input_id = ?, attempted_at = ? WHERE worker_id = ? AND session_id = ?")
+          .run(inputId, at, workerId, sessionId);
+        return true;
+      }
       this.journalInput({ input_id: inputId, worker_id: workerId, generation, mode: "start_turn", source: "bootstrap", created_at: at });
       this.db.prepare("INSERT INTO bootstrap_sessions (worker_id, session_id, input_id, attempted_at) VALUES (?, ?, ?, ?)")
         .run(workerId, sessionId, inputId, at);

@@ -72,6 +72,34 @@ describe("one-time room enrolment", () => {
     expect(adapter.last.submitted).toHaveLength(0);
     expect(store.db.prepare("SELECT * FROM bootstrap_sessions").all()).toHaveLength(1);
   });
+  test("prompts a resumed session again when it is not in the room", async () => {
+    const { store, adapter, spec } = setup();
+    let enrolled = true;
+    store.addWorker({ ...spec, resume_session_id: "native-first" }, "human:op", "t");
+    const supervisor = new Supervisor({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: { ...bootstrapBridge, isEnrolled: () => enrolled }, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    supervisor.reconcileStartup();
+    await supervisor.tick();
+    const first = adapter.last.submitted[0];
+    adapter.last.emit({ type: "turn_started", native_turn_id: "enrol", input_id: first.input_id });
+    adapter.last.emit({ type: "turn_completed", native_turn_id: "enrol", outcome: "success" });
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+    enrolled = false;
+    await supervisor.tick();
+    expect(adapter.handles).toHaveLength(1);
+    expect(adapter.last.submitted).toHaveLength(1);
+    store.setDesired("w1", "stopped", "human:op", "t");
+    await supervisor.tick();
+    expect(store.latestGeneration("w1")?.ended_at).toBeTruthy();
+    store.setDesired("w1", "running", "human:op", "t2");
+    await supervisor.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(adapter.last.submitted).toHaveLength(1);
+    expect(adapter.last.submitted[0].text).toContain("tt join --json");
+    expect(store.db.prepare("SELECT source FROM inputs WHERE generation = 2").all()).toEqual([{ source: "bootstrap" }]);
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM bootstrap_sessions").get()).toEqual({ n: 1 });
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+  });
   test("holds a successful bootstrap turn that left the worker outside the room", async () => {
     const { store, adapter, spec } = setup();
     store.addWorker({ ...spec, resume_session_id: "native-first" }, "human:op", "t");
@@ -113,6 +141,7 @@ describe("one-time room enrolment", () => {
     await supervisor.tick();
     expect(store.claimBootstrap("w1", "native-first", "bootstrap-1", 1, "t")).toBe(true);
     expect(store.claimBootstrap("w1", "native-first", "bootstrap-2", 1, "t")).toBe(false);
+    expect(store.claimBootstrap("w1", "native-first", "bootstrap-2", 1, "t", { replaceCompleted: true })).toBe(false);
     expect(store.input("bootstrap-2")).toBeNull();
     adapter.last.emit({ type: "exited", code: 1, signal: null });
     const recovered = new Supervisor({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
