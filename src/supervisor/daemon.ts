@@ -239,11 +239,11 @@ export class Supervisor {
       return true;
     }).sort((a, b) => a.worker_id.localeCompare(b.worker_id));
     const due = waiting.filter(worker => !worker.next_start_at || Date.parse(worker.next_start_at) <= now);
+    if (due.length === 0) return;
     const room = Math.max(0, limit - inflight);
     const startingNow = new Set(due.slice(0, room).map(worker => worker.worker_id));
-    if (startingNow.size === 0) return;
-    // The start made now is the previous start. A deadline that is still a
-    // moment in the future moves back if it would land inside the gap.
+    // Push deadlines past the next gap even if every slot is occupied.
+    // Reconciliation reads these deadlines again before it starts a worker.
     waiting.filter(worker => !startingNow.has(worker.worker_id)).forEach((worker, index) => {
       const earliest = now + BOOT_STAGGER_MS * (index + 1);
       const current = worker.next_start_at ? Date.parse(worker.next_start_at) : 0;

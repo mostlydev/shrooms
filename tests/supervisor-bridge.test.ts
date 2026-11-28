@@ -54,7 +54,7 @@ async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<void>
 }
 
 async function setup(options: { prompt?: boolean; gcClock?: boolean; inspect?: (pid: number) => ProcessInspection | null | undefined;
-  signal?: (pid: number, signal: NodeJS.Signals) => void } = {}) {
+  signal?: (pid: number, signal: NodeJS.Signals) => void; tickWaitMs?: number } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-svb-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data");
@@ -75,7 +75,7 @@ async function setup(options: { prompt?: boolean; gcClock?: boolean; inspect?: (
   const supervisor = new Supervisor({ store, adapters: { claude: adapter }, processLiveness: () => "alive",
     ...(options.inspect ? { guardInspector: { inspect: options.inspect } } : {}),
     ...(options.signal ? { guardSignaler: { kill: options.signal } } : {}),
-    now: () => clock, newId: () => `id-${++ids}`, bridge: createRoomBridge(service, { dataDir, hostId: HOST }), socketPath });
+    tickWaitMs: options.tickWaitMs, now: () => clock, newId: () => `id-${++ids}`, bridge: createRoomBridge(service, { dataDir, hostId: HOST }), socketPath });
   const server = await startIntakeServer(socketPath, (message) => supervisor.acceptIntake(message));
   cleanup.push(() => server.close());
   supervisor.reconcileStartup();
@@ -1021,6 +1021,33 @@ describe("boot queue", () => {
     expect(store.worker("w2")?.next_start_at).toBeNull();
   });
 
+  test.each([false, true])("keeps the two-handshake cap with a bounded tick wait (%s)", async (boundedWait) => {
+    const { store, supervisor, adapter, project, advance } = await setup({ tickWaitMs: boundedWait ? 20 : undefined });
+    let release = () => {};
+    adapter.holdStart = new Promise<void>(resolve => { release = resolve; });
+    store.addWorker(specFor(project, "w2"), OP, "t");
+    store.addWorker(specFor(project, "w3"), OP, "t");
+    const first = supervisor.tick();
+    let late: Promise<number | null> | undefined;
+    try {
+      await until(() => store.latestGeneration("w1")?.state === "starting" && store.latestGeneration("w2")?.state === "starting");
+      if (boundedWait) expect(await first).toBe(BOOT_STAGGER_MS);
+      advance(BOOT_STAGGER_MS);
+      late = supervisor.tick();
+      expect(store.latestGeneration("w3")).toBeNull();
+      expect(await late).toBe(BOOT_STAGGER_MS);
+      expect(store.worker("w3")?.next_start_at).toBe("2026-10-26T09:00:06.000Z");
+    } finally {
+      release();
+      await first;
+      await late;
+    }
+    await until(() => !!supervisor.handle("w1") && !!supervisor.handle("w2"));
+    advance(BOOT_STAGGER_MS);
+    await supervisor.tick();
+    await until(() => supervisor.handle("w3")?.generation === 1);
+  });
+
   test("a missing folder does not stop a worker sharing a process group with a live checkout", async () => {
     const { store, supervisor, adapter, project } = await setup();
     const other = path.join(path.dirname(project), "other");
@@ -1038,6 +1065,26 @@ describe("boot queue", () => {
     expect(supervisor.handle("w2")).toBe(second);
     expect(store.worker("w1")).toMatchObject({ desired: "running", hold_reason: "folder_missing" });
     expect(store.worker("w2")).toMatchObject({ desired: "running", hold_reason: null });
+    fs.mkdirSync(project);
+    await supervisor.tick();
+    expect(supervisor.handle("w1")).toBe(first);
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+  });
+
+  test("both workers sharing a process group can stop when both folders disappear", async () => {
+    const { store, supervisor, adapter, project } = await setup();
+    const other = path.join(path.dirname(project), "other");
+    fs.mkdirSync(other);
+    store.addWorker(specFor(other, "w2"), OP, "t");
+    await supervisor.tick();
+    const handles = [...adapter.handles];
+    expect(handles).toHaveLength(2);
+    store.db.prepare("UPDATE generations SET pgid = 42 WHERE ended_at IS NULL").run();
+    fs.rmdirSync(other);
+    fs.rmSync(project, { recursive: true });
+    await supervisor.tick();
+    expect(handles.every(handle => handle.stopped)).toBe(true);
+    expect(store.workers().map(worker => worker.hold_reason)).toEqual(["folder_missing", "folder_missing"]);
   });
 
   test("a running worker whose folder disappears is held without a crash and starts again when it returns", async () => {
