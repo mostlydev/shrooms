@@ -209,8 +209,11 @@ designation, then starts the verified roster in the destination. Headless
 workers use fresh sessions with their saved launch settings. Pane workers use
 the existing pane launcher and require a Herdr or tmux pane. A destination
 conflict or an unverified source stop leaves the destination unstarted. The
-same move command resumes after an interrupted launch. The summary includes
-reported dirty work and unpushed refs in the original checkout.
+same move command resumes after an interrupted launch. On a join timeout, the
+summary names each pane agent still waiting to enroll and flags a possible
+[first-time workspace trust prompt](skip-permission-prompts.md#workspace-trust-when-moving-a-pane-room).
+The summary also includes reported dirty work and unpushed refs in the original
+checkout.
 
 In chat, the source and destination show the move in the transcript. Use
 `/rooms` to open the destination across checkouts. The source remains down.

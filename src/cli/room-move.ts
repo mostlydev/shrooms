@@ -257,14 +257,21 @@ async function preflightPanes(runtime: Runtime, plan: RoomMovePlan, destination:
   }
 }
 
-async function openPanes(runtime: Runtime, move: RoomMove, actor: string): Promise<void> {
+async function openPanes(runtime: Runtime, move: RoomMove, actor: string, timeout: number | undefined): Promise<void> {
   if (!move.plan.panes.length) return;
   let result: WorkspaceLaunchResult | undefined;
   const parsed = parseCommand(["up", "--path", move.destination_path, "--in", move.destination_room_id!,
-    "--agents", move.plan.panes.join(","), "--agent", actor, "--new-tab"]);
+    "--agents", move.plan.panes.join(","), "--agent", actor, "--new-tab",
+    ...(timeout === undefined ? [] : ["--timeout", `${timeout}ms`])]);
   await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, onResult: value => { result = value; } });
   if (!result || (result.status !== "launched" && result.status !== "nothing_to_do")) {
-    throw new Error(`The destination launch is incomplete. ${result?.next_steps.join(" ") ?? ""} Run the same move again after resolving the launch.`);
+    const joins = (result?.agents ?? []).flatMap(({ agent, join_timed_out, pane_id }) => {
+      if (!join_timed_out || !pane_id) return [];
+      const trust = agent === "opencode" ? "" : " A first-time folder trust prompt is a likely cause.";
+      return [`${agent} in pane ${sanitizeChatText(pane_id)} did not enroll within the join window.${trust}`];
+    });
+    throw new Error(["The destination launch is incomplete.", ...joins, ...(result?.next_steps ?? []),
+      "Run the same move again after resolving the launch."].join("\n"));
   }
 }
 
@@ -304,6 +311,7 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
     if (!["agent", "in", "print", "timeout", "json", "text"].includes(option)) throw new Error(`Unknown option --${option}.`);
     if (["agent", "in", "timeout"].includes(option) && !getStringOption(parsed, option)) throw new Error(`--${option} needs a value.`);
   }
+  const timeout = parseWaitTimeout(parsed);
   const destination = fs.realpathSync(destinationArg);
   if (!fs.statSync(destination).isDirectory()) throw new Error("The destination must be a directory.");
   const source = resolveSource();
@@ -341,7 +349,7 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
         let initial: RoomDownProgress;
         try {
           initial = runtime.commands.startRoomDown({ room_id: source.room_id, agent_id: actor,
-            timeout_ms: parseWaitTimeout(parsed) ?? 600_000, handoff: true });
+            timeout_ms: timeout ?? 600_000, handoff: true });
         } finally { releaseSource(); }
         await runtime.commands.flushWakes(source.room_id);
         const down = await finishRoomDown(runtime, source, actor, initial, progress => {
@@ -356,8 +364,8 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
         move = runtime.commands.openMoveDestination(source.room_id, actor, snapshot);
       }
       queueHeadless(move, dataDir, actor);
-      await openPanes(runtime, move, actor);
-      await waitForHeadless(runtime, move, dataDir, parseWaitTimeout(parsed) ?? 120_000);
+      await openPanes(runtime, move, actor, timeout);
+      await waitForHeadless(runtime, move, dataDir, timeout ?? 120_000);
       move = runtime.commands.finishRoomMove(source.room_id, actor);
     }
     const reports = runtime.commands.getRoomDown(source.room_id);

@@ -60,6 +60,7 @@ export interface LaunchAgentOutcome {
   pane_id: string | null;
   detail: string;
   member_id?: string;
+  join_timed_out?: true;
 }
 
 export interface WorkspaceLaunchResult {
@@ -452,6 +453,7 @@ async function observeJoins(
 
   if (chat.state === "submitted") chat.detail = `Chat command submitted in pane ${chat.pane_id}, but no verified live console within ${seconds}s.`;
   for (const outcome of pending()) {
+    outcome.join_timed_out = true;
     const why = lastReason.get(outcome.agent) ?? "no matching member joined";
     outcome.detail = `Started in pane ${outcome.pane_id} but no verified join within ${seconds}s: ${why}`;
   }
