@@ -304,7 +304,7 @@ export class Supervisor {
         worker.desired_version !== stale.desired_version || !this.bridge.withUnenrolled) return false;
     const session = handle.sessionId();
     const token = this.deliveryTokens.get(worker.worker_id);
-    if (!session || !token) return false;
+    if (!token) return false;
     const generation = this.store.generation(worker.worker_id, handle.generation);
     const started = generation ? Date.parse(generation.started_at) : NaN;
     if (!generation || generation.ended_at || generation.pid !== handle.pid ||

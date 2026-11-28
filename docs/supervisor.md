@@ -73,7 +73,9 @@ another live generation shares its process. That stop is recorded as
 it again. The decision re-reads the worker after its probe, so a restart or
 resume during the probe is not overwritten. Whether it has joined is read
 under the room write lock and held until that stop commits, so a join cannot
-land between the empty snapshot and the stop. `tt supervisor stop` records a
+land between the empty snapshot and the stop. A launch that never reports a
+native session id is matched by its endpoint and process, and it still times out
+when that process has not joined. `tt supervisor stop` records a
 departure for the desired version it stops. Resuming that same generation
 removes the marker. A real leave or kick is kept, and `tt supervisor restart`
 does not record one. The departure matches that generation's process, so a

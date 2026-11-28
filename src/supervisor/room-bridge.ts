@@ -41,13 +41,13 @@ export interface RoomBridge {
   forgetGeneration?(address: string, tokenHash: string): void;
   releasedGuards?(socket: string): ManagedGuard[];
   forgetGuard?(guard: ManagedGuard): void;
-  isEnrolled(input: { harness: Harness; session_id: string; pid: number; process_started_at: string;
+  isEnrolled(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }): boolean;
   /**
    * Holds the room write lock from the enrollment read through `stop`.
    * A join commits before that read, or after the timeout, never between them.
    */
-  withUnenrolled?(input: { harness: Harness; session_id: string; pid: number; process_started_at: string;
+  withUnenrolled?(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }, stop: () => boolean): boolean;
 }
 
@@ -141,9 +141,19 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
         .run(hostId, guard.pid, guard.process_started_at);
     },
     isEnrolled(input) {
+      const started = input.process_started_at.trim();
+      if (!input.session_id) {
+        // A launch that never reported a native session is still enrolled when this
+        // generation's endpoint is bound to its exact process.
+        return !!service.db.prepare(`SELECT 1 FROM member_wake_endpoints e
+          JOIN room_members m ON m.room_id = e.room_id AND m.agent_id = e.agent_id
+          WHERE e.transport = 'supervisor' AND e.address = ? AND e.host_id = ?
+            AND m.harness_host_id = ? AND m.harness_pid = ? AND trim(m.harness_process_started_at) = ?
+          LIMIT 1`).get(input.endpoint_address, hostId, hostId, input.pid, started);
+      }
       return service.findMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` })
         .some(member => member.harness_pid === input.pid &&
-          member.harness_process_started_at?.trim() === input.process_started_at.trim() &&
+          member.harness_process_started_at?.trim() === started &&
           !!service.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ?
             AND transport = 'supervisor' AND address = ? AND host_id = ?`)
             .get(member.room_id, member.agent_id, input.endpoint_address, hostId));

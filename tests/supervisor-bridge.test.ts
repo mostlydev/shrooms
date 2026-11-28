@@ -585,6 +585,32 @@ describe("headless membership cleanup", () => {
     expect(service.findMembersForSession({ harness_name: "claude", harness_session_id: "harness:native-1" })).toHaveLength(1);
   });
 
+  test("a launch that never reports a session still times out", async () => {
+    const { store, supervisor, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    handle.sessionId = () => null;
+    advance(MEMBERSHIP_RECOVERY_MS - 1);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    advance(1);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")?.desired).toBe("stopped");
+    expect(store.auditRows("w1").some(row => row.action === "join_timeout")).toBe(true);
+  });
+
+  test("a joined process stays up when its handle no longer reports a session", async () => {
+    const { store, supervisor, workerJoins, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    handle.sessionId = () => null;
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await supervisor.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")?.desired).toBe("running");
+    expect(store.auditRows("w1").some(row => row.action === "join_timeout")).toBe(false);
+  });
+
   test("an enrolled worker stays up past the join window", async () => {
     const { store, supervisor, workerJoins, startWorker, advance } = await setup({ gcClock: true });
     const handle = await startWorker();
