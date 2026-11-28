@@ -85,6 +85,9 @@ describe("one-time room enrolment", () => {
     adapter.last.emit({ type: "turn_completed", native_turn_id: "enrol", outcome: "success" });
     expect(store.worker("w1")?.hold_reason).toBeNull();
     enrolled = false;
+    await supervisor.tick();
+    expect(adapter.handles).toHaveLength(1);
+    expect(adapter.last.submitted).toHaveLength(1);
     store.setDesired("w1", "stopped", "human:op", "t");
     await supervisor.tick();
     expect(store.latestGeneration("w1")?.ended_at).toBeTruthy();

@@ -267,7 +267,9 @@ export class SupervisorStore {
       if (existing) {
         if (!options?.replaceCompleted) return false;
         const prior = this.db.prepare<[string], InputRow>("SELECT * FROM inputs WHERE input_id = ?").get(existing.input_id);
-        if (!prior || prior.state !== "completed" || prior.turn_outcome !== "success") return false;
+        // The same generation's idle tick must not send the prompt again just because
+        // membership dropped. Only a later generation may replace a completed one.
+        if (!prior || prior.state !== "completed" || prior.turn_outcome !== "success" || prior.generation >= generation) return false;
         this.journalInput({ input_id: inputId, worker_id: workerId, generation, mode: "start_turn", source: "bootstrap", created_at: at });
         this.db.prepare("UPDATE bootstrap_sessions SET input_id = ?, attempted_at = ? WHERE worker_id = ? AND session_id = ?")
           .run(inputId, at, workerId, sessionId);
