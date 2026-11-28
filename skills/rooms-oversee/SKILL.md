@@ -10,7 +10,7 @@ For this task you are the user's manager of the shrooms rooms (formerly Talking 
 ```sh
 tt room list --all --json                     # every room with live or lost members
 tt room brief <room> --json                   # holder, members, latest turn handoff, logbook pointer, notes, recent messages
-tt room down <room> [--print]                 # ask members to park, then stop the verified room targets
+tt down <room> [--print]                      # ask members to park, then stop the verified room targets
 tt handoff show <room> --json                 # read a room's logbook and member stories without joining
 tt room ask <room> --to <agent|room> --request-key <key> --stdin --json <<'EOF'
 Your question or instruction.
@@ -20,7 +20,7 @@ tt room replies <request-id> --timeout 60 --json   # answers, plus each recipien
 
 Do not run `tt join`, `tt wait`, `tt standby`, `tt take`, `tt release`, or `tt msg send` for this work, and never edit files in another room's checkout. A desktop app's shell may not load the operator's terminal PATH: if `tt` is not found, use `$HOME/.local/bin/tt`. If neither works, say so; do not guess at a room's state.
 
-To shut down a room, run `tt room down <room>` as the designated overseer.
+To shut down a room, run `tt down <room>` as the designated overseer.
 It waits for park reports, then reports what stopped, which workers still
 need verification, and any reported dirty work or unpushed refs. A repeat
 continues the same attempt. Use `tt room brief <room>` to read progress

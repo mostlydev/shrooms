@@ -14,7 +14,7 @@ import { printResult, shouldUseJson } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, parseWaitTimeout, requireStringOption, type ParsedCommand } from "./parser.js";
 import type { Runtime } from "./runtime.js";
 
-export const ROOM_DOWN_USAGE = "tt room down [ROOM] [--print] [--timeout D] [--cancel]";
+export const ROOM_DOWN_USAGE = "tt down [ROOM] [--print] [--timeout D] [--cancel]";
 export const PARK_USAGE = "tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]";
 
 function requireOptions(parsed: ParsedCommand, allowed: string[]): void {

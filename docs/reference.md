@@ -40,7 +40,7 @@ tt room list --all                                        # every room on this h
 tt room brief [room] [--limit N] [--before SEQ]           # room holder, members, last turn handoff, logbook, notes, and messages
 tt room ask <room> --to <agents|room> <body...> [--stdin] [--request-key KEY]
 tt room replies <request-id> [--after SEQ] [--limit N] [--timeout S] # read answers; --timeout waits up to 60s
-tt room down [ROOM] [--print] [--timeout D] [--cancel]   # shut down the current or named room
+tt down [ROOM] [--print] [--timeout D] [--cancel]        # shut down a room; tt room down is an alias
 tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
@@ -182,7 +182,7 @@ require `--reason` unless the command includes `--operator-requested`.
 
 ### Shut down a room
 
-Run `tt room down` in the room, or name the room from another workspace. It
+Run `tt down` in the room, or name the room from another workspace. It
 asks members to report their Git state, waits up to ten minutes by default,
 and then stops the processes it can verify. The summary includes missing park
 reports, dirty work, unpushed refs, and any stops that still need verification.

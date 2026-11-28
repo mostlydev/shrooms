@@ -61,7 +61,8 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     throw new Error(`Unknown command: ${parsed.name}. Run ${invokedCommandName()} --help for the commands.`);
   }
 
-  const shutdownPreview = command.name === "room" && parsed.positionals[0] === "down" && hasOption(parsed, "print");
+  const shutdownPreview = hasOption(parsed, "print") &&
+    (command.name === "down" || (command.name === "room" && parsed.positionals[0] === "down"));
   if (await runStartupUpdate(parsed)) return;
   if (!shutdownPreview) await runStartupMaintenance(parsed, import.meta.url);
 

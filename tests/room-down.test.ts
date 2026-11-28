@@ -111,7 +111,7 @@ test("cancel resumes admission, while down is durable and only explicit chat act
   } finally { reloaded.close(); }
 });
 
-test("compiled CLI reports timeout and an unmatched live generation in an isolated room", async () => {
+test("top-level down reports unmatched generations and the alias returns the same shutdown", async () => {
   const { project, dataDir, service, env, cli, room } = setup();
   const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
   const store = new SupervisorStore(paths.database);
@@ -120,10 +120,10 @@ test("compiled CLI reports timeout and an unmatched live generation in an isolat
   store.recordGeneration({ worker_id: "shutdown-test-orphan", generation: 1, state: "idle",
     started_at: new Date().toISOString(), pid: process.pid, pgid: process.pid, process_started_at: getCurrentProcessStartedAt(),
     session_id: "unmatched-fixture" });
-  const preview = await cli("room", "down", "--print", "--agent", OPERATOR, "--json");
+  const preview = await cli("down", project, "--print", "--agent", OPERATOR, "--json");
   expect(preview.unmatched_workers).toEqual(["supervisor:shutdown-test-orphan#1"]);
   expect(service.getRoomDown(room)).toBeNull();
-  const result = await cli("room", "down", "--timeout", "0ms", "--agent", OPERATOR, "--json");
+  const result = await cli("down", "--timeout", "0ms", "--agent", OPERATOR, "--json");
   expect(result).toMatchObject({ phase: "down", members: [
     { agent_id: WORKER, park_status: "timed_out", stop_status: "manual" },
     { agent_id: "supervisor:shutdown-test-orphan#1", park_status: "not_joined", stop_status: "unverified" }
