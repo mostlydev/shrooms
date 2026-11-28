@@ -250,6 +250,54 @@ describe("a running Grok worker", () => {
     expect(f.lines().find((line) => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
   });
 
+  test("a failing cancelPermission write enters protocol_error and never records a delivered refusal", async () => {
+    const f = fixture("permission");
+    const store = new SupervisorStore(supervisorDatabasePath(f.dataDir));
+    cleanup.push(() => store.close());
+    const { supervisor_env: _ignored, ...stored } = f.spec;
+    store.addWorker(stored, "human:test", "2026-11-28T00:00:00.000Z");
+
+    let activeHandle: WorkerHandle | undefined;
+    const failingAdapter = {
+      harness: "grok" as const,
+      capabilities: () => f.adapter.capabilities(),
+      start: async (
+        spec: WorkerSpec,
+        generation: number,
+        onSpawn: (child: { pid: number; processStartedAt: string; pgid: number }) => void,
+        signal?: AbortSignal
+      ) => {
+        const handle = await f.adapter.start(spec, generation, onSpawn, signal);
+        activeHandle = handle;
+        const internal = handle as unknown as {
+          child: { write: (line: string) => Promise<void> };
+        };
+        const realWrite = internal.child.write.bind(internal.child);
+        internal.child.write = async (line: string) => {
+          if (line.includes('"cancelled"')) throw new Error("EPIPE: cancel write failed");
+          return realWrite(line);
+        };
+        return handle;
+      }
+    };
+
+    const supervisor = new Supervisor({
+      store,
+      adapters: { grok: failingAdapter },
+      dataDir: f.dataDir,
+      processLiveness: () => "alive"
+    });
+    cleanup.push(() => supervisor.shutdown());
+    supervisor.reconcileStartup();
+    await supervisor.tick();
+    expect(activeHandle).toBeDefined();
+    await supervisor.submit("w1", "permission", "start_turn", "test");
+    await until(() => store.worker("w1")?.hold_reason === "protocol_error");
+
+    expect(store.recentApprovals()).toEqual([]);
+    expect(store.auditRows("w1").some((row) => row.action === "approval_denied")).toBe(false);
+  });
+
   test("a server request is refused without waiting for input", async () => {
     const f = fixture("server-request");
     const handle = await f.start();

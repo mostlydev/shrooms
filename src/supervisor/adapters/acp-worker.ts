@@ -119,8 +119,16 @@ export class AcpWorkerHandle implements WorkerHandle {
       const tool = `${this.native.name} tool`;
       const summary = approvalSummary(typeof title === "string" ? title : "Permission requested.");
       if (!this.native.journalPermissions) {
-        this.emit({ type: "approval_refused", native_request_id: key, tool, summary, detail });
-        void this.cancelPermission(message.id).catch(() => this.fail({ type: "protocol_error" }));
+        void this.cancelPermission(message.id).then(
+          () => {
+            if (!this.terminal) {
+              this.emit({ type: "approval_refused", native_request_id: key, tool, summary, detail });
+            }
+          },
+          () => {
+            this.fail({ type: "protocol_error" });
+          }
+        );
         return;
       }
       this.requested.set(key, message.id);
