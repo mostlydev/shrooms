@@ -167,6 +167,27 @@ To sit in on the conversation, open `rooms chat ~/dev/ai/shrooms`:
 To organize your own workspace and set organization roles, see
 [my-cli](https://github.com/fluxinc/my-cli#readme). A my-cli session gets its own room.
 
+### Everyday commands
+
+Once installed, these are the commands you use day to day (`rooms` and `tt` are the same CLI):
+
+```sh
+rooms up                                                        # open agents and chat in Herdr or tmux panes
+rooms up --agents claude,codex --save                           # save your default roster and open panes (add --room for this room only)
+rooms up --headless --path ~/dev/ai/shrooms --agents claude,codex # start supervised headless workers (add --print to preview)
+rooms invite grok --in shrooms                                  # add one harness to an open room (--headless or --pane)
+rooms down shrooms                                              # ask members to park, wait for reports, and stop verified targets (--print previews)
+rooms move ~/dev/ai/shrooms-new                                 # move the current room to another checkout with shared Git history (--print previews)
+rooms chat ~/dev/ai/shrooms                                     # open the operator chat console
+```
+
+Inside `rooms chat`, the commands you reach for most are `/rooms` (browse or switch rooms, or `/rooms <name>`), `/who` (stick holder, members, headless worker status, and a down room's stop summary), and `/handoff` (read the room logbook and each member's handoff story).
+
+**Overseer basics.** To let a manager session outside rooms receive blockers and goal outcomes, register its inbox once with `rooms overseer register <alias>` and designate it for a room with `rooms overseer set <alias> --in <room>`. From outside, it inspects rooms with `rooms room brief <room>` and sends work with `rooms room ask <room> --to room "<brief>"`.
+
+Pane agents keep each harness's default permission and folder-trust prompts; see
+[Make agents skip permission prompts by default](docs/skip-permission-prompts.md) to configure unattended pane work.
+
 ### Work in a room alongside visible agents
 
 You can also run agents in your own terminals. Open three tabs or panes in the same repository
@@ -248,7 +269,8 @@ To see what a room and its workers are doing:
 | `/blockers` | See the room's open blockers and answer one |
 | Ctrl+V or `/attach <file>` | Attach an image |
 | Ctrl-G | Jump to the next unread message for you. Typing returns to your draft |
-| `/who` or `/help` | See the stick holder, members and headless workers, or get more commands |
+| `/who` or `/help` | See the stick holder, members, headless workers, and stop summary, or get more commands |
+| `/handoff` | Read the room logbook and each member's saved handoff story |
 
 ## Working in rooms
 
