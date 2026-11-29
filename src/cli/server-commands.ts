@@ -24,7 +24,7 @@ import {
 } from "../server/launchd.js";
 import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-mode.js";
 import { createFileLog, runServer, serverPaths, systemProcessLiveness } from "../server/run.js";
-import { acquireOwnerLock, readServerOwnerLock, type ProcessLivenessReader } from "../server/daemon.js";
+import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { ServerStore, type GenerationRow } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
@@ -35,7 +35,8 @@ import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../server/approval-detail.js";
-import { canonicalPath, inspectOptionalServerState, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, type ServerRoot } from "../server/root.js";
+import { canonicalPath, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, type ServerRoot } from "../server/root.js";
+import { validateExplicitSocketDir } from "../server/socket-path.js";
 import { installRenamedServer } from "../server/install-cutover.js";
 import { isModelCredential, MODEL_CREDENTIAL_MESSAGE } from "../server/adapters/process.js";
 
@@ -205,9 +206,10 @@ function currentServerProgram(): string[] {
 export function installServerService(dataDir: string, root: ServerRoot,
   options: Omit<InstallLaunchAgentOptions, "program" | "dataDir" | "logPath" | "stateBase"> & { program?: string[] } = {}): string {
   const program = options.program ?? currentServerProgram();
+  const socketBase = options.socketBase ?? validateExplicitSocketDir(root.dir) ?? undefined;
   // The agent resolves the very root installed here, whatever its HOME or default base would be.
   return installLaunchAgent({ program, dataDir, logPath: serverPaths(root.dir).launchdLog,
-    stateBase: path.dirname(root.dir), searchPath: process.env.PATH, ...options });
+    stateBase: path.dirname(root.dir), ...(socketBase ? { socketBase } : {}), searchPath: process.env.PATH, ...options });
 }
 
 interface DaemonSummary {
@@ -402,7 +404,9 @@ function stripStartTime(daemon: (DaemonSummary & { process_started_at: string | 
 function previewMembershipGc(dataDir: string, paths: ReturnType<typeof serverPaths>) {
   const empty = { workers: [], guardians: [] };
   const dbPath = resolveDatabasePath({ dataDir });
-  if (!fs.existsSync(dbPath) || !fs.existsSync(paths.database) || readServerDaemonStatus(paths.lock) !== "running") return empty;
+  const liveness = systemProcessLiveness();
+  const liveSocket = resolveLiveServerSocket(paths, liveness);
+  if (!fs.existsSync(dbPath) || !fs.existsSync(paths.database) || !liveSocket) return empty;
   const rooms = openSqlite(dbPath, { readonly: true, timeout: 1_000 });
   try {
     if (!rooms.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'managed_room_memberships'").get()) return empty;
@@ -412,11 +416,10 @@ function previewMembershipGc(dataDir: string, paths: ReturnType<typeof serverPat
         SELECT g.*, w.desired, w.restart_next, w.desired_version FROM generations g JOIN workers w ON w.worker_id = g.worker_id
         WHERE g.ended_at IS NULL ORDER BY g.worker_id`).all();
       const host = os.hostname();
-      const liveness = systemProcessLiveness();
       const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
       const targetOf = (generation: typeof generations[number]) => {
         if (generation.desired !== "running" || generation.restart_next) return null;
-        const target = findWorkerGcTarget(rooms, host, paths.socket, generation, new Date(), generation.desired_version);
+        const target = findWorkerGcTarget(rooms, host, liveSocket, generation, new Date(), generation.desired_version);
         return target && liveness(target.pid, target.process_started_at) === "alive" ? target : null;
       };
       // A shared host is listed only when every live generation on it is a target.
@@ -425,7 +428,7 @@ function previewMembershipGc(dataDir: string, paths: ReturnType<typeof serverPat
         if (!target || sharedHostBlocks(generations, generation, peer => targetOf(peer) !== null)) return [];
         return [target];
       });
-      const guardians = listReleasedManagedGuards(rooms, host, paths.socket).filter(guard => {
+      const guardians = listReleasedManagedGuards(rooms, host, liveSocket).filter(guard => {
         const current = inspector.inspect(guard.pid);
         return current?.ppid === 1 && current.startTime?.trim() === guard.process_started_at;
       });
@@ -447,10 +450,7 @@ export function upgradeWorkerService(program?: string[]): boolean {
   if (process.env.TT_DISABLE_SERVER_UPGRADE === "1") return false;
   const dataDir = resolveDataDir();
   const previous = process.platform === "darwin" ? readInstalledLaunchAgent(undefined, true) : null;
-  // A home too deep for the server's sockets can't have held a worker service. With
-  // nothing recorded and no earlier job installed, room commands carry on; `tt server` still refuses.
-  const state = previous ? inspectServerState(dataDir) : inspectOptionalServerState(dataDir);
-  if (!state.root) return false;
+  const state = inspectServerState(dataDir);
   if (previous?.parsed.dataDir && canonicalPath(previous.parsed.dataDir) !== state.root.dataDir) {
     if (state.kind !== "rename_required") return false;
     fail("The previous launchd job serves a different data directory; migrate it separately.");
@@ -525,6 +525,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   if (action === "install") {
     const program = options.program ?? currentServerProgram();
     const stateBase = path.dirname(root.dir);
+    const socketBase = validateExplicitSocketDir(root.dir) ?? undefined;
     const searchPath = process.env.PATH;
     const plistPath = launchAgentPath(options.homeDir);
     const existing = readInstalledLaunchAgent(options.homeDir);
@@ -538,7 +539,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     const workers = priorRoot ? countActiveWorkersInDb(path.join(priorRoot, "supervisor.sqlite")) : before.workersToRestart;
     if (preview) {
       const installPath = previous?.parsed.searchPath ?? searchPath;
-      const plist = launchAgentPlist({ program, dataDir, logPath: paths.launchdLog, stateBase, searchPath: installPath });
+      const plist = launchAgentPlist({ program, dataDir, logPath: paths.launchdLog, stateBase, ...(socketBase ? { socketBase } : {}), searchPath: installPath });
       const cutover = renameInstall ? {
         previous_label: previous?.parsed.label ?? null,
         previous_plist: previous?.path ?? null,
@@ -684,7 +685,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   if (state.kind === "none" && readOnly) {
     // No server state yet: an empty answer, without creating any.
     if (action === "approvals" && parsed.positionals[1] === "show") fail("No such request.");
-    const empty = { daemon: "stopped", workers: [], recent_requests: [] };
+    const empty = { daemon: "stopped", socket_path: null, workers: [], recent_requests: [] };
     printResult(parsed, action === "approvals" ? { recent_requests: [] } : empty,
       () => action === "approvals" ? "No permission requests." : "No workers.");
     return;
@@ -704,17 +705,27 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     }
     if (action === "status" || action === "approvals") {
       const status = describeStatus(store);
+      const liveness = options.liveness ?? systemProcessLiveness();
+      const socketPath = resolveLiveServerSocket(paths, liveness);
       const result = action === "approvals" ? { recent_requests: status.recent_requests }
-        : { daemon: readServerDaemonStatus(paths.lock), ...status };
-      printResult(parsed, result, () => action === "approvals"
-        ? (status.recent_requests.map((a) => `${a.approval_id}  ${a.worker_id}#${a.generation}  ${a.status}  ${displayText(a.tool, 80)}: ${displayText(a.summary, 500)}`)
-          .join("\n") || "No permission requests.")
-        : (status.workers.map((w) => `${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
-            `${w.generation ? `#${w.generation.generation} ${w.generation.state}` : "never started"}${w.stop_reason ? ` · ${w.stop_reason}` : ""}` +
-            `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
-            `${w.queued_inputs ? `  ${w.queued_inputs} queued` : ""}` +
-            `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
-            `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`).join("\n") || "No workers."));
+        : { daemon: readServerDaemonStatus(paths.lock, liveness), socket_path: socketPath, ...status };
+      printResult(parsed, result, () => {
+        if (action === "approvals") {
+          return status.recent_requests.map((a) => `${a.approval_id}  ${a.worker_id}#${a.generation}  ${a.status}  ${displayText(a.tool, 80)}: ${displayText(a.summary, 500)}`)
+            .join("\n") || "No permission requests.";
+        }
+        const workerLines = status.workers.map((w) => `${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
+          `${w.generation ? `#${w.generation.generation} ${w.generation.state}` : "never started"}${w.stop_reason ? ` · ${w.stop_reason}` : ""}` +
+          `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
+          `${w.queued_inputs ? `  ${w.queued_inputs} queued` : ""}` +
+          `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
+          `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`);
+        const lines = [
+          ...(socketPath ? [`Socket: ${socketPath}`] : []),
+          ...(workerLines.length ? workerLines : ["No workers."])
+        ];
+        return lines.join("\n");
+      });
       return;
     }
     if (action === "add") {

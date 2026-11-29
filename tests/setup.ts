@@ -14,10 +14,11 @@ export default function setup() {
   process.env.HOME = testHome;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-data-"));
   process.env.TALKING_STICK_DATA_DIR = tempDir;
-  // Server state never lands in the real user state directory during
-  // tests, and stays short enough for its UNIX socket paths.
+  // Server state and sockets never land in the real user directories during tests.
   const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-svs-"));
   process.env.TT_SERVER_STATE_DIR = stateDir;
+  const socketDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-svk-"));
+  process.env.TT_SERVER_SOCKET_DIR = socketDir;
   process.env.TT_NO_AUTO_UPDATE = "1";
   process.env.TT_DISABLE_KEEPER_PROMPTS = "1";
   process.env.TALKING_STICK_DISABLE_SKILL_SYNC = "1";
@@ -38,5 +39,6 @@ export default function setup() {
     fs.rmSync(testHome, { recursive: true, force: true });
     fs.rmSync(tempDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(socketDir, { recursive: true, force: true });
   };
 }

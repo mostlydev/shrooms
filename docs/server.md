@@ -372,9 +372,9 @@ See [Grok headless mode](https://docs.x.ai/build/cli/headless-scripting).
 
 ### Where it lives
 
-Server-owned state lives in a root, `<state>`, outside the tt data directory. That root holds
-the database, the intake socket, the owner lock, logs and process evidence. A `control.token`
-left by an earlier version is removed when the daemon starts.
+Server-owned durable state lives in a root, `<state>`, outside the tt data directory. That root
+holds the database, the owner lock, logs and process evidence. A `control.token` left by an
+earlier version is removed when the daemon starts.
 - **Location:** `~/Library/Application Support/talking-stick/server/<id>` on macOS, and
   `$XDG_STATE_HOME/talking-stick/server/<id>` elsewhere, falling back to `~/.local/state`. An
   absolute `TT_SERVER_STATE_DIR` overrides the base, which tests use.
@@ -382,8 +382,18 @@ left by an earlier version is removed when the daemon starts.
   directory. Canonical means its nearest existing ancestor resolved through symlinks, plus the
   rest of the path. So aliases share one root, and one root never serves another directory:
   `root.json` records the data directory, and a mismatch is refused.
-- **Socket length:** a root too long for its sockets (104 bytes on macOS) is refused, naming the
-  override.
+- **Intake socket:** the daemon binds its UNIX socket outside `HOME` so long user home directories
+  never hit the OS `sun_path` limit (104 bytes on macOS, 108 on Linux). On Linux it prefers a
+  private `0700` `$XDG_RUNTIME_DIR/tt-srv`, falling back to `/tmp/tt-srv-<uid>`; on macOS it uses
+  `/private/tmp/tt-srv-<uid>`. If that directory is untrusted or owned by another user, the daemon
+  falls back to a fresh private `mkdtemp` directory under `/tmp`, then to `<state>/intake.sock` if
+  it fits. An absolute `TT_SERVER_SOCKET_DIR` overrides the socket directory with no silent
+  fallback and is checked against the OS socket-path limit. Each listener binds under a short
+  private name, applies `0600`, and atomically renames onto `<socket-id>.sock`. The live socket
+  path is recorded in `owner.lock` (`socket_path`) and surfaced by `tt server status`; readers use
+  `owner.lock` alone (falling back to `<state>/intake.sock` only for a live pre-0.45 owner lock
+  without `socket_path`). On each 30 s tick the daemon refreshes timestamps and, if the socket was
+  reaped, rebinds the same path and flushes stranded server wakes.
 - **Reading creates nothing:** `status`, `approvals` and `logs` answer empty when there is no
   state. Only a writing command (`add`, `run` and the like) initializes a root.
 - **One owner per data directory:** initializing or migrating writes `<data>/server.root.json`,
@@ -391,7 +401,8 @@ left by an earlier version is removed when the daemon starts.
   `TT_SERVER_STATE_DIR` that finds it, rather than starting a second, empty server. This
   guards against a changed environment, not a worker: the data directory is worker-writable.
 - **launchd:** `install` writes the installed root's base into the agent's
-  `TT_SERVER_STATE_DIR`, so the daemon launchd starts resolves that same root.
+  `TT_SERVER_STATE_DIR` (and `TT_SERVER_SOCKET_DIR` when explicitly set), so the daemon launchd
+  starts resolves that same root and socket directory.
 
 ### Upgrade the installed worker service
 
@@ -621,10 +632,10 @@ Plugin installs are never a direct command, and there are no permission self-gra
 
 ### Delivery
 
-Managed workers get a dedicated native wake transport, `server`. The daemon listens on
-`<state>/intake.sock` (0600), and each generation gets a random delivery token that
-the daemon stores hashed. A managed worker registers only that endpoint, never `codex_queue` or
-`claude_inbox`, so nothing points the default Codex daemon at an owned server.
+Managed workers get a dedicated native wake transport, `server`. The daemon listens on its
+private intake socket (`0600`, recorded in `owner.lock`), and each generation gets a random
+delivery token that the daemon stores hashed. A managed worker registers only that endpoint, never
+`codex_queue` or `claude_inbox`, so nothing points the default Codex daemon at an owned server.
 
 tt's existing wake policy decides when to deliver: directed messages, operator room messages
 and handoffs. Never peer broadcasts or ticks. The daemon answers:
@@ -700,7 +711,8 @@ The daemon starts a turn only for an idle worker. It steers only a Codex turn it
 
 `run` starts the daemon in the foreground:
 - It takes the owner lock and reconciles, then ticks every 30 s.
-- It opens one socket, `<state>/intake.sock`, which takes tt deliveries only.
+- It opens one intake socket in its private socket directory (recorded in `owner.lock`), which
+  takes tt deliveries only.
 - It writes its own log, `logs/daemon.log`, appending by path so rotation at 5 MB (three older
   files kept) takes effect at once.
 - On SIGTERM the daemon closes worker stdin and stops its owned process groups. If a group

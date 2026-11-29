@@ -1,5 +1,7 @@
 import fs from "node:fs";
+import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, WorkerExecutableError, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type WorkerEvent, type WorkerHandle,
   type WorkerSpec } from "./adapter.js";
 import type { GenerationRow, GenerationState, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
@@ -49,6 +51,8 @@ export interface ServerOptions {
   /** The room side and the intake socket; without them workers get no server endpoint. */
   bridge?: RoomBridge;
   socketPath?: string;
+  /** Earlier socket paths (e.g. legacy state-dir socket or prior fallback) whose stale room rows should also be cleaned up. */
+  priorSocketPaths?: string[];
   /** Explicit opt-in for the production daemon; one enrolment turn per native session. */
   bootstrap?: boolean;
   /** The server's tt data directory, given to every worker so its tt calls land in this room database. */
@@ -105,6 +109,7 @@ export class Server {
   private readonly tickWaitMs: number;
   private readonly bridge: RoomBridge | null;
   private readonly socketPath: string | null;
+  private readonly priorSocketPaths: string[];
   private readonly bootstrap: boolean;
   private readonly dataDir: string | null;
   private readonly stateDir: string | null;
@@ -137,6 +142,7 @@ export class Server {
     this.tickWaitMs = options.tickWaitMs ?? TICK_WAIT_MS;
     this.bridge = options.bridge ?? null;
     this.socketPath = options.socketPath ?? null;
+    this.priorSocketPaths = [...new Set((options.priorSocketPaths ?? []).filter((sock) => Boolean(sock) && sock !== this.socketPath))];
     this.bootstrap = options.bootstrap ?? false;
     this.dataDir = options.dataDir ?? null;
     this.stateDir = options.stateDir ?? null;
@@ -220,8 +226,10 @@ export class Server {
         continue;
       }
       this.store.endGeneration(row.worker_id, row.generation, this.at(), { reason });
-      if (this.socketPath && row.delivery_token_hash) {
-        this.forgetRoomGeneration(`${this.socketPath}#${row.worker_id}@${row.generation}`, row.delivery_token_hash, row.worker_id);
+      if (row.delivery_token_hash) {
+        for (const sock of this.allSocketPaths()) {
+          this.forgetRoomGeneration(`${sock}#${row.worker_id}@${row.generation}`, row.delivery_token_hash, row.worker_id);
+        }
       }
     }
     this.priorWorkers = holds;
@@ -311,14 +319,25 @@ export class Server {
     }
   }
 
+  private allSocketPaths(): string[] {
+    return this.socketPath ? [this.socketPath, ...this.priorSocketPaths] : [...this.priorSocketPaths];
+  }
+
   private reapGuards(): void {
-    if (!this.bridge?.releasedGuards || !this.socketPath || !this.guardInspector) return;
-    for (const guard of this.bridge.releasedGuards(this.socketPath)) {
-      const current = this.guardInspector.inspect(guard.pid);
-      if (current === null || (current?.startTime && current.startTime.trim() !== guard.process_started_at)) {
-        this.bridge.forgetGuard?.(guard);
-      } else if (current?.ppid === 1 && terminateKnownProcess(guard, { inspector: this.guardInspector, signaler: this.guardSignaler })) {
-        this.store.audit(this.at(), "server", "orphan_guard_term_sent", null, guard);
+    const sockets = this.allSocketPaths();
+    if (!this.bridge?.releasedGuards || !sockets.length || !this.guardInspector) return;
+    const seen = new Set<string>();
+    for (const sock of sockets) {
+      for (const guard of this.bridge.releasedGuards(sock)) {
+        const key = `${guard.pid}\u0000${guard.process_started_at}\u0000${guard.room_id}\u0000${guard.agent_id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const current = this.guardInspector.inspect(guard.pid);
+        if (current === null || (current?.startTime && current.startTime.trim() !== guard.process_started_at)) {
+          this.bridge.forgetGuard?.(guard);
+        } else if (current?.ppid === 1 && terminateKnownProcess(guard, { inspector: this.guardInspector, signaler: this.guardSignaler })) {
+          this.store.audit(this.at(), "server", "orphan_guard_term_sent", null, guard);
+        }
       }
     }
   }
@@ -962,9 +981,18 @@ export class Server {
   }
 }
 
-interface ServerOwner {
+export interface ServerOwner {
   pid: number;
   process_started_at: string;
+  socket_path?: string;
+}
+
+function validSocketPath(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("\\\\.\\pipe\\") || path.isAbsolute(trimmed)) return trimmed;
+  return undefined;
 }
 
 export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" | "unknown" {
@@ -972,7 +1000,12 @@ export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" |
     const owner = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Partial<ServerOwner> | null;
     if (typeof owner?.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
         typeof owner.process_started_at === "string" && owner.process_started_at.trim()) {
-      return { pid: owner.pid, process_started_at: owner.process_started_at };
+      const socketPath = validSocketPath(owner.socket_path);
+      return {
+        pid: owner.pid,
+        process_started_at: owner.process_started_at,
+        ...(socketPath ? { socket_path: socketPath } : {})
+      };
     }
     return "unknown";
   } catch (error) {
@@ -981,23 +1014,54 @@ export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" |
 }
 
 /**
+ * The single source of truth for a running daemon's live socket path:
+ * - Proven live owner with socket_path -> that socket_path.
+ * - Proven live owner without socket_path (0.44.1 daemon) -> legacySocket.
+ * - No live owner -> null.
+ */
+export function resolveLiveServerSocket(
+  paths: { lock: string; legacySocket: string },
+  liveness: ProcessLivenessReader
+): string | null {
+  const owner = readServerOwnerLock(paths.lock);
+  if (typeof owner === "string") return null;
+  if (liveness(owner.pid, owner.process_started_at) !== "alive") return null;
+  return owner.socket_path ?? paths.legacySocket;
+}
+
+export interface OwnerLockHandle {
+  release(): void;
+  update(next: ServerOwner): void;
+}
+
+/**
  * One server per data directory. The lock file names the owner's exact
  * process. A lock whose owner is gone is taken over, never one that may live,
  * and reapers are serialized so two of them never both take it.
  */
-export function acquireOwnerLock(
+export function acquireServerOwnerLock(
   lockPath: string,
   self: ServerOwner,
   liveness: ProcessLivenessReader
-): () => void {
-  const content = JSON.stringify(self);
+): OwnerLockHandle {
+  let content = JSON.stringify(self);
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, "wx", 0o600);
       fs.writeSync(fd, content);
       fs.closeSync(fd);
-      return () => {
-        try { if (fs.readFileSync(lockPath, "utf8") === content) fs.unlinkSync(lockPath); } catch { /* already gone */ }
+      return {
+        update(next: ServerOwner) {
+          const updated = JSON.stringify(next);
+          if (fs.readFileSync(lockPath, "utf8") !== content) {
+            throw new ServerError(`Lost ownership of ${lockPath}.`);
+          }
+          writeFileAtomic(lockPath, updated, 0o600);
+          content = updated;
+        },
+        release() {
+          try { if (fs.readFileSync(lockPath, "utf8") === content) fs.unlinkSync(lockPath); } catch { /* already gone */ }
+        }
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -1023,4 +1087,12 @@ export function acquireOwnerLock(
     }
   }
   throw new ServerError(`Could not take ${lockPath}.`);
+}
+
+export function acquireOwnerLock(
+  lockPath: string,
+  self: ServerOwner,
+  liveness: ProcessLivenessReader
+): () => void {
+  return acquireServerOwnerLock(lockPath, self, liveness).release;
 }

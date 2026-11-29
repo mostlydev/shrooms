@@ -2,7 +2,7 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import type { WorkerPermissions, WorkerSpec } from "./adapter.js";
 import { readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
-import { inspectOptionalServerState } from "./root.js";
+import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { MEMBERSHIP_STOP_REASON_SQL, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
 
@@ -139,13 +139,13 @@ export function readServerSnapshot(dataDir: string, options: {
   env?: NodeJS.ProcessEnv;
   liveness?: ProcessLivenessReader;
 } = {}): ServerSnapshot {
-  let state: ReturnType<typeof inspectOptionalServerState>;
+  let state: ReturnType<typeof inspectServerState>;
   try {
-    state = inspectOptionalServerState(dataDir, options.env);
+    state = inspectServerState(dataDir, options.env);
   } catch {
     return { kind: "unavailable", reason: "state" };
   }
-  if (!state.root || state.kind === "none") return { kind: "none" };
+  if (state.kind === "none") return { kind: "none" };
   if (state.kind !== "ready") return { kind: "needs_migration" };
 
   const paths = serverPaths(state.root.dir);

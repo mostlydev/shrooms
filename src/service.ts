@@ -3792,6 +3792,41 @@ export class TalkingStickService {
     await Promise.all([...this.wakeJobs].filter(([, target]) => (!roomId || target.room === roomId) && (!agentId || target.agent === agentId)).map(([job]) => job));
   }
 
+  /**
+   * Re-arms server endpoints whose delivery failed while this intake socket was
+   * missing (for example during a /tmp reap window) and flushes them once the
+   * listener is back. Only endpoints with unconsumed receipts are retried.
+   */
+  async flushServerWakes(socketPath: string): Promise<number> {
+    const targets = this.db.prepare<[string, string, string], { room_id: string; agent_id: string }>(`
+      SELECT DISTINCT e.room_id, e.agent_id
+      FROM member_wake_endpoints e
+      WHERE e.transport = 'server' AND e.host_id = ?
+        AND substr(e.address, 1, length(?) + 1) = ? || '#'
+        AND e.last_status = 'failed' AND e.awaiting_wait = 0 AND e.wake_pending = 0
+        AND EXISTS (
+          SELECT 1 FROM native_event_receipts n
+          WHERE n.room_id = e.room_id AND n.agent_id = e.agent_id AND n.consumed_at IS NULL
+        )
+    `).all(this.hostId, socketPath, socketPath);
+    if (!targets.length) return 0;
+    this.db.prepare(`
+      UPDATE member_wake_endpoints
+      SET wake_pending = 1, wake_reason = COALESCE(wake_reason, 'message')
+      WHERE transport = 'server' AND host_id = ?
+        AND substr(address, 1, length(?) + 1) = ? || '#'
+        AND last_status = 'failed' AND awaiting_wait = 0 AND wake_pending = 0
+        AND EXISTS (
+          SELECT 1 FROM native_event_receipts n
+          WHERE n.room_id = member_wake_endpoints.room_id
+            AND n.agent_id = member_wake_endpoints.agent_id
+            AND n.consumed_at IS NULL
+        )
+    `).run(this.hostId, socketPath, socketPath);
+    await Promise.all(targets.map((target) => this.flushWakes(target.room_id, target.agent_id)));
+    return targets.length;
+  }
+
   // Not async on purpose: send errors (closed room, unknown recipient) throw
   // synchronously so callers can tell them apart from wake delivery.
   // onDelivery reports each recipient as soon as its own wake settles, so one

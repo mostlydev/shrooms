@@ -10,8 +10,6 @@ import { assertNotForbiddenTestHome } from "../test-home-guard.js";
 // workers must be able to write for their room calls. One resolver decides
 // where it is; nothing creates a root while older state still waits to move.
 
-/** Bytes a UNIX socket path may use, less its terminator: macOS allows 104, Linux 108. */
-const SOCKET_PATH_MAX = process.platform === "darwin" ? 103 : 107;
 const ROOT_FILE = "root.json";
 const JOURNAL_FILE = "migration.json";
 /** In the data directory: which root owns its server, so another base never quietly starts a second. */
@@ -28,7 +26,15 @@ export interface ServerRoot {
   dataDir: string;
 }
 
-interface RootRecord { version: 1; id: string; data_dir: string; created_at: string; migrated_from_legacy?: boolean; worker_state_dir?: string }
+interface RootRecord {
+  version: 1;
+  id: string;
+  data_dir: string;
+  created_at: string;
+  migrated_from_legacy?: boolean;
+  worker_state_dir?: string;
+  last_socket_path?: string;
+}
 
 export type ServerStateKind =
   /** The root is initialized for this data directory. */
@@ -79,10 +85,6 @@ export function serverRootFor(dataDir: string, env: NodeJS.ProcessEnv = process.
   const canonical = canonicalPath(dataDir);
   const id = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
   const dir = path.join(canonicalPath(serverStateBase(env)), id);
-  if (Buffer.byteLength(path.join(dir, "control.sock")) > SOCKET_PATH_MAX) {
-    throw new ServerPathTooLongError(`The server state path ${dir} is too long for its sockets. ` +
-      "Set TT_SERVER_STATE_DIR to a shorter absolute directory.");
-  }
   return { dir, id, dataDir: canonical };
 }
 
@@ -94,16 +96,6 @@ export function legacyPaths(dataDir: string) {
     lock: path.join(dataDir, "supervisor", "owner.lock"),
     marker: path.join(dataDir, OWNER_MARKER)
   };
-}
-
-/**
- * Whether a data directory records any worker service, current or earlier. Every
- * owner marker and the older layout live in the data directory, so this needs no root.
- */
-export function hasServerEvidence(dataDir: string): boolean {
-  const canonical = canonicalPath(dataDir);
-  return fs.existsSync(path.join(canonical, OWNER_MARKER)) ||
-    fs.existsSync(path.join(canonical, PREVIOUS_OWNER_MARKER)) || hasLegacyState(canonical);
 }
 
 function hasLegacyState(dataDir: string): boolean {
@@ -201,19 +193,24 @@ export function inspectServerState(dataDir: string, env: NodeJS.ProcessEnv = pro
   return { root, kind: legacy ? "legacy" : "none" };
 }
 
-/**
- * The state for a command that works without a worker service. A home too deep for
- * the root's sockets reads as no service when the data directory records none;
- * with recorded state, and for every other fault, it refuses like inspectServerState.
- */
-export function inspectOptionalServerState(dataDir: string, env: NodeJS.ProcessEnv = process.env):
-  { root: ServerRoot; kind: ServerStateKind } | { root: null; kind: "none" } {
+/** Last socket path recorded by this root's daemon, used to clean up prior generations across restarts. */
+export function readLastSocketPath(stateDir: string): string | null {
+  const file = path.join(stateDir, ROOT_FILE);
+  if (!fs.existsSync(file)) return null;
   try {
-    return inspectServerState(dataDir, env);
-  } catch (error) {
-    if (error instanceof ServerPathTooLongError && !hasServerEvidence(dataDir)) return { root: null, kind: "none" };
-    throw error;
+    const record = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<RootRecord> | null;
+    return typeof record?.last_socket_path === "string" && path.isAbsolute(record.last_socket_path)
+      ? record.last_socket_path : null;
+  } catch {
+    return null;
   }
+}
+
+export function recordLastSocketPath(root: ServerRoot, socketPath: string): void {
+  const record = readRootRecord(root);
+  if (!record || record.last_socket_path === socketPath) return;
+  writeFileAtomic(path.join(root.dir, ROOT_FILE),
+    `${JSON.stringify({ ...record, last_socket_path: socketPath }, null, 2)}\n`, 0o600);
 }
 
 /**

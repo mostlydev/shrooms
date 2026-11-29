@@ -215,7 +215,7 @@ describe("room commands under a home too deep for the server's sockets", () => {
     return { dataDir, roomDir, env, run };
   }
 
-  test("join works when no worker service is recorded, and server commands still refuse", () => {
+  test("join and server status both work under a deep home without TT_SERVER_STATE_DIR", () => {
     const { run } = longHomeFixture();
     const joined = run(["join", "--json"]);
     expect(joined.stderr).toBe("");
@@ -223,8 +223,9 @@ describe("room commands under a home too deep for the server's sockets", () => {
     expect(JSON.parse(joined.stdout)).toMatchObject({ agent_id: "claude:long-home" });
 
     const server = run(["server", "status", "--json"]);
-    expect(server.status).not.toBe(0);
-    expect(server.stderr).toContain("is too long for its sockets");
+    expect(server.stderr).toBe("");
+    expect(server.status).toBe(0);
+    expect(JSON.parse(server.stdout)).toEqual({ daemon: "stopped", socket_path: null, workers: [], recent_requests: [] });
   });
 
   test("the roster reads as no service, so a down preview finds nothing to wait for", () => {
@@ -241,13 +242,9 @@ describe("room commands under a home too deep for the server's sockets", () => {
     expect(JSON.parse(preview.stdout)).toMatchObject({ unmatched_workers: [] });
   });
 
-  test("a recorded earlier worker service still stops room commands", () => {
-    const { dataDir, run } = longHomeFixture();
+  test("a recorded earlier worker service under a deep home reports rename_required instead of failing on socket length", () => {
+    const { dataDir, env } = longHomeFixture();
     fs.writeFileSync(path.join(dataDir, "supervisor.root.json"), "{}");
-    const joined = run(["join", "--json"]);
-    expect(joined.status).not.toBe(0);
-    expect(joined.stderr).toContain("is too long for its sockets");
-    const env = { HOME: path.join(path.dirname(dataDir), "h".repeat(60), "o".repeat(60)) };
-    expect(readServerSnapshot(dataDir, { env })).toEqual({ kind: "unavailable", reason: "state" });
+    expect(readServerSnapshot(dataDir, { env: { HOME: env.HOME } })).toEqual({ kind: "needs_migration" });
   });
 });

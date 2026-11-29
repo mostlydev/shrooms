@@ -9,6 +9,8 @@ import { TalkingStickService } from "../src/index.js";
 import { ServerStore } from "../src/server/state.js";
 import { launchAgentPath, launchAgentPlist, installLaunchAgent, parseLaunchAgentPlist, serverProgram, uninstallLaunchAgent } from "../src/server/launchd.js";
 import { createFileLog, rotateLog, runServer, serverPaths, systemProcessLiveness, LOG_ROTATE_BYTES } from "../src/server/run.js";
+import { readServerOwnerLock } from "../src/server/daemon.js";
+import { resolveBindSocketPath } from "../src/server/socket-path.js";
 import { FakeAdapter } from "./fixtures/server-fake.js";
 import { prepareServerRoot, serverRootFor } from "../src/server/root.js";
 
@@ -225,6 +227,7 @@ describe("controls", () => {
       pgid: 12, session_id: "session", state: "idle", started_at: "started" });
     expect(await run(["status"])).toEqual({
       daemon: "stopped",
+      socket_path: null,
       workers: [{
         worker_id: "w1", harness: "claude", cwd, desired: "running", desired_version: 1,
         hold_reason: null, next_start_at: null, queued_inputs: 0, uncertain_inputs: 0, denied_requests: 0,
@@ -324,8 +327,12 @@ describe("the daemon", () => {
     const paths = serverPaths(serverRootFor(dataDir).dir);
     expect(fs.existsSync(path.join(paths.dir, "control.sock"))).toBe(false);
     expect(fs.existsSync(path.join(paths.dir, "control.token"))).toBe(false);
+    const owner = readServerOwnerLock(paths.lock);
+    expect(typeof owner).toBe("object");
+    const liveSocket = typeof owner === "object" ? owner.socket_path : undefined;
+    expect(liveSocket).toBeTruthy();
     // The intake socket a worker is given takes deliveries only.
-    expect(await sendLine(paths.socket, { type: "control", action: "approve", actor: "human:op", token: "x", approval_id: "a" }))
+    expect(await sendLine(liveSocket!, { type: "control", action: "approve", actor: "human:op", token: "x", approval_id: "a" }))
       .toEqual({ outcome: "failed", error: "bad_request" });
     controller.abort();
     await running;
@@ -793,8 +800,10 @@ describe("control authority", () => {
 test("a startup failure after taking ownership releases it and closes everything", async () => {
   const { dataDir } = setup();
   const paths = serverPaths(serverRootFor(dataDir).dir);
-  fs.mkdirSync(paths.socket, { recursive: true });
+  const target = resolveBindSocketPath(paths.dir).socketPath;
+  fs.mkdirSync(target, { recursive: true });
   await expect(runServer({ dataDir, adapters: {}, processLiveness: () => "alive", log: () => {} })).rejects.toThrow();
+  fs.rmSync(target, { recursive: true, force: true });
   expect(fs.existsSync(paths.lock)).toBe(false);
   expect(process.listenerCount("SIGTERM")).toBe(0);
 });
@@ -841,10 +850,18 @@ test("an idle client on the intake socket can't hold shutdown open", async () =>
     .then(() => { done = true; });
   try {
     const paths = serverPaths(serverRootFor(dataDir).dir);
-    const target = paths.socket;
+    let target: string | undefined;
     const deadline = Date.now() + 3_000;
-    while (!fs.existsSync(target) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
-    client = net.createConnection(target);
+    while (!target && Date.now() < deadline) {
+      const owner = readServerOwnerLock(paths.lock);
+      if (typeof owner === "object" && owner.socket_path && fs.existsSync(owner.socket_path)) {
+        target = owner.socket_path;
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    }
+    expect(target).toBeTruthy();
+    client = net.createConnection(target!);
     await new Promise<void>((resolve, reject) => { client!.once("connect", resolve); client!.once("error", reject); });
     client.on("error", () => {});
     controller.abort();

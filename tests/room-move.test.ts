@@ -197,7 +197,7 @@ test.skipIf(process.platform === "win32").each([false, true])(
       harness_process_started_at: process.started, harness_session_id: `harness:${session}`, session_kind: "harness_cli"
     } });
     service.registerNativeWakeEndpoint({ room_id: member.room_id, agent_id: id, transport: "server",
-      address: `${paths.socket}#${worker}@${generation}`, secret, host_id: os.hostname(),
+      address: `${paths.legacySocket}#${worker}@${generation}`, secret, host_id: os.hostname(),
       harness_session_id: `harness:${session}` });
   };
   join("codex:source", source, previous, sourceWorker, "old-native-session");

@@ -12,8 +12,9 @@ import { readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import { createSystemProcessInspector, terminateKnownProcess, type ProcessInspector } from "../process-utils.js";
 import { deliveryTokenHash } from "../server/membership-gc.js";
-import { inspectOptionalServerState } from "../server/root.js";
-import { serverPaths } from "../server/run.js";
+import { resolveLiveServerSocket } from "../server/daemon.js";
+import { inspectServerState, readLastSocketPath } from "../server/root.js";
+import { serverPaths, systemProcessLiveness } from "../server/run.js";
 import { openSqlite } from "../sqlite.js";
 import { ServerStore, type GenerationRow, type WorkerRow } from "../server/state.js";
 import { HUMAN_CHAT_SESSION_KIND, type KickMemberProof, type RoomMember } from "../types.js";
@@ -188,13 +189,17 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
   const blocked = (reason: string, shared = false) => action("none", reason, async () => ({ status: "manual", detail: reason }), shared);
   if (!ref || !live()) return blocked("No matching local process can be safely stopped.");
 
-  const state = inspectOptionalServerState(dataDir);
-  const paths = state.root ? serverPaths(state.root.dir) : null;
+  const state = inspectServerState(dataDir);
+  const paths = serverPaths(state.root.dir);
   if (evidence.managed) {
-    if (!paths) return blocked("The recorded server generation could not be verified.");
     const endpoint = evidence.managed;
     const match = /#([a-z0-9][a-z0-9._-]*)@(\d+)$/.exec(endpoint.address);
-    if (!endpoint.secret || !match || endpoint.address !== `${paths.socket}${match[0]}` || state.kind !== "ready")
+    const liveSocket = resolveLiveServerSocket(paths, systemProcessLiveness());
+    const allowedSockets = liveSocket
+      ? [liveSocket]
+      : [...new Set([readLastSocketPath(state.root.dir), paths.legacySocket].filter((sock): sock is string => Boolean(sock)))];
+    const socketMatches = Boolean(match && allowedSockets.some((sock) => endpoint.address === `${sock}${match[0]}`));
+    if (!endpoint.secret || !match || !socketMatches || state.kind !== "ready")
       return blocked("The recorded server generation could not be verified.");
     const [, workerId, generation] = match;
     const generationNumber = Number(generation);
@@ -236,7 +241,7 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
     });
   }
 
-  if (paths && state.kind === "ready") {
+  if (state.kind === "ready") {
     const db = openSqlite(paths.database, { readonly: true, timeout: 1_000 });
     try {
       if (db.prepare(`SELECT 1 FROM generations WHERE ended_at IS NULL
