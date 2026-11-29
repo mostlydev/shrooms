@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { Terminal } from "@xterm/headless";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { TalkingStickCommands } from "../src/commands.js";
 import { deriveHumanCliIdentity } from "../src/identity.js";
 import { TalkingStickService } from "../src/service.js";
@@ -358,6 +358,156 @@ describe("tt chat visible-while-active acknowledgement", () => {
       input.end();
       await session;
       vt.dispose();
+    }
+  });
+
+  test("split-chunk focus and cursor replies never fire onOperatorInput or onActivity", () => {
+    const input = Object.assign(new PassThrough(), { setRawMode() {} });
+    const events: string[] = [];
+    const focus: boolean[] = [];
+    const controller = new ChatInputController({
+      input, columns: 80,
+      onOperatorInput: () => { events.push("operator"); },
+      onActivity: () => { events.push("activity"); },
+      onFocusChange: (gained) => { focus.push(gained); },
+      onChange: () => { events.push("change"); },
+      onSubmit: () => {},
+      onScroll: () => {},
+      onBottom: () => {},
+      onQuit: () => {},
+      onClear: () => {},
+      complete: () => null
+    });
+    try {
+      // Split CSI O and CSI I across chunks in composer mode.
+      input.write("\u001b[");
+      input.write("O");
+      input.write("\u001b");
+      input.write("[");
+      input.write("I");
+      // Split cursor position reply.
+      input.write("\u001b[12;");
+      input.write("1R");
+      expect(focus).toEqual([false, true]);
+      expect(events.filter(event => event !== "change")).toEqual([]);
+      expect(controller.draft.line).toBe("");
+
+      // Same split sequences while a modal owns input.
+      controller.setModal(() => {});
+      input.write("\u001b[");
+      input.write("O");
+      input.write("\u001b[14;");
+      input.write("2R");
+      input.write("\u001b[");
+      input.write("I");
+      expect(focus).toEqual([false, true, false, true]);
+      expect(events.filter(event => event !== "change")).toEqual([]);
+      controller.setModal(null);
+
+      // Real operator input fires onOperatorInput before onChange.
+      events.length = 0;
+      input.write("x");
+      expect(events.slice(0, 2)).toEqual(["operator", "activity"]);
+      expect(events).toContain("change");
+      expect(controller.draft.line).toBe("x");
+    } finally {
+      controller.close();
+    }
+  });
+
+  test("inline /blockers modal suppresses visible-read acknowledgement while open", async () => {
+    const { root, service } = setupService();
+    const joined = service.joinPath({ agent_id: "codex:peer", context_path: root });
+    service.addBlocker({ agent_id: "codex:peer", room_id: joined.room_id, body: "Need a decision before merging" });
+    let now = 10_000;
+    const input = Object.assign(new PassThrough(), { setRawMode() {} });
+    const output = Object.assign(new PassThrough(), { columns: 100, rows: 28 });
+    const vt = new Terminal({ cols: 100, rows: 28, allowProposedApi: true });
+    vt.onData(data => input.write(data));
+    let bytes = "";
+    output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+    const pending = () => service.getHumanAttention({ room_id: joined.room_id, human_id: "human:op" }).messages.map(m => m.event_seq);
+    const session = runChatSession({
+      runtime: { commands: new TalkingStickCommands(service), close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: true, color: false, history: 0, show_turn_events: false, poll_ms: 5,
+      read_presence: { dwellMs: 100, presenceTimeoutMs: 5_000, now: () => now }
+    });
+    try {
+      await until(() => bytes.includes("Type to message the room"));
+      input.write("/blockers\r");
+      await until(() => bytes.includes("Need a decision before merging"));
+      const msg = service.sendMessage({ agent_id: "codex:peer", room_id: joined.room_id, to_agent_id: "human:op", body: "arrived under blockers modal" });
+      await until(() => pending().includes(msg.event_seq));
+      // Advance clock well past dwell while /blockers stays open: must remain unread.
+      now += 1_000;
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(pending()).toEqual([msg.event_seq]);
+
+      // Close /blockers with Escape, then allow dwell to elapse on the live view.
+      input.write("\u001b");
+      await new Promise(resolve => setTimeout(resolve, 80));
+      now += 200;
+      await until(() => pending().length === 0);
+    } finally {
+      input.end();
+      await session;
+      vt.dispose();
+    }
+  });
+
+  test("split-chunk focus-out while scrolled away in Herdr does not resume native scrollback", async () => {
+    const nativeScroll = await import("../src/cli/native-scroll.js");
+    let emitScroll: ((scroll: { offset_from_bottom: number; max_offset_from_bottom: number; viewport_rows: number; total_rows: number }) => void) | undefined;
+    const subscribe = vi.spyOn(nativeScroll, "subscribePaneScroll").mockImplementation(options => {
+      emitScroll = options.onScroll;
+      return { close() {} };
+    });
+    const { root, service } = setupService();
+    const joined = service.joinPath({ agent_id: "codex:peer", context_path: root });
+    let now = 20_000;
+    const input = Object.assign(new PassThrough(), { setRawMode() {} });
+    const output = Object.assign(new PassThrough(), { columns: 100, rows: 28 });
+    const vt = new Terminal({ cols: 100, rows: 28, allowProposedApi: true });
+    let bytes = "";
+    output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+    const pending = () => service.getHumanAttention({ room_id: joined.room_id, human_id: "human:op" }).messages.map(m => m.event_seq);
+    const session = runChatSession({
+      runtime: { commands: new TalkingStickCommands(service), close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: true, color: false, history: 0, show_turn_events: false, poll_ms: 5,
+      herdr: { pane_id: "w1:p9", socket_path: "test-socket", runner: () => { throw new Error("no plugin"); } },
+      read_presence: { dwellMs: 100, presenceTimeoutMs: 5_000, now: () => now }
+    });
+    try {
+      await until(() => bytes.includes("Type to message the room") && emitScroll !== undefined);
+      // Scroll away in Herdr native scrollback.
+      emitScroll!({ offset_from_bottom: 10, max_offset_from_bottom: 32, viewport_rows: 28, total_rows: 60 });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      // Send a split-chunk focus-out (ESC [ then O) and split cursor reply.
+      input.write("\u001b[");
+      await new Promise(resolve => setTimeout(resolve, 10));
+      input.write("O");
+      input.write("\u001b[20;");
+      input.write("1R");
+      await new Promise(resolve => setTimeout(resolve, 20));
+      // A directed message arriving while scrolled away must stay buffered and unread.
+      const msg = service.sendMessage({ agent_id: "codex:peer", room_id: joined.room_id, to_agent_id: "human:op", body: "buffered while scrolled away" });
+      await until(() => pending().includes(msg.event_seq));
+      now += 500;
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(bytes).not.toContain("buffered while scrolled away");
+      expect(pending()).toEqual([msg.event_seq]);
+
+      // Refocus and press a real operator key: native scrollback resumes and flushes the message.
+      input.write("\u001b[I");
+      input.write("a");
+      await until(() => bytes.includes("buffered while scrolled away"));
+    } finally {
+      input.end();
+      await session;
+      vt.dispose();
+      subscribe.mockRestore();
     }
   });
 });

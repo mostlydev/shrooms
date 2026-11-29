@@ -890,6 +890,8 @@ export async function runChatSession(
   const deferredInline: string[] = [];
   const roleOptions = { contextPath: joined.canonical_path };
   const panelHeight = () => Math.max(3, dimensions().rows - 7 - renderAttention(attention, dimensions().columns - 1, dimensions().rows, formatContext()).lines.length);
+  const modalActive = () =>
+    roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null;
   const rolesPanelLines = () => roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
     : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
@@ -1441,7 +1443,6 @@ export async function runChatSession(
     if (!fullscreen) print("The room has closed.");
   };
   const restore = () => {
-    options.input.off("data", resumeNativeScrollOnInput);
     chatLinks?.close();
     chatLinks = undefined;
     nativeScroll?.close();
@@ -1865,8 +1866,7 @@ export async function runChatSession(
   };
   const liveVisibleHumanMessages = (): number[] => {
     if (!terminal || closed || !selfId.startsWith("human:") || unreadReview !== null ||
-        rolesPanel !== null || roomTree !== null || memberMenu !== null || setPanel !== null ||
-        nativeAway || externalEditorActive) {
+        modalActive() || nativeAway || externalEditorActive) {
       return [];
     }
     const raw = inline
@@ -2553,10 +2553,8 @@ export async function runChatSession(
   };
   const onSignal = () => stop();
   const onInterrupt = () => { if (!externalEditorActive) editor?.clear(); };
-  const resumeNativeScrollOnInput = (data?: Buffer | string) => {
+  const resumeNativeScrollOnInput = () => {
     if (closed || externalEditorActive || !nativeAway) return;
-    const text = typeof data === "string" ? data : data?.toString("utf8") ?? "";
-    if (/^(?:\u001b\[[IO]|\u001b\[\d+;\d+R)+$/.test(text)) return;
     // Herdr returns to the live tail before forwarding operator input. Resume
     // even if its scroll event lags or the stream died, without pretending
     // that any pending message was read or acknowledged.
@@ -2609,6 +2607,7 @@ export async function runChatSession(
       editor = new ChatInputController({
         input: options.input,
         columns: dimensions().columns - 1,
+        onOperatorInput: nativeScroll ? resumeNativeScrollOnInput : undefined,
         onActivity: onOperatorActivity,
         onFocusChange,
         onChange: () => {
@@ -2676,6 +2675,7 @@ export async function runChatSession(
       editor = new ChatInputController({
         input: options.input,
         columns: dimensions().columns - 1,
+        onOperatorInput: nativeScroll ? resumeNativeScrollOnInput : undefined,
         onActivity: onOperatorActivity,
         onFocusChange,
         onChange: () => {
@@ -2718,11 +2718,6 @@ export async function runChatSession(
           return matches[Math.min(index, matches.length - 1)]?.draft ?? null;
         }
       });
-      // A data listener starts input flowing. On Windows, a cooked read can
-      // discard the pending resize from `tt up` before raw mode is enabled.
-      // Attach only after the editor owns raw mode, preserving its restoration
-      // on exit. Still resume the viewport before the editor handles each key.
-      if (nativeScroll) options.input.prependListener("data", resumeNativeScrollOnInput);
       drawComposer();
     } else {
       rl = readline.createInterface({ input: options.input, terminal: false });
