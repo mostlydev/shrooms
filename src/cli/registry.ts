@@ -7,7 +7,7 @@ import { runCodexInboxHookCommand } from "./codex-inbox-hook.js";
 import { runSessionHookCommand } from "./session-hook.js";
 import { runAntigravityHookCommand } from "./antigravity-hook.js";
 import { runInterruptHookCommand } from "./interrupt-hook.js";
-import { GOAL_USAGE, OVERSEER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleOverseerCommand, handleRoomCommand } from "./room-admin.js";
+import { GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
 import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 import { handleRolesCommand } from "./role-commands.js";
 import { deriveCliIdentity } from "./identity.js";
@@ -69,7 +69,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "supervisor", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -456,10 +456,10 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ parsed, runtime }) => handleRoomHandoffCommand(requireRuntime(runtime), parsed)
   },
   {
-    name: "overseer", needsRuntime: true, startupMaintenance: false, internal: false,
-    usage: OVERSEER_USAGE,
+    name: "keeper", needsRuntime: true, startupMaintenance: false, internal: false,
+    usage: KEEPER_USAGE,
     description: "Register a native inbox outside rooms or designate it for a room's blockers and goal outcomes.",
-    handler: ({ parsed, runtime }) => handleOverseerCommand(runtime!, parsed)
+    handler: ({ parsed, runtime }) => handleKeeperCommand(runtime!, parsed)
   },
   {
     name: "goal", needsRuntime: true, startupMaintenance: false, internal: false,

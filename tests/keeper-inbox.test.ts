@@ -1,10 +1,11 @@
-import { fulfillOverseerApproval } from "../src/cli/overseer-approval.js";
+import { fulfillKeeperApproval } from "../src/cli/keeper-approval.js";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService, type NativeWakeRequest, type NativeWakeResult, type VisitorReturnAddressInput } from "../src/index.js";
+import { openSqlite } from "../src/sqlite.js";
 import { formatChatEvent } from "../src/cli/chat-format.js";
 import { deliverClaudeInbox, formatNativeEventText } from "../src/native-wake.js";
 
@@ -17,7 +18,7 @@ const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
 function setup(deliver?: (request: NativeWakeRequest) => NativeWakeResult | Promise<NativeWakeResult>) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-overseer-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-keeper-"));
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const workspace = path.join(dir, "room");
   fs.mkdirSync(workspace);
@@ -40,13 +41,13 @@ function setup(deliver?: (request: NativeWakeRequest) => NativeWakeResult | Prom
     transport: "codex_queue", address: name, secret: null, harness_session_id: `harness:${name}`, host_id: HOST,
     pid: 1000 + name.length, process_started_at: "exact start"
   });
-  const register = (alias: string, actor: string) => service.registerOverseer({
+  const register = (alias: string, actor: string) => service.registerKeeper({
     alias, agent_id: actor, endpoint: endpoint(alias)
   });
-  const designate = (alias: string | null) => service.setRoomOverseer({ room_id: roomId, agent_id: OPERATOR, alias });
+  const designate = (alias: string | null) => service.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias });
   const open = (body: string, goal_id?: string) => service.addBlocker({ room_id: roomId, agent_id: MEMBER, body, goal_id });
   const rows = () => service.db.prepare<[], { event_seq: number; status: string; token: string }>(
-    "SELECT event_seq, status, token FROM overseer_deliveries ORDER BY event_seq").all();
+    "SELECT event_seq, status, token FROM keeper_deliveries ORDER BY event_seq").all();
   return { dir, workspace, service, roomId, requests, endpoint, register, designate, open, uncertain, gone, rows,
     setOutcome: (value: NativeWakeResult) => { outcome = value; } };
 }
@@ -85,13 +86,13 @@ test("captures only the explicit designation and sends every lifecycle event onc
   expect(text).toContain("B2 · goal G1 · withdrawn");
   expect(text).toContain("resolves B1");
   expect(text).toContain("G1 · done\n  Tests passed at 123abcd");
-  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ pending: 0, unconfirmed: 4, failed: 0 });
+  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ pending: 0, unconfirmed: 4, failed: 0 });
   const ack = { agent_id: ALPHA, token: rows[0].token, harness_session_id: "harness:alpha", host_id: HOST };
   expect(() => f.service.acknowledgeNativeDelivery({ ...ack, harness_session_id: "harness:latest" })).toThrow("does not belong");
   expect(() => f.service.acknowledgeNativeDelivery({ ...ack, host_id: "other-host" })).toThrow("does not belong");
   expect(f.service.acknowledgeNativeDelivery({ ...ack, host_id: undefined })).toEqual({ status: "acknowledged", event_seqs: [rows[0].event_seq] });
   expect(f.service.acknowledgeNativeDelivery(ack).status).toBe("already_acknowledged");
-  expect(f.service.getRoomOverseer(f.roomId)?.unconfirmed).toBe(3);
+  expect(f.service.getRoomKeeper(f.roomId)?.unconfirmed).toBe(3);
   expect(f.service.getRoomState({ room_id: f.roomId }).members.map(member => member.agent_id)).toEqual([MEMBER]);
 });
 
@@ -99,10 +100,10 @@ test("reassignment cancels undelivered work and never redirects old events", asy
   const f = setup();
   f.register("alpha", ALPHA);
   f.register("latest", BETA);
-  expect(() => f.service.setRoomOverseer({ room_id: f.roomId, agent_id: MEMBER, alias: "alpha" })).toThrow("Only the operator");
+  expect(() => f.service.setRoomKeeper({ room_id: f.roomId, agent_id: MEMBER, alias: "alpha" })).toThrow("Only the operator");
   f.designate("alpha");
   f.open("First question");
-  expect(f.service.getRoomOverseer(f.roomId)?.pending).toBe(1);
+  expect(f.service.getRoomKeeper(f.roomId)?.pending).toBe(1);
   f.designate("latest");
   await f.service.flushWakes();
   expect(f.rows()).toMatchObject([{ status: "failed" }]);
@@ -111,7 +112,7 @@ test("reassignment cancels undelivered work and never redirects old events", asy
   await f.service.flushWakes();
   expect(f.requests.map(request => request.address)).toEqual(["latest"]);
   f.designate(null);
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
   expect(f.requests).toHaveLength(1);
 });
 
@@ -123,18 +124,18 @@ test.each(["clear", "reassign", "unregister"] as const)(
     const server = net.createServer(socket => socket.on("data", (chunk) => { bytesReceived += Buffer.byteLength(chunk); }));
     await new Promise<void>(resolve => server.listen(address, resolve));
     try {
-      f.service.registerOverseer({ alias: "alpha", agent_id: "claude:alpha",
+      f.service.registerKeeper({ alias: "alpha", agent_id: "claude:alpha",
         endpoint: { ...f.endpoint("alpha"), address, secret: "fixture", transport: "claude_inbox" } });
       f.register("latest", BETA);
       f.designate("alpha");
       f.open("First question");
       const sent = f.service.flushWakes();
       expect(f.rows()).toMatchObject([{ status: "dispatching" }]);
-      if (change === "unregister") f.service.unregisterOverseer({ alias: "alpha", agent_id: OPERATOR });
+      if (change === "unregister") f.service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR });
       else f.designate(change === "clear" ? null : "latest");
       await sent;
       expect(f.service.db.prepare<[], { status: string; error: string }>(
-        "SELECT status, error FROM overseer_deliveries").get()).toEqual({ status: "failed", error: "overseer_changed" });
+        "SELECT status, error FROM keeper_deliveries").get()).toEqual({ status: "failed", error: "keeper_changed" });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }
@@ -161,7 +162,7 @@ test("rechecks the designation before admitting a Codex queue request", async ()
   await sent;
   expect(admitted).toBe(false);
   expect(f.service.db.prepare<[], { status: string; error: string }>(
-    "SELECT status, error FROM overseer_deliveries").get()).toEqual({ status: "failed", error: "overseer_changed" });
+    "SELECT status, error FROM keeper_deliveries").get()).toEqual({ status: "failed", error: "keeper_changed" });
 });
 
 test("refuses a designation change for a closed room", () => {
@@ -169,9 +170,9 @@ test("refuses a designation change for a closed room", () => {
   f.register("alpha", ALPHA);
   f.service.db.prepare("UPDATE path_rooms SET state = 'closed' WHERE room_id = ?").run(f.roomId);
   for (const alias of ["alpha", null]) {
-    expect(() => f.designate(alias)).toThrow("Cannot change the overseer of a closed room");
+    expect(() => f.designate(alias)).toThrow("Cannot change the keeper of a closed room");
   }
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
 });
 
 test("refuses to wake uncertain processes and does not retry an ambiguous write", async () => {
@@ -184,7 +185,7 @@ test("refuses to wake uncertain processes and does not retry an ambiguous write"
   f.uncertain.delete("harness:alpha");
   await f.service.flushWakes();
   expect(f.requests).toEqual([]);
-  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ reachable: true, failed: 1 });
+  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ reachable: true, failed: 1 });
   expect(f.rows()).toMatchObject([{ status: "failed" }]);
   f.setOutcome({ outcome: "ambiguous", error: "codex_queue_timeout" });
   f.open("A separate question");
@@ -192,7 +193,7 @@ test("refuses to wake uncertain processes and does not retry an ambiguous write"
   await f.service.flushWakes();
   expect(f.requests).toHaveLength(1);
   expect(f.rows().at(-1)?.status).toBe("ambiguous");
-  expect(f.service.getRoomOverseer(f.roomId)?.unconfirmed).toBe(1);
+  expect(f.service.getRoomKeeper(f.roomId)?.unconfirmed).toBe(1);
 });
 
 test("designation and membership are mutually exclusive only in the target room", () => {
@@ -202,17 +203,17 @@ test("designation and membership are mutually exclusive only in the target room"
   const registered = f.register("alpha", ALPHA);
   expect(f.register("alpha", ALPHA)).toEqual(registered);
   expect(JSON.stringify(registered)).not.toMatch(/address|secret|harness_session_id/);
-  expect(() => f.designate("alpha")).toThrow("cannot oversee that same room");
+  expect(() => f.designate("alpha")).toThrow("cannot tend that same room");
   const otherPath = path.join(f.dir, "other");
   fs.mkdirSync(otherPath);
   const room = f.service.openRoom({ context_path: otherPath });
-  f.service.setRoomOverseer({ room_id: room.room_id, agent_id: OPERATOR, alias: "alpha" });
+  f.service.setRoomKeeper({ room_id: room.room_id, agent_id: OPERATOR, alias: "alpha" });
   expect(() => f.service.joinPath({ agent_id: "codex:new-id", context_path: otherPath, process_metadata: meta }))
-    .toThrow("already oversees this room");
+    .toThrow("already tends this room");
   expect(() => f.register("alpha", BETA)).toThrow("already registered");
-  expect(() => f.service.unregisterOverseer({ alias: "alpha", agent_id: BETA })).toThrow("Only the registered session or operator");
-  expect(f.service.unregisterOverseer({ alias: "alpha", agent_id: ALPHA, host_id: HOST, harness_session_id: "harness:alpha" })).toBe(true);
-  expect(f.service.getRoomOverseer(room.room_id)).toBeNull();
+  expect(() => f.service.unregisterKeeper({ alias: "alpha", agent_id: BETA })).toThrow("Only the registered session or operator");
+  expect(f.service.unregisterKeeper({ alias: "alpha", agent_id: ALPHA, host_id: HOST, harness_session_id: "harness:alpha" })).toBe(true);
+  expect(f.service.getRoomKeeper(room.room_id)).toBeNull();
   expect(f.service.joinPath({ agent_id: ALPHA, context_path: otherPath, process_metadata: meta }).room_id).toBe(room.room_id);
 });
 
@@ -231,7 +232,7 @@ test("verified authority is room-scoped and recorded independently of later desi
   const visitor = await f.service.askRoom({ ...ask, ...wrong });
   const blocker = f.open("Proceed?");
   const answer = { room_id: f.roomId, resolves: blocker.blocker_id, body: "Proceed." };
-  expect(() => f.service.sendMessage({ ...answer, ...wrong })).toThrow("No blocker was resolved. This room designates overseer alpha.");
+  expect(() => f.service.sendMessage({ ...answer, ...wrong })).toThrow("No blocker was resolved. This room designates keeper alpha.");
   const resolution = f.service.sendMessage({ ...answer, ...caller });
   expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
   const goal = f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: "Build", completion_criterion: "Test passed" });
@@ -242,28 +243,28 @@ test("verified authority is room-scoped and recorded independently of later desi
   const otherRoom = f.service.openRoom({ context_path: other }).room_id;
   const change = (room_id: string) => ({ room_id, changes: [{ subject: "agent:agy:worker" as const, roles: ["test"] }],
     notify: () => ({ to_agent_ids: [MEMBER], body: "Roles changed" }) });
-  expect(() => f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId), change(otherRoom)] })).toThrow("designated overseer");
+  expect(() => f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId), change(otherRoom)] })).toThrow("designated keeper");
   expect(f.service.getRoomRoles({ room_id: f.roomId }).assignments).toEqual([]);
   const [roles] = f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId)] });
-  expect(() => f.service.startRoomDown({ room_id: f.roomId, ...wrong, timeout_ms: 0 })).toThrow("designated overseer");
+  expect(() => f.service.startRoomDown({ room_id: f.roomId, ...wrong, timeout_ms: 0 })).toThrow("designated keeper");
   f.service.startRoomDown({ room_id: f.roomId, ...caller, timeout_ms: 0 });
 
   f.designate("latest");
   const events = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 40 });
   const get = (seq: number) => events.find(event => event.event_seq === seq)!;
   for (const seq of [first.event_seq, resolution.event_seq, closed.closure_event_seq!, roles.event_seq!]) {
-    expect(get(seq).payload?.overseer_alias).toBe("alpha");
+    expect(get(seq).payload?.keeper_alias).toBe("alpha");
   }
-  expect(get(visitor.event_seq).payload?.overseer_alias).toBeUndefined();
-  expect(events.find(event => event.event_type === "room_closing")?.payload?.overseer_alias).toBe("alpha");
+  expect(get(visitor.event_seq).payload?.keeper_alias).toBeUndefined();
+  expect(events.find(event => event.event_type === "room_closing")?.payload?.keeper_alias).toBe("alpha");
   const text = formatNativeEventText({ token: "fixture", room_id: f.roomId, path: f.workspace,
     recipient: MEMBER, events: [get(first.event_seq), get(visitor.event_seq)] });
-  expect(text).toContain(`#${first.event_seq} overseer alpha → you · reply:`);
+  expect(text).toContain(`#${first.event_seq} keeper alpha → you · reply:`);
   expect(text).toContain(`#${visitor.event_seq} visitor ${ALPHA} → you · reply:`);
   const chat = { self_agent_id: MEMBER, name_of: (id: string) => id, color: false, show_turn_events: false };
-  expect(formatChatEvent(get(first.event_seq), chat)).toContain("overseer alpha");
+  expect(formatChatEvent(get(first.event_seq), chat)).toContain("keeper alpha");
   expect(formatChatEvent(get(visitor.event_seq), chat)).toContain(`visitor ${ALPHA}`);
-  expect(formatChatEvent(get(resolution.event_seq), chat)).toContain(`overseer alpha → ${MEMBER} resolves ${blocker.blocker_id}`);
+  expect(formatChatEvent(get(resolution.event_seq), chat)).toContain(`keeper alpha → ${MEMBER} resolves ${blocker.blocker_id}`);
 });
 
 
@@ -274,12 +275,12 @@ test("legacy visitor resolution recovers when the designated process is gone wit
   f.gone.add("harness:alpha");
   const blocker = f.open("Proceed with the work?");
   const result = f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." });
-  expect(result.warning).toContain("Designated overseer alpha is no longer running.");
-  expect(result.warning).toContain(`tt overseer set <alias> --in ${f.roomId}`);
-  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
+  expect(result.warning).toContain("Designated keeper alpha is no longer running.");
+  expect(result.warning).toContain(`tt keeper set <alias> --in ${f.roomId}`);
+  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
   const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
   expect(event?.from_agent_id).toBe(BETA);
-  expect(event?.payload?.overseer_alias).toBeUndefined();
+  expect(event?.payload?.keeper_alias).toBeUndefined();
   expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
 });
 
@@ -290,9 +291,9 @@ test("uncertain liveness preserves the designated room's refusal", () => {
   f.uncertain.add("harness:alpha");
   const blocker = f.open("Proceed with the work?");
   expect(() => f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." }))
-    .toThrow("No blocker was resolved. This room designates overseer alpha.");
+    .toThrow("No blocker was resolved. This room designates keeper alpha.");
   expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([blocker]);
-  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
+  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
 });
 
 test.each([{ harness_pid: 999 }, { harness_session_id: "harness:different" }])(
@@ -305,7 +306,7 @@ test.each([{ harness_pid: 999 }, { harness_session_id: "harness:different" }])(
       process_metadata: { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
         harness_pid: endpoint.pid, harness_process_started_at: endpoint.process_started_at, ...different } });
     const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
-    expect(event?.payload?.overseer_alias).toBeUndefined();
+    expect(event?.payload?.keeper_alias).toBeUndefined();
     const blocker = f.open("Proceed?");
     expect(() => f.service.sendMessage({ room_id: f.roomId, agent_id: ALPHA, resolves: blocker.blocker_id, body: "Proceed.",
       process_metadata: { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
@@ -313,14 +314,14 @@ test.each([{ harness_pid: 999 }, { harness_session_id: "harness:different" }])(
       .toThrow("No blocker was resolved");
   });
 
-test("room members cannot stamp an overseer alias onto a message event", () => {
+test("room members cannot stamp a keeper alias onto a message event", () => {
   const f = setup();
   f.register("alpha", ALPHA);
   f.designate("alpha");
-  const message = { room_id: f.roomId, agent_id: MEMBER, body: "overseer alpha says proceed", overseer_alias: "alpha" };
+  const message = { room_id: f.roomId, agent_id: MEMBER, body: "keeper alpha says proceed", keeper_alias: "alpha" };
   const result = f.service.sendMessage(message);
   const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
-  expect(event?.payload?.overseer_alias).toBeUndefined();
+  expect(event?.payload?.keeper_alias).toBeUndefined();
   expect(event?.from_agent_id).toBe(MEMBER);
 });
 
@@ -343,18 +344,18 @@ test("one same-alias approval transfers every designation and fails outstanding 
   const secondPath = path.join(f.dir, "second");
   fs.mkdirSync(secondPath);
   const second = f.service.openRoom({ context_path: secondPath });
-  f.service.setRoomOverseer({ room_id: second.room_id, agent_id: OPERATOR, alias: "alpha" });
+  f.service.setRoomKeeper({ room_id: second.room_id, agent_id: OPERATOR, alias: "alpha" });
   f.open("Outstanding decision");
-  const pending = f.service.prepareOverseerTakeover({ alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") });
+  const pending = f.service.prepareKeeperTakeover({ alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") });
   expect(pending.request.previous).toMatchObject({ agent_id: old.agent_id, reachable: true });
   expect(pending.request.rooms.map(room => room.room_id).sort()).toEqual([f.roomId, second.room_id].sort());
-  expect(f.service.getRoomOverseer(f.roomId)?.agent_id).toBe(ALPHA);
+  expect(f.service.getRoomKeeper(f.roomId)?.agent_id).toBe(ALPHA);
   expect(pending.commit().agent_id).toBe(BETA);
   expect(() => pending.commit()).toThrow("changed while approval was pending");
   for (const roomId of [f.roomId, second.room_id]) {
-    expect(f.service.getRoomOverseer(roomId)).toMatchObject({ alias: "alpha", agent_id: BETA });
+    expect(f.service.getRoomKeeper(roomId)).toMatchObject({ alias: "alpha", agent_id: BETA });
     expect(f.service.getRecentRoomEvents({ room_id: roomId, limit: 10 })).toContainEqual(expect.objectContaining({
-      event_type: "overseer_changed", payload: expect.objectContaining({ body: `Overseer alpha moved to ${BETA}` })
+      event_type: "keeper_changed", payload: expect.objectContaining({ body: `Keeper alpha moved to ${BETA}` })
     }));
   }
   expect(f.rows()).toMatchObject([{ status: "failed" }]);
@@ -368,9 +369,9 @@ test("takeover refuses room membership and rolls back if the approved room roste
   f.designate("alpha");
   const input = { alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") };
   f.service.joinPath({ agent_id: BETA, room_id: f.roomId, context_path: f.workspace });
-  expect(() => f.service.prepareOverseerTakeover(input)).toThrow("cannot oversee that same room");
+  expect(() => f.service.prepareKeeperTakeover(input)).toThrow("cannot tend that same room");
   f.service.leaveRoom({ agent_id: BETA, room_id: f.roomId });
-  const pending = f.service.prepareOverseerTakeover(input);
+  const pending = f.service.prepareKeeperTakeover(input);
   f.designate(null);
   expect(() => pending.commit()).toThrow("changed while approval was pending");
   expect(f.register("alpha", ALPHA).agent_id).toBe(ALPHA);
@@ -379,22 +380,22 @@ test("takeover refuses room membership and rolls back if the approved room roste
 test("automatic designation verifies the intended inbox and preserves existing designations", () => {
   const f = setup();
   const input = { room_id: f.roomId, alias: "alpha", agent_id: ALPHA, endpoint: f.endpoint("alpha"), automatic: true };
-  const initial = f.service.prepareOverseerDesignation(input);
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+  const initial = f.service.prepareKeeperDesignation(input);
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
   expect("request" in initial).toBe(true);
   if (!("request" in initial)) throw new Error("missing approval");
   f.register("latest", BETA);
   f.designate("latest");
   expect(() => initial.commit()).toThrow("changed while approval was pending");
-  expect(f.service.prepareOverseerDesignation(input)).toEqual({ preserved: "latest" });
+  expect(f.service.prepareKeeperDesignation(input)).toEqual({ preserved: "latest" });
   f.designate(null);
-  const pending = f.service.prepareOverseerDesignation({ ...input, automatic: false });
+  const pending = f.service.prepareKeeperDesignation({ ...input, automatic: false });
   if (!("request" in pending)) throw new Error("missing approval");
   f.gone.add("harness:alpha");
   expect(() => pending.commit()).toThrow("changed while approval was pending");
   f.gone.clear();
   expect(pending.commit()).toMatchObject({ alias: "alpha", agent_id: ALPHA });
-  expect(f.service.prepareOverseerDesignation(input)).toEqual({});
+  expect(f.service.prepareKeeperDesignation(input)).toEqual({});
 });
 
 test.each(["declined", "timed_out"] as const)("a %s transfer preserves the original inbox and pending deliveries", async decision => {
@@ -402,40 +403,102 @@ test.each(["declined", "timed_out"] as const)("a %s transfer preserves the origi
   f.register("alpha", ALPHA);
   f.designate("alpha");
   f.open("Outstanding decision");
-  const pending = f.service.prepareOverseerTakeover({ alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") });
-  const result = await fulfillOverseerApproval(pending, "Register the current session from the operator shell.", async () => decision);
-  expect(result.overseer_approval).toBe(decision === "declined" ? "declined" : "needs_operator");
-  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", agent_id: ALPHA, pending: 1 });
+  const pending = f.service.prepareKeeperTakeover({ alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") });
+  const result = await fulfillKeeperApproval(pending, "Register the current session from the operator shell.", async () => decision);
+  expect(result.keeper_approval).toBe(decision === "declined" ? "declined" : "needs_operator");
+  expect(f.service.getRoomKeeper(f.roomId)).toMatchObject({ alias: "alpha", agent_id: ALPHA, pending: 1 });
   expect(f.rows()).toMatchObject([{ status: "pending" }]);
 });
 
 test("re-registering the same native tuple changes the approved inbox identity", () => {
   const f = setup();
   f.register("alpha", ALPHA);
-  const pending = f.service.prepareOverseerDesignation({ room_id: f.roomId, alias: "alpha",
+  const pending = f.service.prepareKeeperDesignation({ room_id: f.roomId, alias: "alpha",
     agent_id: ALPHA, endpoint: f.endpoint("alpha"), automatic: true });
   if (!("request" in pending)) throw new Error("missing approval");
-  expect(f.service.unregisterOverseer({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
+  expect(f.service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
   f.register("alpha", ALPHA);
   expect(() => pending.commit()).toThrow("changed while approval was pending");
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
 });
 
 test.each(["declined", "timed_out"] as const)("a %s automatic request is not repeated but explicit set can still ask", async decision => {
   const f = setup();
   const input = { room_id: f.roomId, alias: "alpha", agent_id: ALPHA, endpoint: f.endpoint("alpha"), automatic: true };
-  const pending = f.service.prepareOverseerDesignation(input);
+  const pending = f.service.prepareKeeperDesignation(input);
   if (!("request" in pending)) throw new Error("missing approval");
-  expect(f.service.prepareOverseerDesignation(input)).toEqual({
+  expect(f.service.prepareKeeperDesignation(input)).toEqual({
     prior: { status: "requested", alias: "alpha", registered: false }
   });
-  const outcome = await fulfillOverseerApproval(pending, "Run tt overseer set alpha.", async () => decision);
+  const outcome = await fulfillKeeperApproval(pending, "Run tt keeper set alpha.", async () => decision);
   const status = decision === "declined" ? "declined" : "needs_operator";
-  expect(outcome.overseer_approval).toBe(status);
-  expect(f.service.prepareOverseerDesignation(input)).toEqual({
+  expect(outcome.keeper_approval).toBe(status);
+  expect(f.service.prepareKeeperDesignation(input)).toEqual({
     prior: { status, alias: "alpha", registered: decision !== "declined" }
   });
-  const explicit = f.service.prepareOverseerDesignation({ ...input, automatic: false });
+  const explicit = f.service.prepareKeeperDesignation({ ...input, automatic: false });
   expect("request" in explicit).toBe(true);
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
+});
+
+test("migration 47 renames overseer tables, deliveries, and historical events while preserving user aliases", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-keeper-mig47-"));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, "data");
+  const workspace = path.join(dir, "room");
+  fs.mkdirSync(workspace);
+
+  // Initialize a fresh database, then roll back migration 47 to simulate an existing pre-rename DB.
+  const init = new TalkingStickService({ dataDir, hostId: HOST });
+  const roomId = init.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
+  init.close();
+
+  const dbPath = path.join(dataDir, "rooms.sqlite");
+  const raw = openSqlite(dbPath);
+  raw.exec(`
+    PRAGMA foreign_keys = OFF;
+    DELETE FROM schema_migrations WHERE id = 47;
+    DROP INDEX IF EXISTS keeper_deliveries_pending;
+    ALTER TABLE keeper_inboxes RENAME TO overseer_inboxes;
+    ALTER TABLE room_keepers RENAME TO room_overseers;
+    ALTER TABLE keeper_deliveries RENAME TO overseer_deliveries;
+    CREATE INDEX overseer_deliveries_pending ON overseer_deliveries (room_id, event_seq) WHERE status = 'pending';
+    ALTER TABLE keeper_automatic_approval_requests RENAME TO overseer_automatic_approval_requests;
+    INSERT INTO overseer_inboxes (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret)
+      VALUES ('inbox-1', 'wojtek-overseer-2', 'claude:b8cae4d2', 'harness:b8cae4d2', '${HOST}', ${process.pid}, 'now', 'claude_inbox', '/tmp/inbox.sock', NULL);
+    INSERT INTO room_overseers (room_id, inbox_id) VALUES ('${roomId}', 'inbox-1');
+    INSERT INTO overseer_deliveries (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, error)
+      VALUES (101, 'tok-1', '${roomId}', 'inbox-1', 'claude:b8cae4d2', 'harness:b8cae4d2', '${HOST}', 'claude_inbox', 'pending', NULL),
+             (102, 'tok-2', '${roomId}', 'inbox-1', 'claude:b8cae4d2', 'harness:b8cae4d2', '${HOST}', 'claude_inbox', 'failed', 'overseer_changed');
+    INSERT INTO overseer_automatic_approval_requests (room_id, host_id, harness_session_id, status)
+      VALUES ('${roomId}', '${HOST}', 'harness:prior', 'declined');
+    INSERT INTO room_events (event_id, room_id, turn_id, event_type, from_agent_id, to_agent_id, reason, created_at, payload_json)
+      VALUES ('ev-chg', '${roomId}', 0, 'overseer_changed', '${OPERATOR}', NULL, 'Overseer set to wojtek-overseer-2', '2026-11-29T00:00:00.000Z', NULL),
+             ('ev-msg', '${roomId}', 0, 'message_sent', 'claude:b8cae4d2', NULL, NULL, '2026-11-29T00:00:01.000Z', '{"body":"Approved.","delivery_hint":"normal","overseer_alias":"wojtek-overseer-2"}');
+    PRAGMA foreign_keys = ON;
+  `);
+  raw.close();
+
+  const migrated = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanup.push(() => migrated.close());
+  const keeper = migrated.getRoomKeeper(roomId);
+  expect(keeper?.alias).toBe("wojtek-overseer-2");
+  expect(keeper?.agent_id).toBe("claude:b8cae4d2");
+
+  const events = migrated.getRecentRoomEvents({ room_id: roomId, limit: 50 });
+  const changed = events.find(e => e.event_id === "ev-chg");
+  const msg = events.find(e => e.event_id === "ev-msg");
+  expect(changed?.event_type).toBe("keeper_changed");
+  expect(msg?.payload?.keeper_alias).toBe("wojtek-overseer-2");
+  expect("overseer_alias" in (msg?.payload ?? {})).toBe(false);
+
+  const check = openSqlite(dbPath);
+  try {
+    const failed = check.prepare("SELECT error FROM keeper_deliveries WHERE event_seq = 102").get() as { error: string };
+    expect(failed.error).toBe("keeper_changed");
+    const prior = check.prepare("SELECT status FROM keeper_automatic_approval_requests WHERE harness_session_id = 'harness:prior'").get() as { status: string };
+    expect(prior.status).toBe("declined");
+  } finally {
+    check.close();
+  }
 });

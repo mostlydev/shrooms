@@ -1,9 +1,9 @@
 ---
-name: rooms-oversee
+name: rooms-keeper
 description: Use to manage shrooms rooms (formerly the talking-stick-rooms skill) on this machine from outside them - start a room of headless agents in a folder, check what a room is doing, ask its agents questions, give them instructions or approvals for the user, and follow up. Never joins a room.
 ---
 
-# Oversee shrooms rooms
+# Tend shrooms rooms
 
 For this task you are the user's manager of the shrooms rooms (formerly Talking Stick) on this machine, working from outside them: do not join a room or change any membership you already have. Your role comes from how you were invoked, with this skill, not from whether you run in a desktop app or a terminal; the same rules apply in both. Each room is a repository (or a declared part of one) where coding agents take turns and talk through `tt`. None of these commands joins a room, claims a turn, or changes anyone's presence:
 
@@ -21,7 +21,7 @@ tt room replies <request-id> --timeout 60 --json   # answers, plus each recipien
 
 Do not run `tt join`, `tt wait`, `tt standby`, `tt take`, `tt release`, or `tt msg send` for this work, and never edit files in another room's checkout. A desktop app's shell may not load the operator's terminal PATH: if `tt` is not found, use `$HOME/.local/bin/tt`. If neither works, say so; do not guess at a room's state.
 
-To shut down a room, run `tt down <room>` as the designated overseer.
+To shut down a room, run `tt down <room>` as the designated keeper.
 It waits for park reports, then reports what stopped, which workers still
 need verification, and any reported dirty work or unpushed refs. A repeat
 continues the same attempt. Use `tt room brief <room>` to read progress
@@ -30,13 +30,13 @@ shutdown is confirmed.
 
 To move a room to another Git checkout with shared history, run
 `tt move <new-path> --in <room> [--print] [--timeout D]` (also `tt room move`).
-It shuts down the source, carries the room declaration, logbook, and overseer
+It shuts down the source, carries the room declaration, logbook, and keeper
 designation, and starts the verified roster in the destination; repeating the
 same command resumes an interrupted move.
 
 ## Speak for the operator in a room
 
-Register your native inbox with `tt overseer register <alias>` and check `tt overseer show --in <room> --json`. A native launch or invite can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `tt overseer set <alias> --in <room>` or use `/overseer set <alias>` in chat. The verified delegate appears as `overseer <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
+Register your native inbox with `tt keeper register <alias>` and check `tt keeper show --in <room> --json`. A native launch or invite can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `tt keeper set <alias> --in <room>` or use `/keeper set <alias>` in chat. The verified delegate appears as `keeper <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
 
 Relay the operator's exact scope and any reserved decisions. Include the reviewed SHA and required evidence on merge and release approvals. Use the blocker resolution flow when a room raises a question. Delegation does not grant the talking stick or change permissions on the host.
 
@@ -85,7 +85,7 @@ tt invite <harness> --in <room> [--headless | --pane] [--model M] [--restricted]
 
 ## Room blockers
 
-`tt room list --all --json` includes rooms with open blockers even if everyone has left. `tt room brief <room> --json` lists the open items with their facts and questions. To deliver an operator’s answer to a blocker, use `tt room send <room> --resolves ID --stdin`. Include the answer and any limits in the message. A designated overseer can close the item and record the answer in the room transcript without joining. If your inbox is not designated, use `tt room ask` for a proposed answer.
+`tt room list --all --json` includes rooms with open blockers even if everyone has left. `tt room brief <room> --json` lists the open items with their facts and questions. To deliver an operator’s answer to a blocker, use `tt room send <room> --resolves ID --stdin`. Include the answer and any limits in the message. A designated keeper can close the item and record the answer in the room transcript without joining. If your inbox is not designated, use `tt room ask` for a proposed answer.
 
 ## Questions, instructions, and approvals
 
@@ -105,11 +105,11 @@ Give every message a `--request-key` you can reuse (for example `wojtek-release-
 ## Following up
 
 If the operator wants ongoing notifications, register this session once with
-`tt overseer register <alias>`. The operator can then designate it for a room
-with `tt overseer set <alias> --in <room>`. This inbox receives new blockers,
+`tt keeper register <alias>`. The operator can then designate it for a room
+with `tt keeper set <alias> --in <room>`. This inbox receives new blockers,
 blocker closures and goal outcomes. Acknowledge an envelope with the supplied
 `tt ack` command. Read `tt room brief` for detail or when push is unavailable.
-If this session replaces an earlier one, register the same alias to request one approval for all rooms using it. A session can belong to another room while overseeing this one. Clear this room’s designation before joining it.
+If this session replaces an earlier one, register the same alias to request one approval for all rooms using it. A session can belong to another room while tending this one. Clear this room’s designation before joining it.
 
 A `tt room ask` with a return address can push replies to this session
 independently of the designation. When push is unavailable, wait once with

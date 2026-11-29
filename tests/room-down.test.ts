@@ -160,7 +160,7 @@ test.each(["plain terminal", "Herdr pane"])("explicit join from a %s reopens onl
   service.finishRoomDown(room, OPERATOR, attempt);
   for (const marker of ["TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_SUPERVISOR_PROCESS_FILE"]) {
     await expect(join({ [marker]: "fixture" })).rejects.toMatchObject({
-      stderr: expect.stringContaining("The room is down. Wait for the operator or designated overseer to reopen it.")
+      stderr: expect.stringContaining("The room is down. Wait for the operator or designated keeper to reopen it.")
     });
     expect(service.getRoomDown(room)?.phase).toBe("down");
   }

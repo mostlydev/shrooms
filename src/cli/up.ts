@@ -1,5 +1,5 @@
-import type { ApprovalPrompter } from "../overseer-approval.js";
-import { approveOverseerAfterLaunch } from "./overseer-approval.js";
+import type { ApprovalPrompter } from "../keeper-approval.js";
+import { approveKeeperAfterLaunch } from "./keeper-approval.js";
 import { resolveDataDir } from "../config.js";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
@@ -314,8 +314,8 @@ export async function handleUpCommand(
     const { result, plan, roomId } = completed;
     const approval = roomId && (result.status === "launched" || result.status === "nothing_to_do" ||
       result.agents.some(agent => agent.state === "started" || agent.state === "confirmed"))
-      ? await approveOverseerAfterLaunch(runtime, parsed, roomId, env, options.approvalPrompter) : undefined;
-    printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result), approval?.overseer_message].filter(Boolean).join("\n"));
+      ? await approveKeeperAfterLaunch(runtime, parsed, roomId, env, options.approvalPrompter) : undefined;
+    printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result), approval?.keeper_message].filter(Boolean).join("\n"));
     if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
   }
   // The invoking pane becomes chat only after the launch lock has been

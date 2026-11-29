@@ -86,7 +86,7 @@ export function handleJoinCommand(
 
   printResult(parsed, { ...joined, recovery_credential: joined.recovery_credential ? "(saved)" : undefined }, () => {
     const lines = [`Joined ${joined.canonical_path} as ${joined.agent_id}`];
-    if (joined.overseer) lines.push(`Designated overseer: ${sanitizeChatText(joined.overseer.alias)} (${sanitizeChatText(joined.overseer.agent_id)})`);
+    if (joined.keeper) lines.push(`Designated keeper: ${sanitizeChatText(joined.keeper.alias)} (${sanitizeChatText(joined.keeper.agent_id)})`);
     if (joined.room_handoff) {
       const logbook = joined.room_handoff;
       lines.push(`Inherited room logbook from ${sanitizeChatText(logbook.source_path)} on ${logbook.created_at} (${logbook.story_count} stories). Run tt handoff show.`);
@@ -200,7 +200,7 @@ export function handleStateCommand(
       `Room: ${session.canonical_path} (${state.room.state})`
     ];
 
-    if (state.overseer) lines.push(`  Overseer: ${sanitizeChatText(state.overseer.alias)} (${sanitizeChatText(state.overseer.agent_id)})`);
+    if (state.keeper) lines.push(`  Keeper: ${sanitizeChatText(state.keeper.alias)} (${sanitizeChatText(state.keeper.agent_id)})`);
     if (state.room.owner) {
       const lease = state.room.lease_expires_at
         ? `, lease expires ${formatRelativeTime(state.room.lease_expires_at)}`

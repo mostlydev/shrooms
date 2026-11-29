@@ -112,7 +112,7 @@ removed by `tt uninstall`.
   Restart Antigravity after installing the hooks. Separate conversations opened in
   the same terminal have separate room memberships. Run `tt leave` in a conversation
   before switching away if it should stop receiving room work.
-- OpenCode uses `@rooms` and `@rooms-oversee` in prompts. Run `rooms install opencode`
+- OpenCode uses `@rooms` and `@rooms-keeper` in prompts. Run `rooms install opencode`
   to install the native hooks alongside both skills. Open a session in the target workspace
   to load the plugin. Hooks deliver room messages as user content for the active model turn.
   The room transcript keeps the messages after the turn. If standby

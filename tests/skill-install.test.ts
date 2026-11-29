@@ -326,7 +326,7 @@ describe("talking-stick skill install", () => {
   });
 
   test("every bundled skill ships with a frontmatter name matching its directory", () => {
-    expect(BUNDLED_SKILL_NAMES).toEqual(["rooms", "rooms-oversee"]);
+    expect(BUNDLED_SKILL_NAMES).toEqual(["rooms", "rooms-keeper"]);
     for (const skillName of BUNDLED_SKILL_NAMES) {
       const source = resolveBundledSkillPath({ skillName });
       expect(path.basename(source)).toBe(skillName);
@@ -334,47 +334,47 @@ describe("talking-stick skill install", () => {
     }
   });
 
-  test("rooms-oversee installs beside an existing rooms install and nowhere else", () => {
+  test("rooms-keeper installs beside an existing rooms install and nowhere else", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-skill-"));
     tempRoots.push(tempRoot);
     const mainSource = resolveBundledSkillPath();
-    const roomsSource = resolveBundledSkillPath({ skillName: "rooms-oversee" });
+    const roomsSource = resolveBundledSkillPath({ skillName: "rooms-keeper" });
     // Claude Code and the shared folder have rooms; agy's folder exists without it.
     for (const dir of [".claude/skills", ".agents/skills"]) {
       fs.mkdirSync(path.join(tempRoot, dir), { recursive: true });
       fs.symlinkSync(mainSource, path.join(tempRoot, dir, "rooms"), "dir");
     }
     fs.mkdirSync(path.join(tempRoot, ".gemini", "config", "skills"), { recursive: true });
-    const sync = () => syncInstalledSkills({ homeDir: tempRoot, skillName: "rooms-oversee", installBesideDefault: true });
+    const sync = () => syncInstalledSkills({ homeDir: tempRoot, skillName: "rooms-keeper", installBesideDefault: true });
 
     const first = sync();
     for (const dir of [".claude/skills", ".agents/skills"]) {
-      expect(fs.readlinkSync(path.join(tempRoot, dir, "rooms-oversee"))).toBe(roomsSource);
+      expect(fs.readlinkSync(path.join(tempRoot, dir, "rooms-keeper"))).toBe(roomsSource);
     }
-    expect(fs.existsSync(path.join(tempRoot, ".gemini", "config", "skills", "rooms-oversee"))).toBe(false);
+    expect(fs.existsSync(path.join(tempRoot, ".gemini", "config", "skills", "rooms-keeper"))).toBe(false);
     expect(first.targets.filter((target) => target.status === "updated").map((target) => target.targetPath).sort())
-      .toEqual([path.join(tempRoot, ".agents/skills/rooms-oversee"), path.join(tempRoot, ".claude/skills/rooms-oversee")]);
+      .toEqual([path.join(tempRoot, ".agents/skills/rooms-keeper"), path.join(tempRoot, ".claude/skills/rooms-keeper")]);
     expect(sync().targets.filter((target) => target.status === "updated")).toEqual([]);
 
     // Without the flag a missing skill stays missing, as before.
-    fs.unlinkSync(path.join(tempRoot, ".claude/skills/rooms-oversee"));
-    expect(syncInstalledSkills({ homeDir: tempRoot, skillName: "rooms-oversee" }).targets
+    fs.unlinkSync(path.join(tempRoot, ".claude/skills/rooms-keeper"));
+    expect(syncInstalledSkills({ homeDir: tempRoot, skillName: "rooms-keeper" }).targets
       .find((target) => target.harness === "claude-code")).toMatchObject({ status: "missing" });
-    expect(fs.existsSync(path.join(tempRoot, ".claude/skills/rooms-oversee"))).toBe(false);
+    expect(fs.existsSync(path.join(tempRoot, ".claude/skills/rooms-keeper"))).toBe(false);
   });
 
   test("the rooms skill copies beside a copied install and never replaces a dangling link", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-skill-"));
     tempRoots.push(tempRoot);
-    const roomsSource = resolveBundledSkillPath({ skillName: "rooms-oversee" });
+    const roomsSource = resolveBundledSkillPath({ skillName: "rooms-keeper" });
     fs.cpSync(resolveBundledSkillPath(), path.join(tempRoot, ".claude/skills/rooms"), { recursive: true });
     fs.mkdirSync(path.join(tempRoot, ".agents/skills"), { recursive: true });
     fs.symlinkSync(resolveBundledSkillPath(), path.join(tempRoot, ".agents/skills/rooms"), "dir");
-    const dangling = path.join(tempRoot, ".agents/skills/rooms-oversee");
+    const dangling = path.join(tempRoot, ".agents/skills/rooms-keeper");
     fs.symlinkSync(path.join(tempRoot, "missing"), dangling, "dir");
 
-    syncInstalledSkills({ homeDir: tempRoot, skillName: "rooms-oversee", installBesideDefault: true });
-    const copied = path.join(tempRoot, ".claude/skills/rooms-oversee");
+    syncInstalledSkills({ homeDir: tempRoot, skillName: "rooms-keeper", installBesideDefault: true });
+    const copied = path.join(tempRoot, ".claude/skills/rooms-keeper");
     expect(fs.lstatSync(copied).isSymbolicLink()).toBe(false);
     expect(fs.readFileSync(path.join(copied, "SKILL.md"), "utf8")).toBe(fs.readFileSync(path.join(roomsSource, "SKILL.md"), "utf8"));
     expect(fs.readlinkSync(dangling)).toBe(path.join(tempRoot, "missing"));
@@ -384,15 +384,15 @@ describe("talking-stick skill install", () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-skill-"));
     tempRoots.push(tempRoot);
     fs.mkdirSync(path.join(tempRoot, ".claude"), { recursive: true });
-    const action = planSkillInstall("claude-code", { homeDir: tempRoot, skillName: "rooms-oversee" });
+    const action = planSkillInstall("claude-code", { homeDir: tempRoot, skillName: "rooms-keeper" });
     if (action.kind !== "file-patch") throw new Error("unreachable");
     action.apply();
-    expect(fs.readlinkSync(path.join(tempRoot, ".claude", "skills", "rooms-oversee")))
-      .toBe(resolveBundledSkillPath({ skillName: "rooms-oversee" }));
-    const remove = planSkillUninstall("claude-code", { homeDir: tempRoot, skillName: "rooms-oversee" });
+    expect(fs.readlinkSync(path.join(tempRoot, ".claude", "skills", "rooms-keeper")))
+      .toBe(resolveBundledSkillPath({ skillName: "rooms-keeper" }));
+    const remove = planSkillUninstall("claude-code", { homeDir: tempRoot, skillName: "rooms-keeper" });
     if (remove.kind !== "file-patch") throw new Error("unreachable");
     remove.apply();
-    expect(fs.existsSync(path.join(tempRoot, ".claude", "skills", "rooms-oversee"))).toBe(false);
+    expect(fs.existsSync(path.join(tempRoot, ".claude", "skills", "rooms-keeper"))).toBe(false);
   });
 
   test("syncInstalledSkills leaves current symlinks alone and preserves unknown symlinks", () => {

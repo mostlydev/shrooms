@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Breaking changes
+
+- Renamed `overseer` to `keeper` across the CLI (`rooms keeper` / `tt keeper`), chat (`/keeper`, `/who`, footer badge, and `keeper <alias>` labels), prompts, JSON fields, error codes, and bundled skill (`rooms-keeper`, replacing `rooms-oversee`). Stored designations, pending deliveries, and historical events migrate automatically in SQLite; old command and field names are removed without backward-compatibility aliases.
+
 ## [0.43.1] — 2026-11-29
 
 Full notes: [`docs/releases/0.43.1.md`](docs/releases/0.43.1.md).

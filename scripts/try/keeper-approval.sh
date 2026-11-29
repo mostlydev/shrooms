@@ -16,27 +16,27 @@ if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
 fi
 
 cat <<'TEXT'
-The fixture requests moving overseer fixture-manager from codex:earlier to codex:restarted.
+The fixture requests moving keeper fixture-manager from codex:earlier to codex:restarted.
 In the real prompt, check the earlier and new sessions, the new PID, and the mock room path.
-Approve to see “Overseer fixture-manager moved to codex:restarted” and the new agent ID in /overseer.
+Approve to see “Keeper fixture-manager moved to codex:restarted” and the new agent ID in /keeper.
 Decline to see the earlier agent ID remain. Cold automated runs inject approval without a browser.
 Fail if any live room appears or the designation changes before approval.
 TEXT
 
-export TT_DISABLE_OVERSEER_PROMPTS=1
+export TT_DISABLE_KEEPER_PROMPTS=1
 node --input-type=module - <<'JS'
 const dist = process.env.TRY_CLONE + "/dist/";
 const { TalkingStickService } = await import(dist + "index.js");
 const { getCurrentProcessStartedAt } = await import(dist + "process-utils.js");
-const { requestOverseerApproval } = await import(dist + "overseer-approval.js");
-const { fulfillOverseerApproval } = await import(dist + "cli/overseer-approval.js");
+const { requestKeeperApproval } = await import(dist + "keeper-approval.js");
+const { fulfillKeeperApproval } = await import(dist + "cli/keeper-approval.js");
 const { hostname } = await import("node:os");
-const browserDecision = process.env.ROOMS_TRY_OVERSEER_HEADLESS;
+const browserDecision = process.env.ROOMS_TRY_KEEPER_HEADLESS;
 if (browserDecision && (!["approve", "decline"].includes(browserDecision) ||
-    process.env.ROOMS_TRY_OVERSEER_PROMPT === "1")) {
-  throw new Error("Use ROOMS_TRY_OVERSEER_HEADLESS=approve or decline without the desktop prompt flag.");
+    process.env.ROOMS_TRY_KEEPER_PROMPT === "1")) {
+  throw new Error("Use ROOMS_TRY_KEEPER_HEADLESS=approve or decline without the desktop prompt flag.");
 }
-const { promptOverseerInBrowser } = await import(dist + "overseer-approval.js");
+const { promptKeeperInBrowser } = await import(dist + "keeper-approval.js");
 const { execFile } = await import("node:child_process");
 const { writeFileSync } = await import("node:fs");
 const { basename } = await import("node:path");
@@ -55,10 +55,10 @@ async function runHeadlessBrowser(request) {
   const expected = browserDecision === "approve" ? "approved" : "declined";
   let interaction;
   try {
-    const outcome = await promptOverseerInBrowser(request, async url => {
+    const outcome = await promptKeeperInBrowser(request, async url => {
       interaction = (async () => {
         await run("open", url);
-        await run("wait", "--text", "Move an overseer designation");
+        await run("wait", "--text", "Move a keeper designation");
         await run("wait", "--text", "Replacing codex:earlier");
         await run("find", "role", "button", "click", "--name", label);
         const response = browserDecision === "approve"
@@ -87,18 +87,18 @@ try {
   const earlier = caller("earlier");
   const restarted = caller("restarted");
   const room = service.joinPath({ context_path: process.env.TRY_ROOM, agent_id: "human:fixture-member" });
-  service.registerOverseer(earlier);
-  service.setRoomOverseer({ room_id: room.room_id, agent_id: "human:fixture-operator", alias: earlier.alias });
-  const pending = service.prepareOverseerTakeover(restarted);
+  service.registerKeeper(earlier);
+  service.setRoomKeeper({ room_id: room.room_id, agent_id: "human:fixture-operator", alias: earlier.alias });
+  const pending = service.prepareKeeperTakeover(restarted);
   const fallback = `Set fixture-manager from the operator shell after registering the new inbox.`;
-  const realPrompt = process.env.ROOMS_TRY_OVERSEER_PROMPT === "1";
-  const observeOnly = realPrompt && process.env.ROOMS_TRY_OVERSEER_OBSERVE === "1";
-  if (realPrompt) delete process.env.TT_DISABLE_OVERSEER_PROMPTS;
+  const realPrompt = process.env.ROOMS_TRY_KEEPER_PROMPT === "1";
+  const observeOnly = realPrompt && process.env.ROOMS_TRY_KEEPER_OBSERVE === "1";
+  if (realPrompt) delete process.env.TT_DISABLE_KEEPER_PROMPTS;
   if (observeOnly) {
     console.log("Observing the browser launch only. The test page has no approval buttons.");
     let opened = false;
     let fetchedByBrowser = false;
-    const outcome = await requestOverseerApproval(pending.request, process.env, {
+    const outcome = await requestKeeperApproval(pending.request, process.env, {
       observeOnly: true,
       timeoutMs: 15_000,
       onOpened: () => { opened = true; console.log("The operating system accepted the browser open request."); },
@@ -110,23 +110,23 @@ try {
     if (!opened || !fetchedByBrowser) {
       throw new Error(typeof outcome === "string" ? `Browser observation incomplete (${outcome}).` : outcome.reason);
     }
-    if (service.getRoomOverseer(room.room_id)?.agent_id !== earlier.agent_id) {
+    if (service.getRoomKeeper(room.room_id)?.agent_id !== earlier.agent_id) {
       throw new Error("The observation changed the designation.");
     }
     console.log("Observation complete. The earlier designation is still in place.");
   } else {
-    const prompt = browserDecision ? runHeadlessBrowser : realPrompt ? requestOverseerApproval : async () => "approved";
-    const result = await fulfillOverseerApproval(pending, fallback, prompt);
-    const expected = result.overseer_approval === "approved" ? restarted.agent_id : earlier.agent_id;
-    if (service.getRoomOverseer(room.room_id)?.agent_id !== expected) throw new Error("Approval did not preserve the expected designation.");
-    if (browserDecision && result.overseer_approval !== (browserDecision === "approve" ? "approved" : "declined")) {
-      console.error(result.overseer_message);
+    const prompt = browserDecision ? runHeadlessBrowser : realPrompt ? requestKeeperApproval : async () => "approved";
+    const result = await fulfillKeeperApproval(pending, fallback, prompt);
+    const expected = result.keeper_approval === "approved" ? restarted.agent_id : earlier.agent_id;
+    if (service.getRoomKeeper(room.room_id)?.agent_id !== expected) throw new Error("Approval did not preserve the expected designation.");
+    if (browserDecision && result.keeper_approval !== (browserDecision === "approve" ? "approved" : "declined")) {
+      console.error(result.keeper_message);
       process.exitCode = 1;
-    } else if (realPrompt && result.overseer_approval !== "approved" && result.overseer_approval !== "declined") {
-      console.error(result.overseer_message);
+    } else if (realPrompt && result.keeper_approval !== "approved" && result.keeper_approval !== "declined") {
+      console.error(result.keeper_message);
       process.exitCode = 1;
     } else {
-      console.log(result.overseer_message);
+      console.log(result.keeper_message);
       if (browserDecision) console.log(`Scratch designation: ${expected}.`);
     }
   }

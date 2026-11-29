@@ -172,32 +172,32 @@ export interface WaitForEventsCommandInput extends WaitForEventsInput {}
 export class TalkingStickCommands {
   constructor(private readonly service = new TalkingStickService()) {}
 
-  registerOverseer(identity: DerivedIdentity, alias: string) {
+  registerKeeper(identity: DerivedIdentity, alias: string) {
     const endpoint = detectVisitorReturnAddress(process.env, identity);
     if (!endpoint) throw new ProtocolError("invalid_input", "This session has no native inbox. Read room brief for updates.");
-    return this.service.registerOverseer({ alias, agent_id: identity.agent_id, endpoint });
+    return this.service.registerKeeper({ alias, agent_id: identity.agent_id, endpoint });
   }
 
-  prepareOverseerDesignation(input: Parameters<TalkingStickService["prepareOverseerDesignation"]>[0]) {
-    return this.service.prepareOverseerDesignation(input);
+  prepareKeeperDesignation(input: Parameters<TalkingStickService["prepareKeeperDesignation"]>[0]) {
+    return this.service.prepareKeeperDesignation(input);
   }
 
-  prepareOverseerTakeover(input: Parameters<TalkingStickService["prepareOverseerTakeover"]>[0]) {
-    return this.service.prepareOverseerTakeover(input);
+  prepareKeeperTakeover(input: Parameters<TalkingStickService["prepareKeeperTakeover"]>[0]) {
+    return this.service.prepareKeeperTakeover(input);
   }
 
-  unregisterOverseer(identity: DerivedIdentity, alias: string) {
-    return this.service.unregisterOverseer({ alias, agent_id: identity.agent_id,
+  unregisterKeeper(identity: DerivedIdentity, alias: string) {
+    return this.service.unregisterKeeper({ alias, agent_id: identity.agent_id,
       harness_session_id: identity.process_metadata.harness_session_id,
       host_id: identity.process_metadata.harness_host_id ?? identity.process_metadata.host_id });
   }
 
-  setRoomOverseer(identity: DerivedIdentity, input: { room_id: string; alias: string | null }) {
-    return this.service.setRoomOverseer({ ...input, agent_id: identity.agent_id });
+  setRoomKeeper(identity: DerivedIdentity, input: { room_id: string; alias: string | null }) {
+    return this.service.setRoomKeeper({ ...input, agent_id: identity.agent_id });
   }
 
-  getRoomOverseer(roomId: string) {
-    return this.service.getRoomOverseer(roomId);
+  getRoomKeeper(roomId: string) {
+    return this.service.getRoomKeeper(roomId);
   }
 
   listGoals(input: Parameters<TalkingStickService["listGoals"]>[0]) {

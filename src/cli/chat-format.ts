@@ -297,7 +297,7 @@ function formatCurrentChatEvent(event: RoomEvent, context: ChatFormatContext): s
     );
     const payload = event.payload as { recipients?: unknown; sent_to?: unknown; request_id?: unknown; in_reply_to?: unknown } | null;
     const visitor = typeof payload?.request_id === "string" ? `${paint(context, "2", "visitor")} ` : "";
-    const sender = event.payload?.overseer_alias ? paint(context, "2", `overseer ${sanitizeChatText(event.payload.overseer_alias)}`)
+    const sender = event.payload?.keeper_alias ? paint(context, "2", `keeper ${sanitizeChatText(event.payload.keeper_alias)}`)
       : `${visitor}${from ? formatChatAgent(context, from) : "?"}`;
     const listed = Array.isArray(payload?.recipients) ? payload.recipients : payload?.sent_to;
     const recipients = Array.isArray(listed) ? listed.filter((id): id is string => typeof id === "string") : [];
@@ -339,7 +339,7 @@ function formatCurrentChatEvent(event: RoomEvent, context: ChatFormatContext): s
   if (!system) {
     return null;
   }
-  const actor = event.payload?.overseer_alias ? `overseer ${sanitizeChatText(event.payload.overseer_alias)} · ` : "";
+  const actor = event.payload?.keeper_alias ? `keeper ${sanitizeChatText(event.payload.keeper_alias)} · ` : "";
   return paint(context, "2", `· ${actor}${system}  ${time}`);
 }
 
@@ -372,8 +372,8 @@ function describeSystemEvent(
     }
     case "close":
       return "room closed";
-    case "overseer_changed":
-      return sanitizeChatText(event.payload?.body ?? "Overseer changed");
+    case "keeper_changed":
+      return sanitizeChatText(event.payload?.body ?? "Keeper changed");
     case "room_closing":
       return sanitizeChatText(event.payload?.body ?? "Room is closing");
     case "room_parked":
@@ -519,7 +519,7 @@ export interface ChatStatusInput {
   lost_members?: readonly LostMember[];
   busy_members?: ReadonlyMap<AgentId, BusyMemberInfo>;
   lifecycle?: string | null;
-  overseer?: string | null;
+  keeper?: string | null;
 }
 
 // One dim line of room state for the operator: each agent
@@ -544,7 +544,7 @@ export function formatChatStatus(
 
   const budget = Math.max(0, input.columns - 1);
   if (input.lifecycle) {
-    const label = [input.lifecycle, input.overseer].filter(Boolean).join(" · ").slice(0, budget);
+    const label = [input.lifecycle, input.keeper].filter(Boolean).join(" · ").slice(0, budget);
     return paint(context, "2", label);
   }
   const safeContext = {
@@ -562,7 +562,7 @@ export function formatChatStatus(
       return { agent_id: lost.agent_id, plain: `${safeContext.name_of(lost.agent_id)} ${state}`,
         painted: paint(context, "2", `${safeContext.name_of(lost.agent_id)} ${state}`) };
     })];
-  const badge = input.overseer?.slice(0, budget) ?? "";
+  const badge = input.keeper?.slice(0, budget) ?? "";
   let width = badge.length;
   let result = paint(context, "2", badge);
   for (const [index, segment] of segments.entries()) {

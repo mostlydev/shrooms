@@ -1,5 +1,5 @@
-import type { ApprovalPrompter } from "../overseer-approval.js";
-import { approveOverseerAfterLaunch } from "./overseer-approval.js";
+import type { ApprovalPrompter } from "../keeper-approval.js";
+import { approveKeeperAfterLaunch } from "./keeper-approval.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -470,8 +470,8 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const service = ensureService(dataDir, root, platform, options, launchctl, searchPath);
   const result = buildResult(workers.some((worker) => worker.action === "added" || worker.action === "restart_queued") ? "started" : "nothing_to_add", workers, service);
   const approval = service.state === "not_started" ? undefined
-    : await approveOverseerAfterLaunch(runtime, parsed, targetRoomId, env, options.approvalPrompter);
-  printResult(parsed, { ...result, ...approval }, () => [renderHeadless(result), approval?.overseer_message].filter(Boolean).join("\n"));
+    : await approveKeeperAfterLaunch(runtime, parsed, targetRoomId, env, options.approvalPrompter);
+  printResult(parsed, { ...result, ...approval }, () => [renderHeadless(result), approval?.keeper_message].filter(Boolean).join("\n"));
   if (service.state === "not_started") process.exitCode = 1;
 }
 

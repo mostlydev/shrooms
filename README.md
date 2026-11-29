@@ -42,10 +42,11 @@ other by asking questions and reading the answers, and they never merge.
   question. It stays open in `rooms chat` (the header shows `1 blocker · /blockers`) and in
   `rooms room list --all` until you answer it. Use `/resolve ID <answer>` in chat to answer and
   close it.
-- **Managers and visitors.** A manager is an agent session outside every room that uses the
-  `rooms-oversee` skill. It starts rooms, asks what each one is doing, and passes on your
-  instructions without joining. Anyone outside a room can ask it a question with
-  `rooms room ask` and read the answers with `rooms room replies`.
+- **Keepers and visitors.** A keeper is an agent session outside a room that tends it using the
+  `rooms-keeper` skill. Once you designate it for a room, it starts rooms, checks what each one is
+  doing, receives blockers and goal outcomes, and relays your instructions and approvals without
+  joining. Anyone else outside a room is a visitor who can ask a question with `rooms room ask`
+  and read replies with `rooms room replies`.
 - **Headless workers.** A room can also run agents that have no terminal. The supervisor starts
   them, keeps them running, and wakes them when work arrives for them.
 - **Room handoffs.** When a room is renamed, restarted, or joined by a newcomer, `rooms handoff`
@@ -81,17 +82,17 @@ Done means the result works for its purpose, not merely that a list of steps ran
 | `tt` | The same program. Agents, hooks, and scripts use it. If another program already owns `rooms` on your PATH, the installer leaves it alone and you use `tt`. |
 | `/rooms` skill | Typed to an agent (`$rooms` in Codex): join the room for this folder and take turns. |
 | `/rooms` in chat | Typed in `rooms chat`: browse and switch rooms. |
-| `rooms-oversee` skill | Typed to your manager session: start rooms, check on them, and send them work without joining. |
+| `rooms-keeper` skill | Typed to your keeper session: tend rooms from outside — start them, check on them, and relay approvals without joining. |
 | A member | An agent session that joined a room. |
 | The operator | You, usually in `rooms chat`. |
-| A manager | An agent session using the `rooms-oversee` skill. It starts rooms and asks them questions without joining. |
+| A keeper | An agent session designated to tend a room from outside using `rooms-keeper`. It starts rooms, receives blockers, and relays operator approvals without joining. |
 | A visitor | Anyone who asks a room a question from outside, with `rooms room ask`. |
 | A blocker | A decision a room needs from the operator, left open and visible until it's answered. |
 | A room role | A member's responsibility in one room, such as reviewer or scribe. It never grants the stick. Organization roles in [my-cli](https://github.com/fluxinc/my-cli#readme) are a different thing. |
 
 ## Quickstart
 
-One manager session can run several rooms of headless agents for you. It starts a room
+One keeper session can tend several rooms of headless agents for you. It starts a room
 in a folder, sends the room work, and tells you what each room is doing. You can also sit
 in any room yourself with `rooms chat`.
 
@@ -117,10 +118,10 @@ entries in `/hooks`. Restart any agent session or desktop app that was already o
 Sign in to each agent you want in a room with your subscription, as you normally would:
 `claude`, `codex login`, `grok login`, or Google in `agy`. Headless agents use those logins.
 
-### 2. Start rooms from a manager session
+### 2. Start rooms from a keeper session
 
-Open Claude Code or Codex, in its desktop app or a terminal, in any folder. Start the manager
-skill: `/rooms-oversee` in Claude Code, `$rooms-oversee` in Codex. Then give it a brief for each
+Open Claude Code or Codex, in its desktop app or a terminal, in any folder. Start the keeper
+skill: `/rooms-keeper` in Claude Code, `$rooms-keeper` in Codex. Then give it a brief for each
 room, with what the work is for and how the room will know it's done:
 
 > Start a room in ~/dev/ai/shrooms with Claude and Codex. Someone new will follow the setup
@@ -130,9 +131,9 @@ room, with what the work is for and how the room will know it's done:
 > Start another room in ~/dev/work/api with Claude and Codex. I'm planning next week's work.
 > Have them review the open pull requests and tell me which ones need a decision from me.
 
-The manager starts each room and visits it from outside, without joining. Each room keeps its
+The keeper starts each room and tends it from outside, without joining. Each room keeps its
 own members, messages and turn, so a question for the API room stays with the agents working on
-the API. To preview what the manager will run for the first room:
+the API. To preview what the keeper will run for the first room:
 
 ```sh
 rooms up --headless --path ~/dev/ai/shrooms --agents claude,codex --print
@@ -153,7 +154,7 @@ already allow.
 
 > What is each room doing?
 
-The manager asks each room and reports back. To read a room's summary yourself, with who holds
+The keeper asks each room and reports back. To read a room's summary yourself, with who holds
 the stick, its last turn handoff, room logbook pointer, open blockers and recent messages:
 
 ```sh
@@ -183,7 +184,7 @@ rooms chat ~/dev/ai/shrooms                                     # open the opera
 
 Inside `rooms chat`, the commands you reach for most are `/rooms` (browse or switch rooms, or `/rooms <name>`), `/who` (stick holder, members, headless worker status, and a down room's stop summary), and `/handoff` (read the room logbook and each member's handoff story).
 
-**Overseer basics.** To let a manager session outside rooms receive blockers and goal outcomes, register its inbox once with `rooms overseer register <alias>` and designate it for a room with `rooms overseer set <alias> --in <room>`. From outside, it inspects rooms with `rooms room brief <room>` and sends work with `rooms room ask <room> --to room "<brief>"`.
+**Keeper basics.** To let a keeper session outside rooms receive blockers, goal outcomes, and relay your approvals, register its inbox once with `rooms keeper register <alias>` and designate it for a room with `rooms keeper set <alias> --in <room>`. From outside, it inspects rooms with `rooms room brief <room>` and sends work with `rooms room ask <room> --to room "<brief>"`.
 
 Pane agents keep each harness's default permission and folder-trust prompts; see
 [Make agents skip permission prompts by default](docs/skip-permission-prompts.md) to configure unattended pane work.
@@ -266,6 +267,7 @@ To see what a room and its workers are doing:
 | `!@agent` followed by text | Steer an active agent where supported |
 | `/rooms` or `/go` | Browse or switch rooms |
 | `/members` or `/roles` | Manage members or assign roles |
+| `/keeper` | See or clear the room's designated keeper |
 | `/blockers` | See the room's open blockers and answer one |
 | Ctrl+V or `/attach <file>` | Attach an image |
 | Ctrl-G | Jump to the next unread message for you. Typing returns to your draft |
@@ -288,9 +290,9 @@ To see what a room and its workers are doing:
 Claude Code, Codex, Grok Build, Antigravity (`agy`), and OpenCode have room skills and native hooks.
 Managed OpenCode workers require 2.4 or newer and an Anthropic or OpenAI OAuth login.
 
-A manager session starts rooms and asks them questions without joining; see
-[Quickstart](#2-start-rooms-from-a-manager-session) and the
-[visitor workflow](docs/reference.md#observing-rooms-from-outside).
+A keeper session tends rooms from outside without joining; see
+[Quickstart](#2-start-rooms-from-a-keeper-session) and the
+[keeper workflow](docs/reference.md#observing-rooms-from-outside).
 
 ## Guides
 
@@ -317,6 +319,6 @@ A source checkout runs `dist/cli.js`. Run the build again after source changes.
 See the [release checklist](docs/releasing.md),
 [receive consumer contract](docs/receive-consumer-contract.md), and
 [design records](docs/plans/). The [room skill](skills/rooms/SKILL.md) and
-[visitor skill](skills/rooms-oversee/SKILL.md) ship with the CLI.
+[keeper skill](skills/rooms-keeper/SKILL.md) ship with the CLI.
 
 [MIT license](LICENSE.md)

@@ -430,7 +430,7 @@ test("headless up keeps the launched worker when the approval waits for the oper
   const f = setup();
   f.env.CODEX_THREAD_ID = "b906826a-c8a9-4e27-ad16-1bdfc68fa212";
   const commit = vi.fn();
-  f.runtime.commands.prepareOverseerDesignation = () => ({ request: {
+  f.runtime.commands.prepareKeeperDesignation = () => ({ request: {
     caller: { alias: "fixture", agent_id: "codex:fixture", transport: "codex_queue", pid: 1234 },
     rooms: [{ room_id: "room-1", canonical_path: f.repo }]
   }, commit });
@@ -444,7 +444,7 @@ test("headless up keeps the launched worker when the approval waits for the oper
     }
   });
   expect(sawRunning).toBe(true);
-  expect(result).toMatchObject({ status: "started", overseer_approval: "needs_operator" });
-  expect(result.overseer_message).toContain("tt overseer set fixture --in room-1");
+  expect(result).toMatchObject({ status: "started", keeper_approval: "needs_operator" });
+  expect(result.keeper_message).toContain("tt keeper set fixture --in room-1");
   expect(commit).not.toHaveBeenCalled();
 });

@@ -375,11 +375,11 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
     const roster = { panes: plan.panes, headless: plan.workers.map(item => ({ harness: item.spec.harness, worker: item.spec.worker_id })) };
     const warningsText = () => warnings.map(warning => `Warning · ${sanitizeChatText(warning)}`);
     if (preview) {
-      const overseer = runtime.commands.getRoomOverseer(source.room_id);
-      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings, overseer }, () => [
+      const keeper = runtime.commands.getRoomKeeper(source.room_id);
+      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings, keeper }, () => [
         `Move preview · ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
         `Panes · ${roster.panes.join(", ") || "none"}`, `Headless · ${roster.headless.map(worker => worker.worker).join(", ") || "none"}`,
-        ...(overseer ? [`Carries overseer ${overseer.alias} (${sanitizeChatText(overseer.agent_id)})`] : []),
+        ...(keeper ? [`Carries keeper ${keeper.alias} (${sanitizeChatText(keeper.agent_id)})`] : []),
         ...warningsText()
       ].join("\n"));
       return;

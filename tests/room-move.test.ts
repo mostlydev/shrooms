@@ -60,11 +60,11 @@ test("moves a room, exposes the pinned logbook in chat, and records the transiti
   }
   expect(service.getRoomEvents({ room_id: room.room_id, include_all: true })
     .filter(event => event.event_type === "room_handoff_saved")).toHaveLength(1);
-  service.registerOverseer({ alias: "fixture-overseer", agent_id: "codex:fixture-overseer", endpoint: {
-    transport: "codex_queue", address: "fixture-overseer", secret: null, harness_session_id: "harness:fixture-overseer",
+  service.registerKeeper({ alias: "fixture-keeper", agent_id: "codex:fixture-keeper", endpoint: {
+    transport: "codex_queue", address: "fixture-keeper", secret: null, harness_session_id: "harness:fixture-keeper",
     host_id: os.hostname(), pid: process.pid, process_started_at: getCurrentProcessStartedAt()
   } });
-  service.setRoomOverseer({ room_id: room.room_id, agent_id: "human:operator", alias: "fixture-overseer" });
+  service.setRoomKeeper({ room_id: room.room_id, agent_id: "human:operator", alias: "fixture-keeper" });
   const preview = cli("move", destination, "--print");
   expect(preview.status, preview.stderr).toBe(0);
   expect(JSON.parse(preview.stdout)).toMatchObject({ status: "preview", source, destination });
@@ -82,8 +82,8 @@ test("moves a room, exposes the pinned logbook in chat, and records the transiti
   expect(joined.room_id).toBe(result.room_id);
   expect(joined.room_handoff).toMatchObject({ snapshot_id: logbook.snapshot_id, inherited: true });
   expect(service.showRoomHandoff(result.room_id)?.snapshot_id).toBe(logbook.snapshot_id);
-  expect(service.getRoomOverseer(result.room_id)?.alias).toBe("fixture-overseer");
-  expect(service.getRoomOverseer(room.room_id)?.alias).toBe("fixture-overseer");
+  expect(service.getRoomKeeper(result.room_id)?.alias).toBe("fixture-keeper");
+  expect(service.getRoomKeeper(room.room_id)?.alias).toBe("fixture-keeper");
 
   const input = new PassThrough();
   const output = new PassThrough();
@@ -234,7 +234,7 @@ test.skipIf(process.platform === "win32").each([false, true])(
   expect(store.worker(destinationWorker)?.desired_version).toBe(queued.desired_version);
 }, 20_000);
 
-test("native designated-overseer identity reaches down, down --cancel, up and move", () => {
+test("native designated-keeper identity reaches down, down --cancel, up and move", () => {
   const { source, destination, room, service, env } = setup();
   const thread = "a25fa278-2d10-49d0-81ca-36bd63e30000";
   const callerEnv: NodeJS.ProcessEnv = { ...env, CODEX_THREAD_ID: thread };
@@ -246,19 +246,19 @@ test("native designated-overseer identity reaches down, down --cancel, up and mo
   expect(who.status, who.stderr).toBe(0);
   const { agent_id, process_metadata } = JSON.parse(who.stdout);
   expect(process_metadata.harness_session_id).toBe(`harness:${thread}`);
-  service.registerOverseer({ alias: "fixture-manager", agent_id, endpoint: {
+  service.registerKeeper({ alias: "fixture-manager", agent_id, endpoint: {
     transport: "codex_queue", address: thread, secret: null,
     harness_session_id: process_metadata.harness_session_id, host_id: process_metadata.harness_host_id,
     pid: process_metadata.harness_pid, process_started_at: process_metadata.harness_process_started_at
   } });
   const operator = "human:fixture-operator";
-  service.setRoomOverseer({ room_id: room.room_id, agent_id: operator, alias: "fixture-manager" });
+  service.setRoomKeeper({ room_id: room.room_id, agent_id: operator, alias: "fixture-manager" });
 
   for (const args of [["clear"], ["set", "fixture-manager"]]) {
-    const denied = cli("overseer", ...args, "--agent", operator);
+    const denied = cli("keeper", ...args, "--agent", operator);
     expect(denied.stderr).toContain("without an --agent override");
   }
-  expect(service.getRoomOverseer(room.room_id)?.alias).toBe("fixture-manager");
+  expect(service.getRoomKeeper(room.room_id)?.alias).toBe("fixture-manager");
 
   service.startRoomDown({ room_id: room.room_id, agent_id: operator, timeout_ms: 10_000 });
   const cancelled = cli("down", "--cancel");
@@ -275,10 +275,10 @@ test("native designated-overseer identity reaches down, down --cancel, up and mo
 
   const moved = cli("move", destination, "--timeout", "0ms");
   expect(moved.status, moved.stderr).toBe(0);
-  expect(service.getRoomOverseer(JSON.parse(moved.stdout).room_id)?.alias).toBe("fixture-manager");
+  expect(service.getRoomKeeper(JSON.parse(moved.stdout).room_id)?.alias).toBe("fixture-manager");
   const events = service.getRecentRoomEvents({ room_id: room.room_id, limit: 40 });
   for (const type of ["room_down_cancelled", "room_down", "room_reopened", "room_moved"]) {
-    expect(events.find(event => event.event_type === type)?.payload?.overseer_alias).toBe("fixture-manager");
+    expect(events.find(event => event.event_type === type)?.payload?.keeper_alias).toBe("fixture-manager");
   }
 }, 30_000);
 

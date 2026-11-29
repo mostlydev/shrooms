@@ -29,16 +29,24 @@ const bundled = (name: string) => resolveBundledSkillPath({ skillName: name });
 const run = (options: object) => migrateLegacySkillInstalls({ ...options, markOffers: false });
 
 describe("moving skills to their new names", () => {
-  test("the bundle ships redirect stubs under the old names, and the new skills beside them", () => {
-    expect(LEGACY_SKILL_RENAMES).toEqual([["talking-stick", "rooms"], ["talking-stick-rooms", "rooms-oversee"]]);
+  test("the bundle ships redirect stubs under pre-0.39 names, and the new skills beside them", () => {
+    expect(LEGACY_SKILL_RENAMES).toEqual([
+      ["talking-stick", "rooms"],
+      ["talking-stick-rooms", "rooms-keeper"],
+      ["rooms-oversee", "rooms-keeper"]
+    ]);
     for (const [legacy, current] of LEGACY_SKILL_RENAMES) {
+      expect(fs.readFileSync(path.join(bundled(current), "SKILL.md"), "utf8")).toMatch(new RegExp(`^---\nname: ${current}\n`));
+      if (legacy === "rooms-oversee") {
+        expect(fs.existsSync(bundled(legacy))).toBe(false);
+        continue;
+      }
       const stub = fs.readFileSync(path.join(bundled(legacy), "SKILL.md"), "utf8");
       expect(stub).toMatch(new RegExp(`^---\nname: ${legacy}\n`));
       expect(stub).toContain(`../${current}/SKILL.md`);
       expect(stub).toContain("resolve the link first");
       expect(stub).toContain("tt install --all");
       if (legacy === "talking-stick") expect(stub).toContain("Keep one `tt wait --park --json` running");
-      expect(fs.readFileSync(path.join(bundled(current), "SKILL.md"), "utf8")).toMatch(new RegExp(`^---\nname: ${current}\n`));
     }
   });
 
@@ -54,8 +62,30 @@ describe("moving skills to their new names", () => {
     expect(fs.existsSync(claude("talking-stick"))).toBe(false);
     expect(fs.realpathSync(claude("rooms"))).toBe(fs.realpathSync(bundled("rooms")));
     expect(fs.existsSync(shared("talking-stick-rooms"))).toBe(false);
-    expect(fs.realpathSync(shared("rooms-oversee"))).toBe(fs.realpathSync(bundled("rooms-oversee")));
+    expect(fs.realpathSync(shared("rooms-keeper"))).toBe(fs.realpathSync(bundled("rooms-keeper")));
     expect(run(options)).toEqual([]);
+  });
+
+  test("dangling rooms-oversee links and managed copies move cleanly to rooms-keeper while custom copies stay", () => {
+    const { root, options, claude, shared } = home();
+    const agySkills = path.join(root, ".gemini", "config", "skills");
+    fs.mkdirSync(agySkills, { recursive: true });
+    // Dangling links pointing into the repo's old skills/rooms-oversee path.
+    fs.symlinkSync(bundled("rooms-oversee"), claude("rooms-oversee"), "dir");
+    fs.symlinkSync(bundled("rooms-oversee"), path.join(agySkills, "rooms-oversee"), "dir");
+    // A customized copy under shared skills must be left alone.
+    fs.mkdirSync(shared("rooms-oversee"), { recursive: true });
+    fs.writeFileSync(path.join(shared("rooms-oversee"), "SKILL.md"), "---\nname: rooms-oversee\n---\nCustom.\n");
+
+    const results = run(options);
+    expect(results.find((r) => r.legacyPath === claude("rooms-oversee"))?.status).toBe("renamed");
+    expect(results.find((r) => r.legacyPath === path.join(agySkills, "rooms-oversee"))?.status).toBe("renamed");
+    expect(results.find((r) => r.legacyPath === shared("rooms-oversee"))?.status).toBe("kept_customized");
+    expect(fs.lstatSync(claude("rooms-oversee"), { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.lstatSync(path.join(agySkills, "rooms-oversee"), { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.realpathSync(claude("rooms-keeper"))).toBe(fs.realpathSync(bundled("rooms-keeper")));
+    expect(fs.realpathSync(path.join(agySkills, "rooms-keeper"))).toBe(fs.realpathSync(bundled("rooms-keeper")));
+    expect(fs.readFileSync(path.join(shared("rooms-oversee"), "SKILL.md"), "utf8")).toContain("Custom.");
   });
 
   test("an old agy link in ~/.gemini/skills moves to agy's config skills folder", () => {

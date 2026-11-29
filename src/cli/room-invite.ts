@@ -1,5 +1,5 @@
-import type { ApprovalPrompter } from "../overseer-approval.js";
-import { approveOverseerAfterLaunch } from "./overseer-approval.js";
+import type { ApprovalPrompter } from "../keeper-approval.js";
+import { approveKeeperAfterLaunch } from "./keeper-approval.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
@@ -242,9 +242,9 @@ export async function handleInviteCommand(
   const launched = result.mode === "headless"
     ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
   const approval = launched && !preview
-    ? await approveOverseerAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
+    ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
   const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
-  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.overseer_message].filter(Boolean).join("\n"));
+  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
 }
 
 async function inviteHeadless(

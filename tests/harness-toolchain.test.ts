@@ -34,7 +34,7 @@ test.each(supported)("$executable ships both skills, lifecycle hooks, and a resu
   expect(parseHarnessList([harness.executable])).toEqual([harness.install]);
   expect(parseLaunchAgents(harness.executable)).toEqual([harness.worker]);
 
-  for (const skillName of ["rooms", "rooms-oversee"]) {
+  for (const skillName of ["rooms", "rooms-keeper"]) {
     const skillOptions = { ...options, skillName };
     const destination = path.join(homeDir, ...harness.skills, skillName);
     expect(resolvePrimarySkillTargetPath(harness.install, skillOptions)).toBe(destination);

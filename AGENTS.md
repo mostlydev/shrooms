@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`src/` contains the TypeScript implementation for the CLI, storage, service protocol, and install flows. The main entry points are `src/cli.ts` and `src/index.ts`; support modules such as `src/service.ts`, `src/db.ts`, and `src/install.ts` keep coordination, persistence, and harness integration separated. `tests/` mirrors that structure with Vitest suites like `tests/cli.test.ts` and `tests/talking-stick.test.ts`, plus helpers in `tests/fixtures/`. `docs/` holds design notes and release docs, `skills/rooms/` and `skills/rooms-oversee/` ship the portable skills (`skills/talking-stick*/` are redirect stubs kept for older installers), and `dist/` is generated build output and should not be edited by hand.
+`src/` contains the TypeScript implementation for the CLI, storage, service protocol, and install flows. The main entry points are `src/cli.ts` and `src/index.ts`; support modules such as `src/service.ts`, `src/db.ts`, and `src/install.ts` keep coordination, persistence, and harness integration separated. `tests/` mirrors that structure with Vitest suites like `tests/cli.test.ts` and `tests/talking-stick.test.ts`, plus helpers in `tests/fixtures/`. `docs/` holds design notes and release docs, `skills/rooms/` and `skills/rooms-keeper/` ship the portable skills (`skills/talking-stick*/` are redirect stubs kept for older installers), and `dist/` is generated build output and should not be edited by hand.
 
 ## Build, Test, and Development Commands
 

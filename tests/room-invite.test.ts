@@ -226,7 +226,7 @@ describe("room_invites service and join linking (migration 42)", () => {
   });
 });
 
-describe("tt invite headless path (overseer / outside pane host)", () => {
+describe("tt invite headless path (keeper / outside pane host)", () => {
   test("defaults to headless outside Herdr/tmux, says so, adds worker with TT_INVITE_ID, and never joins caller", async () => {
     const t = createTestEnv();
     const result = await t.runInvite(["codex", "--model", "gpt-5.4"]);
@@ -638,7 +638,7 @@ test("pane invite releases its room lock before waiting for local designation ap
   const t = createTestEnv({ withHerdr: true });
   const herdr = new FakeHerdr();
   const commit = vi.fn();
-  t.commands.prepareOverseerDesignation = () => ({ request: {
+  t.commands.prepareKeeperDesignation = () => ({ request: {
     caller: { alias: "fixture", agent_id: "codex:fixture", transport: "codex_queue", pid: 1234 },
     rooms: [{ room_id: t.room.room_id, canonical_path: t.room.canonical_path }]
   }, commit });
@@ -655,8 +655,8 @@ test("pane invite releases its room lock before waiting for local designation ap
   });
   expect(prompt).toHaveBeenCalledOnce();
   expect(observedLaunch).toBe(true);
-  expect(result).toMatchObject({ overseer_approval: "needs_operator" });
+  expect(result).toMatchObject({ keeper_approval: "needs_operator" });
   expect(result.invite).toBeDefined();
-  expect(t.commands.getRoomOverseer(t.room.room_id)).toBeNull();
+  expect(t.commands.getRoomKeeper(t.room.room_id)).toBeNull();
   expect(commit).not.toHaveBeenCalled();
 });

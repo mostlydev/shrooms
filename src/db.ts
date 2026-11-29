@@ -804,6 +804,29 @@ const migrations: Migration[] = [
       status TEXT NOT NULL CHECK (status IN ('requested', 'declined', 'needs_operator', 'approved')),
       PRIMARY KEY (room_id, host_id, harness_session_id)
     );`
+  }, {
+    id: 47,
+    name: "rename_keeper_tables",
+    up: `ALTER TABLE overseer_inboxes RENAME TO keeper_inboxes;
+    ALTER TABLE room_overseers RENAME TO room_keepers;
+    DROP INDEX IF EXISTS overseer_deliveries_pending;
+    ALTER TABLE overseer_deliveries RENAME TO keeper_deliveries;
+    CREATE INDEX keeper_deliveries_pending ON keeper_deliveries (room_id, event_seq) WHERE status = 'pending';
+    ALTER TABLE overseer_automatic_approval_requests RENAME TO keeper_automatic_approval_requests;
+    UPDATE keeper_deliveries
+      SET error = 'keeper_' || substr(error, 10)
+      WHERE error LIKE 'overseer_%';
+    UPDATE room_events
+      SET event_type = 'keeper_changed'
+      WHERE event_type = 'overseer_changed';
+    UPDATE room_events
+      SET payload_json = json_remove(
+        json_set(payload_json, '$.keeper_alias', json_extract(payload_json, '$.overseer_alias')),
+        '$.overseer_alias'
+      )
+      WHERE payload_json IS NOT NULL
+        AND json_valid(payload_json)
+        AND json_type(payload_json, '$.overseer_alias') IS NOT NULL;`
   }
 ];
 

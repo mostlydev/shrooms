@@ -116,7 +116,7 @@ async function startMockClaudeInbox(socketPath: string): Promise<{
   return { received };
 }
 
-describe("overseer return address (#286 S1)", () => {
+describe("keeper return address (#286 S1)", () => {
   test("detectVisitorReturnAddress captures claude_inbox or codex_queue only, never supervisor", () => {
     const claude = detectVisitorReturnAddress(
       {

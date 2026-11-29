@@ -38,7 +38,7 @@ tt up --headless --path ~/dev/ai/shrooms --agents claude,codex
 - When the caller's PATH has no `tt`, as in some desktop app shells, the workers and the user agent
   get `~/.local/bin` (or the running executable's folder) at the front of their PATH.
 
-A manager session with the `rooms-oversee` skill runs this command when you ask it to start a room,
+A manager session with the `rooms-keeper` skill runs this command when you ask it to start a room,
 then reports on the room and sends it work without joining.
 
 ### OpenCode workers

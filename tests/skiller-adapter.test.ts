@@ -127,8 +127,8 @@ describe("skiller adapter", () => {
     expect(calls.some((call) => call.args[0] === "cleanup-duplicates")).toBe(true);
     expect(calls[0].manifest).toContain('targets = ["codex"]');
     expect(calls[0].manifest).toContain('name = "rooms"');
-    expect(calls[0].manifest).toContain('name = "rooms-oversee"');
-    expect(calls[0].manifest).toContain('canonical_id = "mostlydev:rooms-oversee"');
+    expect(calls[0].manifest).toContain('name = "rooms-keeper"');
+    expect(calls[0].manifest).toContain('canonical_id = "mostlydev:rooms-keeper"');
     expect(calls[0].manifest).toContain('source = "');
   });
 

@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
-import type { OverseerApprovalRequest } from "./types.js";
+import type { KeeperApprovalRequest } from "./types.js";
 
 const APPROVAL_TIMEOUT_MS = 90_000;
 const SLOW_BROWSER_OPEN_MS = 10_000;
@@ -11,7 +11,7 @@ const execute = promisify(execFile);
 
 export type ApprovalDecision = "approved" | "declined" | "timed_out" | "unavailable";
 export type ApprovalPromptOutcome = ApprovalDecision | { decision: "unavailable"; reason: string };
-export type ApprovalPrompter = (request: OverseerApprovalRequest) => Promise<ApprovalPromptOutcome>;
+export type ApprovalPrompter = (request: KeeperApprovalRequest) => Promise<ApprovalPromptOutcome>;
 
 interface ApprovalPromptOptions {
   onOpened?: () => void;
@@ -36,11 +36,11 @@ export function approvalErrorReason(error: unknown): string {
     .filter(Boolean).join(" · ") || "No further error detail was provided.";
 }
 
-function requestLabel(request: OverseerApprovalRequest): string {
-  return request.previous ? "Move an overseer designation" : "Designate an overseer";
+function requestLabel(request: KeeperApprovalRequest): string {
+  return request.previous ? "Move a keeper designation" : "Designate a keeper";
 }
 
-function requestDetails(request: OverseerApprovalRequest): string[] {
+function requestDetails(request: KeeperApprovalRequest): string[] {
   const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, " ");
   const { caller, previous, rooms } = request;
   return [
@@ -62,8 +62,8 @@ function tokenMatches(actual: string | null, expected: string): boolean {
 }
 
 /** Bind one form to one in-memory request. Tokens and targets never arrive via CLI flags. */
-export async function promptOverseerInBrowser(
-  request: OverseerApprovalRequest,
+export async function promptKeeperInBrowser(
+  request: KeeperApprovalRequest,
   open: (url: string, signal: AbortSignal) => Promise<void>,
   options: ApprovalPromptOptions = {}
 ): Promise<ApprovalPromptOutcome> {
@@ -162,7 +162,7 @@ export async function promptOverseerInBrowser(
       }
       origin = `http://127.0.0.1:${address.port}`;
       slowOpenTimer = setTimeout(() => {
-        if (!pageFetched) process.stderr.write("[tt overseer] The browser is slow to open. The approval request is still waiting.\n");
+        if (!pageFetched) process.stderr.write("[tt keeper] The browser is slow to open. The approval request is still waiting.\n");
       }, options.slowOpenAfterMs ?? SLOW_BROWSER_OPEN_MS);
       void Promise.resolve().then(() => open(origin + route, opener.signal)).then(() => {
         if (!settled) options.onOpened?.();
@@ -172,13 +172,13 @@ export async function promptOverseerInBrowser(
   });
 }
 
-export async function requestOverseerApproval(
-  request: OverseerApprovalRequest,
+export async function requestKeeperApproval(
+  request: KeeperApprovalRequest,
   env: NodeJS.ProcessEnv = process.env,
   options: ApprovalPromptOptions = {}
 ): Promise<ApprovalPromptOutcome> {
-  if (process.env.TT_DISABLE_OVERSEER_PROMPTS === "1" || env.TT_DISABLE_OVERSEER_PROMPTS === "1") {
-    return unavailable("Browser prompts are disabled by TT_DISABLE_OVERSEER_PROMPTS.");
+  if (process.env.TT_DISABLE_KEEPER_PROMPTS === "1" || env.TT_DISABLE_KEEPER_PROMPTS === "1") {
+    return unavailable("Browser prompts are disabled by TT_DISABLE_KEEPER_PROMPTS.");
   }
   if (env.SSH_CONNECTION || env.SSH_TTY) return unavailable("Browser approval is unavailable over SSH.");
 
@@ -201,12 +201,12 @@ export async function requestOverseerApproval(
   } else {
     return unavailable(`Browser approval is unsupported on ${process.platform}.`);
   }
-  return promptOverseerInBrowser(request, async (url, signal) => {
+  return promptKeeperInBrowser(request, async (url, signal) => {
     await execute(opener, [url], { env, signal });
   }, {
     ...options,
     onOpened: options.onOpened ?? (() => {
-      process.stderr.write(`[tt overseer] Waiting for browser approval for ${request.caller.alias}.\n`);
+      process.stderr.write(`[tt keeper] Waiting for browser approval for ${request.caller.alias}.\n`);
     })
   });
 }
