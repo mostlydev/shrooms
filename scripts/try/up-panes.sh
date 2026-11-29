@@ -18,6 +18,11 @@ if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
   exit 1
 fi
 source "$TRY_CLONE/scripts/try-server-scratch.sh"
+# A pane launch marks the folder trusted in each harness's config. Those are found
+# through HOME and these variables; an agent's shell exports some of them (Grok sets
+# GROK_HOME), which would send the mark to the real config. Clear them so every
+# write lands under the fixture home.
+unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
 
