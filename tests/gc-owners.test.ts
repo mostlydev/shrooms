@@ -8,6 +8,7 @@ import {
   storeAttachment
 } from "../src/attachments.js";
 import { TalkingStickService } from "../src/service.js";
+import { Server } from "../src/server/daemon.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import {
   recordManagedDeparture,
@@ -120,11 +121,14 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     service.addBlocker({ room_id: roomA, agent_id: "claude:a", body: "Question for alpha?" });
     service.addBlocker({ room_id: roomB, agent_id: "claude:b", body: "Question for beta?" });
 
-    // Also plant a pre-existing orphaned keeper_deliveries row for a long-gone inbox_id.
+    // Also plant pre-existing orphaned keeper_deliveries rows for a long-gone inbox_id,
+    // including a stuck `dispatching` row left behind by a crashed dispatcher.
     service.db.prepare(`INSERT INTO keeper_deliveries
       (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status)
-      VALUES (999999, 'tok-orphan', ?, 'gone-inbox', 'codex:gone', 'harness:gone', ?, 'codex_queue', 'failed')`)
-      .run(roomA, HOST);
+      VALUES
+        (999998, 'tok-orphan-failed', ?, 'gone-inbox', 'codex:gone', 'harness:gone', ?, 'codex_queue', 'failed'),
+        (999999, 'tok-orphan-dispatching', ?, 'gone-inbox', 'codex:gone', 'harness:gone', ?, 'codex_queue', 'dispatching')`)
+      .run(roomA, HOST, roomA, HOST);
 
     const inboxTables = tablesWithColumn(service.db, "inbox_id");
     expect(inboxTables).toEqual(expect.arrayContaining([
@@ -376,7 +380,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     expect(countMatching(service.db, "room_handoff_reads", "snapshot_id", s2.snapshot_id)).toBe(0);
   });
 
-  test("attachments: room deletion unlinks unreferenced copies while keeping shared ones, and maintenance respects draft grace", () => {
+  test("attachments: room deletion respects draft grace for same-hash drafts, protects sends, and maintenance sweeps aged unreferenced copies", () => {
     const dir = makeTempDir("tt-gc-attachments-");
     const dataDir = path.join(dir, "data");
     const wsA = path.join(dir, "room-a");
@@ -395,29 +399,96 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     const roomA = service.joinPath({ context_path: wsA, agent_id: "claude:a" }).room_id;
     const roomB = service.joinPath({ context_path: wsB, agent_id: "claude:b" }).room_id;
 
+    // Same-hash draft case: send X in A, stage identical bytes as an unsent draft in B,
+    // then delete A. The draft in B must still send cleanly.
+    const sameInA = storeAttachment(PNG_OTHER, { dataDir, name: "same-a.png" });
     const shared = storeAttachment(PNG_1X1, { dataDir, name: "shared.png" });
-    const onlyA = storeAttachment(PNG_OTHER, { dataDir, name: "only-a.png" });
-    service.sendMessage({ room_id: roomA, agent_id: "claude:a", body: "both", attachments: [shared, onlyA] });
-    service.sendMessage({ room_id: roomB, agent_id: "claude:b", body: "shared", attachments: [shared] });
+    service.sendMessage({ room_id: roomA, agent_id: "claude:a", body: "with x", attachments: [shared, sameInA] });
+    service.sendMessage({ room_id: roomB, agent_id: "claude:b", body: "shared only", attachments: [shared] });
+    const draftInB = storeAttachment(PNG_OTHER, { dataDir, name: "same-b.png" });
+    fs.utimesSync(draftInB.path, now, now);
 
-    // Deleting roomA removes onlyA immediately but keeps shared because roomB still references it.
     expect(service.leaveRoom({ room_id: roomA, agent_id: "claude:a" }).status).toBe("room_deleted");
-    expect(fs.existsSync(onlyA.path)).toBe(false);
-    expect(fs.existsSync(shared.path)).toBe(true);
+    expect(fs.existsSync(draftInB.path)).toBe(true);
+    expect(() => service.sendMessage({ room_id: roomB, agent_id: "claude:b", body: "draft sent", attachments: [draftInB] })).not.toThrow();
 
-    // An unsent draft image in attachments/ is protected inside the grace window, then swept once aged past it.
-    const draft = storeAttachment(PNG_OTHER, { dataDir, name: "draft.png" });
-    const staleMtime = new Date(now.getTime() - 10_000);
-    fs.utimesSync(draft.path, staleMtime, staleMtime);
+    // Now delete roomB so both shared and sameInA/draftInB become unreferenced,
+    // plus verify an aged (> grace) unreferenced file is swept while freshly staged drafts survive.
+    const freshDraft = storeAttachment(PNG_OTHER, { dataDir, name: "fresh-draft.png" });
+    fs.utimesSync(freshDraft.path, now, now);
+    expect(service.leaveRoom({ room_id: roomB, agent_id: "claude:b" }).status).toBe("room_deleted");
+    // Still inside the draft grace window: nothing unlinked yet.
     service.listRooms();
-    expect(fs.existsSync(draft.path)).toBe(true);
+    expect(fs.existsSync(shared.path)).toBe(true);
+    expect(fs.existsSync(freshDraft.path)).toBe(true);
 
-    // Advance beyond grace window and run maintenance: draft is swept, shared remains.
+    // Advance past the grace window: both unreferenced files are swept under the write lock.
     now = new Date(now.getTime() + DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS + 60_000);
     service.listRooms();
-    expect(fs.existsSync(draft.path)).toBe(false);
-    expect(fs.existsSync(shared.path)).toBe(true);
-    expect(fs.readdirSync(attachmentsDir(dataDir))).toEqual([path.basename(shared.path)]);
+    expect(fs.existsSync(shared.path)).toBe(false);
+    expect(fs.existsSync(freshDraft.path)).toBe(false);
+    expect(fs.readdirSync(attachmentsDir(dataDir))).toEqual([]);
+
+    // Re-sending an aged (> grace) draft file succeeds because sendMessage validates
+    // and refreshes mtime before maintenance runs.
+    const roomC = service.joinPath({ context_path: wsA, agent_id: "claude:c" }).room_id;
+    const agedDraft = storeAttachment(PNG_1X1, { dataDir, name: "aged-draft.png" });
+    const oldTime = new Date(now.getTime() - DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS - 60_000);
+    fs.utimesSync(agedDraft.path, oldTime, oldTime);
+    expect(() => service.sendMessage({ room_id: roomC, agent_id: "claude:c", body: "aged send", attachments: [agedDraft] })).not.toThrow();
+    expect(fs.existsSync(agedDraft.path)).toBe(true);
+  });
+
+  test("managed orphan scans advance across non-deletable live batches without starvation, and daemon ticks drain large server.sqlite backlogs", async () => {
+    const dir = makeTempDir("tt-gc-batches-");
+    const ws = path.join(dir, "repo");
+    fs.mkdirSync(ws);
+    const deadPids = new Set<number>([99901, 99902]);
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      processLivenessChecker: (target) => deadPids.has(target.pid ?? target.harness_pid ?? 0) ? "gone" : "alive"
+    });
+    services.push(service);
+
+    const { room_id } = service.joinPath({ context_path: ws, agent_id: "claude:anchor" });
+    const at = "2026-03-01T12:00:00.000Z";
+    const insertMembership = service.db.prepare(`INSERT INTO managed_room_memberships
+      (host_id, address, token_hash, session_id, pid, process_started_at, room_id, agent_id, departure, departed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'room_removed', ?)`);
+    const insertGuard = service.db.prepare(`INSERT INTO managed_room_guards
+      (host_id, address, token_hash, room_id, agent_id, lease_id, pid, process_started_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+
+    // 52 live departed rows ahead of 1 dead orphan row (batch size is 50).
+    for (let i = 1; i <= 52; i++) {
+      insertMembership.run(HOST, `/tmp/s.sock#live-${i}@1`, `tok-${i}`, `harness:s-${i}`, 20000 + i, "Mon Mar  1 12:00:00 2026", room_id, `claude:live-${i}`, at);
+      insertGuard.run(HOST, `/tmp/s.sock#live-${i}@1`, `tok-${i}`, room_id, `claude:live-${i}`, `old-lease-${i}`, 30000 + i, "Mon Mar  1 12:00:00 2026");
+    }
+    insertMembership.run(HOST, "/tmp/s.sock#dead@1", "tok-dead", "harness:s-dead", 99901, "Mon Mar  1 12:00:00 2026", room_id, "claude:dead", at);
+    insertGuard.run(HOST, "/tmp/s.sock#dead@1", "tok-dead", room_id, "claude:dead", "old-lease-dead", 99902, "Mon Mar  1 12:00:00 2026");
+
+    // Pass 1 scans rows 1..50 (all live); pass 2 advances past them and deletes row 53.
+    service.listRooms();
+    service.listRooms();
+    expect(service.db.prepare("SELECT agent_id FROM managed_room_memberships WHERE agent_id = 'claude:dead'").get()).toBeUndefined();
+    expect(service.db.prepare("SELECT agent_id FROM managed_room_guards WHERE agent_id = 'claude:dead'").get()).toBeUndefined();
+    expect(service.db.prepare("SELECT COUNT(*) AS count FROM managed_room_memberships").get()).toEqual({ count: 52 });
+    expect(service.db.prepare("SELECT COUNT(*) AS count FROM managed_room_guards").get()).toEqual({ count: 52 });
+
+    // Server daemon drains > 50 pre-existing orphan worker rows across startup + ticks.
+    const store = new ServerStore(serverDatabasePath(path.join(dir, "server")));
+    stores.push(store);
+    const insertCrash = store.db.prepare("INSERT INTO crashes (worker_id, at) VALUES ('gone-worker', ?)");
+    store.transaction(() => {
+      for (let i = 0; i < 120; i++) insertCrash.run(at);
+    });
+    const daemon = new Server({ store, adapters: {}, processLiveness: () => "gone" });
+    daemon.reconcileStartup();
+    expect(countMatching(store.db, "crashes", "worker_id", "gone-worker")).toBe(70);
+    await daemon.tick();
+    expect(countMatching(store.db, "crashes", "worker_id", "gone-worker")).toBe(20);
+    await daemon.tick();
+    expect(countMatching(store.db, "crashes", "worker_id", "gone-worker")).toBe(0);
   });
 
   test("orphan cleanup defers cleanly when invoked inside an active SQLite transaction", () => {

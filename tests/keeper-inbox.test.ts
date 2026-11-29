@@ -134,8 +134,10 @@ test.each(["clear", "reassign", "unregister"] as const)(
       if (change === "unregister") f.service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR });
       else f.designate(change === "clear" ? null : "latest");
       await sent;
-      expect(f.service.db.prepare<[], { status: string; error: string }>(
-        "SELECT status, error FROM keeper_deliveries").get()).toEqual({ status: "failed", error: "keeper_changed" });
+      const row = f.service.db.prepare<[], { status: string; error: string }>(
+        "SELECT status, error FROM keeper_deliveries").get();
+      if (change === "unregister") expect(row).toBeUndefined();
+      else expect(row).toEqual({ status: "failed", error: "keeper_changed" });
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
     }

@@ -161,10 +161,28 @@ export interface ManagedProcessProbe {
   process_started_at: string;
 }
 
+interface ManagedScanCursors {
+  membershipRowId: number;
+  guardRowId: number;
+}
+
+const managedScanCursors = new WeakMap<SqliteDatabase, ManagedScanCursors>();
+
+function cursorsFor(db: SqliteDatabase): ManagedScanCursors {
+  let cursors = managedScanCursors.get(db);
+  if (!cursors) {
+    cursors = { membershipRowId: 0, guardRowId: 0 };
+    managedScanCursors.set(db, cursors);
+  }
+  return cursors;
+}
+
 /**
  * Removes departed/missing-room managed memberships and released/missing-room
- * guards once their exact recorded process reads gone. Liveness probes run
- * before taking the write transaction, and each row is re-checked before delete.
+ * guards once their exact recorded process reads gone. Advances a per-connection
+ * rowid cursor across bounded batches so live rows cannot starve later dead
+ * orphans. Liveness probes run before taking the write transaction, and each
+ * row is re-checked before delete.
  */
 export function pruneOrphanedManagedRecords(
   db: SqliteDatabase,
@@ -172,24 +190,29 @@ export function pruneOrphanedManagedRecords(
   writeTransaction: <T>(fn: () => T) => T,
   limit = 50
 ): { memberships: number; guards: number } {
-  const membershipRows = db.prepare<[number], {
-    host_id: string; address: string; token_hash: string; room_id: string; agent_id: string;
+  const cursors = cursorsFor(db);
+  const membershipRows = db.prepare<[number, number], {
+    rowid: number; host_id: string; address: string; token_hash: string; room_id: string; agent_id: string;
     pid: number; process_started_at: string;
-  }>(`SELECT m.host_id, m.address, m.token_hash, m.room_id, m.agent_id, m.pid, m.process_started_at
+  }>(`SELECT m.rowid, m.host_id, m.address, m.token_hash, m.room_id, m.agent_id, m.pid, m.process_started_at
     FROM managed_room_memberships m
     LEFT JOIN path_rooms r ON r.room_id = m.room_id
-    WHERE m.departure IS NOT NULL OR r.room_id IS NULL
-    LIMIT ?`).all(limit);
+    WHERE m.rowid > ? AND (m.departure IS NOT NULL OR r.room_id IS NULL)
+    ORDER BY m.rowid ASC
+    LIMIT ?`).all(cursors.membershipRowId, limit);
+  cursors.membershipRowId = membershipRows.length === limit ? membershipRows[membershipRows.length - 1]!.rowid : 0;
   const deadMemberships = membershipRows.filter((row) =>
     isProcessGone({ host_id: row.host_id, pid: row.pid, process_started_at: row.process_started_at }));
 
-  const guardRows = db.prepare<[number], {
-    host_id: string; pid: number; process_started_at: string; room_id: string; agent_id: string; lease_id: string;
-  }>(`SELECT g.host_id, g.pid, g.process_started_at, g.room_id, g.agent_id, g.lease_id
+  const guardRows = db.prepare<[number, number], {
+    rowid: number; host_id: string; pid: number; process_started_at: string; room_id: string; agent_id: string; lease_id: string;
+  }>(`SELECT g.rowid, g.host_id, g.pid, g.process_started_at, g.room_id, g.agent_id, g.lease_id
     FROM managed_room_guards g
     LEFT JOIN path_rooms r ON r.room_id = g.room_id
-    WHERE r.room_id IS NULL OR r.owner IS NOT g.agent_id OR r.lease_id IS NOT g.lease_id
-    LIMIT ?`).all(limit);
+    WHERE g.rowid > ? AND (r.room_id IS NULL OR r.owner IS NOT g.agent_id OR r.lease_id IS NOT g.lease_id)
+    ORDER BY g.rowid ASC
+    LIMIT ?`).all(cursors.guardRowId, limit);
+  cursors.guardRowId = guardRows.length === limit ? guardRows[guardRows.length - 1]!.rowid : 0;
   const deadGuards = guardRows.filter((row) =>
     isProcessGone({ host_id: row.host_id, pid: row.pid, process_started_at: row.process_started_at }));
 

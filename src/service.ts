@@ -55,8 +55,9 @@ import { describeLossCause } from "./lost-member.js";
 import { pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
 import {
   extractReferencedAttachmentNames,
-  pruneOrphanedAttachments,
-  removeUnreferencedAttachments,
+  reverifyValidatedAttachments,
+  scanAgedAttachments,
+  unlinkAgedUnreferencedAttachments,
   validateAttachments
 } from "./attachments.js";
 import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
@@ -3678,13 +3679,15 @@ export class TalkingStickService {
 
     const now = this.now();
     const timestamp = now.toISOString();
-    this.purgeExpiredIdleRooms(now);
-
     if (input.resolves !== undefined && (!body.trim() || input.to_agent_id || input.to_agent_ids?.length || deliveryHint !== "normal")) {
       throw new ProtocolError("invalid_input", "A resolution needs text and must be sent to the whole room.");
     }
-    const attachments = validateAttachments(input.attachments, this.dataDir);
+    // Validate and refresh attachment mtimes before maintenance so this send's
+    // own aged draft files are protected, then re-check inside the write lock.
+    const attachments = validateAttachments(input.attachments, this.dataDir, now);
+    this.purgeExpiredIdleRooms(now);
     const result = this.writeTransaction(() => {
+      reverifyValidatedAttachments(attachments, this.dataDir, now);
       if (input.resolves === undefined) return this.sendMessageLocked({ ...input, attachments }, body, deliveryHint, timestamp);
       const keeperAlias = this.verifiedKeeperAlias(input.room_id, input);
       const outsideVisitor = !input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(input.room_id, input.agent_id);
@@ -5293,9 +5296,10 @@ export class TalkingStickService {
   }
 
   private deleteKeeperInbox(inbox: KeeperInboxRow, actor: string): void {
-    // Keep any delivery currently mid-dispatch so flushWakes can mark it failed
-    // cleanly; maintenance sweeps it once dispatch completes.
-    this.db.prepare(`DELETE FROM keeper_deliveries WHERE inbox_id = ? AND status != 'dispatching'`).run(inbox.inbox_id);
+    // Delete every delivery row for the unregistered inbox, including any
+    // in-flight `dispatching` row (dispatchKeeperEvent only ever runs UPDATE
+    // and fails closed on missing designation, so it can never resurrect rows).
+    this.db.prepare("DELETE FROM keeper_deliveries WHERE inbox_id = ?").run(inbox.inbox_id);
     this.db.prepare(`DELETE FROM keeper_automatic_approval_requests WHERE host_id = ? AND harness_session_id = ?`)
       .run(inbox.host_id, inbox.harness_session_id);
     this.db.prepare(`DELETE FROM set_keeper_automatic_requests WHERE host_id = ? AND harness_session_id = ?`)
@@ -9404,14 +9408,10 @@ export class TalkingStickService {
     recordManagedDeparture(this.db, roomId, agentId, departure, at);
   }
 
-  private referencedAttachmentNames(roomId?: string): Set<string> {
-    const rows = roomId
-      ? this.db.prepare<[string], { payload_json: string }>(
-          `SELECT payload_json FROM room_events WHERE room_id = ? AND payload_json LIKE '%"attachments"%'`
-        ).all(roomId)
-      : this.db.prepare<[], { payload_json: string }>(
-          `SELECT payload_json FROM room_events WHERE payload_json LIKE '%"attachments"%'`
-        ).all();
+  private referencedAttachmentNames(): Set<string> {
+    const rows = this.db.prepare<[], { payload_json: string }>(
+      `SELECT payload_json FROM room_events WHERE payload_json LIKE '%"attachments"%'`
+    ).all();
     return extractReferencedAttachmentNames(rows.map((row) => row.payload_json));
   }
 
@@ -9443,8 +9443,7 @@ export class TalkingStickService {
     return this.db.prepare(`
       DELETE FROM keeper_deliveries WHERE event_seq IN (
         SELECT event_seq FROM keeper_deliveries
-        WHERE status != 'dispatching'
-          AND inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
+        WHERE inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
         ORDER BY event_seq ASC
         LIMIT ?
       )
@@ -9456,10 +9455,19 @@ export class TalkingStickService {
     // write transaction; defer orphan sweeps to the next top-level pass.
     if (this.db.inTransaction) return;
     const batch = 50;
+    const agedAttachments = scanAgedAttachments(this.dataDir, { nowMs: now.getTime() });
     this.writeTransaction(() => {
       new RoomHandoffStore(this.db).pruneRetiredSnapshots(batch);
       this.pruneOrphanedKeeperDeliveries(batch);
       this.pruneOrphanedRemovedSetGoals(batch);
+      if (agedAttachments.length > 0) {
+        // Check references, mtime grace, and unlink under the write lock so
+        // concurrent message sends cannot race between validation and commit.
+        unlinkAgedUnreferencedAttachments(this.dataDir, agedAttachments, this.referencedAttachmentNames(), {
+          nowMs: now.getTime(),
+          limit: batch
+        });
+      }
     });
     pruneOrphanedManagedRecords(
       this.db,
@@ -9474,14 +9482,9 @@ export class TalkingStickService {
       (fn) => this.writeTransaction(fn),
       batch
     );
-    pruneOrphanedAttachments(this.dataDir, () => this.referencedAttachmentNames(), {
-      nowMs: now.getTime(),
-      limit: batch
-    });
   }
 
   private deleteRoom(roomId: string): void {
-    const roomAttachments = this.referencedAttachmentNames(roomId);
     this.markManagedDeparture(roomId, null, "room_removed", this.now().toISOString());
     this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM visitor_replies WHERE request_id IN (SELECT request_id FROM visitor_requests WHERE room_id = ?)").run(roomId);
@@ -9496,9 +9499,6 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);
     new RoomHandoffStore(this.db).pruneRetiredForRoom(roomId);
     this.pruneOrphanedRemovedSetGoals();
-    if (roomAttachments.size > 0) {
-      removeUnreferencedAttachments(this.dataDir, roomAttachments, this.referencedAttachmentNames());
-    }
   }
 
   private expiresAt(now: Date, ttlMs: number): string {

@@ -208,6 +208,7 @@ export class Server {
   /** Each worker is reconciled independently and boundedly: one hung handshake freezes no other. */
   async tick(): Promise<number | null> {
     if (!this.reconciled) throw new ServerError("Reconcile recorded generations before the first tick.");
+    this.store.pruneOrphanedWorkerRecords();
     this.refreshPriorGenerations("prior_generation_gone");
     this.refreshFolderHolds();
     this.scheduleStarts();

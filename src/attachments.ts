@@ -107,12 +107,13 @@ export function attachFile(file: string, options: { dataDir: string }): MessageA
  * must name an intact stored object (see isStoredObject), so a message never
  * points an agent at a missing, altered, or arbitrary file.
  */
-export function validateAttachments(value: unknown, dataDir: string): MessageAttachment[] {
+export function validateAttachments(value: unknown, dataDir: string, now?: Date): MessageAttachment[] {
   if (value === undefined || value === null) return [];
   const invalid = (message: string) => new ProtocolError("invalid_attachment", message);
   if (!Array.isArray(value)) throw invalid("attachments must be an array.");
   if (value.length > MAX_ATTACHMENTS) throw invalid(`At most ${MAX_ATTACHMENTS} attachments per message.`);
   const dir = attachmentsDir(dataDir);
+  const stamp = now ?? new Date();
   return value.map((entry) => {
     const item = (entry ?? {}) as Record<string, unknown>;
     const { path: file, mime, bytes, sha256, name } = item;
@@ -128,9 +129,35 @@ export function validateAttachments(value: unknown, dataDir: string): MessageAtt
     if (!isStoredObject(file, dir, { mime: mime as string, bytes, sha256 })) {
       throw invalid(`The stored image ${path.basename(file)} is missing or does not match its description; attach it again.`);
     }
+    try { fs.utimesSync(file, stamp, stamp); } catch { /* best effort */ }
     const label = typeof name === "string" ? name.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 120) : "";
     return { path: file, mime: mime as string, bytes, sha256, ...(label ? { name: label } : {}) };
   });
+}
+
+/**
+ * Re-checks validated attachments inside the message write transaction so
+ * concurrent attachment GC cannot unlink a file between validation and commit.
+ */
+export function reverifyValidatedAttachments(attachments: readonly MessageAttachment[], dataDir: string, now?: Date): void {
+  if (!attachments.length) return;
+  const dir = attachmentsDir(dataDir);
+  const stamp = now ?? new Date();
+  for (const attachment of attachments) {
+    const file = attachment.path;
+    let ok = false;
+    try {
+      const stat = fs.lstatSync(file);
+      ok = stat.isFile() && stat.size === attachment.bytes && fs.realpathSync(path.dirname(file)) === fs.realpathSync(dir);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      throw new ProtocolError("invalid_attachment",
+        `The stored image ${path.basename(file)} is missing or does not match its description; attach it again.`);
+    }
+    try { fs.utimesSync(file, stamp, stamp); } catch { /* best effort */ }
+  }
 }
 
 /** The attachments of a message payload, ignoring anything malformed. */
@@ -163,43 +190,10 @@ export function extractReferencedAttachmentNames(payloadJsons: Iterable<string>)
   return names;
 }
 
-function unlinkStoredAttachment(dir: string, filename: string): boolean {
-  if (!STORED_ATTACHMENT_FILE.test(filename)) return false;
-  const full = path.join(dir, filename);
-  try {
-    const stat = fs.lstatSync(full);
-    if (!stat.isFile()) return false;
-    fs.unlinkSync(full);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Immediately removes specific attachment files that are no longer referenced by any room event. */
-export function removeUnreferencedAttachments(
+/** Fast lock-free scan for stored attachments older than `minAgeMs`. */
+export function scanAgedAttachments(
   dataDir: string,
-  candidateNames: Iterable<string>,
-  referencedNames: ReadonlySet<string>
-): string[] {
-  const dir = attachmentsDir(dataDir);
-  const removed: string[] = [];
-  for (const name of new Set(candidateNames)) {
-    if (referencedNames.has(name)) continue;
-    if (unlinkStoredAttachment(dir, name)) removed.push(name);
-  }
-  return removed;
-}
-
-/**
- * Sweeps unreferenced attachment files older than `minAgeMs` in small batches so
- * freshly staged draft images are preserved until sent or abandoned. Calls
- * `getReferencedNames` lazily only when at least one aged candidate file exists.
- */
-export function pruneOrphanedAttachments(
-  dataDir: string,
-  getReferencedNames: ReadonlySet<string> | (() => ReadonlySet<string>),
-  options: { nowMs?: number; minAgeMs?: number; limit?: number } = {}
+  options: { nowMs?: number; minAgeMs?: number } = {}
 ): string[] {
   const dir = attachmentsDir(dataDir);
   let entries: string[];
@@ -210,7 +204,6 @@ export function pruneOrphanedAttachments(
   }
   const nowMs = options.nowMs ?? Date.now();
   const minAgeMs = options.minAgeMs ?? DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS;
-  const limit = options.limit ?? 50;
   const aged: string[] = [];
   for (const name of entries) {
     if (!STORED_ATTACHMENT_FILE.test(name)) continue;
@@ -224,13 +217,38 @@ export function pruneOrphanedAttachments(
       // Best effort: concurrent removal or unreadable entry.
     }
   }
-  if (!aged.length) return [];
-  const referencedNames = typeof getReferencedNames === "function" ? getReferencedNames() : getReferencedNames;
+  return aged;
+}
+
+/**
+ * Unlinks candidate attachment files that remain unreferenced and older than
+ * `minAgeMs`. Callers hold the SQLite write lock so reference checks, mtime
+ * checks, and unlinks serialize with message attachment validation and commit.
+ */
+export function unlinkAgedUnreferencedAttachments(
+  dataDir: string,
+  candidates: Iterable<string>,
+  referencedNames: ReadonlySet<string>,
+  options: { nowMs?: number; minAgeMs?: number; limit?: number } = {}
+): string[] {
+  const dir = attachmentsDir(dataDir);
+  const nowMs = options.nowMs ?? Date.now();
+  const minAgeMs = options.minAgeMs ?? DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS;
+  const limit = options.limit ?? 50;
   const removed: string[] = [];
-  for (const name of aged) {
+  for (const name of candidates) {
     if (removed.length >= limit) break;
-    if (referencedNames.has(name)) continue;
-    if (unlinkStoredAttachment(dir, name)) removed.push(name);
+    if (!STORED_ATTACHMENT_FILE.test(name) || referencedNames.has(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(full);
+      if (!stat.isFile()) continue;
+      if (nowMs - stat.mtimeMs < minAgeMs) continue;
+      fs.unlinkSync(full);
+      removed.push(name);
+    } catch {
+      // Best effort: concurrent removal or unreadable entry.
+    }
   }
   return removed;
 }
