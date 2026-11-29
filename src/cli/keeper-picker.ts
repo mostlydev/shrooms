@@ -142,8 +142,9 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
     if (!selected) return [row];
     return [row,
       ...(cut ? wrapPlain(keeper.alias, Math.max(1, width - 4)).map((line) => muted(`    ${line}`)) : []),
-      muted(`    ${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`),
-      muted(`    ${keeps(keeper)}`)];
+      // Details wrap when the terminal is narrow; nothing about the selected inbox is cut off.
+      ...[`${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`, keeps(keeper)]
+        .flatMap((detail) => wrapPlain(detail, Math.max(1, width - 4))).map((line) => muted(`    ${line}`))];
   };
   const body: string[] = [];
   let selectedStart = 0;

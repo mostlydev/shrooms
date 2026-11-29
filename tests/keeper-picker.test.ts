@@ -127,6 +127,16 @@ describe("keeper picker", () => {
     expect(asking.at(-1)).toBe("y unregisters · other key keeps");
   });
 
+  test("at 40 columns the selected inbox's details wrap and none of them is cut off", () => {
+    const picker = createKeeperPicker([keeper("alpha", { agent_id: "claude:b8cae4d2", transport: "claude_inbox",
+      rooms: [{ room_id: "r1", path: "/w/api", name: "api" }, { room_id: "r2", path: "/w/storefront", name: "storefront" },
+        { room_id: "r3", path: "/w/billing", name: "billing-service" }], sets: ["flux"] })], "alpha");
+    const lines = renderKeeperPicker(picker, 14, 40, plain);
+    for (const line of lines) expect(textWidth(line)).toBeLessThanOrEqual(40);
+    const details = lines.slice(2, -1).map((line) => line.trim()).join(" ");
+    expect(details).toBe("claude:b8cae4d2 · claude_inbox · no ack yet keeps api, storefront, billing-service · set flux");
+  });
+
   test("a short panel keeps the selected row in view", () => {
     const picker = createKeeperPicker(keepers(), null);
     keeperPickerKey(picker, "up");
