@@ -1536,7 +1536,7 @@ and each database's size and reusable space. The preview opens the source
 databases read-only and runs the sweeps on temporary SQLite snapshots, including
 committed WAL contents. `--json` includes the per-table counts.
 
-`rooms gc` applies the cleanup for the current profile, including removing
+From an operator shell, `rooms gc` applies the cleanup for the current profile, including removing
 legacy migration backups such as `rooms.before-keeper-server.sqlite`,
 `talking-stick.db`, timestamped legacy server directories, and `backups/`.
 Routine maintenance leaves these backups alone. Review the paths with
@@ -1544,8 +1544,8 @@ Routine maintenance leaves these backups alone. Review the paths with
 databases after cleanup. Vacuum requires extra disk space and SQLite may wait
 for other writers.
 
-In chat, `/gc` previews the profile, `/gc apply` applies the cleanup, and
-`/gc vacuum` applies and compacts. The report covers the whole profile, including
+In chat, `/gc` previews the profile. In a console launched from the operator
+shell, `/gc apply` applies the cleanup and `/gc vacuum` applies and compacts. The report covers the whole profile, including
 rooms other than the current room.
 
 ## Storage

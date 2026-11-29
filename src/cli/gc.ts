@@ -1,7 +1,7 @@
 import { formatBytes } from "../attachments.js";
 import { collectProfileGarbage, type ProfileGcReport } from "../profile-gc.js";
 import { sanitizeChatText } from "./chat-format.js";
-import { deriveCliIdentity } from "./identity.js";
+import { runningInsideHarness } from "../identity.js";
 import { printResult } from "./output.js";
 import { hasOption, type ParsedCommand } from "./parser.js";
 
@@ -33,12 +33,11 @@ export function formatProfileGc(result: ProfileGcReport, chat = false): string {
 
 export function handleGcCommand(parsed: ParsedCommand): void {
   if (parsed.positionals.length || [...parsed.options].some(([flag, value]) =>
-    !["dry-run", "vacuum", "json", "text", "agent"].includes(flag) ||
-    (flag === "agent" ? typeof value !== "string" : value !== true))) {
+    !["dry-run", "vacuum", "json", "text"].includes(flag) || value !== true)) {
     throw new Error(`Usage: ${GC_USAGE}`);
   }
   const dryRun = hasOption(parsed, "dry-run");
-  if (!dryRun && !deriveCliIdentity(parsed).agent_id.startsWith("human:")) {
+  if (!dryRun && runningInsideHarness()) {
     throw new Error("Run rooms gc from an operator shell. Use rooms gc --dry-run to preview.");
   }
   const report = collectProfileGarbage({ dryRun, vacuum: hasOption(parsed, "vacuum") });

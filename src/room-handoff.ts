@@ -251,8 +251,9 @@ export class RoomHandoffStore {
         AND NOT EXISTS (SELECT 1 FROM room_down_attempts a WHERE a.snapshot_id = s.snapshot_id)`).all();
     if (!candidates.length) return;
     // A moved declaration can still own the logbook after its original
-    // source path is gone, including after completed move history is pruned.
-    const live = new Set(this.db.prepare<[], { canonical_path: string }>("SELECT canonical_path FROM path_rooms")
+    // source path is gone, including while a saved destination is idle-closed.
+    const live = new Set(this.db.prepare<[], { canonical_path: string }>(`
+      SELECT canonical_path FROM path_rooms UNION SELECT canonical_path FROM room_set_members`)
       .all().map(row => declarationIdentity(row.canonical_path)).filter(Boolean).map(identity =>
         JSON.stringify([identity!.id, identity!.scope])));
     const remove = this.db.prepare("DELETE FROM room_handoff_snapshots WHERE snapshot_id = ?");

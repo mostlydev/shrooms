@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { afterEach, expect, test, vi } from "vitest";
 import { storeAttachment } from "../src/attachments.js";
@@ -111,9 +111,51 @@ test("dry-run CLI bypasses startup writes and does not follow backup symlinks", 
   fs.writeFileSync(path.join(target, "keep"), "backup or unrelated directory");
   fs.symlinkSync(target, path.join(dataDir, "backups"), "junction");
   fs.mkdirSync(path.join(dataDir, "talking-stick.db"));
-  expect(JSON.parse(run("--agent", "human:operator"))).toMatchObject({ dry_run: false, backups: [] });
+  expect(collectProfileGarbage({ dataDir, dryRun: false })).toMatchObject({ dry_run: false, backups: [] });
   expect(fs.readFileSync(path.join(target, "keep"), "utf8")).toBe("backup or unrelated directory");
   expect(fs.existsSync(path.join(dataDir, "talking-stick.db"))).toBe(true);
+});
+
+test("a harness cannot apply GC with or without a spoofed operator id", () => {
+  const { dataDir, root } = fixture();
+  fs.mkdirSync(dataDir);
+  const backup = path.join(dataDir, "talking-stick.db");
+  fs.writeFileSync(backup, "keep");
+  const cli = path.join(process.cwd(), "dist", "cli.js");
+  const run = (...flags: string[]) => spawnSync(process.execPath, [cli, "gc", ...flags, "--text"], {
+    encoding: "utf8", env: { ...process.env, CLAUDECODE: "1" }
+  });
+  expect(run("--agent", "human:operator")).toMatchObject({ status: 1, stderr: expect.stringContaining("Usage: rooms gc") });
+  expect(run()).toMatchObject({ status: 1, stderr: expect.stringContaining("Run rooms gc from an operator shell") });
+  expect(run("--dry-run")).toMatchObject({ status: 0, stdout: expect.stringContaining("Legacy backups: 1 reclaimable") });
+  const chat = spawnSync(process.execPath, [cli, "chat", "--agent", "human:operator"], {
+    cwd: root, encoding: "utf8", input: "/gc apply\n/quit\n", timeout: 5000,
+    env: { ...process.env, CLAUDECODE: "1", TT_NO_AUTO_UPDATE: "1", TALKING_STICK_DISABLE_SKILL_SYNC: "1" }
+  });
+  expect(chat).toMatchObject({ status: 0, stdout: expect.stringContaining("Open chat from an operator shell") });
+  expect(fs.readFileSync(backup, "utf8")).toBe("keep");
+});
+
+test("server dry run counts pages freed by bounded history on the copy", () => {
+  const { dataDir } = fixture();
+  const file = serverDatabasePath(serverRootFor(dataDir).dir);
+  const server = new ServerStore(file);
+  try {
+    const entry = server.db.prepare("INSERT INTO audit (at, actor, action, detail) VALUES (?, 'human:test', 'fixture', ?)");
+    server.transaction(() => {
+      for (let i = 0; i < 6500; i++) entry.run(old.toISOString(), JSON.stringify({ text: "x".repeat(400) }));
+    });
+  } finally {
+    server.close();
+  }
+  const before = fs.readFileSync(file);
+  const preview = collectProfileGarbage({ dataDir, dryRun: true, now });
+  expect(preview.owners.worker.audit).toBe(1500);
+  expect(preview.databases.server!.reusable_bytes).toBeGreaterThan(0);
+  expect(fs.readFileSync(file)).toEqual(before);
+  const actual = collectProfileGarbage({ dataDir, dryRun: false, now });
+  expect(actual.owners.worker).toEqual(preview.owners.worker);
+  expect(actual.databases.server!.reusable_bytes).toBeGreaterThan(0);
 });
 
 test("chat shows preview counts and clears a backup only on explicit apply", async () => {
@@ -181,6 +223,12 @@ test("preview includes committed WAL rows and preserves a moved declaration's ac
     expect(service.showRoomHandoff(destination.room_id)).toMatchObject({ snapshot_id: sourceLogbook.snapshot_id });
     expect(service.db.prepare("SELECT 1 FROM room_handoff_snapshots WHERE snapshot_id = ?").get(orphanLogbook.snapshot_id))
       .toBeUndefined();
+
+    service.saveRoomSet({ name: "moved", members: [{ canonical_path: destination.canonical_path, room_id: destination.room_id }] });
+    expect(service.retireUnoccupiedRoom({ room_id: destination.room_id }).retired).toBe(true);
+    expect(collectProfileGarbage({ dataDir, now, dryRun: false }).owners.room.room_handoff_snapshots).toBeUndefined();
+    expect(service.db.prepare("SELECT 1 FROM room_handoff_snapshots WHERE snapshot_id = ?").get(sourceLogbook.snapshot_id))
+      .toBeDefined();
   } finally {
     service.close();
   }

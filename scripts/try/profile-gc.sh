@@ -22,6 +22,7 @@ tt gc --dry-run
 test -f "$TALKING_STICK_DATA_DIR/backups/old.sqlite"
 
 cat <<'TEXT'
+Open chat from an operator shell, such as a detached tmux with harness markers unset.
 In chat, type /gc. Expect Profile GC preview, four owner counts, and Legacy backups: 1 reclaimable.
 The saved backup path is shown. Type /gc vacuum. Expect Profile GC complete,
 Legacy backups: 1 removed, and rooms.sqlite with a before → after size.

@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- `rooms gc --dry-run` and chat `/gc` show reclaimable profile records by owner and list legacy backups. Explicit cleanup removes stale session records and legacy backups, and can compact the databases.
+
 ### Changed
 
 - Long-lived workers and rooms keep bounded history, by count rather than age. The server keeps each worker's live generations and newest 20 ended ones (with their inputs, requests and enrolments), its newest 5 crashes, and the newest 5,000 audit rows plus every row a decision reads (each worker's latest pane handoff and latest-generation membership stop). Rooms keep each member's newest 20 settled delivery batches, a room's newest 100 answered visitor questions, and the latest claimed invite per harness. Anything still in flight is kept. `tt server status` counts uncertain inputs and denied requests only over retained generations.
@@ -24,8 +28,6 @@ changes will be called out under **Breaking changes**.
 Full notes: [`docs/releases/0.46.0.md`](docs/releases/0.46.0.md).
 
 ### Added
-
-- `rooms gc --dry-run` and chat `/gc` show reclaimable profile records by owner and list legacy backups. Explicit cleanup removes stale session records and legacy backups, and can compact the databases.
 
 - `rooms up --panes` (alias `--pane`, also accepted on `rooms invite`) moves a headless room into Herdr or tmux panes: each worker is stopped and its own session reopened in a pane, one seat per harness throughout. Pane host and launches are checked before anything stops, the exact worker process must be gone before its pane opens, every step is recorded first so a rerun finishes or reports an interrupted move, and a pane that definitely failed to open puts the same worker back. Claude, Codex and OpenCode resume their session; Grok, Antigravity and workers without a session open fresh and say why. `--print` previews it, `tt chat` shows a line per agent, and saved sets are refused.
 - Pane launches mark the room folder trusted for each harness they start, so a new pane no longer stops at the harness's first-time folder trust prompt (#330). `rooms up`, `rooms up --panes`, `rooms invite --pane`, chat `/invite` and the pane relaunch in `rooms move` write one entry for the exact folder to that harness's own config: Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), Grok (`~/.grok/trusted_folders.toml`) and Antigravity (`~/.gemini/antigravity-cli/settings.json`). OpenCode needs none. An explicit "not trusted" setting is left alone, the home folder and the filesystem root are refused, headless launches write nothing, and `--print` shows what would be marked without writing. The launch output names each mark and how to undo it; see `docs/skip-permission-prompts.md`.
