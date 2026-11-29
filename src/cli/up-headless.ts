@@ -4,6 +4,8 @@ import path from "node:path";
 import { resolveDataDir } from "../config.js";
 import { DEFAULT_AGENT_PAIR, readLaunchDefaults, resolveAgentChoice } from "../launch-defaults.js";
 import { acquireLaunchLock } from "../launch-record.js";
+import type { RoomMember } from "../types.js";
+import { isLiveMember } from "../launch-identity.js";
 import { resolveContextPath } from "../path-resolution.js";
 import { resolvePrimarySkillTargetPath } from "../skill-install.js";
 import { resolveOpenCodeV2Executable } from "../supervisor/adapters/opencode-gate.js";
@@ -40,7 +42,7 @@ import { defaultWorkerPermissions, installSupervisorService, RESTRICTED_WORKER_N
 // resolves to, exactly as tt supervisor add workers do.
 
 /** Flags that only mean something for panes; a headless launch refuses them rather than ignoring them. */
-const PANE_ONLY_FLAGS = ["in", "new-tab", "new-workspace", "forget", "save", "choose", "room", "timeout"];
+const PANE_ONLY_FLAGS = ["in", "new-tab", "new-workspace", "save", "choose", "room", "timeout"];
 const PREFIX = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 
 export interface HeadlessUpOptions {
@@ -285,6 +287,9 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   }
   if (platform === "win32") throw new Error("Headless workers run on macOS and Linux; the supervisor has no Windows process control yet.");
   const preview = hasOption(parsed, "print");
+  if (hasOption(parsed, "forget") && !hasOption(parsed, "json")) {
+    process.stderr.write("[tt up] --forget is deprecated; launch records no longer block rooms up.\n");
+  }
   const restricted = hasOption(parsed, "restricted");
   const requestedAgents = getStringOption(parsed, "agents");
   const requested = requestedAgents === undefined ? undefined : parseLaunchAgents(requestedAgents);
@@ -306,6 +311,12 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const prefix = prefixOption ?? headlessPrefix(roomName);
 
   const dataDir = resolveDataDir({ env });
+  const actor = deriveCliIdentity(parsed).agent_id;
+  if (!preview && room?.lifecycle) {
+    const unlock = acquireLaunchLock(dataDir, roomPath);
+    try { runtime.commands.activateRoom(room.room_id, actor); }
+    finally { unlock(); }
+  }
   const state = inspectSupervisorState(dataDir, env);
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error(`Supervisor state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt supervisor migrate.`);
@@ -348,19 +359,26 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       : "None of the saved agents can run headless here. Name agents with --agents.");
   }
 
-  const plan = (existing: readonly SupervisorWorkerStatus[]): HeadlessWorker[] => {
+  const readMembers = (roomId: string | undefined) =>
+    roomId ? runtime.commands.getRoomState({ room_id: roomId, read_only: true }).members : [];
+  const plan = (existing: readonly SupervisorWorkerStatus[], members: RoomMember[], notices: string[]): HeadlessWorker[] => {
     const conflicts: string[] = [];
-    const planned = agents.map((agent): HeadlessWorker => {
+    const planned = agents.flatMap((agent): HeadlessWorker[] => {
+      const live = members.find(member => member.process_liveness !== "gone" && isLiveMember(member, agent));
+      if (live) {
+        notices.push(`${agentLabel(agent)} is already live in this room as ${live.agent_id}.`);
+        return [];
+      }
       const harness = agent;
       const same = existing.find((worker) => worker.harness === harness && realDirectory(worker.cwd) === cwd);
       if (same) {
-        return { agent, worker: same.worker_id, action: same.stop_reason ? "restart" : "exists",
-          unrestricted: same.unrestricted === true, desired: same.desired, hold_reason: same.hold_reason };
+        return [{ agent, worker: same.worker_id, action: same.stop_reason ? "restart" : "exists",
+          unrestricted: same.unrestricted === true, desired: same.desired, hold_reason: same.hold_reason }];
       }
       const name = `${prefix}-${agentLabel(agent)}`;
       const taken = existing.find((worker) => worker.worker_id === name);
       if (taken) conflicts.push(`${name} already runs ${taken.harness} in ${taken.cwd}`);
-      return { agent, worker: name, action: "add", unrestricted: !restricted };
+      return [{ agent, worker: name, action: "add", unrestricted: !restricted }];
     });
     if (conflicts.length > 0) {
       throw new Error(`${conflicts.join("; ")}. Nothing was added. Pick another name with --prefix, e.g. tt up --headless --prefix ${prefix}-2.`);
@@ -388,7 +406,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const snapshotOptions = { env, liveness: options.liveness };
   if (preview) {
     const snapshot = readSupervisorSnapshot(dataDir, snapshotOptions);
-    const workers = plan(snapshot.kind === "ready" ? snapshot.workers : []);
+    const workers = plan(snapshot.kind === "ready" ? snapshot.workers : [], readMembers(room?.room_id), skipped);
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
     const result = buildResult("preview", workers, service);
@@ -402,16 +420,16 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   try {
     const store = new SupervisorStore(supervisorPaths(root.dir).database);
     try {
-      const actor = deriveCliIdentity(parsed).agent_id;
       const at = new Date().toISOString();
       // One transaction, so a conflict found late adds nothing at all.
       // Validate the current roster before opening or reactivating a room.
-      plan(readSupervisorWorkers(store.db));
+      plan(readSupervisorWorkers(store.db), readMembers(room?.room_id), []);
       const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
         ?? runtime.commands.openRoom({ context_path: cwd });
       if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor);
+      const members = readMembers(target.room_id);
       workers = store.transaction(() => {
-        const planned = plan(readSupervisorWorkers(store.db));
+        const planned = plan(readSupervisorWorkers(store.db), members, skipped);
         for (const worker of planned) {
           if (worker.action === "restart") {
             const restarted = store.requestRestart(worker.worker, true, actor, at);

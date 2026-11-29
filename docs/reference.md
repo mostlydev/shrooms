@@ -56,7 +56,7 @@ tt health [path] [--verbose|--all]                        # concise safety/actio
 tt status [path] [--verbose|--all]                        # alias for health
 tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
-tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--forget] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
+tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
 tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # supervised headless workers
 tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
 tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
@@ -289,13 +289,13 @@ never replaced by another.
   stay on stdout. `--json`, redirected terminals, and harness tool calls report chat as ready and
   print a `tt chat --in` step instead of attaching chat. Current-tab splits keep focus; a requested
   new tab or workspace is shown after startup.
-- Reruns are idempotent. Repeated launches in the current pane reopen chat there without
-  duplicating confirmed agent panes. A new tab or workspace gets its own console, reusing a
-  recorded one only after verifying its pane. If agents exist but their layout lacks a console,
-  the command asks for inspection instead of creating a console-only tab. Verified members are
-  reused; uncertain launches require inspection and are never blindly retried.
-- After checking old panes and confirming exited agents, `--forget` discards this command's
-  launch record without closing panes; `--print --forget` previews that fresh plan.
+- An explicit `rooms up` reopens a down room and cancels a shutdown in progress.
+  Already-live room members keep their seats. An unjoined pane from a previous launch
+  is reported by pane ID and does not block a fresh launch. `--forget` is a deprecated no-op.
+- In a down room, `/up` in chat reopens the current room for joins. An explicit `tt join`
+  from an interactive Herdr or tmux pane can also reopen a down room. Managed workers and
+  normal wait calls cannot reopen a room. A pane that survives shutdown can bring the
+  room back by joining later.
 - Codex starts with `--no-daemon` so its tools and hooks keep the new pane's process identity for
   join verification. Escape in chat interrupts an active Codex turn in that pane through Herdr after
   matching its session and process. Grok stays unconfirmed when Herdr omits its session identity.

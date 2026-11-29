@@ -1,9 +1,8 @@
 import { resolveDataDir } from "../config.js";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
-import { acquireLaunchLock, readLaunchRecord, launchRecordPath } from "../launch-record.js";
+import { acquireLaunchLock, readLaunchRecord, type LaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
-import fs from "node:fs";
 import { chatTerminalCapable, handleChatCommand } from "./chat.js";
 import { resolveContextPath } from "../path-resolution.js";
 import {
@@ -40,7 +39,7 @@ import { pickDeepestRoom } from "./session.js";
 import { handleHeadlessUp, type HeadlessUpOptions } from "./up-headless.js";
 
 export const UP_USAGE = [
-  "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--forget] [--timeout 120s] [--json]",
+  "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
   "tt up --headless [--path DIR] [--agents claude,codex,grok,agy] [--prefix NAME] [--restricted] [--print] [--json]"
 ].join("\n");
 
@@ -57,6 +56,8 @@ export interface UpCommandOptions {
   homeDir?: string;
   stdinIsTTY?: boolean;
   stdoutIsTTY?: boolean;
+  /** A move retry still needs to verify its individually submitted panes. */
+  recoverStaleLaunches?: boolean;
   onPreview?: (plan: WorkspaceLaunchPlan) => void;
   onResult?: (result: WorkspaceLaunchResult) => void;
   startLocalChat?: (runtime: Runtime, contextPath: string, roomId: string) => Promise<void>;
@@ -127,6 +128,15 @@ export async function handleUpCommand(
   // into one room serialize. A room opened below keeps this same path.
   const roomKey = resolvedRoom?.canonical_path ?? resolved.room_path;
   const dataDir = resolveDataDir({ env });
+  const actor = deriveCliIdentity(parsed).agent_id;
+  if (!preview && resolvedRoom?.lifecycle) {
+    const unlock = acquireLaunchLock(dataDir, roomKey);
+    try { runtime.commands.activateRoom(resolvedRoom.room_id, actor); }
+    finally { unlock(); }
+  }
+  if (hasOption(parsed, "forget") && !shouldUseJson(parsed)) {
+    process.stderr.write("[tt up] --forget is deprecated; launch records no longer block rooms up.\n");
+  }
   // One gate for "a person is at this terminal", shared with attaching chat. A
   // harness marker withholds the automatic picker, since a prompt would hang
   // an agent's tool call, but never an explicit --choose.
@@ -183,8 +193,15 @@ export async function handleUpCommand(
   const release = preview ? () => {} : acquireLaunchLock(dataDir, roomKey);
   let localChatRoomId: string | null = null;
   try {
-    const forget = hasOption(parsed, "forget");
-    const record = forget ? null : readLaunchRecord(dataDir, roomKey);
+    let record: LaunchRecord | null = null;
+    let recordWarning: string | undefined;
+    try {
+      const saved = readLaunchRecord(dataDir, roomKey);
+      if (saved && (!saved.agents || typeof saved.agents !== "object" || Array.isArray(saved.agents))) {
+        throw new Error("Invalid launch record");
+      }
+      record = saved;
+    } catch { recordWarning = "The previous launch record could not be read. Planning from live room membership."; }
     const planFor = (roomId: string | null) => {
       membersRoomId = roomId;
       const plan = planWorkspaceLaunch({
@@ -198,10 +215,12 @@ export async function handleUpCommand(
         pin_room_id: roomId,
         readStartTime,
         record,
+        recover_stale_launches: options.recoverStaleLaunches !== false,
         env,
         homeDir: options.homeDir
       });
       if (ignoredPin) plan.checks.push(pinWarning);
+      if (recordWarning) plan.checks.push({ name: "launch record", status: "uncertain", detail: recordWarning });
       plan.checks.push({ name: "agent choice", status: "ok", detail: `${agents.join(", ")} (${describeChoice(choice.source, dataDir)})` });
       if (choice.unavailable.length > 0) {
         plan.checks.push({ name: "saved agents", status: "uncertain",
@@ -217,6 +236,10 @@ export async function handleUpCommand(
       return plan;
     };
     let targetRoomId = resolvedRoom?.room_id ?? null;
+    if (!preview && targetRoomId) {
+      const current = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === targetRoomId);
+      if (current?.lifecycle) runtime.commands.activateRoom(targetRoomId, actor);
+    }
     let plan = planFor(targetRoomId);
     // A room that does not exist yet is opened only under the lock, after the
     // plan passes preflight, so a blocked launch never leaves an empty room.
@@ -232,13 +255,6 @@ export async function handleUpCommand(
       }
       return;
     }
-    if (targetRoomId && plan.status === "ready") {
-      const room = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === targetRoomId);
-      if (room?.lifecycle) runtime.commands.activateRoom(targetRoomId, deriveCliIdentity(parsed).agent_id);
-    }
-    if (forget && plan.status !== "blocked") {
-      fs.rmSync(launchRecordPath(dataDir, roomKey), { force: true });
-    }
     if (ignoredPin && !shouldUseJson(parsed)) {
       process.stderr.write(`[tt up] ${pinWarning.detail} ${pinWarning.remedy}\n`);
     }
@@ -246,6 +262,11 @@ export async function handleUpCommand(
       ? `Skipped ${choice.unavailable.join(", ")}: saved but cannot start here. Run tt up --choose to change the saved agents.`
       : null;
     if (skipped && !shouldUseJson(parsed)) process.stderr.write(`[tt up] ${skipped}\n`);
+    const launchNotices = [
+      ...(recordWarning ? [recordWarning] : []),
+      ...plan.checks.filter(check => check.name === "leftover pane").map(check => check.detail)
+    ];
+    if (!shouldUseJson(parsed)) for (const notice of launchNotices) process.stderr.write(`[tt up] ${notice}\n`);
     const startupAbort = new AbortController();
     const cancelStartup = () => startupAbort.abort();
     process.once("SIGINT", cancelStartup);
@@ -271,6 +292,7 @@ export async function handleUpCommand(
     }
     if (ignoredPin && shouldUseJson(parsed)) result.next_steps.unshift(`${pinWarning.detail} ${pinWarning.remedy}`);
     if (skipped && shouldUseJson(parsed)) result.next_steps.unshift(skipped);
+    if (shouldUseJson(parsed)) result.next_steps.unshift(...launchNotices);
     if (result.chat.state === "ready" && targetRoomId) {
       if (!terminal || harnessShell) {
         result.next_steps.push(`Run tt chat --in ${targetRoomId} in this pane to open the console.`);
@@ -307,7 +329,7 @@ function parseTopology(parsed: ParsedCommand): LaunchTopology {
 function roomWithMembers(runtime: Runtime, parsed: ParsedCommand, roomId: string | null) {
   if (!roomId) return null;
   const identity = deriveCliIdentity(parsed);
-  const state = runtime.commands.getRoomState({ room_id: roomId, agent_id: identity.agent_id });
+  const state = runtime.commands.getRoomState({ room_id: roomId, agent_id: identity.agent_id, read_only: true });
   return { room_id: roomId, members: state.members };
 }
 

@@ -343,6 +343,10 @@ export async function runChatSession(
   });
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
+  const lifecycleFooter = () => {
+    const status = roomDownStatusLine(downProgress);
+    return downProgress?.phase === "down" ? `${status} · /up to reopen` : status;
+  };
   let clearedThrough = selfId.startsWith("human:")
     ? runtime.commands.getHumanChatClearCursor({ room_id: roomId, human_id: selfId }) : 0;
   let attention: HumanAttention = selfId.startsWith("human:")
@@ -1031,7 +1035,7 @@ export async function runChatSession(
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     return {
       room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
-      status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: roomDownStatusLine(downProgress) },
+      status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
       draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
     };
@@ -1121,7 +1125,7 @@ export async function runChatSession(
       const frame = renderInlinePanel({
         room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
-          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: roomDownStatusLine(downProgress) },
+          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, hint: currentHint(),
         completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0,
@@ -1192,7 +1196,7 @@ export async function runChatSession(
             interrupt_statuses: interruptStatuses(),
             lost_members: lostMembers,
             busy_members: busyMembers(),
-            lifecycle: roomDownStatusLine(downProgress)
+            lifecycle: lifecycleFooter()
           },
           draft: editor?.draft ?? { line: "", cursor: 0 },
           hint: currentHint(),
@@ -1333,7 +1337,7 @@ export async function runChatSession(
       const panel = resolveAttentionFrame(attention, pins => {
         const frame = renderInlinePanel({ room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
-          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: roomDownStatusLine(downProgress) },
+          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0, ...dimensions() });
         const height = Math.max(0, dimensions().rows - frame.lines.length);
@@ -1508,9 +1512,9 @@ export async function runChatSession(
         : "";
     const lost = describeLostMembers(lostMembers.filter((member) => member.agent_id !== selfId),
       (agentId) => coloredName(agentId), new Date());
-    const shutdown = downProgress && downProgress.phase !== "cancelled" ? formatRoomDown(downProgress, nameOf).join("\n") : "";
+    const shutdown = roomDownStatusLine(downProgress) && downProgress ? formatRoomDown(downProgress, nameOf).join("\n") : "";
     const membership = downProgress?.phase === "down" && present.length === 0
-      ? "Room is down. Live membership is cleared." : `In the room: ${who} · ${stick}${endedNote}`;
+      ? "Room is down. Live membership is cleared. Type /up to reopen." : `In the room: ${who} · ${stick}${endedNote}`;
     const move = runtime.commands.getRoomMove(roomId);
     const moveLine = move ? `${move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(move.destination_path)} · /rooms` : "";
     return [membership, lost, shutdown, moveLine].filter(Boolean).join("\n");
@@ -1934,7 +1938,22 @@ export async function runChatSession(
         }
         return;
       }
+      case "up": {
+        if (args.trim()) { print("Usage: /up"); return; }
+        if (!roomDownStatusLine(runtime.commands.getRoomDown(roomId))) {
+          print("Room is already open.");
+          return;
+        }
+        runtime.commands.activateRoom(roomId, selfId);
+        refreshMembers();
+        redraw();
+        return;
+      }
       case "rooms": {
+        if (args.trim() === "up" && runtime.commands.getRoomDown(roomId)?.phase === "down") {
+          print("Type /up to reopen this room.");
+          return;
+        }
         if (args.trim()) {
           try {
             const room = resolveRoomSelector(runtime.commands.listRooms({}).rooms.filter(room => room.state !== "closed"), args.trim(), consoleState?.anchor ?? options.context_path);

@@ -13,6 +13,7 @@ import {
   saveAgentChoice
 } from "../src/launch-defaults.js";
 import type { LaunchAgent } from "../src/workspace-launch.js";
+import { launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
 import { FakeHerdr } from "./fixtures/fake-herdr.js";
 
 const tempRoots: string[] = [];
@@ -160,8 +161,11 @@ function setup(installed: string[] = ["claude", "codex", "grok", "opencode", "ag
     fs.writeFileSync(path.join(skill, "SKILL.md"), "# skill\n");
   }
   const herdr = new FakeHerdr();
+  const room = { canonical_path: repo, room_id: "room-1", state: "idle",
+    lifecycle: undefined as "down" | "closing" | "stopping" | undefined };
   const runtime = { commands: {
-    listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1", state: "idle" }] }),
+    listRooms: () => ({ rooms: [room] }),
+    activateRoom: () => { room.lifecycle = undefined; },
     getRoomState: () => ({ members: herdr.members() })
   } } as unknown as Runtime;
   const up = async (args: string[], options: { tty?: boolean; markers?: NodeJS.ProcessEnv; pick?: AgentPickerPrompt } = {}) => {
@@ -171,7 +175,7 @@ function setup(installed: string[] = ["claude", "codex", "grok", "opencode", "ag
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => { progress.push(String(chunk)); return true; });
     try {
       await handleUpCommand(runtime, parseCommand(["up", "--path", repo, ...args]), {
-        env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", ...options.markers },
+        env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_WORKSPACE_ID: "w1", ...options.markers },
         homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
         stdinIsTTY: options.tty ?? false, stdoutIsTTY: options.tty ?? false,
         startLocalChat: async () => {},
@@ -181,7 +185,7 @@ function setup(installed: string[] = ["claude", "codex", "grok", "opencode", "ag
     return { output: output.join(""), progress: progress.join("") };
   };
   const launched = () => herdr.calls.filter((call) => call[1] === "split").length;
-  return { up, dataDir, repo, launched };
+  return { up, dataDir, repo, launched, room, herdr };
 }
 
 describe("tt up agent choice", () => {
@@ -296,5 +300,76 @@ describe("tt up agent choice", () => {
   test("an only-Grok machine does not launch Grok on its own", async () => {
     const { up } = setup(["grok"]);
     await expect(up(["--print", "--json"])).rejects.toThrow(/Neither Claude nor Codex/);
+  });
+});
+
+describe("tt up recovers stale room launches", () => {
+  test.each(["down", "closing", "stopping"] as const)("reopens %s and launches beside an unjoined pane", async (phase) => {
+    const { up, dataDir, repo, launched, room, herdr } = setup();
+    room.lifecycle = phase;
+    const leftover = herdr.addAgent("w1:p99", "claude");
+    leftover.joins = false;
+    herdr.addAgent("w1:p98", "codex");
+    const at = new Date().toISOString();
+    writeLaunchRecord(dataDir, { canonical_path: repo, chat_pane_id: "w1:p99", chat_state: "ambiguous",
+      updated_at: at, agents: { claude: { herdr_name: "old", pane_id: "w1:p99", state: "started", updated_at: at } } });
+    const preview = await up(["--agents", "claude,codex", "--new-tab", "--print", "--text"]);
+    expect(preview.output).toContain("Earlier claude pane w1:p99 has no live room member.");
+    expect(room.lifecycle).toBe(phase);
+    expect(launched()).toBe(0);
+    const result = await up(["--agents", "claude,codex", "--new-tab", "--json"]);
+    expect(room.lifecycle).toBeUndefined();
+    expect(JSON.parse(result.output)).toMatchObject({ status: "launched", agents: [
+      { agent: "claude", state: "confirmed" }, { agent: "codex", state: "skipped" }
+    ], next_steps: expect.arrayContaining(["Earlier claude pane w1:p99 has no live room member."]) });
+    expect(herdr.members().filter(member => member.harness_name === "codex")).toHaveLength(1);
+    expect(herdr.panes.get("w1:p99")?.agent).toBe(leftover);
+  });
+
+  const recordCases = (["pane_created", "confirmed", "ambiguous", "failed", null] as const)
+    .flatMap(state => [false, true].map(paneAlive => ({ state, paneAlive })));
+  const launchMatrix = ([undefined, "down", "closing", "stopping"] as const)
+    .flatMap(phase => recordCases.map(entry => ({ phase, ...entry })));
+  test.each(launchMatrix)("recovers phase $phase, record $state, pane alive $paneAlive", async ({ phase, state, paneAlive }) => {
+    const { up, dataDir, repo, room, launched, herdr } = setup();
+    room.lifecycle = phase;
+    const paneId = "w1:p99";
+    if (paneAlive) herdr.addAgent(paneId, "claude").joins = state === "confirmed";
+    if (state) {
+      const at = new Date().toISOString();
+      writeLaunchRecord(dataDir, { canonical_path: repo, chat_pane_id: null, updated_at: at,
+        agents: { claude: { herdr_name: "old", pane_id: paneId, state, updated_at: at } } });
+    }
+    const result = await up(["--agents", "claude", "--json"]);
+    const alreadyLive = paneAlive && state === "confirmed";
+    expect(JSON.parse(result.output).agents[0].state).toBe(alreadyLive ? "skipped" : "confirmed");
+    expect(room.lifecycle).toBeUndefined();
+    expect(launched()).toBe(alreadyLive ? 0 : 1);
+    expect(herdr.members().filter(member => member.harness_name === "claude")).toHaveLength(1);
+  });
+
+  test.each([null, "w1:p99"])("recovers a crashed launch record (pane %s)", async (pane) => {
+    const { up, dataDir, repo, room, launched } = setup();
+    room.lifecycle = "down";
+    const at = new Date().toISOString();
+    writeLaunchRecord(dataDir, { canonical_path: repo, chat_pane_id: null, updated_at: at,
+      agents: { claude: { herdr_name: "old", pane_id: pane, state: "ambiguous", updated_at: at } } });
+    const result = await up(["--agents", "claude", "--text", "--forget"]);
+    expect(result.progress).toContain("--forget is deprecated");
+    expect(result.output).toContain("claude: confirmed");
+    expect(room.lifecycle).toBeUndefined();
+    expect(launched()).toBe(1);
+  });
+
+  test("ignores a corrupt launch record", async () => {
+    const { up, dataDir, repo, room } = setup();
+    room.lifecycle = "down";
+    const recordPath = launchRecordPath(dataDir, repo);
+    fs.mkdirSync(path.dirname(recordPath), { recursive: true });
+    fs.writeFileSync(recordPath, "{");
+    const result = await up(["--agents", "claude", "--text"]);
+    expect(result.progress).toContain("The previous launch record could not be read.");
+    expect(result.output).toContain("claude: confirmed");
+    expect(room.lifecycle).toBeUndefined();
   });
 });

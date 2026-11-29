@@ -124,6 +124,36 @@ test("cancel resumes admission, while down is durable, chat is observational, an
   } finally { reloaded.close(); }
 });
 
+test.each(["closing", "stopping"])("up interrupts a shutdown in %s and fences its coordinator", (phase) => {
+  const { project, room, service } = setup();
+  const closing = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 });
+  if (phase === "stopping") service.prepareRoomDownStops(room, OPERATOR, closing.attempt_id, []);
+  expect(service.getRoomDown(room)?.phase).toBe(phase);
+  service.activateRoom(room, OPERATOR);
+  expect(service.claimRoomDownStop(room, OPERATOR, closing.attempt_id, WORKER, "old")).toBe(false);
+  expect(service.prepareRoomDownStops(room, OPERATOR, closing.attempt_id, []).phase).toBe("reopened");
+  expect(service.finishRoomDown(room, OPERATOR, closing.attempt_id).phase).toBe("reopened");
+  expect(service.joinPath({ agent_id: "codex:new", context_path: project }).room_id).toBe(room);
+});
+
+test("explicit pane join reopens a down room, but a managed join cannot", async () => {
+  const { project, room, service, env } = setup();
+  const attempt = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 }).attempt_id;
+  const join = () => promisify(execFile)(process.execPath, [path.join(process.cwd(), "dist/cli.js"), "join",
+    "--agent", "claude:late", "--json"], { cwd: project, env: paneEnv });
+  const paneEnv = { ...env, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p42", TT_SUPERVISOR_ENDPOINT: "fixture" };
+  await expect(join()).rejects.toMatchObject({ stderr: expect.stringContaining("room_closing") });
+  service.prepareRoomDownStops(room, OPERATOR, attempt, []);
+  service.claimRoomDownStop(room, OPERATOR, attempt, WORKER, "fixture");
+  service.recordRoomDownStop(room, OPERATOR, attempt, WORKER, "fixture", "manual", "fixture");
+  service.finishRoomDown(room, OPERATOR, attempt);
+  await expect(join()).rejects.toMatchObject({ stderr: expect.stringContaining("room_down") });
+  paneEnv.TT_SUPERVISOR_ENDPOINT = "";
+  const joined = JSON.parse((await join()).stdout);
+  expect(joined.room_id).toBe(room);
+  expect(service.getRoomDown(room)?.phase).toBe("reopened");
+});
+
 test("top-level down reports unmatched generations and the alias returns the same shutdown", async () => {
   const { project, dataDir, service, env, cli, room } = setup();
   const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);

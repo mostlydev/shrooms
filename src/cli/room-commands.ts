@@ -1,3 +1,4 @@
+import { detectPaneBackend } from "../pane-backend.js";
 import { selectedRoom } from "./room-selector.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { execFileSync } from "node:child_process";
@@ -76,6 +77,9 @@ export function handleJoinCommand(
     room_id: explicit?.room_id,
     force_new: parsed.options.has("force-new"),
     recover: true,
+    reopen_down: Boolean(detectPaneBackend(process.env) &&
+      !process.env.TT_SUPERVISOR_ENDPOINT && !process.env.TT_SUPERVISOR_TOKEN &&
+      !process.env.TT_SUPERVISOR_PROCESS_FILE),
     recovery_credentials: cachedRecoveryCredentials(identity),
     ...(inviteId ? { invite_id: inviteId } : {})
   });

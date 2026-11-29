@@ -285,7 +285,7 @@ async function preflightPanes(runtime: Runtime, plan: RoomMovePlan, destination:
   let preview: WorkspaceLaunchPlan | undefined;
   const parsed = parseCommand(["up", "--path", destination, "--agents", plan.panes.join(","), "--agent", actor,
     "--new-tab", "--print", ...(destinationId ? ["--in", destinationId] : [])]);
-  await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, onPreview: value => { preview = value; } });
+  await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, recoverStaleLaunches: false, onPreview: value => { preview = value; } });
   if (!preview || preview.status !== "ready") {
     const failures = preview?.checks.filter(check => check.status === "failed").map(check => check.detail).join(" ");
     throw new Error(`The destination pane launch is unavailable. ${failures ?? ""}`.trim());
@@ -298,7 +298,7 @@ async function openPanes(runtime: Runtime, move: RoomMove, actor: string, timeou
   const parsed = parseCommand(["up", "--path", move.destination_path, "--in", move.destination_room_id!,
     "--agents", move.plan.panes.join(","), "--agent", actor, "--new-tab",
     ...(timeout === undefined ? [] : ["--timeout", `${timeout}ms`])]);
-  await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, onResult: value => { result = value; } });
+  await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, recoverStaleLaunches: false, onResult: value => { result = value; } });
   if (!result || (result.status !== "launched" && result.status !== "nothing_to_do")) {
     const joins = (result?.agents ?? []).flatMap(({ agent, join_timed_out, pane_id }) => {
       if (!join_timed_out || !pane_id) return [];
@@ -352,40 +352,44 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
   const source = resolveSource();
   const dataDir = resolveDataDir();
   const actor = deriveCliIdentity(parsed).agent_id;
-  const prior = runtime.commands.getRoomMove(source.room_id);
-  if (prior && prior.destination_path !== destination) throw new Error(`A move already targets ${prior.destination_path}.`);
-  const warnings = checkCheckout(source.canonical_path, destination);
-  checkDeclaration(source.canonical_path, destination);
-  if (!prior?.destination_room_id && runtime.commands.listRooms({ read_only: true }).rooms.some(room => room.canonical_path === destination)) {
-    throw new Error(`The destination already has a room at ${destination}.`);
-  }
-  const plan = prior?.plan ?? makePlan(runtime, source, destination, dataDir);
-  if (!prior?.completed_at) {
-    checkLaunch(plan, destination, dataDir, Boolean(prior?.destination_room_id));
-    await preflightPanes(runtime, plan, destination, actor, prior?.destination_room_id);
-  }
-  const roster = { panes: plan.panes, headless: plan.workers.map(item => ({ harness: item.spec.harness, worker: item.spec.worker_id })) };
-  const warningsText = () => warnings.map(warning => `Warning · ${sanitizeChatText(warning)}`);
-  if (hasOption(parsed, "print")) {
-    printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings }, () => [
-      `Move preview · ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
-      `Panes · ${roster.panes.join(", ") || "none"}`, `Headless · ${roster.headless.map(worker => worker.worker).join(", ") || "none"}`,
-      ...warningsText()
-    ].join("\n"));
-    return;
-  }
-
-  const unlock = acquireLaunchLock(dataDir, `move:${source.canonical_path}`);
+  const preview = hasOption(parsed, "print");
+  const unlock = preview ? () => {} : acquireLaunchLock(dataDir, `move:${source.canonical_path}`);
+  let releaseSource: (() => void) | undefined;
   try {
+    // Capture the roster after a concurrent pane start or invite releases
+    // the source lock. Keep it through the transition to closing.
+    if (!preview) releaseSource = acquireLaunchLock(dataDir, source.canonical_path);
+    const prior = runtime.commands.getRoomMove(source.room_id);
+    if (prior && prior.destination_path !== destination) throw new Error(`A move already targets ${prior.destination_path}.`);
+    const warnings = checkCheckout(source.canonical_path, destination);
+    checkDeclaration(source.canonical_path, destination);
+    if (!prior?.destination_room_id && runtime.commands.listRooms({ read_only: true }).rooms.some(room => room.canonical_path === destination)) {
+      throw new Error(`The destination already has a room at ${destination}.`);
+    }
+    const plan = prior?.plan ?? makePlan(runtime, source, destination, dataDir);
+    if (!prior?.completed_at) {
+      checkLaunch(plan, destination, dataDir, Boolean(prior?.destination_room_id));
+      await preflightPanes(runtime, plan, destination, actor, prior?.destination_room_id);
+    }
+    const roster = { panes: plan.panes, headless: plan.workers.map(item => ({ harness: item.spec.harness, worker: item.spec.worker_id })) };
+    const warningsText = () => warnings.map(warning => `Warning · ${sanitizeChatText(warning)}`);
+    if (preview) {
+      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings }, () => [
+        `Move preview · ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
+        `Panes · ${roster.panes.join(", ") || "none"}`, `Headless · ${roster.headless.map(worker => worker.worker).join(", ") || "none"}`,
+        ...warningsText()
+      ].join("\n"));
+      return;
+    }
+
     let move = runtime.commands.beginRoomMove({ room_id: source.room_id, actor, destination, plan });
+    const initial = !move.completed_at && !move.destination_room_id
+      ? runtime.commands.startRoomDown({ room_id: source.room_id, agent_id: actor, timeout_ms: timeout ?? 600_000, handoff: true })
+      : null;
+    releaseSource?.();
+    releaseSource = undefined;
     if (!move.completed_at) {
-      if (!move.destination_room_id) {
-        const releaseSource = acquireLaunchLock(dataDir, source.canonical_path);
-        let initial: RoomDownProgress;
-        try {
-          initial = runtime.commands.startRoomDown({ room_id: source.room_id, agent_id: actor,
-            timeout_ms: timeout ?? 600_000, handoff: true });
-        } finally { releaseSource(); }
+      if (initial) {
         await runtime.commands.flushWakes(source.room_id);
         const down = await finishRoomDown(runtime, source, actor, initial, progress => {
           if (!hasOption(parsed, "json")) process.stderr.write(`${roomDownStatusLine(progress)}\n`);
@@ -414,5 +418,8 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
       ...(unpushed.length ? [`Unpushed refs in the source · ${sanitizeChatText(unpushed.join(", "))}`] : []),
       ...warningsText()
     ].join("\n"));
-  } finally { unlock(); }
+  } finally {
+    releaseSource?.();
+    unlock();
+  }
 }

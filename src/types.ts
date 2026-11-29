@@ -256,6 +256,8 @@ export interface JoinPathInput {
   process_metadata?: ProcessMetadata;
   /** An explicit join may restore this session's lost membership. */
   recover?: boolean;
+  /** Only set for an explicit join from an interactive pane. */
+  reopen_down?: boolean;
   /** Credentials from earlier joins, by room id. */
   recovery_credentials?: Record<string, string>;
   /** Optional invite token passed from tt room invite; never trusted if unmatched. */

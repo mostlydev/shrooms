@@ -126,7 +126,7 @@ export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: st
         }
         if (!runtime.commands.claimRoomDownStop(room.room_id, actor, attempt, target, owner)) continue;
         try {
-          record(member.identity ? await stopRoomMember(runtime, room.room_id, target, actor, member.identity, member.supervisor_address)
+          record(member.identity ? await stopRoomMember(runtime, room.room_id, target, actor, member.identity, member.supervisor_address, attempt)
             : { status: "unverified", detail: "No verified room membership for this supervisor target. Check its status manually." }, owner);
         } catch {
           record({ status: "unverified", detail: "The stop could not be confirmed. Check the process before retrying." }, owner);
