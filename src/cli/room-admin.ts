@@ -1,3 +1,4 @@
+import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { ProtocolError } from "../errors.js";
 import { detectVisitorReturnAddress } from "../native-wake.js";
 import { requestKeeperApproval, type ApprovalPrompter } from "../keeper-approval.js";
@@ -609,7 +610,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn", "worker_held"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn", "worker_held", "pane_handoff"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };
@@ -763,7 +764,7 @@ function formatBrief(brief: {
   if (brief.keeper) lines.push(formatKeeper(brief.keeper));
   if (brief.shutdown && brief.shutdown.phase !== "cancelled") lines.push(...formatRoomDown(brief.shutdown));
   if (brief.move) lines.push(`${brief.move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(brief.move.destination)}`);
-  if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);
+  if (brief.room_handoff) lines.push(`${sanitizeChatText(formatRoomHandoffHeader(brief.room_handoff))} · tt handoff show ${brief.room_id}`);
   if (brief.goals.length) lines.push("", "Open goals", ...brief.goals.map(goal =>
     `  ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));
   if (brief.more_goals) lines.push(`  More goals in tt goal list --in ${brief.room_id}`);

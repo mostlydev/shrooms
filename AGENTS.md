@@ -22,6 +22,14 @@ This repo uses strict TypeScript with ESM (`"type": "module"` and `moduleResolut
 - On a room-wide question, only the agent that last held or released the stick answers. Other agents reply only to add or correct information.
 - Every tag push, deploy build, server restart, and release-verification step has exactly one named owner, set in the approval or plan. Nobody else runs that step, even if it looks stalled or the owner seems slow. If you think the owner is stuck, say so in the room and ask the keeper rather than acting on it yourself.
 
+## Review, Release, and Deploy
+
+- Use isolated branches or worktrees for implementation. Before writing to the shared checkout, verify `your_turn` and a live guardian. Preserve other operators' work.
+- Name one merge owner per PR. That owner raises one keeper merge blocker after a non-author AGREE on the exact head and green CI. Verify the keeper's scope and use `--match-head-commit`. Report a changed head or failed prerequisite before merging. Add no agent signatures or attribution.
+- For terminal changes requiring operator acceptance, first have a non-author run the pinned `scripts/try-pr <PR>@<SHA> <scenario>` in a real terminal or faithful emulator. Supply the command, observed output and fail conditions to the keeper. Keep fake-pane checks and real-harness acceptance distinct. Link work to its room goal and close the goal with evidence when complete.
+- For install and trust tests, isolate the home, room data and server state in scratch. Clear harness home overrides such as `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `GROK_HOME`. The operator runs any separately approved acceptance that intentionally touches real trust settings.
+- Load the [shrooms release skill](.agents/skills/shrooms-release/SKILL.md) when preparing or running a release. Get the operator's approval for tagging and shared deployment. Build the exact approved commit, then schedule one restart and report its actual time so the keeper can wake the named deploy owner.
+
 ## Chat UI Rules
 
 - Every menu and completion list must have a blank terminal row separating it from the chat stream. Keep the separator in the shared layout, including on narrow terminals.

@@ -65,9 +65,10 @@ tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
 tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
+tt up --panes [DIR | --path DIR] [--in ROOM] [--new-tab|--new-workspace] [--timeout D] [--print] [--json] # reopen this room's headless sessions in panes (alias: --pane)
 tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json] # save a room set and start its rooms headlessly
 tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json] # start every room in a saved set headlessly
-tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
+tt invite <harness> [--in ROOM] [--headless|--pane|--panes] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
 tt invite <harness> (--in SET | --set SET) [--model M] [--restricted] [--print] [--json] # invite one harness headlessly across a saved set
 tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
@@ -94,6 +95,7 @@ tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--
 tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
 tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room handoff story
 tt handoff show [room] [--in ROOM] [--snapshot ID]        # assemble logbook text (or structured JSON with requested + stories) from private SQLite
+tt handoff clear [--in ROOM]                              # clear the active room handoff
 tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
 tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
@@ -305,6 +307,40 @@ frees the seat. `--print` reports the same skips. A worker is counted for the de
 that contains its folder, so a room nested inside another keeps its own seats. When the worker
 roster cannot be read, or its state still has to be migrated, nothing new is started: the launch or
 invite says so and points at `tt server status` or `tt server migrate`.
+
+#### Move a headless room into panes (`tt up --panes`)
+
+`tt up --panes` (or `--pane`) stops each headless worker of the room and reopens that same
+conversation in a Herdr or tmux pane. Run it from a pane; it asks no questions. `--print` lists
+every stop, pre-trust step and pane command and changes nothing. `--panes` and `--headless` are
+mutually exclusive, and saved sets are refused: run it in each room with `--path DIR`.
+
+- It takes the room's launch lock first. A harness that already has a live pane member is skipped
+  and its worker keeps running.
+- Before anything stops, the pane host and every pane launch are checked. If a check fails,
+  nothing is stopped.
+- Only workers of this room move, and only with the session their latest generation recorded.
+- Each step is recorded in the server's audit log before it happens. While a move is in flight,
+  it holds the harness seat, so `tt up`, `tt up --headless` and `tt invite` start nothing for it.
+  Running `tt up --panes` again finishes or reports an interrupted move; it never resumes a
+  session twice or opens a second pane.
+- The worker is stopped with reason `pane_handoff`. That is not a room departure, so
+  `tt server resume <worker>` later continues the same conversation.
+- No pane opens until the worker's exact process is gone. If it has not exited within
+  `--timeout` (default 45s), that harness is left stopped with no pane, and the line names
+  `tt server resume <worker>` or a rerun.
+- Claude (`claude --resume <id>`), Codex (`codex resume --no-daemon <id>`) and OpenCode 2.4+
+  (`opencode --standalone --session <id>`) resume the same session. Grok and Antigravity open a
+  fresh session, and the output says `fresh` and why: the id their headless worker records is not
+  proven to be the one `grok --resume` or `agy --conversation` accepts. A worker with no session
+  yet also opens fresh.
+- If the pane definitely did not open (no pane was created, or it is gone without having run the
+  agent), the same worker runs headless again. If a pane might hold the session, the worker stays
+  stopped and the line names the pane to check.
+- A resumed pane whose agent has not rejoined is reported with the same join-window line as
+  `rooms move`. `tt chat` shows one line per agent for the move, and `/who` shows a worker that
+  is moving as `moving to a pane`.
+- Each harness's folder trust is marked for the worker's folder just before its pane opens, as pane `rooms up` does; `--print` shows what would be marked and writes nothing. A folder you marked untrusted stays untrusted.
 
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
 the side column. `--print` previews the selected agents and where that choice came from;
@@ -759,17 +795,24 @@ likewise requires the operator or a room member. Each member saves its narrative
 `tt handoff add --stdin [--snapshot ID]` without needing the stick; stories are stored in private
 SQLite per member (up to 32 KB each) and never merged away.
 
-`tt handoff show [room] [--snapshot ID]` reads directly from private SQLite: text output assembles
-the current logbook index with every saved story, its author and date, and missing authors, while
-`--json` returns structured `requested` and `stories` fields. Visitors can read it without joining,
-and `tt room brief` includes a `room_handoff` pointer.
+`tt handoff show [room] [--in ROOM] [--snapshot ID]` and chat `/handoff` show the briefing and stories.
+The first line gives its state, story progress, missing authors, saved age, and the messages
+and turns since it was saved. `tt room brief` reports the same progress. Visitors can read the
+handoff without joining. Once a member reads that snapshot, subsequent joins omit its pointer
+for that member. A newer handoff is new to every reader.
+
+A handoff stays active through a break or reopen. A new snapshot replaces it, or a room member
+or the operator can clear it with `tt handoff clear [--in ROOM]` or `/handoff clear`. A cleared or
+replaced snapshot is still readable and exportable by explicit `--snapshot ID`. With none active,
+`tt handoff show` and `/handoff` say “No active room handoff.” In JSON output, `handoff` contains
+the saved briefing and stories and `summary` contains its progress and activity counts.
 
 Stories stay private in the local data directory (never committed to git by default) and are keyed
 by the opaque `id` in `.talking-stick/room.toml` plus the declared room scope (starting or
 importing a handoff reports when it creates or enables that declaration). When a declared project
 folder is moved or renamed, a new room opened there inherits the logbook automatically —
 preserving each story's author and timestamp while copying no members, turns, leases, or
-permissions — and `tt join` reports `room_handoff` on first join. `tt handoff export <new-directory>`
+permissions. A member who has not read the active snapshot sees `room_handoff` on join. `tt handoff export <new-directory>`
 writes `CONTEXT.md` and per-member stories to a new directory (never overwriting an existing
 `CONTEXT.md`), and `tt handoff import <directory>` reads that bundle into a clone or machine
 without a matching declaration.
@@ -1003,7 +1046,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `@agent <message>` or `/to agent <message>` | Send to every matching ID or display-name prefix, ignoring case. Mention several agents anywhere in the text: `@claude @codex, review this`. `@everyone` (or `@all`) addresses every agent in the room. Leading mentions are stripped from the message; an unknown `@name` blocks the whole send; email addresses and `` `code` `` spans are not mentions |
 | `/interrupt [@agent] <message>`, `!@agent <message>`, or `!@ <message>` | Steer an agent now. A busy Claude Code session gets the prompt at its next tool step and changes course without stopping; Codex steers its active daemon-backed turn, or queues when steering is definitely unavailable. `!@` works anywhere a mention does, and any `!@` makes the whole message an interrupt |
 | `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
-| `/handoff` | Show the room logbook and each member's saved handoff story |
+| `/handoff [clear]` | Read or clear the active room handoff |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
 | `/keeper [list\|set [alias]\|clear]` | Show this room's keeper. `list` prints every registered inbox. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |

@@ -13,6 +13,7 @@ changes will be called out under **Breaking changes**.
 
 ### Added
 
+- `rooms up --panes` (alias `--pane`, also accepted on `rooms invite`) moves a headless room into Herdr or tmux panes: each worker is stopped and its own session reopened in a pane, one seat per harness throughout. Pane host and launches are checked before anything stops, the exact worker process must be gone before its pane opens, every step is recorded first so a rerun finishes or reports an interrupted move, and a pane that definitely failed to open puts the same worker back. Claude, Codex and OpenCode resume their session; Grok, Antigravity and workers without a session open fresh and say why. `--print` previews it, `tt chat` shows a line per agent, and saved sets are refused.
 - Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
 - `rooms keeper list [--json]` lists every registered keeper inbox with its harness, `live` or `UNREACHABLE`, last acknowledged delivery, and the rooms and saved sets it keeps, and names `rooms keeper unregister <alias>` for stale ones. In chat, `/keeper list` prints the same, and `/keeper set` without an alias opens a picker that marks the current keeper, labels unreachable inboxes, designates with Enter and unregisters an unreachable inbox with `u` then `y`.
 
@@ -22,10 +23,12 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- `tt server restart` no longer leaves a dead generation for a whole 30-second tick: the server starts the next generation as soon as the old process has exited. Until then `tt server status` and chat show the restart as pending, and a `tt server stop` or `pause` in that window says it cancels the pending restart (#308).
 - Keep the chat pane-invite result visible after long folder-trust and undo notices.
 - Sending a message to a live `tt chat` operator console (`human_chat`) now reports `delivery_status: "receiver"` instead of `"unreachable"`, reserving `"unreachable"` for dead, stale, or missing consoles.
 - Node-based CLI installs fall back to built-in SQLite when the installed native addon targets another Node version. When the fallback is unavailable, the CLI reports how to rebuild the addon.
 - `tt chat` now marks human-directed messages as read once they stay visible in the live viewport while the terminal is focused (`CSI ?1004h` where supported) and the operator is active (with presence timeout and idle/background/unfocused protection), and enables keyboard live-scroll acknowledgement in inline top-viewport mode while keeping Ctrl-G unread reviews acknowledging only the selected target.
+- Room handoffs now show story progress, age and activity since the snapshot. The join hint clears for each reader after reading. Use `/handoff clear` or `rooms handoff clear` to end the current briefing.
 
 ## [0.45.0] — 2026-11-29
 

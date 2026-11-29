@@ -1,4 +1,5 @@
 import { formatRoomDown, roomDownStatusLine } from "./room-down.js";
+import { formatRoomHandoffHeader, NO_ACTIVE_ROOM_HANDOFF } from "./room-handoff-view.js";
 import { createSystemHerdrRunner, readHerdrContext, type HerdrRunner } from "../herdr.js";
 import { readHerdrPluginState } from "../herdr-plugin.js";
 import { startChatLinkServer, type ChatLinkServer } from "./chat-links.js";
@@ -142,7 +143,7 @@ const STATE_CHANGE_EVENTS = new Set<EventType>([
   "pass",
   "takeover",
   "reservation_expired", "keeper_changed", "room_closing", "down_requested", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_moved",
-  "worker_held"
+  "worker_held", "pane_handoff"
 ]);
 const OWNERSHIP_EVENTS: EventType[] = ["claim", "takeover"];
 const CONVERSATION_EVENTS: EventType[] = [
@@ -152,7 +153,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "kick",
   "invite",
   "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_handoff_saved", "room_moved",
-  "worker_held"
+  "worker_held", "pane_handoff"
 ];
 
 // Shared across room switches within one `tt chat` process.
@@ -2165,18 +2166,25 @@ export async function runChatSession(
         return;
       }
       case "handoff": {
-        if (args.trim()) {
-          print("Usage: /handoff");
+        const action = args.trim();
+        if (action === "clear") {
+          const cleared = runtime.commands.clearRoomHandoff(identity, roomId);
+          print(cleared ? "Cleared the active room handoff." : NO_ACTIVE_ROOM_HANDOFF);
           return;
         }
-        const logbook = runtime.commands.showRoomHandoff(roomId);
-        if (!logbook) {
-          print("This room has no handoff logbook.");
+        if (action) {
+          print("Usage: /handoff [clear]");
           return;
         }
+        const read = runtime.commands.readRoomHandoff(identity, roomId);
+        if (!read) {
+          print(NO_ACTIVE_ROOM_HANDOFF);
+          return;
+        }
+        const { logbook, summary } = read;
         const stories = logbook.stories.flatMap(story => [`${nameOf(story.agent_id)} · handoff story`, story.body.trim()]);
-        print([`Room logbook · source ${logbook.source_path}`,
-          ...(stories.length ? stories : ["No stories have been submitted."])].map(sanitizeChatText).join("\n"));
+        print([formatRoomHandoffHeader(summary), `Source room: ${logbook.source_path}`, logbook.context.trim(),
+          ...(stories.length ? stories : ["No stories have been submitted."])].filter(Boolean).map(sanitizeChatText).join("\n"));
         return;
       }
       case "keeper": {
@@ -2785,6 +2793,7 @@ export async function runChatSession(
         lastGrant?.to_agent_id === owner ? lastGrant.created_at : null;
     }
     print(`Talking Stick chat · ${sanitizeChatText(joined.canonical_path)}`);
+    if (joined.room_handoff) print(sanitizeChatText(`${formatRoomHandoffHeader(joined.room_handoff)} · /handoff`));
     if (!fullscreen) {
       print(describeRoom());
     }

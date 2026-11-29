@@ -133,7 +133,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "ack", usage: "/ack [#message|all]", description: "acknowledge visible messages (or one message/all pending)" },
   { name: "theme", usage: "/theme [lantern|tide|dusk]", description: "show or change the chat palette" },
   { name: "help", usage: "/help", description: "list commands and keys" },
-  { name: "handoff", usage: "/handoff", description: "read the room logbook and member stories" }
+  { name: "handoff", usage: "/handoff [clear]", description: "read or clear the active room handoff" }
 ];
 
 // Help is intentionally compact; detailed keyboard controls have their own

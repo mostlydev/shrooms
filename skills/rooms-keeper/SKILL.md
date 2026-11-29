@@ -142,7 +142,9 @@ When a headless worker enters a held state (`bootstrap_failed`, `wrong_auth_mode
 
 ## Room handoff
 
-`rooms handoff show <room>` reads a room's private SQLite logbook without joining: text output assembles the logbook, each member's dated story, and missing authors; `--json` returns structured `requested` and `stories` data. Starting or importing a handoff (`rooms handoff` / `rooms handoff import`) requires the operator or a joined room member — an outside manager cannot run those itself. Before a folder rename or shift change, ask the operator to run `rooms handoff --in <room>` (which reaches every live agent directly) or ask the room via `rooms room ask` to start one. `rooms handoff export <new-directory> --in <room>` writes `CONTEXT.md` and separate per-member Markdown files for transfer to another checkout.
+`rooms handoff show <room>` reads the current briefing without joining. Its header shows the state, story progress, missing authors, saved age, and activity since the snapshot. If there is no current briefing, it says “No active room handoff.” Use `--snapshot ID` to read an older briefing explicitly.
+
+The operator or a joined room member can start or import a handoff or clear it with `rooms handoff clear --in <room>`. Before a folder rename or shift change, ask the operator to run `rooms handoff --in <room>` or ask the room via `rooms room ask` to start one. `rooms handoff export <new-directory> --in <room>` writes `CONTEXT.md` and separate per-member Markdown files for transfer to another checkout.
 
 ## Liaison and blockers
 

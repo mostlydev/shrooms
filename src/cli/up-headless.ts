@@ -410,9 +410,10 @@ export async function runHeadlessRoom(
     const planned = agents.flatMap((agent): HeadlessWorker[] => {
       const harness = agent;
       const sameFolder = existing.find((worker) => worker.harness === harness && realDirectory(worker.cwd) === cwd);
-      // This folder's own worker is reported below, not as another seat.
+      // This folder's own worker is reported below, not as another seat,
+      // unless a move into a pane holds it.
       const occupied = findOccupiedSeat({ harness, roomCanonicalPath: seatRoomPath, members,
-        workers: existing.filter((worker) => worker !== sameFolder), resolveRoom });
+        workers: existing.filter((worker) => worker !== sameFolder || worker.pane_handoff), resolveRoom });
       if (occupied) {
         notices.push(occupied.detail);
         return [];

@@ -170,6 +170,7 @@ export type EventType =
   | "keeper_changed"
   | "liaison_set"
   | "worker_held"
+  | "pane_handoff"
   | "message_sent";
 
 export type DeliveryHint = "normal" | "interrupt";

@@ -1,3 +1,4 @@
+import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { selectedRoom } from "./room-selector.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { execFileSync } from "node:child_process";
@@ -89,8 +90,7 @@ export function handleJoinCommand(
     const lines = [`Joined ${joined.canonical_path} as ${joined.agent_id}`];
     if (joined.keeper) lines.push(`Designated keeper: ${sanitizeChatText(joined.keeper.alias)} (${sanitizeChatText(joined.keeper.agent_id)})`);
     if (joined.room_handoff) {
-      const logbook = joined.room_handoff;
-      lines.push(`Inherited room logbook from ${sanitizeChatText(logbook.source_path)} on ${logbook.created_at} (${logbook.story_count} stories). Run tt handoff show.`);
+      lines.push(sanitizeChatText(`${formatRoomHandoffHeader(joined.room_handoff)} · Run tt handoff show.`));
     }
     if (joined.recovered) {
       lines.push(`Recovered the membership lost at ${joined.recovered.lost_at}; tt wait replays events after #${joined.recovered.replay_from_event_seq}.`);

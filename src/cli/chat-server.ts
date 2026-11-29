@@ -120,11 +120,17 @@ export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStat
       remedy: holdRemedy(worker.worker_id, worker.hold_reason) };
   }
   if (worker.desired === "paused") return { state: "paused", held: null, blocked: false, remedy: null };
+  if (worker.pane_handoff) {
+    return worker.pane_handoff.state === "pane_opened"
+      ? { state: `moved to pane ${worker.pane_handoff.pane_id ?? "unknown"}`, held: null, blocked: false, remedy: "rooms up --panes" }
+      : { state: "moving to a pane", held: null, blocked: false, remedy: null };
+  }
   if (worker.desired === "stopped") return { state: worker.stop_reason ? `stopped: ${worker.stop_reason.replace(/_/g, " ")}` : "stopped", held: null, blocked: false, remedy: null };
   if (daemon === "stopped") return { state: "server not running", held: null, blocked: true, remedy: "tt server run" };
   if (daemon === "unknown") return { state: "server state unknown", held: null, blocked: false, remedy: "tt server status" };
   const generation = worker.generation;
   if (!generation) return { state: "starting", held: null, blocked: false, remedy: null };
+  if (worker.restart_pending) return { state: "restarting", held: null, blocked: false, remedy: null };
   if (generation.ended_at !== null) {
     return { state: worker.next_start_at ? "restarting" : "exited", held: null, blocked: false, remedy: null };
   }

@@ -41,7 +41,7 @@ An explicit task given with the skill still runs normally: join, then work the l
    tt instructions show --json
    ```
 
-   The join result lists current members (and `room_handoff` if this room inherited a room logbook; run `tt handoff show --json` once to read it). If an expected peer is absent, let the normal wait deliver its join event; do not poll room state or sleep for a join window.
+   The join result lists current members (and `room_handoff` if you have not read the active room handoff; run `tt handoff show --json` once to read it). If an expected peer is absent, let the normal wait deliver its join event; do not poll room state or sleep for a join window.
 
    The room comes from your directory, never from above the repository: an existing nested room, else the nearest `.talking-stick/room.toml`, else the repository's root room. Room-aware commands honor `TT_ROOM`, and `--in <room>` overrides it for one command. Pass `--in` yourself only when told to work in a specific room. A launcher may pin you to the absolute path of a declared room. If that room closes, `tt join` and `tt chat` can reopen it by that path.
 
@@ -195,12 +195,14 @@ tt handoff [--in ROOM] --json                             # request a story from
 tt handoff add --stdin [--snapshot ID] --json <<'EOF'
 Your account of the history, what you learned, how you see peers, and open threads.
 EOF
-tt handoff show [room] [--snapshot ID] --json             # read structured requested + stories from SQLite (text prints logbook + missing authors)
+tt handoff show [room] [--snapshot ID] --json             # read the briefing, story progress and activity since it was saved
+tt handoff clear [--in ROOM]                              # clear the active briefing
 tt handoff export <new-directory> [--snapshot ID] --json  # write CONTEXT.md + separate per-member Markdown files to a new dir
 tt handoff import <directory> --json                      # import an exported bundle into this room
 ```
 
-- When `tt join --json` reports `room_handoff`, this room inherited a logbook (matched privately in the data dir by `.talking-stick/room.toml`'s declaration `id` and scope). Run `tt handoff show --json` once so you start with every prior member's voice. Inheritance copies stories with their authors and dates, never members, turns, leases, or permissions.
+- When `tt join --json` reports `room_handoff`, read it with `tt handoff show --json`. The pointer is hidden for you once you read that snapshot. Its age and room activity show how much work has happened since it was saved. A newer handoff replaces it, and `tt handoff clear` ends it explicitly. A break or reopen keeps it current. Cleared and replaced snapshots remain readable by explicit ID.
+- Inheritance uses the declaration ID and room scope. It carries the logbook and its authors and dates. Members, turns, leases and permissions stay with the original room.
 - When a room handoff request arrives, write your own narrative via `tt handoff add --stdin` (passing `--snapshot ID` if specified). You do not need the stick to add your story, and your story stays separate from every peer's.
 - Keep narratives private in the data dir by default; use `export` / `import` only when intentionally moving a logbook to another checkout or machine.
 

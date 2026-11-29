@@ -460,6 +460,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "liaison_set",
   "keeper_changed",
   "worker_held",
+  "pane_handoff",
   "message_sent",
   "room_closing",
   "down_requested",
@@ -999,7 +1000,7 @@ export class TalkingStickService {
         room_state: this.mapRoom(roomInspection, now),
         keeper: this.roomKeeperIdentity(roomSelection.room.room_id),
         handoff_template: handoffTemplate(),
-        ...(!existingMember ? this.joinHandoff(freshRoom) : {}),
+        ...this.joinHandoff(freshRoom, input.agent_id),
         ...(recovered ? { recovered: recovered.recovery } : {}),
         ...(recoveryCredential ? { recovery_credential: recoveryCredential } : {})
       };
@@ -4213,9 +4214,17 @@ export class TalkingStickService {
     })[0]?.agent_id ?? null;
   }
 
-  private joinHandoff(room: PathRoomRow): { room_handoff?: RoomHandoffPointer } {
-    const pointer = new RoomHandoffStore(this.db).pointer(room.canonical_path, room.room_id);
-    return pointer?.inherited ? { room_handoff: pointer } : {};
+  private handoffReaderId(roomId: string, agentId: string): string {
+    const consoleId = /^(human:.+):chat:[a-f0-9]{8}$/.exec(agentId);
+    // Each console has its own membership, but reopening it does not change the reader.
+    return consoleId && this.getMember(roomId, agentId)?.session_kind === HUMAN_CHAT_SESSION_KIND
+      ? consoleId[1]! : agentId;
+  }
+
+  private joinHandoff(room: PathRoomRow, agentId: string): { room_handoff?: RoomHandoffPointer } {
+    const reader = this.handoffReaderId(room.room_id, agentId);
+    const pointer = new RoomHandoffStore(this.db).pointer(room.canonical_path, room.room_id, reader);
+    return pointer ? { room_handoff: pointer } : {};
   }
 
   roomHandoffPointer(roomId: string): RoomHandoffPointer | null {
@@ -4224,7 +4233,22 @@ export class TalkingStickService {
   }
 
   showRoomHandoff(roomId: string, snapshotId?: string): RoomHandoffLogbook | null {
-    return new RoomHandoffStore(this.db).show(this.requireRoom(roomId).canonical_path, snapshotId, roomId);
+    return new RoomHandoffStore(this.db).show(this.requireRoom(roomId).canonical_path, snapshotId);
+  }
+
+  readRoomHandoff(roomId: string, agentId: string, snapshotId?: string) {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      return new RoomHandoffStore(this.db).read(room.canonical_path, roomId, this.handoffReaderId(roomId, agentId), snapshotId);
+    });
+  }
+
+  clearRoomHandoff(roomId: string, agentId: string): boolean {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(roomId);
+      this.requireRoomHandoffWriter(room, agentId);
+      return new RoomHandoffStore(this.db).clear(room.canonical_path, roomId);
+    });
   }
 
   startRoomHandoff(roomId: string, agentId: string): RoomHandoffLogbook & { declaration?: RoomHandoffDeclarationChange } {
@@ -4253,8 +4277,10 @@ export class TalkingStickService {
       "## Open goals", ...goals.map(goal => `- ${goal.goal_id}: ${goal.brief} (done when: ${goal.completion_criterion})`),
       "## Open blockers", ...blockers.map(blocker => `- ${blocker.blocker_id}: ${blocker.body}`)
     ].join("\n");
-    const snapshot = new RoomHandoffStore(this.db).insert(room.canonical_path, roomId,
-      { source_path: room.canonical_path, created_at: timestamp, context, requested, stories: [] });
+    const handoffs = new RoomHandoffStore(this.db);
+    const snapshot = handoffs.insert(room.canonical_path, roomId,
+      { source_path: room.canonical_path, created_at: timestamp, context, requested, stories: [] },
+      this.latestEventSeq(roomId));
     const message = `Room handoff ${snapshot.snapshot_id}: write a short first-person account of your work, what you learned, and what the next session should know. Submit it with tt handoff add --in ${roomId} --snapshot ${snapshot.snapshot_id} --stdin. This is a room logbook and does not move the stick.`;
     for (const recipient of requested) {
       if (recipient !== agentId) {
@@ -4262,6 +4288,8 @@ export class TalkingStickService {
           message, "normal", timestamp, "visitor");
       }
     }
+    // The snapshot's own story requests do not count as later room work.
+    handoffs.setActivityCursor(snapshot.snapshot_id, this.latestEventSeq(roomId));
     return { ...snapshot, ...(declaration ? { declaration } : {}) };
   }
 
@@ -4282,7 +4310,8 @@ export class TalkingStickService {
       const room = this.requireRoom(roomId);
       this.requireRoomHandoffWriter(room, agentId);
       const declaration = enableRoomHandoff(room.canonical_path);
-      const imported = new RoomHandoffStore(this.db).insert(room.canonical_path, roomId, logbook);
+      const imported = new RoomHandoffStore(this.db).insert(room.canonical_path, roomId, logbook,
+        this.latestEventSeq(roomId));
       return { ...imported, ...(declaration ? { declaration } : {}) };
     });
   }
@@ -4648,7 +4677,7 @@ export class TalkingStickService {
   private requireRoomHandoffWriter(room: PathRoomRow, agentId: string): void {
     if (room.state === "closed") throw new ProtocolError("room_closed", "The room is closed.");
     if (!agentId.startsWith("human:") && !this.getMember(room.room_id, agentId)) {
-      throw new ProtocolError("unknown_member", "Join this room before starting a handoff.");
+      throw new ProtocolError("unknown_member", "Join this room before changing its handoff.");
     }
   }
 
@@ -5578,6 +5607,16 @@ export class TalkingStickService {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
         inbox.harness_session_id, inbox.host_id, inbox.transport);
     this.wakeRooms.add(roomId);
+  }
+
+  /** One line in the room for each agent `rooms up --panes` moved, or failed to move, from a headless worker into a pane. */
+  recordPaneHandoff(input: { room_id: string; actor: string; body: string }): number {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      return this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "pane_handoff",
+        from_agent_id: input.actor, to_agent_id: null, handoff: null, reason: null, created_at: this.now().toISOString(),
+        payload: { body: input.body, delivery_hint: "normal" } });
+    });
   }
 
   /**
@@ -9727,7 +9766,8 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
-      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || row.event_type === "worker_held" ? stored
+      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || row.event_type === "worker_held" ||
+      row.event_type === "pane_handoff" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {

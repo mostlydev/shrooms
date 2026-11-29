@@ -133,7 +133,17 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     const resolvedSocket = resolveBindSocketPath(root.dir, { env: options.env, tmpRoot: options.tmpRoot });
     const priorSocketPaths = [...new Set([paths.legacySocket, ...knownSocketPaths])]
       .filter((candidate) => candidate !== resolvedSocket.socketPath);
-    const server = new Server({ store, adapters: options.adapters, processLiveness: liveness,
+    // A tick asked for while one runs follows it at once; otherwise the pending wait is cut short.
+    let ticking = false;
+    let tickRequested = false;
+    let runTick: () => Promise<void> = async () => {};
+    const requestTick = () => {
+      if (stopping) return;
+      if (ticking || !timer) { tickRequested = true; return; }
+      clearTimeout(timer);
+      timer = setTimeout(() => { void runTick(); }, 0);
+    };
+    const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, requestTick,
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
       priorSocketPaths, dataDir: options.dataDir, bootstrap: true,
       stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });
@@ -150,6 +160,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     const interval = options.tickIntervalMs ?? TICK_INTERVAL_MS;
     const tick = async () => {
       if (stopping) return;
+      ticking = true;
+      tickRequested = false;
       let delay = interval;
       let intakeHealthy = false;
       try {
@@ -188,8 +200,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
           log(`socket path prune failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      ticking = false;
+      if (tickRequested) delay = 0;
       if (!stopping) timer = setTimeout(() => { void tick(); }, delay);
     };
+    runTick = tick;
     void tick();
     await stopped;
   } finally {

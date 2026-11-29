@@ -34,6 +34,7 @@ const BOOLEAN_FLAGS = new Set([
   "headless",
   "operator-requested",
   "pane",
+  "panes",
   "park",
   "print",
   "project",
@@ -51,6 +52,9 @@ const BOOLEAN_FLAGS = new Set([
   "version",
   "wait"
 ]);
+
+// Spellings that mean the same option: `--panes` and `--pane` are one flag on up and invite.
+const OPTION_ALIASES: Record<string, string> = { panes: "pane" };
 
 export function parseCommand(argv: string[]): ParsedCommand {
   let name = "";
@@ -104,7 +108,8 @@ function consumeLongOption(
     options.set("set-goal", token.slice("--set-goal=".length));
     return index;
   }
-  const key = token.slice(2);
+  const raw = token.slice(2);
+  const key = OPTION_ALIASES[raw] ?? raw;
   if (key === "save" && commandName === "up") {
     const next = argv[index + 1];
     if (!next || next === "-h" || next.startsWith("--")) {
