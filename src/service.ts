@@ -3792,6 +3792,70 @@ export class TalkingStickService {
     await Promise.all([...this.wakeJobs].filter(([, target]) => (!roomId || target.room === roomId) && (!agentId || target.agent === agentId)).map(([job]) => job));
   }
 
+  /**
+   * Re-arms server endpoints whose delivery failed before any write (definite
+   * socket-connect failure such as ENOENT/ECONNREFUSED during a /tmp reap
+   * window) and flushes them while the listener is healthy. Also picks up any
+   * connect-failed endpoint already marked wake_pending = 1 from an earlier
+   * interrupted flush. Permanent server refusals and post-write ambiguous
+   * attempts are never retried here.
+   */
+  async flushServerWakes(socketPath: string): Promise<number> {
+    const targets = this.writeTransaction(() => {
+      this.db.prepare(`
+        UPDATE member_wake_endpoints
+        SET wake_pending = 1, wake_reason = COALESCE(wake_reason, 'message')
+        WHERE transport = 'server' AND host_id = ?
+          AND substr(address, 1, length(?) + 1) = ? || '#'
+          AND last_status = 'failed' AND awaiting_wait = 0 AND wake_pending = 0
+          AND last_error_detail LIKE 'connect:%'
+          AND EXISTS (
+            SELECT 1 FROM native_event_receipts n
+            WHERE n.room_id = member_wake_endpoints.room_id
+              AND n.agent_id = member_wake_endpoints.agent_id
+              AND n.consumed_at IS NULL
+          )
+      `).run(this.hostId, socketPath, socketPath);
+      return this.db.prepare<[string, string, string], { room_id: string; agent_id: string }>(`
+        SELECT DISTINCT e.room_id, e.agent_id
+        FROM member_wake_endpoints e
+        WHERE e.transport = 'server' AND e.host_id = ?
+          AND substr(e.address, 1, length(?) + 1) = ? || '#'
+          AND e.last_status = 'failed' AND e.awaiting_wait = 0 AND e.wake_pending = 1
+          AND e.last_error_detail LIKE 'connect:%'
+          AND EXISTS (
+            SELECT 1 FROM native_event_receipts n
+            WHERE n.room_id = e.room_id AND n.agent_id = e.agent_id AND n.consumed_at IS NULL
+          )
+      `).all(this.hostId, socketPath, socketPath);
+    });
+    if (!targets.length) return 0;
+    await Promise.all(targets.map((target) => this.flushWakes(target.room_id, target.agent_id)));
+    return targets.length;
+  }
+
+  /** Returns which of the candidate socket paths still have room membership or guard rows. */
+  referencedServerSocketPaths(socketPaths: readonly string[]): Set<string> {
+    const retained = new Set<string>();
+    const hasMemberships = Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'managed_room_memberships'").get());
+    const hasGuards = Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'managed_room_guards'").get());
+    for (const sock of socketPaths) {
+      if (!sock) continue;
+      if (hasMemberships && this.db.prepare(
+        "SELECT 1 FROM managed_room_memberships WHERE host_id = ? AND substr(address, 1, length(?) + 1) = ? || '#' LIMIT 1"
+      ).get(this.hostId, sock, sock)) {
+        retained.add(sock);
+        continue;
+      }
+      if (hasGuards && this.db.prepare(
+        "SELECT 1 FROM managed_room_guards WHERE host_id = ? AND substr(address, 1, length(?) + 1) = ? || '#' LIMIT 1"
+      ).get(this.hostId, sock, sock)) {
+        retained.add(sock);
+      }
+    }
+    return retained;
+  }
+
   // Not async on purpose: send errors (closed room, unknown recipient) throw
   // synchronously so callers can tell them apart from wake delivery.
   // onDelivery reports each recipient as soon as its own wake settles, so one

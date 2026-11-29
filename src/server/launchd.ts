@@ -34,6 +34,7 @@ export interface ParsedLaunchAgentPlist {
   program: string[];
   dataDir: string | null;
   stateBase: string | null;
+  socketBase: string | null;
   searchPath: string | null;
   logPath: string | null;
 }
@@ -55,6 +56,7 @@ export function parseLaunchAgentPlist(plist: string, stateKey = "TT_SERVER_STATE
     program,
     dataDir: stringFor("TALKING_STICK_DATA_DIR"),
     stateBase: stringFor(stateKey),
+    socketBase: stringFor("TT_SERVER_SOCKET_DIR"),
     searchPath: stringFor("PATH"),
     logPath: stringFor("StandardOutPath")
   };
@@ -127,7 +129,7 @@ export function launchdDomain(): string {
 }
 
 /** The agent runs tt server run for one data directory, with owner-only files. */
-export function launchAgentPlist(input: { program: string[]; dataDir: string; logPath: string; stateBase?: string; searchPath?: string }): string {
+export function launchAgentPlist(input: { program: string[]; dataDir: string; logPath: string; stateBase?: string; socketBase?: string; searchPath?: string }): string {
   const args = input.program.map((arg) => `    <string>${xml(arg)}</string>`).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -144,7 +146,9 @@ ${args}
     <key>TALKING_STICK_DATA_DIR</key>
     <string>${xml(input.dataDir)}</string>${input.stateBase ? `
     <key>TT_SERVER_STATE_DIR</key>
-    <string>${xml(input.stateBase)}</string>` : ""}${input.searchPath ? `
+    <string>${xml(input.stateBase)}</string>` : ""}${input.socketBase ? `
+    <key>TT_SERVER_SOCKET_DIR</key>
+    <string>${xml(input.socketBase)}</string>` : ""}${input.searchPath ? `
     <key>PATH</key>
     <string>${xml(input.searchPath)}</string>` : ""}
   </dict>
@@ -250,6 +254,7 @@ export interface InstallLaunchAgentOptions {
   dataDir: string;
   logPath: string;
   stateBase?: string;
+  socketBase?: string;
   searchPath?: string;
   homeDir?: string;
   launchctl?: LaunchctlRunner;

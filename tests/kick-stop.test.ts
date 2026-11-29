@@ -96,7 +96,7 @@ test.skipIf(process.platform === "win32")("managed stops queue through the serve
     pgid: t.pid, state: "idle", session_id: "native-1", started_at: "now", delivery_token_hash: deliveryTokenHash("test") });
   expect(t.preview("claude:worker")).toMatchObject({ method: "none", description: expect.stringContaining("belongs to the server") });
   t.service.registerNativeWakeEndpoint({ room_id: t.room, agent_id: "claude:worker", transport: "server",
-    address: `${paths.socket}#worker@1`, secret: "test", host_id: t.host, harness_session_id: "harness:native-1" });
+    address: `${paths.legacySocket}#worker@1`, secret: "test", host_id: t.host, harness_session_id: "harness:native-1" });
   expect(t.preview("claude:worker")).toMatchObject({ method: "server", description: expect.stringContaining("worker#1") });
   expect((await t.kick("claude:worker")).stop.result).toBe("Server stop queued for worker#1.");
   expect(store.worker("worker")?.desired).toBe("stopped");

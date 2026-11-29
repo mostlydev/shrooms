@@ -231,7 +231,7 @@ test.skipIf(process.platform === "win32")("a joined server generation appears on
     harness_host_id: host, harness_process_started_at: processStart, session_kind: "harness_cli"
   } });
   service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "server",
-    address: `${paths.socket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
+    address: `${paths.legacySocket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
 
   const preview = await cli("room", "down", "--print", "--agent", OPERATOR, "--json");
   expect(preview.unmatched_workers).toEqual([]);
@@ -244,7 +244,7 @@ test.skipIf(process.platform === "win32")("a joined server generation appears on
   expect(store.db.prepare("SELECT json_extract(detail, '$.reason') AS reason FROM audit WHERE worker_id = ? AND action = 'membership_stop'")
     .get(workerId)).toEqual({ reason: "room_down" });
   createRoomBridge(service).recordStoppedDeparture!(
-    `${paths.socket}#${workerId}@1`, deliveryTokenHash(token), now, stopped.desired_version);
+    `${paths.legacySocket}#${workerId}@1`, deliveryTokenHash(token), now, stopped.desired_version);
   expect(service.db.prepare("SELECT departure, operator_version FROM managed_room_memberships WHERE room_id = ?").get(room))
     .toEqual({ departure: "left", operator_version: stopped.desired_version });
   expect(await cli("down", "--agent", OPERATOR, "--json")).toMatchObject({

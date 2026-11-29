@@ -66,9 +66,11 @@ describe("where server state lives", () => {
     expect(serverRootFor(dataDir, env).dir.startsWith(fs.realpathSync(env.TT_SERVER_STATE_DIR!))).toBe(true);
   });
 
-  test("a root too long for its sockets is refused, naming the override", () => {
+  test("a long state directory is accepted now that sockets live outside the state root", () => {
     const { dataDir } = dirs();
-    expect(() => serverRootFor(dataDir, { TT_SERVER_STATE_DIR: `/tmp/${"x".repeat(90)}` })).toThrow("TT_SERVER_STATE_DIR");
+    const longBase = `/tmp/${"x".repeat(90)}`;
+    const root = serverRootFor(dataDir, { TT_SERVER_STATE_DIR: longBase });
+    expect(root.dir.startsWith(canonicalPath(longBase))).toBe(true);
   });
 
   test("a root is initialized once, and one recorded for another data directory is refused", () => {
@@ -483,7 +485,7 @@ describe("tt server migrate", () => {
   test("status, a removed control or an unknown action with no state at all creates nothing", async () => {
     const { dataDir, env } = dirs();
     const run = cli(dataDir, env);
-    expect(await run(["status"])).toEqual({ daemon: "stopped", workers: [], recent_requests: [] });
+    expect(await run(["status"])).toEqual({ daemon: "stopped", socket_path: null, workers: [], recent_requests: [] });
     for (const args of [["approve", "a1"], ["deny", "a1"], ["interrupt", "w1"], ["reconcile", "b1"], ["frobnicate"]]) {
       await expect(run(args)).rejects.toThrow();
     }

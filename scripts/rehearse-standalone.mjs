@@ -61,6 +61,9 @@ try {
   }
   const joined = run(["join"]);
   check(Boolean(joined.room_id), "join creates the repository room", joined);
+  const serverStatus = run(["server", "status"]);
+  check(serverStatus.daemon === "stopped" && Array.isArray(serverStatus.workers),
+    "server status works under the rehearsal home", serverStatus);
   const turn = run(["wait", "--claim", "--timeout", "10"]);
   check(turn.status === "your_turn", "wait --claim grants the turn", turn);
   check(Number.isSafeInteger(turn.guardian_pid) && turn.guardian_pid > 0, "the turn has a guardian", turn);

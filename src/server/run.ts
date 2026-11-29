@@ -5,11 +5,12 @@ import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
 import type { Harness, HarnessAdapter } from "./adapter.js";
-import { Server, acquireOwnerLock, type ProcessLivenessReader } from "./daemon.js";
+import { Server, acquireServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
 import { createRoomBridge } from "./room-bridge.js";
 import { ServerStore, serverDatabasePath } from "./state.js";
-import { workerStateDirectory, prepareServerRoot } from "./root.js";
+import { workerStateDirectory, prepareServerRoot, pruneKnownSocketPaths, readKnownSocketPaths, recordLastSocketPath } from "./root.js";
+import { resolveBindSocketPath } from "./socket-path.js";
 
 // The server daemon: one per data directory, in the foreground. launchd
 // keeps it running when installed; tt server run starts it by hand.
@@ -19,14 +20,14 @@ export const TICK_INTERVAL_MS = 30_000;
 export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
 export const LOG_KEEP = 3;
 
-/** Every server-owned path, all under its state root (see root.ts). */
+/** Durable server-owned paths under its state root (see root.ts). The live socket lives in owner.lock. */
 export function serverPaths(stateDir: string) {
   const dir = stateDir;
   return {
     dir,
     database: serverDatabasePath(stateDir),
-    /** Workers are given this one only, for tt deliveries. */
-    socket: path.join(dir, "intake.sock"),
+    /** Pre-0.45 socket path inside the state root; used for legacy cutover and mixed-version reads only. */
+    legacySocket: path.join(dir, "intake.sock"),
     lock: path.join(dir, "owner.lock"),
     log: path.join(dir, "logs", "daemon.log"),
     /** Only what escapes the daemon's own log, such as a crash; launchd holds it open. */
@@ -80,11 +81,19 @@ export interface RunServerOptions {
   log?: (line: string) => void;
   processLiveness?: ProcessLivenessReader;
   service?: TalkingStickService;
+  env?: NodeJS.ProcessEnv;
+  tmpRoot?: string;
+}
+
+function removeStaleSocket(filePath: string): void {
+  try {
+    if (fs.lstatSync(filePath).isSocket()) fs.unlinkSync(filePath);
+  } catch { /* absent or not a socket */ }
 }
 
 export async function runServer(options: RunServerOptions): Promise<void> {
   // Refuses while older state in the data directory still waits to move.
-  const root = prepareServerRoot(options.dataDir);
+  const root = prepareServerRoot(options.dataDir, options.env);
   const paths = serverPaths(root.dir);
   fs.mkdirSync(path.dirname(paths.log), { recursive: true, mode: 0o700 });
   const log = options.log ?? ((line: string) => process.stderr.write(`${new Date().toISOString()} ${line}\n`));
@@ -92,10 +101,12 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   // Ownership names this exact process; without its start time it can't be proven later.
   const selfStartedAt = getCurrentProcessStartedAt();
   if (!selfStartedAt?.trim()) throw new Error("The server can't read its own process start time, so it won't take ownership.");
-  const release = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: selfStartedAt }, liveness);
+  const ownerSelf = { pid: process.pid, process_started_at: selfStartedAt };
+  // Explicit socket_path: null distinguishes a starting 0.45+ daemon from a legacy 0.44.1 lock.
+  const lock = acquireServerOwnerLock(paths.lock, { ...ownerSelf, socket_path: null }, liveness);
   // Everything opened after the lock registers its cleanup, so any failure,
   // at startup or later, closes it all and releases ownership, newest first.
-  const cleanups: Array<() => unknown> = [release];
+  const cleanups: Array<() => unknown> = [() => lock.release()];
   let stopping = false;
   let timer: NodeJS.Timeout | null = null;
   try {
@@ -118,25 +129,56 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       options.signal?.removeEventListener("abort", onSignal);
     });
     if (options.signal?.aborted) stopRequested();
+    const knownSocketPaths = readKnownSocketPaths(root.dir);
+    const resolvedSocket = resolveBindSocketPath(root.dir, { env: options.env, tmpRoot: options.tmpRoot });
+    const priorSocketPaths = [...new Set([paths.legacySocket, ...knownSocketPaths])]
+      .filter((candidate) => candidate !== resolvedSocket.socketPath);
     const server = new Server({ store, adapters: options.adapters, processLiveness: liveness,
-      bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: paths.socket, dataDir: options.dataDir, bootstrap: true,
+      bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
+      priorSocketPaths, dataDir: options.dataDir, bootstrap: true,
       stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });
     cleanups.push(() => server.shutdown());
-    const intake = await startIntakeServer(paths.socket, (message) => server.acceptIntake(message));
+    const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));
     cleanups.push(() => intake.close());
+    lock.update({ ...ownerSelf, socket_path: intake.socketPath });
+    recordLastSocketPath(root, intake.socketPath);
+    if (paths.legacySocket !== intake.socketPath) removeStaleSocket(paths.legacySocket);
     server.reconcileStartup();
-    log(`server running (pid ${process.pid}, ${paths.socket})`);
+    log(`server running (pid ${process.pid}, ${intake.socketPath})`);
     // launchd reopens its file at each spawn, so rotating it here applies from the next one.
     rotateLog(paths.launchdLog);
     const interval = options.tickIntervalMs ?? TICK_INTERVAL_MS;
     const tick = async () => {
       if (stopping) return;
       let delay = interval;
+      let intakeHealthy = false;
+      try {
+        const rebound = await intake.ensureListening();
+        intakeHealthy = true;
+        if (rebound) log(`intake socket missing; rebound ${intake.socketPath}`);
+      } catch (error) {
+        log(`intake socket check failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
       try {
         const sooner = await server.tick();
         if (sooner != null && sooner < delay) delay = Math.max(0, sooner);
       } catch (error) {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (intakeHealthy && !stopping) {
+        try {
+          await service.flushServerWakes(intake.socketPath);
+        } catch (error) {
+          log(`server wake retry failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (priorSocketPaths.length && !stopping && !server.hasPriorGenerations()) {
+        try {
+          const retained = service.referencedServerSocketPaths(priorSocketPaths);
+          pruneKnownSocketPaths(root, intake.socketPath, retained);
+        } catch (error) {
+          log(`socket path prune failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
       if (!stopping) timer = setTimeout(() => { void tick(); }, delay);
     };
