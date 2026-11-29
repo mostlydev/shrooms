@@ -512,6 +512,77 @@ describe("findOccupiedSeat", () => {
   });
 });
 
+describe("seat census worker rules", () => {
+  const roomPath = fs.realpathSync(os.tmpdir());
+  const worker = (fields: Record<string, unknown>) => ({
+    worker_id: "tmp-codex", harness: "codex", cwd: roomPath, desired: "running", hold_reason: null, generation: null, ...fields
+  }) as never;
+  const seat = (fields: Record<string, unknown>) =>
+    findOccupiedSeat({ harness: "codex", roomCanonicalPath: roomPath, members: [], workers: [worker(fields)] });
+
+  test("a held running worker keeps its seat and names its remedy", () => {
+    expect(seat({ hold_reason: "crash_loop" })).toMatchObject({ source: "worker", id: "tmp-codex", state: "held: crash_loop",
+      detail: `codex already has a headless worker tmp-codex (held: crash_loop) for this room (${roomPath}). Next: tt server resume tmp-codex.` });
+    expect(seat({ hold_reason: "resume_failed" })?.detail).toContain("Next: tt server restart tmp-codex --fresh.");
+  });
+
+  test("a paused worker keeps its seat", () => {
+    expect(seat({ desired: "paused" })?.detail)
+      .toBe(`codex already has a headless worker tmp-codex (paused) for this room (${roomPath}). Next: tt server resume tmp-codex.`);
+  });
+
+  test("a stopped worker keeps its seat until its generation ends", () => {
+    const live = { generation: 3, state: "busy", ended_at: null };
+    expect(seat({ desired: "stopped", generation: live })?.state).toBe("stopping");
+    expect(seat({ desired: "stopped", generation: { ...live, state: "dead", ended_at: new Date().toISOString() } })).toBeNull();
+    expect(seat({ desired: "stopped", hold_reason: "crash_loop" })).toBeNull();
+  });
+
+  test("a running worker reports its generation state", () => {
+    expect(seat({})?.state).toBe("starting");
+    expect(seat({ generation: { generation: 1, state: "busy", ended_at: null } })?.detail)
+      .toBe(`codex already has a headless worker tmp-codex (busy) for this room (${roomPath}).`);
+  });
+});
+
+describe("tt invite against held and paused workers", () => {
+  test("a held running worker blocks a second invite and names the resume command", async () => {
+    const t = createTestEnv();
+    await t.runInvite(["codex"]);
+    t.openServerStore().db.prepare("UPDATE workers SET hold_reason = 'crash_loop' WHERE worker_id = 'shrooms-codex'").run();
+    await expect(t.runInvite(["codex"])).rejects.toThrow(
+      /shrooms-codex \(held: crash_loop\).*Next: tt server resume shrooms-codex\./);
+    await expect(t.runInvite(["codex", "--print"])).rejects.toThrow(/Next: tt server resume shrooms-codex\./);
+    expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(1);
+  });
+
+  test("a paused worker blocks an invite; a stopped one whose session ended is restarted", async () => {
+    const t = createTestEnv();
+    await t.runInvite(["codex"]);
+    const store = t.openServerStore();
+    const at = new Date().toISOString();
+    store.setDesired("shrooms-codex", "paused", "human:test", at);
+    await expect(t.runInvite(["codex"])).rejects.toThrow(/\(paused\).*Next: tt server resume shrooms-codex\./);
+    store.recordGeneration({ worker_id: "shrooms-codex", generation: 1, pid: 12, process_started_at: "started",
+      pgid: 12, session_id: "native-1", state: "idle", started_at: at });
+    store.setDesired("shrooms-codex", "stopped", "human:test", at);
+    await expect(t.runInvite(["codex"])).rejects.toThrow(/\(stopping\)/);
+    store.endGeneration("shrooms-codex", 1, at, { reason: "stopped" });
+    expect(await t.runInvite(["codex"])).toMatchObject({ worker_id: "shrooms-codex", worker_action: "restarted" });
+  });
+
+  test("a headless invite waits for the room launch lock", async () => {
+    const t = createTestEnv();
+    const release = acquireLaunchLock(t.dataDir, t.room.canonical_path);
+    try {
+      await expect(t.runInvite(["codex"])).rejects.toThrow(/Another tt up may be launching/);
+    } finally {
+      release();
+    }
+    expect(t.openServerStore().worker("shrooms-codex")).toBeNull();
+  }, 15_000);
+});
+
 describe("compiled CLI routing for tt invite and tt room invite", () => {
   test("routes both top-level invite and room invite alias through dist/cli.js and links TT_INVITE_ID on join", () => {
     const t = createTestEnv();

@@ -23,6 +23,7 @@ import type { LaunchRecord } from "./launch-record.js";
 import type { PaneBackend } from "./pane-backend.js";
 import { resolveContextPath } from "./path-resolution.js";
 import type { ProcessInspector } from "./process-utils.js";
+import type { SeatOccupant } from "./seat-census.js";
 import { resolvePrimarySkillTargetPath } from "./skill-install.js";
 import type { RoomMember } from "./types.js";
 
@@ -129,6 +130,8 @@ export interface PlanWorkspaceLaunchInput {
   record?: LaunchRecord | null;
   /** An explicit up treats previous pane attempts as diagnostics. */
   recover_stale_launches?: boolean;
+  /** Seats a headless worker already holds in this room; those agents are skipped. */
+  occupied_seats?: Partial<Record<LaunchAgent, SeatOccupant>>;
   /** Skip opening a chat console (used by single-agent invite). */
   skip_chat?: boolean;
   /** Optional per-agent --model overrides for pane launches. */
@@ -251,9 +254,10 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       checks.push({ name: "leftover pane", status: "uncertain",
         detail: `Earlier ${agent} pane ${previous.pane_id} has no live room member.` });
     }
+    const seat = live ? undefined : input.occupied_seats?.[agent];
     const skillPath = resolvePrimarySkillTargetPath(adapter.harness as HarnessId, { homeDir: input.homeDir });
     const skillFile = path.join(skillPath, "SKILL.md");
-    if (!live) {
+    if (!live && !seat) {
       if (fs.existsSync(skillFile)) checks.push({ name: `${agent} skill`, status: "ok", detail: skillFile });
       else checks.push({ name: `${agent} skill`, status: "failed", detail: `${skillFile} is missing.`, remedy: `tt install ${adapter.harness}` });
     }
@@ -281,6 +285,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       : baseName;
     let decision: Pick<LaunchAgentPlan, "action" | "reason">;
     if (live) decision = { action: "skip", reason: `${live.agent_id} is already live in this room.` };
+    else if (seat) decision = { action: "skip", reason: seat.detail };
     else if (input.recover_stale_launches) decision = { action: "launch" };
     else decision = decideAgent(agent, adapter, herdrName, input, herdrAgents);
     const model = input.agent_models?.[agent];
@@ -306,7 +311,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     }
     for (const agent of input.agents) {
       const plan = agents.find(candidate => candidate.agent === agent);
-      if (plan?.opencode_v2 || input.recover_stale_launches && plan?.action === "skip") continue;
+      if (plan?.opencode_v2 || (input.recover_stale_launches || input.occupied_seats?.[agent]) && plan?.action === "skip") continue;
       const kind = agent === "antigravity" ? "antigravity-cli" : agent;
       const line = integrationStatus.split(/\r?\n/).find((value) => value.startsWith(`${kind}: `));
       const state = line?.slice(kind.length + 2) ?? "";

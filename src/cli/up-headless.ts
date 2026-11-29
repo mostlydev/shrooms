@@ -7,8 +7,8 @@ import { resolveDataDir } from "../config.js";
 import { DEFAULT_AGENT_PAIR, readLaunchDefaults, resolveAgentChoice } from "../launch-defaults.js";
 import { acquireLaunchLock } from "../launch-record.js";
 import type { RoomMember } from "../types.js";
-import { isLiveMember } from "../launch-identity.js";
 import { resolveContextPath } from "../path-resolution.js";
+import { findOccupiedSeat } from "../seat-census.js";
 import { resolvePrimarySkillTargetPath } from "../skill-install.js";
 import { resolveOpenCodeV2Executable } from "../server/adapters/opencode-gate.js";
 import type { WorkerSpec } from "../server/adapter.js";
@@ -23,7 +23,7 @@ import {
   type ServerDaemonStatus,
   type ServerWorkerStatus
 } from "../server/snapshot.js";
-import { ServerStore } from "../server/state.js";
+import { ServerStore, type HoldReason } from "../server/state.js";
 import {
   findOnPath,
   installedLaunchAgents,
@@ -31,6 +31,7 @@ import {
   parseLaunchAgents,
   type LaunchAgent
 } from "../workspace-launch.js";
+import { holdRemedy } from "./chat-server.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
@@ -66,7 +67,7 @@ export interface HeadlessWorker {
   unrestricted: boolean;
   /** For an existing worker: what the server last recorded. */
   desired?: string;
-  hold_reason?: string | null;
+  hold_reason?: HoldReason | null;
 }
 
 export type HeadlessService =
@@ -365,16 +366,19 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
 
   const readMembers = (roomId: string | undefined) =>
     roomId ? runtime.commands.getRoomState({ room_id: roomId, read_only: true }).members : [];
-  const plan = (existing: readonly ServerWorkerStatus[], members: RoomMember[], notices: string[]): HeadlessWorker[] => {
+  const plan = (existing: readonly ServerWorkerStatus[], members: RoomMember[], notices: string[],
+    seatRoomPath = roomPath): HeadlessWorker[] => {
     const conflicts: string[] = [];
     const planned = agents.flatMap((agent): HeadlessWorker[] => {
-      const live = members.find(member => member.process_liveness !== "gone" && isLiveMember(member, agent));
-      if (live) {
-        notices.push(`${agentLabel(agent)} is already live in this room as ${live.agent_id}.`);
-        return [];
-      }
       const harness = agent;
       const same = existing.find((worker) => worker.harness === harness && realDirectory(worker.cwd) === cwd);
+      // This folder's own worker is reported below, not as another seat.
+      const occupied = findOccupiedSeat({ harness, roomCanonicalPath: seatRoomPath, members,
+        workers: existing.filter((worker) => worker !== same) });
+      if (occupied) {
+        notices.push(occupied.detail);
+        return [];
+      }
       if (same) {
         return [{ agent, worker: same.worker_id, action: same.stop_reason ? "restart" : "exists",
           unrestricted: same.unrestricted === true, desired: same.desired, hold_reason: same.hold_reason }];
@@ -397,7 +401,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       if (worker.action === "exists" && worker.desired && worker.desired !== "running") {
         next.push(`${worker.worker} is ${worker.desired}; tt server resume ${worker.worker} starts it again.`);
       } else if (worker.action === "exists" && worker.hold_reason) {
-        next.push(`${worker.worker} is held (${worker.hold_reason}); see tt server status.`);
+        next.push(`${worker.worker} is held (${worker.hold_reason}); ${holdRemedy(worker.worker, worker.hold_reason)}.`);
       }
     }
     next.push(`Watch and direct the room: tt chat ${shellQuote(cwd)}`);
@@ -435,7 +439,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);
       workers = store.transaction(() => {
-        const planned = plan(readServerWorkers(store.db), members, skipped);
+        const planned = plan(readServerWorkers(store.db), members, skipped, target.canonical_path);
         for (const worker of planned) {
           if (worker.action === "restart") {
             const restarted = store.requestRestart(worker.worker, true, actor, at);

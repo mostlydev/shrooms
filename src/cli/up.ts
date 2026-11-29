@@ -7,6 +7,7 @@ import { acquireLaunchLock, readLaunchRecord, type LaunchRecord } from "../launc
 import { openPaneSession } from "../pane-backend.js";
 import { chatTerminalCapable, handleChatCommand } from "./chat.js";
 import { resolveContextPath } from "../path-resolution.js";
+import { findOccupiedSeat, readSeatWorkers, type SeatOccupant } from "../seat-census.js";
 import {
   DEFAULT_JOIN_TIMEOUT_MS,
   executeWorkspaceLaunch,
@@ -210,6 +211,7 @@ export async function handleUpCommand(
     const planFor = (roomId: string | null) => {
       membersRoomId = roomId;
       const plan = planWorkspaceLaunch({
+        occupied_seats: workerSeats(agents, roomKey, readSeatWorkers(dataDir, env)),
         agents,
         context_path: contextPath,
         topology,
@@ -333,6 +335,17 @@ function parseTopology(parsed: ParsedCommand): LaunchTopology {
     throw new Error("--new-tab and --new-workspace are mutually exclusive.");
   }
   return newWorkspace ? "new-workspace" : newTab ? "new-tab" : "here";
+}
+
+// Live members are matched by the planner itself; this adds headless workers.
+function workerSeats(agents: readonly LaunchAgent[], roomPath: string,
+  workers: ReturnType<typeof readSeatWorkers>): Partial<Record<LaunchAgent, SeatOccupant>> {
+  const seats: Partial<Record<LaunchAgent, SeatOccupant>> = {};
+  for (const harness of agents) {
+    const occupied = findOccupiedSeat({ harness, roomCanonicalPath: roomPath, members: [], workers });
+    if (occupied) seats[harness] = occupied;
+  }
+  return seats;
 }
 
 // Membership of the pinned room only; another room is a different room.

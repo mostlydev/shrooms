@@ -301,15 +301,8 @@ async function inviteHeadless(
     const same = workers.find((worker) =>
       worker.harness === harness && workerBelongsToRoom(worker.cwd, room.canonical_path)
     );
-    if (same) {
-      if (same.desired === "paused") {
-        throw new Error(`${same.worker_id} is paused for this room; resume it with \`tt server resume ${same.worker_id}\` or remove it first.`);
-      }
-      if (same.hold_reason && same.desired !== "stopped") {
-        throw new Error(`${same.worker_id} is held (${same.hold_reason}) for this room; check \`tt server status\` or stop and remove it first.`);
-      }
-      return { workerId: same.worker_id, action: "restart" };
-    }
+    // The census above leaves only a stopped worker with no live generation.
+    if (same) return { workerId: same.worker_id, action: "restart" };
     return { workerId: chooseWorkerName(roomName, cwd, harness, workers), action: "add" };
   };
 
@@ -347,86 +340,92 @@ async function inviteHeadless(
 
   const inviteId = randomUUID();
   const root = prepareServerRoot(dataDir, env);
-  const store = new ServerStore(serverPaths(root.dir).database);
+  // The room lock pane up, headless up and pane invite share; planWorker re-reads the census under it.
+  const release = acquireLaunchLock(dataDir, room.canonical_path);
   let applied: { workerId: string; action: "added" | "restarted"; previousRow: ReturnType<ServerStore["worker"]> };
-  try {
-    const at = new Date().toISOString();
-    applied = store.transaction(() => {
-      runtime.commands.assertRoomAdmission(room.room_id);
-      const planned = planWorker(readServerWorkers(store.db));
-      const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
-      const spec: WorkerSpec = {
-        worker_id: planned.workerId,
-        harness,
-        cwd,
-        ...(model ? { model } : {}),
-        permissions: defaultWorkerPermissions(harness, { restricted }),
-        env: [
-          ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
-          ...(harness === "opencode" && availability.openCodeExecutable
-            ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: availability.openCodeExecutable }]
-            : []),
-          { name: "TT_INVITE_ID", from: "literal" as const, value: inviteId }
-        ]
-      };
-      if (planned.action === "restart") {
-        const previousRow = store.worker(planned.workerId);
-        // Re-arm a stopped worker cleanly with the invited spec (model, permissions, invite id).
-        store.db.prepare(
-          `UPDATE workers
-           SET spec_json = ?, desired = 'running', desired_version = desired_version + 1,
-               fresh_next = 1, restart_next = 0, hold_reason = NULL, next_start_at = NULL
-           WHERE worker_id = ?`
-        ).run(JSON.stringify(spec), planned.workerId);
-        store.audit(at, actor, "invite_restart", planned.workerId, { harness, invite_id: inviteId });
-        return { workerId: planned.workerId, action: "restarted" as const, previousRow };
-      }
-      store.addWorker(spec, actor, at);
-      return { workerId: planned.workerId, action: "added" as const, previousRow: null };
-    });
-  } finally {
-    store.close();
-  }
-
   let created: ReturnType<Runtime["commands"]["createRoomInvite"]>;
   try {
-    created = runtime.commands.createRoomInvite(identity, {
-      invite_id: inviteId,
-      room_id: room.room_id,
-      harness,
-      mode: "headless",
-      worker_id: applied.workerId,
-      model: model ?? null,
-      restricted
-    });
-  } catch (error) {
-    // Roll back the server worker mutation so no worker is left without a matching invite.
-    const rollback = new ServerStore(serverPaths(root.dir).database);
+    const store = new ServerStore(serverPaths(root.dir).database);
     try {
-      rollback.transaction(() => {
-        if (applied.action === "added") {
-          rollback.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(applied.workerId);
-        } else if (applied.previousRow) {
-          rollback.db.prepare(
+      const at = new Date().toISOString();
+      applied = store.transaction(() => {
+        runtime.commands.assertRoomAdmission(room.room_id);
+        const planned = planWorker(readServerWorkers(store.db));
+        const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
+        const spec: WorkerSpec = {
+          worker_id: planned.workerId,
+          harness,
+          cwd,
+          ...(model ? { model } : {}),
+          permissions: defaultWorkerPermissions(harness, { restricted }),
+          env: [
+            ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
+            ...(harness === "opencode" && availability.openCodeExecutable
+              ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: availability.openCodeExecutable }]
+              : []),
+            { name: "TT_INVITE_ID", from: "literal" as const, value: inviteId }
+          ]
+        };
+        if (planned.action === "restart") {
+          const previousRow = store.worker(planned.workerId);
+          // Re-arm a stopped worker cleanly with the invited spec (model, permissions, invite id).
+          store.db.prepare(
             `UPDATE workers
-             SET spec_json = ?, desired = ?, desired_version = ?, fresh_next = ?, restart_next = ?, hold_reason = ?, next_start_at = ?
+             SET spec_json = ?, desired = 'running', desired_version = desired_version + 1,
+                 fresh_next = 1, restart_next = 0, hold_reason = NULL, next_start_at = NULL
              WHERE worker_id = ?`
-          ).run(
-            applied.previousRow.spec_json,
-            applied.previousRow.desired,
-            applied.previousRow.desired_version,
-            applied.previousRow.fresh_next,
-            applied.previousRow.restart_next,
-            applied.previousRow.hold_reason,
-            applied.previousRow.next_start_at,
-            applied.workerId
-          );
+          ).run(JSON.stringify(spec), planned.workerId);
+          store.audit(at, actor, "invite_restart", planned.workerId, { harness, invite_id: inviteId });
+          return { workerId: planned.workerId, action: "restarted" as const, previousRow };
         }
+        store.addWorker(spec, actor, at);
+        return { workerId: planned.workerId, action: "added" as const, previousRow: null };
       });
     } finally {
-      rollback.close();
+      store.close();
     }
-    throw error;
+
+    try {
+      created = runtime.commands.createRoomInvite(identity, {
+        invite_id: inviteId,
+        room_id: room.room_id,
+        harness,
+        mode: "headless",
+        worker_id: applied.workerId,
+        model: model ?? null,
+        restricted
+      });
+    } catch (error) {
+      // Roll back the server worker mutation so no worker is left without a matching invite.
+      const rollback = new ServerStore(serverPaths(root.dir).database);
+      try {
+        rollback.transaction(() => {
+          if (applied.action === "added") {
+            rollback.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(applied.workerId);
+          } else if (applied.previousRow) {
+            rollback.db.prepare(
+              `UPDATE workers
+               SET spec_json = ?, desired = ?, desired_version = ?, fresh_next = ?, restart_next = ?, hold_reason = ?, next_start_at = ?
+               WHERE worker_id = ?`
+            ).run(
+              applied.previousRow.spec_json,
+              applied.previousRow.desired,
+              applied.previousRow.desired_version,
+              applied.previousRow.fresh_next,
+              applied.previousRow.restart_next,
+              applied.previousRow.hold_reason,
+              applied.previousRow.next_start_at,
+              applied.workerId
+            );
+          }
+        });
+      } finally {
+        rollback.close();
+      }
+      throw error;
+    }
+  } finally {
+    release();
   }
   const service = ensureService(
     dataDir,

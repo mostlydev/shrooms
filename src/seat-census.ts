@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveContextPath } from "./path-resolution.js";
 import { isLiveMember } from "./launch-identity.js";
-import type { ServerWorkerStatus } from "./server/snapshot.js";
+import { holdRemedy } from "./cli/chat-server.js";
+import { readServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import type { RoomMember } from "./types.js";
 import type { LaunchAgent } from "./workspace-launch.js";
 
@@ -39,13 +40,28 @@ export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string
   }
 }
 
-/** True when a server worker is actively running, starting, or has a live generation. */
+/**
+ * True when a server worker holds its harness seat: running (even held),
+ * paused, or stopped with a generation that has not ended yet.
+ */
 export function isActiveServerWorker(worker: ServerWorkerStatus): boolean {
-  if (worker.desired === "running" && !worker.hold_reason) return true;
-  if (worker.generation && worker.generation.ended_at === null) {
-    return true;
+  if (worker.desired === "running" || worker.desired === "paused") return true;
+  return Boolean(worker.generation && worker.generation.ended_at === null);
+}
+
+/** Server workers for the seat census; an absent or unreadable server has none. */
+export function readSeatWorkers(dataDir: string, env?: NodeJS.ProcessEnv): ServerWorkerStatus[] {
+  const snapshot = readServerSnapshot(dataDir, { env });
+  return snapshot.kind === "ready" ? snapshot.workers : [];
+}
+
+function workerSeatState(worker: ServerWorkerStatus): { state: string; next?: string } {
+  if (worker.desired === "running" && worker.hold_reason) {
+    return { state: `held: ${worker.hold_reason}`, next: holdRemedy(worker.worker_id, worker.hold_reason) };
   }
-  return false;
+  if (worker.desired === "paused") return { state: "paused", next: `tt server resume ${worker.worker_id}` };
+  if (worker.desired === "stopped") return { state: "stopping", next: "wait for it to exit, then try again" };
+  return { state: worker.generation?.state ?? "starting" };
 }
 
 /**
@@ -78,14 +94,15 @@ export function findOccupiedSeat(input: {
     isActiveServerWorker(worker)
   );
   if (activeWorker) {
-    const state = activeWorker.generation?.state ?? "starting";
+    const { state, next } = workerSeatState(activeWorker);
     return {
       source: "worker",
       harness: input.harness,
       id: activeWorker.worker_id,
       state,
       cwd: activeWorker.cwd,
-      detail: `${label} already has a headless worker ${activeWorker.worker_id} (${state}) for this room (${activeWorker.cwd}).`
+      detail: `${label} already has a headless worker ${activeWorker.worker_id} (${state}) for this room (${activeWorker.cwd}).` +
+        (next ? ` Next: ${next}.` : "")
     };
   }
   return null;

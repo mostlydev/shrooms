@@ -11,6 +11,11 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Fixed
+
+- `rooms up` in panes and `rooms up --headless` no longer start a second agent of a harness the other one already runs in the same room. Pane launch, headless launch and `rooms invite` now share one seat check and one per-room launch lock. A harness whose seat is taken is skipped with a line naming the member or worker that holds it, and the rest of the launch goes ahead.
+- A held or paused headless worker keeps its seat. A launch or invite for that harness names the worker and the command that brings it back instead of adding a duplicate. `rooms invite --headless` now refuses a paused or held worker with that same line.
+
 ## [0.44.1] — 2026-11-29
 
 Full notes: [`docs/releases/0.44.1.md`](docs/releases/0.44.1.md).

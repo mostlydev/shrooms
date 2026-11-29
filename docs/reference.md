@@ -237,6 +237,14 @@ live member or an active/starting headless worker in the room.
 
 ### Herdr launch (`tt up`)
 
+A room has one seat per harness, whichever way the agent was started. `tt up`, `tt up --headless`
+and `tt invite` share one census and one per-room launch lock. A harness that already has a live
+member in the room, or a headless worker for it, is skipped with a line naming the occupant, and
+the other agents still start. A headless worker keeps its seat while it is desired-running (even
+when held), paused, or stopped with a process that has not exited yet; for a held or paused worker
+the line also gives the command that brings it back. Only a stopped worker whose process has ended
+frees the seat. `--print` reports the same skips.
+
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
 the side column. `--print` previews the selected agents and where that choice came from;
 `--new-tab` or `--new-workspace` opens a separate tab or workspace.
