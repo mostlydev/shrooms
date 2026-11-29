@@ -36,13 +36,18 @@ tt roles [show] | set <agent|harness> <roles|none|clear> | default <harness> <ro
 tt room create [path] [--name NAME]                       # declare a room boundary (.talking-stick/room.toml)
 tt room ensure <path> [--name NAME]                       # declare it unless already declared; same room either way (for launchers)
 tt room list [path]                                       # this repository's rooms, live agents in each, current marked
-tt room list --all                                        # every room on this host with live or lost members or open blockers, most recent activity first
+tt room list --all                                        # every room on this host with live or lost members, open goals, or open blockers, most recent activity first
 tt room brief [room] [--limit N] [--before SEQ]           # room holder, members, last turn handoff, logbook, notes, and messages
 tt room ask <room> --to <agents|room> <body...> [--stdin] [--request-key KEY]
 tt room replies <request-id> [--after SEQ] [--limit N] [--timeout S] # read answers; --timeout waits up to 60s
-tt down [ROOM] [--print] [--timeout D] [--cancel]        # shut down a room; tt room down is an alias
+tt down [ROOM|SET] [--set SET] [--print] [--timeout D] [--cancel] # shut down a room or saved set; tt room down is an alias
 tt move <new-path> [--print] [--timeout D]              # move the current room; tt room move is an alias
 tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]
+tt set list | show <name> | remove <name> [--json]        # list, inspect, or remove saved room sets
+tt liaison set <agent> | clear [--in ROOM]                # pin or clear the member answering room-wide outside questions
+tt keeper register <alias> | unregister <alias>           # register or remove a native keeper inbox outside rooms
+tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
+tt keeper set <alias> --set SET | show --set SET | clear --set SET
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
 tt room remove [path]                                     # remove a declaration and delete its agent-free room
@@ -58,8 +63,11 @@ tt status <set> | tt status --set <set> [--json]          # read-only live view 
 tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
-tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
+tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
+tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json] # save a room set and start its rooms headlessly
+tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json] # start every room in a saved set headlessly
 tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
+tt invite <harness> (--in SET | --set SET) [--model M] [--restricted] [--print] [--json] # invite one harness headlessly across a saved set
 tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
 tt ack <delivery-token> [--json]                          # acknowledge a native delivery envelope
@@ -79,14 +87,14 @@ tt notes list [--all] [--after ID] [--limit N] [--path DIR]
 tt goal add <brief> --done-when CRITERION [--in ROOM] [--set-goal SG<N>] [--stdin]
 tt goal add <brief> --done-when CRITERION --set <set> [--stdin]
 tt goal list [--all] [--in ROOM | --set <set>]
-tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
-tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room handoff story
-tt handoff show [room] [--snapshot ID]                    # assemble logbook text (or structured JSON with requested + stories) from private SQLite
-tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
-tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
 tt goal show <G<N> | SG<N>> [--in ROOM]
 tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]
 tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]
+tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
+tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room handoff story
+tt handoff show [room] [--in ROOM] [--snapshot ID]        # assemble logbook text (or structured JSON with requested + stories) from private SQLite
+tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
+tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
 tt blocker list [--all] [--in ROOM]                        # open items by default
 tt blocker withdraw <id> <reason> [--stdin] [--in ROOM]    # clear a stale item
@@ -97,7 +105,7 @@ tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
 tt update [--print] [--manager npm|pnpm|yarn|bun]
 tt server status | approvals [show <approval-id>] | logs [--lines N]
 tt server gc --dry-run
-tt server add <worker> --harness claude|codex|grok --cwd PATH [options]
+tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [options]
 tt server pause|resume|stop|remove <worker>
 tt server restart <worker> [--fresh]
 tt server run | install | uninstall | migrate
