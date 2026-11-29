@@ -558,9 +558,11 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   contenders never both take a dead owner's lock.
 - **Startup reconciliation** is mandatory: the first tick refuses to run before it.
   - A recorded generation whose exact process is alive, or can't be read, holds its worker
-    (`prior_generation_alive`, `prior_generation_unknown`), and the operator decides. So does a
-    start intent with no recorded child.
-  - A gone one is ended.
+    (`prior_generation_alive`, `prior_generation_unknown`). Later ticks recheck it and end the
+    prior generation once the exact process is proven gone. The worker can then start through
+    the normal queue if it is still desired-running and has no other hold.
+  - A start intent with no recorded child stays held because the server cannot prove it exited.
+    A resume or restart request cannot bypass that check.
   - The server never runs a second copy of a worker, or adopts a process it didn't record.
 - **The tick** (every 30 s) compares desired and observed state. It starts, stops and probes.
   - A quiet boot starts at most two desired-running workers at once. After that, each tick

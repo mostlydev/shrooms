@@ -352,6 +352,58 @@ describe("daemon restart", () => {
     expect(fresh.handles).toHaveLength(1);
   });
 
+  test.each([false, true])("ends an exiting generation before restarting (manual resume %s)", async (resume) => {
+    let liveness: "alive" | "unknown" | "gone" = "alive";
+    const { spec, store, server, make } = setup({ liveness: () => liveness });
+    store.addWorker(spec, "human:op", "t");
+    await server.tick();
+
+    const adapter = new FakeAdapter("claude");
+    const restarted = make(store, adapter);
+    restarted.reconcileStartup();
+    if (resume) store.setDesired("w1", "running", "human:op", "t1", true);
+    await restarted.tick();
+    expect(store.worker("w1")?.hold_reason).toBe("prior_generation_alive");
+    expect(adapter.handles).toHaveLength(0);
+
+    liveness = "unknown";
+    if (resume) store.requestRestart("w1", true, "human:op", "t2");
+    await restarted.tick();
+    expect(store.worker("w1")?.hold_reason).toBe("prior_generation_unknown");
+    expect(store.generation("w1", 1)?.ended_at).toBeNull();
+    expect(adapter.handles).toHaveLength(0);
+
+    liveness = "gone";
+    await restarted.tick();
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+    expect(store.generation("w1", 1)).toMatchObject({ state: "dead", exit_json: '{"reason":"prior_generation_gone"}' });
+    expect(store.generation("w1", 1)?.ended_at).toBeTruthy();
+    expect(store.liveGenerations().map(row => row.generation)).toEqual([2]);
+    expect(adapter.handles).toHaveLength(1);
+    expect(store.crashesSince("w1", "2000-01-01")).toBe(0);
+  });
+
+  test("ends a gone generation without starting stopped or independently held workers", async () => {
+    let liveness: "alive" | "gone" = "alive";
+    const { spec, store, server, make } = setup({ liveness: () => liveness });
+    store.addWorker(spec, "human:op", "t");
+    store.addWorker({ ...spec, worker_id: "w2" }, "human:op", "t");
+    await server.tick();
+    store.hold("w2", "bootstrap_failed", "t");
+
+    const adapter = new FakeAdapter("claude");
+    const restarted = make(store, adapter);
+    restarted.reconcileStartup();
+    store.setDesired("w1", "stopped", "human:op", "t1");
+    liveness = "gone";
+    await restarted.tick();
+
+    expect(store.liveGenerations()).toEqual([]);
+    expect(store.worker("w1")).toMatchObject({ desired: "stopped", hold_reason: null });
+    expect(store.worker("w2")).toMatchObject({ desired: "running", hold_reason: "bootstrap_failed" });
+    expect(adapter.handles).toHaveLength(0);
+  });
+
   test("only one server owns a data directory", () => {
     const { dataDir } = setup();
     const lock = path.join(dataDir, "server.lock");
