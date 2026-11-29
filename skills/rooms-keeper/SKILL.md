@@ -46,6 +46,8 @@ Register your native inbox once with `rooms keeper register <alias>` and check `
 
 Before registering, `rooms keeper list --json` shows whether your alias is taken and which inboxes are unreachable. Do not unregister another session's inbox; tell the operator which aliases are unreachable so they can run `rooms keeper unregister <alias>` or use `/keeper set` in chat.
 
+Keep your session's title the same as your keeper alias, so the operator can find the session that `keeper <alias>` names. After `rooms keeper register <alias>`, and after registering again under a new alias, set your own session title to the alias with your harness's own rename facility (for example, the session rename tool in the Claude Code desktop app, applied to your own session). When you start or resume, compare your title with the alias in `rooms keeper show --in <room> --json`, or with your entry in `rooms keeper list --json`, and rename once if they differ. If your harness has no way to rename its own session, skip this without comment. There is no `rooms` command for it.
+
 `rooms keeper clear` is operator-only (`operator_only` from a native keeper session). Ask the operator to run `rooms keeper clear --in <room>` before you join that room, or run `rooms keeper unregister <alias>` yourself to tear down your inbox across all rooms and saved sets.
 
 Relay the operator's exact scope and any reserved decisions. Include the reviewed SHA and required evidence on merge and release approvals. Use the blocker resolution flow when a room raises a question. Delegation does not grant the talking stick or change permissions on the host.

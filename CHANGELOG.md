@@ -19,6 +19,7 @@ changes will be called out under **Breaking changes**.
 
 ### Changed
 
+- The `rooms-keeper` skill tells a keeper to keep its harness session title the same as its registered keeper alias, where the harness can rename its own session.
 - Restyled the loopback browser keeper and set approval pages (along with their launch-test and confirmation views) with a self-contained modern sans-serif layout, inline mushroom mark, and warm light/dark theme (`prefers-color-scheme`) under a per-request CSP style nonce while keeping session identity, PID, replacement warnings, full folder paths, and separated Approve/Decline buttons clear.
 
 - `tt join` and `tt take` show changed open goals and blockers in one short line. Unlinked blockers suggest `--goal` when the room has open goals, and goal list and show label room goals and set goals.
