@@ -2030,7 +2030,7 @@ describe("tt notes", () => {
       event_type: "goal_closed", goal: { goal_id: "G1", status: "done", evidence: "Build passed at abc1234" } }));
   });
 
-  test("outside room send resolves a blocker without joining", async () => {
+  test("an outside caller can still resolve a blocker without joining when no overseer is designated", async () => {
     const { project } = setupIsolatedCli(tempDirs);
     const call = async (...args: string[]) => JSON.parse(await captureStdout([...args, "--json"]));
     const member = ["--agent", "claude:blocker"];
@@ -2043,6 +2043,7 @@ describe("tt notes", () => {
     const brief = await call("room", "brief", room_id);
     expect(brief.blockers).toEqual([blocker]);
     const resolution = await call("room", "send", room_id, "--resolves", blocker.blocker_id, ...outsider, "Ship it.");
+    expect(resolution.warning).toContain("No overseer is designated.");
     const after = await call("room", "brief", room_id);
     expect(after.members).toEqual([]);
     expect(after.blockers).toEqual([]);

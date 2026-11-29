@@ -426,6 +426,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "session_superseded",
   "reservation_expired",
   "liaison_set",
+  "overseer_changed",
   "message_sent",
   "room_closing",
   "down_requested",
@@ -858,7 +859,7 @@ export class TalkingStickService {
           this.assertRoomAdmission(roomSelection.room.room_id);
         }
       }
-      this.requireNoOverseerInbox(input.agent_id, joinMetadata);
+      this.requireNoOverseerInbox(roomSelection.room.room_id, input.agent_id, joinMetadata);
       const recovered = !existingMember && input.recover
         ? this.recoverLostMember(roomSelection.room.room_id, input.agent_id, joinMetadata,
           input.recovery_credentials?.[roomSelection.room.room_id])
@@ -956,6 +957,7 @@ export class TalkingStickService {
         members,
         policy: { ...this.policy },
         room_state: this.mapRoom(roomInspection, now),
+        overseer: this.roomOverseerIdentity(roomSelection.room.room_id),
         handoff_template: handoffTemplate(),
         ...(!existingMember ? this.joinHandoff(freshRoom) : {}),
         ...(recovered ? { recovered: recovered.recovery } : {}),
@@ -2484,6 +2486,7 @@ export class TalkingStickService {
     }));
     return {
       room: this.mapRoom(inspection, now),
+      overseer: this.roomOverseerIdentity(input.room_id),
       members: memberView.rows,
       ...(lostMembers.length ? { lost_members: lostMembers } : {}),
       cursor_event_seq: this.latestEventSeq(input.room_id),
@@ -2891,7 +2894,7 @@ export class TalkingStickService {
   private sendMessageLocked(input: SendMessageInput, body: string, deliveryHint: DeliveryHint, timestamp: string,
     // "known" lets a non-member send (role notices); "visitor" also leaves a
     // member's presence untouched, since asking is not taking part.
-    sender: "member" | "known" | "visitor" = "member", link: { request_id?: string; in_reply_to?: string } = {}): {
+    sender: "member" | "known" | "visitor" = "member", link: { request_id?: string; in_reply_to?: string; overseer_alias?: string } = {}): {
     event_seq: number; event_id: string; created_at: string; wake_target_ids: AgentId[]; held?: HeldRecipient[];
   } {
     // Validated by sendMessage before the transaction: checking a stored
@@ -2979,6 +2982,7 @@ export class TalkingStickService {
         ...(attachments.length ? { attachments } : {}),
         ...(scoped ? { recipients: scoped } : {}),
         ...(link.request_id ? { request_id: link.request_id } : {}),
+        ...(link.overseer_alias ? { overseer_alias: link.overseer_alias } : {}),
         ...(link.in_reply_to ? { in_reply_to: link.in_reply_to } : {}),
         // Who a room message went to, for display only. Unlike recipients it
         // never narrows visibility: everyone in the room can still read it.
@@ -3090,7 +3094,7 @@ export class TalkingStickService {
     });
   }
 
-  closeGoal(input: { room_id: string; agent_id: string; goal_id: string; status: GoalOutcome; evidence: string }): RoomGoal {
+  closeGoal(input: { room_id: string; agent_id: string; goal_id: string; status: GoalOutcome; evidence: string; process_metadata?: ProcessMetadata }): RoomGoal {
     assertNonEmpty(input.agent_id, "agent_id");
     if (input.status !== "done" && input.status !== "failed" && input.status !== "withdrawn") {
       throw new ProtocolError("invalid_input", "Choose done, failed or withdrawn.");
@@ -3100,8 +3104,9 @@ export class TalkingStickService {
       const room = this.requireRoom(input.room_id);
       const goal = this.getGoal(input);
       const withdrawingOwnGoal = input.status === "withdrawn" && goal.created_by === input.agent_id;
-      if (!input.agent_id.startsWith("human:") && !withdrawingOwnGoal && !this.getMember(room.room_id, input.agent_id)) {
-        throw new ProtocolError("unknown_member", "Only a room member or operator can close this goal. Its creator can withdraw it.");
+      const overseerAlias = this.verifiedOverseerAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !overseerAlias && !withdrawingOwnGoal && !this.getMember(room.room_id, input.agent_id)) {
+        throw new ProtocolError("unknown_member", "Only a room member, operator, or designated overseer can close this goal. Its creator can withdraw it.");
       }
       if (goal.status !== "open") {
         if (goal.status === input.status && goal.evidence === evidence) return goal;
@@ -3110,7 +3115,7 @@ export class TalkingStickService {
       const timestamp = this.now().toISOString();
       const eventSeq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_closed",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        goal: { goal_id: goal.goal_id, status: input.status, evidence } });
+        goal: { goal_id: goal.goal_id, status: input.status, evidence }, overseer_alias: overseerAlias });
       this.queueOverseerEvent(room.room_id, eventSeq, input.agent_id);
       this.db.prepare(`UPDATE room_goals SET status = ?, evidence = ?, closed_by = ?, closed_at = ?, closure_event_seq = ?
         WHERE room_id = ? AND id = ?`).run(input.status, evidence, input.agent_id, timestamp, eventSeq, room.room_id, goal.goal_id.slice(1));
@@ -3254,6 +3259,13 @@ export class TalkingStickService {
     const attachments = validateAttachments(input.attachments, this.dataDir);
     const result = this.writeTransaction(() => {
       if (input.resolves === undefined) return this.sendMessageLocked({ ...input, attachments }, body, deliveryHint, timestamp);
+      const overseerAlias = this.verifiedOverseerAlias(input.room_id, input);
+      const outsideVisitor = !input.agent_id.startsWith("human:") && !overseerAlias && !this.getMember(input.room_id, input.agent_id);
+      const inbox = outsideVisitor ? this.designatedOverseer(input.room_id) : undefined;
+      if (inbox && this.overseerLiveness(inbox) !== "gone") {
+        throw new ProtocolError("operator_only", `No blocker was resolved. This room designates overseer ${inbox.alias}. ` +
+          `A visitor can send a proposed answer with tt room ask ${input.room_id} --to room --stdin.`);
+      }
       const blocker = this.requireBlocker(input.room_id, input.resolves);
       if (blocker.closed_at) {
         if (blocker.resolution_event_seq === null) throw new ProtocolError("blocker_withdrawn", `${blocker.blocker_id} was withdrawn.`);
@@ -3262,11 +3274,15 @@ export class TalkingStickService {
           resolves: blocker.blocker_id, deduplicated: true, wake_target_ids: [] };
       }
       const sent = this.sendMessageLocked({ ...input, attachments, resolves: blocker.blocker_id },
-        body, deliveryHint, timestamp, "visitor");
+        body, deliveryHint, timestamp, "visitor", { overseer_alias: overseerAlias });
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, resolution_event_seq = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
       this.queueOverseerEvent(input.room_id, sent.event_seq, input.agent_id);
-      return { ...sent, resolves: blocker.blocker_id };
+      const warning = outsideVisitor ? [
+        inbox ? `Designated overseer ${inbox.alias} is no longer running.` : "No overseer is designated.",
+        `The operator can designate the current inbox with tt overseer set <alias> --in ${input.room_id}.`
+      ].join(" ") : undefined;
+      return { ...sent, resolves: blocker.blocker_id, ...(warning ? { warning } : {}) };
     });
 
     const { wake_target_ids: wakeTargetIds, ...sendResult } = result;
@@ -3902,29 +3918,32 @@ export class TalkingStickService {
     return this.roomDown.progress(roomId);
   }
 
-  private requireRoomLifecycleOperator(roomId: string, actor: string): void {
-    if (!actor.startsWith("human:") && this.designatedOverseer(roomId)?.agent_id !== actor) {
+  private requireRoomLifecycleOperator(roomId: string, actor: string, processMetadata?: ProcessMetadata): string | undefined {
+    if (actor.startsWith("human:")) return undefined;
+    const alias = this.verifiedOverseerAlias(roomId, { agent_id: actor, process_metadata: processMetadata });
+    if (!alias) {
       throw new ProtocolError("operator_only", "Only the operator or the room's designated overseer can change its lifecycle.");
     }
+    return alias;
   }
 
   private roomLifecycleEvent(room: PathRoomRow, actor: string, event: EventType, now: Date,
-    target: string | null = null, body?: string): number {
+    target: string | null = null, body?: string, overseerAlias?: string): number {
     return this.appendEvent({
       room_id: room.room_id, turn_id: room.turn_id, event_type: event,
-      from_agent_id: actor, to_agent_id: target, handoff: null, reason: null, created_at: now.toISOString(),
+      from_agent_id: actor, to_agent_id: target, handoff: null, reason: null, created_at: now.toISOString(), overseer_alias: overseerAlias,
       ...(body ? { payload: { body, delivery_hint: "normal" } } : {})
     });
   }
 
-  startRoomDown(input: { room_id: string; agent_id: string; timeout_ms: number; handoff?: boolean }): RoomDownProgress {
+  startRoomDown(input: { room_id: string; agent_id: string; timeout_ms: number; handoff?: boolean; process_metadata?: ProcessMetadata }): RoomDownProgress {
     if (!Number.isSafeInteger(input.timeout_ms) || input.timeout_ms < 0 || input.timeout_ms > 86_400_000) {
       throw new ProtocolError("invalid_input", "The shutdown timeout must be between zero and 24 hours.");
     }
     return this.writeTransaction(() => {
       const { room_id, agent_id } = input;
       const room = this.requireRoom(room_id);
-      this.requireRoomLifecycleOperator(room_id, agent_id);
+      const overseerAlias = this.requireRoomLifecycleOperator(room_id, agent_id, input.process_metadata);
       if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
       const now = this.now();
       const attempt = randomUUID();
@@ -3945,14 +3964,14 @@ export class TalkingStickService {
           (member.agent_id === room.owner || this.isMemberActive(member, now)))) {
         if (member.agent_id === agent_id && member.agent_id !== room.owner) continue;
         const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
-        const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body);
+        const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body, overseerAlias);
         const supervisorAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "supervisor")?.address ?? null;
         this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, supervisorAddress });
         this.queueStandbyWake(room_id, member.agent_id);
         this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
       }
       const progress = this.roomDown.progress(room_id)!;
-      this.roomLifecycleEvent(room, agent_id, "room_closing", now, null, `Closing · 0/${progress.members.length} parked`);
+      this.roomLifecycleEvent(room, agent_id, "room_closing", now, null, `Closing · 0/${progress.members.length} parked`, overseerAlias);
       return progress;
     });
   }
@@ -3986,25 +4005,25 @@ export class TalkingStickService {
     });
   }
 
-  cancelRoomDown(roomId: string, actor: string): RoomDownProgress {
+  cancelRoomDown(roomId: string, actor: string, processMetadata?: ProcessMetadata): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      this.requireRoomLifecycleOperator(roomId, actor);
+      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const progress = this.roomDown.progress(roomId);
       if (!progress || progress.phase !== "closing") {
         throw new ProtocolError("down_not_cancellable", "There is no closing shutdown attempt to cancel.");
       }
       const now = this.now();
       this.roomDown.finishPhase(progress.attempt_id, "cancelled", now.toISOString());
-      this.roomLifecycleEvent(room, actor, "room_down_cancelled", now);
+      this.roomLifecycleEvent(room, actor, "room_down_cancelled", now, null, undefined, overseerAlias);
       return this.roomDown.progress(roomId)!;
     });
   }
 
-  prepareRoomDownStops(roomId: string, actor: string, attemptId: string, unmatchedWorkers: string[]): RoomDownProgress {
+  prepareRoomDownStops(roomId: string, actor: string, attemptId: string, unmatchedWorkers: string[], processMetadata?: ProcessMetadata): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      this.requireRoomLifecycleOperator(roomId, actor);
+      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const progress = this.roomDown.progress(roomId);
       if (!progress || progress.attempt_id !== attemptId) {
         throw new ProtocolError("stale_down_attempt", "The room's current shutdown attempt changed.");
@@ -4024,14 +4043,14 @@ export class TalkingStickService {
         lease_id = NULL, lease_expires_at = NULL, pending_handoff_event_seq = NULL,
         claim_expires_at = NULL, updated_at = ? WHERE room_id = ?`).run(now.toISOString(), roomId);
       const parked = progress.members.filter(member => member.park_status === "parked").length;
-      this.roomLifecycleEvent(room, actor, "room_stopping", now, null, `Stopping · ${parked}/${progress.members.length} parked`);
+      this.roomLifecycleEvent(room, actor, "room_stopping", now, null, `Stopping · ${parked}/${progress.members.length} parked`, overseerAlias);
       return this.roomDown.progress(roomId)!;
     });
   }
 
-  claimRoomDownStop(roomId: string, actor: string, attempt: string, agent: string, owner: string): boolean {
+  claimRoomDownStop(roomId: string, actor: string, attempt: string, agent: string, owner: string, processMetadata?: ProcessMetadata): boolean {
     return this.writeTransaction(() => {
-      this.requireRoomLifecycleOperator(roomId, actor);
+      this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const current = this.roomDown.progress(roomId);
       return current?.attempt_id === attempt && current.phase === "stopping" &&
         this.roomDown.claimStop(attempt, agent, owner, this.now().toISOString());
@@ -4039,9 +4058,9 @@ export class TalkingStickService {
   }
 
   recordRoomDownStop(roomId: string, actor: string, attempt: string, agent: string, owner: string,
-    status: Exclude<StopStatus, "pending">, detail: string): void {
+    status: Exclude<StopStatus, "pending">, detail: string, processMetadata?: ProcessMetadata): void {
     this.writeTransaction(() => {
-      this.requireRoomLifecycleOperator(roomId, actor);
+      this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const current = this.roomDown.progress(roomId);
       if (current?.attempt_id === attempt && current.phase === "stopping") {
         this.roomDown.recordStop(attempt, agent, owner, status, detail);
@@ -4049,10 +4068,10 @@ export class TalkingStickService {
     });
   }
 
-  finishRoomDown(roomId: string, actor: string, attempt: string): RoomDownProgress {
+  finishRoomDown(roomId: string, actor: string, attempt: string, processMetadata?: ProcessMetadata): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      this.requireRoomLifecycleOperator(roomId, actor);
+      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const current = this.roomDown.progress(roomId);
       if (!current || current.attempt_id !== attempt) {
         throw new ProtocolError("stale_down_attempt", "The room's current shutdown attempt changed.");
@@ -4066,21 +4085,21 @@ export class TalkingStickService {
       // even if an external harness remains alive and must be stopped manually.
       this.db.prepare("DELETE FROM room_members WHERE room_id = ? AND session_kind != ?")
         .run(roomId, HUMAN_CHAT_SESSION_KIND);
-      this.roomLifecycleEvent(room, actor, "room_down", now);
+      this.roomLifecycleEvent(room, actor, "room_down", now, null, undefined, overseerAlias);
       return this.roomDown.progress(roomId)!;
     });
   }
 
-  activateRoom(roomId: string, actor: string): void {
+  activateRoom(roomId: string, actor: string, processMetadata?: ProcessMetadata): void {
     this.writeTransaction(() => {
       const phase = this.roomDown.phase(roomId);
       if (!phase) return;
-      this.requireRoomLifecycleOperator(roomId, actor);
-      this.reopenRoomLocked(this.requireRoom(roomId), actor);
+      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
+      this.reopenRoomLocked(this.requireRoom(roomId), actor, undefined, overseerAlias);
     });
   }
 
-  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "explicit_join"): void {
+  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "explicit_join", overseerAlias?: string): void {
     const move = this.roomMoves.source(room.room_id);
     if (move && !move.completed_at) {
       throw new ProtocolError("room_closing", `The room is moving to ${move.destination_path}. Resume that move before bringing the source back.`);
@@ -4088,7 +4107,7 @@ export class TalkingStickService {
     const current = this.roomDown.progress(room.room_id)!;
     const now = this.now();
     this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
-    this.roomLifecycleEvent(room, actor, "room_reopened", now, null, source);
+    this.roomLifecycleEvent(room, actor, "room_reopened", now, null, source, overseerAlias);
   }
 
   private retainLifecycleRoom(room: PathRoomRow): boolean {
@@ -4104,10 +4123,10 @@ export class TalkingStickService {
     return this.roomMoves.source(roomId);
   }
 
-  beginRoomMove(input: { room_id: string; actor: string; destination: string; plan: RoomMovePlan }): RoomMove {
+  beginRoomMove(input: { room_id: string; actor: string; destination: string; plan: RoomMovePlan; process_metadata?: ProcessMetadata }): RoomMove {
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
-      this.requireRoomLifecycleOperator(room.room_id, input.actor);
+      this.requireRoomLifecycleOperator(room.room_id, input.actor, input.process_metadata);
       if (room.canonical_path === input.destination) {
         throw new ProtocolError("invalid_input", "Choose a different checkout for the move.");
       }
@@ -4126,10 +4145,10 @@ export class TalkingStickService {
     });
   }
 
-  moveSnapshot(roomId: string, actor: string): string {
+  moveSnapshot(roomId: string, actor: string, processMetadata?: ProcessMetadata): string {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      this.requireRoomLifecycleOperator(roomId, actor);
+      this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       if (!this.roomMoves.source(roomId) || this.roomDown.phase(roomId) !== "down") {
         throw new ProtocolError("invalid_input", "Finish the source shutdown before moving the logbook.");
       }
@@ -4141,10 +4160,10 @@ export class TalkingStickService {
     });
   }
 
-  openMoveDestination(roomId: string, actor: string, snapshot: string): RoomMove {
+  openMoveDestination(roomId: string, actor: string, snapshot: string, processMetadata?: ProcessMetadata): RoomMove {
     return this.writeTransaction(() => {
       const source = this.requireRoom(roomId);
-      this.requireRoomLifecycleOperator(roomId, actor);
+      this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const move = this.roomMoves.source(roomId);
       if (!move || this.roomDown.phase(roomId) !== "down") {
         throw new ProtocolError("invalid_input", "Finish the source shutdown before opening the destination.");
@@ -4169,19 +4188,19 @@ export class TalkingStickService {
     });
   }
 
-  finishRoomMove(roomId: string, actor: string): RoomMove {
+  finishRoomMove(roomId: string, actor: string, processMetadata?: ProcessMetadata): RoomMove {
     return this.writeTransaction(() => {
       const source = this.requireRoom(roomId);
-      this.requireRoomLifecycleOperator(roomId, actor);
+      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const move = this.roomMoves.source(roomId);
       if (!move?.destination_room_id) throw new ProtocolError("invalid_input", "The destination has not opened.");
       if (move.completed_at) return move;
       const destination = this.requireRoom(move.destination_room_id);
       const now = this.now();
-      this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`);
+      this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`, overseerAlias);
       const emptyRoster = move.plan.panes.length === 0 && move.plan.workers.length === 0 ? " · no agents to relaunch" : "";
       this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
-        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`);
+        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`, overseerAlias);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });
@@ -4334,7 +4353,7 @@ export class TalkingStickService {
       const sent = this.sendMessageLocked({
         agent_id: input.agent_id, room_id: room.room_id, body,
         ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : { to_agent_ids: recipients })
-      }, body, "normal", timestamp, "visitor", { request_id: requestId });
+      }, body, "normal", timestamp, "visitor", { request_id: requestId, overseer_alias: this.verifiedOverseerAlias(room.room_id, input) });
       const returnAddr = this.normalizeVisitorReturnAddress(input.agent_id, input.return_address);
       const request: VisitorRequestRow = {
         request_id: requestId, room_id: room.room_id, requester_agent_id: input.agent_id,
@@ -4538,23 +4557,41 @@ export class TalkingStickService {
       JOIN overseer_inboxes i USING (inbox_id) WHERE r.room_id = ?`).get(roomId);
   }
 
-  private overseerAlive(inbox: OverseerInboxRow): boolean {
+  private overseerLiveness(inbox: OverseerInboxRow): ProcessLiveness {
     const { host_id, pid, process_started_at, harness_session_id } = inbox;
-    return host_id === this.hostId && this.processLivenessChecker({
+    if (host_id !== this.hostId) return "unknown";
+    return this.processLivenessChecker({
       host_id, pid, process_started_at, harness_session_id, harness_host_id: host_id,
       harness_pid: pid, harness_process_started_at: process_started_at
-    }) === "alive";
+    });
+  }
+
+  private overseerAlive(inbox: OverseerInboxRow): boolean {
+    return this.overseerLiveness(inbox) === "alive";
   }
 
   private publicOverseer(inbox: OverseerInboxRow): OverseerInboxSummary {
     return { alias: inbox.alias, agent_id: inbox.agent_id, transport: inbox.transport, reachable: this.overseerAlive(inbox) };
   }
 
-  private requireNoOverseerInbox(agentId: string, metadata: RequiredProcessMetadata): void {
-    if (this.db.prepare(`SELECT 1 FROM overseer_inboxes WHERE agent_id = ? OR
-      (harness_session_id = ? AND host_id = ?) LIMIT 1`)
-      .get(agentId, metadata.harness_session_id, metadata.harness_host_id ?? metadata.host_id)) {
-      throw new ProtocolError("overseer_registered", "Unregister this session's overseer inbox before joining a room.");
+  private verifiedOverseerAlias(roomId: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | undefined {
+    const inbox = this.designatedOverseer(roomId);
+    const metadata = caller.process_metadata;
+    if (!inbox || !metadata || inbox.agent_id !== caller.agent_id ||
+        inbox.host_id !== (metadata.harness_host_id ?? metadata.host_id) ||
+        inbox.harness_session_id !== metadata.harness_session_id ||
+        inbox.pid !== (metadata.harness_pid ?? metadata.pid) ||
+        inbox.process_started_at.trim() !== (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim() ||
+        !this.overseerAlive(inbox)) return undefined;
+    return inbox.alias;
+  }
+
+  private requireNoOverseerInbox(roomId: string, agentId: string, metadata: RequiredProcessMetadata): void {
+    const inbox = this.designatedOverseer(roomId);
+    if (inbox && (inbox.agent_id === agentId ||
+        (inbox.harness_session_id === metadata.harness_session_id &&
+          inbox.host_id === (metadata.harness_host_id ?? metadata.host_id)))) {
+      throw new ProtocolError("overseer_registered", "This session already oversees this room and cannot join it.");
     }
   }
 
@@ -4575,11 +4612,6 @@ export class TalkingStickService {
       pid: endpoint.pid, process_started_at: endpoint.process_started_at };
     if (!this.overseerAlive(inbox)) throw new ProtocolError("invalid_input", "The overseer's exact process could not be verified.");
     return this.writeTransaction(() => {
-      if (this.db.prepare(`SELECT 1 FROM room_members WHERE agent_id = ? OR
-        (harness_session_id = ? AND COALESCE(harness_host_id, host_id) = ?) LIMIT 1`)
-        .get(input.agent_id, inbox.harness_session_id, inbox.host_id)) {
-        throw new ProtocolError("overseer_registered", "Leave room membership before registering an overseer inbox.");
-      }
       const existing = this.overseerInbox(alias);
       if (existing) {
         const fields = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
@@ -4608,6 +4640,11 @@ export class TalkingStickService {
       }
       this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_unregistered'
         WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
+      const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_overseers r
+        JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
+      for (const room of rooms) {
+        this.roomLifecycleEvent(room, input.agent_id, "overseer_changed", this.now(), null, "Overseer cleared");
+      }
       this.db.prepare("DELETE FROM overseer_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
       return true;
     });
@@ -4621,6 +4658,11 @@ export class TalkingStickService {
       const previous = this.designatedOverseer(input.room_id);
       const inbox = input.alias === null ? null : this.overseerInbox(input.alias.trim().toLowerCase());
       if (input.alias !== null && !inbox) throw new ProtocolError("overseer_not_found", "No registered overseer matches that alias.");
+      if (inbox && this.db.prepare(`SELECT 1 FROM room_members WHERE room_id = ? AND
+        (agent_id = ? OR (harness_session_id = ? AND COALESCE(harness_host_id, host_id) = ?)) LIMIT 1`)
+        .get(input.room_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id)) {
+        throw new ProtocolError("overseer_registered", "A room member cannot oversee that same room.");
+      }
       if (previous?.inbox_id === inbox?.inbox_id) return this.getRoomOverseer(input.room_id);
       this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_changed'
         WHERE room_id = ? AND status = 'pending'`).run(input.room_id);
@@ -4630,8 +4672,15 @@ export class TalkingStickService {
       } else {
         this.db.prepare("DELETE FROM room_overseers WHERE room_id = ?").run(input.room_id);
       }
+      this.roomLifecycleEvent(room, input.agent_id, "overseer_changed", this.now(), null,
+        inbox ? `Overseer set to ${inbox.alias}` : "Overseer cleared");
       return this.getRoomOverseer(input.room_id);
     });
+  }
+
+  private roomOverseerIdentity(roomId: string): OverseerInboxSummary | null {
+    const inbox = this.designatedOverseer(roomId);
+    return inbox ? this.publicOverseer(inbox) : null;
   }
 
   getRoomOverseer(roomId: string): RoomOverseerSummary | null {
@@ -6578,11 +6627,6 @@ export class TalkingStickService {
     process_metadata?: ProcessMetadata;
   }): Array<{ room_id: string; version: number; event_seq: number | null; recipients: AgentId[] }> {
     assertNonEmpty(input.agent_id, "agent_id");
-    // Roles are the operator's to assign: an agent could otherwise reassign
-    // its peers. Reading them stays open to everyone.
-    if (!input.agent_id.startsWith("human:")) {
-      throw new ProtocolError("operator_only", "Only the operator assigns roles (tt chat /roles, or tt roles set as a human).");
-    }
     for (const room of input.rooms) {
       assertNonEmpty(room.room_id, "room_id");
       for (const change of room.changes) {
@@ -6594,6 +6638,10 @@ export class TalkingStickService {
     const timestamp = this.now().toISOString();
     return this.writeTransaction(() => input.rooms.map((room) => {
       this.requireRoom(room.room_id);
+      const overseerAlias = this.verifiedOverseerAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !overseerAlias) {
+        throw new ProtocolError("operator_only", "Only the operator or designated overseer assigns roles.");
+      }
       // The notification must compare against the state protected by this
       // write transaction, including changes committed by another process.
       const current = this.getRoomRoles({ room_id: room.room_id });
@@ -6614,12 +6662,13 @@ export class TalkingStickService {
       const state = this.getRoomRoles({ room_id: room.room_id });
       const notice = room.notify({ ...state, before });
       const recipients = [...new Set(notice.to_agent_ids)].filter((id) => id !== input.agent_id);
-      if (recipients.length === 0) return { room_id: room.room_id, version: state.version, event_seq: null, recipients };
+      if (recipients.length === 0 && !overseerAlias) return { room_id: room.room_id, version: state.version, event_seq: null, recipients };
+      const body = recipients.length ? notice.body : `Applied room roles v${state.version}.`;
       const sent = this.sendMessageLocked({
-        agent_id: input.agent_id, room_id: room.room_id, body: notice.body,
-        ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : { to_agent_ids: recipients }),
+        agent_id: input.agent_id, room_id: room.room_id, body,
+        ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : recipients.length ? { to_agent_ids: recipients } : {}),
         process_metadata: input.process_metadata
-      }, notice.body, "normal", timestamp, "known");
+      }, body, "normal", timestamp, "known", { overseer_alias: overseerAlias });
       return { room_id: room.room_id, version: state.version, event_seq: sent.event_seq, recipients };
     }));
   }
@@ -6808,7 +6857,7 @@ export class TalkingStickService {
   ): void {
     const existing = this.getMember(roomId, agentId);
     const normalized = normalizeProcessMetadata(options.processMetadata);
-    if (options.allowCreate) this.requireNoOverseerInbox(agentId, normalized);
+    if (options.allowCreate) this.requireNoOverseerInbox(roomId, agentId, normalized);
     const lost = existing ? null : this.getLostMember(roomId, agentId);
     if (lost) throw this.lostMemberError(lost);
     const revoked = existing ? undefined : this.db.prepare<[string, string], { revoked_at: string; revoked_by: string; harness_session_id: string }>(
@@ -7735,6 +7784,7 @@ export class TalkingStickService {
     goal?: RoomGoalEvent;
     blocker?: RoomBlockerEvent;
     invite?: RoomInviteEvent;
+    overseer_alias?: string;
   }): number {
     const result = this.db
       .prepare(
@@ -7764,7 +7814,8 @@ export class TalkingStickService {
         input.handoff ? JSON.stringify(input.handoff) : null,
         input.reason,
         input.created_at,
-        input.payload || input.goal || input.blocker || input.invite
+        input.overseer_alias ? JSON.stringify({ ...(input.payload ?? input.goal ?? input.blocker ?? input.invite), overseer_alias: input.overseer_alias })
+          : input.payload || input.goal || input.blocker || input.invite
           ? JSON.stringify(input.payload ?? input.goal ?? input.blocker ?? input.invite)
           : null
       );
@@ -8712,11 +8763,10 @@ export class TalkingStickService {
   }
 
   private mapEvent(row: RoomEventRow): RoomEvent {
-    const payload =
-      (row.event_type === "message_sent" || row.event_type === "down_requested" ||
-       row.event_type === "room_closing" || row.event_type === "room_parked" || row.event_type === "room_stopping" || row.event_type === "room_moved") && row.payload_json
-        ? (JSON.parse(row.payload_json) as MessagePayload)
-        : null;
+    const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
+    const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
+      row.event_type.startsWith("room_") || row.event_type === "overseer_changed" ? stored
+      : stored?.overseer_alias ? { body: "", delivery_hint: "normal" as const, overseer_alias: stored.overseer_alias } : null;
 
     return {
       event_seq: row.event_seq,

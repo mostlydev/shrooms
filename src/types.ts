@@ -167,6 +167,7 @@ export type EventType =
   | "goal_closed"
   | "session_superseded"
   | "reservation_expired"
+  | "overseer_changed"
   | "liaison_set"
   | "message_sent";
 
@@ -185,6 +186,7 @@ export interface MessagePayload {
   request_id?: string;
   in_reply_to?: string;
   resolves?: string;
+  overseer_alias?: string;
 }
 
 export type InviteMode = "headless" | "pane";
@@ -317,6 +319,7 @@ export interface JoinPathResult {
   room_state: PathRoom;
   handoff_template: Handoff;
   room_handoff?: RoomHandoffPointer;
+  overseer?: OverseerInboxSummary | null;
   recovered?: JoinRecovery;
   /** Issued once per session; keep it private to recover after a loss. */
   recovery_credential?: string;
@@ -598,6 +601,7 @@ export interface GetRoomStateInput {
 
 export interface GetRoomStateResult {
   room: PathRoom;
+  overseer?: OverseerInboxSummary | null;
   members: RoomMember[];
   lost_members?: LostMember[];
   cursor_event_seq: number;
@@ -733,6 +737,7 @@ export interface AskRoomInput {
   request_key?: string;
   /** Optional native return address (claude_inbox or codex_queue) for reply pushes. */
   return_address?: VisitorReturnAddressInput;
+  process_metadata?: ProcessMetadata;
 }
 
 export type VisitorReturnTransportName = "claude_inbox" | "codex_queue";
@@ -860,6 +865,7 @@ export interface MessageReceipt {
 }
 
 export interface SendMessageResult {
+  warning?: string;
   event_seq: number;
   resolves?: string;
   deduplicated?: boolean;

@@ -109,7 +109,7 @@ async function handleMsgSendCommand(
           result.delivery_error ? ` (${[result.delivery_error, result.delivery_error_detail].filter(Boolean).join(" ")})` : ""
         }.`
       : "";
-    if (result.resolves) return `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${delivery}`;
+    if (result.resolves) return `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${delivery}${result.warning ? `\n${result.warning}` : ""}`;
     return `Sent${hint} message ${shortEventId(result.event_id)} to ${target}.${delivery}`;
   });
 }

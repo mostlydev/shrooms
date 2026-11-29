@@ -6,7 +6,7 @@ import { resolveDataDir } from "../config.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
 import type { ParkReport, RoomDownMember, RoomDownProgress } from "../room-down.js";
 import { readSupervisorSnapshot } from "../supervisor/snapshot.js";
-import type { PathRoom } from "../types.js";
+import type { ProcessMetadata, PathRoom } from "../types.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { deriveCliIdentity } from "./identity.js";
 import { previewKickStop, stopRoomMember } from "./kick-stop.js";
@@ -98,7 +98,7 @@ function stopOwnerAlive(owner: string, inspector: ReturnType<typeof createSystem
 }
 
 export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: string,
-  initial: RoomDownProgress, onProgress?: (progress: RoomDownProgress) => void): Promise<RoomDownProgress> {
+  initial: RoomDownProgress, onProgress?: (progress: RoomDownProgress) => void, processMetadata?: ProcessMetadata): Promise<RoomDownProgress> {
   const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
   const owner = `${process.pid}:${getCurrentProcessStartedAt().trim()}`;
   const attempt = initial.attempt_id;
@@ -112,19 +112,19 @@ export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: st
       const targets = progress.members.filter(member => member.identity).map(member => member.agent_id);
       const ready = progress.members.every(member => member.park_status !== "requested") || Date.now() >= Date.parse(progress.deadline_at);
       const unmatched = ready ? unmatchedSupervisorTargets(runtime, room, targets) : [];
-      progress = runtime.commands.prepareRoomDownStops(room.room_id, actor, attempt, unmatched);
+      progress = runtime.commands.prepareRoomDownStops(room.room_id, actor, attempt, unmatched, processMetadata);
     } else {
       for (const member of progress.members.filter(member => member.stop_status === "pending")) {
         const target = member.agent_id;
         const record = (result: Awaited<ReturnType<typeof stopRoomMember>>, claimedBy: string) =>
-          runtime.commands.recordRoomDownStop(room.room_id, actor, attempt, target, claimedBy, result.status, result.detail);
+          runtime.commands.recordRoomDownStop(room.room_id, actor, attempt, target, claimedBy, result.status, result.detail, processMetadata);
         if (member.stop_owner) {
           if (!stopOwnerAlive(member.stop_owner, inspector)) {
             record({ status: "unverified", detail: "The previous stop was interrupted. Verify the process before stopping it manually." }, member.stop_owner);
           }
           continue;
         }
-        if (!runtime.commands.claimRoomDownStop(room.room_id, actor, attempt, target, owner)) continue;
+        if (!runtime.commands.claimRoomDownStop(room.room_id, actor, attempt, target, owner, processMetadata)) continue;
         try {
           record(member.identity ? await stopRoomMember(runtime, room.room_id, target, actor, member.identity, member.supervisor_address, attempt)
             : { status: "unverified", detail: "No verified room membership for this supervisor target. Check its status manually." }, owner);
@@ -132,7 +132,7 @@ export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: st
           record({ status: "unverified", detail: "The stop could not be confirmed. Check the process before retrying." }, owner);
         }
       }
-      progress = runtime.commands.finishRoomDown(room.room_id, actor, attempt);
+      progress = runtime.commands.finishRoomDown(room.room_id, actor, attempt, processMetadata);
     }
     if (progress.phase === "closing" || progress.phase === "stopping") await sleep(100);
   }
@@ -144,7 +144,8 @@ export async function handleRoomDown(runtime: Runtime, parsed: ParsedCommand, re
   requireOptions(parsed, ["print", "cancel", "timeout"]);
   if (hasOption(parsed, "cancel") && (hasOption(parsed, "print") || hasOption(parsed, "timeout"))) throw new Error(ROOM_DOWN_USAGE);
   const room = resolveRoom();
-  const actor = deriveCliIdentity(parsed).agent_id;
+  const caller = deriveCliIdentity(parsed);
+  const actor = caller.agent_id;
   const timeout = parseWaitTimeout(parsed) ?? 600_000;
   if (hasOption(parsed, "print")) {
     const active = runtime.commands.getRoomDown(room.room_id);
@@ -160,20 +161,20 @@ export async function handleRoomDown(runtime: Runtime, parsed: ParsedCommand, re
     return;
   }
   if (hasOption(parsed, "cancel")) {
-    const progress = runtime.commands.cancelRoomDown(room.room_id, actor);
+    const progress = runtime.commands.cancelRoomDown(room.room_id, actor, caller.process_metadata);
     printResult(parsed, progress, () => formatRoomDown(progress).join("\n"));
     return;
   }
   const unlock = acquireLaunchLock(resolveDataDir(), room.canonical_path);
   let initial: RoomDownProgress;
   try {
-    initial = runtime.commands.startRoomDown({ room_id: room.room_id, agent_id: actor, timeout_ms: timeout });
+    initial = runtime.commands.startRoomDown({ room_id: room.room_id, agent_id: actor, process_metadata: caller.process_metadata, timeout_ms: timeout });
   } finally {
     unlock();
   }
   await runtime.commands.flushWakes(room.room_id);
   const final = await finishRoomDown(runtime, room, actor, initial, shouldUseJson(parsed) ? undefined
-    : progress => process.stderr.write(`${roomDownStatusLine(progress)}\n`));
+    : progress => process.stderr.write(`${roomDownStatusLine(progress)}\n`), caller.process_metadata);
   printResult(parsed, final, () => formatRoomDown(final).join("\n"));
 }
 

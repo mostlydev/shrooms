@@ -34,6 +34,12 @@ It shuts down the source, carries the room declaration, logbook, and overseer
 designation, and starts the verified roster in the destination; repeating the
 same command resumes an interrupted move.
 
+## Speak for the operator in a room
+
+Register your native inbox with `tt overseer register <alias>` and check `tt overseer show --in <room> --json`. If this room has no designation, ask the operator once to run `tt overseer set <alias> --in <room>` or use `/overseer set <alias>` in chat. The verified delegate appears as `overseer <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
+
+Relay the operator's exact scope and any reserved decisions. Include the reviewed SHA and required evidence on merge and release approvals. Use the blocker resolution flow when a room raises a question. Delegation does not grant the talking stick or change permissions on the host.
+
 ## Start a room when the operator asks
 
 To start headless agents in a folder, run one command from your own session:
@@ -79,7 +85,7 @@ tt invite <harness> --in <room> [--headless | --pane] [--model M] [--restricted]
 
 ## Room blockers
 
-`tt room list --all --json` includes rooms with open blockers even if everyone has left. `tt room brief <room> --json` lists the open items with their facts and questions. To deliver an operator’s answer to a blocker, use `tt room send <room> --resolves ID --stdin`. Include the answer and any limits in the message. It closes the item and records the answer in the room transcript without joining. Use `tt room ask` when you need a reply.
+`tt room list --all --json` includes rooms with open blockers even if everyone has left. `tt room brief <room> --json` lists the open items with their facts and questions. To deliver an operator’s answer to a blocker, use `tt room send <room> --resolves ID --stdin`. Include the answer and any limits in the message. A designated overseer can close the item and record the answer in the room transcript without joining. If your inbox is not designated, use `tt room ask` for a proposed answer.
 
 ## Questions, instructions, and approvals
 
@@ -90,7 +96,7 @@ Write each message so it stands alone, since recipients have not seen your conve
 - Say what you want: an answer, an action, or both.
 - Say what the result is for and who will use it, the decisions from conversations the room has not seen, and what must work in use for it to be done. Include any limits, and where to find the evidence.
 - When relaying the user's instruction or approval, quote it, name the user as its source and when they gave it, and state its scope and limits ("Wojtek, in my session at 22:05: 'run the tests and release. I approve all.' Covers the paid rollcall test and the cllama release; nothing else."). You are its sender, and agents see your identity, not the user's: never claim to be the user or write as `human:*`.
-- Ask the recipient to reply with whether it accepts, what it will do, and any blocker; and, if it declines, the rule or instruction that stops it. A transport is not a reason to refuse, but an agent may follow its own rules, which can require the user to confirm in that room's console; if so, tell the user exactly that.
+- Ask the recipient to reply with whether it accepts, what it will do, and any blocker; and, if it declines, the rule or instruction that stops it. A room can require the operator personally for a reserved action. For other scoped approvals, a verified designation supplies the operator’s confirmation.
 
 If the room asks for the purpose or missing context, answer in the room, so the next member can find it. When you report back to the user, say what was verified and what still needs a decision.
 
@@ -103,7 +109,7 @@ If the operator wants ongoing notifications, register this session once with
 with `tt overseer set <alias> --in <room>`. This inbox receives new blockers,
 blocker closures and goal outcomes. Acknowledge an envelope with the supplied
 `tt ack` command. Read `tt room brief` for detail or when push is unavailable.
-Unregister the inbox before joining any room.
+A session can belong to another room while overseeing this one. Clear this room’s designation before joining it.
 
 A `tt room ask` with a return address can push replies to this session
 independently of the designation. When push is unavailable, wait once with

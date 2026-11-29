@@ -11,7 +11,7 @@ import { formatRelativeTime, printResult } from "./output.js";
 import { getStringOption, hasOption, parseOptionalInteger, type ParsedCommand } from "./parser.js";
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
-import { deriveCliIdentity } from "./identity.js";
+import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -58,7 +58,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
   const result = await runtime.commands.sendMessageAndWake(deriveCliIdentity(parsed), {
     room_id: room.room_id, body: await readRoomText(parsed, rest), resolves
   });
-  printResult(parsed, result, () => `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.`);
+  printResult(parsed, result, () => `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${result.warning ? `\n${result.warning}` : ""}`);
 }
 
 export const OVERSEER_USAGE = [
@@ -76,6 +76,9 @@ export function handleOverseerCommand(runtime: Runtime, parsed: ParsedCommand): 
   const [action, alias, ...rest] = parsed.positionals;
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(OVERSEER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(OVERSEER_USAGE);
+  if ((action === "set" || action === "clear") && hasOption(parsed, "agent") && isKnownHarnessCliEnv()) {
+    throw new Error("Set or clear the overseer from the operator's console or shell without an --agent override.");
+  }
   const identity = deriveCliIdentity(parsed);
   if (action === "register") {
     if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use overseer set to designate it for a room.");
@@ -325,6 +328,7 @@ interface RoomListing {
   current: boolean;
   /** Live agents (not chat consoles), so a harness knows who works where. */
   agents: string[];
+  overseer: RoomOverseerSummary | null;
 }
 
 type ListedLostMember = Pick<LostMember, "agent_id" | "harness_name" | "process_kind" | "process_liveness" | "hook_reason" | "lost_at"> &
@@ -429,7 +433,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "overseer_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };
@@ -506,6 +510,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       ...(event.payload?.request_id ? { request_id: event.payload.request_id } : {}),
       ...(event.payload?.in_reply_to ? { in_reply_to: event.payload.in_reply_to } : {}),
       ...(event.payload?.resolves ? { resolves: event.payload.resolves } : {}),
+      ...(event.payload?.overseer_alias ? { overseer_alias: event.payload.overseer_alias } : {}),
       ...(truncated ? { truncated: true, full: readOne(event.event_seq) } : {})
     };
   });
@@ -569,7 +574,7 @@ function formatBrief(brief: {
   more_goals: boolean;
   blockers: RoomBlocker[];
   recent: { event_seq: number; event_type: string; from_agent_id: string | null; to: unknown; created_at: string;
-    body?: string; goal?: RoomGoalEvent; blocker?: RoomBlockerEvent; status?: string; next_action?: string; full?: string; request_id?: string; in_reply_to?: string; resolves?: string }[];
+    body?: string; goal?: RoomGoalEvent; blocker?: RoomBlockerEvent; status?: string; next_action?: string; full?: string; request_id?: string; in_reply_to?: string; resolves?: string; overseer_alias?: string }[];
   older: string | null; updates_since: string;
 }): string {
   const lines = [`#${brief.name}  ${brief.canonical_path}  ${brief.room_id}`];
@@ -603,7 +608,8 @@ function formatBrief(brief: {
       const to = event.in_reply_to ? `visitor (reply to request ${event.in_reply_to})`
         : Array.isArray(event.to) ? event.to.join(", ") : event.to ?? "room";
       const kind = event.request_id ? "visitor " : event.event_type === "message_sent" ? "" : `${event.event_type} `;
-      lines.push(`  #${event.event_seq} ${formatRelativeTime(event.created_at)} ${kind}${event.from_agent_id ?? "unknown"} → ${to}${event.request_id ? ` (request ${event.request_id})` : ""}${event.resolves ? ` (resolves ${event.resolves})` : ""}`);
+      const actor = event.overseer_alias ? `overseer ${sanitizeChatText(event.overseer_alias)}` : `${kind}${event.from_agent_id ?? "unknown"}`;
+      lines.push(`  #${event.event_seq} ${formatRelativeTime(event.created_at)} ${actor} → ${to}${event.request_id ? ` (request ${event.request_id})` : ""}${event.resolves ? ` (resolves ${event.resolves})` : ""}`);
       const goal = event.goal;
       const goalText = goal?.status === "open" ? `${goal.goal_id} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
         goal ? `${goal.goal_id} · ${goal.status} · ${goal.evidence}` : undefined;
@@ -659,13 +665,14 @@ function listRooms(runtime: Runtime, parsed: ParsedCommand, target: string | und
     kind: room.canonical_path === anchor ? "root" as const
       : fs.existsSync(declarationFile(room.canonical_path)) ? "declared" as const : "legacy" as const,
     current: room.room_id === currentId,
+    overseer: runtime.commands.getRoomOverseer(room.room_id),
     agents: liveMembers(runtime, room.room_id)
       .filter((member) => member.session_kind !== HUMAN_CHAT_SESSION_KIND)
       .map((member) => member.agent_id)
   }));
   printResult(parsed, { anchor, rooms }, () => rooms.length === 0
     ? `No rooms under ${anchor}.`
-    : rooms.map((room) => `${room.current ? "*" : " "} #${room.name}  ${room.kind}  ${room.agents.join(", ") || "no agents"}${room.owner ? `  stick=${room.owner}` : ""}  ${room.canonical_path}  ${room.room_id}`).join("\n"));
+    : rooms.map((room) => `${room.current ? "*" : " "} #${room.name}  ${room.kind}  ${room.agents.join(", ") || "no agents"}${room.owner ? `  stick=${room.owner}` : ""}${room.overseer ? `  overseer ${room.overseer.alias}` : ""}  ${room.canonical_path}  ${room.room_id}`).join("\n"));
 }
 
 // Declare an existing legacy room's directory and key the room to it, keeping

@@ -76,7 +76,7 @@ test("a member reports a failed result and an outside creator can withdraw its g
   const { service, roomId, goal } = fixture();
   goal(); goal();
   expect(() => service.closeGoal({ room_id: roomId, agent_id: MANAGER, goal_id: "G1", status: "done", evidence: "Claimed done." }))
-    .toThrow("Only a room member or operator");
+    .toThrow("Only a room member, operator, or designated overseer");
   expect(service.closeGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1", status: "failed", evidence: "Build failed on a clean Mac." }).status)
     .toBe("failed");
   expect(service.closeGoal({ room_id: roomId, agent_id: MANAGER, goal_id: "G2", status: "withdrawn", evidence: "The launch moved." }).status)

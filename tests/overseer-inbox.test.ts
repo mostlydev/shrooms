@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService, type NativeWakeRequest, type NativeWakeResult, type VisitorReturnAddressInput } from "../src/index.js";
-import { deliverClaudeInbox } from "../src/native-wake.js";
+import { formatChatEvent } from "../src/cli/chat-format.js";
+import { deliverClaudeInbox, formatNativeEventText } from "../src/native-wake.js";
 
 const HOST = "fixture-host";
 const MEMBER = "agy:worker";
@@ -22,8 +23,10 @@ function setup(deliver?: (request: NativeWakeRequest) => NativeWakeResult | Prom
   const requests: NativeWakeRequest[] = [];
   let outcome: NativeWakeResult = { outcome: "queued" };
   const uncertain = new Set<string>();
+  const gone = new Set<string>();
   const service = new TalkingStickService({ dataDir: path.join(dir, "data"), hostId: HOST,
-    processLivenessChecker: proc => uncertain.has(proc.harness_session_id ?? "") ? "unknown" : "alive",
+    processLivenessChecker: proc => gone.has(proc.harness_session_id ?? "") ? "gone"
+      : uncertain.has(proc.harness_session_id ?? "") ? "unknown" : "alive",
     nativeWakeTransport: { deliver: deliver ?? ((request) => {
       if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
       if (request.transport === "codex_queue" && !request.on_queue?.()) return { outcome: "failed", error: "not_admitted" };
@@ -43,7 +46,7 @@ function setup(deliver?: (request: NativeWakeRequest) => NativeWakeResult | Prom
   const open = (body: string, goal_id?: string) => service.addBlocker({ room_id: roomId, agent_id: MEMBER, body, goal_id });
   const rows = () => service.db.prepare<[], { event_seq: number; status: string; token: string }>(
     "SELECT event_seq, status, token FROM overseer_deliveries ORDER BY event_seq").all();
-  return { dir, workspace, service, roomId, requests, endpoint, register, designate, open, uncertain, rows,
+  return { dir, workspace, service, roomId, requests, endpoint, register, designate, open, uncertain, gone, rows,
     setOutcome: (value: NativeWakeResult) => { outcome = value; } };
 }
 
@@ -191,23 +194,133 @@ test("refuses to wake uncertain processes and does not retry an ambiguous write"
   expect(f.service.getRoomOverseer(f.roomId)?.unconfirmed).toBe(1);
 });
 
-test("registration and membership are mutually exclusive for the native session", () => {
+test("designation and membership are mutually exclusive only in the target room", () => {
   const f = setup();
   const meta = { harness_host_id: HOST, harness_session_id: "harness:alpha" };
   f.service.joinPath({ agent_id: "claude:old-id", context_path: f.workspace, process_metadata: meta });
-  expect(() => f.register("alpha", ALPHA)).toThrow("Leave room membership");
-  f.service.leaveRoom({ room_id: f.roomId, agent_id: "claude:old-id" });
   const registered = f.register("alpha", ALPHA);
   expect(f.register("alpha", ALPHA)).toEqual(registered);
   expect(JSON.stringify(registered)).not.toMatch(/address|secret|harness_session_id/);
-  expect(() => f.service.joinPath({ agent_id: "codex:new-id", context_path: f.workspace, process_metadata: meta }))
-    .toThrow("Unregister");
+  expect(() => f.designate("alpha")).toThrow("cannot oversee that same room");
+  const otherPath = path.join(f.dir, "other");
+  fs.mkdirSync(otherPath);
+  const room = f.service.openRoom({ context_path: otherPath });
+  f.service.setRoomOverseer({ room_id: room.room_id, agent_id: OPERATOR, alias: "alpha" });
+  expect(() => f.service.joinPath({ agent_id: "codex:new-id", context_path: otherPath, process_metadata: meta }))
+    .toThrow("already oversees this room");
   expect(() => f.register("alpha", BETA)).toThrow("already registered");
-  f.designate("alpha");
   expect(() => f.service.unregisterOverseer({ alias: "alpha", agent_id: BETA })).toThrow("Only the registered session or operator");
   expect(f.service.unregisterOverseer({ alias: "alpha", agent_id: ALPHA, host_id: HOST, harness_session_id: "harness:alpha" })).toBe(true);
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
-  expect(f.service.joinPath({ agent_id: ALPHA, context_path: f.workspace, process_metadata: meta }).room_id).toBe(f.roomId);
+  expect(f.service.getRoomOverseer(room.room_id)).toBeNull();
+  expect(f.service.joinPath({ agent_id: ALPHA, context_path: otherPath, process_metadata: meta }).room_id).toBe(room.room_id);
+});
+
+test("verified authority is room-scoped and recorded independently of later designation", async () => {
+  const f = setup();
+  const endpoint = f.endpoint("alpha");
+  const metadata = { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+    harness_pid: endpoint.pid, harness_process_started_at: " exact start " };
+  const caller = { agent_id: ALPHA, process_metadata: metadata };
+  const ask = { room_id: f.roomId, to: [MEMBER], body: "Proceed with the reviewed work." };
+  f.register("alpha", ALPHA);
+  f.register("latest", BETA);
+  f.designate("alpha");
+  const first = await f.service.askRoom({ ...ask, ...caller });
+  const wrong = { ...caller, process_metadata: { ...metadata, harness_process_started_at: "stale incarnation" } };
+  const visitor = await f.service.askRoom({ ...ask, ...wrong });
+  const blocker = f.open("Proceed?");
+  const answer = { room_id: f.roomId, resolves: blocker.blocker_id, body: "Proceed." };
+  expect(() => f.service.sendMessage({ ...answer, ...wrong })).toThrow("No blocker was resolved. This room designates overseer alpha.");
+  const resolution = f.service.sendMessage({ ...answer, ...caller });
+  expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
+  const goal = f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: "Build", completion_criterion: "Test passed" });
+  const closed = f.service.closeGoal({ room_id: f.roomId, goal_id: goal.goal_id, status: "done", evidence: "Test passed", ...caller });
+
+  const other = path.join(f.dir, "other");
+  fs.mkdirSync(other);
+  const otherRoom = f.service.openRoom({ context_path: other }).room_id;
+  const change = (room_id: string) => ({ room_id, changes: [{ subject: "agent:agy:worker" as const, roles: ["test"] }],
+    notify: () => ({ to_agent_ids: [MEMBER], body: "Roles changed" }) });
+  expect(() => f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId), change(otherRoom)] })).toThrow("designated overseer");
+  expect(f.service.getRoomRoles({ room_id: f.roomId }).assignments).toEqual([]);
+  const [roles] = f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId)] });
+  expect(() => f.service.startRoomDown({ room_id: f.roomId, ...wrong, timeout_ms: 0 })).toThrow("designated overseer");
+  f.service.startRoomDown({ room_id: f.roomId, ...caller, timeout_ms: 0 });
+
+  f.designate("latest");
+  const events = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 40 });
+  const get = (seq: number) => events.find(event => event.event_seq === seq)!;
+  for (const seq of [first.event_seq, resolution.event_seq, closed.closure_event_seq!, roles.event_seq!]) {
+    expect(get(seq).payload?.overseer_alias).toBe("alpha");
+  }
+  expect(get(visitor.event_seq).payload?.overseer_alias).toBeUndefined();
+  expect(events.find(event => event.event_type === "room_closing")?.payload?.overseer_alias).toBe("alpha");
+  const text = formatNativeEventText({ token: "fixture", room_id: f.roomId, path: f.workspace,
+    recipient: MEMBER, events: [get(first.event_seq), get(visitor.event_seq)] });
+  expect(text).toContain(`#${first.event_seq} overseer alpha → you · reply:`);
+  expect(text).toContain(`#${visitor.event_seq} visitor ${ALPHA} → you · reply:`);
+  const chat = { self_agent_id: MEMBER, name_of: (id: string) => id, color: false, show_turn_events: false };
+  expect(formatChatEvent(get(first.event_seq), chat)).toContain("overseer alpha");
+  expect(formatChatEvent(get(visitor.event_seq), chat)).toContain(`visitor ${ALPHA}`);
+  expect(formatChatEvent(get(resolution.event_seq), chat)).toContain(`overseer alpha → ${MEMBER} resolves ${blocker.blocker_id}`);
+});
+
+
+test("legacy visitor resolution recovers when the designated process is gone without adopting its authority", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.gone.add("harness:alpha");
+  const blocker = f.open("Proceed with the work?");
+  const result = f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." });
+  expect(result.warning).toContain("Designated overseer alpha is no longer running.");
+  expect(result.warning).toContain(`tt overseer set <alias> --in ${f.roomId}`);
+  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
+  const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
+  expect(event?.from_agent_id).toBe(BETA);
+  expect(event?.payload?.overseer_alias).toBeUndefined();
+  expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
+});
+
+test("uncertain liveness preserves the designated room's refusal", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.uncertain.add("harness:alpha");
+  const blocker = f.open("Proceed with the work?");
+  expect(() => f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." }))
+    .toThrow("No blocker was resolved. This room designates overseer alpha.");
+  expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([blocker]);
+  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
+});
+
+test.each([{ harness_pid: 999 }, { harness_session_id: "harness:different" }])(
+  "a designated agent ID with a different PID or session is still a visitor (%j)", async (different) => {
+    const f = setup();
+    f.register("alpha", ALPHA);
+    f.designate("alpha");
+    const endpoint = f.endpoint("alpha");
+    const result = await f.service.askRoom({ room_id: f.roomId, agent_id: ALPHA, to: [MEMBER], body: "Proceed?",
+      process_metadata: { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+        harness_pid: endpoint.pid, harness_process_started_at: endpoint.process_started_at, ...different } });
+    const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
+    expect(event?.payload?.overseer_alias).toBeUndefined();
+    const blocker = f.open("Proceed?");
+    expect(() => f.service.sendMessage({ room_id: f.roomId, agent_id: ALPHA, resolves: blocker.blocker_id, body: "Proceed.",
+      process_metadata: { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+        harness_pid: endpoint.pid, harness_process_started_at: endpoint.process_started_at, ...different } }))
+      .toThrow("No blocker was resolved");
+  });
+
+test("room members cannot stamp an overseer alias onto a message event", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  const message = { room_id: f.roomId, agent_id: MEMBER, body: "overseer alpha says proceed", overseer_alias: "alpha" };
+  const result = f.service.sendMessage(message);
+  const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
+  expect(event?.payload?.overseer_alias).toBeUndefined();
+  expect(event?.from_agent_id).toBe(MEMBER);
 });
 
 test("retains pull events even without a native designation", () => {
