@@ -33,8 +33,8 @@ afterEach(() => {
   process.exitCode = undefined;
 });
 
-function createTestEnv(options: { installed?: string[]; withHerdr?: boolean } = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-invite-")));
+function createTestEnv(options: { installed?: string[]; withHerdr?: boolean; tempPrefix?: string } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), options.tempPrefix ?? "tt-invite-")));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home");
   const repo = path.join(root, "shrooms");
@@ -460,7 +460,8 @@ describe("inviting from chat", () => {
   });
 
   test("the member menu can invite into an empty room through the pane launch path", async () => {
-    const t = createTestEnv({ withHerdr: true });
+    const tempPrefix = `tt-invite-${"long-path-".repeat(8)}`;
+    const t = createTestEnv({ withHerdr: true, tempPrefix });
     const herdr = new FakeHerdr();
     await chatInvite(t, {
       ...t.inviteOptions, runner: herdr.runner, joinTimeoutMs: 0,
@@ -471,7 +472,8 @@ describe("inviting from chat", () => {
       input.write("\r");
       await vi.waitFor(() => expect(seen("Invite a harness")).toBe(true));
       input.write("\r");
-      await vi.waitFor(() => expect(seen("Invited claude in a pane")).toBe(true));
+      // A long trust and undo notice can push the earlier summary off-screen.
+      await vi.waitFor(() => expect(seen("you invited claude (pane)")).toBe(true));
       expect(herdr.calls.filter(([group, action]) => group === "agent" && action === "start")).toHaveLength(1);
       expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
         { harness: "claude", mode: "pane", invited_by: "human:try-lead" }
