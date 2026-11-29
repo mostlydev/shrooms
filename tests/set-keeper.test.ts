@@ -559,3 +559,105 @@ describe("rooms up <set> from a native session", () => {
     expect(roomPrepare).not.toHaveBeenCalled();
   });
 });
+
+describe("keeper list", () => {
+  /** alpha keeps api and set flux, beta keeps web and is gone, gamma keeps nothing. */
+  function seedInventory(f: Fixture) {
+    const { apiRoom } = seedFlux(f);
+    f.register("alpha");
+    f.register("gamma");
+    f.service.setSetKeeper({ set_name: "flux", agent_id: OPERATOR, alias: "alpha" });
+    f.service.db.prepare(`INSERT INTO keeper_deliveries
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, acknowledged_at)
+      SELECT 900, 'fixture-token', ?, inbox_id, agent_id, harness_session_id, host_id, transport, 'queued', ?
+      FROM keeper_inboxes WHERE alias = 'alpha'`).run(apiRoom, "2026-01-02T03:04:05.000Z");
+    f.gone.add("harness:beta");
+    return { apiRoom };
+  }
+
+  test("the service lists every inbox, reachable first, with its rooms, sets and last acknowledgement", () => {
+    const f = setup();
+    const { apiRoom } = seedInventory(f);
+    const webRoom = f.service.listRooms({ read_only: true }).rooms.find((room) => room.canonical_path === f.web)!.room_id;
+    expect(f.commands.listKeepers()).toEqual([
+      { alias: "alpha", incarnation: expect.stringMatching(/^[0-9a-f]{64}$/), agent_id: "codex:alpha", harness: "codex", transport: "codex_queue", reachable: true,
+        last_acknowledged_at: "2026-01-02T03:04:05.000Z", rooms: [{ room_id: apiRoom, path: f.api, name: "api" }], sets: ["flux"] },
+      { alias: "gamma", incarnation: expect.stringMatching(/^[0-9a-f]{64}$/), agent_id: "codex:gamma", harness: "codex", transport: "codex_queue", reachable: true,
+        last_acknowledged_at: null, rooms: [], sets: [] },
+      { alias: "beta", incarnation: expect.stringMatching(/^[0-9a-f]{64}$/), agent_id: "codex:beta", harness: "codex", transport: "codex_queue", reachable: false,
+        last_acknowledged_at: null, rooms: [{ room_id: webRoom, path: f.web, name: "web" }], sets: [] }
+    ]);
+  });
+
+  test("a stale inbox is removed only if it is still the same registration and still unreachable", () => {
+    const f = setup();
+    seedInventory(f);
+    const pick = (alias: string) => f.commands.listKeepers().find((keeper) => keeper.alias === alias)!;
+    const beta = pick("beta");
+    expect(() => f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: "codex:alpha" })).toThrow("Only the operator");
+    // Its process comes back while the operator's confirmation is open.
+    f.gone.delete("harness:beta");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: OPERATOR })).toBe("reachable");
+    expect(pick("beta")).toMatchObject({ reachable: true, rooms: [expect.objectContaining({ name: "web" })] });
+    // Another session takes the alias: the old confirmation no longer names this inbox.
+    f.service.unregisterKeeper({ alias: "beta", agent_id: OPERATOR });
+    f.register("beta", "beta2");
+    expect(pick("beta").incarnation).not.toBe(beta.incarnation);
+    f.gone.add("harness:beta2");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: OPERATOR })).toBe("replaced");
+    expect(pick("beta").agent_id).toBe("codex:beta2");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: pick("beta").incarnation, agent_id: OPERATOR })).toBe("removed");
+    expect(f.commands.listKeepers().map((keeper) => keeper.alias)).toEqual(["alpha", "gamma"]);
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: OPERATOR })).toBe("gone");
+  });
+
+  test("a confirmation taken before an approved transfer does not remove the session that took the alias over", () => {
+    const f = setup();
+    seedInventory(f);
+    const pick = (alias: string) => f.commands.listKeepers().find((keeper) => keeper.alias === alias)!;
+    const stale = pick("beta");
+    // The transfer keeps the inbox row and gives it a new session and process.
+    f.service.prepareKeeperTakeover({ alias: "beta", agent_id: "codex:beta2", endpoint: f.endpoint("beta2", 5252) }).commit();
+    f.gone.add("harness:beta2");
+    expect(pick("beta")).toMatchObject({ agent_id: "codex:beta2", reachable: false });
+    expect(pick("beta").incarnation).not.toBe(stale.incarnation);
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: stale.incarnation, agent_id: OPERATOR })).toBe("replaced");
+    expect(pick("beta").agent_id).toBe("codex:beta2");
+    // A fresh look at the list is a fresh confirmation, and that one does remove it.
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: pick("beta").incarnation, agent_id: OPERATOR })).toBe("removed");
+  });
+
+  test("rooms keeper list prints one line per inbox and one hint naming the unreachable ones", async () => {
+    const f = setup();
+    seedInventory(f);
+    const text = await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--text"])));
+    const lines = text.trimEnd().split("\n");
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toMatch(/^alpha · codex:alpha · codex\/codex_queue · live · last ack \d+[smhd] ago · keeps api · set flux$/);
+    expect(lines.slice(1)).toEqual([
+      "gamma · codex:gamma · codex/codex_queue · live · no ack yet · keeps nothing",
+      "beta · codex:beta · codex/codex_queue · UNREACHABLE · no ack yet · keeps web",
+      "Unreachable: beta. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell."
+    ]);
+
+    const json = JSON.parse(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--json"]))));
+    expect(json).toEqual({ keepers: f.commands.listKeepers() });
+    expect(json.keepers.map((keeper: { alias: string; reachable: boolean }) => [keeper.alias, keeper.reachable]))
+      .toEqual([["alpha", true], ["gamma", true], ["beta", false]]);
+  });
+
+  test("no hint when every inbox is reachable, one line when none is registered, and list takes no alias, --in or --set", async () => {
+    const f = setup();
+    expect(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--text"]))))
+      .toBe("No keeper inboxes are registered. From a harness session run rooms keeper register <alias>.\n");
+    expect(JSON.parse(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--json"]))))).toEqual({ keepers: [] });
+    f.register("alpha");
+    expect(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--text"]))))
+      .toBe("alpha · codex:alpha · codex/codex_queue · live · no ack yet · keeps nothing\n");
+    for (const flag of [["--in", "api"], ["--set", "flux"]]) {
+      await expect(handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", ...flag])))
+        .rejects.toThrow("keeper list shows every inbox with all its rooms and sets; it takes no --in or --set.");
+    }
+    await expect(handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "alpha"]))).rejects.toThrow("tt keeper list | register");
+  });
+});

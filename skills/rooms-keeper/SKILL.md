@@ -31,6 +31,7 @@ To move a room to another Git checkout with shared history, run `rooms move <new
 ## Speak for the operator in a room
 
 ```sh
+rooms keeper list --json                         # every registered inbox: reachable, last ack, rooms and sets it keeps
 rooms keeper register <alias>                    # register this session's native inbox outside rooms
 rooms keeper unregister <alias>                  # clear the inbox, its room designations, and its saved-set approvals
 rooms keeper set <alias> --in <room>             # designate (or request local browser approval for) one room
@@ -42,6 +43,8 @@ rooms keeper clear --set <set>                   # operator action: drop the set
 ```
 
 Register your native inbox once with `rooms keeper register <alias>` and check `rooms keeper show --in <room> --json`. A native launch (`rooms up` / `rooms invite`) can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `rooms keeper set <alias> --in <room>` or use `/keeper set <alias>` in chat. A saved-set start (`rooms up <set>`) asks once for every folder of the set; without a browser, ask the operator to run `rooms keeper set <alias> --set <set>`. The verified delegate appears as `keeper <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
+
+Before registering, `rooms keeper list --json` shows whether your alias is taken and which inboxes are unreachable. Do not unregister another session's inbox; tell the operator which aliases are unreachable so they can run `rooms keeper unregister <alias>` or use `/keeper set` in chat.
 
 `rooms keeper clear` is operator-only (`operator_only` from a native keeper session). Ask the operator to run `rooms keeper clear --in <room>` before you join that room, or run `rooms keeper unregister <alias>` yourself to tear down your inbox across all rooms and saved sets.
 

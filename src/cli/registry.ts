@@ -469,7 +469,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
   {
     name: "keeper", needsRuntime: true, startupMaintenance: false, internal: false,
     usage: KEEPER_USAGE,
-    description: "Register a native inbox outside rooms or designate it for a room's blockers and goal outcomes.",
+    description: "List, register or unregister native keeper inboxes, or designate one for a room's blockers and goal outcomes.",
     handler: ({ parsed, runtime }) => handleKeeperCommand(runtime!, parsed)
   },
   {

@@ -192,6 +192,10 @@ export class TalkingStickCommands {
       host_id: identity.process_metadata.harness_host_id ?? identity.process_metadata.host_id });
   }
 
+  unregisterStaleKeeper(identity: DerivedIdentity, input: { alias: string; incarnation: string }) {
+    return this.service.unregisterStaleKeeper({ ...input, agent_id: identity.agent_id });
+  }
+
   setRoomKeeper(identity: DerivedIdentity, input: { room_id: string; alias: string | null }) {
     return this.service.setRoomKeeper({ ...input, agent_id: identity.agent_id });
   }
@@ -214,6 +218,10 @@ export class TalkingStickCommands {
 
   getRoomKeeper(roomId: string) {
     return this.service.getRoomKeeper(roomId);
+  }
+
+  listKeepers() {
+    return this.service.listKeepers();
   }
 
   listGoals(input: Parameters<TalkingStickService["listGoals"]>[0]) {

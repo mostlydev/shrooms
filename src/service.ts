@@ -17,6 +17,7 @@ import type {
   RoomInvite,
   RoomInviteEvent,
   RoomKeeperSummary,
+  KeeperListEntry,
   SetGoalChild,
   SetGoalRollup,
   SetGoalWithRollup,
@@ -31,10 +32,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { effectiveRoles, readUserRoleDefaults, type RoleSubject, type RoomRoleAssignment } from "./roles.js";
+import { effectiveRoles, harnessOf, readUserRoleDefaults, type RoleSubject, type RoomRoleAssignment } from "./roles.js";
 import {
+  ROOM_DECLARATION_FILE,
   insideNestedRepository,
   isWithinOrSame,
+  readDeclaration,
   resolveContextPath,
   roomCandidatePaths,
   type ResolvedContextPath
@@ -579,6 +582,9 @@ function goalText(value: string, instruction: string, limit: number): string {
   if (!text || Buffer.byteLength(text) > limit) throw new ProtocolError("invalid_body", `${instruction} in 1–${limit} bytes.`);
   return text;
 }
+
+/** What makes a keeper inbox the same registered session and process. */
+const KEEPER_INCARNATION_FIELDS = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
 
 export class TalkingStickService {
   readonly db: SqliteDatabase;
@@ -5080,8 +5086,13 @@ export class TalkingStickService {
   }
 
   private sameKeeperIncarnation(left: KeeperInboxRow, right: KeeperInboxRow): boolean {
-    const fields = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
-    return fields.every(field => left[field] === right[field]);
+    return KEEPER_INCARNATION_FIELDS.every(field => left[field] === right[field]);
+  }
+
+  /** The inbox row and the incarnation behind it, as one token that is safe to show. */
+  private keeperIncarnation(inbox: KeeperInboxRow): string {
+    return createHash("sha256").update(JSON.stringify([inbox.inbox_id, ...KEEPER_INCARNATION_FIELDS.map(field => inbox[field])]))
+      .digest("hex");
   }
 
   registerKeeper(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): KeeperInboxSummary {
@@ -5116,16 +5127,38 @@ export class TalkingStickService {
           input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id)) {
         throw new ProtocolError("operator_only", "Only the registered session or operator can unregister this inbox.");
       }
-      this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_unregistered'
-        WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
-      const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
-        JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
-      for (const room of rooms) {
-        this.roomLifecycleEvent(room, input.agent_id, "keeper_changed", this.now(), null, "Keeper cleared");
-      }
-      this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
+      this.deleteKeeperInbox(inbox, input.agent_id);
       return true;
     });
+  }
+
+  /**
+   * Removes the inbox an operator picked from a list, and only that one: the list
+   * may be old by the time they confirm. Nothing is removed when the alias now
+   * belongs to another registration or was transferred to another session, or
+   * when its process has come back.
+   */
+  unregisterStaleKeeper(input: { alias: string; incarnation: string; agent_id: string }): "removed" | "gone" | "replaced" | "reachable" {
+    if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator removes a stale keeper inbox.");
+    return this.writeTransaction(() => {
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+      if (!inbox) return "gone";
+      if (this.keeperIncarnation(inbox) !== input.incarnation) return "replaced";
+      if (this.keeperAlive(inbox)) return "reachable";
+      this.deleteKeeperInbox(inbox, input.agent_id);
+      return "removed";
+    });
+  }
+
+  private deleteKeeperInbox(inbox: KeeperInboxRow, actor: string): void {
+    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_unregistered'
+      WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
+    const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
+      JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
+    for (const room of rooms) {
+      this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null, "Keeper cleared");
+    }
+    this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
   }
 
   setRoomKeeper(input: { room_id: string; agent_id: string; alias: string | null }): RoomKeeperSummary | null {
@@ -5573,6 +5606,27 @@ export class TalkingStickService {
         COUNT(*) FILTER (WHERE status = 'failed') AS failed
       FROM keeper_deliveries WHERE room_id = ? AND inbox_id = ?`).get(roomId, inbox.inbox_id)!;
     return { room_id: roomId, ...this.publicKeeper(inbox), ...counts };
+  }
+
+  /** Every registered keeper inbox, reachable ones first. A read: callers need not be room members. */
+  listKeepers(): KeeperListEntry[] {
+    const inboxes = this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes").all();
+    const acknowledged = this.db.prepare<[string], { at: string | null }>(
+      "SELECT MAX(acknowledged_at) AS at FROM keeper_deliveries WHERE inbox_id = ?");
+    const sets = this.db.prepare<[string], { set_name: string }>(
+      "SELECT set_name FROM set_keepers WHERE inbox_id = ? ORDER BY set_name");
+    return inboxes.map((inbox): KeeperListEntry => ({
+      ...this.publicKeeper(inbox),
+      incarnation: this.keeperIncarnation(inbox),
+      harness: harnessOf(inbox.agent_id),
+      last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
+      rooms: this.keeperRooms(inbox.inbox_id).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
+        // The declared name when there is one, as room selectors show it.
+        name: readDeclaration(path.join(room.canonical_path, ROOM_DECLARATION_FILE)).name ??
+          (path.basename(room.canonical_path) || room.canonical_path) }))
+        .sort((left, right) => left.path.localeCompare(right.path)),
+      sets: sets.all(inbox.inbox_id).map((row) => row.set_name)
+    })).sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.alias.localeCompare(b.alias));
   }
 
   /** Snapshot the explicitly designated recipient within the event transaction. */

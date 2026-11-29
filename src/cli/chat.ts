@@ -38,6 +38,7 @@ import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
+import { createKeeperPicker, keeperListLines, keeperPickerKey, refreshKeeperPicker, renderKeeperPicker, type KeeperPicker } from "./keeper-picker.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
@@ -631,7 +632,7 @@ export async function runChatSession(
   };
   const openRoomTree = () => {
     if (!consoleState || !editor) { print("Use /go <directory> to open a room."); return; }
-    if (rolesPanel || memberMenu || blockersPanel || setPanel) { print("Close the current editor before opening rooms."); return; }
+    if (rolesPanel || memberMenu || blockersPanel || setPanel || keeperPicker) { print("Close the current editor before opening rooms."); return; }
     treeResolvedCache.clear();
     refreshHeadless(true);
     const sets = treeSets();
@@ -699,7 +700,7 @@ export async function runChatSession(
   };
   const openMemberMenu = (target?: string, pickInvite = false) => {
     if (roomTree) { print("Close /rooms before opening member actions."); return; }
-    if (rolesPanel || blockersPanel || setPanel) { print("Close the current menu before opening member actions."); return; }
+    if (rolesPanel || blockersPanel || setPanel || keeperPicker) { print("Close the current menu before opening member actions."); return; }
     if (!editor) {
       print(pickInvite ? "Usage: /invite <harness>" : "Use /who to list members, /kick <agent> to remove one, or /invite <harness> to add one.");
       return;
@@ -769,7 +770,7 @@ export async function runChatSession(
       print(rows.map(item => `${item.blocker_id} · ${sanitizeChatText(item.body)}`).join("\n") + "\n/resolve ID <answer>");
       return;
     }
-    if (roomTree || memberMenu || rolesPanel || setPanel) { print("Close the current menu first."); return; }
+    if (roomTree || memberMenu || rolesPanel || setPanel || keeperPicker) { print("Close the current menu first."); return; }
     blockersPanel = { rows, selected: 0, offset: 0, reading: false };
     editor.setModal(key => {
       if (!blockersPanel) return;
@@ -858,7 +859,7 @@ export async function runChatSession(
       print(view ? sanitizeChatText(renderSetStatusText(view)) : `No saved set named "${sanitizeChatText(chosen)}". /set lists saved sets.`);
       return;
     }
-    if (roomTree || memberMenu || rolesPanel || blockersPanel) { print("Close the current menu first."); return; }
+    if (roomTree || memberMenu || rolesPanel || blockersPanel || keeperPicker) { print("Close the current menu first."); return; }
     if (name) {
       const view = readSetView(name);
       if (!view) { closeSetPanel(); print(`No saved set named "${sanitizeChatText(name)}". /set lists saved sets.`); return; }
@@ -883,6 +884,53 @@ export async function runChatSession(
     });
     redraw();
   };
+  let keeperPicker: KeeperPicker | null = null;
+  const closeKeeperPicker = () => { keeperPicker = null; editor?.setModal(null); };
+  const onKeeperPickerKey = (key: ChatModalKey) => {
+    if (!keeperPicker) return;
+    const picker = keeperPicker;
+    try {
+      const action = keeperPickerKey(picker, key);
+      if (action.kind === "close") closeKeeperPicker();
+      else if (action.kind === "designate") {
+        // The same designation as /keeper set <alias>.
+        runtime.commands.setRoomKeeper(identity, { room_id: roomId, alias: action.alias });
+        closeKeeperPicker();
+        refreshMembers();
+      } else if (action.kind === "unregister") {
+        // The operator console may unregister, as rooms keeper unregister does from the operator shell.
+        // The list on screen can be old: only the registration that was confirmed is removed,
+        // and not if its process has come back.
+        const outcome = runtime.commands.unregisterStaleKeeper(identity, { alias: action.alias, incarnation: action.incarnation });
+        const said = outcome === "removed" ? `Unregistered ${action.alias}.`
+          : outcome === "gone" ? `${action.alias} was already unregistered.`
+            : outcome === "replaced" ? `${action.alias} was registered again by another session; nothing was removed.`
+              : `${action.alias} is live again; nothing was removed.`;
+        refreshMembers();
+        const keepers = runtime.commands.listKeepers();
+        if (!keepers.length) {
+          closeKeeperPicker();
+          print(`${said} ${keeperListLines(keepers)[0]}`);
+        } else {
+          refreshKeeperPicker(picker, keepers, keeper?.alias ?? null);
+          picker.notice = said;
+        }
+      }
+    } catch (error) {
+      if (keeperPicker) keeperPicker.notice = sanitizeChatText(error instanceof Error ? error.message : String(error));
+    }
+    redraw();
+  };
+  const openKeeperPicker = () => {
+    const keepers = runtime.commands.listKeepers();
+    if (!keepers.length) { print(keeperListLines(keepers)[0]); return; }
+    if (!editor) { print([...keeperListLines(keepers), "Use /keeper set <alias>."].join("\n")); return; }
+    if (roomTree || memberMenu || rolesPanel || blockersPanel || setPanel) { print("Close the current menu first."); return; }
+    refreshMembers();
+    keeperPicker = createKeeperPicker(keepers, keeper?.alias ?? null);
+    editor.setModal(onKeeperPickerKey);
+    redraw();
+  };
   let rolesPanel: RolesEditorState | null = null;
   let rolesBase = { projectText: "", defaults: {} as Record<string, string[]>, versions: {} as Record<string, number>, version: 0 };
   let roleBusy = false;
@@ -892,11 +940,13 @@ export async function runChatSession(
   const roleOptions = { contextPath: joined.canonical_path };
   const panelHeight = () => Math.max(3, dimensions().rows - 7 - renderAttention(attention, dimensions().columns - 1, dimensions().rows, formatContext()).lines.length);
   const modalActive = () =>
-    roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null;
+    roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null ||
+    keeperPicker !== null;
   const rolesPanelLines = () => roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
     : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : setPanel ? renderSetPanel(setPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
+    : keeperPicker ? renderKeeperPicker(keeperPicker, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : undefined;
   const closeRolesPanel = () => {
     rolesPanel = null;
@@ -919,7 +969,7 @@ export async function runChatSession(
     }
   };
   const openRolesPanel = (selection?: Pick<RolesEditorState, "tab" | "row" | "col">) => {
-    if (roomTree || memberMenu || setPanel) { print("Close the current panel before opening /roles."); return; }
+    if (roomTree || memberMenu || setPanel || keeperPicker) { print("Close the current panel before opening /roles."); return; }
     const { version, assignments } = runtime.commands.getRoomRoles({ room_id: roomId });
     rolePreviewKey = null;
     const file = resolveInstructionPaths(roleOptions).project;
@@ -2148,12 +2198,16 @@ export async function runChatSession(
         if (!verb) {
           refreshMembers();
           print(describeKeeper());
+        } else if (verb === "list" && !alias) {
+          print(keeperListLines(runtime.commands.listKeepers()).join("\n"));
+        } else if (verb === "set" && !alias) {
+          openKeeperPicker();
         } else if (!rest.length && ((verb === "set" && alias) || (verb === "clear" && !alias))) {
           runtime.commands.setRoomKeeper(identity, { room_id: roomId, alias: alias ?? null });
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [set <alias>|clear]");
+          print("Usage: /keeper [list|set [alias]|clear]");
         }
         return;
       }
