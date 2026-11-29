@@ -153,7 +153,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "leave",
   "kick",
   "invite",
-  "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_handoff_saved", "room_moved",
+  "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_resumed", "room_handoff_saved", "room_moved",
   "worker_held", "pane_handoff"
 ];
 

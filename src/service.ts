@@ -908,12 +908,14 @@ export class TalkingStickService {
       }
       this.requireNoKeeperInbox(roomSelection.room.room_id, input.agent_id, joinMetadata);
       const membersBeforeJoin = this.getMembers(roomSelection.room.room_id);
-      const trackResume = input.resume_if_idle && (!phase || phase === "down" && input.reopen_down);
+      const joiningObserver = joinMetadata.session_kind === HUMAN_CHAT_SESSION_KIND;
+      const canEnter = !phase || (phase === "down" && input.reopen_down && !joiningObserver);
+      const trackResume = input.resume_if_idle && canEnter;
       // A reopen is itself the restart. Record its first arrival as a join even
       // for the first member, so a later return after everyone leaves can resume.
-      const previousEntry = trackResume ? this.db.prepare<[string], { event_type: EventType }>(`
+      const previousEntry = canEnter && (trackResume || !joiningObserver) ? this.db.prepare<[string], { event_type: EventType }>(`
         SELECT event_type FROM room_events WHERE room_id = ?
-          AND event_type IN ('room_reopened', 'room_resumed', 'join')
+          AND event_type IN ('room_reopened', 'room_resumed', 'join', 'leave', 'goal_confirmed', 'blocker_confirmed')
         ORDER BY event_seq DESC LIMIT 1
       `).get(roomSelection.room.room_id)?.event_type : undefined;
       const firstAfterReopen = previousEntry === "room_reopened";
@@ -957,8 +959,6 @@ export class TalkingStickService {
 
       const freshRoom = this.requireRoom(roomSelection.room.room_id);
       // An observer opening chat must not wake every waiting agent.
-      const joiningObserver =
-        input.process_metadata?.session_kind === HUMAN_CHAT_SESSION_KIND;
       if (!joiningObserver && joinMetadata.harness_name && (!existingMember || !existingMember.invited_by)) {
         this.claimRoomInviteForJoin(
           freshRoom.room_id,
@@ -969,7 +969,7 @@ export class TalkingStickService {
         );
       }
       if (resuming) this.recordRoomRestart(freshRoom, input.agent_id, "room_resumed", now);
-      if (firstAfterReopen || (!existingMember && hadOtherMembers && !joiningObserver)) {
+      if (!joiningObserver && (firstAfterReopen || !existingMember && hadOtherMembers)) {
         this.appendEvent({
           room_id: freshRoom.room_id,
           turn_id: freshRoom.turn_id,
@@ -3281,11 +3281,12 @@ export class TalkingStickService {
     });
   }
 
-  confirmBlockers(input: { room_id: string; agent_id: string; blocker_ids: string[] }): string[] {
+  confirmBlockers(input: { room_id: string; agent_id: string; blocker_ids: string[]; process_metadata?: ProcessMetadata }): string[] {
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
-      if (!this.getMember(room.room_id, input.agent_id)) {
-        throw new ProtocolError("unknown_member", "Join the room before confirming a blocker.");
+      const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(room.room_id, input.agent_id)) {
+        throw new ProtocolError("unknown_member", "Only a room member, operator, or designated keeper can confirm room blockers.");
       }
       const pending = new Set(this.getRoomReconfirmation(room.room_id).blockers);
       const blockers = [...new Set(input.blocker_ids.map(id => id.trim().toUpperCase()))]
@@ -3295,7 +3296,7 @@ export class TalkingStickService {
       for (const blocker of confirmed) {
         this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_confirmed",
           from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: now,
-          blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "confirmed" } });
+          blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "confirmed" }, keeper_alias: keeperAlias });
       }
       return confirmed.map(blocker => blocker.blocker_id);
     });

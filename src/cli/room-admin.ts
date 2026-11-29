@@ -818,7 +818,8 @@ function formatBrief(brief: {
       const goalText = goal?.status === "open" ? `${goalRef} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
         goal?.status === "confirmed" ? `${goalRef} · reconfirmed` : goal ? `${goalRef} · ${goal.status} · ${goal.evidence}` : undefined;
       const blocker = event.blocker;
-      const blockerText = blocker ? `${blocker.blocker_id} · ${blocker.status} · ${blocker.status === "open" ? blocker.body : blocker.status === "withdrawn" ? blocker.reason : ""}` : undefined;
+      const blockerText = blocker?.status === "confirmed" ? `${blocker.blocker_id} · reconfirmed`
+        : blocker ? `${blocker.blocker_id} · ${blocker.status} · ${blocker.status === "open" ? blocker.body : blocker.reason}` : undefined;
       const eventText = goalText ?? blockerText;
       const text = event.body ?? (eventText ? sanitizeChatText(eventText) :
         [event.status, event.next_action && `next: ${event.next_action}`].filter(Boolean).join(" "));

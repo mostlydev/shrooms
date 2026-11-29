@@ -509,7 +509,7 @@ Use `rooms goal confirm G1 G2 --in api` or `rooms blocker confirm B1 --in api` t
 keep the items open and clear their flags. Closing or withdrawing them clears the flags
 as well. Chat shows the count in the footer and the item flags in `/goals`, `/blockers`
 and `/set`. Use `/goals confirm G1 G2`, `/blockers confirm B1` or press `c` on a flagged
-blocker. Set goals report the number of linked room goals to reconfirm.
+blocker. Set goals stay unflagged and report the number of linked room goals to reconfirm.
 
 The join or take reminder includes one action line, and a designated keeper gets one
 summary for the restart when open work needs reconfirmation. No timer changes item state.
