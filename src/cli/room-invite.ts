@@ -2,9 +2,10 @@ import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch, approveSetKeeperAfterLaunch, type SetKeeperApprovalResult } from "./keeper-approval.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
-import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
+import { acquireLaunchLock, readLaunchRecord, type LaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import {
   findOccupiedSeat,
@@ -102,6 +103,8 @@ export interface InviteCommandOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   joinTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (message: string) => void;
 }
 
 export interface InviteHeadlessResult {
@@ -279,7 +282,37 @@ export async function handleInviteCommand(
     // Target room resolved without joining; admission checked before any side effect.
     room = resolveRoom();
   }
-  runtime.commands.assertRoomAdmission(room.room_id);
+  const result = await inviteToRoom(runtime, room.room_id, harness, identity, {
+    ...options,
+    mode: wantHeadless ? "headless" : wantPane ? "pane" : undefined,
+    preview,
+    restricted,
+    model: getStringOption(parsed, "model"),
+    onProgress: (message) => { process.stderr.write(`[tt invite] ${message}\n`); }
+  });
+  const launched = result.mode === "headless"
+    ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
+  const approval = launched && !preview
+    ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
+  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result, { env, homeDir: options.homeDir });
+  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
+  if (result.mode === "headless" ? !preview && result.service.state === "not_started"
+    : result.status !== "invited" && result.status !== "preview") process.exitCode = 1;
+}
+
+export async function inviteToRoom(
+  runtime: Runtime,
+  roomId: string,
+  harness: LaunchAgent,
+  identity: DerivedIdentity,
+  options: InviteCommandOptions & { mode?: InviteMode; preview?: boolean; restricted?: boolean; model?: string } = {}
+): Promise<InviteResult> {
+  options.signal?.throwIfAborted();
+  const room = runtime.commands.assertRoomAdmission(roomId);
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const preview = options.preview ?? false;
+  const restricted = options.restricted ?? false;
 
   // Detect pane host without mutating anything.
   const readMembers = () => runtime.commands.getRoomState({ room_id: room.room_id }).members;
@@ -289,16 +322,16 @@ export async function handleInviteCommand(
     readMembers
   });
 
-  if (wantPane && !panes.context) {
+  if (options.mode === "pane" && !panes.context) {
     throw new Error("Cannot invite a pane outside Herdr or tmux; omit --pane to start headless, or run inside Herdr or tmux.");
   }
-  const mode: InviteMode = wantHeadless ? "headless" : wantPane ? "pane" : panes.context ? "pane" : "headless";
-  const autoHeadless = !wantHeadless && !wantPane && mode === "headless";
+  const mode = options.mode ?? (panes.context ? "pane" : "headless");
+  const autoHeadless = options.mode === undefined && mode === "headless";
 
   if (mode === "pane" && restricted) {
     throw new Error("--restricted applies to headless workers; add --headless. Pane launches use each harness's own permission defaults.");
   }
-  const model = validateModelForInvite(harness, mode, getStringOption(parsed, "model"));
+  const model = validateModelForInvite(harness, mode, options.model);
 
   const dataDir = resolveDataDir({ env });
   const members = readMembers();
@@ -314,19 +347,13 @@ export async function handleInviteCommand(
     throw new Error(occupied.detail);
   }
 
-  const result = mode === "headless"
-    ? await inviteHeadless(runtime, room, harness, identity, {
+  return mode === "headless"
+    ? inviteHeadless(runtime, room, harness, identity, {
         env, platform, preview, restricted, model, autoHeadless, dataDir, options
       })
-    : await invitePane(runtime, room, harness, identity, {
+    : invitePane(runtime, room, harness, identity, {
         env, platform, preview, model, dataDir, panes, readMembers, options
       });
-  const launched = result.mode === "headless"
-    ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
-  const approval = launched && !preview
-    ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
-  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result, { env, homeDir: options.homeDir });
-  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
 }
 
 /** Workers the census counts; a roster that cannot be read refuses the invite. */
@@ -570,7 +597,6 @@ async function inviteHeadless(
     service,
     next_steps: buildNextSteps(service)
   };
-  if (service.state === "not_started") process.exitCode = 1;
   return result;
 }
 
@@ -635,7 +661,6 @@ async function invitePane(
         ...(plan.folder_trust?.length ? { folder_trust: plan.folder_trust } : {}),
         next_steps: []
       };
-      if (plan.status !== "ready") process.exitCode = 1;
       return result;
     }
 
@@ -664,7 +689,6 @@ async function invitePane(
         plan,
         next_steps: []
       };
-      process.exitCode = 1;
       return result;
     }
 
@@ -684,7 +708,15 @@ async function invitePane(
       emit_event: false
     });
 
+    const launchRecord: LaunchRecord = record ?? {
+      canonical_path: plan.canonical_path,
+      chat_pane_id: null,
+      agents: {},
+      updated_at: new Date((options.now ?? Date.now)()).toISOString()
+    };
+    const previousAgent = launchRecord.agents[harness];
     const startupAbort = new AbortController();
+    const signal = options.signal ? AbortSignal.any([startupAbort.signal, options.signal]) : startupAbort.signal;
     const cancelStartup = () => startupAbort.abort();
     process.once("SIGINT", cancelStartup);
     process.once("SIGTERM", cancelStartup);
@@ -693,18 +725,26 @@ async function invitePane(
       launch = await executeWorkspaceLaunch(plan, {
         runner: panes.runner,
         startRunner: panes.startRunner,
-        signal: startupAbort.signal,
+        signal,
         readStartTime,
         readMembers: () => readMembers(),
         dataDir,
-        record,
+        record: launchRecord,
         joinTimeoutMs: options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS,
-        sleep: options.sleep,
+        sleep: options.sleep ?? ((ms) => sleep(ms, undefined, { signal })),
         now: options.now,
-        onProgress: (message) => { process.stderr.write(`[tt invite] ${message}\n`); }
+        onProgress: options.onProgress
       });
     } catch (error) {
-      runtime.commands.deleteUnjoinedRoomInvite(room.room_id, inviteId);
+      const agent = launchRecord.agents[harness];
+      // After a start may have reached the pane, keep the invitation so a
+      // late join can still claim it, even if the console stopped waiting.
+      if (agent && agent !== previousAgent && agent.pane_id &&
+          ["starting", "started", "confirmed", "ambiguous"].includes(agent.state)) {
+        runtime.commands.publishRoomInviteEvent(room.room_id, inviteId);
+      } else {
+        runtime.commands.deleteUnjoinedRoomInvite(room.room_id, inviteId);
+      }
       throw error;
     } finally {
       process.off("SIGINT", cancelStartup);
@@ -740,7 +780,6 @@ async function invitePane(
       ...(folderTrust.length > 0 ? { folder_trust: folderTrust } : {}),
       next_steps: launch.next_steps
     };
-    if (!ok) process.exitCode = 1;
     return result;
   } finally {
     release();

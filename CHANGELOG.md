@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
+
 ### Changed
 
 - Restyled the loopback browser keeper and set approval pages (along with their launch-test and confirmation views) with a self-contained modern sans-serif layout, inline mushroom mark, and warm light/dark theme (`prefers-color-scheme`) under a per-request CSP style nonce while keeping session identity, PID, replacement warnings, full folder paths, and separated Approve/Decline buttons clear.

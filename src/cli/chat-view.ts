@@ -93,7 +93,8 @@ export interface ChatCommandInfo {
 
 export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "quit", usage: "/quit", description: "leave the chat" },
-  { name: "members", usage: "/members", description: "choose a member to message, remove, or stop (right-click status with --fullscreen --mouse)" },
+  { name: "members", usage: "/members", description: "invite a harness or choose a member (right-click status with --fullscreen --mouse)" },
+  { name: "invite", usage: "/invite [harness]", description: "invite one harness to this room; starts headless outside Herdr or tmux" },
   { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },

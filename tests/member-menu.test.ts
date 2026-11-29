@@ -23,6 +23,7 @@ describe("member actions", () => {
   test("member picker scrolls to selected session", () => {
     const menu = createMemberMenu(["one", "two", "three", "four"]);
     memberMenuKey(menu, "up");
+    memberMenuKey(menu, "up");
     expect(renderMemberMenu(menu, 3)).toEqual(["Room members", "› four", "↑↓ choose · Enter select · Esc cancel"]);
   });
 });
