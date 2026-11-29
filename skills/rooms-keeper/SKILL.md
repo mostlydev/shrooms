@@ -52,9 +52,9 @@ tt up --headless --path <dir> --agents claude,codex --json
 - The folder must exist. If the operator names a new one, create it with `mkdir -p` and say so.
 - Each agent becomes a worker named `<room>-<agent>`, for example `shrooms-claude`, and joins the room for that folder. A worker already set up for that folder and agent is left as it is. If a name is taken by a worker in another folder, the command adds nothing; run it again with `--prefix <name>`.
 - New workers approve their own tool use and run with the operator's account access, because nobody can approve prompts in a headless session. Add `--restricted` when the operator asks for workers to keep each harness's own permission rules.
-- On macOS the command installs and starts the supervisor's user service if none is running, and says so. On Linux, or if `service.state` is `not_started` or `unknown`, give the operator the `service.remedy` line and the `next_steps` from the result.
+- On macOS the command installs and starts the server's user service if none is running, and says so. On Linux, or if `service.state` is `not_started` or `unknown`, give the operator the `service.remedy` line and the `next_steps` from the result.
 - Add `--print` to preview the workers and service without changing anything.
-- After a minute, check `tt supervisor status --json` for startup and `tt room list --all --json` for the joins. Report each worker by name, with anything that blocks it.
+- After a minute, check `tt server status --json` for startup and `tt room list --all --json` for the joins. Report each worker by name, with anything that blocks it.
 
 For visible agents in Herdr or tmux panes instead, use `tt up --path <dir> --agents <list>`. Starting rooms never joins one or changes your membership.
 

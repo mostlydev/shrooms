@@ -10,11 +10,11 @@ import { TalkingStickService } from "../src/service.js";
 import { TalkingStickCommands } from "../src/commands.js";
 import { runChatSession } from "../src/cli/chat.js";
 import { deriveHumanCliIdentity } from "../src/identity.js";
-import { acquireOwnerLock } from "../src/supervisor/daemon.js";
-import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
-import { prepareSupervisorRoot } from "../src/supervisor/root.js";
-import { supervisorPaths, systemProcessLiveness } from "../src/supervisor/run.js";
-import { SupervisorStore } from "../src/supervisor/state.js";
+import { acquireOwnerLock } from "../src/server/daemon.js";
+import { deliveryTokenHash } from "../src/server/membership-gc.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
 import { acquireLaunchLock, launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
 import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
@@ -31,9 +31,9 @@ function setup(sameBasename = false) {
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   const dataDir = path.join(root, "data");
   const env = { ...process.env, TALKING_STICK_DATA_DIR: dataDir,
-    TT_SUPERVISOR_STATE_DIR: path.join(root, "supervisor"),
+    TT_SERVER_STATE_DIR: path.join(root, "server"),
     TALKING_STICK_DISABLE_SKILL_SYNC: "1", TT_NO_AUTO_UPDATE: "1" };
-  for (const key of ["TT_ROOM", "TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_HARNESS_AGENT_ID", "CODEX_THREAD_ID", "CODEX_MANAGED_BY_NPM", "TMUX", "TMUX_PANE", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"]) {
+  for (const key of ["TT_ROOM", "TT_SERVER_ENDPOINT", "TT_SERVER_TOKEN", "TT_HARNESS_AGENT_ID", "CODEX_THREAD_ID", "CODEX_MANAGED_BY_NPM", "TMUX", "TMUX_PANE", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"]) {
     delete (env as NodeJS.ProcessEnv)[key];
   }
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env, stdio: "ignore" });
@@ -171,11 +171,11 @@ async function startFixtureProcess() {
 test.skipIf(process.platform === "win32").each([false, true])(
   "resumes a one-time headless move and verifies the destination joined (same basename %s)", async (sameBasename) => {
   const { source, destination, room, service, cliAsync, dataDir, env } = setup(sameBasename);
-  const state = prepareSupervisorRoot(dataDir, env);
-  const paths = supervisorPaths(state.dir);
+  const state = prepareServerRoot(dataDir, env);
+  const paths = serverPaths(state.dir);
   const unlock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness());
   cleanup.push(unlock);
-  const store = new SupervisorStore(paths.database);
+  const store = new ServerStore(paths.database);
   cleanup.push(() => store.close());
   const previous = await startFixtureProcess();
   const next = await startFixtureProcess();
@@ -196,7 +196,7 @@ test.skipIf(process.platform === "win32").each([false, true])(
       harness_name: "codex", harness_host_id: os.hostname(), harness_pid: process.pid,
       harness_process_started_at: process.started, harness_session_id: `harness:${session}`, session_kind: "harness_cli"
     } });
-    service.registerNativeWakeEndpoint({ room_id: member.room_id, agent_id: id, transport: "supervisor",
+    service.registerNativeWakeEndpoint({ room_id: member.room_id, agent_id: id, transport: "server",
       address: `${paths.socket}#${worker}@${generation}`, secret, host_id: os.hostname(),
       harness_session_id: `harness:${session}` });
   };
@@ -239,7 +239,7 @@ test("native designated-keeper identity reaches down, down --cancel, up and move
   const thread = "a25fa278-2d10-49d0-81ca-36bd63e30000";
   const callerEnv: NodeJS.ProcessEnv = { ...env, CODEX_THREAD_ID: thread };
   for (const key of ["CLAUDECODE", "CLAUDE_SESSION_ID", "HERDR_ENV", "HERDR_PANE_ID", "TMUX", "TMUX_PANE",
-    "TT_HARNESS_EXPORT", "TT_SUPERVISOR_PROCESS_FILE", "TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN"]) delete callerEnv[key];
+    "TT_HARNESS_EXPORT", "TT_SERVER_PROCESS_FILE", "TT_SERVER_ENDPOINT", "TT_SERVER_TOKEN"]) delete callerEnv[key];
   const cli = (...args: string[]) => spawnSync(process.execPath, [path.resolve("dist/cli.js"), ...args, "--json"],
     { cwd: source, env: callerEnv, encoding: "utf8" });
   const who = cli("whoami");
@@ -304,10 +304,10 @@ test("move waits for a launch lock before reading the source roster", async () =
 
 test("a worker ID belonging to another checkout still blocks a headless move before shutdown", () => {
   const { source, destination, dataDir, env, cli, room, service } = setup();
-  const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
   const unlock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness());
   cleanup.push(unlock);
-  const store = new SupervisorStore(paths.database);
+  const store = new ServerStore(paths.database);
   cleanup.push(() => store.close());
   const at = new Date().toISOString();
   for (const [worker_id, cwd] of [["source-codex", source], ["destination-codex", path.dirname(destination)]]) {

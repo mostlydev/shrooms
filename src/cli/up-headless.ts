@@ -10,20 +10,20 @@ import type { RoomMember } from "../types.js";
 import { isLiveMember } from "../launch-identity.js";
 import { resolveContextPath } from "../path-resolution.js";
 import { resolvePrimarySkillTargetPath } from "../skill-install.js";
-import { resolveOpenCodeV2Executable } from "../supervisor/adapters/opencode-gate.js";
-import type { WorkerSpec } from "../supervisor/adapter.js";
-import type { ProcessLivenessReader } from "../supervisor/daemon.js";
-import { LAUNCHD_LABEL, launchAgentPath, systemLaunchctl, type LaunchctlRunner } from "../supervisor/launchd.js";
-import { inspectSupervisorState, prepareSupervisorRoot, type SupervisorRoot } from "../supervisor/root.js";
-import { supervisorPaths } from "../supervisor/run.js";
+import { resolveOpenCodeV2Executable } from "../server/adapters/opencode-gate.js";
+import type { WorkerSpec } from "../server/adapter.js";
+import type { ProcessLivenessReader } from "../server/daemon.js";
+import { LAUNCHD_LABEL, launchAgentPath, systemLaunchctl, type LaunchctlRunner } from "../server/launchd.js";
+import { inspectServerState, prepareServerRoot, type ServerRoot } from "../server/root.js";
+import { serverPaths } from "../server/run.js";
 import {
-  readSupervisorDaemonStatus,
-  readSupervisorSnapshot,
-  readSupervisorWorkers,
-  type SupervisorDaemonStatus,
-  type SupervisorWorkerStatus
-} from "../supervisor/snapshot.js";
-import { SupervisorStore } from "../supervisor/state.js";
+  readServerDaemonStatus,
+  readServerSnapshot,
+  readServerWorkers,
+  type ServerDaemonStatus,
+  type ServerWorkerStatus
+} from "../server/snapshot.js";
+import { ServerStore } from "../server/state.js";
 import {
   findOnPath,
   installedLaunchAgents,
@@ -37,11 +37,11 @@ import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import type { Runtime } from "./runtime.js";
 import { roomShortName } from "./room-selector.js";
 import { pickDeepestRoom } from "./session.js";
-import { defaultWorkerPermissions, installSupervisorService, RESTRICTED_WORKER_NOTE } from "./supervisor-commands.js";
+import { defaultWorkerPermissions, installServerService, RESTRICTED_WORKER_NOTE } from "./server-commands.js";
 
 // tt up --headless: one supervised worker per agent in a directory, plus the
-// supervisor itself when none runs. Workers join the room their directory
-// resolves to, exactly as tt supervisor add workers do.
+// server itself when none runs. Workers join the room their directory
+// resolves to, exactly as tt server add workers do.
 
 /** Flags that only mean something for panes; a headless launch refuses them rather than ignoring them. */
 const PANE_ONLY_FLAGS = ["in", "new-tab", "new-workspace", "save", "choose", "room", "timeout"];
@@ -55,7 +55,7 @@ export interface HeadlessUpOptions {
   launchctl?: LaunchctlRunner;
   liveness?: ProcessLivenessReader;
   /** Replaces installing the macOS user agent (tests); returns the plist path. */
-  installService?: (dataDir: string, root: SupervisorRoot, options: { searchPath?: string; replace: false }) => string;
+  installService?: (dataDir: string, root: ServerRoot, options: { searchPath?: string; replace: false }) => string;
 }
 
 export interface HeadlessWorker {
@@ -64,7 +64,7 @@ export interface HeadlessWorker {
   action: "add" | "added" | "exists" | "restart" | "restart_queued";
   /** The worker's own stored permissions; an existing worker keeps whatever it was added with. */
   unrestricted: boolean;
-  /** For an existing worker: what the supervisor last recorded. */
+  /** For an existing worker: what the server last recorded. */
   desired?: string;
   hold_reason?: string | null;
 }
@@ -122,7 +122,7 @@ function plistValue(plist: string, key: string): string | null {
   return match ? unescapeXml(match[1]) : null;
 }
 
-/** Which data directory, supervisor state folder, and PATH the installed user agent serves, read from its plist. */
+/** Which data directory, server state folder, and PATH the installed user agent serves, read from its plist. */
 function installedService(homeDir?: string): InstalledService {
   let plist: string;
   try {
@@ -136,7 +136,7 @@ function installedService(homeDir?: string): InstalledService {
     : {
       kind: "serves",
       dataDir,
-      stateBase: plistValue(plist, "TT_SUPERVISOR_STATE_DIR"),
+      stateBase: plistValue(plist, "TT_SERVER_STATE_DIR"),
       searchPath: plistValue(plist, "PATH")
     };
 }
@@ -170,7 +170,7 @@ export function mergeSearchPaths(primary: string | undefined, secondary: string 
 
 export function matchingServiceSearchPath(
   dataDir: string,
-  root: SupervisorRoot,
+  root: ServerRoot,
   platform: NodeJS.Platform,
   homeDir: string | undefined
 ): string | undefined {
@@ -236,21 +236,21 @@ function serviceLoaded(launchctl: LaunchctlRunner): boolean {
 }
 
 /**
- * What to do about the supervisor process. A live owner, or one whose state
- * can't be read, is left alone. On macOS a stopped supervisor is installed as
+ * What to do about the server process. A live owner, or one whose state
+ * can't be read, is left alone. On macOS a stopped server is installed as
  * the user agent only when nothing else holds that per-user label: an agent
  * for another data directory, one whose plist can't be read, or one that is
  * loaded and still starting (another launch may have just installed it) is
  * never booted out.
  */
-export function planService(daemon: SupervisorDaemonStatus, dataDir: string, root: SupervisorRoot, platform: NodeJS.Platform,
+export function planService(daemon: ServerDaemonStatus, dataDir: string, root: ServerRoot, platform: NodeJS.Platform,
   homeDir: string | undefined, launchctl: LaunchctlRunner): HeadlessService {
-  const checkStatus = "Could not tell whether the supervisor is running; check tt supervisor status.";
+  const checkStatus = "Could not tell whether the server is running; check tt server status.";
   if (daemon === "running") return { state: "running" };
   if (daemon === "unknown") return { state: "unknown", remedy: checkStatus };
   if (platform !== "darwin") {
-    return { state: "not_started", detail: "No supervisor is running.",
-      remedy: "Run tt supervisor run in a terminal and leave it open; the workers start then." };
+    return { state: "not_started", detail: "No server is running.",
+      remedy: "Run tt server run in a terminal and leave it open; the workers start then." };
   }
   const plist = launchAgentPath(homeDir);
   const installed = installedService(homeDir);
@@ -258,15 +258,15 @@ export function planService(daemon: SupervisorDaemonStatus, dataDir: string, roo
   if (installed.kind === "serves" && (path.resolve(installed.dataDir) !== path.resolve(dataDir) ||
       (installed.stateBase !== null && path.resolve(installed.stateBase) !== path.resolve(stateBase)))) {
     return { state: "not_started",
-      detail: `The installed supervisor user agent serves ${installed.dataDir}` +
+      detail: `The installed server user agent serves ${installed.dataDir}` +
         `${installed.stateBase ? ` with state in ${installed.stateBase}` : ""}, not ${dataDir} with state in ${stateBase}.`,
-      remedy: "Run tt supervisor run for this data directory, or tt supervisor install to point the user agent here." };
+      remedy: "Run tt server run for this data directory, or tt server install to point the user agent here." };
   }
   const loaded = serviceLoaded(launchctl);
   // An agent from before the state folder was recorded can't be matched to these workers.
   if (installed.kind === "unreadable" || (installed.kind === "serves" && installed.stateBase === null) ||
       (installed.kind === "absent" && loaded)) {
-    return { state: "unknown", remedy: `Something else holds the supervisor's user agent (${plist}). ${checkStatus}` };
+    return { state: "unknown", remedy: `Something else holds the server's user agent (${plist}). ${checkStatus}` };
   }
   if (loaded) return { state: "starting", plist };
   return { state: "would_install", plist };
@@ -288,7 +288,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   for (const flag of ["path", "agents", "prefix"]) {
     if (hasOption(parsed, flag) && getStringOption(parsed, flag) === undefined) throw new Error(`--${flag} needs a value.`);
   }
-  if (platform === "win32") throw new Error("Headless workers run on macOS and Linux; the supervisor has no Windows process control yet.");
+  if (platform === "win32") throw new Error("Headless workers run on macOS and Linux; the server has no Windows process control yet.");
   const preview = hasOption(parsed, "print");
   if (hasOption(parsed, "forget") && !hasOption(parsed, "json")) {
     process.stderr.write("[tt up] --forget is deprecated; launch records no longer block rooms up.\n");
@@ -321,13 +321,13 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     try { runtime.commands.activateRoom(room.room_id, actor, caller.process_metadata); }
     finally { unlock(); }
   }
-  const state = inspectSupervisorState(dataDir, env);
+  const state = inspectServerState(dataDir, env);
   if (state.kind === "legacy" || state.kind === "migrating") {
-    throw new Error(`Supervisor state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt supervisor migrate.`);
+    throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);
   }
   const callerPath = workerSearchPath(env, options.homeDir, platform);
   const servicePath = matchingServiceSearchPath(dataDir, state.root, platform, options.homeDir);
-  // Prefer the matching supervisor service's PATH when present so callers without
+  // Prefer the matching server service's PATH when present so callers without
   // version-manager shims still resolve the harnesses and runtime the daemon uses.
   const searchPath = servicePath ? mergeSearchPaths(servicePath, callerPath) : callerPath;
   const workerEnv = { ...env, PATH: searchPath };
@@ -365,7 +365,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
 
   const readMembers = (roomId: string | undefined) =>
     roomId ? runtime.commands.getRoomState({ room_id: roomId, read_only: true }).members : [];
-  const plan = (existing: readonly SupervisorWorkerStatus[], members: RoomMember[], notices: string[]): HeadlessWorker[] => {
+  const plan = (existing: readonly ServerWorkerStatus[], members: RoomMember[], notices: string[]): HeadlessWorker[] => {
     const conflicts: string[] = [];
     const planned = agents.flatMap((agent): HeadlessWorker[] => {
       const live = members.find(member => member.process_liveness !== "gone" && isLiveMember(member, agent));
@@ -395,21 +395,21 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     if (service.state === "not_started" || service.state === "unknown") next.push(service.remedy);
     for (const worker of workers) {
       if (worker.action === "exists" && worker.desired && worker.desired !== "running") {
-        next.push(`${worker.worker} is ${worker.desired}; tt supervisor resume ${worker.worker} starts it again.`);
+        next.push(`${worker.worker} is ${worker.desired}; tt server resume ${worker.worker} starts it again.`);
       } else if (worker.action === "exists" && worker.hold_reason) {
-        next.push(`${worker.worker} is held (${worker.hold_reason}); see tt supervisor status.`);
+        next.push(`${worker.worker} is held (${worker.hold_reason}); see tt server status.`);
       }
     }
     next.push(`Watch and direct the room: tt chat ${shellQuote(cwd)}`);
     next.push(`From another session: tt room brief ${shellQuote(roomPath)}`);
-    next.push("Workers join within a minute; tt supervisor status shows their startup.");
+    next.push("Workers join within a minute; tt server status shows their startup.");
     return { status, canonical_path: cwd, room: roomName, room_path: roomPath,
       new_workers: restricted ? "restricted" : "unrestricted", workers, skipped, service, next_steps: next };
   };
 
   const snapshotOptions = { env, liveness: options.liveness };
   if (preview) {
-    const snapshot = readSupervisorSnapshot(dataDir, snapshotOptions);
+    const snapshot = readServerSnapshot(dataDir, snapshotOptions);
     const workers = plan(snapshot.kind === "ready" ? snapshot.workers : [], readMembers(room?.room_id), skipped);
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
@@ -418,24 +418,24 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     return;
   }
 
-  const root = prepareSupervisorRoot(dataDir, env);
+  const root = prepareServerRoot(dataDir, env);
   const release = acquireLaunchLock(dataDir, roomPath);
   let workers: HeadlessWorker[];
   let targetRoomId: string;
   try {
-    const store = new SupervisorStore(supervisorPaths(root.dir).database);
+    const store = new ServerStore(serverPaths(root.dir).database);
     try {
       const at = new Date().toISOString();
       // One transaction, so a conflict found late adds nothing at all.
       // Validate the current roster before opening or reactivating a room.
-      plan(readSupervisorWorkers(store.db), readMembers(room?.room_id), []);
+      plan(readServerWorkers(store.db), readMembers(room?.room_id), []);
       const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
         ?? runtime.commands.openRoom({ context_path: cwd });
       targetRoomId = target.room_id;
       if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);
       workers = store.transaction(() => {
-        const planned = plan(readSupervisorWorkers(store.db), members, skipped);
+        const planned = plan(readServerWorkers(store.db), members, skipped);
         for (const worker of planned) {
           if (worker.action === "restart") {
             const restarted = store.requestRestart(worker.worker, true, actor, at);
@@ -476,29 +476,29 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
 }
 
 /**
- * Starts the supervisor when none runs. On macOS this is serialized per user
+ * Starts the server when none runs. On macOS this is serialized per user
  * and rechecked under the lock, so two launches at once, even for different
  * data directories, never restart a service the other one just installed.
  */
-export function ensureService(dataDir: string, root: SupervisorRoot, platform: NodeJS.Platform, options: HeadlessUpOptions,
+export function ensureService(dataDir: string, root: ServerRoot, platform: NodeJS.Platform, options: HeadlessUpOptions,
   launchctl: LaunchctlRunner, searchPath: string | undefined): HeadlessService {
-  if (platform !== "darwin") return planService(readSupervisorDaemonStatus(supervisorPaths(root.dir).lock, options.liveness),
+  if (platform !== "darwin") return planService(readServerDaemonStatus(serverPaths(root.dir).lock, options.liveness),
     dataDir, root, platform, options.homeDir, launchctl);
-  const release = acquireLaunchLock(serviceLockDir(options.homeDir), "supervisor-user-agent");
+  const release = acquireLaunchLock(serviceLockDir(options.homeDir), "server-user-agent");
   try {
-    const daemon = readSupervisorDaemonStatus(supervisorPaths(root.dir).lock, options.liveness);
+    const daemon = readServerDaemonStatus(serverPaths(root.dir).lock, options.liveness);
     const planned = planService(daemon, dataDir, root, platform, options.homeDir, launchctl);
     if (planned.state !== "would_install") return planned;
     try {
       // Never boot out a loaded agent here: one started since the check makes bootstrap fail instead.
       const plist = options.installService
         ? options.installService(dataDir, root, { searchPath, replace: false })
-        : installSupervisorService(dataDir, root, { launchctl, homeDir: options.homeDir, searchPath, replace: false });
+        : installServerService(dataDir, root, { launchctl, homeDir: options.homeDir, searchPath, replace: false });
       return { state: "installed", plist };
     } catch (error) {
       if (serviceLoaded(launchctl)) return { state: "starting", plist: planned.plist };
-      return { state: "not_started", detail: `Installing the supervisor's user agent failed: ${(error as Error).message}`,
-        remedy: "Run tt supervisor install from a terminal, or tt supervisor run and leave it open." };
+      return { state: "not_started", detail: `Installing the server's user agent failed: ${(error as Error).message}`,
+        remedy: "Run tt server install from a terminal, or tt server run and leave it open." };
     }
   } finally {
     release();
@@ -507,12 +507,12 @@ export function ensureService(dataDir: string, root: SupervisorRoot, platform: N
 
 export function describeService(service: HeadlessService): string {
   switch (service.state) {
-    case "running": return "Supervisor: already running.";
-    case "starting": return `Supervisor: its macOS user agent is loaded and starting (${service.plist}).`;
-    case "unknown": return "Supervisor: state unknown.";
-    case "installed": return `Supervisor: installed and started the macOS user agent (${service.plist}). tt supervisor uninstall removes it.`;
-    case "would_install": return `Supervisor: not running; would install and start the macOS user agent (${service.plist}).`;
-    case "not_started": return `Supervisor: not started. ${service.detail}`;
+    case "running": return "Server: already running.";
+    case "starting": return `Server: its macOS user agent is loaded and starting (${service.plist}).`;
+    case "unknown": return "Server: state unknown.";
+    case "installed": return `Server: installed and started the macOS user agent (${service.plist}). tt server uninstall removes it.`;
+    case "would_install": return `Server: not running; would install and start the macOS user agent (${service.plist}).`;
+    case "not_started": return `Server: not started. ${service.detail}`;
   }
 }
 

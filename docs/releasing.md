@@ -22,7 +22,7 @@ after 0.23.0.
 
 Claude Code, Codex, Grok Build, and Antigravity are the supported toolchains.
 CI checks that each installs both packaged skills and its native lifecycle hook,
-and provides a supervisor adapter for startup, prompting, resuming, and cancellation
+and provides a server adapter for startup, prompting, resuming, and cancellation
 on platforms that support managed process groups.
 
 When a release changes a toolchain, check it with the real harness in a temporary

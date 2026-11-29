@@ -23,9 +23,9 @@ describe("the invoked name", () => {
   });
 
   test("usage lines take the invoked name, including continuation lines, and nothing else changes", () => {
-    const usage = "tt supervisor status\n  tt supervisor add <worker>\n  [--sandbox read-only] uses tt's skill";
+    const usage = "tt server status\n  tt server add <worker>\n  [--sandbox read-only] uses tt's skill";
     expect(usageFor(usage, "tt")).toBe(usage);
-    expect(usageFor(usage, "rooms")).toBe("rooms supervisor status\n  rooms supervisor add <worker>\n  [--sandbox read-only] uses tt's skill");
+    expect(usageFor(usage, "rooms")).toBe("rooms server status\n  rooms server add <worker>\n  [--sandbox read-only] uses tt's skill");
   });
 });
 

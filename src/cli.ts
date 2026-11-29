@@ -65,6 +65,10 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     (["down", "move"].includes(command.name) ||
       (command.name === "room" && ["down", "move"].includes(parsed.positionals[0])));
   if (await runStartupUpdate(parsed)) return;
+  if (!lifecyclePreview && !hasOption(parsed, "print") && command.needsRuntime) {
+    const { upgradeWorkerService } = await import("./cli/server-commands.js");
+    upgradeWorkerService();
+  }
   if (!lifecyclePreview) await runStartupMaintenance(parsed, import.meta.url);
 
   if (!command.needsRuntime) {

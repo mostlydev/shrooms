@@ -30,7 +30,7 @@ export async function runOpencodeHookCommand(event: string | undefined, options:
     const inspector = options.inspector ?? createSystemProcessInspector();
     const parent = options.parentPid ?? process.ppid;
     const root = findHarnessRootInAncestry("opencode", parent, inspector.inspect(parent), inspector, 20,
-      Boolean(process.env.TT_SUPERVISOR_ENDPOINT && process.env.TT_SUPERVISOR_TOKEN));
+      Boolean(process.env.TT_SERVER_ENDPOINT && process.env.TT_SERVER_TOKEN));
     if (!root?.startTime) return;
     if (!options.service) {
       db = openSqlite(resolveDatabasePath(), { fileMustExist: true, timeout: 1_000 });

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { approvalDetail, approvalSummary, safeDetail } from "../src/supervisor/approval-detail.js";
+import { approvalDetail, approvalSummary, safeDetail } from "../src/server/approval-detail.js";
 
 test("review: Arabic Letter Mark is escaped in full approval detail and summaries", () => {
   const command = "echo safe\u061c; hidden-direction";

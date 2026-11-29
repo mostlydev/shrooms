@@ -5,7 +5,7 @@ import { acquireLaunchLock } from "../launch-record.js";
 import { resolveDataDir } from "../config.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
 import type { ParkReport, RoomDownMember, RoomDownProgress } from "../room-down.js";
-import { readSupervisorSnapshot } from "../supervisor/snapshot.js";
+import { readServerSnapshot } from "../server/snapshot.js";
 import type { ProcessMetadata, PathRoom } from "../types.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { deriveCliIdentity } from "./identity.js";
@@ -32,10 +32,10 @@ function realDirectory(directory: string): string {
   catch { return path.resolve(directory); }
 }
 
-function unmatchedSupervisorTargets(runtime: Runtime, room: PathRoom, agents: string[]): string[] {
-  const snapshot = readSupervisorSnapshot(resolveDataDir());
+function unmatchedServerTargets(runtime: Runtime, room: PathRoom, agents: string[]): string[] {
+  const snapshot = readServerSnapshot(resolveDataDir());
   if (snapshot.kind === "none") return [];
-  if (snapshot.kind !== "ready") return ["supervisor:census-unavailable"];
+  if (snapshot.kind !== "ready") return ["server:census-unavailable"];
   const directory = realDirectory(room.canonical_path);
   const attached = agents.map(agent => runtime.commands.kickTarget(room.room_id, agent));
   return snapshot.workers.flatMap(worker => {
@@ -47,13 +47,13 @@ function unmatchedSupervisorTargets(runtime: Runtime, room: PathRoom, agents: st
       target.member?.harness_pid === generation.pid &&
       target.member?.harness_process_started_at?.trim() === worker.generation_process_started_at?.trim() &&
       target.member?.harness_session_id === `harness:${generation.session_id}`);
-    return matched ? [] : [`supervisor:${name}`];
+    return matched ? [] : [`server:${name}`];
   });
 }
 
 function hasNoRecordedProcess(member: RoomDownMember): boolean {
   return member.stop_status === "manual" && !!member.identity &&
-    !member.identity.pid && !member.identity.harness_pid && !member.supervisor_address;
+    !member.identity.pid && !member.identity.harness_pid && !member.server_address;
 }
 
 export function roomDownStatusLine(progress: RoomDownProgress | null): string | null {
@@ -111,7 +111,7 @@ export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: st
     if (progress.phase === "closing") {
       const targets = progress.members.filter(member => member.identity).map(member => member.agent_id);
       const ready = progress.members.every(member => member.park_status !== "requested") || Date.now() >= Date.parse(progress.deadline_at);
-      const unmatched = ready ? unmatchedSupervisorTargets(runtime, room, targets) : [];
+      const unmatched = ready ? unmatchedServerTargets(runtime, room, targets) : [];
       progress = runtime.commands.prepareRoomDownStops(room.room_id, actor, attempt, unmatched, processMetadata);
     } else {
       for (const member of progress.members.filter(member => member.stop_status === "pending")) {
@@ -126,8 +126,8 @@ export async function finishRoomDown(runtime: Runtime, room: PathRoom, actor: st
         }
         if (!runtime.commands.claimRoomDownStop(room.room_id, actor, attempt, target, owner, processMetadata)) continue;
         try {
-          record(member.identity ? await stopRoomMember(runtime, room.room_id, target, actor, member.identity, member.supervisor_address, attempt)
-            : { status: "unverified", detail: "No verified room membership for this supervisor target. Check its status manually." }, owner);
+          record(member.identity ? await stopRoomMember(runtime, room.room_id, target, actor, member.identity, member.server_address, attempt)
+            : { status: "unverified", detail: "No verified room membership for this server target. Check its status manually." }, owner);
         } catch {
           record({ status: "unverified", detail: "The stop could not be confirmed. Check the process before retrying." }, owner);
         }
@@ -152,7 +152,7 @@ export async function handleRoomDown(runtime: Runtime, parsed: ParsedCommand, re
     const members = runtime.commands.getRoomState({ room_id: room.room_id, read_only: true }).members
       .filter(member => member.session_kind !== "human_chat" && member.agent_id !== actor &&
         (member.status === "active" || member.process_liveness === "alive"));
-    const workers = unmatchedSupervisorTargets(runtime, room, members.map(member => member.agent_id));
+    const workers = unmatchedServerTargets(runtime, room, members.map(member => member.agent_id));
     const stops = members.map(member => previewKickStop(runtime, room.room_id, member.agent_id, actor));
     printResult(parsed, { room_id: room.room_id, timeout_ms: timeout, active, stops, unmatched_workers: workers },
       () => [`Shutdown preview for ${sanitizeChatText(room.canonical_path)}`, `Wait up to ${timeout / 1000}s for members to park.`,

@@ -32,11 +32,11 @@ import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selecto
 import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../path-resolution.js";
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
 import { RoomNavigator, type NavigatorRoom } from "./room-navigator.js";
-import { readSupervisorSnapshot, type SupervisorSnapshot } from "../supervisor/snapshot.js";
+import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
-} from "./chat-supervisor.js";
+} from "./chat-server.js";
 import { createDeclaredRoom } from "./room-admin.js";
 import { resolveChatKick } from "./chat-kick.js";
 import { kickAndStop, previewKickStop } from "./kick-stop.js";
@@ -112,7 +112,7 @@ const DEFAULT_POLL_MS = 250;
 const PRESENCE_REFRESH_MS = 30_000;
 const STATUS_REFRESH_MS = 10_000;
 const STRIP_REFRESH_MS = 2_000;
-// Supervisor worker state is read at most this often, and a worker's room
+// Server worker state is read at most this often, and a worker's room
 // path is resolved again after the route expires.
 const HEADLESS_REFRESH_MS = 2_000;
 const HEADLESS_ROUTE_TTL_MS = 10_000;
@@ -424,8 +424,8 @@ export async function runChatSession(
     catch { return 0; }
   };
   let cycleOrder: PathRoom[] = [];
-  // Supervisor workers, read-only: chat never creates, migrates or changes
-  // supervisor state, and never starts or resumes a worker.
+  // Server workers, read-only: chat never creates, migrates or changes
+  // server state, and never starts or resumes a worker.
   let headless: HeadlessView = EMPTY_HEADLESS_VIEW;
   let headlessHere: Map<string, HeadlessWorker> | null = null;
   let headlessMarkerForms: string[] = [];
@@ -572,7 +572,7 @@ export async function runChatSession(
   const refreshTree = () => {
     if (!roomTree) return;
     roomTree.rooms = treeRooms();
-    roomTree.supervisorNotice = headless.notice;
+    roomTree.serverNotice = headless.notice;
   };
   const closeRoomTree = () => { roomTree = null; editor?.setModal(null); redraw(); };
   const resolvedTreeRoom = () => {
@@ -611,7 +611,7 @@ export async function runChatSession(
     treeResolvedCache.clear();
     refreshHeadless(true);
     roomTree = new RoomNavigator(consoleState.anchor, treeRooms(), joined.canonical_path);
-    roomTree.supervisorNotice = headless.notice;
+    roomTree.serverNotice = headless.notice;
     editor.setModal(onRoomTreeKey, text => roomTree?.text(text) ?? false);
     redraw();
   };
@@ -1527,13 +1527,13 @@ export async function runChatSession(
     return [membership, keeper ? describeKeeper() : "", lost, shutdown, moveLine].filter(Boolean).join("\n");
   };
 
-  // This room's supervisor workers, joined or not, each with its state and the
+  // This room's server workers, joined or not, each with its state and the
   // command that unblocks it.
   const describeHeadless = (): string[] => {
     const here = headlessInRoom(joined);
     const elsewhere = blockedElsewhere(here);
     return [
-      ...(here.length ? ["Headless workers here (tt supervisor):",
+      ...(here.length ? ["Headless workers here (tt server):",
         ...headlessWhoLines(here, (id) => nameOf(id), new Date()).map((line) => `  ${sanitizeChatText(line)}`)] : []),
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
       ...(headless.notice ? [sanitizeChatText(headless.notice)] : [])
@@ -1543,8 +1543,8 @@ export async function runChatSession(
   const refreshHeadless = (force = false): boolean => {
     if (!force && Date.now() - lastHeadlessRefresh < HEADLESS_REFRESH_MS) return false;
     lastHeadlessRefresh = Date.now();
-    let snapshot: SupervisorSnapshot;
-    try { snapshot = readSupervisorSnapshot(resolveDataDir()); }
+    let snapshot: ServerSnapshot;
+    try { snapshot = readServerSnapshot(resolveDataDir()); }
     catch { snapshot = { kind: "unavailable", reason: "state" }; }
     headless = routeHeadlessWorkers(snapshot, headlessLookups);
     const here = headlessInRoom(joined);

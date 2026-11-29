@@ -8,18 +8,18 @@ import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import { findOccupiedSeat, realDirectoryPath, seatHarnessLabel, workerBelongsToRoom } from "../seat-census.js";
 import { resolveDataDir } from "../config.js";
-import type { WorkerSpec } from "../supervisor/adapter.js";
-import { parseOpenCodeModelRef } from "../supervisor/adapters/opencode-gate.js";
-import type { ProcessLivenessReader } from "../supervisor/daemon.js";
-import { systemLaunchctl, type LaunchctlRunner } from "../supervisor/launchd.js";
-import { inspectSupervisorState, prepareSupervisorRoot } from "../supervisor/root.js";
-import { supervisorPaths } from "../supervisor/run.js";
+import type { WorkerSpec } from "../server/adapter.js";
+import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
+import type { ProcessLivenessReader } from "../server/daemon.js";
+import { systemLaunchctl, type LaunchctlRunner } from "../server/launchd.js";
+import { inspectServerState, prepareServerRoot } from "../server/root.js";
+import { serverPaths } from "../server/run.js";
 import {
-  readSupervisorSnapshot,
-  readSupervisorWorkers,
-  type SupervisorWorkerStatus
-} from "../supervisor/snapshot.js";
-import { SupervisorStore } from "../supervisor/state.js";
+  readServerSnapshot,
+  readServerWorkers,
+  type ServerWorkerStatus
+} from "../server/snapshot.js";
+import { ServerStore } from "../server/state.js";
 import type { InviteMode, PathRoom, RoomInvite } from "../types.js";
 import {
   LAUNCH_AGENTS,
@@ -39,7 +39,7 @@ import { printResult } from "./output.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import { roomShortName } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
-import { defaultWorkerPermissions, RESTRICTED_WORKER_NOTE } from "./supervisor-commands.js";
+import { defaultWorkerPermissions, RESTRICTED_WORKER_NOTE } from "./server-commands.js";
 import {
   agentLabel,
   checkHeadlessAgentAvailability,
@@ -143,7 +143,7 @@ function validateModelForInvite(harness: LaunchAgent, mode: InviteMode, model: s
   return trimmed;
 }
 
-function chooseWorkerName(roomName: string, canonicalPath: string, harness: LaunchAgent, existing: readonly SupervisorWorkerStatus[]): string {
+function chooseWorkerName(roomName: string, canonicalPath: string, harness: LaunchAgent, existing: readonly ServerWorkerStatus[]): string {
   const prefix = headlessPrefix(roomName);
   const label = agentLabel(harness);
   const base = `${prefix}-${label}`.slice(0, 48).replace(/-+$/, "");
@@ -220,7 +220,7 @@ export async function handleInviteCommand(
 
   const dataDir = resolveDataDir({ env });
   const members = readMembers();
-  const snapshot = readSupervisorSnapshot(dataDir, { env, liveness: options.liveness });
+  const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
   const existingWorkers = snapshot.kind === "ready" ? snapshot.workers : [];
   const occupied = findOccupiedSeat({
     harness,
@@ -267,7 +267,7 @@ async function inviteHeadless(
   const { env, platform, preview, restricted, model, autoHeadless, dataDir, options } = context;
   const launchctl = options.launchctl ?? systemLaunchctl;
   if (platform === "win32") {
-    throw new Error("Headless workers run on macOS and Linux; the supervisor has no Windows process control yet.");
+    throw new Error("Headless workers run on macOS and Linux; the server has no Windows process control yet.");
   }
   if (!fs.statSync(room.canonical_path, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`${room.canonical_path} is not a directory on disk; cannot start a headless worker there.`);
@@ -275,9 +275,9 @@ async function inviteHeadless(
   const cwd = realDirectoryPath(room.canonical_path);
   const roomName = roomShortName(room);
 
-  const state = inspectSupervisorState(dataDir, env);
+  const state = inspectServerState(dataDir, env);
   if (state.kind === "legacy" || state.kind === "migrating") {
-    throw new Error(`Supervisor state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt supervisor migrate.`);
+    throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);
   }
 
   const callerPath = workerSearchPath(env, options.homeDir, platform);
@@ -290,7 +290,7 @@ async function inviteHeadless(
     throw new Error(`Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`);
   }
 
-  const planWorker = (workers: readonly SupervisorWorkerStatus[]): { workerId: string; action: "add" | "restart" } => {
+  const planWorker = (workers: readonly ServerWorkerStatus[]): { workerId: string; action: "add" | "restart" } => {
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,
@@ -303,10 +303,10 @@ async function inviteHeadless(
     );
     if (same) {
       if (same.desired === "paused") {
-        throw new Error(`${same.worker_id} is paused for this room; resume it with \`tt supervisor resume ${same.worker_id}\` or remove it first.`);
+        throw new Error(`${same.worker_id} is paused for this room; resume it with \`tt server resume ${same.worker_id}\` or remove it first.`);
       }
       if (same.hold_reason && same.desired !== "stopped") {
-        throw new Error(`${same.worker_id} is held (${same.hold_reason}) for this room; check \`tt supervisor status\` or stop and remove it first.`);
+        throw new Error(`${same.worker_id} is held (${same.hold_reason}) for this room; check \`tt server status\` or stop and remove it first.`);
       }
       return { workerId: same.worker_id, action: "restart" };
     }
@@ -317,12 +317,12 @@ async function inviteHeadless(
     const next: string[] = [];
     if (service.state === "not_started" || service.state === "unknown") next.push(service.remedy);
     next.push(`Watch the room: tt chat ${shellQuote(cwd)}`);
-    next.push("The worker joins within a minute; tt supervisor status shows its startup.");
+    next.push("The worker joins within a minute; tt server status shows its startup.");
     return next;
   };
 
   if (preview) {
-    const snapshot = readSupervisorSnapshot(dataDir, { env, liveness: options.liveness });
+    const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
     const planned = planWorker(snapshot.kind === "ready" ? snapshot.workers : []);
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
@@ -346,14 +346,14 @@ async function inviteHeadless(
   }
 
   const inviteId = randomUUID();
-  const root = prepareSupervisorRoot(dataDir, env);
-  const store = new SupervisorStore(supervisorPaths(root.dir).database);
-  let applied: { workerId: string; action: "added" | "restarted"; previousRow: ReturnType<SupervisorStore["worker"]> };
+  const root = prepareServerRoot(dataDir, env);
+  const store = new ServerStore(serverPaths(root.dir).database);
+  let applied: { workerId: string; action: "added" | "restarted"; previousRow: ReturnType<ServerStore["worker"]> };
   try {
     const at = new Date().toISOString();
     applied = store.transaction(() => {
       runtime.commands.assertRoomAdmission(room.room_id);
-      const planned = planWorker(readSupervisorWorkers(store.db));
+      const planned = planWorker(readServerWorkers(store.db));
       const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
       const spec: WorkerSpec = {
         worker_id: planned.workerId,
@@ -400,8 +400,8 @@ async function inviteHeadless(
       restricted
     });
   } catch (error) {
-    // Roll back the supervisor worker mutation so no worker is left without a matching invite.
-    const rollback = new SupervisorStore(supervisorPaths(root.dir).database);
+    // Roll back the server worker mutation so no worker is left without a matching invite.
+    const rollback = new ServerStore(serverPaths(root.dir).database);
     try {
       rollback.transaction(() => {
         if (applied.action === "added") {
@@ -524,7 +524,7 @@ async function invitePane(
 
     // Re-check admission & seat census under the launch lock before mutating anything.
     runtime.commands.assertRoomAdmission(room.room_id);
-    const snapshot = readSupervisorSnapshot(dataDir, { env, liveness: options.liveness });
+    const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,

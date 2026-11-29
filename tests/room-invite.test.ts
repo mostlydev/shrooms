@@ -15,13 +15,13 @@ import { handleInviteCommand, renderHeadlessInvite, type InviteCommandOptions } 
 import { handleRoomCommand, briefTarget } from "../src/cli/room-admin.js";
 import { formatChatEvent } from "../src/cli/chat-format.js";
 import { formatEventLine } from "../src/cli/event-stream.js";
-import { RESTRICTED_WORKER_NOTE } from "../src/cli/supervisor-commands.js";
+import { RESTRICTED_WORKER_NOTE } from "../src/cli/server-commands.js";
 import { acquireLaunchLock, readLaunchRecord } from "../src/launch-record.js";
 import { findOccupiedSeat } from "../src/seat-census.js";
-import { launchAgentPath } from "../src/supervisor/launchd.js";
-import { prepareSupervisorRoot } from "../src/supervisor/root.js";
-import { supervisorPaths } from "../src/supervisor/run.js";
-import { SupervisorStore } from "../src/supervisor/state.js";
+import { launchAgentPath } from "../src/server/launchd.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { FakeHerdr } from "./fixtures/fake-herdr.js";
 
@@ -63,7 +63,7 @@ function createTestEnv(options: { installed?: string[]; withHerdr?: boolean } = 
     PATH: bin,
     HOME: home,
     TALKING_STICK_DATA_DIR: dataDir,
-    TT_SUPERVISOR_STATE_DIR: process.env.TT_SUPERVISOR_STATE_DIR,
+    TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR,
     ...(options.withHerdr ? { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_TAB_ID: "w1:t1", HERDR_WORKSPACE_ID: "w1" } : {})
   };
 
@@ -82,7 +82,7 @@ function createTestEnv(options: { installed?: string[]; withHerdr?: boolean } = 
       fs.writeFileSync(
         plist,
         `<key>TALKING_STICK_DATA_DIR</key>\n<string>${installDataDir}</string>\n` +
-        `<key>TT_SUPERVISOR_STATE_DIR</key>\n<string>${path.dirname(installRoot.dir)}</string>\n`
+        `<key>TT_SERVER_STATE_DIR</key>\n<string>${path.dirname(installRoot.dir)}</string>\n`
       );
       loaded = true;
       return plist;
@@ -109,13 +109,13 @@ function createTestEnv(options: { installed?: string[]; withHerdr?: boolean } = 
     return JSON.parse(output.join(""));
   };
 
-  const openSupervisorStore = () => {
-    const store = new SupervisorStore(supervisorPaths(prepareSupervisorRoot(dataDir, env).dir).database);
+  const openServerStore = () => {
+    const store = new ServerStore(serverPaths(prepareServerRoot(dataDir, env).dir).database);
     cleanup.push(() => store.close());
     return store;
   };
 
-  return { root, home, repo, other, bin, dataDir, env, service, commands, runtime, room, inviteOptions, runInvite, openSupervisorStore };
+  return { root, home, repo, other, bin, dataDir, env, service, commands, runtime, room, inviteOptions, runInvite, openServerStore };
 }
 
 describe("room_invites service and join linking (migration 42)", () => {
@@ -245,7 +245,7 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
     expect(renderHeadlessInvite(result)).toContain("Not in a Herdr or tmux pane; starting headless.");
 
     // Worker spec carries model and TT_INVITE_ID.
-    const row = t.openSupervisorStore().worker("shrooms-codex");
+    const row = t.openServerStore().worker("shrooms-codex");
     expect(row).not.toBeNull();
     const spec = JSON.parse(row!.spec_json);
     expect(spec.model).toBe("gpt-5.4");
@@ -272,7 +272,7 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
     });
     expect(renderHeadlessInvite(result)).toContain(RESTRICTED_WORKER_NOTE);
     expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(0);
-    expect(fs.existsSync(supervisorPaths(prepareSupervisorRoot(t.dataDir, t.env).dir).database)).toBe(false);
+    expect(fs.existsSync(serverPaths(prepareServerRoot(t.dataDir, t.env).dir).database)).toBe(false);
   });
 
   test("refuses --pane outside a pane host in one line", async () => {
@@ -298,7 +298,7 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
   test("restarts a stopped headless worker cleanly with the new model and invite id", async () => {
     const t = createTestEnv();
     await t.runInvite(["codex"]);
-    const store = t.openSupervisorStore();
+    const store = t.openServerStore();
     store.setDesired("shrooms-codex", "stopped", "human:wojtek", new Date().toISOString());
 
     const restarted = await t.runInvite(["codex", "--model", "o3", "--restricted"]);
@@ -309,7 +309,7 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
       model: "o3",
       restricted: true
     });
-    const row = t.openSupervisorStore().worker("shrooms-codex")!;
+    const row = t.openServerStore().worker("shrooms-codex")!;
     expect(row.desired).toBe("running");
     expect(row.fresh_next).toBe(1);
     const spec = JSON.parse(row.spec_json);
@@ -322,7 +322,7 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
     const t = createTestEnv();
     const otherShrooms = path.join(t.root, "other-parent", "shrooms");
     fs.mkdirSync(otherShrooms, { recursive: true });
-    const store = t.openSupervisorStore();
+    const store = t.openServerStore();
     store.addWorker(
       { worker_id: "shrooms-codex", harness: "codex", cwd: otherShrooms, permissions: { harness: "codex", sandbox: "danger-full-access", approval: "never" }, env: [] },
       "human:wojtek",
@@ -420,7 +420,7 @@ describe("tt invite pane path (inside Herdr/tmux)", () => {
   test("refuses pane invite when an active headless worker already occupies that harness seat", async () => {
     const t = createTestEnv({ withHerdr: true });
     const herdr = new FakeHerdr();
-    const store = t.openSupervisorStore();
+    const store = t.openServerStore();
     store.addWorker(
       { worker_id: "shrooms-codex", harness: "codex", cwd: t.repo, permissions: { harness: "codex", sandbox: "danger-full-access", approval: "never" }, env: [] },
       "human:wojtek",

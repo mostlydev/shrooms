@@ -4,7 +4,7 @@ import path from "node:path";
 import { openSqlite, type SqliteDatabase } from "./sqlite.js";
 import { resolveDataDir } from "./config.js";
 import { RENAME_NOTICE_ID } from "./profile-notices.js";
-import { membershipGcSchema } from "./supervisor/membership-gc.js";
+import { membershipGcSchema } from "./server/membership-gc.js";
 
 export type { SqliteDatabase } from "./sqlite.js";
 
@@ -555,7 +555,7 @@ const migrations: Migration[] = [
   {
     id: 31,
     name: "managed_delivery_fence",
-    // A batch a supervisor fenced for writing is held like a possibly accepted steer.
+    // A batch a server fenced for writing is held like a possibly accepted steer.
     up: `DROP TRIGGER IF EXISTS protect_native_steering_expiry;
     CREATE TRIGGER protect_native_steering_expiry
       BEFORE UPDATE OF awaiting_wait, batch_id ON member_wake_endpoints
@@ -827,6 +827,20 @@ const migrations: Migration[] = [
       WHERE payload_json IS NOT NULL
         AND json_valid(payload_json)
         AND json_type(payload_json, '$.overseer_alias') IS NOT NULL;`
+  }, {
+    id: 48,
+    name: "rename_worker_server_transport",
+    up: `ALTER TABLE room_down_members RENAME COLUMN supervisor_address TO server_address;
+    UPDATE room_members SET standby_transport = 'server' WHERE standby_transport = 'supervisor';
+    UPDATE member_wake_endpoints SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE interrupt_deliveries SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE visitor_requests SET return_transport = 'server' WHERE return_transport = 'supervisor';
+    UPDATE visitor_reply_deliveries SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE keeper_deliveries SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE member_wake_endpoints SET last_error = 'server_' || substr(last_error, 12)
+      WHERE substr(last_error, 1, 11) = 'supervisor_';
+    UPDATE room_members SET standby_last_error = 'server_' || substr(standby_last_error, 12)
+      WHERE substr(standby_last_error, 1, 11) = 'supervisor_';`
   }
 ];
 
@@ -844,6 +858,10 @@ export function resolveDatabasePath(options: OpenDatabaseOptions = {}): string {
 
 export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase {
   const dbPath = resolveDatabasePath(options);
+  const dataDir = path.dirname(dbPath);
+  if (fs.existsSync(path.join(dataDir, "supervisor.root.json")) && !fs.existsSync(path.join(dataDir, "server.root.json"))) {
+    throw new Error("Switch the installed worker service with `tt server install` before opening the room database.");
+  }
   assertLocalFilesystem(path.dirname(dbPath), options.filesystemTypeOptions);
   fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }

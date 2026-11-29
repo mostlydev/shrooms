@@ -10,3 +10,5 @@ coverage/
 .DS_Store
 
 release-dist/
+
+/.dist-before-server/

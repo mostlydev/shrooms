@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { TalkingStickService, type ProcessMetadata } from "../src/index.js";
 import { resolveCliIdentity } from "../src/cli/identity.js";
 import { parseCommand } from "../src/cli/parser.js";
-import { createProcessEvidence } from "../src/supervisor-process-evidence.js";
+import { createProcessEvidence } from "../src/server-process-evidence.js";
 
 const HOST = "host-w";
 const cleanup: Array<() => void> = [];
@@ -24,13 +24,13 @@ describe("a supervised Codex worker's process", () => {
     const root = tempDir();
     const evidence = createProcessEvidence({ stateDir: root, workerId: "w1", generation: 1,
       harness, endpoint: "/tmp/sv.sock#w1@1", token: "gen-token" });
-    const env = (thread: string) => ({ CODEX_THREAD_ID: thread, TT_SUPERVISOR_PROCESS_FILE: evidence.file,
-      TT_SUPERVISOR_ENDPOINT: "/tmp/sv.sock#w1@1", TT_SUPERVISOR_TOKEN: "gen-token", TALKING_STICK_DATA_DIR: root });
+    const env = (thread: string) => ({ CODEX_THREAD_ID: thread, TT_SERVER_PROCESS_FILE: evidence.file,
+      TT_SERVER_ENDPOINT: "/tmp/sv.sock#w1@1", TT_SERVER_TOKEN: "gen-token", TALKING_STICK_DATA_DIR: root });
     return { evidence, env };
   }
   const resolve = (env: NodeJS.ProcessEnv) => resolveCliIdentity(parseCommand(["join"]), env);
 
-  test("lets only the conversation the supervisor bound use rooms", () => {
+  test("lets only the conversation the server bound use rooms", () => {
     const { evidence, env } = worker();
     evidence.record({ pid: 4242, processStartedAt: "start" }, null);
     expect(() => resolve(env("worker-thread"))).toThrow(expect.objectContaining({ code: "not_worker_session",
@@ -41,18 +41,18 @@ describe("a supervised Codex worker's process", () => {
       message: expect.stringContaining("needs no stick to edit its own files") }));
   });
 
-  test("keeps working with older evidence, another harness's binding, or no supervisor", () => {
+  test("keeps working with older evidence, another harness's binding, or no server", () => {
     const { evidence, env } = worker();
     evidence.record({ pid: 4242, processStartedAt: "start" });
     expect(resolve(env("memory-thread")).identity.process_metadata.harness_session_id).toBe("harness:memory-thread");
     const claude = worker("claude");
     claude.evidence.record({ pid: 4242, processStartedAt: "start" }, null);
     expect(resolve(claude.env("memory-thread")).identity.agent_id).toMatch(/^codex:/);
-    const { TT_SUPERVISOR_TOKEN: _token, ...unsupervised } = env("memory-thread");
+    const { TT_SERVER_TOKEN: _token, ...unsupervised } = env("memory-thread");
     expect(resolve(unsupervised).identity.agent_id).toMatch(/^codex:/);
     // A forged or stale token does not authenticate the binding.
     evidence.record({ pid: 4242, processStartedAt: "start" }, "worker-thread");
-    expect(resolve({ ...env("memory-thread"), TT_SUPERVISOR_TOKEN: "other" }).identity.agent_id).toMatch(/^codex:/);
+    expect(resolve({ ...env("memory-thread"), TT_SERVER_TOKEN: "other" }).identity.agent_id).toMatch(/^codex:/);
   });
 });
 
@@ -78,7 +78,7 @@ describe("the service", () => {
   test("refuses a second conversation in a supervised worker's process", () => {
     const { service, join } = setup();
     const roomId = join("codex:worker", "worker").room_id;
-    service.registerNativeWakeEndpoint({ agent_id: "codex:worker", room_id: roomId, transport: "supervisor",
+    service.registerNativeWakeEndpoint({ agent_id: "codex:worker", room_id: roomId, transport: "server",
       address: "/tmp/sv.sock#w1@1", secret: "gen-token", harness_session_id: "harness:worker", host_id: HOST });
     expect(() => join("codex:memory", "memory")).toThrow(expect.objectContaining({ code: "not_worker_session",
       message: expect.stringContaining("codex:worker") }));
@@ -93,7 +93,7 @@ describe("the service", () => {
     const roomId = join("codex:worker", "worker").room_id;
     join("codex:memory", "memory");
     const register = (agent: string, session: string, address = "/tmp/sv.sock#w1@1") =>
-      service.registerNativeWakeEndpoint({ agent_id: agent, room_id: roomId, transport: "supervisor",
+      service.registerNativeWakeEndpoint({ agent_id: agent, room_id: roomId, transport: "server",
         address, secret: "gen-token", harness_session_id: `harness:${session}`, host_id: HOST });
     register("codex:worker", "worker");
     expect(() => register("codex:memory", "memory")).toThrow(expect.objectContaining({ code: "not_worker_session",
@@ -101,7 +101,7 @@ describe("the service", () => {
     // Re-registering the same session stays idempotent; a new generation's address moves with it.
     expect(register("codex:worker", "worker").status).toBe("native_wake_endpoint_registered");
     expect(register("codex:worker", "worker", "/tmp/sv.sock#w1@2").status).toBe("native_wake_endpoint_registered");
-    expect(service.db.prepare("SELECT agent_id, address FROM member_wake_endpoints WHERE transport = 'supervisor'").all())
+    expect(service.db.prepare("SELECT agent_id, address FROM member_wake_endpoints WHERE transport = 'server'").all())
       .toEqual([{ agent_id: "codex:worker", address: "/tmp/sv.sock#w1@2" }]);
   });
 

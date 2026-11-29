@@ -92,12 +92,12 @@ tt room send <room> --resolves <id> <answer> [--stdin]     # close an item witho
 tt install <harness...|herdr> | --all [--print] [--copy] [--link] [--replace] [--no-guard]
 tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
 tt update [--print] [--manager npm|pnpm|yarn|bun]         # self-update is an alias
-tt supervisor status | approvals [show <approval-id>] | logs [--lines N]
-tt supervisor gc --dry-run
-tt supervisor add <worker> --harness claude|codex|grok --cwd PATH [options]
-tt supervisor pause|resume|stop|remove <worker>
-tt supervisor restart <worker> [--fresh]
-tt supervisor run | install | uninstall | migrate
+tt server status | approvals [show <approval-id>] | logs [--lines N]
+tt server gc --dry-run
+tt server add <worker> --harness claude|codex|grok --cwd PATH [options]
+tt server pause|resume|stop|remove <worker>
+tt server restart <worker> [--fresh]
+tt server run | install | uninstall | migrate
 ```
 
 `[path]` defaults to the current working directory. Pass it only when you intentionally
@@ -187,7 +187,7 @@ Run `tt down` in the room, or name the room from another workspace. It
 asks members to report their Git state, waits up to ten minutes by default,
 and then stops the processes it can verify. The summary includes missing park
 reports, dirty work, unpushed refs, and any stops that still need verification.
-Queued supervisor stops are pending until the process exits. Files, branches,
+Queued server stops are pending until the process exits. Files, branches,
 and the room transcript remain available.
 
 Use `--print` for a preview, `--timeout 90s` to change the wait, or
@@ -1381,14 +1381,14 @@ Override with `TALKING_STICK_DATA_DIR` if you want to keep per-project state.
 ### Member actions with the mouse
 
 Use `tt kick <agent> --stop --print` to preview the exact stop target from a shell.
-A normal stop uses the supervisor for a managed worker, closes a verified pane
+A normal stop uses the server for a managed worker, closes a verified pane
 launched by `tt up`, interrupts work in a verified OpenCode or Codex session on
 a shared host, or signals a verified local standalone process. A session
 interrupt preserves the conversation and server. If no safe stop is available,
 the kick still revokes membership and the room records the refusal. To signal
 a shared process deliberately, pass the `--stop-shared` token from the preview.
 The preview lists the other enrolled members that share the selected PID.
-Managed workers stop through the supervisor, including automatic cleanup
+Managed workers stop through the server, including automatic cleanup
 after a plain kick.
 
 Run `tt chat --fullscreen --mouse` to right-click a visible member in the bottom status bar. The menu identifies the exact session; use ↑↓ and Enter to choose **Message**, **Remove from room**, or **Kick and stop**. Escape cancels. **Kick and stop** names the exact control before asking for confirmation. `/members` opens the same picker in fullscreen or inline mode, including members that do not fit in the status bar.
@@ -1429,7 +1429,7 @@ keeps your draft. Explicit host navigation reanchors the strip to the chosen rep
 per-room clear markers survive switching; exiting chat leaves its visited/subscribed rooms.
 
 A room row shows `● N` agents, unread messages, and `*` for the current room. Collapsed folders show the total agents below them.
-Rows also count supervisor workers as `N headless` and `N blocked`; collapsed folders roll up the blocked ones. A worker whose
+Rows also count server workers as `N headless` and `N blocked`; collapsed folders roll up the blocked ones. A worker whose
 room isn't open yet gets a `not open` row, and Enter opens that room from the worker's directory. The footer identifies the room a plain folder resolves to. Press `n` on a folder without its own room, then `y` to declare and open one (`n` or Escape cancels). This writes `.talking-stick/room.toml`, the same as `tt room create`.
 
 Folders load one level at a time and are cached while the tree is open. Empty and untracked
@@ -1440,7 +1440,7 @@ the panel stays open. Outside an interactive terminal, `/rooms` lists active hos
 
 ## Managed headless workers (preview)
 
-The supervisor is a preview. Use `tt supervisor status`, `approvals` (recent permission
+The server is a preview. Use `tt server status`, `approvals` (recent permission
 requests), and `logs` to inspect managed workers. Joined workers appear in rooms like other agents.
 `tt chat` shows worker states and holds read-only: `/who` lists the room's workers with the command
 that unblocks each, `/rooms` counts headless and blocked workers per room, and the header marks a
@@ -1448,16 +1448,16 @@ blocked worker in the current room. A terminal or a harness with the needed OS a
 `pause`, `resume`, `stop`, `restart [--fresh]` and `remove`, audited under its identity;
 `run` starts the daemon, and `install`/`uninstall` manage its macOS user agent.
 `tt up --headless --path DIR --agents claude,codex` adds a worker per agent in one step and
-installs the user agent on macOS when no supervisor runs. New workers auto-approve tools;
+installs the user agent on macOS when no server runs. New workers auto-approve tools;
 `--restricted` keeps each harness's own rules. Pane launches with `tt up` and terminal agents
-work the same with or without the supervisor.
+work the same with or without the server.
 
 Claude and Codex workers are available on macOS and Linux. Both require a supported subscription
 login before taking a prompt. A signed-out Claude worker is held as `auth_required`. Codex waits
 in `auth_required` and rechecks the login. Unsupported auth modes cause `wrong_auth_mode`.
 A restricted worker's native permission prompts are denied and recorded.
 For launchd executable paths, recovery fences and known limits, see
-[the supervisor guide](supervisor.md).
+[the server guide](server.md).
 
 
 ### Designated keepers

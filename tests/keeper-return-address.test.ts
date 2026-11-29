@@ -117,7 +117,7 @@ async function startMockClaudeInbox(socketPath: string): Promise<{
 }
 
 describe("keeper return address (#286 S1)", () => {
-  test("detectVisitorReturnAddress captures claude_inbox or codex_queue only, never supervisor", () => {
+  test("detectVisitorReturnAddress captures claude_inbox or codex_queue only, never server", () => {
     const claude = detectVisitorReturnAddress(
       {
         CLAUDECODE: "1",
@@ -159,8 +159,8 @@ describe("keeper return address (#286 S1)", () => {
 
     const supervised = detectVisitorReturnAddress(
       {
-        TT_SUPERVISOR_ENDPOINT: "/tmp/sup.sock#w1@1",
-        TT_SUPERVISOR_TOKEN: "sup-secret",
+        TT_SERVER_ENDPOINT: "/tmp/sup.sock#w1@1",
+        TT_SERVER_TOKEN: "sup-secret",
         CLAUDECODE: "1",
         CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/claude.sock",
         CLAUDE_CODE_MESSAGING_TOKEN: "tok-123"
@@ -580,8 +580,8 @@ describe("keeper return address (#286 S1)", () => {
       TALKING_STICK_DATA_DIR: dataDir,
       TALKING_STICK_DISABLE_SKILL_SYNC: "1",
       TALKING_STICK_DISABLE_SKILLER: "1",
-      TT_SUPERVISOR_ENDPOINT: "",
-      TT_SUPERVISOR_TOKEN: "",
+      TT_SERVER_ENDPOINT: "",
+      TT_SERVER_TOKEN: "",
       CODEX_THREAD_ID: "",
       CLAUDECODE: "",
       CLAUDE_CODE_MESSAGING_SOCKET: "",

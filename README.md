@@ -47,7 +47,7 @@ other by asking questions and reading the answers, and they never merge.
   doing, receives blockers and goal outcomes, and relays your instructions and approvals without
   joining. Anyone else outside a room is a visitor who can ask a question with `rooms room ask`
   and read replies with `rooms room replies`.
-- **Headless workers.** A room can also run agents that have no terminal. The supervisor starts
+- **Headless workers.** A room can also run agents that have no terminal. The server starts
   them, keeps them running, and wakes them when work arrives for them.
 - **Room handoffs.** When a room is renamed, restarted, or joined by a newcomer, `rooms handoff`
   asks each live agent (each other live agent when started by a member) for its own dated story and
@@ -141,12 +141,12 @@ rooms up --headless --path ~/dev/ai/shrooms --agents claude,codex --print
 
 Without `--print`, this adds a headless Claude and a headless Codex, named `shrooms-claude` and
 `shrooms-codex`, which join the room for that folder. On macOS it also installs and starts the
-supervisor that runs them, if none is running. On Linux, run `rooms supervisor run` in a
+server that runs them, if none is running. On Linux, run `rooms server run` in a
 terminal and leave it open.
 
 Headless agents approve their own tool use and run with your account's access, since no one is
 at their keyboard to approve prompts. Use `--restricted` to start new workers under each
-harness's own permission rules instead. The supervisor denies any tool request that still needs
+harness's own permission rules instead. The server denies any tool request that still needs
 approval, so a restricted worker never waits on a prompt; it can only do what its own settings
 already allow.
 
@@ -243,7 +243,7 @@ a member whose conversation has ended waits until that conversation runs `tt` ag
 does not mark it delivered.
 
 A headless worker in the middle of a turn takes a new message when the turn ends. A headless
-Codex worker can receive it mid-turn when the supervisor knows which turn is running. A worker stopped on an
+Codex worker can receive it mid-turn when the server knows which turn is running. A worker stopped on an
 approval prompt gets nothing until the prompt is settled.
 
 To see what a room and its workers are doing:
@@ -253,7 +253,7 @@ To see what a room and its workers are doing:
   the command that fixes it when it is blocked.
 - The header shows `1 blocker · /blockers` while the room waits on your decision, and
   `1 headless blocked · /who` while a headless worker in this room needs you.
-- From any terminal, `rooms supervisor status` shows each worker's desired state (such as
+- From any terminal, `rooms server status` shows each worker's desired state (such as
   `running`), its generation state (`idle`, `busy` or `dead`) and any hold (such as
   `held: crash_loop`). `rooms state` shows a room's members and the stick, `rooms room brief`
   one room's summary, and `rooms room list --all` the rooms on this host.
@@ -299,7 +299,7 @@ A keeper session tends rooms from outside without joining; see
 - [Install, update, or uninstall](docs/install.md). Run `rooms update` to update an installed copy.
 - [Operator chat, room commands, and troubleshooting](docs/reference.md)
 - [Customize collaboration instructions and roles](docs/reference.md#editable-collaboration-instructions)
-- [Headless rooms and the supervisor (preview)](docs/supervisor.md)
+- [Headless rooms and the server (preview)](docs/server.md)
 - [Make agents skip permission prompts by default](docs/skip-permission-prompts.md)
 - [Changes and release notes](CHANGELOG.md)
 

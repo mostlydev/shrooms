@@ -166,14 +166,14 @@ test("headless workers show in room rows, and a room that isn't open opens by pa
   expect(nav.key("enter")).toEqual({ kind: "go", path: pending });
 });
 
-test("the supervisor notice takes one row without displacing the key help", () => {
+test("the server notice takes one row without displacing the key help", () => {
   const { rooms } = fixture();
   const nav = new RoomNavigator(rooms[0].path, rooms, rooms[0].path);
   nav.key("tab");
-  nav.supervisorNotice = "Supervisor database is unreadable; see tt supervisor status.";
+  nav.serverNotice = "Server database is unreadable; see tt server status.";
   const lines = nav.render(5, "", false);
   expect(lines).toHaveLength(5);
-  expect(lines[3]).toBe("Supervisor database is unreadable; see tt supervisor status.");
+  expect(lines[3]).toBe("Server database is unreadable; see tt server status.");
   expect(lines[4]).toContain("Esc close");
 });
 

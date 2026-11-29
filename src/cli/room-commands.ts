@@ -76,8 +76,8 @@ export function handleJoinCommand(
     room_id: explicit?.room_id,
     force_new: parsed.options.has("force-new"),
     recover: true,
-    reopen_down: !process.env.TT_SUPERVISOR_ENDPOINT && !process.env.TT_SUPERVISOR_TOKEN &&
-      !process.env.TT_SUPERVISOR_PROCESS_FILE,
+    reopen_down: !process.env.TT_SERVER_ENDPOINT && !process.env.TT_SERVER_TOKEN &&
+      !process.env.TT_SERVER_PROCESS_FILE,
     recovery_credentials: cachedRecoveryCredentials(identity),
     ...(inviteId ? { invite_id: inviteId } : {})
   });

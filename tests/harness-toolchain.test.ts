@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import { parseHarnessList, planSessionHooks, runAction } from "../src/install.js";
 import { planSkillInstall, resolvePrimarySkillTargetPath } from "../src/skill-install.js";
 import { parseLaunchAgents } from "../src/workspace-launch.js";
-import { builtinAdapters } from "../src/supervisor/adapters/index.js";
+import { builtinAdapters } from "../src/server/adapters/index.js";
 
 const supported = [
   { executable: "claude", install: "claude-code", worker: "claude", skills: [".claude", "skills"], hooks: [".claude", "settings.json"] },

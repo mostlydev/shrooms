@@ -245,7 +245,7 @@ describe("deriveHarnessCliIdentity", () => {
       8000: { startTime: "outer-server", command: "codex", ppid: 1 }
     });
     const identity = deriveHarnessCliIdentity({
-      env: { CODEX_THREAD_ID: "owned-thread", TT_SUPERVISOR_ENDPOINT: "/tmp/owned.sock#w1@1", TT_SUPERVISOR_TOKEN: "generation-token" },
+      env: { CODEX_THREAD_ID: "owned-thread", TT_SERVER_ENDPOINT: "/tmp/owned.sock#w1@1", TT_SERVER_TOKEN: "generation-token" },
       username: "alice", parentPid: 9100, hostId: "test-host", inspector: nested
     });
     expect(identity!.process_metadata).toMatchObject({ harness_pid: 9050,
@@ -259,7 +259,7 @@ describe("deriveHarnessCliIdentity", () => {
     });
     const identity = deriveHarnessCliIdentity({
       env: { GROK_AGENT: "1", GROK_SESSION_ID: "conversation",
-        TT_SUPERVISOR_ENDPOINT: "/tmp/owned.sock#w1@1", TT_SUPERVISOR_TOKEN: "generation-token" },
+        TT_SERVER_ENDPOINT: "/tmp/owned.sock#w1@1", TT_SERVER_TOKEN: "generation-token" },
       username: "alice", parentPid: 9100, hostId: "test-host", inspector
     });
     expect(identity!.process_metadata).toMatchObject({
@@ -267,13 +267,13 @@ describe("deriveHarnessCliIdentity", () => {
     });
   });
 
-  test("uses supervisor evidence only for the selected PID and matching endpoint and token when ps is denied", () => {
+  test("uses server evidence only for the selected PID and matching endpoint and token when ps is denied", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-process-evidence-")); tempDirs.push(dir);
     const file = path.join(dir, "process.json");
-    const env = { CODEX_THREAD_ID: "owned-thread", TT_SUPERVISOR_ENDPOINT: "/tmp/owned.sock#w1@1",
-      TT_SUPERVISOR_TOKEN: "generation-token", TT_SUPERVISOR_PROCESS_FILE: file };
-    const evidence = { harness: "codex", pid: 9050, process_started_at: "native-start", endpoint: env.TT_SUPERVISOR_ENDPOINT,
-      token_hash: createHash("sha256").update(env.TT_SUPERVISOR_TOKEN).digest("hex") };
+    const env = { CODEX_THREAD_ID: "owned-thread", TT_SERVER_ENDPOINT: "/tmp/owned.sock#w1@1",
+      TT_SERVER_TOKEN: "generation-token", TT_SERVER_PROCESS_FILE: file };
+    const evidence = { harness: "codex", pid: 9050, process_started_at: "native-start", endpoint: env.TT_SERVER_ENDPOINT,
+      token_hash: createHash("sha256").update(env.TT_SERVER_TOKEN).digest("hex") };
     const derive = () => deriveHarnessCliIdentity({ env, username: "alice", parentPid: 9050,
       hostId: "test-host", inspector: { inspect: () => undefined } })!.process_metadata;
     fs.writeFileSync(file, JSON.stringify(evidence));

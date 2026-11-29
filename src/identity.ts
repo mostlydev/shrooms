@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { readProcessStartEvidence } from "./supervisor-process-evidence.js";
+import { readProcessStartEvidence } from "./server-process-evidence.js";
 import { commandExecutable, executableName } from "./executable-name.js";
 import os from "node:os";
 import path from "node:path";
@@ -141,7 +141,7 @@ export function deriveHarnessCliIdentity(
   );
   const harnessRoot = findSignalHarnessRoot(signal, processRef,
     { pid: parentPid, inspection: parentInspection }, inspector,
-    Boolean(env.TT_SUPERVISOR_ENDPOINT && env.TT_SUPERVISOR_TOKEN));
+    Boolean(env.TT_SERVER_ENDPOINT && env.TT_SERVER_TOKEN));
   const username = options.username ?? safeUsername();
   const sessionId = resolveHarnessSessionId(
     signal,
@@ -166,7 +166,7 @@ export function deriveHarnessCliIdentity(
     startTime: processRef.inspection?.startTime ?? null
   };
   // The native sandbox may deny ps start-time inspection. An owned worker's
-  // supervisor recorded it before the handshake. Use that evidence only for
+  // server recorded it before the handshake. Use that evidence only for
   // this already selected native PID, endpoint and delivery credential.
   if (!harnessProcess.startTime) harnessProcess.startTime = readProcessStartEvidence(env, signal.harness, harnessProcess.pid);
 
@@ -571,7 +571,7 @@ function deriveCommandLabel(command: string | null): string {
 
   const token = process.platform === "win32" ? commandExecutable(command) : command.trim().split(/\s+/)[0] ?? "";
   // The native installer's claude symlink resolves to a version-named binary.
-  // Process inspection sees that path when the supervisor runs it directly.
+  // Process inspection sees that path when the server runs it directly.
   if (/^\/[^\s]+\/claude\/versions\/\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(token)) return "claude";
   const basename = executableName(token).replace(/\.(exe|cmd|bat)$/i, "");
   // The Grok installer stores a versioned native download behind the grok link.

@@ -39,7 +39,7 @@ import {
 } from "./room-commands.js";
 import type { Runtime } from "./runtime.js";
 import { handleUpCommand, UP_USAGE } from "./up.js";
-import { handleSupervisorCommand, SUPERVISOR_USAGE } from "./supervisor-commands.js";
+import { handleServerCommand, SERVER_USAGE } from "./server-commands.js";
 import {
   handleAssignCommand,
   handlePassCommand,
@@ -69,7 +69,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "supervisor", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -295,13 +295,13 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), parsed)
   },
   {
-    name: "supervisor",
+    name: "server",
     needsRuntime: false,
     startupMaintenance: false,
     internal: false,
-    usage: SUPERVISOR_USAGE,
-    description: "Manage optional headless workers (preview). Start and manage workers from a terminal or harness. The supervisor denies any permission prompts it receives.",
-    handler: ({ parsed }) => handleSupervisorCommand(parsed)
+    usage: SERVER_USAGE,
+    description: "Manage optional headless workers (preview). Start and manage workers from a terminal or harness. The server denies any permission prompts it receives.",
+    handler: ({ parsed }) => handleServerCommand(parsed)
   },
   {
     name: "join",
@@ -327,7 +327,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     startupMaintenance: true,
     internal: false,
     usage: "tt kick <agent_id> [path] [--reason TEXT] [--force | --stop [--print | --confirm TOKEN | --stop-shared TOKEN]]",
-    description: "Remove a member. Use --force for a live member, or --stop to also stop the exact process, pane, session or supervisor worker. Preview with --stop --print.",
+    description: "Remove a member. Use --force for a live member, or --stop to also stop the exact process, pane, session or server worker. Preview with --stop --print.",
     handler: ({ runtime, parsed }) => handleKickCommand(requireRuntime(runtime), parsed)
   },
   {

@@ -11,11 +11,13 @@ esac
 if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
    [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
    [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
-   [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; then
-  echo "The shutdown scenario needs the isolated room, data, and supervisor paths from scripts/try-pr." >&2
+   { [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ] &&
+     [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; }; then
+  echo "The shutdown scenario needs the isolated room, data, and server paths from scripts/try-pr." >&2
   exit 1
 fi
-unset TT_ROOM TT_SUPERVISOR_ENDPOINT TT_SUPERVISOR_TOKEN TT_SUPERVISOR_WORKER_ID TT_SUPERVISOR_SESSION_ID
+source "$TRY_CLONE/scripts/try-server-scratch.sh"
+unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1
 
 # Give the reporter a branch with a commit its local tracking ref does not have.

@@ -5,7 +5,7 @@
 #
 # Builds the PR's head in its own clone under /tmp, points tt at a throwaway
 # data directory, seeds a mock room, and opens `tt chat` on it. The live
-# database, the live supervisor and every other workspace are left alone.
+# database, the live server and every other workspace are left alone.
 #
 # With @<full-sha>, the run stops unless the PR's head is exactly that commit,
 # so what is tried is what was reviewed.
@@ -73,7 +73,7 @@ if [ -z "$scenario" ]; then
   fi
 fi
 
-mkdir -p "$work/data" "$work/supervisor" "$work/bin" "$work/room"
+mkdir -p "$work/data" "$work/server" "$work/bin" "$work/room"
 node_bin="$(command -v node)"
 for name in tt rooms; do
   printf '#!/bin/sh\nexec "%s" "%s/dist/cli.js" "$@"\n' "$node_bin" "$clone" > "$work/bin/$name"
@@ -82,7 +82,7 @@ done
 git -C "$work/room" init --quiet
 
 # Clear every marker that ties tt to a harness session, a room or a running
-# supervisor, so the person at the keyboard is the operator and nothing here
+# server, so the person at the keyboard is the operator and nothing here
 # can reach a live worker. Then point everything tt stores at the scratch directory.
 for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
   case "$name" in
@@ -95,7 +95,7 @@ export TALKING_STICK_DATA_DIR="$work/data"
 # Startup maintenance would otherwise refresh the skills installed in the real home directory.
 export TALKING_STICK_DISABLE_SKILL_SYNC=1
 export TT_DISABLE_KEEPER_PROMPTS=1
-export TT_SUPERVISOR_STATE_DIR="$work/supervisor"
+export TT_SERVER_STATE_DIR="$work/server"
 export PATH="$work/bin:$PATH"
 export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work"
 

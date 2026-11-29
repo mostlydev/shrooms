@@ -136,6 +136,7 @@ while IFS= read -r line; do
     "repointed "*) printf 'Updated skill link %s\n' "${line#repointed }" ;;
     "renamed "*) printf 'Moved skill %s to its new name.\n' "${line#renamed }" ;;
     "kept "*) printf 'Left skill %s as it is (customized or not ours).\n' "${line#kept }" ;;
+    "server_cutover_completed") printf '%s\n' 'Migrated existing worker server state.' ;;
     "rooms_ready") printf 'The rooms command is also available in %s.\n' "$bin_dir" ;;
     "rooms_occupied") printf 'Kept the existing %s/rooms. Use tt for shrooms.\n' "$bin_dir" ;;
     "rooms_unavailable") printf 'Could not create %s/rooms. Use tt for shrooms.\n' "$bin_dir" ;;

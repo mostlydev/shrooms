@@ -29,11 +29,11 @@ import { chatInlineEnabled, chatTerminalCapable, createChatIdentity, describeCha
 import { formatRoomStrip } from "../src/cli/chat-format.js";
 import { chatThemeName, setChatTheme } from "../src/cli/theme.js";
 import { parseCommand } from "../src/cli/parser.js";
-import { prepareSupervisorRoot, supervisorRootFor } from "../src/supervisor/root.js";
-import { supervisorPaths } from "../src/supervisor/run.js";
-import { SupervisorStore } from "../src/supervisor/state.js";
+import { prepareServerRoot, serverRootFor } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
-import { createHeadlessLookups, routeHeadlessWorkers, unopenedHeadlessRooms } from "../src/cli/chat-supervisor.js";
+import { createHeadlessLookups, routeHeadlessWorkers, unopenedHeadlessRooms } from "../src/cli/chat-server.js";
 import { RoomNavigator } from "../src/cli/room-navigator.js";
 
 const cleanups: Array<() => void> = [];
@@ -1465,12 +1465,12 @@ test("chat remains responsive while a slow recipient wakes and reports each reci
 });
 
 describe("headless workers in chat", () => {
-  /** Private supervisor and room state, so no other suite's workers appear. */
-  function supervisorFixture() {
+  /** Private server and room state, so no other suite's workers appear. */
+  function serverFixture() {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-sv-data-"));
     const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-chat-sv-"));
     vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
-    vi.stubEnv("TT_SUPERVISOR_STATE_DIR", stateDir);
+    vi.stubEnv("TT_SERVER_STATE_DIR", stateDir);
     cleanups.push(() => {
       vi.unstubAllEnvs();
       fs.rmSync(dataDir, { recursive: true, force: true });
@@ -1491,14 +1491,14 @@ describe("headless workers in chat", () => {
   }
 
   test("/who lists this room's workers with state and remedy, and a new hold prints once", async () => {
-    const { dataDir } = supervisorFixture();
+    const { dataDir } = serverFixture();
     const { root, service } = setupService({ processLivenessChecker: () => "alive" });
     const cwd = path.join(root, "pkg dir");
     fs.mkdirSync(cwd);
-    const paths = supervisorPaths(prepareSupervisorRoot(dataDir).dir);
-    const store = new SupervisorStore(paths.database);
+    const paths = serverPaths(prepareServerRoot(dataDir).dir);
+    const store = new ServerStore(paths.database);
     cleanups.push(() => store.close());
-    // A live owner, so running workers aren't reported as a stopped supervisor.
+    // A live owner, so running workers aren't reported as a stopped server.
     fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
     store.addWorker({ worker_id: "held1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
     store.hold("held1", "auth_required", "t");
@@ -1520,7 +1520,7 @@ describe("headless workers in chat", () => {
       await until(() => state.transcript.includes("Talking Stick chat"));
       input.write("/who\n");
       await until(() => state.transcript.includes("Headless workers here"));
-      expect(state.transcript).toContain("held1 (claude) · held: auth_required · not joined → tt supervisor resume held1");
+      expect(state.transcript).toContain("held1 (claude) · held: auth_required · not joined → tt server resume held1");
       expect(state.transcript).toMatch(/coder \(codex\) · ready · joined as \S+/);
       expect(state.transcript.match(/\(headless\)/g)).toHaveLength(1);
       expect(state.transcript).not.toMatch(/peer[^,\n]*\(headless\)/);
@@ -1571,8 +1571,8 @@ describe("headless workers in chat", () => {
     expect(commands.openRoom({ context_path: cwd }).canonical_path).toBe(keyed);
   });
 
-  test("chat with no supervisor state creates none and lists no workers", async () => {
-    const { dataDir } = supervisorFixture();
+  test("chat with no server state creates none and lists no workers", async () => {
+    const { dataDir } = serverFixture();
     const { root, service } = setupService();
     const { input, state, session } = startChat(service, root);
     try {
@@ -1580,7 +1580,7 @@ describe("headless workers in chat", () => {
       input.write("/who\n");
       await until(() => state.transcript.includes("In the room:"));
       expect(state.transcript).not.toContain("Headless");
-      expect(fs.existsSync(supervisorRootFor(dataDir).dir)).toBe(false);
+      expect(fs.existsSync(serverRootFor(dataDir).dir)).toBe(false);
     } finally {
       input.write("/quit\n");
       await session;

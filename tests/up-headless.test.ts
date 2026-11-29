@@ -6,12 +6,12 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseCommand } from "../src/cli/parser.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { handleUpCommand } from "../src/cli/up.js";
-import { RESTRICTED_WORKER_NOTE } from "../src/cli/supervisor-commands.js";
+import { RESTRICTED_WORKER_NOTE } from "../src/cli/server-commands.js";
 import { headlessPrefix, renderHeadless, workerSearchPath, type HeadlessUpOptions } from "../src/cli/up-headless.js";
-import { installLaunchAgent, launchAgentPath } from "../src/supervisor/launchd.js";
-import { prepareSupervisorRoot } from "../src/supervisor/root.js";
-import { supervisorPaths } from "../src/supervisor/run.js";
-import { SupervisorStore } from "../src/supervisor/state.js";
+import { installLaunchAgent, launchAgentPath } from "../src/server/launchd.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -36,7 +36,7 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
     fs.writeFileSync(path.join(skill, "SKILL.md"), "# skill\n");
   }
   const env: NodeJS.ProcessEnv = { PATH: bin, TALKING_STICK_DATA_DIR: dataDir,
-    TT_SUPERVISOR_STATE_DIR: process.env.TT_SUPERVISOR_STATE_DIR };
+    TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR };
   const runtime = { commands: {
     listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1", state: "idle" }] }),
     getRoomState: () => ({ members: [] })
@@ -57,7 +57,7 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
       const plist = launchAgentPath(home);
       fs.mkdirSync(path.dirname(plist), { recursive: true });
       fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>${installDataDir}</string>\n` +
-        `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>${path.dirname(installRoot.dir)}</string>\n`);
+        `<key>TT_SERVER_STATE_DIR</key>\n    <string>${path.dirname(installRoot.dir)}</string>\n`);
       loaded = true;
       return plist;
     }
@@ -73,7 +73,7 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
     return JSON.parse(output.join(""));
   };
   const store = () => {
-    const opened = new SupervisorStore(supervisorPaths(prepareSupervisorRoot(dataDir, env).dir).database);
+    const opened = new ServerStore(serverPaths(prepareServerRoot(dataDir, env).dir).database);
     cleanup.push(() => opened.close());
     return opened;
   };
@@ -86,7 +86,7 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
 }
 
 describe("tt up --headless", () => {
-  test("adds an auto-approving worker per agent, named after the room, and installs the supervisor", async () => {
+  test("adds an auto-approving worker per agent, named after the room, and installs the server", async () => {
     const t = setup();
     const result = await t.up(["--agents", "claude,codex,grok,agy"]);
     expect(result).toMatchObject({ status: "started", room: "shrooms", canonical_path: t.repo, new_workers: "unrestricted",
@@ -124,7 +124,7 @@ describe("tt up --headless", () => {
     const generation = { worker_id: "shrooms-claude", generation: 1, pid: 12, process_started_at: "started",
       pgid: 12, session_id: "native-1", state: "idle" as const, started_at: now };
     db.recordGeneration(generation);
-    expect(db.requestGenerationStop({ ...generation, desired_version: 1 }, "supervisor", now,
+    expect(db.requestGenerationStop({ ...generation, desired_version: 1 }, "server", now,
       { reason: "kicked", room_id: "room", agent_id: "claude:test" })).toBe(true);
     db.endGeneration("shrooms-claude", 1, now, { reason: "stopped" });
     db.setDesired("shrooms-codex", "stopped", "human:test", now);
@@ -206,10 +206,10 @@ describe("tt up --headless", () => {
     expect(result.workers.map((worker: { agent: string }) => worker.agent)).toEqual(["codex"]);
   });
 
-  test("a live supervisor is left alone", async () => {
+  test("a live server is left alone", async () => {
     const t = setup();
-    const root = prepareSupervisorRoot(t.dataDir, t.env);
-    fs.writeFileSync(supervisorPaths(root.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
+    const root = prepareServerRoot(t.dataDir, t.env);
+    fs.writeFileSync(serverPaths(root.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
     const result = await t.up(["--agents", "claude"], { liveness: () => "alive" });
     expect(result.service).toEqual({ state: "running" });
     expect(t.installs).toHaveLength(0);
@@ -232,7 +232,7 @@ describe("tt up --headless", () => {
     // Loaded under the label, but with no plist to say which profile it serves.
     t.setLoaded(true);
     const loadedWithoutPlist = await t.up(["--agents", "claude"]);
-    expect(loadedWithoutPlist.service).toMatchObject({ state: "unknown", remedy: expect.stringContaining("tt supervisor status") });
+    expect(loadedWithoutPlist.service).toMatchObject({ state: "unknown", remedy: expect.stringContaining("tt server status") });
     // A plist that names no data directory.
     t.setLoaded(false);
     const plist = launchAgentPath(t.home);
@@ -245,7 +245,7 @@ describe("tt up --headless", () => {
     expect((await t.up(["--agents", "grok"])).service.state).toBe("unknown");
     // This data directory with its workers registered in another state folder.
     fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>${t.dataDir}</string>\n` +
-      "<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>/other/state</string>\n");
+      "<key>TT_SERVER_STATE_DIR</key>\n    <string>/other/state</string>\n");
     expect((await t.up(["--agents", "agy"])).service).toMatchObject({ state: "not_started",
       detail: expect.stringContaining("/other/state") });
     expect(t.installs).toHaveLength(0);
@@ -272,7 +272,7 @@ describe("tt up --headless", () => {
       else if (args[0] === "bootstrap") loaded = true;
       else if (args[0] === "print" && !loaded) throw new Error("Could not find service");
     };
-    const install = (replace?: boolean) => installLaunchAgent({ program: [process.execPath, "supervisor", "run"],
+    const install = (replace?: boolean) => installLaunchAgent({ program: [process.execPath, "server", "run"],
       dataDir: t.dataDir, logPath: path.join(t.root, "logs", "launchd.log"), homeDir: t.home,
       launchctl, sleep: () => {}, ...(replace === undefined ? {} : { replace }) });
     install(false);
@@ -286,8 +286,8 @@ describe("tt up --headless", () => {
     const t = setup();
     const result = await t.up(["--agents", "claude"], { installService: () => { throw new Error("launchctl: Operation not permitted"); } });
     expect(result.service).toMatchObject({ state: "not_started", detail: expect.stringContaining("Operation not permitted"),
-      remedy: expect.stringContaining("tt supervisor install") });
-    expect(result.next_steps[0]).toContain("tt supervisor install");
+      remedy: expect.stringContaining("tt server install") });
+    expect(result.next_steps[0]).toContain("tt server install");
     expect(t.spec("shrooms-claude")).not.toBeNull();
     expect(process.exitCode).toBe(1);
   });
@@ -302,18 +302,18 @@ describe("tt up --headless", () => {
       env: expect.arrayContaining([{ name: "OPENCODE_EXECUTABLE", from: "literal", value: binary }]) });
   });
 
-  test("uses the matching supervisor plist PATH when caller PATH lacks a harness and inherits daemon PATH", async () => {
+  test("uses the matching server plist PATH when caller PATH lacks a harness and inherits daemon PATH", async () => {
     const t = setup({ installed: [] });
     const daemonBin = path.join(t.root, "daemon-bin");
     fs.mkdirSync(daemonBin, { recursive: true });
     for (const name of ["tt", "codex"]) fs.writeFileSync(path.join(daemonBin, name), "#!/bin/sh\n", { mode: 0o755 });
-    const stateRoot = prepareSupervisorRoot(t.dataDir, t.env);
+    const stateRoot = prepareServerRoot(t.dataDir, t.env);
     t.store();
-    fs.writeFileSync(supervisorPaths(stateRoot.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
+    fs.writeFileSync(serverPaths(stateRoot.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
     const plist = launchAgentPath(t.home);
     fs.mkdirSync(path.dirname(plist), { recursive: true });
     fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>${t.dataDir}</string>\n` +
-      `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>${path.dirname(stateRoot.dir)}</string>\n` +
+      `<key>TT_SERVER_STATE_DIR</key>\n    <string>${path.dirname(stateRoot.dir)}</string>\n` +
       `<key>PATH</key>\n    <string>${daemonBin}:/usr/bin:/bin</string>\n`);
     t.setLoaded(true);
 
@@ -333,13 +333,13 @@ describe("tt up --headless", () => {
     const daemonBin = path.join(t.root, "daemon-bin");
     fs.mkdirSync(daemonBin, { recursive: true });
     fs.writeFileSync(path.join(daemonBin, "tt"), "#!/bin/sh\n", { mode: 0o755 });
-    const stateRoot = prepareSupervisorRoot(t.dataDir, t.env);
+    const stateRoot = prepareServerRoot(t.dataDir, t.env);
     t.store();
-    fs.writeFileSync(supervisorPaths(stateRoot.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
+    fs.writeFileSync(serverPaths(stateRoot.dir).lock, JSON.stringify({ pid: process.pid, process_started_at: "now" }));
     const plist = launchAgentPath(t.home);
     fs.mkdirSync(path.dirname(plist), { recursive: true });
     fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>${t.dataDir}</string>\n` +
-      `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>${path.dirname(stateRoot.dir)}</string>\n` +
+      `<key>TT_SERVER_STATE_DIR</key>\n    <string>${path.dirname(stateRoot.dir)}</string>\n` +
       `<key>PATH</key>\n    <string>${daemonBin}:/usr/bin:/bin</string>\n`);
     t.setLoaded(true);
 
@@ -358,16 +358,16 @@ describe("tt up --headless", () => {
     const plist = launchAgentPath(t.home);
     fs.mkdirSync(path.dirname(plist), { recursive: true });
     fs.writeFileSync(plist, `<key>TALKING_STICK_DATA_DIR</key>\n    <string>/somewhere/else</string>\n` +
-      `<key>TT_SUPERVISOR_STATE_DIR</key>\n    <string>/somewhere/state</string>\n` +
+      `<key>TT_SERVER_STATE_DIR</key>\n    <string>/somewhere/state</string>\n` +
       `<key>PATH</key>\n    <string>${daemonBin}</string>\n`);
 
     await expect(t.up(["--agents", "codex", "--print"])).rejects.toThrow("Cannot start codex (not installed) here.");
   });
 
-  test("Linux prints how to run the supervisor instead of installing one", async () => {
+  test("Linux prints how to run the server instead of installing one", async () => {
     const t = setup();
     const result = await t.up(["--agents", "claude"], { platform: "linux" });
-    expect(result.service).toMatchObject({ state: "not_started", remedy: expect.stringContaining("tt supervisor run") });
+    expect(result.service).toMatchObject({ state: "not_started", remedy: expect.stringContaining("tt server run") });
     expect(t.installs).toHaveLength(0);
   });
 

@@ -1,7 +1,7 @@
 import type { RoomHandoffLogbook } from "./room-handoff.js";
 import os from "node:os";
 import { ProtocolError } from "./errors.js";
-import { recordManagedGuard } from "./supervisor/membership-gc.js";
+import { recordManagedGuard } from "./server/membership-gc.js";
 import type { MessageAttachment } from "./attachments.js";
 import { detectNativeWakeEndpoints, detectVisitorReturnAddress } from "./native-wake.js";
 import { TalkingStickService, type RoleNotifier } from "./service.js";
@@ -470,8 +470,8 @@ export class TalkingStickCommands {
   }
 
   registerManagedGuard(identity: DerivedIdentity, input: { room_id: string; lease_id: string }): void {
-    const endpoint = process.env.TT_SUPERVISOR_ENDPOINT;
-    const secret = process.env.TT_SUPERVISOR_TOKEN;
+    const endpoint = process.env.TT_SERVER_ENDPOINT;
+    const secret = process.env.TT_SERVER_TOKEN;
     const { pid, process_started_at, host_id } = identity.process_metadata;
     if (!endpoint || !secret || !host_id || !pid || pid <= 1 || !process_started_at?.trim()) return;
     recordManagedGuard(this.service.db, { ...input, agent_id: identity.agent_id, host_id,

@@ -53,6 +53,7 @@ import { createSystemHerdrRunner, type HerdrRunner } from "../herdr.js";
 import { chatLinkArgv, installHerdrPlugin, uninstallHerdrPlugin } from "../herdr-plugin.js";
 import { shouldUseJson } from "./output.js";
 import { isInstalledRelease, isStandalone, standaloneInstallDir, standaloneRoot } from "../standalone-mode.js";
+import { upgradeWorkerService } from "./server-commands.js";
 import { advanceCurrentLink, findRemovableNpmCopy, installRoomsAlias, repointManagedSkillLinks, skillLinksInto } from "../standalone-migration.js";
 import { acquireUpdateLock } from "../auto-update.js";
 import {
@@ -753,6 +754,9 @@ export function runPostInstallCommand(binDir: string | undefined): void {
   if (!isStandalone()) throw new Error("post-install runs only from the standalone binary.");
   if (!binDir) throw new Error("Usage: tt post-install --bin-dir DIR");
   if (!isInstalledRelease()) throw new Error("post-install runs only from a release the installer placed under <install-dir>/releases/.");
+  // Old installers already linked bin/tt to this release before post-install.
+  // The new job follows that link, while the old job can roll back via current.
+  const upgradedServer = upgradeWorkerService([path.join(path.resolve(binDir), "tt"), "server", "run"]);
   const lines = advanceCurrentLink().map((link) => `pinned ${link.path}`);
   try {
     lines.push(installRoomsAlias(binDir) ? "rooms_ready" : "rooms_occupied");
@@ -766,6 +770,7 @@ export function runPostInstallCommand(binDir: string | undefined): void {
     if (result.status === "renamed") lines.push(`renamed ${result.legacyPath}`);
     else if (result.status !== "failed") lines.push(`kept ${result.legacyPath}`);
   }
+  if (upgradedServer) lines.push("server_cutover_completed");
   const { repointed, unproven } = repointManagedSkillLinks();
   lines.push(...repointed.map((link) => `repointed ${link.path}`));
   lines.push(...unproven.map((link) => `kept ${link.path}`));

@@ -21,7 +21,7 @@ if (process.argv[2] === "auth" && process.argv[3] === "status") {
   process.exit(mode === "logged-out" || mode === "status-error" ? 1 : 0);
 }
 trace({ argv: process.argv.slice(2), env: { CLAUDECODE: process.env.CLAUDECODE ?? null, TT_ROOM: process.env.TT_ROOM ?? null,
-  TALKING_STICK_DATA_DIR: process.env.TALKING_STICK_DATA_DIR ?? null, TT_SUPERVISOR_ENDPOINT: process.env.TT_SUPERVISOR_ENDPOINT ?? null } });
+  TALKING_STICK_DATA_DIR: process.env.TALKING_STICK_DATA_DIR ?? null, TT_SERVER_ENDPOINT: process.env.TT_SERVER_ENDPOINT ?? null } });
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
 // Claude reports the session it was given, unless a test asks for another.

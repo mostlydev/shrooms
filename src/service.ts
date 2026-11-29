@@ -40,7 +40,7 @@ import {
 } from "./db.js";
 import { ProtocolError } from "./errors.js";
 import { describeLossCause } from "./lost-member.js";
-import { recordManagedDeparture, recordManagedMembership } from "./supervisor/membership-gc.js";
+import { recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
 import { validateAttachments } from "./attachments.js";
 import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
 import type { WakeTransport } from "./wake.js";
@@ -376,7 +376,7 @@ export function classifyHarnessProcess(harness: string, command: string | null |
 
 export type HarnessProcessKind = "single_session" | "shared_host";
 
-// A receipt n outside every batch already held for native queueing or supervisor writing.
+// A receipt n outside every batch already held for native queueing or server writing.
 const UNFENCED_WAKE_RECEIPT = `NOT EXISTS (SELECT 1 FROM native_delivery_batches mb, json_each(mb.event_seqs_json) mj
   WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq
     AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`;
@@ -1344,8 +1344,8 @@ export class TalkingStickService {
   }
 
   /**
-   * The supervisor's fence on one tt batch it is writing into a worker it
-   * owns. Only that generation's supervisor endpoint, proven by its delivery
+   * The server's fence on one tt batch it is writing into a worker it
+   * owns. Only that generation's server endpoint, proven by its delivery
    * token, may move it: writing before any byte is written, written after,
    * or unsent on evidence from before the write, which lets tt offer it again.
    * A fenced batch is never re-offered, across generations too.
@@ -1355,9 +1355,9 @@ export class TalkingStickService {
     batch_token: string; transition: "writing" | "written" | "unsent";
   }): { status: "managed_writing" | "managed_written" | "unsent" } {
     const result = this.writeTransaction((): { status: "managed_writing" | "managed_written" | "unsent" } | { stale: string } => {
-      const endpoint = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "supervisor");
+      const endpoint = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server");
       if (!endpoint || endpoint.address !== input.endpoint_address || endpoint.secret !== input.delivery_secret) {
-        throw new ProtocolError("invalid_input", "This is not the current supervisor endpoint for that member.");
+        throw new ProtocolError("invalid_input", "This is not the current server endpoint for that member.");
       }
       const batch = this.db.prepare<[string], { room_id: string; agent_id: string; harness_session_id: string;
         delivery_mode: string | null; acknowledged_at: string | null; event_seqs_json: string }>(
@@ -1406,7 +1406,7 @@ export class TalkingStickService {
     return result;
   }
 
-  /** fenceManagedDelivery for a supervisor that knows only the batch token, not the room or member. */
+  /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */
   fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
     transition: "writing" | "written" | "unsent" }): { status: "managed_writing" | "managed_written" | "unsent" } {
     const batch = this.db.prepare<[string], { room_id: string; agent_id: string }>(
@@ -1458,7 +1458,7 @@ export class TalkingStickService {
   /**
    * Re-binds a supervised worker's present membership to its current
    * process and endpoint, in one transaction. The membership must still be
-   * exactly the one the supervisor saw (same session and prior process), and
+   * exactly the one the server saw (same session and prior process), and
    * the session's credential must match; a membership removed meanwhile is
    * never recreated. Only a replaced process's stick or reservation is
    * released; the same process keeps its turn.
@@ -1473,7 +1473,7 @@ export class TalkingStickService {
       if (!member) throw new ProtocolError("unknown_member", "That membership no longer exists.", { agent_id: input.agent_id });
       if (member.harness_session_id !== input.harness_session_id || member.harness_pid !== input.prior_pid ||
           member.harness_process_started_at?.trim() !== input.prior_process_started_at.trim()) {
-        throw new ProtocolError("invalid_input", "That membership changed since the supervisor read it.", { agent_id: input.agent_id });
+        throw new ProtocolError("invalid_input", "That membership changed since the server read it.", { agent_id: input.agent_id });
       }
       if (!this.verifyRecoveryCredential({ room_id: input.room_id, agent_id: input.agent_id,
         harness_session_id: input.harness_session_id, credential: input.credential })) {
@@ -1489,7 +1489,7 @@ export class TalkingStickService {
         this.applyPresence(input.room_id, input.agent_id, this.now().toISOString(), {
           processMetadata: input.process_metadata, recordWait: false, allowCreate: false, requireMember: true });
       }
-      this.registerNativeWakeEndpoint({ agent_id: input.agent_id, room_id: input.room_id, transport: "supervisor",
+      this.registerNativeWakeEndpoint({ agent_id: input.agent_id, room_id: input.room_id, transport: "server",
         address: input.endpoint_address, secret: input.delivery_secret, harness_session_id: input.harness_session_id,
         host_id: current.harness_host_id ?? this.hostId });
       return { status: "rebound" as const };
@@ -1513,7 +1513,7 @@ export class TalkingStickService {
       .map((row) => ({ ...row, canonical_path: this.requireRoom(row.room_id).canonical_path }));
   }
 
-  /** The lost memberships of one exact harness process, for its supervisor's recovery join. */
+  /** The lost memberships of one exact harness process, for its server's recovery join. */
   findLostMembersForProcess(input: { harness_name: string; harness_session_id: string; pid: number; process_started_at: string }):
     Array<{ room_id: string; agent_id: AgentId; canonical_path: string }> {
     return this.db.prepare<[string, string, string, number, string], { room_id: string; agent_id: string }>(
@@ -1660,9 +1660,9 @@ export class TalkingStickService {
     const live = this.getMember(roomId, agentId);
     const lost = live ? null : this.getLostMember(roomId, agentId);
     const member = live ?? (lost ? JSON.parse(lost.member_json) as RoomMemberRow : null);
-    const endpoint = live ? this.getNativeWakeEndpoint(roomId, agentId, "supervisor")
+    const endpoint = live ? this.getNativeWakeEndpoint(roomId, agentId, "server")
       : lost ? (JSON.parse(lost.state_json) as LostMemberState).member_wake_endpoints
-        ?.find(row => row.transport === "supervisor") : undefined;
+        ?.find(row => row.transport === "server") : undefined;
     return { canonical_path: room.canonical_path, member: member ? this.mapMember(member, this.now()) : null,
       managed: typeof endpoint?.address === "string" ? { address: endpoint.address,
         secret: typeof endpoint.secret === "string" ? endpoint.secret : null } : null };
@@ -3452,7 +3452,7 @@ export class TalkingStickService {
     if (!NATIVE_WAKE_TRANSPORTS.includes(input.transport)) {
       throw new ProtocolError(
         "invalid_input",
-        "Native wake transport must be claude_inbox, codex_queue or supervisor."
+        "Native wake transport must be claude_inbox, codex_queue or server."
       );
     }
     const register = (): RegisterNativeWakeEndpointResult => {
@@ -3467,11 +3467,11 @@ export class TalkingStickService {
       // Two conversations in one supervised process can both join before
       // either registers. The address names one worker generation, so a second
       // session claiming it would get the worker's wakes too.
-      if (input.transport === "supervisor") {
+      if (input.transport === "server") {
         const holder = this.db.prepare<[string, string, string], { agent_id: string }>(
           `SELECT e.agent_id FROM member_wake_endpoints e
            JOIN room_members m ON m.room_id = e.room_id AND m.agent_id = e.agent_id
-           WHERE e.transport = 'supervisor' AND e.host_id = ? AND e.address = ? AND e.harness_session_id != ? LIMIT 1`
+           WHERE e.transport = 'server' AND e.host_id = ? AND e.address = ? AND e.harness_session_id != ? LIMIT 1`
         ).get(input.host_id, input.address, input.harness_session_id);
         if (holder) {
           throw new ProtocolError("not_worker_session",
@@ -3480,7 +3480,7 @@ export class TalkingStickService {
         }
       }
       const timestamp = this.now().toISOString();
-      if (input.transport === "supervisor") recordManagedMembership(this.db, input);
+      if (input.transport === "server") recordManagedMembership(this.db, input);
       const existing = this.getNativeWakeEndpoint(
         input.room_id,
         input.agent_id,
@@ -3505,13 +3505,13 @@ export class TalkingStickService {
           generation: existing.generation
         };
       }
-      // A supervised worker is reached only through its supervisor: no other
-      // native endpoint may bypass the supervisor's write fence.
-      if (input.transport === "supervisor") {
-        this.db.prepare("DELETE FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport != 'supervisor'")
+      // A supervised worker is reached only through its server: no other
+      // native endpoint may bypass the server's write fence.
+      if (input.transport === "server") {
+        this.db.prepare("DELETE FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport != 'server'")
           .run(input.room_id, input.agent_id);
-      } else if (this.getNativeWakeEndpoint(input.room_id, input.agent_id, "supervisor")) {
-        throw new ProtocolError("invalid_input", "This member is supervised; only its supervisor endpoint can wake it.");
+      } else if (this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server")) {
+        throw new ProtocolError("invalid_input", "This member is supervised; only its server endpoint can wake it.");
       }
       // A different session, host, or address replaces the row wholesale, so a
       // stale secret never survives into the new generation.
@@ -3580,13 +3580,13 @@ export class TalkingStickService {
             input.transport
           );
       }
-      // A new supervisor generation is offered what the last one never got:
+      // A new server generation is offered what the last one never got:
       // unread work outside every fenced batch.
-      if (input.transport === "supervisor" && this.db.prepare(`SELECT 1 FROM native_event_receipts n
+      if (input.transport === "server" && this.db.prepare(`SELECT 1 FROM native_event_receipts n
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND ${UNFENCED_WAKE_RECEIPT} LIMIT 1`)
         .get(input.room_id, input.agent_id)) {
         this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 1, wake_reason = COALESCE(wake_reason, 'message')
-          WHERE room_id = ? AND agent_id = ? AND transport = 'supervisor' AND awaiting_wait = 0`).run(input.room_id, input.agent_id);
+          WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND awaiting_wait = 0`).run(input.room_id, input.agent_id);
         this.wakeRooms.add(input.room_id);
       }
       return {
@@ -3968,8 +3968,8 @@ export class TalkingStickService {
         if (member.agent_id === agent_id && member.agent_id !== room.owner) continue;
         const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
         const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body, keeperAlias);
-        const supervisorAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "supervisor")?.address ?? null;
-        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, supervisorAddress });
+        const serverAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "server")?.address ?? null;
+        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, serverAddress });
         this.queueStandbyWake(room_id, member.agent_id);
         this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
       }
@@ -5096,7 +5096,7 @@ export class TalkingStickService {
       const text = formatNativeWakeText({ reason: "interrupt",
         sender: event?.from_agent_id ? this.describeWakeSender(row.room_id, event.from_agent_id) : null,
         path: this.requireRoom(row.room_id).canonical_path });
-      // An interrupt never re-sends an event a supervisor fenced for writing.
+      // An interrupt never re-sends an event a server fenced for writing.
       if (this.db.prepare(`SELECT 1 FROM native_event_receipts n WHERE n.room_id = ? AND n.agent_id = ?
         AND n.event_seq = ? AND NOT ${UNFENCED_WAKE_RECEIPT}`).get(...key)) {
         finish({ outcome: "failed", error: "interrupt_managed_fenced" });
@@ -5167,7 +5167,7 @@ export class TalkingStickService {
         return null;
       }
       if (!endpoints.some((row) => row.wake_pending && !row.awaiting_wait)) return null;
-      // An envelope already handed to a queue or supervisor stays fenced:
+      // An envelope already handed to a queue or server stays fenced:
       // no wake re-offers it across standby or generation changes.
       const pending = (fenced: boolean) => Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
@@ -5404,7 +5404,7 @@ export class TalkingStickService {
         result = this.nativeWakeTransport ? await this.nativeWakeTransport.deliver({
           transport: endpoint.transport, address: endpoint.address, secret: endpoint.secret, text, interrupt,
           steer,
-          ...(endpoint.transport === "supervisor" && deliveryToken ? { delivery_token: deliveryToken } : {}),
+          ...(endpoint.transport === "server" && deliveryToken ? { delivery_token: deliveryToken } : {}),
           ...(deliveryToken && endpoint.transport === "codex_queue" ? {
             on_queue: () => Boolean(this.db.prepare(`UPDATE native_delivery_batches SET delivery_mode = 'codex_queue_held'
               WHERE token = ? AND acknowledged_at IS NULL AND EXISTS (
@@ -5530,9 +5530,9 @@ export class TalkingStickService {
       for (const member of members) {
         // Ambiguous local identities never receive one another's hook feedback.
         if (members.filter(candidate => candidate.room_id === member.room_id).length !== 1) continue;
-        // A supervised worker receives room work only through its supervisor's
+        // A supervised worker receives room work only through its server's
         // journalled intake, never as hook feedback that bypasses it.
-        if (this.getNativeWakeEndpoint(member.room_id, member.agent_id, "supervisor")) continue;
+        if (this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")) continue;
         if (!recovered.length) {
           const batch = this.db.prepare(`SELECT * FROM native_delivery_batches WHERE room_id = ? AND agent_id = ?
             AND harness_session_id = ? AND host_id = ? AND source = 'native' AND delivery_mode = 'uncertain'
@@ -5611,7 +5611,7 @@ export class TalkingStickService {
     const member = this.getMember(roomId, agentId);
     if (!member) return null;
     // Every wake path, hooks and interrupts included, leaves out messages
-    // already held for a Codex queue or supervisor write.
+    // already held for a Codex queue or server write.
     const fenced = this.db.prepare(`SELECT 1 FROM native_event_receipts n WHERE n.room_id = ? AND n.agent_id = ?
       AND n.event_seq = ? AND NOT ${UNFENCED_WAKE_RECEIPT}`);
     const rows = exactSeqs
@@ -5688,8 +5688,8 @@ export class TalkingStickService {
         return null;
       }
       const member = members[0];
-      // A supervised worker receives room work only through its supervisor.
-      if (this.getNativeWakeEndpoint(room.room_id, member.agent_id, "supervisor")) return null;
+      // A supervised worker receives room work only through its server.
+      if (this.getNativeWakeEndpoint(room.room_id, member.agent_id, "server")) return null;
       // A failed hook write must not strand events forever. Retrying can
       // create another token for the same IDs; model event-ID dedup and exact
       // acknowledgements intentionally make either token safe to accept.
@@ -7195,14 +7195,14 @@ export class TalkingStickService {
    * conversation in that exact process, such as a harness's internal memory or
    * summary thread, would share the worker's wake endpoint: each message would
    * wake the worker twice, with a token it cannot acknowledge. The first
-   * conversation to join keeps the process; the supervisor's session binding
+   * conversation to join keeps the process; the server's session binding
    * in the CLI decides which one that is before either reaches the service.
    */
   private assertOneSupervisedSession(process: RequiredProcessMetadata): void {
     if (!process.harness_session_id || !process.harness_pid || !process.harness_process_started_at?.trim()) return;
     const worker = this.db.prepare<[string | null, number, string, string], { agent_id: string; room_id: string }>(
       `SELECT m.agent_id, m.room_id FROM room_members m
-       JOIN member_wake_endpoints e ON e.room_id = m.room_id AND e.agent_id = m.agent_id AND e.transport = 'supervisor'
+       JOIN member_wake_endpoints e ON e.room_id = m.room_id AND e.agent_id = m.agent_id AND e.transport = 'server'
        WHERE m.harness_host_id IS ? AND m.harness_pid = ? AND trim(m.harness_process_started_at) = ?
          AND m.harness_session_id != ? LIMIT 1`
     ).get(process.harness_host_id, process.harness_pid,
@@ -8383,7 +8383,7 @@ export class TalkingStickService {
   private markManagedDeparture(roomId: string, agentId: string | null, departure: Parameters<typeof recordManagedDeparture>[3], at: string): void {
     // Upgrade support: capture an existing endpoint even if this version has not registered it yet.
     const endpoints = this.db.prepare<unknown[], NativeWakeEndpointRow>(`SELECT * FROM member_wake_endpoints
-      WHERE transport = 'supervisor' AND room_id = ? AND (? IS NULL OR agent_id = ?)`).all(roomId, agentId, agentId);
+      WHERE transport = 'server' AND room_id = ? AND (? IS NULL OR agent_id = ?)`).all(roomId, agentId, agentId);
     for (const endpoint of endpoints) recordManagedMembership(this.db, endpoint);
     recordManagedDeparture(this.db, roomId, agentId, departure, at);
   }

@@ -11,9 +11,11 @@ esac
 if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
    [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
    [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
-   [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; then
+   { [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ] &&
+     [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; }; then
   echo "This scenario needs the isolated paths from scripts/try-pr." >&2; exit 1
 fi
+source "$TRY_CLONE/scripts/try-server-scratch.sh"
 
 cat <<'TEXT'
 The fixture requests moving keeper fixture-manager from codex:earlier to codex:restarted.

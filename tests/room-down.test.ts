@@ -6,11 +6,11 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService } from "../src/service.js";
-import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
-import { createRoomBridge } from "../src/supervisor/room-bridge.js";
-import { prepareSupervisorRoot } from "../src/supervisor/root.js";
-import { supervisorPaths } from "../src/supervisor/run.js";
-import { SupervisorStore } from "../src/supervisor/state.js";
+import { deliveryTokenHash } from "../src/server/membership-gc.js";
+import { createRoomBridge } from "../src/server/room-bridge.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
 import { formatChatEvent, formatChatStatus } from "../src/cli/chat-format.js";
 
@@ -24,15 +24,15 @@ afterEach(async () => {
 function setup() {
   const root = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-down-"));
   const dataDir = path.join(root, "data");
-  const supervisorDir = path.join(root, "supervisor");
+  const serverDir = path.join(root, "server");
   const project = path.join(root, "room");
   fs.mkdirSync(project);
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const service = new TalkingStickService({ dataDir, processLivenessChecker: () => "alive" });
   cleanup.push(() => service.close());
   const room = service.joinPath({ agent_id: WORKER, context_path: project }).room_id;
-  const env = { ...process.env, TALKING_STICK_DATA_DIR: dataDir, TT_SUPERVISOR_STATE_DIR: supervisorDir };
-  for (const key of ["TT_ROOM", "TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_HARNESS_AGENT_ID", "CODEX_THREAD_ID", "CODEX_MANAGED_BY_NPM"]) {
+  const env = { ...process.env, TALKING_STICK_DATA_DIR: dataDir, TT_SERVER_STATE_DIR: serverDir };
+  for (const key of ["TT_ROOM", "TT_SERVER_ENDPOINT", "TT_SERVER_TOKEN", "TT_HARNESS_AGENT_ID", "CODEX_THREAD_ID", "CODEX_MANAGED_BY_NPM"]) {
     delete (env as NodeJS.ProcessEnv)[key];
   }
   const run = promisify(execFile);
@@ -139,7 +139,7 @@ test.each(["closing", "stopping"])("up interrupts a shutdown in %s and fences it
 test.each(["plain terminal", "Herdr pane"])("explicit join from a %s reopens only a completed shutdown", async (terminal) => {
   const { project, room, service, env } = setup();
   const joinEnv: NodeJS.ProcessEnv = { ...env };
-  for (const key of ["TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_SUPERVISOR_PROCESS_FILE",
+  for (const key of ["TT_SERVER_ENDPOINT", "TT_SERVER_TOKEN", "TT_SERVER_PROCESS_FILE",
     "HERDR_ENV", "HERDR_PANE_ID", "TMUX", "TMUX_PANE"]) {
     delete joinEnv[key];
   }
@@ -158,7 +158,7 @@ test.each(["plain terminal", "Herdr pane"])("explicit join from a %s reopens onl
   service.claimRoomDownStop(room, OPERATOR, attempt, WORKER, "fixture");
   service.recordRoomDownStop(room, OPERATOR, attempt, WORKER, "fixture", "manual", "fixture");
   service.finishRoomDown(room, OPERATOR, attempt);
-  for (const marker of ["TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_SUPERVISOR_PROCESS_FILE"]) {
+  for (const marker of ["TT_SERVER_ENDPOINT", "TT_SERVER_TOKEN", "TT_SERVER_PROCESS_FILE"]) {
     await expect(join({ [marker]: "fixture" })).rejects.toMatchObject({
       stderr: expect.stringContaining("The room is down. Wait for the operator or designated keeper to reopen it.")
     });
@@ -172,20 +172,20 @@ test.each(["plain terminal", "Herdr pane"])("explicit join from a %s reopens onl
 
 test("top-level down reports unmatched generations and the alias returns the same shutdown", async () => {
   const { project, dataDir, service, env, cli, room } = setup();
-  const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
-  const store = new SupervisorStore(paths.database);
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
   cleanup.push(() => store.close());
   store.addWorker({ worker_id: "shutdown-test-orphan", harness: "claude", cwd: project, env: [], permissions: { harness: "claude", mode: "default" } }, OPERATOR, new Date().toISOString());
   store.recordGeneration({ worker_id: "shutdown-test-orphan", generation: 1, state: "idle",
     started_at: new Date().toISOString(), pid: process.pid, pgid: process.pid, process_started_at: getCurrentProcessStartedAt(),
     session_id: "unmatched-fixture" });
   const preview = await cli("down", project, "--print", "--agent", OPERATOR, "--json");
-  expect(preview.unmatched_workers).toEqual(["supervisor:shutdown-test-orphan#1"]);
+  expect(preview.unmatched_workers).toEqual(["server:shutdown-test-orphan#1"]);
   expect(service.getRoomDown(room)).toBeNull();
   const result = await cli("down", "--timeout", "0ms", "--agent", OPERATOR, "--json");
   expect(result).toMatchObject({ phase: "down", members: [
     { agent_id: WORKER, park_status: "timed_out", stop_status: "manual" },
-    { agent_id: "supervisor:shutdown-test-orphan#1", park_status: "not_joined", stop_status: "unverified" }
+    { agent_id: "server:shutdown-test-orphan#1", park_status: "not_joined", stop_status: "unverified" }
   ] });
   expect(store.worker("shutdown-test-orphan")?.desired).toBe("running");
   const repeat = await cli("room", "down", "--agent", OPERATOR, "--json");
@@ -211,11 +211,11 @@ test.skipIf(process.platform === "win32")("compiled shutdown requests a park and
   expect(await exit).toEqual([null, "SIGTERM"]);
 });
 
-test.skipIf(process.platform === "win32")("a joined supervisor generation appears once and its departure does not prove it stopped", async () => {
+test.skipIf(process.platform === "win32")("a joined server generation appears once and its departure does not prove it stopped", async () => {
   const { project, dataDir, service, env, cli, room } = setup();
   const { pid, processStart, child } = await startTestProcess();
-  const paths = supervisorPaths(prepareSupervisorRoot(dataDir, env).dir);
-  const store = new SupervisorStore(paths.database);
+  const paths = serverPaths(prepareServerRoot(dataDir, env).dir);
+  const store = new ServerStore(paths.database);
   cleanup.push(() => store.close());
   const workerId = "shutdown-test-joined";
   const sessionId = "joined-fixture";
@@ -230,7 +230,7 @@ test.skipIf(process.platform === "win32")("a joined supervisor generation appear
     harness_name: "claude", harness_session_id: `harness:${sessionId}`, harness_pid: pid,
     harness_host_id: host, harness_process_started_at: processStart, session_kind: "harness_cli"
   } });
-  service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "supervisor",
+  service.registerNativeWakeEndpoint({ room_id: room, agent_id: WORKER, transport: "server",
     address: `${paths.socket}#${workerId}@1`, secret: token, host_id: host, harness_session_id: `harness:${sessionId}` });
 
   const preview = await cli("room", "down", "--print", "--agent", OPERATOR, "--json");

@@ -14,6 +14,8 @@ changes will be called out under **Breaking changes**.
 ### Breaking changes
 
 - Renamed `overseer` to `keeper` across the CLI (`rooms keeper` / `tt keeper`), chat (`/keeper`, `/who`, footer badge, and `keeper <alias>` labels), prompts, JSON fields, error codes, and bundled skill (`rooms-keeper`, replacing `rooms-oversee`). Stored designations, pending deliveries, and historical events migrate automatically in SQLite; old command and field names are removed without backward-compatibility aliases.
+- Renamed the headless worker supervisor to the **server**. Use `rooms server` and `TT_SERVER_*`. The macOS service is now `com.talking-stick.server`. Follow the [server cutover instructions](docs/server.md) to carry existing workers forward.
+
 
 ## [0.43.1] — 2026-11-29
 

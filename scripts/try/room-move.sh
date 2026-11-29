@@ -11,11 +11,13 @@ esac
 if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
    [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
    [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
-   [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; then
+   { [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ] &&
+     [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; }; then
   echo "Use the isolated paths from scripts/try-pr." >&2
   exit 1
 fi
-unset TT_ROOM TT_SUPERVISOR_ENDPOINT TT_SUPERVISOR_TOKEN TT_SUPERVISOR_WORKER_ID TT_SUPERVISOR_SESSION_ID
+source "$TRY_CLONE/scripts/try-server-scratch.sh"
+unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1
 
 git -c user.name="Room move fixture" -c user.email=fixture@example.invalid -c commit.gpgsign=false \

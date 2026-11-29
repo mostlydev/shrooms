@@ -14,7 +14,7 @@ exactly as they do, with or without the daemon.
 ## Shape
 
 `tt up --headless [dir] [--agents ...] --task TEXT|--stdin` is the same launch as `tt up`, but the
-supervisor daemon owns the processes instead of Herdr panes. It:
+server daemon owns the processes instead of Herdr panes. It:
 
 1. runs `tt room ensure <dir>` and takes its `pin`;
 2. starts the agents through the daemon, each with `TT_ROOM=<pin>`;
@@ -48,7 +48,7 @@ There is no new trust mechanism.
    - Room-owned workers and their native generation bindings are durable.
    - `down` stops only daemon-owned workers, never terminal peers, and shows the stop and lease
      outcomes.
-   - `TT_ROOM` is the ensure `pin` path, not a room id, and is injected through `supervisor_env`.
+   - `TT_ROOM` is the ensure `pin` path, not a room id, and is injected through `server_env`.
    - Room-bridge recovery is bound to the launch's room. Kick and revocation are kept, and
      recovery never reacquires a lease.
 3. **Start prompt.** Exactly one per session (`claimBootstrap`): the task plus the topology, never
@@ -82,8 +82,8 @@ architect by default.
 
 | Slice | Contents | State |
 | --- | --- | --- |
-| H1 | Supervisor for trusted local use: real homes and settings, subscription logins only, `wrong_auth_mode`, prompts denied at once, with the gate, eligibility, control socket and Keychain references removed | merged (#233) |
-| H3a | Chat shows existing supervisor workers read-only: states, holds and remedies in `/who`, counts and not-open rooms in `/rooms`, and a header marker | in review |
+| H1 | Server for trusted local use: real homes and settings, subscription logins only, `wrong_auth_mode`, prompts denied at once, with the gate, eligibility, control socket and Keychain references removed | merged (#233) |
+| H3a | Chat shows existing server workers read-only: states, holds and remedies in `/who`, counts and not-open rooms in `/rooms`, and a header marker | in review |
 | H2 | `tt up --headless` and `tt down --headless`, the task start prompt and topology, launch identity and capacity, hidden until H3 | planned |
 | H3 | Chat: the settings screen and headless state in `/rooms` and `/go`, which enables H2 | planned |
 | H4 | Rooms skill: coordinating | planned |
