@@ -3262,7 +3262,7 @@ export class TalkingStickService {
       const overseerAlias = this.verifiedOverseerAlias(input.room_id, input);
       const outsideVisitor = !input.agent_id.startsWith("human:") && !overseerAlias && !this.getMember(input.room_id, input.agent_id);
       const inbox = outsideVisitor ? this.designatedOverseer(input.room_id) : undefined;
-      if (inbox && this.overseerAlive(inbox)) {
+      if (inbox && this.overseerLiveness(inbox) !== "gone") {
         throw new ProtocolError("operator_only", `No blocker was resolved. This room designates overseer ${inbox.alias}. ` +
           `A visitor can send a proposed answer with tt room ask ${input.room_id} --to room --stdin.`);
       }
@@ -3279,7 +3279,7 @@ export class TalkingStickService {
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
       this.queueOverseerEvent(input.room_id, sent.event_seq, input.agent_id);
       const warning = outsideVisitor ? [
-        inbox ? `Designated overseer ${inbox.alias} is not running or could not be verified.` : "No overseer is designated.",
+        inbox ? `Designated overseer ${inbox.alias} is no longer running.` : "No overseer is designated.",
         `The operator can designate the current inbox with tt overseer set <alias> --in ${input.room_id}.`
       ].join(" ") : undefined;
       return { ...sent, resolves: blocker.blocker_id, ...(warning ? { warning } : {}) };
@@ -4557,12 +4557,17 @@ export class TalkingStickService {
       JOIN overseer_inboxes i USING (inbox_id) WHERE r.room_id = ?`).get(roomId);
   }
 
-  private overseerAlive(inbox: OverseerInboxRow): boolean {
+  private overseerLiveness(inbox: OverseerInboxRow): ProcessLiveness {
     const { host_id, pid, process_started_at, harness_session_id } = inbox;
-    return host_id === this.hostId && this.processLivenessChecker({
+    if (host_id !== this.hostId) return "unknown";
+    return this.processLivenessChecker({
       host_id, pid, process_started_at, harness_session_id, harness_host_id: host_id,
       harness_pid: pid, harness_process_started_at: process_started_at
-    }) === "alive";
+    });
+  }
+
+  private overseerAlive(inbox: OverseerInboxRow): boolean {
+    return this.overseerLiveness(inbox) === "alive";
   }
 
   private publicOverseer(inbox: OverseerInboxRow): OverseerInboxSummary {

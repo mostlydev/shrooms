@@ -266,20 +266,32 @@ test("verified authority is room-scoped and recorded independently of later desi
 });
 
 
-test.each(["gone", "uncertain"] as const)("legacy visitor resolution recovers from a %s designation without adopting its authority", (status) => {
+test("legacy visitor resolution recovers when the designated process is gone without adopting its authority", () => {
   const f = setup();
   f.register("alpha", ALPHA);
   f.designate("alpha");
-  f[status].add("harness:alpha");
+  f.gone.add("harness:alpha");
   const blocker = f.open("Proceed with the work?");
   const result = f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." });
-  expect(result.warning).toContain("Designated overseer alpha is not running or could not be verified.");
+  expect(result.warning).toContain("Designated overseer alpha is no longer running.");
   expect(result.warning).toContain(`tt overseer set <alias> --in ${f.roomId}`);
   expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
   const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
   expect(event?.from_agent_id).toBe(BETA);
   expect(event?.payload?.overseer_alias).toBeUndefined();
   expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
+});
+
+test("uncertain liveness preserves the designated room's refusal", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.uncertain.add("harness:alpha");
+  const blocker = f.open("Proceed with the work?");
+  expect(() => f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." }))
+    .toThrow("No blocker was resolved. This room designates overseer alpha.");
+  expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([blocker]);
+  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
 });
 
 test.each([{ harness_pid: 999 }, { harness_session_id: "harness:different" }])(
