@@ -103,8 +103,8 @@ const APPROVAL_STYLES = `:root {
     --ok-border: #2f573d;
     --ok-text: #9cd9af;
     --approve-bg: #2f7a4c;
-    --approve-hover: #388d59;
-    --approve-active: #276840;
+    --approve-hover: #276840;
+    --approve-active: #205735;
     --approve-text: #ffffff;
     --decline-bg: #2a241f;
     --decline-border: #594e43;
