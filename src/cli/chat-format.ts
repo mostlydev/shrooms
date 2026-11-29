@@ -112,6 +112,17 @@ const LEADING_MENTIONS = new RegExp(`^(?:!?@(?:${NAME})?[,;:]?(?:\\s+|$))+`, "u"
 const ADJACENT_MENTIONS = new RegExp(`(?:^|[^\\p{L}\\p{N}_@.!])!?@${NAME}!?@`, "u");
 export const EVERYONE_SELECTORS: readonly string[] = ["everyone", "all"];
 
+/** Extract lowercased @mention selectors from message text outside inline code spans. */
+export function extractMentionSelectors(text: string): string[] {
+  const withoutCode = text.replace(/`[^`]*`/g, (span) => " ".repeat(span.length));
+  const selectors: string[] = [];
+  for (const match of withoutCode.matchAll(MENTION_PATTERN)) {
+    const selector = (match[3] ?? "").replace(/[.:-]+$/, "").toLowerCase();
+    if (selector && !selectors.includes(selector)) selectors.push(selector);
+  }
+  return selectors;
+}
+
 function parseMessage(text: string, interrupt: boolean, requireRecipient = false): ChatInput {
   const withoutCode = text.replace(/`[^`]*`/g, (span) => " ".repeat(span.length));
   if (ADJACENT_MENTIONS.test(withoutCode)) {

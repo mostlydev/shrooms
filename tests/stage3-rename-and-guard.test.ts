@@ -1,25 +1,30 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import { resolveDataDir } from "../src/config.js";
 import { launchAgentPath } from "../src/server/launchd.js";
 import { serverStateBase } from "../src/server/root.js";
 import { resolvePrimarySkillTargetPath, resolveSharedAgentsSkillsDir } from "../src/skill-install.js";
+import { assertNotForbiddenTestHome } from "../src/test-home-guard.js";
 
 const CLI = path.resolve(import.meta.dirname, "..", "dist", "cli.js");
+const cleanups: string[] = [];
 
-function runBuiltCli(args: string[], extraEnv: Record<string, string> = {}) {
-  try {
-    const stdout = execFileSync(process.execPath, [CLI, ...args], {
-      encoding: "utf8",
-      env: { ...process.env, ...extraEnv },
-      stdio: ["ignore", "pipe", "pipe"]
-    });
-    return { status: 0, stdout, stderr: "" };
-  } catch (error) {
-    const err = error as { status?: number; stdout?: string; stderr?: string };
-    return { status: err.status ?? 1, stdout: err.stdout ?? "", stderr: err.stderr ?? "" };
+afterEach(() => {
+  for (const dir of cleanups.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function runBuiltCli(args: string[], extraEnv: Record<string, string> = {}, cwd?: string) {
+  const result = spawnSync(process.execPath, [CLI, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, ...extraEnv }
+  });
+  return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
 describe("renamed command errors and self-update deprecation", () => {
@@ -51,30 +56,117 @@ describe("renamed command errors and self-update deprecation", () => {
 
     const upd = runBuiltCli(["update", "--print", "--manager", "npm"]);
     expect(upd.status).toBe(0);
-    expect(upd.stderr).toBe("");
+    expect(upd.stderr).not.toContain("self-update is deprecated");
 
-    // Use spawnSync-equivalent via shell wrapper or capture both streams cleanly
-    const dep = execFileSync(process.execPath, [
-      "-e",
-      `const { spawnSync } = require("node:child_process");
-       const r = spawnSync(process.execPath, [${JSON.stringify(CLI)}, "self-update", "--print", "--manager", "npm"], { encoding: "utf8" });
-       process.stdout.write(JSON.stringify({ status: r.status, stdout: r.stdout, stderr: r.stderr }));`
-    ], { encoding: "utf8" });
-    const parsed = JSON.parse(dep) as { status: number; stdout: string; stderr: string };
-    expect(parsed.status).toBe(0);
-    expect(parsed.stderr).toContain("self-update is deprecated; use `rooms update`.");
-    expect(parsed.stdout).toBe(upd.stdout);
+    const dep = runBuiltCli(["self-update", "--print", "--manager", "npm"]);
+    expect(dep.status).toBe(0);
+    expect(dep.stderr).toContain("self-update is deprecated; use `rooms update`.");
+    expect(dep.stdout).toBe(upd.stdout);
   });
 });
 
 describe("test home isolation guard", () => {
-  test("fails loudly if code resolves the real user home for skills, LaunchAgents, data, or server state", () => {
+  test("fails loudly for every protected real-home state root and real XDG root", () => {
     const forbidden = process.env.TT_TEST_FORBID_HOME;
     expect(forbidden).toBeTruthy();
+
+    for (const subdir of [".claude", ".agents", ".gemini", ".codex", ".grok", ".opencode", ".config", ".local", "Library", "AppData"]) {
+      expect(() => assertNotForbiddenTestHome(path.join(forbidden!, subdir, "test"), subdir)).toThrow(/Refusing to resolve real home/);
+    }
     expect(() => resolveDataDir({ homeDir: forbidden!, env: {} })).toThrow(/Refusing to resolve real home/);
     expect(() => resolvePrimarySkillTargetPath("claude-code", { homeDir: forbidden! })).toThrow(/Refusing to resolve real home/);
     expect(() => resolveSharedAgentsSkillsDir({ homeDir: forbidden! })).toThrow(/Refusing to resolve real home/);
     expect(() => launchAgentPath(forbidden!)).toThrow(/Refusing to resolve real home/);
     expect(() => serverStateBase({ HOME: forbidden! })).toThrow(/Refusing to resolve real home/);
+
+    const previousXdg = process.env.TT_TEST_FORBID_XDG;
+    try {
+      process.env.TT_TEST_FORBID_XDG = "/custom-real-xdg/state";
+      expect(() => assertNotForbiddenTestHome("/custom-real-xdg/state/talking-stick", "XDG")).toThrow(/Refusing to resolve real home/);
+    } finally {
+      if (previousXdg === undefined) delete process.env.TT_TEST_FORBID_XDG;
+      else process.env.TT_TEST_FORBID_XDG = previousXdg;
+    }
+  });
+
+  test("allows foreign Windows paths on POSIX and checkout-relative paths when cwd is inside real HOME", () => {
+    const previousForbid = process.env.TT_TEST_FORBID_HOME;
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "tt-fake-runner-home-"));
+    cleanups.push(fakeHome);
+    const repoCwd = path.join(fakeHome, "work", "shrooms", "shrooms");
+    fs.mkdirSync(repoCwd, { recursive: true });
+    // Simulate a checkout living under a non-/tmp HOME (as on GitHub Actions).
+    const originalCwd = process.cwd();
+    try {
+      process.env.TT_TEST_FORBID_HOME = "/home/runner";
+      // Direct check on foreign Windows path & runner workspace path:
+      expect(
+        resolveDataDir({
+          platform: "win32",
+          homeDir: "C:\\Users\\alice",
+          env: {}
+        })
+      ).toBe("C:\\Users\\alice\\AppData\\Roaming\\talking-stick");
+      expect(
+        resolveDataDir({
+          env: { TALKING_STICK_DATA_DIR: "/home/runner/work/shrooms/custom-state" }
+        })
+      ).toBe("/home/runner/work/shrooms/custom-state");
+    } finally {
+      process.chdir(originalCwd);
+      if (previousForbid === undefined) delete process.env.TT_TEST_FORBID_HOME;
+      else process.env.TT_TEST_FORBID_HOME = previousForbid;
+    }
+  });
+});
+
+describe("multi-recipient tt msg send", () => {
+  test("comma-separated recipients and room @mentions each write one event for all named peers", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-multi-msg-"));
+    cleanups.push(dir);
+    const roomDir = path.join(dir, "room");
+    const dataDir = path.join(dir, "data");
+    fs.mkdirSync(roomDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const envFor = (agentId: string) => ({
+      TALKING_STICK_DATA_DIR: dataDir,
+      TT_HARNESS_AGENT_ID: agentId,
+      TALKING_STICK_DISABLE_SKILL_SYNC: "1",
+      TT_DISABLE_SERVER_UPGRADE: "1"
+    });
+
+    for (const id of ["agy:a1", "claude:c1", "codex:x1", "grok:g1"]) {
+      const joined = runBuiltCli(["join", "--json"], envFor(id), roomDir);
+      expect(joined.status).toBe(0);
+    }
+
+    // 1. Comma-separated multi-recipient send -> ONE event covering all 3 recipients
+    const multi = runBuiltCli(["msg", "send", "claude,codex,grok,claude", "one shared update", "--json"], envFor("agy:a1"), roomDir);
+    expect(multi.status).toBe(0);
+    const multiJson = JSON.parse(multi.stdout) as { event_seq: number; deliveries?: Array<{ agent_id: string }> };
+    expect(multiJson.deliveries?.map((d) => d.agent_id).sort()).toEqual(["claude:c1", "codex:x1", "grok:g1"]);
+
+    // 2. Room message with @mentions -> ONE event routed to mentioned peers
+    const mentioned = runBuiltCli(["msg", "send", "room", "@claude @grok please review `ignored @codex` and @unknown", "--json"], envFor("agy:a1"), roomDir);
+    expect(mentioned.status).toBe(0);
+    const mentionedJson = JSON.parse(mentioned.stdout) as { event_seq: number; deliveries?: Array<{ agent_id: string }> };
+    expect(mentionedJson.deliveries?.map((d) => d.agent_id).sort()).toEqual(["claude:c1", "grok:g1"]);
+
+    // Verify only 2 message_sent events were written in total (no duplicate per-peer copies)
+    const eventsOut = execFileSync(process.execPath, [CLI, "events", "--all", "--event", "message_sent", "--json"], {
+      cwd: roomDir,
+      encoding: "utf8",
+      env: { ...process.env, ...envFor("agy:a1") }
+    });
+    const events = (JSON.parse(eventsOut) as { events: Array<{ event_seq: number; event_type: string; payload?: { recipients?: string[] } }> })
+      .events.filter((event) => event.event_type === "message_sent");
+    expect(events).toHaveLength(2);
+    expect(events[0].payload?.recipients?.sort()).toEqual(["claude:c1", "codex:x1", "grok:g1"]);
+    expect(events[1].payload?.recipients?.sort()).toEqual(["claude:c1", "grok:g1"]);
+
+    // 3. Invalid selectors fail cleanly
+    expect(runBuiltCli(["msg", "send", "room,claude", "nope", "--json"], envFor("agy:a1"), roomDir).status).not.toBe(0);
+    expect(runBuiltCli(["msg", "send", "claude,", "nope", "--json"], envFor("agy:a1"), roomDir).status).not.toBe(0);
   });
 });

@@ -13,6 +13,7 @@ import {
   resolveAgentSelector,
   runEventStream
 } from "./event-stream.js";
+import { EVERYONE_SELECTORS, extractMentionSelectors, resolveChatRecipients } from "./chat-format.js";
 import { resolveSessionForNotes } from "./session.js";
 import type { Runtime } from "./runtime.js";
 import { replyToRequest } from "./visitor-commands.js";
@@ -58,7 +59,7 @@ async function handleMsgSendCommand(
   const recipientSelector = usesRoomFlag ? "room" : parsed.positionals[0];
   if (!recipientSelector) {
     throw new Error(
-      "Usage: tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]..."
+      "Usage: tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]..."
     );
   }
 
@@ -80,29 +81,28 @@ async function handleMsgSendCommand(
     );
   }
 
-  const toAgentId =
-    recipientSelector === "room"
-      ? null
-      : resolveAgentSelector(
-          runtime,
-          identity,
-          session.room_id,
-          recipientSelector
-        );
-
   const resolves = getStringOption(parsed, "resolves");
   if (hasOption(parsed, "resolves") && !resolves) throw new Error("--resolves needs a blocker ID.");
+
+  const recipients = resolveSendRecipients(runtime, identity, session.room_id, recipientSelector, body, resolves);
+  const route =
+    recipients.length === 0
+      ? { to_agent_id: null }
+      : recipients.length === 1
+        ? { to_agent_id: recipients[0] }
+        : { to_agent_ids: recipients };
+
   const result = await runtime.commands.sendMessageAndWake(identity, {
     room_id: session.room_id,
     body,
-    to_agent_id: toAgentId,
+    ...route,
     resolves,
     delivery_hint: hasOption(parsed, "interrupt") ? "interrupt" : "normal",
     ...(attachments.length ? { attachments } : {})
   });
 
   printResult(parsed, result, () => {
-    const target = toAgentId ?? "room";
+    const target = recipients.length > 1 ? recipients.join(", ") : (recipients[0] ?? "room");
     const hint = hasOption(parsed, "interrupt") ? " interrupt" : "";
     const delivery = result.delivery_status
       ? ` Delivery to ${result.delivery_target ?? target}: ${result.delivery_status}${
@@ -112,6 +112,63 @@ async function handleMsgSendCommand(
     if (result.resolves) return `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${delivery}${result.warning ? `\n${result.warning}` : ""}`;
     return `Sent${hint} message ${shortEventId(result.event_id)} to ${target}.${delivery}`;
   });
+}
+
+function resolveSendRecipients(
+  runtime: Runtime,
+  identity: ReturnType<typeof deriveCliIdentity>,
+  roomId: string,
+  selector: string,
+  body: string,
+  resolves: string | undefined
+): string[] {
+  if (selector === "room") {
+    if (resolves !== undefined) return [];
+    const mentions = extractMentionSelectors(body);
+    if (mentions.length === 0 || mentions.some((m) => EVERYONE_SELECTORS.includes(m))) {
+      return [];
+    }
+    const state = runtime.commands.getRoomState({
+      room_id: roomId,
+      agent_id: identity.agent_id,
+      process_metadata: identity.process_metadata
+    });
+    const matched: string[] = [];
+    for (const mention of mentions) {
+      const resolved = resolveChatRecipients([mention], state.members, identity.agent_id);
+      if (!("error" in resolved)) {
+        for (const id of resolved.agent_ids) {
+          if (!matched.includes(id)) matched.push(id);
+        }
+        continue;
+      }
+      const lost = (state.lost_members ?? []).filter(
+        (member) =>
+          member.agent_id !== identity.agent_id &&
+          (member.agent_id.toLowerCase().startsWith(mention) ||
+            member.agent_id.split(":")[0].toLowerCase().startsWith(mention))
+      );
+      if (lost.length === 1 && !matched.includes(lost[0].agent_id)) {
+        matched.push(lost[0].agent_id);
+      }
+    }
+    return matched;
+  }
+
+  const rawParts = selector.split(",");
+  if (rawParts.some((part) => part.trim().length === 0)) {
+    throw new Error(`Invalid recipient list: ${selector}. Separate agent selectors with commas, like claude,codex,grok.`);
+  }
+  const parts = rawParts.map((part) => part.trim());
+  if (parts.length > 1 && parts.some((part) => part === "room")) {
+    throw new Error("Cannot combine `room` with named recipients in one selector.");
+  }
+  const resolvedIds: string[] = [];
+  for (const part of parts) {
+    const id = resolveAgentSelector(runtime, identity, roomId, part);
+    if (!resolvedIds.includes(id)) resolvedIds.push(id);
+  }
+  return resolvedIds;
 }
 
 async function handleMsgRecvCommand(

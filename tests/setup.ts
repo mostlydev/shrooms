@@ -4,8 +4,13 @@ import path from "node:path";
 
 export default function setup() {
   const realHome = process.env.HOME && path.isAbsolute(process.env.HOME) ? path.resolve(process.env.HOME) : os.homedir();
+  const realXdg = [process.env.XDG_DATA_HOME, process.env.XDG_CONFIG_HOME, process.env.XDG_STATE_HOME]
+    .map((value) => value?.trim())
+    .filter((value): value is string => Boolean(value && path.isAbsolute(value)))
+    .map((value) => path.resolve(value));
   const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-home-"));
   process.env.TT_TEST_FORBID_HOME = realHome;
+  if (realXdg.length > 0) process.env.TT_TEST_FORBID_XDG = [...new Set(realXdg)].join(path.delimiter);
   process.env.HOME = testHome;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-data-"));
   process.env.TALKING_STICK_DATA_DIR = tempDir;
