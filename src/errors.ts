@@ -116,5 +116,10 @@ export function isProtocolError(error: unknown): error is ProtocolError {
 
 export function isSqliteBusy(error: unknown): boolean {
   if (typeof error !== "object" || error === null || !("code" in error)) return false;
+  if (error.code === "ERR_SQLITE_ERROR" && "errcode" in error && typeof error.errcode === "number") {
+    // node:sqlite reports numeric SQLite codes. The low byte is the primary code.
+    const primary = error.errcode & 0xff;
+    return primary === 5 || primary === 6; // SQLITE_BUSY or SQLITE_LOCKED
+  }
   return typeof error.code === "string" && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code);
 }
