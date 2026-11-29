@@ -397,6 +397,14 @@ export class TalkingStickCommands {
     return this.service.showRoomHandoff(roomId, snapshotId);
   }
 
+  readRoomHandoff(identity: DerivedIdentity, roomId: string, snapshotId?: string) {
+    return this.service.readRoomHandoff(roomId, identity.agent_id, snapshotId);
+  }
+
+  clearRoomHandoff(identity: DerivedIdentity, roomId: string) {
+    return this.service.clearRoomHandoff(roomId, identity.agent_id);
+  }
+
   startRoomHandoff(identity: DerivedIdentity, roomId: string) {
     return this.service.startRoomHandoff(roomId, identity.agent_id);
   }

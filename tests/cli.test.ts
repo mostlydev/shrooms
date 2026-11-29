@@ -3602,6 +3602,35 @@ describe("harness heartbeat and health output hardening", () => {
 });
 
 describe("tt room", () => {
+  test("handoff show marks a reader, brief gives progress, and clear archives the snapshot", async () => {
+    const registry: string[] = [];
+    const { project } = setupIsolatedCli(registry);
+    const args = ["--agent", "human:handoff-fixture"];
+    const joined = JSON.parse(await captureStdout(["join", project, ...args, "--json"]));
+    const room = ["--in", joined.room_id, ...args];
+    try {
+      expect(await captureStdout(["handoff", "show", ...room, "--text"])).toMatch(/^No active room handoff\.\s*$/);
+      const snapshot = JSON.parse(await captureStdout(["handoff", ...room, "--json"]));
+      const [rejoined, brief] = [
+        JSON.parse(await captureStdout(["join", project, ...args, "--json"])),
+        await captureStdout(["room", "brief", joined.room_id, ...args, "--text"])
+      ];
+      expect(rejoined.room_handoff).toMatchObject({ snapshot_id: snapshot.snapshot_id, state: "complete" });
+      expect(brief).toMatch(/Room handoff · complete · 0 stories · saved .* ago · 0 messages, 0 turns since/);
+      const read = JSON.parse(await captureStdout(["handoff", "show", ...room, "--json"]));
+      expect(read.summary).toMatchObject({ active: true, messages_since: 0, turns_since: 0 });
+      expect(JSON.parse(await captureStdout(["join", project, ...args, "--json"]))).not.toHaveProperty("room_handoff");
+
+      expect(await captureStdout(["handoff", "clear", ...room, "--text"])).toContain("Cleared the active room handoff.");
+      expect(await captureStdout(["handoff", "show", ...room, "--text"])).toMatch(/^No active room handoff\.\s*$/);
+      expect(await captureStdout(["handoff", "show", ...room, "--snapshot", snapshot.snapshot_id, "--text"]))
+        .toMatch(/^Archived room handoff · complete/);
+    } finally {
+      for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+
   test("ensure is idempotent, validates an existing declaration, and never rewrites it", async () => {
     const registry: string[] = [];
     const { project } = setupIsolatedCli(registry);

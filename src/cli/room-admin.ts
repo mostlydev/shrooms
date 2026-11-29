@@ -1,3 +1,4 @@
+import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { ProtocolError } from "../errors.js";
 import { detectVisitorReturnAddress } from "../native-wake.js";
 import { requestKeeperApproval, type ApprovalPrompter } from "../keeper-approval.js";
@@ -753,7 +754,7 @@ function formatBrief(brief: {
   if (brief.keeper) lines.push(formatKeeper(brief.keeper));
   if (brief.shutdown && brief.shutdown.phase !== "cancelled") lines.push(...formatRoomDown(brief.shutdown));
   if (brief.move) lines.push(`${brief.move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(brief.move.destination)}`);
-  if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);
+  if (brief.room_handoff) lines.push(`${sanitizeChatText(formatRoomHandoffHeader(brief.room_handoff))} · tt handoff show ${brief.room_id}`);
   if (brief.goals.length) lines.push("", "Open goals", ...brief.goals.map(goal =>
     `  ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));
   if (brief.more_goals) lines.push(`  More goals in tt goal list --in ${brief.room_id}`);
