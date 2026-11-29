@@ -776,9 +776,15 @@ if (args[0] === "pane" && args[1] === "layout") {
         expect(stdout.join("")).toContain("Folder trust:");
         expect(stdout.join("")).toContain(`would mark ${dest}`);
 
-        // Terminate the simulated pane process once shutdown starts so verifySourceStopped completes immediately.
-        child.kill("SIGKILL");
-        await new Promise((resolve) => child.once("exit", resolve));
+        // Keep the simulated pane process alive through move planning (avoiding
+        // dependence on the 1s process-liveness cache) and terminate it once
+        // shutdown begins so verifySourceStopped observes it exit.
+        const origStartRoomDown = runtime.commands.startRoomDown.bind(runtime.commands);
+        runtime.commands.startRoomDown = (input) => {
+          const result = origStartRoomDown(input);
+          child.kill("SIGKILL");
+          return result;
+        };
 
         // 2. Real move marks destination folder trusted in ~/.claude.json before opening panes.
         //    (The fake pane never joins, so openPanes throws after marking trust and omits the stale trust-prompt blame.)
@@ -795,7 +801,11 @@ if (args[0] === "pane" && args[1] === "layout") {
         expect(claudeCfg.projects[dest]?.hasTrustDialogAccepted).toBe(true);
         expect(claudeCfg.projects[source]).toBeUndefined();
       } finally {
-        try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+          try { child.kill("SIGKILL"); } catch { /* already exited */ }
+          await exited;
+        }
       }
     } finally {
       process.stdout.write = origWrite;
