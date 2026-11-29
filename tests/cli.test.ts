@@ -4243,16 +4243,45 @@ describe("tt room", () => {
     await captureStdout(["join", project, "--json"]);
     process.env.TT_HARNESS_AGENT_ID = "claude:visitor";
     const asked = JSON.parse(await captureStdout(["room", "ask", project, "--to", "codex", "status?", "--json"]));
-    const waiter = spawnCliProcess(["room", "replies", asked.request_id, "--timeout", "30", "--json"]);
-    // Long enough for the CLI to start and install its handler.
-    await delay(3_000);
-    const started = Date.now();
-    const closed = waitForProcessClose(waiter.child);
-    waiter.child.kill("SIGINT");
-    expect(await closed).toMatchObject({ code: 130, signal: null });
-    expect(Date.now() - started).toBeLessThan(5_000);
-    expect(JSON.parse(waiter.stdout())).toMatchObject({ replies: [], interrupted: true, timed_out: false, cursor_event_seq: asked.event_seq });
-    for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+    const signalReadyImport =
+      "data:text/javascript," +
+      encodeURIComponent(
+        'process.on("newListener",(e)=>{if(e==="SIGINT")setImmediate(()=>process.stderr.write("SIGINT_READY\\n"));});'
+      );
+    const waiter = spawnCliProcess(
+      ["room", "replies", asked.request_id, "--timeout", "30", "--json"],
+      "",
+      {},
+      ["--import", signalReadyImport]
+    );
+    let closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | null = null;
+    try {
+      // Wait for readReplies() to actually install its SIGINT handler rather than sleeping a fixed startup delay.
+      const readyDeadline = Date.now() + 15_000;
+      while (!waiter.stderr().includes("SIGINT_READY")) {
+        if (waiter.child.exitCode !== null || waiter.child.signalCode !== null) {
+          throw new Error(`replies waiter exited before installing SIGINT handler: ${waiter.stderr()}`);
+        }
+        if (Date.now() >= readyDeadline) {
+          throw new Error(`replies waiter did not install SIGINT handler within 15s: ${waiter.stderr()}`);
+        }
+        await delay(20);
+      }
+      // Start the bounded close wait only after the handler is installed so slow startup never trips its 3s timer.
+      const started = Date.now();
+      closed = waitForProcessClose(waiter.child);
+      waiter.child.kill("SIGINT");
+      expect(await closed).toMatchObject({ code: 130, signal: null });
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(JSON.parse(waiter.stdout())).toMatchObject({ replies: [], interrupted: true, timed_out: false, cursor_event_seq: asked.event_seq });
+    } finally {
+      if (waiter.child.exitCode === null && waiter.child.signalCode === null) {
+        const exited = closed ?? new Promise<void>((resolve) => waiter.child.once("close", () => resolve()));
+        waiter.child.kill("SIGKILL");
+        await exited.catch(() => {});
+      }
+      for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("adopt declares a legacy nested room without changing its id", async () => {
@@ -4501,11 +4530,12 @@ function snapshotCliState(): unknown {
 function spawnCliProcess(
   argv: string[],
   stdin = "",
-  extraEnv: NodeJS.ProcessEnv = {}
+  extraEnv: NodeJS.ProcessEnv = {},
+  nodeArgs: string[] = []
 ): SpawnedCliProcess {
   const child = spawn(
     process.execPath,
-    ["--import", "tsx", "src/cli.ts", ...argv],
+    ["--import", "tsx", ...nodeArgs, "src/cli.ts", ...argv],
     {
       cwd: process.cwd(),
       env: {
