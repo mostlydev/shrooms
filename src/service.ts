@@ -3042,9 +3042,12 @@ export class TalkingStickService {
 
     for (const wakeTargetId of wakeTargets) {
       if (wakeTargetId === input.agent_id) continue;
+      const target = this.getMember(input.room_id, wakeTargetId);
+      // A live human_chat console streams room events directly via waitForEvents;
+      // it never uses standby wakes or harness interrupt endpoints.
+      if (target && isObserverMember(target)) continue;
       this.queueStandbyWake(input.room_id, wakeTargetId);
       if (deliveryHint === "interrupt") {
-        const target = this.getMember(input.room_id, wakeTargetId)!;
         // Hook delivery must also see urgent events before an external wake
         // attempt, including oversized events that cannot form an envelope.
         this.db.prepare(`INSERT OR IGNORE INTO native_event_receipts (room_id, agent_id, event_seq) VALUES (?, ?, ?)`)
@@ -3052,8 +3055,8 @@ export class TalkingStickService {
         this.db.prepare(`INSERT INTO interrupt_deliveries
           (room_id, agent_id, event_seq, harness_session_id, host_id) VALUES (?, ?, ?, ?, ?)`)
           .run(input.room_id, wakeTargetId, eventSeq,
-            target.harness_session_id ?? `member:${target.agent_id}`,
-            target.harness_host_id ?? target.host_id ?? this.hostId);
+            target!.harness_session_id ?? `member:${target!.agent_id}`,
+            target!.harness_host_id ?? target!.host_id ?? this.hostId);
       } else {
         this.queueNativeWake(input.room_id, wakeTargetId, "message", input.agent_id, eventSeq);
       }
@@ -6593,6 +6596,7 @@ export class TalkingStickService {
     if (receiver && this.receiverLiveness(receiver) === "alive") return { status: "receiver" };
     const member = this.getMember(roomId, targetId);
     if (!member) return { status: "unreachable" };
+    if (this.isLiveHumanChatMember(member, this.now())) return { status: "receiver" };
     const endpoints = this.usableNativeWakeEndpoints(roomId, member).filter((row) =>
       row.transport !== "cmux" || hint === "interrupt" || (member.wait_intent === "parked" && member.standby_transport === "cmux"));
     const attempted = endpoints.find((row) => row.awaiting_wait && row.last_status && row.last_status !== "failed")
@@ -9311,6 +9315,20 @@ export class TalkingStickService {
         isObserverMember(member) &&
         this.getMemberProcessLiveness(member) === "alive"
     );
+  }
+
+  /**
+   * An operator `tt chat` console streams room events via `waitForEvents`
+   * without registering a `room_receivers` row (which would alter turn
+   * routing). Treat a live console as a live receiver; reserve `unreachable`
+   * for dead, stale, or missing consoles.
+   */
+  private isLiveHumanChatMember(member: RoomMemberRow, now: Date): boolean {
+    if (!isObserverMember(member)) return false;
+    const liveness = this.getMemberProcessLiveness(member);
+    if (liveness === "alive") return true;
+    if (liveness === "gone") return false;
+    return this.hasRecentPresence(member, now);
   }
 
   private shouldKeepRoom(members: RoomMemberRow[], now: Date): boolean {

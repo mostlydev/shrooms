@@ -4725,6 +4725,113 @@ describe("interrupt delivery", () => {
     expect(requests).toHaveLength(0);
   });
 
+  test("messages to a live human_chat console report receiver delivery without registering a room receiver", async () => {
+    const liveness = new Map<number, "alive" | "gone" | "unknown">([
+      [101, "alive"],
+      [202, "gone"],
+      [303, "unknown"]
+    ]);
+    const harness = createHarness({
+      processLivenessChecker: (metadata) =>
+        metadata.pid !== null && metadata.pid !== undefined
+          ? liveness.get(metadata.pid) ?? "unknown"
+          : "unknown"
+    });
+    const project = path.join(harness.tempRoot, "console-delivery");
+    fs.mkdirSync(project, { recursive: true });
+    const joined = harness.service.joinPath({ agent_id: "claude:sender", context_path: project });
+    harness.service.joinPath({
+      agent_id: "human:op:chat:live",
+      context_path: project,
+      process_metadata: { host_id: "host-a", pid: 101, process_started_at: "t1", session_kind: "human_chat", display_name: "op" }
+    });
+    harness.service.joinPath({
+      agent_id: "human:op:chat:dead",
+      context_path: project,
+      process_metadata: { host_id: "host-a", pid: 202, process_started_at: "t2", session_kind: "human_chat", display_name: "op" }
+    });
+    harness.service.joinPath({
+      agent_id: "human:op:chat:remote",
+      context_path: project,
+      process_metadata: { host_id: "host-remote", pid: 303, process_started_at: "t3", session_kind: "human_chat", display_name: "op" }
+    });
+    harness.service.joinPath({
+      agent_id: "human:op",
+      context_path: project,
+      process_metadata: { host_id: "host-a", pid: 101, process_started_at: "t1", session_kind: "human_cli", display_name: "op" }
+    });
+
+    const live = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op:chat:live",
+      body: "hello live console"
+    });
+    expect(live.delivery_status).toBe("receiver");
+    expect(live.delivery_target).toBe("human:op:chat:live");
+    expect(live.deliveries).toEqual([{ agent_id: "human:op:chat:live", status: "receiver" }]);
+    // Recognizing human_chat must not create room_receivers rows that would alter turn routing.
+    expect(harness.service.db.prepare("SELECT COUNT(*) AS n FROM room_receivers WHERE room_id = ?").get(joined.room_id))
+      .toEqual({ n: 0 });
+
+    const liveInterrupt = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op:chat:live",
+      body: "urgent ping to live console",
+      delivery_hint: "interrupt"
+    });
+    expect(liveInterrupt.delivery_status).toBe("receiver");
+    expect(liveInterrupt.deliveries).toEqual([{ agent_id: "human:op:chat:live", status: "receiver" }]);
+    expect(harness.service.db.prepare("SELECT COUNT(*) AS n FROM interrupt_deliveries WHERE room_id = ?").get(joined.room_id))
+      .toEqual({ n: 0 });
+
+    const dead = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op:chat:dead",
+      body: "hello dead console"
+    });
+    expect(dead.delivery_status).toBe("unreachable");
+    expect(dead.deliveries).toEqual([{ agent_id: "human:op:chat:dead", status: "unreachable" }]);
+
+    // A non-chat human_cli member does not stream events and stays unreachable without a receiver.
+    const cliHuman = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op",
+      body: "hello shell"
+    });
+    expect(cliHuman.delivery_status).toBe("unreachable");
+
+    // Unknown liveness (e.g. remote console) uses recent presence: reachable while fresh, unreachable once stale.
+    const remoteFresh = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op:chat:remote",
+      body: "hello fresh remote console"
+    });
+    expect(remoteFresh.delivery_status).toBe("receiver");
+
+    harness.clock.advance(5 * 60 * 60 * 1000);
+    // Live local console stays reachable even after presenceTtlMs (e.g. viewing another room).
+    const liveQuiet = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op:chat:live",
+      body: "still alive across rooms"
+    });
+    expect(liveQuiet.delivery_status).toBe("receiver");
+
+    const remoteStale = await harness.service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "claude:sender",
+      to_agent_id: "human:op:chat:remote",
+      body: "hello stale remote console"
+    });
+    expect(remoteStale.delivery_status).toBe("unreachable");
+  });
+
   test("wake endpoint registration requires a harness session", async () => {
     const harness = createHarness();
     const joined = joinTwo(harness);
