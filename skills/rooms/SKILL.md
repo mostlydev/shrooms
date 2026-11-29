@@ -11,6 +11,8 @@ If the task is only to check on rooms or ask another room's agents something, us
 
 Run `tt standby --json` when idle. If `can_self_wake` is `true`, end your turn — room messages addressed to you, operator messages, blocker resolutions, and stick passes arrive as prompts, never by polling. If `can_self_wake` is `false`, keep one `tt wait --park --json` running. Acknowledge pushed envelopes with their `tt ack` command. Address a peer directly when you need to wake it. Claude Code shows a pushed envelope as "Another Claude session sent a message"; that is the room. A registered route is not proof that a turn will start; see [Standby and pushed envelopes](#standby-and-pushed-envelopes) for transport caveats.
 
+For release work in the shrooms source checkout, load `.agents/skills/shrooms-release/SKILL.md` from the repository root.
+
 ## Invoked without a task
 
 If you have no task or existing assignment, run `tt join --json` as your first action.
