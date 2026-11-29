@@ -243,6 +243,16 @@ export function collectProfileGarbage(options: ProfileGcOptions): ProfileGcRepor
       const store = new ServerStore(database);
       try {
         sweep(store.db, serverTables, () => store.pruneOrphanedWorkerRecords() > 0, report.owners);
+        // Use deletion counts rather than the net table size. Server history
+        // maintenance can add an audit entry as it removes old entries.
+        let more: boolean;
+        do {
+          const result = store.pruneHistory({ dryRun: options.dryRun, maxBatches: 10, at: now.toISOString() });
+          for (const [table, count] of Object.entries(result.counts)) {
+            if (count > 0) report.owners.worker[table] = (report.owners.worker[table] ?? 0) + count;
+          }
+          more = result.more;
+        } while (more);
         const reusable = priorReusable + reusableBytes(store.db);
         if (options.vacuum && !options.dryRun) compactDatabase(store.db);
         report.databases.server = { before_bytes: before, after_bytes: before, reusable_bytes: reusable };

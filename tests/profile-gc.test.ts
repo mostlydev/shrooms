@@ -41,6 +41,9 @@ test("dry run counts the same room, keeper, worker, attachment and profile candi
 
   const server = new ServerStore(serverDatabasePath(serverRootFor(dataDir).dir));
   server.db.prepare("INSERT INTO crashes (worker_id, at) VALUES ('deleted-worker', ?)").run(old.toISOString());
+  server.addWorker({ worker_id: "kept-worker", cwd: roomDir, harness: "claude",
+    permissions: { harness: "claude", mode: "default" }, env: [] }, "human:operator", old.toISOString());
+  for (let index = 0; index < 6; index++) server.recordCrash("kept-worker", old.toISOString());
   server.close();
 
   const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
@@ -72,7 +75,7 @@ test("dry run counts the same room, keeper, worker, attachment and profile candi
   const preview = collectProfileGarbage({ ...options, dryRun: true });
   expect(preview).toMatchObject({
     dry_run: true, vacuumed: false,
-    owners: { room: { path_rooms: 1 }, worker: { crashes: 1 } },
+    owners: { room: { path_rooms: 1 }, worker: { crashes: 2 } },
     attachments: 1, grok_session_records: 1, cli_sessions: 1
   });
   expect(preview.backups).toHaveLength(2);
