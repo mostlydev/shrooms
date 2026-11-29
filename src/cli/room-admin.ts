@@ -1,3 +1,4 @@
+import { compactOpenItems } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { ProtocolError } from "../errors.js";
 import { detectVisitorReturnAddress } from "../native-wake.js";
@@ -240,12 +241,12 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
     if (args.length) throw new Error(GOAL_USAGE);
     if (setName) {
       const goals = runtime.commands.listSetGoals({ set_name: setName, all: hasOption(parsed, "all") });
-      printResult(parsed, { set: setName, goals }, () => goals.length ? goals.map((goal) => formatSetGoal(goal, false)).join("\n") : "No set goals.");
+      printResult(parsed, { set: setName, goals }, () => goals.length ? goals.map((goal) => `Set goal ${formatSetGoal(goal, false)}`).join("\n") : "No set goals.");
       return;
     }
     const roomId = briefTarget(runtime, parsed, undefined).room_id;
     const goals = runtime.commands.listGoals({ room_id: roomId, all: hasOption(parsed, "all") });
-    printResult(parsed, { room_id: roomId, goals }, () => goals.length ? goals.map((goal) => formatGoal(goal, false)).join("\n") : "No goals.");
+    printResult(parsed, { room_id: roomId, goals }, () => goals.length ? goals.map((goal) => `Room goal ${formatGoal(goal, false)}`).join("\n") : "No room goals.");
     return;
   }
 
@@ -255,19 +256,19 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
     if (isSetGoalId(args[0])) {
       if (hasOption(parsed, "in")) throw new Error("Set goals are global; omit --in.");
       const goal = runtime.commands.getSetGoal({ goal_id: args[0] });
-      printResult(parsed, goal, () => formatSetGoal(goal, true));
+      printResult(parsed, goal, () => `Set goal ${formatSetGoal(goal, true)}`);
       return;
     }
     const roomId = briefTarget(runtime, parsed, undefined).room_id;
     const goal = runtime.commands.getGoal({ room_id: roomId, goal_id: args[0] });
-    printResult(parsed, goal, () => formatGoal(goal, true));
+    printResult(parsed, goal, () => `Room goal ${formatGoal(goal, true)}`);
     return;
   }
 
   const identity = deriveCliIdentity(parsed);
   if (action === "add") {
     const criterion = getStringOption(parsed, "done-when");
-    if (!criterion?.trim()) throw new Error("State the completion criterion with --done-when.");
+    if (!criterion?.trim()) throw new Error('Use tt goal add "brief" --done-when "completion criterion".');
     if (setName) {
       if (setGoalLink) throw new Error("A set goal cannot use --set-goal; link room goals instead.");
       const goal = runtime.commands.addSetGoal(identity, {
@@ -354,7 +355,12 @@ export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedComma
     const blocker = runtime.commands.addBlocker(identity, {
       room_id: room.room_id, body: await readRoomText(parsed, rest), goal_id: goalId
     });
-    printResult(parsed, blocker, () => `Open blocker ${blocker.blocker_id}.`);
+    const goals = goalId ? [] : runtime.commands.listGoals({ room_id: room.room_id });
+    const goal_hint = goals.length
+      ? `Open goals: ${compactOpenItems(goals.map(goal => goal.goal_id))} — pass --goal G<N> if this blocker belongs to one.`
+      : undefined;
+    printResult(parsed, { ...blocker, goal_hint }, () =>
+      [`Open blocker ${blocker.blocker_id}.`, goal_hint].filter(Boolean).join("\n"));
     return;
   }
   if (action === "withdraw" && rest[0]) {

@@ -180,7 +180,7 @@ describe("set goals (SG<N>)", () => {
     ]);
 
     const showText = await runGoalCli(f, ["show", "SG1", "--text"]);
-    expect(showText).toContain("SG1 (set flux · open · 1/2 done, 1 open)  Ship synchronized release");
+    expect(showText).toContain("Set goal SG1 (set flux · open · 1/2 done, 1 open)  Ship synchronized release");
     expect(showText).toContain("Rollup: 1/2 done, 1 open (2/3 set rooms with linked goals)");
     expect(showText).toContain("api G1 (done)  Ship API endpoint");
     expect(showText).toContain("evidence: API suite green");

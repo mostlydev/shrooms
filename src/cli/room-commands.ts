@@ -1,3 +1,4 @@
+import { openSummaryForCli } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { selectedRoom } from "./room-selector.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -85,8 +86,9 @@ export function handleJoinCommand(
   });
   upsertSessionFromJoin(identity, joined);
   registerNativeWake(runtime, identity, joined.room_id);
+  const open_summary = openSummaryForCli(runtime, identity.agent_id, joined.room_id);
 
-  printResult(parsed, { ...joined, recovery_credential: joined.recovery_credential ? "(saved)" : undefined }, () => {
+  printResult(parsed, { ...joined, open_summary, recovery_credential: joined.recovery_credential ? "(saved)" : undefined }, () => {
     const lines = [`Joined ${joined.canonical_path} as ${joined.agent_id}`];
     if (joined.keeper) lines.push(`Designated keeper: ${sanitizeChatText(joined.keeper.alias)} (${sanitizeChatText(joined.keeper.agent_id)})`);
     if (joined.room_handoff) {
@@ -95,6 +97,7 @@ export function handleJoinCommand(
     if (joined.recovered) {
       lines.push(`Recovered the membership lost at ${joined.recovered.lost_at}; tt wait replays events after #${joined.recovered.replay_from_event_seq}.`);
     }
+    if (open_summary) lines.push(open_summary);
     if (joined.warning) {
       lines.push(`Warning: ${joined.warning}`);
     }

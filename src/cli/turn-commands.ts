@@ -1,3 +1,4 @@
+import { openSummaryForCli } from "./open-summary.js";
 import { selectedRoom } from "./room-selector.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -425,11 +426,7 @@ export async function handleTakeCommand(
       updated_at: new Date().toISOString()
     });
 
-    printResult(
-      parsed,
-      { ...availability, guardian_pid: guardianPid.pid },
-      () => `Took the stick. Guardian ${guardianPid.pid} is holding the lease.`
-    );
+    printTakeResult(runtime, parsed, identity.agent_id, joined.room_id, availability, guardianPid.pid);
     return;
   }
 
@@ -470,11 +467,20 @@ export async function handleTakeCommand(
     updated_at: new Date().toISOString()
   });
 
-  printResult(
-    parsed,
-    { ...result, guardian_pid: guardianPid.pid },
-    () => `Took the stick. Guardian ${guardianPid.pid} is holding the lease.`
-  );
+  printTakeResult(runtime, parsed, identity.agent_id, joined.room_id, result, guardianPid.pid);
+}
+
+function printTakeResult(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  agentId: string,
+  roomId: string,
+  result: Extract<WaitForTurnResult, { status: "your_turn" }> | ReturnType<Runtime["commands"]["takeoverStick"]>,
+  guardianPid: number
+): void {
+  const open_summary = openSummaryForCli(runtime, agentId, roomId);
+  printResult(parsed, { ...result, guardian_pid: guardianPid, open_summary }, () =>
+    [`Took the stick. Guardian ${guardianPid} is holding the lease.`, open_summary].filter(Boolean).join("\n"));
 }
 
 export async function handleReleaseCommand(
