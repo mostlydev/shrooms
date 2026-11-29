@@ -187,7 +187,7 @@ describe("rooms status <set>", () => {
     ]);
     expect(docs).toMatchObject({ folder_exists: true, members: [], goals: [], blockers: [], workers: [] });
     expect(view.workers_problem).toBeNull();
-    expect(view.summary).toEqual({ rooms_total: 3, rooms_open: 2, agents_live: 1, workers: 2, workers_held: 1, open_goals: 1, open_blockers: 1 });
+    expect(view.summary).toEqual({ rooms_total: 3, rooms_open: 2, agents_live: 1, workers: 2, workers_held: 1, open_set_goals: 0, open_goals: 1, open_blockers: 1 });
 
     const text = await runStatus(f, ["flux", "--text"]);
     expect(text).toContain("Set flux · 2/3 rooms open · 1 agent live · 1 worker held · 1 open blocker");
@@ -461,8 +461,8 @@ describe("chat /set panel", () => {
     ]);
     setPanelKey(panel, "down");
     expect(setPanelKey(panel, "enter")).toEqual({ kind: "show", name: "ops" });
-    const picked: SetPanel = { mode: "view", view: { kind: "set_status", set: "ops", rooms: [], workers_problem: null,
-      summary: { rooms_total: 0, rooms_open: 0, agents_live: 0, workers: 0, workers_held: 0, open_goals: 0, open_blockers: 0 } },
+    const picked: SetPanel = { mode: "view", view: { kind: "set_status", set: "ops", set_goals: [], rooms: [], workers_problem: null,
+      summary: { rooms_total: 0, rooms_open: 0, agents_live: 0, workers: 0, workers_held: 0, open_set_goals: 0, open_goals: 0, open_blockers: 0 } },
     selected: 0, notice: null, picked: true };
     expect(setPanelKey(picked, "escape")).toEqual({ kind: "back" });
   });

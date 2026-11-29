@@ -1,4 +1,4 @@
-import type { RoomState } from "./types.js";
+import type { RoomState, SetGoalChild } from "./types.js";
 
 export type ProtocolErrorCode =
   | "room_not_found"
@@ -83,6 +83,7 @@ export interface ProtocolErrorDetails {
   lost_at?: string;
   hook_reason?: string | null;
   recover_with?: string;
+  open_children?: SetGoalChild[];
 }
 
 export class ProtocolError extends Error {

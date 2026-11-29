@@ -475,7 +475,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
   {
     name: "goal", needsRuntime: true, startupMaintenance: false, internal: false,
     usage: GOAL_USAGE,
-    description: "Set a room goal, read its brief, or close it with evidence.",
+    description: "Set a room or set goal, read its brief and rollup, or close it with evidence.",
     handler: ({ parsed, runtime }) => handleGoalCommand(runtime!, parsed)
   },
   {

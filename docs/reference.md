@@ -76,15 +76,17 @@ tt take [path] [--reason TEXT] [--operator-requested]     # deliberate claim whe
 tt takeover [path] [--reason TEXT] [--operator-requested] # alias for take
 tt notes add <body> [--turn N] [--path DIR] [--stdin]     # leave an async note
 tt notes list [--all] [--after ID] [--limit N] [--path DIR]
-tt goal add <brief> --done-when CRITERION [--in ROOM] [--stdin]
-tt goal list [--all] [--in ROOM]
+tt goal add <brief> --done-when CRITERION [--in ROOM] [--set-goal SG<N>] [--stdin]
+tt goal add <brief> --done-when CRITERION --set <set> [--stdin]
+tt goal list [--all] [--in ROOM | --set <set>]
 tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
 tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room handoff story
 tt handoff show [room] [--snapshot ID]                    # assemble logbook text (or structured JSON with requested + stories) from private SQLite
 tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
 tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
-tt goal show <id> [--in ROOM]
-tt goal close <id> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]
+tt goal show <G<N> | SG<N>> [--in ROOM]
+tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]
+tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
 tt blocker list [--all] [--in ROOM]                        # open items by default
 tt blocker withdraw <id> <reason> [--stdin] [--in ROOM]    # clear a stale item
@@ -247,6 +249,7 @@ Once saved, the same verb family accepts a saved set name or `--set <name>`:
 - `rooms invite <harness> --in <set>` (or `--set <set>`): invites `<harness>` headlessly across the set, skipping rooms where that harness already occupies a seat.
 - `rooms set list | show <name> | remove <name>`: inspects or removes a saved set definition without touching directories, rooms, or running workers. `show` ends with a pointer to the live view.
 - `rooms status <set>` (or `rooms status --set <set>`; `health` takes the same arguments): the live view, described below.
+- `rooms goal add|list|show|close` with `--set <set>` / `--set-goal SG<N>`: set goals and progress rollup across the set's rooms, described below.
 - `rooms move <new-path>`: rejects a saved set name as destination, refuses in preflight if `<new-path>` collides with another member in the same set, and atomically updates `room_set_members` when the move finishes.
 
 When a bare argument matches both a saved set and a directory on disk (or an open room selector on `down` / `invite --in`), the command refuses with `ambiguous_target` and tells you to pass `./<arg>` (or `--in <room-id>`) for the room or `--set <arg>` for the set. In `tt chat`, `/rooms` renders saved sets as collapsible group headers (`Enter` toggles a set header or opens a member room).
@@ -262,9 +265,19 @@ When a bare argument matches both a saved set and a directory on disk (or an ope
 
 The first line sums it up: rooms open / total, agents live, workers held, open blockers. If the server's worker roster cannot be read or needs migration, rooms, members, goals and blockers are still shown and one line says the workers could not be read and which command to run (`tt server status` or `tt server migrate`). The command exits 0 unless the set does not exist. The same state prints the same bytes; the text view shows no relative times.
 
-`--json` prints `{ kind: "set_status", set, rooms: [...], workers_problem, summary }`. Each room is `{ position, name, canonical_path, folder_exists, room_id, state: "open"|"down"|"not_open"|"missing", lifecycle, stick: { owner, reserved_for, room_state }, members: [{ agent_id, kind: "agent"|"console", harness, live, status, process_liveness }], goals, blockers, workers }`, with goals and blockers as the full objects `tt goal list` and `tt blocker list` return. `workers` is `[{ worker_id, harness, cwd, desired, generation, generation_state, generation_ended, state, hold_reason, remedy, start_error?, start_remedy? }]`, or `null` when the roster could not be read. `summary` is `{ rooms_total, rooms_open, agents_live, workers, workers_held, open_goals, open_blockers }` (`workers` and `workers_held` are `null` when unreadable).
+`--json` prints `{ kind: "set_status", set, set_goals: [...], rooms: [...], workers_problem, summary }`. Each room is `{ position, name, canonical_path, folder_exists, room_id, state: "open"|"down"|"not_open"|"missing", lifecycle, stick: { owner, reserved_for, room_state }, members: [{ agent_id, kind: "agent"|"console", harness, live, status, process_liveness }], goals, blockers, workers }`, with goals and blockers as the full objects `tt goal list` and `tt blocker list` return. `workers` is `[{ worker_id, harness, cwd, desired, generation, generation_state, generation_ended, state, hold_reason, remedy, start_error?, start_remedy? }]`, or `null` when the roster could not be read. `summary` is `{ rooms_total, rooms_open, agents_live, workers, workers_held, open_set_goals, open_goals, open_blockers }` (`workers` and `workers_held` are `null` when unreadable).
 
-In `tt chat`, `/set [name]` shows the same view as a panel with one selectable row per room; held workers and their fix stand out in the warn color. `Enter` switches to an open room or opens a not-open one from its folder, and `Esc` closes. With no name and one saved set, `/set` shows it; with several, it lists them to pick from; with none, it says how to save one.
+In `tt chat`, `/set [name]` shows the same view as a panel with open set goals and rollup above one selectable row per room; held workers and their fix stand out in the warn color. `Enter` switches to an open room or opens a not-open one from its folder, and `Esc` closes. With no name and one saved set, `/set` shows it; with several, it lists them to pick from; with none, it says how to save one. Inside a room, `/goals [all]` lists that room's goals and any `→ SG<N>` set-goal link.
+
+#### Set goals (`rooms goal ... --set <set>`)
+
+A set goal carries a globally unique `SG<N>` id, brief, completion criterion, and explicit closure evidence. Room goals link to an open set goal with `--set-goal SG<N>` (validated so the room belongs to that set); progress rolls up in `rooms goal show SG<N>`, `rooms status <set>`, and chat `/set`:
+
+- `rooms goal add <brief> --done-when CRITERION --set <set> [--stdin]`: creates a new global `SG<N>` goal on `<set>`.
+- `rooms goal add <brief> --done-when CRITERION [--in ROOM] --set-goal SG<N> [--stdin]`: links a room goal to `SG<N>` (shows as `G<k> → SG<N>` in `tt goal list|show`, `tt room brief`, `/goals`, and `/set`).
+- `rooms goal list [--all] --set <set>` and `rooms goal show SG<N>`: lists or inspects set goals with rolled-up counts (`done/total`, `open`, `failed`, `withdrawn`, `outside_set`, `rooms_with_goals / rooms_in_set`) and linked room goals in deterministic set order.
+- `rooms goal close SG<N> <done|failed|withdrawn> <evidence> [--force] [--stdin]`: set goals are closed explicitly and never auto-closed. Closing with open child room goals is refused by default (listing them); `--force` closes the set goal while surfacing still-open child goals untouched.
+- Removing a set (`rooms set remove <set>`) refuses while open set goals exist. Once closed, removing the set preserves closed `SG<N>` records and linked room-goal evidence (`rooms goal show SG<N>` stays readable); recreating the same set name later starts clean with fresh global `SG<N>` ids. Re-saving a set without a room preserves existing links and marks them `room no longer in set` in rollups.
 
 ### Herdr launch (`tt up`)
 
@@ -919,7 +932,8 @@ it. Scrolling, selection, and copying stay with the terminal.
 | Ctrl+V, `/attach <file>` | Attach an image: Ctrl+V reads the clipboard (macOS `osascript`; Linux `wl-paste` or `xclip`), and a pasted or dragged-in image path does the same. The draft shows `[Image #N]`; delete the marker to drop the image. See [Images](#images) |
 | `/blockers` | Use ↑/↓ to select and read a blocker below the list, Page Up/Page Down to scroll its text, and Enter to draft a resolution. In a short terminal, Enter opens the reader, `r` drafts a resolution, and Esc returns to the list. |
 | `/roles` | Edit roles: arrows select, Space toggles, Tab switches room assignments / harness defaults, Enter applies, Esc closes (confirms a draft). `e` edits a role, `n` adds one, `i` edits project instructions, `p` previews, `v` lists notifications, `?` shows all keys. `/roles set <agent|harness> <roles|none|clear>` and `/roles default <harness> <roles|none|clear>` work as text |
-| `/set [name]` | Live view of a saved set (see [Set status](#set-status-rooms-status-set)): ↑/↓ select a room, Enter opens it, Esc closes. Without a terminal, prints the same text as `rooms status <set>` |
+| `/set [name]` | Live view of a saved set (see [Set status](#set-status-rooms-status-set)): open set goals + rollup (`g` opens the scrollable set-goals view), ↑/↓ select a room, Enter opens it, Esc closes. Without a terminal, prints the same text as `rooms status <set>` |
+| `/goals [all]` | List this room's open goals (or all goals with `all`), including any `→ SG<N>` set-goal link |
 | `/rooms [room]`, Ctrl+T | Open Folders, or open an exact room ID/name/path. Tab switches to the active room-only tree: `/` filters, `s` sorts, `a` toggles Active / All open. See [Room navigator](#room-navigator). Without a terminal, prints active host rooms |
 | `/go` (↑↓ choose, Enter open; Tab fills) or Alt+←/→ | Switch to another open room, including one with no agents; Ctrl+PgUp/PgDn is a fallback when the terminal captures Alt+Arrow. Drafts and memberships are kept until chat exits. `/go <dir>` (relative to the active repository's checkout) opens a directory's room even if nobody has joined it yet, e.g. a committed declaration; `#name` never falls back to a directory |
 | `/bottom` or Ctrl+End | Fullscreen: return to latest messages. Default mode: use the terminal's scroll-to-bottom shortcut |

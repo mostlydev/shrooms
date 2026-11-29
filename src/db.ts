@@ -871,6 +871,59 @@ const migrations: Migration[] = [
       created_at TEXT NOT NULL,
       PRIMARY KEY (worker_id, generation, hold_reason)
     );`
+  }, {
+    id: 51,
+    name: "set_goals",
+    up: `CREATE TABLE set_goals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      set_name TEXT NOT NULL,
+      brief TEXT NOT NULL,
+      completion_criterion TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('open', 'done', 'failed', 'withdrawn')),
+      evidence TEXT,
+      closed_by TEXT,
+      closed_at TEXT,
+      set_removed_at TEXT
+    );
+    CREATE INDEX set_goals_set_status ON set_goals (set_name, status) WHERE set_removed_at IS NULL;
+    ALTER TABLE room_goals ADD COLUMN set_goal_id INTEGER REFERENCES set_goals (id);
+    CREATE INDEX room_goals_set_goal ON room_goals (set_goal_id) WHERE set_goal_id IS NOT NULL;
+    CREATE TABLE set_goal_child_archive (
+      set_goal_id INTEGER NOT NULL REFERENCES set_goals (id),
+      room_id TEXT NOT NULL,
+      canonical_path TEXT NOT NULL,
+      goal_id INTEGER NOT NULL,
+      brief TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('open', 'done', 'failed', 'withdrawn')),
+      evidence TEXT,
+      created_at TEXT NOT NULL,
+      closed_at TEXT,
+      archived_at TEXT NOT NULL,
+      PRIMARY KEY (set_goal_id, room_id, goal_id)
+    );
+    CREATE INDEX set_goal_child_archive_goal ON set_goal_child_archive (set_goal_id);
+    CREATE TRIGGER archive_linked_room_goals_before_room_delete
+    BEFORE DELETE ON path_rooms
+    BEGIN
+      INSERT OR REPLACE INTO set_goal_child_archive (
+        set_goal_id, room_id, canonical_path, goal_id, brief, status, evidence, created_at, closed_at, archived_at
+      )
+      SELECT
+        rg.set_goal_id,
+        rg.room_id,
+        OLD.canonical_path,
+        rg.id,
+        rg.brief,
+        rg.status,
+        rg.evidence,
+        rg.created_at,
+        rg.closed_at,
+        strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      FROM room_goals rg
+      WHERE rg.room_id = OLD.room_id AND rg.set_goal_id IS NOT NULL;
+    END;`
   }
 ];
 

@@ -100,6 +100,10 @@ function consumeLongOption(
     options.set("set", token.slice("--set=".length));
     return index;
   }
+  if (token.startsWith("--set-goal=")) {
+    options.set("set-goal", token.slice("--set-goal=".length));
+    return index;
+  }
   const key = token.slice(2);
   if (key === "save" && commandName === "up") {
     const next = argv[index + 1];

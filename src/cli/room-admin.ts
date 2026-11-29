@@ -9,7 +9,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOM_DECLARATION_FILE, insideNestedRepository, isWithinOrSame, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import { HUMAN_CHAT_SESSION_KIND } from "../types.js";
-import type { LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary } from "../types.js";
+import type { LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary, SetGoalWithRollup } from "../types.js";
+import { isSetGoalId } from "../room-sets.js";
+import { setGoalRollupLabel } from "./set-status.js";
 import { describeLossCause, describeLossCauseShort, isDormant } from "../lost-member.js";
 import { formatRelativeTime, printResult } from "./output.js";
 import { getStringOption, hasOption, parseOptionalInteger, type ParsedCommand } from "./parser.js";
@@ -127,13 +129,17 @@ export async function handleKeeperCommand(
 }
 
 export const GOAL_USAGE = [
-  "tt goal add <brief> --done-when CRITERION [--in ROOM] [--stdin]",
-  "tt goal list [--all] [--in ROOM] | goal show <id> [--in ROOM]",
-  "tt goal close <id> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]"
+  "tt goal add <brief> --done-when CRITERION [--in ROOM] [--set-goal SG<N>] [--stdin]",
+  "tt goal add <brief> --done-when CRITERION --set <set> [--stdin]",
+  "tt goal list [--all] [--in ROOM | --set <set>]",
+  "tt goal show <G<N> | SG<N>> [--in ROOM]",
+  "tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]",
+  "tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]"
 ].join("\n");
 
 function formatGoal(goal: RoomGoal, detail: boolean): string {
-  const summary = `${goal.goal_id} (${goal.status})  ${sanitizeChatText(detail ? goal.brief : excerpt(goal.brief))}`;
+  const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
+  const summary = `${goal.goal_id}${link} (${goal.status})  ${sanitizeChatText(detail ? goal.brief : excerpt(goal.brief))}`;
   if (!detail) return summary;
   return [summary, `Done when ${sanitizeChatText(goal.completion_criterion)}`,
     `Opened ${goal.created_at} by ${sanitizeChatText(goal.created_by)}`,
@@ -141,35 +147,124 @@ function formatGoal(goal: RoomGoal, detail: boolean): string {
       sanitizeChatText(goal.evidence ?? "")] : [])].join("\n");
 }
 
+function formatSetGoal(goal: SetGoalWithRollup, detail: boolean, surfaceOpenChildren = false): string {
+  const setLabel = `set ${sanitizeChatText(goal.set_name)}${goal.set_removed_at ? ", removed" : ""}`;
+  const summary = `${goal.goal_id} (${setLabel} · ${goal.status} · ${setGoalRollupLabel(goal.rollup)})  ${sanitizeChatText(detail ? goal.brief : excerpt(goal.brief))}`;
+  if (!detail) return summary;
+  const lines = [
+    summary,
+    `Done when ${sanitizeChatText(goal.completion_criterion)}`,
+    `Opened ${goal.created_at} by ${sanitizeChatText(goal.created_by)}`
+  ];
+  if (goal.closed_at) {
+    lines.push(`Closed ${goal.closed_at} by ${sanitizeChatText(goal.closed_by ?? "")}`, sanitizeChatText(goal.evidence ?? ""));
+  }
+  const coverage = goal.set_removed_at === null
+    ? ` (${goal.rollup.rooms_with_goals}/${goal.rollup.rooms_in_set} set rooms with linked goals)`
+    : "";
+  lines.push(`Rollup: ${setGoalRollupLabel(goal.rollup)}${coverage}`);
+  for (const child of goal.rollup.children) {
+    const outside = child.in_set ? "" : ", room no longer in set";
+    lines.push(`  ${sanitizeChatText(child.room_name)} ${child.goal_id} (${child.status}${outside})  ${sanitizeChatText(excerpt(child.brief))}`);
+    if (child.evidence) lines.push(`    evidence: ${sanitizeChatText(excerpt(child.evidence))}`);
+  }
+  if (surfaceOpenChildren) {
+    const openChildren = goal.rollup.children.filter((child) => child.status === "open");
+    if (openChildren.length > 0) {
+      lines.push(
+        `Note: ${openChildren.length} room ${openChildren.length === 1 ? "goal remains" : "goals remain"} open (left untouched): ` +
+        openChildren.map((child) => `${sanitizeChatText(child.room_name)} ${child.goal_id}`).join(", ")
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
 export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
   const [action, ...args] = parsed.positionals;
   if (!action || !["add", "list", "show", "close"].includes(action)) throw new Error(GOAL_USAGE);
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
-  const roomId = briefTarget(runtime, parsed, undefined).room_id;
+  if (hasOption(parsed, "set") && !getStringOption(parsed, "set")) throw new Error("--set needs a saved set name.");
+  if (hasOption(parsed, "set-goal") && !getStringOption(parsed, "set-goal")) throw new Error("--set-goal needs a set goal id like SG1.");
+  const setName = getStringOption(parsed, "set");
+  const setGoalLink = getStringOption(parsed, "set-goal");
+  if (setName && hasOption(parsed, "in")) throw new Error("Use either --set or --in, not both.");
+  if (setGoalLink && action !== "add") throw new Error("--set-goal is only used with goal add.");
+
   if (action === "list") {
     if (args.length) throw new Error(GOAL_USAGE);
+    if (setName) {
+      const goals = runtime.commands.listSetGoals({ set_name: setName, all: hasOption(parsed, "all") });
+      printResult(parsed, { set: setName, goals }, () => goals.length ? goals.map((goal) => formatSetGoal(goal, false)).join("\n") : "No set goals.");
+      return;
+    }
+    const roomId = briefTarget(runtime, parsed, undefined).room_id;
     const goals = runtime.commands.listGoals({ room_id: roomId, all: hasOption(parsed, "all") });
-    printResult(parsed, { room_id: roomId, goals }, () => goals.length ? goals.map(goal => formatGoal(goal, false)).join("\n") : "No goals.");
+    printResult(parsed, { room_id: roomId, goals }, () => goals.length ? goals.map((goal) => formatGoal(goal, false)).join("\n") : "No goals.");
     return;
   }
+
   if (action === "show") {
     if (args.length !== 1) throw new Error(GOAL_USAGE);
+    if (setName) throw new Error("--set is only used with goal add or goal list; SG<N> ids are global.");
+    if (isSetGoalId(args[0])) {
+      if (hasOption(parsed, "in")) throw new Error("Set goals are global; omit --in.");
+      const goal = runtime.commands.getSetGoal({ goal_id: args[0] });
+      printResult(parsed, goal, () => formatSetGoal(goal, true));
+      return;
+    }
+    const roomId = briefTarget(runtime, parsed, undefined).room_id;
     const goal = runtime.commands.getGoal({ room_id: roomId, goal_id: args[0] });
     printResult(parsed, goal, () => formatGoal(goal, true));
     return;
   }
+
   const identity = deriveCliIdentity(parsed);
   if (action === "add") {
     const criterion = getStringOption(parsed, "done-when");
     if (!criterion?.trim()) throw new Error("State the completion criterion with --done-when.");
-    const goal = runtime.commands.addGoal(identity, { room_id: roomId, brief: await readRoomText(parsed, args), completion_criterion: criterion });
+    if (setName) {
+      if (setGoalLink) throw new Error("A set goal cannot use --set-goal; link room goals instead.");
+      const goal = runtime.commands.addSetGoal(identity, {
+        set_name: setName,
+        brief: await readRoomText(parsed, args),
+        completion_criterion: criterion
+      });
+      printResult(parsed, goal, () => formatSetGoal(goal, true));
+      return;
+    }
+    const roomId = briefTarget(runtime, parsed, undefined).room_id;
+    const goal = runtime.commands.addGoal(identity, {
+      room_id: roomId,
+      brief: await readRoomText(parsed, args),
+      completion_criterion: criterion,
+      ...(setGoalLink ? { set_goal_id: setGoalLink } : {})
+    });
     printResult(parsed, goal, () => formatGoal(goal, true));
     return;
   }
+
   const [goalId, status, ...rest] = args;
   if (!goalId || (status !== "done" && status !== "failed" && status !== "withdrawn")) throw new Error(GOAL_USAGE);
-  const goal = runtime.commands.closeGoal(identity, { room_id: roomId, goal_id: goalId, status,
-    evidence: await readRoomText(parsed, rest) });
+  if (setName) throw new Error("--set is only used with goal add or goal list; SG<N> ids are global.");
+  if (isSetGoalId(goalId)) {
+    if (hasOption(parsed, "in")) throw new Error("Set goals are global; omit --in.");
+    const goal = runtime.commands.closeSetGoal(identity, {
+      goal_id: goalId,
+      status,
+      evidence: await readRoomText(parsed, rest),
+      force: hasOption(parsed, "force")
+    });
+    printResult(parsed, goal, () => formatSetGoal(goal, true, true));
+    return;
+  }
+  const roomId = briefTarget(runtime, parsed, undefined).room_id;
+  const goal = runtime.commands.closeGoal(identity, {
+    room_id: roomId,
+    goal_id: goalId,
+    status,
+    evidence: await readRoomText(parsed, rest)
+  });
   printResult(parsed, goal, () => formatGoal(goal, true));
 }
 
@@ -616,7 +711,7 @@ function formatBrief(brief: {
   if (brief.move) lines.push(`${brief.move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(brief.move.destination)}`);
   if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);
   if (brief.goals.length) lines.push("", "Open goals", ...brief.goals.map(goal =>
-    `  ${goal.goal_id} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));
+    `  ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · opened ${formatRelativeTime(goal.created_at)} · ${sanitizeChatText(excerpt(goal.brief))}`));
   if (brief.more_goals) lines.push(`  More goals in tt goal list --in ${brief.room_id}`);
   if (brief.blockers.length) lines.push("", "Open blockers",
     ...brief.blockers.map(blocker => `  ${blocker.blocker_id}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${sanitizeChatText(blocker.author_agent_id)})  ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
@@ -638,8 +733,9 @@ function formatBrief(brief: {
       const actor = event.keeper_alias ? `keeper ${sanitizeChatText(event.keeper_alias)}` : `${kind}${event.from_agent_id ?? "unknown"}`;
       lines.push(`  #${event.event_seq} ${formatRelativeTime(event.created_at)} ${actor} → ${to}${event.request_id ? ` (request ${event.request_id})` : ""}${event.resolves ? ` (resolves ${event.resolves})` : ""}`);
       const goal = event.goal;
-      const goalText = goal?.status === "open" ? `${goal.goal_id} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
-        goal ? `${goal.goal_id} · ${goal.status} · ${goal.evidence}` : undefined;
+      const goalRef = goal ? `${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""}` : "";
+      const goalText = goal?.status === "open" ? `${goalRef} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
+        goal ? `${goalRef} · ${goal.status} · ${goal.evidence}` : undefined;
       const blocker = event.blocker;
       const blockerText = blocker ? `${blocker.blocker_id} · ${blocker.status} · ${blocker.status === "open" ? blocker.body : blocker.reason}` : undefined;
       const eventText = goalText ?? blockerText;

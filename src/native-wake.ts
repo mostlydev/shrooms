@@ -186,8 +186,9 @@ export function formatNativeEventText(input: {
     }
     if (event.goal) {
       const goal = event.goal;
-      lines.push(...quote(goal.status === "open" ? `${goal.goal_id} · opened\n${goal.brief}\nDone when ${goal.completion_criterion}`
-        : `${goal.goal_id} · ${goal.status}\n${goal.evidence}`));
+      const goalTarget = `${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""}`;
+      lines.push(...quote(goal.status === "open" ? `${goalTarget} · opened\n${goal.brief}\nDone when ${goal.completion_criterion}`
+        : `${goalTarget} · ${goal.status}\n${goal.evidence}`));
     }
     if (event.handoff) {
       lines.push(...quote(`status: ${event.handoff.status}`), ...quote(`next: ${event.handoff.next_action}`));
