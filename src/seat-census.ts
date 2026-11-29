@@ -68,10 +68,11 @@ export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string
 
 /**
  * True when a server worker holds its harness seat: running (even held),
- * paused, or stopped with a generation that has not ended yet.
+ * paused, stopped with a generation that has not ended yet, or stopped for a
+ * move into a pane that has not finished (`rooms up --panes`).
  */
 export function isActiveServerWorker(worker: ServerWorkerStatus): boolean {
-  if (worker.desired === "running" || worker.desired === "paused") return true;
+  if (worker.desired === "running" || worker.desired === "paused" || worker.pane_handoff) return true;
   return Boolean(worker.generation && worker.generation.ended_at === null);
 }
 
@@ -115,6 +116,10 @@ function workerSeatState(worker: ServerWorkerStatus): { state: string; next?: st
     return { state: `held: ${worker.hold_reason}`, next: holdRemedy(worker.worker_id, worker.hold_reason) };
   }
   if (worker.desired === "paused") return { state: "paused", next: `tt server resume ${worker.worker_id}` };
+  if (worker.pane_handoff) {
+    return { state: worker.pane_handoff.state === "pane_opened" ? `moved to pane ${worker.pane_handoff.pane_id ?? "unknown"}, not joined yet`
+      : "moving to a pane", next: "rooms up --panes finishes or reports the move" };
+  }
   if (worker.desired === "stopped") return { state: "stopping", next: "wait for it to exit, then try again" };
   return { state: worker.generation?.state ?? "starting" };
 }

@@ -599,7 +599,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn", "worker_held"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn", "worker_held", "pane_handoff"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };

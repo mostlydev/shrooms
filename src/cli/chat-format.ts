@@ -404,6 +404,8 @@ function describeSystemEvent(
       return `${sanitizeChatText(event.payload?.body ?? "Room moved")} · /rooms`;
     case "worker_held":
       return `${sanitizeChatText(event.payload?.body ?? "A server worker is held")} · /who`;
+    case "pane_handoff":
+      return `${sanitizeChatText(event.payload?.body ?? "A headless worker moved to a pane")} · /who`;
     case "session_superseded":
       return context.show_turn_events
         ? `${name(event.to_agent_id ?? event.from_agent_id)} restarted its session`

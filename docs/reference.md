@@ -64,9 +64,10 @@ tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
 tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
+tt up --panes [DIR | --path DIR] [--in ROOM] [--new-tab|--new-workspace] [--timeout D] [--print] [--json] # reopen this room's headless sessions in panes (alias: --pane)
 tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json] # save a room set and start its rooms headlessly
 tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json] # start every room in a saved set headlessly
-tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
+tt invite <harness> [--in ROOM] [--headless|--pane|--panes] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
 tt invite <harness> (--in SET | --set SET) [--model M] [--restricted] [--print] [--json] # invite one harness headlessly across a saved set
 tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
@@ -304,6 +305,40 @@ frees the seat. `--print` reports the same skips. A worker is counted for the de
 that contains its folder, so a room nested inside another keeps its own seats. When the worker
 roster cannot be read, or its state still has to be migrated, nothing new is started: the launch or
 invite says so and points at `tt server status` or `tt server migrate`.
+
+#### Move a headless room into panes (`tt up --panes`)
+
+`tt up --panes` (or `--pane`) stops each headless worker of the room and reopens that same
+conversation in a Herdr or tmux pane. Run it from a pane; it asks no questions. `--print` lists
+every stop, pre-trust step and pane command and changes nothing. `--panes` and `--headless` are
+mutually exclusive, and saved sets are refused: run it in each room with `--path DIR`.
+
+- It takes the room's launch lock first. A harness that already has a live pane member is skipped
+  and its worker keeps running.
+- Before anything stops, the pane host and every pane launch are checked. If a check fails,
+  nothing is stopped.
+- Only workers of this room move, and only with the session their latest generation recorded.
+- Each step is recorded in the server's audit log before it happens. While a move is in flight,
+  it holds the harness seat, so `tt up`, `tt up --headless` and `tt invite` start nothing for it.
+  Running `tt up --panes` again finishes or reports an interrupted move; it never resumes a
+  session twice or opens a second pane.
+- The worker is stopped with reason `pane_handoff`. That is not a room departure, so
+  `tt server resume <worker>` later continues the same conversation.
+- No pane opens until the worker's exact process is gone. If it has not exited within
+  `--timeout` (default 45s), that harness is left stopped with no pane, and the line names
+  `tt server resume <worker>` or a rerun.
+- Claude (`claude --resume <id>`), Codex (`codex resume --no-daemon <id>`) and OpenCode 2.4+
+  (`opencode --standalone --session <id>`) resume the same session. Grok and Antigravity open a
+  fresh session, and the output says `fresh` and why: the id their headless worker records is not
+  proven to be the one `grok --resume` or `agy --conversation` accepts. A worker with no session
+  yet also opens fresh.
+- If the pane definitely did not open (no pane was created, or it is gone without having run the
+  agent), the same worker runs headless again. If a pane might hold the session, the worker stays
+  stopped and the line names the pane to check.
+- A resumed pane whose agent has not rejoined is reported with the same join-window line as
+  `rooms move`. `tt chat` shows one line per agent for the move, and `/who` shows a worker that
+  is moving as `moving to a pane`.
+- Each harness's folder trust is marked for the worker's folder just before its pane opens, as pane `rooms up` does; `--print` shows what would be marked and writes nothing. A folder you marked untrusted stays untrusted.
 
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
 the side column. `--print` previews the selected agents and where that choice came from;
