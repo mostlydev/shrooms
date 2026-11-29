@@ -21,6 +21,18 @@ function main() {
   }
   assertVersion(version);
 
+  const releasePath = path.join(RELEASES_DIR, `${version}.md`);
+  if (options.githubRepository !== undefined) {
+    const repository = options.githubRepository;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || options.date !== undefined) {
+      throw new Error("Use --version VERSION --github-repository OWNER/REPO to render published notes.");
+    }
+    const prefix = `https://github.com/${repository}/blob/v${version}/`;
+    process.stdout.write(rewriteMarkdownLinks(readText(releasePath), destination =>
+      githubReleaseDestination(destination, releasePath, prefix)));
+    return;
+  }
+
   const date = options.date ?? new Date().toISOString().slice(0, 10);
   const changelog = readText(CHANGELOG_PATH);
   const { nextChangelog, releaseBody } = prepareChangelog({
@@ -29,12 +41,11 @@ function main() {
     date
   });
 
-  const releasePath = path.join(RELEASES_DIR, `${version}.md`);
   if (fs.existsSync(releasePath)) {
     throw new Error(`${releasePath} already exists.`);
   }
 
-  const releaseNotes = renderReleaseNotes(version, date, rebaseReleaseLinks(releaseBody));
+  const releaseNotes = renderReleaseNotes(version, date, rewriteMarkdownLinks(releaseBody, rebaseDestination));
   fs.mkdirSync(RELEASES_DIR, { recursive: true });
   writeText(CHANGELOG_PATH, nextChangelog);
   writeText(releasePath, releaseNotes);
@@ -47,7 +58,8 @@ function parseArgs(args) {
   const options = {
     fromPackage: false,
     version: undefined,
-    date: undefined
+    date: undefined,
+    githubRepository: undefined
   };
 
   for (let index = 0; index < args.length; index += 1) {
@@ -62,6 +74,10 @@ function parseArgs(args) {
     }
     if (arg === "--date") {
       options.date = requireValue(args, (index += 1), "--date");
+      continue;
+    }
+    if (arg === "--github-repository") {
+      options.githubRepository = requireValue(args, (index += 1), "--github-repository");
       continue;
     }
     throw new Error(`Unknown option: ${arg}`);
@@ -218,12 +234,10 @@ function renderReleaseBody(changelogBody) {
     .join("\n");
 }
 
-// Destinations in CHANGELOG.md are relative to the repository root. Preserve
-// their targets when copying prose two directories down into docs/releases.
 // Only fenced blocks count as code: CHANGELOG entries are nested lists, where
 // four-space indentation continues an item rather than starting code.
 // Inline code spans in changelog prose must stay on one line.
-function rebaseReleaseLinks(body) {
+function rewriteMarkdownLinks(body, rewriteDestination) {
   let fence = null;
   return body.split("\n").map((line) => {
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
@@ -240,10 +254,10 @@ function rebaseReleaseLinks(body) {
     // destination may itself legitimately contain backticks.
     const definition = /^( {0,3}\[[^\]]+\]:\s*)(<[^>]*>|\S+)(.*)$/.exec(line);
     if (definition) {
-      return definition[1] + rebaseDestination(definition[2]) + definition[3];
+      return definition[1] + rewriteDestination(definition[2]) + definition[3];
     }
     return line.replace(/(`+)[\s\S]*?\1(?!`)|\]\(\s*(<[^>]*>|(?:\\.|[^\s()\\]|\((?:\\.|[^()\\])*\))+)/g,
-      (match, code, destination) => code ? match : match.slice(0, match.length - destination.length) + rebaseDestination(destination));
+      (match, code, destination) => code ? match : match.slice(0, match.length - destination.length) + rewriteDestination(destination));
   }).join("\n");
 }
 
@@ -263,6 +277,21 @@ function rebaseDestination(destination) {
   const relative = path.posix.relative("docs/releases", pathname);
   const rebased = (pathname.endsWith("/") ? `${relative}/` : relative) + suffix;
   return angle ? `<${rebased}>` : rebased;
+}
+
+function githubReleaseDestination(destination, releasePath, prefix) {
+  const angle = destination.startsWith("<");
+  const target = angle ? destination.slice(1, -1) : destination;
+  if (!target || /^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(target)) return destination;
+  const suffixIndex = target.search(/[?#]/);
+  const pathname = suffixIndex === -1 ? target : target.slice(0, suffixIndex);
+  const suffix = suffixIndex === -1 ? "" : target.slice(suffixIndex);
+  const repoPath = pathname
+    ? path.posix.resolve("/", path.posix.dirname(releasePath), pathname).slice(1)
+    : releasePath;
+  const url = prefix + repoPath.replaceAll(" ", "%20") +
+    (pathname.endsWith("/") && repoPath ? "/" : "") + suffix;
+  return angle ? `<${url}>` : url;
 }
 
 function readText(filePath) {

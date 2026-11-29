@@ -64,6 +64,41 @@ describe("prepare-release script", () => {
     for (const line of body.split("\n")) expect(changelog).toContain(line);
   });
 
+  test("renders tagged GitHub links without changing the committed notes", () => {
+    const tempRoot = createTempRoot();
+    const notesPath = path.join(tempRoot, "docs/releases/0.43.1.md");
+    fs.mkdirSync(path.dirname(notesPath), { recursive: true });
+    const notes = [
+      "[guide](../guide.md)",
+      '[commands](<../guide with spaces.md#commands> "Guide")',
+      "[web](https://example.com/docs) and [cdn](//example.com/docs)",
+      "`[example](../guide.md)`",
+      "[commands-ref]: ../guide.md#commands",
+      "```md",
+      "[example](../guide.md)",
+      "```",
+      ""
+    ].join("\n");
+    fs.writeFileSync(notesPath, notes);
+
+    const output = execFileSync(process.execPath, [scriptPath, "--version", "0.43.1",
+      "--github-repository", "example/shrooms"], { cwd: tempRoot, encoding: "utf8" });
+    const prefix = "https://github.com/example/shrooms/blob/v0.43.1/docs/";
+    expect(output).toBe([
+      `[guide](${prefix}guide.md)`,
+      `[commands](<${prefix}guide%20with%20spaces.md#commands> "Guide")`,
+      "[web](https://example.com/docs) and [cdn](//example.com/docs)",
+      "`[example](../guide.md)`",
+      `[commands-ref]: ${prefix}guide.md#commands`,
+      "```md",
+      "[example](../guide.md)",
+      "```",
+      ""
+    ].join("\n"));
+    expect(fs.readFileSync(notesPath, "utf8")).toBe(notes);
+    expect(fs.existsSync(path.join(tempRoot, "CHANGELOG.md"))).toBe(false);
+  });
+
   test("rejects a missing local link before modifying either output", () => {
     const tempRoot = createTempRoot();
     const changelog = "# Changelog\n\n## Unreleased\n\n- Parent\n    - See [missing](docs/missing.md).\n";
