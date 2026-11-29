@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -315,6 +315,9 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     service.closeGoal({ room_id: roomA1, agent_id: OPERATOR, goal_id: "G1", status: "done", evidence: "done" });
     service.closeGoal({ room_id: roomA2, agent_id: OPERATOR, goal_id: "G1", status: "done", evidence: "done" });
     service.closeSetGoal({ goal_id: sgAlpha.goal_id, agent_id: OPERATOR, status: "done", evidence: "alpha shipped" });
+
+    // Deliver/ack the set keeper's goal-closed notices so undelivered keeper work does not pin roomA1/roomA2.
+    service.db.prepare("UPDATE keeper_deliveries SET status = 'queued', acknowledged_at = '2026-03-01T12:00:00.000Z'").run();
 
     // Deleting roomA1 archives its linked goal into set_goal_child_archive.
     expect(service.leaveRoom({ room_id: roomA1, agent_id: "claude:a1" }).status).toBe("room_deleted");
