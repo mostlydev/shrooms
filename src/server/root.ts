@@ -42,6 +42,8 @@ export type ServerStateKind =
   | "rename_required";
 
 export class ServerStateError extends Error {}
+/** The resolved root cannot hold a UNIX socket; nothing was read or written under it. */
+export class ServerPathTooLongError extends ServerStateError {}
 
 /** A path's canonical form, even if it doesn't exist yet: its nearest existing ancestor, resolved, plus the rest. */
 export function canonicalPath(target: string): string {
@@ -78,7 +80,7 @@ export function serverRootFor(dataDir: string, env: NodeJS.ProcessEnv = process.
   const id = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
   const dir = path.join(canonicalPath(serverStateBase(env)), id);
   if (Buffer.byteLength(path.join(dir, "control.sock")) > SOCKET_PATH_MAX) {
-    throw new ServerStateError(`The server state path ${dir} is too long for its sockets. ` +
+    throw new ServerPathTooLongError(`The server state path ${dir} is too long for its sockets. ` +
       "Set TT_SERVER_STATE_DIR to a shorter absolute directory.");
   }
   return { dir, id, dataDir: canonical };
@@ -92,6 +94,16 @@ export function legacyPaths(dataDir: string) {
     lock: path.join(dataDir, "supervisor", "owner.lock"),
     marker: path.join(dataDir, OWNER_MARKER)
   };
+}
+
+/**
+ * Whether a data directory records any worker service, current or earlier. Every
+ * owner marker and the older layout live in the data directory, so this needs no root.
+ */
+export function hasServerEvidence(dataDir: string): boolean {
+  const canonical = canonicalPath(dataDir);
+  return fs.existsSync(path.join(canonical, OWNER_MARKER)) ||
+    fs.existsSync(path.join(canonical, PREVIOUS_OWNER_MARKER)) || hasLegacyState(canonical);
 }
 
 function hasLegacyState(dataDir: string): boolean {
