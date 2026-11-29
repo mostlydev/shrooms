@@ -7,7 +7,8 @@ import { acquireLaunchLock, readLaunchRecord, type LaunchRecord } from "../launc
 import { openPaneSession } from "../pane-backend.js";
 import { chatTerminalCapable, handleChatCommand } from "./chat.js";
 import { resolveContextPath } from "../path-resolution.js";
-import { findOccupiedSeat, readSeatWorkers, type SeatOccupant } from "../seat-census.js";
+import { findOccupiedSeat, readSeatRoster, roomResolver, type RoomResolver, type SeatOccupant } from "../seat-census.js";
+import type { ServerWorkerStatus } from "../server/snapshot.js";
 import {
   DEFAULT_JOIN_TIMEOUT_MS,
   executeWorkspaceLaunch,
@@ -210,8 +211,12 @@ export async function handleUpCommand(
     } catch { recordWarning = "The previous launch record could not be read. Planning from live room membership."; }
     const planFor = (roomId: string | null) => {
       membersRoomId = roomId;
+      // Read under the lock for a launch; a roster that cannot be read starts nothing.
+      const roster = readSeatRoster(dataDir, env);
+      const resolveRoom = roomResolver((cwd) => runtime.commands.peekRoomForPath({ context_path: cwd }));
       const plan = planWorkspaceLaunch({
-        occupied_seats: workerSeats(agents, roomKey, readSeatWorkers(dataDir, env)),
+        occupied_seats: roster.kind === "known" ? workerSeats(agents, roomKey, roster.workers, resolveRoom) : {},
+        preflight_checks: roster.kind === "known" ? [] : [{ name: "headless workers", status: "failed", detail: roster.detail, remedy: roster.remedy }],
         agents,
         context_path: contextPath,
         topology,
@@ -338,11 +343,11 @@ function parseTopology(parsed: ParsedCommand): LaunchTopology {
 }
 
 // Live members are matched by the planner itself; this adds headless workers.
-function workerSeats(agents: readonly LaunchAgent[], roomPath: string,
-  workers: ReturnType<typeof readSeatWorkers>): Partial<Record<LaunchAgent, SeatOccupant>> {
+function workerSeats(agents: readonly LaunchAgent[], roomPath: string, workers: readonly ServerWorkerStatus[],
+  resolveRoom: RoomResolver): Partial<Record<LaunchAgent, SeatOccupant>> {
   const seats: Partial<Record<LaunchAgent, SeatOccupant>> = {};
   for (const harness of agents) {
-    const occupied = findOccupiedSeat({ harness, roomCanonicalPath: roomPath, members: [], workers });
+    const occupied = findOccupiedSeat({ harness, roomCanonicalPath: roomPath, members: [], workers, resolveRoom });
     if (occupied) seats[harness] = occupied;
   }
   return seats;

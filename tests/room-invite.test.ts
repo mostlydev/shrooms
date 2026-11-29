@@ -12,6 +12,7 @@ import { deriveHarnessCliIdentity, deriveHumanCliIdentity } from "../src/identit
 import { parseCommand } from "../src/cli/parser.js";
 import { runChatSession } from "../src/cli/chat.js";
 import { handleInviteCommand, renderHeadlessInvite, type InviteCommandOptions } from "../src/cli/room-invite.js";
+import { handleUpCommand } from "../src/cli/up.js";
 import { handleRoomCommand, briefTarget } from "../src/cli/room-admin.js";
 import { formatChatEvent } from "../src/cli/chat-format.js";
 import { formatEventLine } from "../src/cli/event-stream.js";
@@ -581,6 +582,92 @@ describe("tt invite against held and paused workers", () => {
     }
     expect(t.openServerStore().worker("shrooms-codex")).toBeNull();
   }, 15_000);
+});
+
+describe("seat census in a nested room", () => {
+  // A Git repo whose room is the root, with an older room nested inside it.
+  const nestedSetup = () => {
+    const t = createTestEnv({ withHerdr: true });
+    execFileSync("git", ["init", "-q", t.repo]);
+    const nested = path.join(t.repo, "nested");
+    fs.mkdirSync(path.join(nested, "pkg"), { recursive: true });
+    const nestedRoom = t.service.joinPath({ agent_id: "human:fixture", context_path: nested, force_new: true });
+    expect(nestedRoom.canonical_path).toBe(nested);
+    const herdr = new FakeHerdr();
+    const capture = async (run: () => Promise<void>) => {
+      const output: string[] = [];
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output.push(String(chunk)); return true; });
+      const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try { await run(); } finally { stdout.mockRestore(); stderr.mockRestore(); }
+      return JSON.parse(output.join(""));
+    };
+    const up = (dir: string, extra: string[]) => capture(() => handleUpCommand(t.runtime,
+      parseCommand(["up", "--path", dir, "--agents", "codex", "--timeout", "0s", "--json", ...extra]),
+      { env: t.env, homeDir: t.home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
+        stdinIsTTY: false, stdoutIsTTY: false, sleep: async () => {}, startLocalChat: async () => {} }));
+    const headless = (dir: string) => capture(() => handleUpCommand(t.runtime,
+      parseCommand(["up", "--headless", "--path", dir, "--agents", "codex", "--print", "--json"]),
+      { env: t.env, homeDir: t.home, headless: { platform: "linux", liveness: () => "gone" } }));
+    const invite = (roomId: string) => capture(() => {
+      const parsed = parseCommand(["invite", "codex", "--headless", "--print", "--in", roomId, "--json"]);
+      return handleInviteCommand(t.runtime, parsed, () => briefTarget(t.runtime, parsed, undefined), t.inviteOptions);
+    });
+    const splits = () => herdr.calls.filter((call) => call[1] === "split").length;
+    return { ...t, nested, nestedRoomId: nestedRoom.room_id, up, headless, invite, splits };
+  };
+  const addCodex = (store: ServerStore, cwd: string) => store.addWorker({ worker_id: "nested-codex", harness: "codex", cwd, env: [],
+    permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" } }, "human:test", new Date().toISOString());
+
+  test("a worker in a nested room holds that room's seat, not the parent's", async () => {
+    const t = nestedSetup();
+    const store = t.openServerStore();
+    const pkg = path.join(t.nested, "pkg");
+    addCodex(store, pkg);
+    const detail = `codex already has a headless worker nested-codex (starting) for this room (${pkg}).`;
+
+    const preview = await t.up(t.nested, ["--print"]);
+    expect(preview.agents[0]).toMatchObject({ agent: "codex", action: "skip", reason: detail });
+    const launch = await t.up(t.nested, []);
+    expect(launch.agents[0]).toMatchObject({ agent: "codex", state: "skipped", detail });
+    expect(t.splits()).toBe(0);
+    expect((await t.headless(t.nested)).skipped).toEqual([detail]);
+    await expect(t.invite(t.nestedRoomId)).rejects.toThrow(detail);
+
+    // The parent room is a different room: its codex seat is free.
+    expect((await t.up(t.repo, ["--print"])).agents[0]).toMatchObject({ agent: "codex", action: "launch" });
+    expect((await t.headless(t.repo)).workers).toMatchObject([{ agent: "codex", action: "add" }]);
+    expect(await t.invite(t.room.room_id)).toMatchObject({ status: "preview", worker_action: "add" });
+    await t.up(t.repo, []);
+    expect(t.splits()).toBe(1);
+  });
+
+  test("a held worker whose folder is gone still holds its nested room's seat", async () => {
+    const t = nestedSetup();
+    const store = t.openServerStore();
+    const gone = path.join(t.nested, "gone");
+    addCodex(store, gone);
+    store.db.prepare("UPDATE workers SET hold_reason = 'folder_missing' WHERE worker_id = 'nested-codex'").run();
+    expect((await t.up(t.nested, ["--print"])).agents[0]).toMatchObject({ action: "skip",
+      reason: `codex already has a headless worker nested-codex (held: folder_missing) for this room (${gone}). Next: restore the folder; the server starts it again.` });
+    expect((await t.up(t.repo, ["--print"])).agents[0]).toMatchObject({ action: "launch" });
+  });
+});
+
+describe("tt invite with an unreadable worker roster", () => {
+  test.each(["headless", "pane"] as const)("refuses a %s invite and starts nothing", async (mode) => {
+    const t = createTestEnv({ withHerdr: mode === "pane" });
+    const herdr = new FakeHerdr();
+    const store = t.openServerStore();
+    store.addWorker({ worker_id: "broken-claude", harness: "claude", cwd: t.other, env: [],
+      permissions: { harness: "claude", mode: "default" } }, "human:test", new Date().toISOString());
+    store.db.prepare("UPDATE workers SET spec_json = '{' WHERE worker_id = 'broken-claude'").run();
+    const message = "Cannot tell which headless workers hold seats here. Server database is unreadable; see tt server status. Nothing was started.";
+    for (const extra of [["--print"], []]) {
+      await expect(t.runInvite(["codex", `--${mode}`, ...extra], { runner: herdr.runner })).rejects.toThrow(message);
+    }
+    expect(herdr.calls.filter((call) => call[1] === "split")).toHaveLength(0);
+    expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(0);
+  });
 });
 
 describe("compiled CLI routing for tt invite and tt room invite", () => {

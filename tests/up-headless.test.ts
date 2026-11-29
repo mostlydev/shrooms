@@ -492,6 +492,19 @@ describe("tt up --headless", () => {
     expect(result.skipped).toEqual(["codex is already live in this room as codex:pane-2."]);
   });
 
+  test("an unreadable worker roster refuses the preview and the launch alike", async () => {
+    const t = setup();
+    const store = t.store();
+    store.addWorker({ worker_id: "broken-claude", harness: "claude", cwd: t.other, env: [],
+      permissions: { harness: "claude", mode: "default" } }, "human:test", new Date().toISOString());
+    store.db.prepare("UPDATE workers SET spec_json = '{' WHERE worker_id = 'broken-claude'").run();
+    const message = "Cannot tell which headless workers hold seats here. Server database is unreadable; see tt server status. Nothing was added.";
+    await expect(t.up(["--agents", "codex", "--print"])).rejects.toThrow(message);
+    await expect(t.up(["--agents", "codex"])).rejects.toThrow(message);
+    expect(t.spec("shrooms-codex")).toBeNull();
+    expect(t.installs).toHaveLength(0);
+  });
+
   test("worker-name prefixes are lowercase and worker-id safe", () => {
     expect(headlessPrefix("Talking Stick")).toBe("talking-stick");
     expect(headlessPrefix("__api")).toBe("api");

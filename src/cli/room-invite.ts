@@ -6,7 +6,15 @@ import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
 import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
-import { findOccupiedSeat, realDirectoryPath, seatHarnessLabel, workerBelongsToRoom } from "../seat-census.js";
+import {
+  findOccupiedSeat,
+  realDirectoryPath,
+  roomResolver,
+  seatHarnessLabel,
+  seatRoster,
+  workerBelongsToRoom,
+  type RoomResolver
+} from "../seat-census.js";
 import { resolveDataDir } from "../config.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
@@ -17,6 +25,7 @@ import { serverPaths } from "../server/run.js";
 import {
   readServerSnapshot,
   readServerWorkers,
+  type ServerSnapshot,
   type ServerWorkerStatus
 } from "../server/snapshot.js";
 import { ServerStore } from "../server/state.js";
@@ -221,12 +230,12 @@ export async function handleInviteCommand(
   const dataDir = resolveDataDir({ env });
   const members = readMembers();
   const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
-  const existingWorkers = snapshot.kind === "ready" ? snapshot.workers : [];
   const occupied = findOccupiedSeat({
     harness,
     roomCanonicalPath: room.canonical_path,
     members,
-    workers: existingWorkers
+    workers: knownSeatWorkers(snapshot),
+    resolveRoom: inviteRoomResolver(runtime)
   });
   if (occupied) {
     throw new Error(occupied.detail);
@@ -245,6 +254,17 @@ export async function handleInviteCommand(
     ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
   const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
   printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
+}
+
+/** Workers the census counts; a roster that cannot be read refuses the invite. */
+function knownSeatWorkers(snapshot: ServerSnapshot): ServerWorkerStatus[] {
+  const roster = seatRoster(snapshot);
+  if (roster.kind === "unknown") throw new Error(`${roster.detail} Nothing was started.`);
+  return roster.workers;
+}
+
+function inviteRoomResolver(runtime: Runtime): RoomResolver {
+  return roomResolver((dir) => runtime.commands.peekRoomForPath({ context_path: dir }));
 }
 
 async function inviteHeadless(
@@ -290,16 +310,18 @@ async function inviteHeadless(
     throw new Error(`Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`);
   }
 
+  const resolveRoom = inviteRoomResolver(runtime);
   const planWorker = (workers: readonly ServerWorkerStatus[]): { workerId: string; action: "add" | "restart" } => {
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,
       members: runtime.commands.getRoomState({ room_id: room.room_id }).members,
-      workers
+      workers,
+      resolveRoom
     });
     if (occupied) throw new Error(occupied.detail);
     const same = workers.find((worker) =>
-      worker.harness === harness && workerBelongsToRoom(worker.cwd, room.canonical_path)
+      worker.harness === harness && workerBelongsToRoom(worker.cwd, room.canonical_path, resolveRoom)
     );
     // The census above leaves only a stopped worker with no live generation.
     if (same) return { workerId: same.worker_id, action: "restart" };
@@ -316,7 +338,7 @@ async function inviteHeadless(
 
   if (preview) {
     const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
-    const planned = planWorker(snapshot.kind === "ready" ? snapshot.workers : []);
+    const planned = planWorker(knownSeatWorkers(snapshot));
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
     const result: InviteHeadlessResult = {
@@ -528,7 +550,8 @@ async function invitePane(
       harness,
       roomCanonicalPath: room.canonical_path,
       members: readMembers(),
-      workers: snapshot.kind === "ready" ? snapshot.workers : []
+      workers: knownSeatWorkers(snapshot),
+      resolveRoom: inviteRoomResolver(runtime)
     });
     if (occupied) throw new Error(occupied.detail);
 

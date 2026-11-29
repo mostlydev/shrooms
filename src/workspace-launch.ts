@@ -132,6 +132,8 @@ export interface PlanWorkspaceLaunchInput {
   recover_stale_launches?: boolean;
   /** Seats a headless worker already holds in this room; those agents are skipped. */
   occupied_seats?: Partial<Record<LaunchAgent, SeatOccupant>>;
+  /** Caller checks that count toward the plan's status, e.g. an unreadable worker roster. */
+  preflight_checks?: LaunchCheck[];
   /** Skip opening a chat console (used by single-agent invite). */
   skip_chat?: boolean;
   /** Optional per-agent --model overrides for pane launches. */
@@ -198,7 +200,7 @@ export function buildBootstrapPrompt(skillPath: string, canonicalPath: string): 
 export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceLaunchPlan {
   const env = input.env ?? process.env;
   const platform = input.platform ?? process.platform;
-  const checks: LaunchCheck[] = [];
+  const checks: LaunchCheck[] = [...(input.preflight_checks ?? [])];
   const resolved = resolveContextPath(input.context_path);
   const canonicalPath = resolved.canonical_context_path;
 

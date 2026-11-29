@@ -8,7 +8,7 @@ import { DEFAULT_AGENT_PAIR, readLaunchDefaults, resolveAgentChoice } from "../l
 import { acquireLaunchLock } from "../launch-record.js";
 import type { RoomMember } from "../types.js";
 import { resolveContextPath } from "../path-resolution.js";
-import { findOccupiedSeat } from "../seat-census.js";
+import { findOccupiedSeat, roomResolver, seatRoster } from "../seat-census.js";
 import { resolvePrimarySkillTargetPath } from "../skill-install.js";
 import { resolveOpenCodeV2Executable } from "../server/adapters/opencode-gate.js";
 import type { WorkerSpec } from "../server/adapter.js";
@@ -31,7 +31,7 @@ import {
   parseLaunchAgents,
   type LaunchAgent
 } from "../workspace-launch.js";
-import { holdRemedy } from "./chat-server.js";
+import { holdRemedy } from "../server/hold-remedy.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
@@ -273,6 +273,15 @@ export function planService(daemon: ServerDaemonStatus, dataDir: string, root: S
   return { state: "would_install", plist };
 }
 
+/** The worker roster; one that cannot be read refuses the launch as the preview does. */
+function readRoster(store: ServerStore): ServerWorkerStatus[] {
+  try {
+    return readServerWorkers(store.db);
+  } catch {
+    throw new Error("Cannot tell which headless workers hold seats here. Server database is unreadable; see tt server status. Nothing was added.");
+  }
+}
+
 /** One lock per user, since the user agent's label is per user whatever the data directory. */
 function serviceLockDir(homeDir: string | undefined): string {
   return path.join(homeDir ?? os.homedir(), "Library", "Application Support", "talking-stick");
@@ -366,6 +375,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
 
   const readMembers = (roomId: string | undefined) =>
     roomId ? runtime.commands.getRoomState({ room_id: roomId, read_only: true }).members : [];
+  const resolveRoom = roomResolver((dir) => runtime.commands.peekRoomForPath({ context_path: dir }));
   const plan = (existing: readonly ServerWorkerStatus[], members: RoomMember[], notices: string[],
     seatRoomPath = roomPath): HeadlessWorker[] => {
     const conflicts: string[] = [];
@@ -374,7 +384,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       const same = existing.find((worker) => worker.harness === harness && realDirectory(worker.cwd) === cwd);
       // This folder's own worker is reported below, not as another seat.
       const occupied = findOccupiedSeat({ harness, roomCanonicalPath: seatRoomPath, members,
-        workers: existing.filter((worker) => worker !== same) });
+        workers: existing.filter((worker) => worker !== same), resolveRoom });
       if (occupied) {
         notices.push(occupied.detail);
         return [];
@@ -414,7 +424,9 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const snapshotOptions = { env, liveness: options.liveness };
   if (preview) {
     const snapshot = readServerSnapshot(dataDir, snapshotOptions);
-    const workers = plan(snapshot.kind === "ready" ? snapshot.workers : [], readMembers(room?.room_id), skipped);
+    const roster = seatRoster(snapshot);
+    if (roster.kind === "unknown") throw new Error(`${roster.detail} Nothing was added.`);
+    const workers = plan(roster.workers, readMembers(room?.room_id), skipped);
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
     const result = buildResult("preview", workers, service);
@@ -432,14 +444,14 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       const at = new Date().toISOString();
       // One transaction, so a conflict found late adds nothing at all.
       // Validate the current roster before opening or reactivating a room.
-      plan(readServerWorkers(store.db), readMembers(room?.room_id), []);
+      plan(readRoster(store), readMembers(room?.room_id), []);
       const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
         ?? runtime.commands.openRoom({ context_path: cwd });
       targetRoomId = target.room_id;
       if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);
       workers = store.transaction(() => {
-        const planned = plan(readServerWorkers(store.db), members, skipped, target.canonical_path);
+        const planned = plan(readRoster(store), members, skipped, target.canonical_path);
         for (const worker of planned) {
           if (worker.action === "restart") {
             const restarted = store.requestRestart(worker.worker, true, actor, at);

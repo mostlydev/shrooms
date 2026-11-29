@@ -477,6 +477,41 @@ describe("tt up and headless workers share one seat per harness", () => {
     } finally { store.close(); }
   });
 
+  test.each([
+    ["an unreadable worker database", "Server database is unreadable; see tt server status.", "tt server status"],
+    ["server state that needs migrating", "Server state must move first: stop the server, then run tt server migrate.", "tt server migrate"]
+  ] as const)("%s blocks the launch in preview and for real", async (label, problem, remedy) => {
+    const { up, dataDir, launched } = setup();
+    if (label.startsWith("an unreadable")) {
+      const store = openStore(dataDir);
+      try {
+        addWorker(store, "broken-codex", "codex", path.join(dataDir, "elsewhere"));
+        store.db.prepare("UPDATE workers SET spec_json = '{' WHERE worker_id = 'broken-codex'").run();
+      } finally { store.close(); }
+    } else {
+      fs.mkdirSync(path.join(dataDir, "supervisor", "logs"), { recursive: true });
+    }
+    const check = { name: "headless workers", status: "failed",
+      detail: `Cannot tell which headless workers hold seats here. ${problem}`, remedy };
+    const preview = await up(["--agents", "claude", "--print", "--text"], { markers: stateEnv() });
+    expect(preview.output).toContain(`failed    headless workers: ${check.detail} (fix: ${remedy})`);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
+    expect(result.status).toBe("blocked");
+    expect(launched()).toBe(0);
+    expect(process.exitCode).toBe(1);
+    const plan = JSON.parse((await up(["--agents", "claude", "--print", "--json"], { markers: stateEnv() })).output);
+    expect(plan.checks).toContainEqual(check);
+  });
+
+  test("a server that was never set up has no workers and launches normally", async () => {
+    const { up, launched } = setup();
+    const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
+    expect(result).toMatchObject({ status: "launched", agents: [{ agent: "claude", state: "confirmed" }] });
+    expect(launched()).toBe(1);
+  });
+
   test("re-reads the census under the launch lock", async () => {
     const { up, dataDir, repo, launched, runtime } = setup();
     const store = openStore(dataDir);

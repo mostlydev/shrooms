@@ -1,19 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
-import type { ServerDaemonStatus, ServerSnapshot, ServerWorkerStatus } from "../server/snapshot.js";
+import { holdRemedy } from "../server/hold-remedy.js";
+import { snapshotProblem, type ServerDaemonStatus, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
 import type { GenerationState, HoldReason } from "../server/state.js";
 import { formatDuration, type BusyMemberInfo } from "./chat-format.js";
 import type { NavigatorRoom } from "./room-navigator.js";
 
+export { holdRemedy };
+
 // What chat shows of the server's headless workers: where each one works,
 // its state, and the command that unblocks it. Read-only: chat never starts,
 // resumes or restarts a worker.
-
-/** Holds the operator clears with resume, per docs/server.md. */
-const RESUME_HOLDS: ReadonlySet<HoldReason> = new Set(["auth_required", "wrong_auth_mode", "deny_undelivered", "crash_loop", "executable_ready"]);
-/** Holds that need a new conversation. */
-const FRESH_HOLDS: ReadonlySet<HoldReason> = new Set(["resume_failed", "bootstrap_failed"]);
 
 const GENERATION_LABELS: Record<GenerationState, string> = {
   starting: "starting",
@@ -115,13 +113,6 @@ export function unopenedHeadlessRooms(openPaths: ReadonlySet<string>, view: Head
   }));
 }
 
-export function holdRemedy(workerId: string, reason: HoldReason): string {
-  if (reason === "folder_missing") return "restore the folder; the server starts it again";
-  if (RESUME_HOLDS.has(reason)) return `tt server resume ${workerId}`;
-  if (FRESH_HOLDS.has(reason)) return `tt server restart ${workerId} --fresh`;
-  return "tt server status";
-}
-
 export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStatus):
   Pick<HeadlessWorker, "state" | "held" | "blocked" | "remedy"> {
   if (worker.hold_reason) {
@@ -160,12 +151,7 @@ function joinedMember(worker: ServerWorkerStatus, lookups: HeadlessLookups) {
 
 export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: HeadlessLookups): HeadlessView {
   if (snapshot.kind === "none") return EMPTY_HEADLESS_VIEW;
-  if (snapshot.kind === "needs_migration") {
-    return { workers: [], notice: "Server state must move first: stop the server, then run tt server migrate." };
-  }
-  if (snapshot.kind === "unavailable") {
-    return { workers: [], notice: `Server ${snapshot.reason === "state" ? "state" : "database"} is unreadable; see tt server status.` };
-  }
+  if (snapshot.kind !== "ready") return { workers: [], notice: snapshotProblem(snapshot) };
   const workers = snapshot.workers.map((worker): HeadlessWorker => {
     let member: ReturnType<typeof joinedMember> = null;
     try { member = joinedMember(worker, lookups); } catch { /* treated as not joined */ }

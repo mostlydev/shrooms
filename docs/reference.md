@@ -243,7 +243,10 @@ member in the room, or a headless worker for it, is skipped with a line naming t
 the other agents still start. A headless worker keeps its seat while it is desired-running (even
 when held), paused, or stopped with a process that has not exited yet; for a held or paused worker
 the line also gives the command that brings it back. Only a stopped worker whose process has ended
-frees the seat. `--print` reports the same skips.
+frees the seat. `--print` reports the same skips. A worker is counted for the deepest existing room
+that contains its folder, so a room nested inside another keeps its own seats. When the worker
+roster cannot be read, or its state still has to be migrated, nothing new is started: the launch or
+invite says so and points at `tt server status` or `tt server migrate`.
 
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
 the side column. `--print` previews the selected agents and where that choice came from;
