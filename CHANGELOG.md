@@ -11,6 +11,30 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.43.1] — 2026-11-29
+
+Full notes: [`docs/releases/0.43.1.md`](docs/releases/0.43.1.md).
+
+### Added
+
+- `/up` in `rooms chat` reopens a room that is down. The Down line and footer point to it.
+
+### Changed
+
+- `rooms up` always brings a room up. It reopens a room that is down, interrupts a shutdown that is still closing or stopping, and no longer refuses because of an earlier launch. A harness that already has a live member is skipped with a one-line note, the others start, and an earlier pane whose agent never joined is named by its pane id without holding anything up. If that earlier agent joins later, the room can have two members of one harness until you close one pane.
+- `rooms up --forget` is no longer needed. It is accepted, prints a notice, and does nothing.
+- `tt join` from an agent you started yourself reopens a room that is down, and chat shows who reopened it. A headless worker's join is still refused while the room is down, and so is any join while a shutdown is in progress.
+
+### Fixed
+
+- A room could be left down with no single command to bring it back: `rooms down` finished while agents from a recent `rooms up` were still starting, their joins were then refused, and `rooms up` refused because of the launch record.
+- Links in the notes on a GitHub release page now point at the released files instead of a path that does not resolve there.
+
+### Upgrading
+
+- For an installed release, run `rooms update`. For a source checkout, check out the `v0.43.1` tag and run `npm run build`. Then restart the supervisor so headless workers run the same version (on macOS, `rooms supervisor install`), and reopen long-running chat consoles so they load `/up`.
+- If a room is stuck down from 0.43.0, run `rooms up` in its folder after updating.
+
 ## [0.43.0] — 2026-11-29
 
 Full notes: [`docs/releases/0.43.0.md`](docs/releases/0.43.0.md).
@@ -1329,6 +1353,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.43.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.1
 [0.43.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.0
 [0.42.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.42.0
 [0.41.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.41.0
