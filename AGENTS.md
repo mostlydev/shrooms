@@ -20,6 +20,7 @@ This repo uses strict TypeScript with ESM (`"type": "module"` and `moduleResolut
 ## Room Replies
 
 - On a room-wide question, only the agent that last held or released the stick answers. Other agents reply only to add or correct information.
+- Every tag push, deploy build, server restart, and release-verification step has exactly one named owner, set in the approval or plan. Nobody else runs that step, even if it looks stalled or the owner seems slow. If you think the owner is stuck, say so in the room and ask the keeper rather than acting on it yourself.
 
 ## Chat UI Rules
 
