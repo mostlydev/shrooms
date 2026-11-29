@@ -42,6 +42,8 @@ export type ServerStateKind =
   | "rename_required";
 
 export class ServerStateError extends Error {}
+/** The resolved root cannot hold a UNIX socket; nothing was read or written under it. */
+export class ServerPathTooLongError extends ServerStateError {}
 
 /** A path's canonical form, even if it doesn't exist yet: its nearest existing ancestor, resolved, plus the rest. */
 export function canonicalPath(target: string): string {
@@ -78,7 +80,7 @@ export function serverRootFor(dataDir: string, env: NodeJS.ProcessEnv = process.
   const id = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
   const dir = path.join(canonicalPath(serverStateBase(env)), id);
   if (Buffer.byteLength(path.join(dir, "control.sock")) > SOCKET_PATH_MAX) {
-    throw new ServerStateError(`The server state path ${dir} is too long for its sockets. ` +
+    throw new ServerPathTooLongError(`The server state path ${dir} is too long for its sockets. ` +
       "Set TT_SERVER_STATE_DIR to a shorter absolute directory.");
   }
   return { dir, id, dataDir: canonical };
@@ -92,6 +94,16 @@ export function legacyPaths(dataDir: string) {
     lock: path.join(dataDir, "supervisor", "owner.lock"),
     marker: path.join(dataDir, OWNER_MARKER)
   };
+}
+
+/**
+ * Whether a data directory records any worker service, current or earlier. Every
+ * owner marker and the older layout live in the data directory, so this needs no root.
+ */
+export function hasServerEvidence(dataDir: string): boolean {
+  const canonical = canonicalPath(dataDir);
+  return fs.existsSync(path.join(canonical, OWNER_MARKER)) ||
+    fs.existsSync(path.join(canonical, PREVIOUS_OWNER_MARKER)) || hasLegacyState(canonical);
 }
 
 function hasLegacyState(dataDir: string): boolean {
@@ -187,6 +199,21 @@ export function inspectServerState(dataDir: string, env: NodeJS.ProcessEnv = pro
       "nothing will be created over or delete it. Move it aside by hand.");
   }
   return { root, kind: legacy ? "legacy" : "none" };
+}
+
+/**
+ * The state for a command that works without a worker service. A home too deep for
+ * the root's sockets reads as no service when the data directory records none;
+ * with recorded state, and for every other fault, it refuses like inspectServerState.
+ */
+export function inspectOptionalServerState(dataDir: string, env: NodeJS.ProcessEnv = process.env):
+  { root: ServerRoot; kind: ServerStateKind } | { root: null; kind: "none" } {
+  try {
+    return inspectServerState(dataDir, env);
+  } catch (error) {
+    if (error instanceof ServerPathTooLongError && !hasServerEvidence(dataDir)) return { root: null, kind: "none" };
+    throw error;
+  }
 }
 
 /**

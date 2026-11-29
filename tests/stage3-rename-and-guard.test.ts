@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { readServerSnapshot } from "../src/server/snapshot.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -184,5 +185,69 @@ describe("multi-recipient tt msg send", () => {
     // 3. Invalid selectors fail cleanly
     expect(runBuiltCli(["msg", "send", "room,claude", "nope", "--json"], envFor("agy:a1"), roomDir).status).not.toBe(0);
     expect(runBuiltCli(["msg", "send", "claude,", "nope", "--json"], envFor("agy:a1"), roomDir).status).not.toBe(0);
+  });
+});
+
+describe("room commands under a home too deep for the server's sockets", () => {
+  function longHomeFixture() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-long-home-"));
+    cleanups.push(dir);
+    const home = path.join(dir, "h".repeat(60), "o".repeat(60));
+    const roomDir = path.join(dir, "room");
+    const dataDir = path.join(dir, "data");
+    for (const made of [home, roomDir, dataDir]) fs.mkdirSync(made, { recursive: true });
+    const env: Record<string, string> = {
+      ...(process.env as Record<string, string>),
+      HOME: home,
+      USERPROFILE: home,
+      TALKING_STICK_DATA_DIR: dataDir,
+      TT_HARNESS_AGENT_ID: "claude:long-home",
+      TALKING_STICK_DISABLE_SKILL_SYNC: "1"
+    };
+    // The suite's own short state directory and upgrade switch would hide the default path.
+    for (const name of ["TT_SERVER_STATE_DIR", "TT_DISABLE_SERVER_UPGRADE", "XDG_STATE_HOME", "TT_TEST_FORBID_HOME", "TT_TEST_FORBID_XDG"]) {
+      delete env[name];
+    }
+    const run = (args: string[]) => {
+      const result = spawnSync(process.execPath, [CLI, ...args], { cwd: roomDir, encoding: "utf8", env });
+      return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    };
+    return { dataDir, roomDir, env, run };
+  }
+
+  test("join works when no worker service is recorded, and server commands still refuse", () => {
+    const { run } = longHomeFixture();
+    const joined = run(["join", "--json"]);
+    expect(joined.stderr).toBe("");
+    expect(joined.status).toBe(0);
+    expect(JSON.parse(joined.stdout)).toMatchObject({ agent_id: "claude:long-home" });
+
+    const server = run(["server", "status", "--json"]);
+    expect(server.status).not.toBe(0);
+    expect(server.stderr).toContain("is too long for its sockets");
+  });
+
+  test("the roster reads as no service, so a down preview finds nothing to wait for", () => {
+    const { dataDir, roomDir, env, run } = longHomeFixture();
+    expect(run(["join", "--json"]).status).toBe(0);
+    expect(readServerSnapshot(dataDir, { env: { HOME: env.HOME } })).toEqual({ kind: "none" });
+
+    const preview = spawnSync(process.execPath, [CLI, "down", "--print", "--json"], {
+      cwd: roomDir, encoding: "utf8", env: { ...env, TT_HARNESS_AGENT_ID: "human:long-home" }
+    });
+    expect(preview.stderr).toBe("");
+    expect(preview.status).toBe(0);
+    // An unreadable roster would list a census entry here and hold the room up.
+    expect(JSON.parse(preview.stdout)).toMatchObject({ unmatched_workers: [] });
+  });
+
+  test("a recorded earlier worker service still stops room commands", () => {
+    const { dataDir, run } = longHomeFixture();
+    fs.writeFileSync(path.join(dataDir, "supervisor.root.json"), "{}");
+    const joined = run(["join", "--json"]);
+    expect(joined.status).not.toBe(0);
+    expect(joined.stderr).toContain("is too long for its sockets");
+    const env = { HOME: path.join(path.dirname(dataDir), "h".repeat(60), "o".repeat(60)) };
+    expect(readServerSnapshot(dataDir, { env })).toEqual({ kind: "unavailable", reason: "state" });
   });
 });

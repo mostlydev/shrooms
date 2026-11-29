@@ -35,7 +35,7 @@ import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../server/approval-detail.js";
-import { canonicalPath, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, type ServerRoot } from "../server/root.js";
+import { canonicalPath, inspectOptionalServerState, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, type ServerRoot } from "../server/root.js";
 import { installRenamedServer } from "../server/install-cutover.js";
 import { isModelCredential, MODEL_CREDENTIAL_MESSAGE } from "../server/adapters/process.js";
 
@@ -446,8 +446,11 @@ function renameGuards() {
 export function upgradeWorkerService(program?: string[]): boolean {
   if (process.env.TT_DISABLE_SERVER_UPGRADE === "1") return false;
   const dataDir = resolveDataDir();
-  const state = inspectServerState(dataDir);
   const previous = process.platform === "darwin" ? readInstalledLaunchAgent(undefined, true) : null;
+  // A home too deep for the server's sockets can't have held a worker service. With
+  // nothing recorded and no earlier job installed, room commands carry on; `tt server` still refuses.
+  const state = previous ? inspectServerState(dataDir) : inspectOptionalServerState(dataDir);
+  if (!state.root) return false;
   if (previous?.parsed.dataDir && canonicalPath(previous.parsed.dataDir) !== state.root.dataDir) {
     if (state.kind !== "rename_required") return false;
     fail("The previous launchd job serves a different data directory; migrate it separately.");
