@@ -3,7 +3,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
-import type { KeeperApprovalRequest, SetKeeperFolder } from "./types.js";
+import { renderApprovalNoticePage, renderKeeperApprovalPage } from "./keeper-approval-page.js";
+import type { KeeperApprovalRequest } from "./types.js";
 
 const APPROVAL_TIMEOUT_MS = 90_000;
 const SLOW_BROWSER_OPEN_MS = 10_000;
@@ -34,52 +35,6 @@ export function approvalErrorReason(error: unknown): string {
     .replace(/[\p{Cc}\p{Cf}]/gu, " ").replace(/ +/g, " ").trim().slice(0, 200);
   return [details?.code !== undefined ? `code ${details.code}` : "", details?.signal ?? "", safe]
     .filter(Boolean).join(" · ") || "No further error detail was provided.";
-}
-
-const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, " ");
-
-function requestLabel(request: KeeperApprovalRequest): string {
-  if (request.set) return `${request.previous ? "Replace the keeper" : "Designate a keeper"} for set ${clean(request.set.name)}`;
-  return request.previous ? "Move a keeper designation" : "Designate a keeper";
-}
-
-function folderEffect(folder: SetKeeperFolder): string {
-  switch (folder.action) {
-    case "designate": return "gets this keeper";
-    case "designated":
-    case "already": return "already has this keeper";
-    case "kept": return `keeps keeper ${clean(folder.keeper_alias ?? "")} (left unchanged)`;
-    case "member": return "this session is a member here (left unchanged)";
-    case "not_open": return "not open yet; gets this keeper when a set start opens it";
-  }
-}
-
-function setDetails(set: NonNullable<KeeperApprovalRequest["set"]>): string[] {
-  const approved = set.folders.filter(folder => folder.approved).length;
-  const fresh = set.folders.length - approved;
-  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-  return [
-    `Set ${clean(set.name)} · ${count(set.folders.length, "folder")}${approved ? ` · ${fresh} new, ${approved} already approved` : ""}`,
-    ...set.folders.map(folder => [clean(folder.canonical_path), folder.room_id ?? "no room yet",
-      ...(approved ? [folder.approved ? "already approved" : "NEW"] : []), folderEffect(folder)].join(" · "))
-  ];
-}
-
-function requestDetails(request: KeeperApprovalRequest): string[] {
-  const { caller, previous, rooms } = request;
-  return [
-    `${clean(caller.alias)} · ${caller.transport === "codex_queue" ? "Codex" : "Claude"} · ${clean(caller.agent_id)} · PID ${caller.pid}`,
-    ...(previous ? [`Replacing ${clean(previous.agent_id)} (${previous.reachable ? "live" : "unverified"})`] : []),
-    ...(request.set ? setDetails(request.set)
-      : rooms.length ? rooms.map(room => `${clean(room.canonical_path)} · ${room.room_id}`) : ["No rooms currently use this inbox."]),
-    ...(request.sets?.length ? [`Also moves the keeper approval of set${request.sets.length === 1 ? "" : "s"} ${request.sets.map(clean).join(", ")}`] : [])
-  ];
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, char => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-  })[char]!);
 }
 
 function tokenMatches(actual: string | null, expected: string): boolean {
@@ -113,14 +68,21 @@ export async function promptKeeperInBrowser(
       resolve(decision);
     };
     const server = createServer({ headersTimeout: 5_000, requestTimeout: 5_000 }, async (req, res) => {
+      const styleNonce = randomBytes(16).toString("hex");
       res.setHeader("Cache-Control", "no-store");
-      res.setHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+      res.setHeader("Content-Security-Policy", `default-src 'none'; style-src 'nonce-${styleNonce}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       // Chromium serializes the form's Origin as null under no-referrer.
       res.setHeader("Referrer-Policy", "same-origin");
       res.setHeader("X-Content-Type-Options", "nosniff");
       if (settled || used || req.url !== route || `http://${req.headers.host ?? ""}` !== origin) {
-        res.writeHead(404).end("This approval request is unavailable.");
+        res.writeHead(404).end(renderApprovalNoticePage({
+          title: "Rooms approval",
+          badge: "Local approval",
+          heading: "Approval unavailable",
+          message: "This approval request is unavailable.",
+          styleNonce
+        }));
         return;
       }
       if (req.method === "GET") {
@@ -129,26 +91,37 @@ export async function promptKeeperInBrowser(
           res.once("finish", () => options.onPageFetched?.(req.headers["user-agent"]));
         }
         if (options.observeOnly) {
-          res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Rooms approval test</title>
-<h1>Browser launch test</h1><p>This is a test. No approval was recorded. You can close this tab.</p></html>`);
+          res.end(renderApprovalNoticePage({
+            title: "Rooms approval test",
+            badge: "Launch test",
+            heading: "Browser launch test",
+            message: "This is a test. No approval was recorded. You can close this tab.",
+            styleNonce
+          }));
           return;
         }
-        const details = requestDetails(request).map(row => `<li>${escapeHtml(row)}</li>`).join("");
-        res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Rooms approval</title>
-<h1>${escapeHtml(requestLabel(request))}</h1><ul>${details}</ul>${request.set ? `
-<p>Approving covers exactly these folders. Adding a folder or moving one to a new path asks again.</p>` : ""}
-<form method="post" action="${route}"><input type="hidden" name="token" value="${token}">
-<button name="decision" value="approve">Approve</button>
-<button name="decision" value="decline">Decline</button></form></html>`);
+        res.end(renderKeeperApprovalPage(request, { route, token, styleNonce }));
         return;
       }
       if (options.observeOnly) {
-        res.writeHead(405, { Allow: "GET" }).end("This is a test. No approval was recorded.");
+        res.writeHead(405, { Allow: "GET" }).end(renderApprovalNoticePage({
+          title: "Rooms approval test",
+          badge: "Launch test",
+          heading: "Browser launch test",
+          message: "This is a test. No approval was recorded.",
+          styleNonce
+        }));
         return;
       }
       if (req.method !== "POST" || req.headers.origin && req.headers.origin !== origin ||
           req.headers["content-type"]?.split(";")[0] !== "application/x-www-form-urlencoded") {
-        res.writeHead(403).end("Approval was refused.");
+        res.writeHead(403).end(renderApprovalNoticePage({
+          title: "Rooms approval",
+          badge: "Local approval",
+          heading: "Approval refused",
+          message: "Approval was refused.",
+          styleNonce
+        }));
         return;
       }
       try {
@@ -164,16 +137,39 @@ export async function promptKeeperInBrowser(
         const decision = form.get("decision");
         if (settled || used || !tokenMatches(form.get("token"), token) ||
             (decision !== "approve" && decision !== "decline")) {
-          res.writeHead(403).end("Approval was refused.");
+          res.writeHead(403).end(renderApprovalNoticePage({
+            title: "Rooms approval",
+            badge: "Local approval",
+            heading: "Approval refused",
+            message: "Approval was refused.",
+            styleNonce
+          }));
           return;
         }
         // Consume the form before awaiting any socket or database operation.
         used = true;
         clearTimeout(timer);
         const outcome = decision === "approve" ? "approved" : "declined";
+        res.setHeader("Connection", "close");
         res.once("finish", () => finish(outcome));
         res.once("close", () => finish(outcome));
-        res.end(outcome === "approved" ? "You approved this request. Check the rooms command for the result." : "Declined. You can close this page.");
+        res.end(renderApprovalNoticePage(outcome === "approved"
+          ? {
+              title: "Rooms approval",
+              badge: "Local approval",
+              heading: "Request approved",
+              message: "You approved this request. Check the rooms command for the result.",
+              styleNonce,
+              statusPill: { label: "Approved", tone: "approved" }
+            }
+          : {
+              title: "Rooms approval",
+              badge: "Local approval",
+              heading: "Request declined",
+              message: "Declined. You can close this page.",
+              styleNonce,
+              statusPill: { label: "Declined", tone: "neutral" }
+            }));
       } catch {
         res.destroy();
       }

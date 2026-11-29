@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { promptKeeperInBrowser, requestKeeperApproval } from "../src/keeper-approval.js";
+import { renderKeeperApprovalPage } from "../src/keeper-approval-page.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { approveRoomKeeper, fulfillKeeperApproval } from "../src/cli/keeper-approval.js";
 import type { KeeperApprovalRequest } from "../src/types.js";
@@ -10,6 +11,18 @@ const request: KeeperApprovalRequest = {
   rooms: [{ room_id: "fixture-room", canonical_path: "/fixture/<workspace>" }]
 };
 
+const visibleText = (html: string) => html
+  .replace(/<style[\s\S]*?<\/style>/g, " ")
+  .replace(/<\/?(?:code|strong|span)[^>]*>/g, "")
+  .replace(/<[^>]+>/g, " ")
+  .replace(/&lt;/g, "<")
+  .replace(/&gt;/g, ">")
+  .replace(/&quot;/g, '"')
+  .replace(/&#39;/g, "'")
+  .replace(/&amp;/g, "&")
+  .replace(/\s+/g, " ")
+  .trim();
+
 test("browser consent requires both tokens on the exact loopback origin and is single-use", async () => {
   let rehearsal: Promise<void> | undefined;
   const result = await promptKeeperInBrowser(request, async url => {
@@ -18,11 +31,25 @@ test("browser consent requires both tokens on the exact loopback origin and is s
       expect(new URL(url).hostname).toBe("127.0.0.1");
       expect((await fetch(`${origin}/approve/unbound`)).status).toBe(404);
       const page = await fetch(url);
-      expect(page.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+      const csp = page.headers.get("Content-Security-Policy") ?? "";
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("form-action 'self'");
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("base-uri 'none'");
+      const nonce = /style-src 'nonce-([a-f0-9]+)'/.exec(csp)?.[1];
+      expect(nonce).toMatch(/^[a-f0-9]{32}$/);
       expect(page.headers.get("Referrer-Policy")).toBe("same-origin");
       const html = await page.text();
-      expect(html).toContain("fixture-keeper · Codex · codex:new · PID 1234");
-      expect(html).toContain("Replacing codex:previous (unverified)");
+      expect(html).toContain(`<style nonce="${nonce}">`);
+      expect(html).not.toMatch(/https?:\/\/|<script|<link\b| style=/i);
+      const text = visibleText(html);
+      expect(text).toContain("Move a keeper designation");
+      expect(text).toContain("fixture-keeper");
+      expect(text).toContain("Codex");
+      expect(text).toContain("codex:new");
+      expect(text).toContain("PID 1234");
+      expect(text).toContain("Replacing codex:previous (unverified)");
+      expect(text).toContain("fixture-room");
       expect(html).toContain("/fixture/&lt;workspace&gt;");
       const formToken = /name="token" value="([a-f0-9]+)"/.exec(html)?.[1];
       expect(formToken).not.toBe(new URL(url).pathname.split("/").at(-1));
@@ -32,7 +59,15 @@ test("browser consent requires both tokens on the exact loopback origin and is s
       expect((await post("")).status).toBe(403);
       expect((await post(formToken!, "https://example.invalid")).status).toBe(403);
       expect((await post(formToken!, "null")).status).toBe(403);
-      expect((await post(formToken!)).status).toBe(200);
+      const approved = await post(formToken!);
+      expect(approved.status).toBe(200);
+      const approvedCsp = approved.headers.get("Content-Security-Policy") ?? "";
+      const approvedNonce = /style-src 'nonce-([a-f0-9]+)'/.exec(approvedCsp)?.[1];
+      expect(approvedNonce).toMatch(/^[a-f0-9]{32}$/);
+      expect(approvedNonce).not.toBe(nonce);
+      const approvedHtml = await approved.text();
+      expect(approvedHtml).toContain(`<style nonce="${approvedNonce}">`);
+      expect(visibleText(approvedHtml)).toContain("You approved this request. Check the rooms command for the result.");
       await expect(post(formToken!)).rejects.toThrow();
     })();
     // Let test failures propagate without waiting for the approval timeout.
@@ -177,4 +212,52 @@ test("a repeated timed-out launch returns the operator command without opening a
     keeper_approval: "needs_operator",
     keeper_message: "Operator approval needed. Run tt keeper set fixture-keeper --in fixture-room from the operator shell."
   });
+});
+
+test("single-room and set approval pages are self-contained, themed for light and dark mode, and escape all dynamic fields", () => {
+  const singleHtml = renderKeeperApprovalPage({
+    caller: { alias: 'overseer<"1">', transport: "claude_inbox", agent_id: "claude:<id>&1", pid: 777 },
+    previous: { agent_id: "claude:<old>", reachable: true },
+    rooms: [],
+    sets: ["alpha<1>", "beta&2"]
+  }, { route: "/approve/abc", token: "def", styleNonce: "0123456789abcdef0123456789abcdef" });
+
+  expect(singleHtml).toContain("ui-sans-serif, system-ui");
+  expect(singleHtml).toContain("@media (prefers-color-scheme: dark)");
+  expect(singleHtml).toContain("<svg class=\"mark\"");
+  expect(singleHtml).toContain('aria-hidden="true"');
+  expect(singleHtml).toContain('<style nonce="0123456789abcdef0123456789abcdef">');
+  expect(singleHtml).not.toMatch(/https?:\/\/|<script|<link\b|@import|url\(| style=/i);
+  expect(singleHtml).toContain("overseer&lt;&quot;1&quot;&gt;");
+  expect(singleHtml).toContain("claude:&lt;id&gt;&amp;1");
+  expect(singleHtml).toContain("claude:&lt;old&gt;");
+  expect(singleHtml).toContain("alpha&lt;1&gt;");
+  expect(singleHtml).toContain("beta&amp;2");
+  expect(visibleText(singleHtml)).toContain("Replacing claude:<old> (live)");
+  expect(visibleText(singleHtml)).toContain("Also moves the keeper approval of sets alpha<1>, beta&2");
+  expect(visibleText(singleHtml)).toContain("No rooms currently use this inbox.");
+  expect(singleHtml).toContain('name="decision" value="approve">Approve</button>');
+  expect(singleHtml).toContain('name="decision" value="decline">Decline</button>');
+
+  const setHtml = renderKeeperApprovalPage({
+    caller: { alias: "keeper-a", transport: "codex_queue", agent_id: "codex:a", pid: 888 },
+    previous: { agent_id: "codex:old", reachable: false },
+    rooms: [],
+    set: {
+      name: "team<set>",
+      folders: [
+        { canonical_path: "/repos/one", room_id: "room-1", approved: true, action: "already" },
+        { canonical_path: "/repos/two\"quote\"", room_id: null, approved: false, action: "not_open" }
+      ]
+    }
+  }, { route: "/approve/xyz", token: "tok", styleNonce: "fedcba9876543210fedcba9876543210" });
+
+  expect(setHtml).toContain("<h1>Replace the keeper for set team&lt;set&gt;</h1>");
+  expect(setHtml).toContain("/repos/two&quot;quote&quot;");
+  expect(setHtml).toContain('class="badge badge-approved">already approved</span>');
+  expect(setHtml).toContain('class="badge badge-new">NEW</span>');
+  expect(setHtml).toContain("scope-item-new");
+  expect(setHtml).not.toMatch(/https?:\/\/|<script|<link\b|@import|url\(| style=/i);
+  expect(visibleText(setHtml)).toContain("Replacing codex:old (unverified)");
+  expect(visibleText(setHtml)).toContain("Set team<set> · 2 folders · 1 new, 1 already approved");
 });
