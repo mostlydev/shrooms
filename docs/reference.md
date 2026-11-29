@@ -528,13 +528,15 @@ tt msg send <recipient[,recipient...]|room> "<body>" [--interrupt] [--stdin] [--
 tt wait --json
 ```
 
-- `<recipient>` is a full `agent_id`, an unambiguous active display name (`codex`, `claude`), or
-  the literal `room` for broadcast.
+- Use a full `agent_id`, an unambiguous active display name, or a comma-separated list such as
+  `claude,codex`. An exact ID or display name containing a comma takes precedence over the list.
+  Use `room` for a broadcast.
 - A `room` message starting with a space-separated list such as `@claude @codex` reaches only those
   peers in one event. If any name in the list does not resolve, the whole send fails. An `@name`
-  in prose leaves the broadcast scope alone. Wrap a literal leading `@word` in backticks.
-- `--interrupt` forces one native submission per message, even with a live listener or an earlier
-  unread wake. Claude Code receives the urgent prompt in its active turn at the next tool boundary,
+  in prose leaves the broadcast scope alone. Wrap a literal leading `@word` in backticks. Use one
+  send for all intended peers and skip the duplicate room copy.
+- `--interrupt` forces a native submission for each directed recipient, even with a live listener
+  or an earlier unread wake. Claude Code receives the urgent prompt in its active turn at the next tool boundary,
   so a working session is steered without stopping; a single long-running tool call finishes first.
   Codex uses native `turn/steer` for the exact active daemon-backed turn, with queue fallback
   only when no steer was accepted.

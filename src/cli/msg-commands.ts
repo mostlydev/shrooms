@@ -150,6 +150,15 @@ function resolveSendRecipients(
     return mentions.some((name) => EVERYONE_SELECTORS.includes(name)) ? [] : [...matched];
   }
 
+  if (selector.includes(",")) {
+    // A name may itself contain commas. Preserve the existing exact match
+    // unless the whole selector is unknown.
+    try {
+      return [resolveAgentSelector(runtime, identity, roomId, selector)];
+    } catch (error) {
+      if (!(error instanceof ProtocolError) || error.code !== "unknown_recipient") throw error;
+    }
+  }
   const rawParts = selector.split(",");
   if (rawParts.some((part) => part.trim().length === 0)) {
     throw new Error(`Invalid recipient list: ${selector}. Separate agent selectors with commas, like claude,codex,grok.`);

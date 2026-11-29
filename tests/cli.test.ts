@@ -2597,17 +2597,21 @@ describe("tt msg", () => {
     }
   });
 
-  test("tt msg send resolves an active display name recipient", async () => {
+  test.each([
+    ["codex", "codex:target", "codex"],
+    ["codex:Doe,Jane", "codex:Doe,Jane", "codex"],
+    ["Doe,Jane", "codex:target", "Doe,Jane"]
+  ])("tt msg send resolves the whole recipient %s before splitting", async (recipient, agentId, displayName) => {
     const { project } = setupIsolatedCli(tempDirs);
     const roomId = seedCliRoomMembers(project, [
       { agent_id: "human:sender", display_name: "sender" },
-      { agent_id: "codex:target", display_name: "codex" }
+      { agent_id: agentId, display_name: displayName }
     ]);
 
     const sendOut = await captureStdout([
       "msg",
       "send",
-      "codex",
+      recipient,
       "hello from sender",
       "--agent",
       "human:sender",
@@ -2627,7 +2631,7 @@ describe("tt msg", () => {
       expect(events[0]).toMatchObject({
         event_type: "message_sent",
         from_agent_id: "human:sender",
-        to_agent_id: "codex:target",
+        to_agent_id: agentId,
         payload: {
           body: "hello from sender",
           delivery_hint: "normal"
