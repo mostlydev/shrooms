@@ -62,6 +62,11 @@ npm link
 tt install --all
 ```
 
+If the active Node version cannot load the installed SQLite addon because the
+Node ABIs differ, `tt` uses Node's built-in SQLite when compatible. If the CLI
+asks you to rebuild, run `npm rebuild better-sqlite3` in the checkout using the
+Node version that runs `tt`.
+
 ## Updating
 
 An installed release checks for a new version at most once every 24–30 hours, when you start an
