@@ -325,7 +325,7 @@ mutually exclusive, and saved sets are refused: run it in each room with `--path
 - A resumed pane whose agent has not rejoined is reported with the same join-window line as
   `rooms move`. `tt chat` shows one line per agent for the move, and `/who` shows a worker that
   is moving as `moving to a pane`.
-- Folder pre-trust is not wired yet; a first-run trust prompt in the pane must be answered by hand.
+- Each harness's folder trust is marked for the worker's folder just before its pane opens, as pane `rooms up` does; `--print` shows what would be marked and writes nothing. A folder you marked untrusted stays untrusted.
 
 Experimental. The invoking pane becomes chat; agent panes split to its right with equal shares of
 the side column. `--print` previews the selected agents and where that choice came from;

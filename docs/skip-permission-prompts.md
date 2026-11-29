@@ -24,32 +24,54 @@ can forbid the setting.
 The settings were checked against the versions named below. Where a point could not be confirmed
 without starting a session, it says so.
 
-## Workspace trust when moving a pane room
+## Automatic workspace trust for pane launches
 
-A harness may ask once for workspace trust at the new path, even when the old
-checkout was trusted. When a pane agent misses its join window after
-`rooms move`, the command gives its harness and pane ID. Inspect that pane,
-answer any trust prompt for the new checkout, and run the same move command
-after the agent joins. The operator grants trust in the harness.
+Before opening panes, `rooms up` (pane mode), `rooms move` (when relaunching panes), and
+`rooms invite --pane` mark the exact canonical folder (`realpath`) trusted in each launched
+harness's user config by default, with no extra flag. Headless workers do not hit folder-trust
+prompts and are not affected.
 
-- **Claude Code** asks on first interactive use of an untrusted folder. Open
-  Claude Code in the destination ahead of time and answer the prompt yourself.
+- **Exact scope:** only the launched folder's canonical path is added, and only for the harnesses
+  being launched. Parent directories, the home directory, and filesystem roots are never marked.
+- **Explicit distrust is preserved:** if a config already records an explicit untrusted/declined
+  decision (`hasTrustDialogAccepted: false`, `trust_level = "untrusted"`, or `trusted = false`),
+  shrooms leaves it untouched and reports it. Symlinked config files and unsupported inline-table
+  TOML forms that would conflict are also refused without modifying the file.
+- **Preview (`--print`):** lists each harness config file and what would be marked without
+  writing anything to disk.
+- **Concurrent-write limits:** each edit takes an advisory sibling lock, checks file `stat`
+  before atomic `rename` (retrying up to 3 times if the file changes), leaves no lingering backup
+  copies on disk, and verifies after rename that the trust key is present and pre-existing
+  top-level keys did not regress. That protects readers from torn files and shrinks the race
+  window, but cannot eliminate races with an external writer (such as a live Claude Code session
+  rewriting `~/.claude.json`) that ignores advisory locks.
+
+Where each harness stores folder trust and how to undo it:
+
+- **Claude Code** (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json` when set):
+  sets `projects["<realpath>"].hasTrustDialogAccepted = true`.
+  Undo: remove `hasTrustDialogAccepted` (or the whole empty project entry) from `projects["<realpath>"]`.
   [Claude Code security](https://code.claude.com/docs/en/security#additional-safeguards)
-- **Codex** can ask in a new project or worktree. To mark a specific path
-  trusted beforehand, the user config `~/.codex/config.toml` supports
-  `[projects."/absolute/path/to/checkout"]` with `trust_level = "trusted"`.
+- **Codex** (`${CODEX_HOME:-~/.codex}/config.toml`):
+  adds `trust_level = "trusted"` under `[projects."<realpath>"]` (preserving comments and formatting).
+  Undo: remove `trust_level` (or the empty `[projects."<realpath>"]` section) from `config.toml`.
   [Codex configuration reference](https://developers.openai.com/codex/config-reference/)
-- **Grok** can ask when an untrusted folder has project configuration such as
-  hooks or project rules. Run `grok --trust` from the destination to grant
-  trust for that folder ahead of time.
+- **Grok** (`${GROK_HOME:-~/.grok}/trusted_folders.toml`):
+  adds `trusted = true` and `decided_at = <unix-epoch-seconds>` under `[folders."<realpath>"]`
+  (preserving comments and formatting; verified against `grok inspect` in an isolated `GROK_HOME`).
+  Undo: remove the `[folders."<realpath>"]` section from `trusted_folders.toml`.
   [Grok hooks and folder trust](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/10-hooks.md)
-- **Antigravity CLI** can ask to trust a workspace. Open `agy` in the
-  destination and answer the prompt. The CLI records that choice in
-  `trustedWorkspaces`.
+- **Antigravity CLI** (`~/.gemini/antigravity-cli/settings.json`):
+  appends `"<realpath>"` to `trustedWorkspaces`.
+  Undo: remove `"<realpath>"` from `trustedWorkspaces`.
   [Antigravity CLI settings](https://antigravity.google/docs/cli-reference)
-- **OpenCode** has no first-folder startup trust prompt documented in its CLI
-  guide. Investigate its pane output if enrollment times out.
+- **OpenCode**:
+  no folder-trust store was found on OpenCode 1.3.3; OpenCode 2.4.1 / v2 folder-trust behavior is
+  unverified until tested against an installed v2 binary. Nothing is written for OpenCode.
   [OpenCode CLI guide](https://opencode.ai/docs/cli/)
+
+If a pane agent still misses its join window (for example after an explicit untrusted setting was
+preserved or a config write failed), inspect the named pane and answer any trust prompt there.
 
 ## Claude Code
 

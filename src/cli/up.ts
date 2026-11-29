@@ -1,6 +1,12 @@
 import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch } from "./keeper-approval.js";
 import { resolveDataDir } from "../config.js";
+import {
+  ensureFolderTrust,
+  renderFolderTrustPreviewLines,
+  renderFolderTrustSummaryLines,
+  type FolderTrustOptions
+} from "../folder-trust.js";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
 import { acquireLaunchLock, readLaunchRecord, type LaunchRecord } from "../launch-record.js";
@@ -356,7 +362,7 @@ export async function handleUpCommand(
     if (preview) {
       if (options.onPreview) options.onPreview(plan);
       else {
-        printResult(parsed, plan, () => renderPlan(plan));
+        printResult(parsed, plan, () => renderPlan(plan, { env, homeDir: options.homeDir }));
         if (plan.status !== "ready") process.exitCode = 1;
       }
       return;
@@ -373,6 +379,12 @@ export async function handleUpCommand(
       ...plan.checks.filter(check => check.name === "leftover pane").map(check => check.detail)
     ];
     if (!shouldUseJson(parsed)) for (const notice of launchNotices) process.stderr.write(`[tt up] ${notice}\n`);
+    const agentsToLaunch = plan.status === "blocked"
+      ? []
+      : plan.agents.filter((agent) => agent.action === "launch").map((agent) => agent.agent);
+    const folderTrust = agentsToLaunch.length > 0
+      ? ensureFolderTrust(agentsToLaunch, plan.canonical_path, { env, homeDir: options.homeDir, now: options.now })
+      : [];
     const startupAbort = new AbortController();
     const cancelStartup = () => startupAbort.abort();
     process.once("SIGINT", cancelStartup);
@@ -396,6 +408,7 @@ export async function handleUpCommand(
       process.off("SIGINT", cancelStartup);
       process.off("SIGTERM", cancelStartup);
     }
+    if (folderTrust.length > 0) result.folder_trust = folderTrust;
     if (ignoredPin && shouldUseJson(parsed)) result.next_steps.unshift(`${pinWarning.detail} ${pinWarning.remedy}`);
     if (skipped && shouldUseJson(parsed)) result.next_steps.unshift(skipped);
     if (shouldUseJson(parsed)) result.next_steps.unshift(...launchNotices);
@@ -416,7 +429,7 @@ export async function handleUpCommand(
     const approval = roomId && (result.status === "launched" || result.status === "nothing_to_do" ||
       result.agents.some(agent => agent.state === "started" || agent.state === "confirmed"))
       ? await approveKeeperAfterLaunch(runtime, parsed, roomId, env, options.approvalPrompter) : undefined;
-    printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result), approval?.keeper_message].filter(Boolean).join("\n"));
+    printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result, { env, homeDir: options.homeDir }), approval?.keeper_message].filter(Boolean).join("\n"));
     if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
   }
   // The invoking pane becomes chat only after the launch lock has been
@@ -455,7 +468,10 @@ function roomWithMembers(runtime: Runtime, parsed: ParsedCommand, roomId: string
   return { room_id: roomId, members: state.members };
 }
 
-export function renderPlan(plan: WorkspaceLaunchPlan): string {
+export function renderPlan(
+  plan: WorkspaceLaunchPlan,
+  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
+): string {
   const blocked = plan.status === "blocked";
   const lines = [
     `Launch preview for ${plan.canonical_path} (${plan.topology}) — ${plan.status}`,
@@ -479,6 +495,9 @@ export function renderPlan(plan: WorkspaceLaunchPlan): string {
       : `${agent.action} — ${agent.reason}`;
     lines.push(`  ${agent.agent}${experimental}: ${outcome}`);
   }
+  if (!blocked && plan.folder_trust && plan.folder_trust.length > 0) {
+    lines.push("", "Folder trust:", ...renderFolderTrustPreviewLines(plan.folder_trust, trustDisplay));
+  }
   if (plan.status === "ready" && plan.steps.length === 0) {
     lines.push("", "Nothing to launch: every requested agent and the chat console are already in this room.");
   }
@@ -493,7 +512,11 @@ export function renderPlan(plan: WorkspaceLaunchPlan): string {
   return lines.join("\n");
 }
 
-export function renderResult(plan: WorkspaceLaunchPlan, result: WorkspaceLaunchResult): string {
+export function renderResult(
+  plan: WorkspaceLaunchPlan,
+  result: WorkspaceLaunchResult,
+  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
+): string {
   const lines = [`Launch for ${result.canonical_path} (${plan.topology}) — ${result.status}`, ""];
   if (result.destination) {
     const destination = result.destination;
@@ -510,6 +533,10 @@ export function renderResult(plan: WorkspaceLaunchPlan, result: WorkspaceLaunchR
     const pane = agent.pane_id ? ` (${agent.pane_id})` : "";
     const member = agent.member_id ? ` as ${agent.member_id}` : "";
     lines.push(`  ${agent.agent}: ${agent.state}${pane}${member}${agent.detail ? ` — ${agent.detail}` : ""}`);
+  }
+  const trustLines = result.folder_trust ? renderFolderTrustSummaryLines(result.folder_trust, trustDisplay) : [];
+  if (trustLines.length > 0) {
+    lines.push("", ...trustLines);
   }
   if (result.next_steps.length > 0) {
     lines.push("", "Next:", ...result.next_steps.map((step) => `  - ${step}`));

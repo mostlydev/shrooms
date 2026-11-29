@@ -128,7 +128,7 @@ kill "$stuck" 2>/dev/null || true
 cat <<'TEXT'
 
 What to look for, in the output above and then in tt chat (which opens next):
-- The preview lists the record and pane_handoff stop for each worker, "Pre-trust ... not available",
+- The preview lists the record and pane_handoff stop for each worker, "Pre-trust ... would mark" (or "already trusted"),
   and the pane commands: codex runs `resume --no-daemon 019a7c2e-...`, grok starts fresh.
 - The run: codex "opened" with the join-window line; grok "opened" with "fresh: grok --resume is not
   proven ..."; claude "aborted" because its process never exited, naming tt server resume room-claude.

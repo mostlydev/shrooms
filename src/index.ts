@@ -1,5 +1,24 @@
 export { resolveDataDir, defaultPolicy } from "./config.js";
 export {
+  FolderTrustRegressionError,
+  agentTrustLabel,
+  canonicalTrustFolder,
+  ensureFolderTrust,
+  ensureHarnessFolderTrust,
+  previewFolderTrust,
+  previewHarnessFolderTrust,
+  quoteTomlBasicString,
+  removeFolderTrust,
+  removeHarnessFolderTrust,
+  renderFolderTrustPreviewLines,
+  renderFolderTrustSummaryLines,
+  resolveTrustConfigPath,
+  type FolderTrustEntry,
+  type FolderTrustOptions,
+  type FolderTrustRemovalEntry,
+  type FolderTrustStatus
+} from "./folder-trust.js";
+export {
   TalkingStickCommands,
   type AddNoteCommandInput,
   type HeartbeatCommandInput,

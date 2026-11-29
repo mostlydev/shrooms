@@ -203,7 +203,7 @@ export async function handlePanesUp(runtime: Runtime, parsed: ParsedCommand, opt
   const store = preview ? null : new ServerStore(database);
   const db = store?.db ?? openSqlite(database, { readonly: true, timeout: 1000 });
   try {
-    const entries = inventory(runtime, db, room, readMembers(), base.agents);
+    const entries = inventory(runtime, db, room, readMembers(), base.agents, { env, homeDir: options.homeDir });
     if (entries.length === 0) {
       if (base.agents.length === 0) base.next_steps.push("This room has no running headless workers. rooms up starts fresh panes.");
       printPanes(parsed, base);
@@ -285,7 +285,7 @@ export async function handlePanesUp(runtime: Runtime, parsed: ParsedCommand, opt
           `Check ${other.agent_id}. tt server resume ${entry.worker.worker_id} brings the headless worker back once it has gone.`);
         continue;
       }
-      entry.pre_trust = preTrustFolder(entry.agent, entry.cwd);
+      entry.pre_trust = preTrustFolder(entry.agent, entry.cwd, { preview: false, env, homeDir: options.homeDir, now });
       entry.record = appendPaneHandoff(writer, entry.worker.worker_id, { ...entry.record!, state: "pane_opening", at: at() }, actor);
       entry.phase = "pane_opening";
       step(`${entry.agent}: opening a pane (${entry.mode === "resume" ? `resume ${entry.session_id}` : "fresh"})`);
@@ -318,7 +318,8 @@ export async function handlePanesUp(runtime: Runtime, parsed: ParsedCommand, opt
 }
 
 /** One entry per harness that has a headless worker in the room; the rest are reported as skipped. */
-function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members: RoomMember[], skipped: PaneHandoffAgent[]): Entry[] {
+function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members: RoomMember[], skipped: PaneHandoffAgent[],
+  trust: { env?: NodeJS.ProcessEnv; homeDir?: string }): Entry[] {
   let workers: ServerWorkerStatus[];
   try {
     workers = readServerWorkers(db);
@@ -384,7 +385,7 @@ function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members
     entries.push({ agent, worker, spec, cwd, phase: inflight ? record!.state : "new", initial: inflight ? record!.state : "new",
       record: inflight ? record : null,
       mode: chosenMode.mode, ...(chosenMode.fresh_reason ? { fresh_reason: chosenMode.fresh_reason } : {}),
-      session_id: session, pre_trust: preTrustFolder(agent, cwd) });
+      session_id: session, pre_trust: preTrustFolder(agent, cwd, { preview: true, ...trust }) });
   }
   return entries;
 }
@@ -515,7 +516,7 @@ function previewSteps(entries: Entry[], plans: WorkspaceLaunchPlan[], exitWaitMs
     if (entry.phase !== "exited" && entry.phase !== "pane_opening") {
       steps.push({ description: `Wait up to ${Math.round(exitWaitMs / 1000)}s until ${entry.worker.worker_id}'s process${entry.worker.generation?.pid ? ` ${entry.worker.generation.pid}` : ""} is gone.` });
     }
-    steps.push({ description: `Pre-trust ${entry.cwd} for ${entry.agent}: ${entry.pre_trust.status === "trusted" ? "trusted" : "not available"}. ${entry.pre_trust.detail}` });
+    steps.push({ description: `Pre-trust ${entry.cwd} for ${entry.agent}: ${entry.pre_trust.status.replace(/_/g, " ")}. ${entry.pre_trust.detail}` });
   }
   for (const plan of plans) {
     for (const launch of plan.steps.filter((candidate: LaunchStep) => candidate.kind !== "focus" || plan.topology !== "here")) {

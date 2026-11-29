@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { previewFolderTrust, type FolderTrustEntry } from "./folder-trust.js";
 import type { HarnessId } from "./harness-model.js";
 import {
   listHerdrAgents,
@@ -148,6 +149,7 @@ export interface WorkspaceLaunchPlan {
   checks: LaunchCheck[];
   chat: { action: "launch" | "skip" | "inspect"; reason?: string };
   agents: LaunchAgentPlan[];
+  folder_trust?: FolderTrustEntry[];
   steps: LaunchStep[];
 }
 
@@ -418,6 +420,10 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       : { action: "inspect", reason: "No agents need launching, so a new layout would contain only a console. Run tt chat in the existing agents' tab, or close the old agents and use --forget for a fresh layout." };
   }
   const blocked = checks.some((check) => check.status === "failed");
+  const agentsToLaunch = blocked ? [] : agents.filter((agent) => agent.action === "launch").map((agent) => agent.agent);
+  const folderTrust = agentsToLaunch.length > 0
+    ? previewFolderTrust(agentsToLaunch, canonicalPath, { env: input.env, homeDir: input.homeDir })
+    : [];
   const steps = input.herdr && !blocked
     ? planSteps(input.topology, input.herdr, canonicalPath, chat.action === "launch", agents,
         input.pin_room_id ?? input.room?.room_id ?? "<room-id>", input.agent_env)
@@ -434,6 +440,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     checks,
     chat,
     agents,
+    ...(folderTrust.length > 0 ? { folder_trust: folderTrust } : {}),
     steps
   };
 }

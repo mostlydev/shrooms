@@ -141,6 +141,17 @@ function setup(options: { herdr?: boolean } = {}) {
 }
 
 describe("rooms up --panes", () => {
+  test("a real handoff marks the folder trusted for the harness before its pane opens", async () => {
+    const t = setup();
+    t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
+    const result = await t.up(["--json"]);
+    const codex = result.agents.find((agent: { agent: string }) => agent.agent === "codex");
+    expect(codex.pre_trust).toMatchObject({ status: "marked" });
+    const config = fs.readFileSync(path.join(t.home, ".codex", "config.toml"), "utf8");
+    expect(config).toContain(t.repo);
+    expect(config).toContain('trust_level = "trusted"');
+  });
+
   test("--print previews every stop, pre-trust mark and pane launch, and changes nothing", async () => {
     const t = setup();
     t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
@@ -155,7 +166,9 @@ describe("rooms up --panes", () => {
     ]);
     const descriptions = preview.steps.map((item: { description: string }) => item.description);
     expect(descriptions).toContainEqual(expect.stringContaining("then stop it with reason pane_handoff"));
-    expect(descriptions).toContainEqual(expect.stringMatching(/^Pre-trust .* for codex: not available/));
+    expect(descriptions).toContainEqual(expect.stringMatching(/^Pre-trust .* for codex: (would mark|already trusted)/));
+    // The preview only reads the harness config: nothing is written for the folder.
+    expect(fs.existsSync(path.join(t.home, ".codex", "config.toml"))).toBe(false);
     const start = preview.steps.find((item: { argv?: string[] }) => item.argv?.[1] === "agent" && item.argv.includes("codex"));
     expect(start.argv).toEqual(expect.arrayContaining(["--", "resume", "--no-daemon", CODEX_SESSION]));
     // Nothing moved: no record, no stop, no lock, no pane, no launch record.
