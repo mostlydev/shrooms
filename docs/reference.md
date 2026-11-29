@@ -84,7 +84,7 @@ tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room h
 tt handoff show [room] [--snapshot ID]                    # assemble logbook text (or structured JSON with requested + stories) from private SQLite
 tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
 tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
-tt goal show <G<N> | SG<N>> [--in ROOM | --set <set>]
+tt goal show <G<N> | SG<N>> [--in ROOM]
 tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]
 tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
@@ -932,7 +932,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | Ctrl+V, `/attach <file>` | Attach an image: Ctrl+V reads the clipboard (macOS `osascript`; Linux `wl-paste` or `xclip`), and a pasted or dragged-in image path does the same. The draft shows `[Image #N]`; delete the marker to drop the image. See [Images](#images) |
 | `/blockers` | Use ↑/↓ to select and read a blocker below the list, Page Up/Page Down to scroll its text, and Enter to draft a resolution. In a short terminal, Enter opens the reader, `r` drafts a resolution, and Esc returns to the list. |
 | `/roles` | Edit roles: arrows select, Space toggles, Tab switches room assignments / harness defaults, Enter applies, Esc closes (confirms a draft). `e` edits a role, `n` adds one, `i` edits project instructions, `p` previews, `v` lists notifications, `?` shows all keys. `/roles set <agent|harness> <roles|none|clear>` and `/roles default <harness> <roles|none|clear>` work as text |
-| `/set [name]` | Live view of a saved set (see [Set status](#set-status-rooms-status-set)): open set goals + rollup, ↑/↓ select a room, Enter opens it, Esc closes. Without a terminal, prints the same text as `rooms status <set>` |
+| `/set [name]` | Live view of a saved set (see [Set status](#set-status-rooms-status-set)): open set goals + rollup (`g` opens the scrollable set-goals view), ↑/↓ select a room, Enter opens it, Esc closes. Without a terminal, prints the same text as `rooms status <set>` |
 | `/goals [all]` | List this room's open goals (or all goals with `all`), including any `→ SG<N>` set-goal link |
 | `/rooms [room]`, Ctrl+T | Open Folders, or open an exact room ID/name/path. Tab switches to the active room-only tree: `/` filters, `s` sorts, `a` toggles Active / All open. See [Room navigator](#room-navigator). Without a terminal, prints active host rooms |
 | `/go` (↑↓ choose, Enter open; Tab fills) or Alt+←/→ | Switch to another open room, including one with no agents; Ctrl+PgUp/PgDn is a fallback when the terminal captures Alt+Arrow. Drafts and memberships are kept until chat exits. `/go <dir>` (relative to the active repository's checkout) opens a directory's room even if nobody has joined it yet, e.g. a committed declaration; `#name` never falls back to a directory |

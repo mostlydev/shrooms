@@ -35,7 +35,7 @@ import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-nav
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
 import { readSeatSnapshot } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
-import { refreshSetPanelView, renderSetPanel, setPanelKey, type SetPanel } from "./set-panel.js";
+import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
@@ -837,7 +837,11 @@ export async function runChatSession(
         setPanel = { mode: "pick", sets: sets.map(set => ({ name: set.name, rooms: set.members.length })), selected, notice: null };
       }
     }
-    editor.setModal(onSetPanelKey);
+    editor.setModal(onSetPanelKey, (text) => {
+      if (!setPanel || !setPanelText(setPanel, text)) return false;
+      redraw();
+      return true;
+    });
     redraw();
   };
   let rolesPanel: RolesEditorState | null = null;

@@ -132,7 +132,7 @@ export const GOAL_USAGE = [
   "tt goal add <brief> --done-when CRITERION [--in ROOM] [--set-goal SG<N>] [--stdin]",
   "tt goal add <brief> --done-when CRITERION --set <set> [--stdin]",
   "tt goal list [--all] [--in ROOM | --set <set>]",
-  "tt goal show <G<N> | SG<N>> [--in ROOM | --set <set>]",
+  "tt goal show <G<N> | SG<N>> [--in ROOM]",
   "tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]",
   "tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]"
 ].join("\n");
@@ -189,6 +189,7 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
   const setName = getStringOption(parsed, "set");
   const setGoalLink = getStringOption(parsed, "set-goal");
   if (setName && hasOption(parsed, "in")) throw new Error("Use either --set or --in, not both.");
+  if (setGoalLink && action !== "add") throw new Error("--set-goal is only used with goal add.");
 
   if (action === "list") {
     if (args.length) throw new Error(GOAL_USAGE);
@@ -205,10 +206,10 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
 
   if (action === "show") {
     if (args.length !== 1) throw new Error(GOAL_USAGE);
-    if (isSetGoalId(args[0]) || setName) {
-      if (!isSetGoalId(args[0])) throw new Error(`Set goals use SG<N> ids (got ${args[0]}).`);
+    if (setName) throw new Error("--set is only used with goal add or goal list; SG<N> ids are global.");
+    if (isSetGoalId(args[0])) {
       if (hasOption(parsed, "in")) throw new Error("Set goals are global; omit --in.");
-      const goal = runtime.commands.getSetGoal({ goal_id: args[0], ...(setName ? { set_name: setName } : {}) });
+      const goal = runtime.commands.getSetGoal({ goal_id: args[0] });
       printResult(parsed, goal, () => formatSetGoal(goal, true));
       return;
     }
@@ -245,12 +246,11 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
 
   const [goalId, status, ...rest] = args;
   if (!goalId || (status !== "done" && status !== "failed" && status !== "withdrawn")) throw new Error(GOAL_USAGE);
-  if (isSetGoalId(goalId) || setName) {
-    if (!isSetGoalId(goalId)) throw new Error(`Set goals use SG<N> ids (got ${goalId}).`);
+  if (setName) throw new Error("--set is only used with goal add or goal list; SG<N> ids are global.");
+  if (isSetGoalId(goalId)) {
     if (hasOption(parsed, "in")) throw new Error("Set goals are global; omit --in.");
     const goal = runtime.commands.closeSetGoal(identity, {
       goal_id: goalId,
-      ...(setName ? { set_name: setName } : {}),
       status,
       evidence: await readRoomText(parsed, rest),
       force: hasOption(parsed, "force")

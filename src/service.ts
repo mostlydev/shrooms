@@ -3192,7 +3192,7 @@ export class TalkingStickService {
       if (member.room_id) posByRoomId.set(member.room_id, member.position);
       posByPath.set(member.canonical_path, member.position);
     }
-    const rawChildren = this.db.prepare<[number], {
+    const rawChildren = this.db.prepare<[number, number], {
       room_id: string;
       numeric_id: number;
       brief: string;
@@ -3207,8 +3207,16 @@ export class TalkingStickService {
       FROM room_goals rg
       JOIN path_rooms pr ON pr.room_id = rg.room_id
       WHERE rg.set_goal_id = ?
-      ORDER BY pr.canonical_path ASC, rg.id ASC
-    `).all(row.id);
+      UNION ALL
+      SELECT a.room_id, a.goal_id AS numeric_id, a.brief, a.status, a.evidence, a.created_at, a.closed_at,
+        a.canonical_path
+      FROM set_goal_child_archive a
+      WHERE a.set_goal_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM room_goals rg2
+          WHERE rg2.set_goal_id = a.set_goal_id AND rg2.room_id = a.room_id AND rg2.id = a.goal_id
+        )
+    `).all(row.id, row.id);
 
     const indexed = rawChildren.map((child) => {
       const position = posByRoomId.get(child.room_id) ?? posByPath.get(child.canonical_path);
@@ -3236,10 +3244,13 @@ export class TalkingStickService {
       if (a.child.canonical_path !== b.child.canonical_path) {
         return a.child.canonical_path.localeCompare(b.child.canonical_path);
       }
+      if (a.child.created_at !== b.child.created_at) {
+        return a.child.created_at.localeCompare(b.child.created_at);
+      }
       return a.numericId - b.numericId;
     });
     const children = indexed.map((entry) => entry.child);
-    const roomsWithGoals = new Set(children.filter((child) => child.in_set).map((child) => child.room_id)).size;
+    const roomsWithGoals = new Set(children.filter((child) => child.in_set).map((child) => child.canonical_path)).size;
     const rollup: SetGoalRollup = {
       total: children.length,
       open: children.filter((child) => child.status === "open").length,

@@ -106,8 +106,10 @@ What to look for:
     "api G1 (done)  Ship API endpoint" with evidence, and "ops G1 (open)  Roll out ops config".
   - rooms status flux: summary ends with "· 1 set goal", shows "Set goals: 1 open" with "SG1 · 1/2 done, 1 open · Ship synchronized set release",
     api shows open G2 (unlinked), ops shows "G1 → SG1 · Roll out ops config", docs shows "not open yet".
-  - In tt chat, type /set (check 100x30 and 55x24): a blank row sits above the panel, header shows "1 set goal",
-    the SG1 rollup line appears below the header ("SG1 · 1/2 done, 1 open · Ship synchronized set release" wide; "SG1 · 1/2 done · ..." narrow).
+  - In tt chat, type /set (check 100x30 and 55x24): a blank row sits above the panel, the wide header shows "1 set goal"
+    (narrow 55x24 omits it so the header fits without clipping), and the SG1 rollup line appears below the header
+    ("SG1 · 1/2 done, 1 open · Ship synchronized set release" wide; "SG1 · 1/2 done · ..." narrow).
+    Press g to open the scrollable Set goals view (showing SG1's criterion and both linked children), then Esc to return to rooms.
     Press Down to ops: "G1 → SG1 · Roll out ops config" appears under ops.
     Press Enter on ops: switches to ops. Type /goals: shows "Open goals (1):" and "G1 → SG1 (open) · Roll out ops config".
     Open /set, press Enter on api, then type /goals all: shows "G1 → SG1 (done)" and "G2 (open)".

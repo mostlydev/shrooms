@@ -15,7 +15,7 @@ import { handleHealthCommand } from "../src/cli/room-commands.js";
 import { handleSetCommand } from "../src/cli/room-sets.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { readSetStatus, renderSetStatusText, setStatusReader, type SetStatusView } from "../src/cli/set-status.js";
-import { renderSetPanel, type SetPanel } from "../src/cli/set-panel.js";
+import { renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "../src/cli/set-panel.js";
 import type { ChatFormatContext } from "../src/cli/chat-format.js";
 import { openSqlite } from "../src/sqlite.js";
 import type { SetGoalWithRollup } from "../src/types.js";
@@ -227,6 +227,18 @@ describe("set goals (SG<N>)", () => {
       "add", "Nested", "--done-when", "done", "--set", "flux", "--set-goal", sg.goal_id
     ])).rejects.toThrow(/cannot use --set-goal/);
 
+    // --set is rejected on show/close; --set-goal is rejected outside add.
+    await expect(runGoalCli(f, ["show", sg.goal_id, "--set", "flux"]))
+      .rejects.toThrow(/--set is only used with goal add or goal list/);
+    await expect(runGoalCli(f, ["close", sg.goal_id, "done", "ok", "--set", "flux"]))
+      .rejects.toThrow(/--set is only used with goal add or goal list/);
+    await expect(runGoalCli(f, ["list", "--in", f.apiRoom, "--set-goal", sg.goal_id]))
+      .rejects.toThrow(/--set-goal is only used with goal add/);
+    await expect(runGoalCli(f, ["show", "G1", "--in", f.apiRoom, "--set-goal", sg.goal_id]))
+      .rejects.toThrow(/--set-goal is only used with goal add/);
+    await expect(runGoalCli(f, ["close", "G1", "done", "ok", "--in", f.apiRoom, "--set-goal", sg.goal_id]))
+      .rejects.toThrow(/--set-goal is only used with goal add/);
+
     // Closed set goal refuses new links.
     f.service.closeSetGoal({ goal_id: sg.goal_id, agent_id: "human:test", status: "done", evidence: "complete" });
     await expect(runGoalCli(f, [
@@ -396,7 +408,8 @@ describe("set goals (SG<N>)", () => {
     expect(wide).toContain("     G1 → SG1 · Ops piece");
 
     const narrow = renderSetPanel({ mode: "view", view, selected: 1, notice: null, picked: false }, 20, 54, plainContext);
-    expect(narrow[0]).toContain("1 set goal");
+    expect(narrow[0]).toBe("Set flux · 2/3 open · 2 live · 0 held · 0 blockers");
+    expect(narrow[0].length).toBeLessThanOrEqual(54);
     expect(narrow[1]).toBe("  SG1 · 1/2 done · Ship S4 rollup");
 
     const short = renderSetPanel({ mode: "view", view, selected: 1, notice: null, picked: false }, 4, 54, plainContext);
@@ -440,5 +453,104 @@ describe("set goals (SG<N>)", () => {
     expect(apiChat).toContain("G2 (open) · Unlinked cleanup");
     expect(apiChat).toContain("Goals (2):");
     expect(apiChat).toContain("G1 → SG1 (done) · API piece");
+  });
+
+  test("preserves closed linked child evidence across sole-member leave and idle room purge", () => {
+    const root = tempDir("tt-set-goals-archive-");
+    const dataDir = path.join(root, "data");
+    const api = path.join(root, "api");
+    const ops = path.join(root, "ops");
+    for (const dir of [dataDir, api, ops]) fs.mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", api]);
+    execFileSync("git", ["init", "-q", ops]);
+
+    let nowMs = Date.parse("2026-11-29T10:00:00.000Z");
+    const service = new TalkingStickService({ dataDir, now: () => new Date(nowMs) });
+    services.push(service);
+
+    const apiRoom = service.joinPath({ agent_id: "claude:sole", context_path: api }).room_id;
+    const opsRoom = service.joinPath({ agent_id: "codex:idle", context_path: ops }).room_id;
+    service.saveRoomSet({
+      name: "flux",
+      members: [
+        { canonical_path: api, room_id: apiRoom },
+        { canonical_path: ops, room_id: opsRoom }
+      ]
+    });
+    service.addSetGoal({ set_name: "flux", agent_id: "human:test", brief: "Survive room cleanup", completion_criterion: "evidence kept" });
+    service.addGoal({ room_id: apiRoom, agent_id: "claude:sole", brief: "Sole-member task", completion_criterion: "done", set_goal_id: "SG1" });
+    service.closeGoal({ room_id: apiRoom, agent_id: "claude:sole", goal_id: "G1", status: "done", evidence: "sole-member proof" });
+
+    // Sole member leaves api -> path_rooms row is deleted, yet SG1 retains the archived child + evidence!
+    service.leaveRoom({ room_id: apiRoom, agent_id: "claude:sole" });
+    expect(service.listRooms({ read_only: true }).rooms.some((r) => r.room_id === apiRoom)).toBe(false);
+
+    const afterLeave = service.getSetGoal({ goal_id: "SG1" });
+    expect(afterLeave.rollup).toMatchObject({ total: 1, done: 1, open: 0, outside_set: 0, rooms_in_set: 2, rooms_with_goals: 1 });
+    expect(afterLeave.rollup.children).toEqual([
+      expect.objectContaining({ room_id: apiRoom, room_name: "api", goal_id: "G1", status: "done", evidence: "sole-member proof", in_set: true })
+    ]);
+
+    // Link ops G1, close it, then trigger idle-room purge far in the future.
+    service.addGoal({ room_id: opsRoom, agent_id: "codex:idle", brief: "Idle room task", completion_criterion: "done", set_goal_id: "SG1" });
+    service.closeGoal({ room_id: opsRoom, agent_id: "codex:idle", goal_id: "G1", status: "done", evidence: "idle-purge proof" });
+    nowMs += 40 * 24 * 60 * 60 * 1000;
+    service.listRooms({});
+    expect(service.listRooms({ read_only: true }).rooms.some((r) => r.room_id === opsRoom)).toBe(false);
+
+    const afterPurge = service.getSetGoal({ goal_id: "SG1" });
+    expect(afterPurge.rollup).toMatchObject({ total: 2, done: 2, open: 0, rooms_in_set: 2, rooms_with_goals: 2 });
+    expect(afterPurge.rollup.children.map((c) => [c.room_name, c.status, c.evidence, c.in_set])).toEqual([
+      ["api", "done", "sole-member proof", true],
+      ["ops", "done", "idle-purge proof", true]
+    ]);
+
+    // Reopening api and adding another linked goal still counts api once in rooms_with_goals.
+    const reopenedApi = service.joinPath({ agent_id: "claude:new", context_path: api }).room_id;
+    service.addGoal({ room_id: reopenedApi, agent_id: "claude:new", brief: "Follow-up API task", completion_criterion: "done", set_goal_id: "SG1" });
+    const afterReopen = service.getSetGoal({ goal_id: "SG1" });
+    expect(afterReopen.rollup).toMatchObject({ total: 3, done: 2, open: 1, rooms_in_set: 2, rooms_with_goals: 2 });
+  });
+
+  test("narrow-height /set panel with many open set goals keeps a usable room viewport, shows explicit overflow, and opens all goals with g", () => {
+    const f = createFixture();
+    for (let i = 1; i <= 5; i++) {
+      f.service.addSetGoal({
+        set_name: "flux",
+        agent_id: "human:test",
+        brief: `Set goal number ${i}`,
+        completion_criterion: `criterion ${i}`
+      });
+    }
+    f.service.addGoal({ room_id: f.apiRoom, agent_id: "human:test", brief: "API task", completion_criterion: "done", set_goal_id: "SG1" });
+    f.service.addBlocker({ room_id: f.apiRoom, agent_id: "claude:api", body: "Need decision on API" });
+
+    const view = readSetStatus(setStatusReader(f.commands), f.commands.getRoomSet("flux")!, { kind: "none" });
+    const panel: SetPanel = { mode: "view", view, selected: 0, notice: null, picked: false };
+
+    // At height 8, width 60: 2 rows go to goals (SG1 + overflow), leaving 4 full rows for the selected room (header, members, goal, blocker).
+    const lines = renderSetPanel(panel, 8, 60, plainContext);
+    expect(lines).toHaveLength(8);
+    expect(lines[0]).toBe("Set flux · 2/3 open · 2 live · 0 held · 1 blocker");
+    expect(lines[1]).toContain("SG1 · 0/1 done · Set goal number 1");
+    expect(lines[2]).toContain("+4 more set goals · g view all · rooms goal list --set flux");
+    expect(lines[3]).toContain("› 1. api");
+    expect(lines.some((line) => line.includes("G1 → SG1 · API task"))).toBe(true);
+    expect(lines.some((line) => line.includes("B1 · Need decision on API"))).toBe(true);
+    expect(lines.at(-1)).toContain("g goals");
+
+    // Pressing `g` opens the scrollable set-goals view and reaches SG5; Esc returns to rooms without closing.
+    expect(setPanelText(panel, "g")).toBe(true);
+    expect(panel.goalsView).toBe(true);
+    for (let step = 0; step < 4; step++) setPanelKey(panel, "down");
+    const goalsLines = renderSetPanel(panel, 8, 60, plainContext);
+    expect(goalsLines[0]).toBe("Set flux · Set goals (5 open)");
+    expect(goalsLines.some((line) => line.includes("› SG5 · 0 linked · Set goal number 5"))).toBe(true);
+    expect(goalsLines.some((line) => line.includes("done when: criterion 5"))).toBe(true);
+    expect(goalsLines.at(-1)).toBe("↑↓ select · g/Esc back to rooms");
+
+    expect(setPanelKey(panel, "escape")).toEqual({ kind: "none" });
+    expect(panel.goalsView).toBe(false);
+    expect(setPanelKey(panel, "escape")).toEqual({ kind: "close" });
   });
 });

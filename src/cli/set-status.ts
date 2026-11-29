@@ -220,10 +220,11 @@ export function setGoalRollupLabel(rollup: SetGoalRollup, compact = false): stri
 
 export function setStatusSummaryLine(view: SetStatusView, compact = false): string {
   const s = view.summary;
-  const setGoalsSuffix = s.open_set_goals > 0 ? ` · ${plural(s.open_set_goals, "set goal")}` : "";
   if (compact) {
-    return `${s.rooms_open}/${s.rooms_total} open · ${s.agents_live} live · ${s.workers_held ?? "?"} held · ${plural(s.open_blockers, "blocker")}${setGoalsSuffix}`;
+    // At narrow widths the SG lines sit directly below the header; omit the set-goal count so nothing clips to a stray digit.
+    return `${s.rooms_open}/${s.rooms_total} open · ${s.agents_live} live · ${s.workers_held ?? "?"} held · ${plural(s.open_blockers, "blocker")}`;
   }
+  const setGoalsSuffix = s.open_set_goals > 0 ? ` · ${plural(s.open_set_goals, "set goal")}` : "";
   const held = s.workers_held === null ? "workers unknown" : `${plural(s.workers_held, "worker")} held`;
   return `${s.rooms_open}/${s.rooms_total} rooms open · ${plural(s.agents_live, "agent")} live · ${held} · ${plural(s.open_blockers, "open blocker")}${setGoalsSuffix}`;
 }

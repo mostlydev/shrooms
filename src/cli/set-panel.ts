@@ -8,7 +8,7 @@ import { agentStyle, paintStyle, themeStyle } from "./theme.js";
 
 export type SetPanel =
   | { mode: "pick"; sets: Array<{ name: string; rooms: number }>; selected: number; notice: string | null }
-  | { mode: "view"; view: SetStatusView; selected: number; notice: string | null; picked: boolean };
+  | { mode: "view"; view: SetStatusView; selected: number; notice: string | null; picked: boolean; goalsView?: boolean; goalSelected?: number };
 
 export type SetPanelAction =
   | { kind: "none" }
@@ -35,11 +35,42 @@ export function refreshSetPanelView(panel: Extract<SetPanel, { mode: "view" }>, 
   }
   panel.view = view;
   panel.selected = Math.max(0, Math.min(panel.selected, view.rooms.length - 1));
+  if (panel.goalsView) {
+    if (view.set_goals.length === 0) {
+      panel.goalsView = false;
+      panel.goalSelected = 0;
+    } else {
+      panel.goalSelected = Math.max(0, Math.min(panel.goalSelected ?? 0, view.set_goals.length - 1));
+    }
+  }
+}
+
+/** Toggle the scrollable set-goals view inside `/set` with `g` when open set goals exist. */
+export function setPanelText(panel: SetPanel, text: string): boolean {
+  if (panel.mode !== "view") return false;
+  if (text !== "g" && text !== "G") return false;
+  if (!panel.goalsView && panel.view.set_goals.length === 0) return false;
+  panel.notice = null;
+  panel.goalsView = !panel.goalsView;
+  panel.goalSelected = Math.max(0, Math.min(panel.goalSelected ?? 0, panel.view.set_goals.length - 1));
+  return true;
 }
 
 export function setPanelKey(panel: SetPanel, key: ChatModalKey): SetPanelAction {
-  const count = panel.mode === "pick" ? panel.sets.length : panel.view.rooms.length;
   panel.notice = null;
+  if (panel.mode === "view" && panel.goalsView) {
+    const goalCount = panel.view.set_goals.length;
+    if (key === "escape") {
+      panel.goalsView = false;
+      return { kind: "none" };
+    }
+    if (key === "up" || key === "down" || key === "page_up" || key === "page_down") {
+      const delta = key === "up" ? -1 : key === "down" ? 1 : key === "page_up" ? -10 : 10;
+      panel.goalSelected = Math.max(0, Math.min(goalCount - 1, (panel.goalSelected ?? 0) + delta));
+    }
+    return { kind: "none" };
+  }
+  const count = panel.mode === "pick" ? panel.sets.length : panel.view.rooms.length;
   if (key === "escape") return panel.mode === "view" && panel.picked ? { kind: "back" } : { kind: "close" };
   if (key === "up" || key === "down" || key === "page_up" || key === "page_down") {
     const delta = key === "up" ? -1 : key === "down" ? 1 : key === "page_up" ? -10 : 10;
@@ -111,10 +142,8 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
   const muted = (text: string) => paintStyle(context.color, themeStyle("muted", context.color_mode), text);
   const warn = (text: string) => paintStyle(context.color, themeStyle("warn", context.color_mode), text);
   const accent = (text: string) => paintStyle(context.color, themeStyle("accent", context.color_mode), text);
-  const footer = panel.notice ? warn(sanitizeChatText(panel.notice))
-    : panel.mode === "pick" ? muted("↑↓ select · Enter show · Esc close")
-    : muted(`↑↓ select · Enter open room · Esc ${panel.picked ? "back" : "close"}`);
   if (panel.mode === "pick") {
+    const footer = panel.notice ? warn(sanitizeChatText(panel.notice)) : muted("↑↓ select · Enter show · Esc close");
     const capacity = Math.max(1, height - 2);
     const start = Math.max(0, Math.min(panel.selected - capacity + 1, panel.sets.length - capacity));
     const rows = panel.sets.slice(start, start + capacity).map((set, index) => {
@@ -125,14 +154,65 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
     return [accent(`Saved sets · ${panel.sets.length}`), ...rows, footer].slice(-height);
   }
   const view = panel.view;
+  if (panel.goalsView) {
+    const goalHeader = accent(`Set ${sanitizeChatText(view.set)} · Set goals (${view.set_goals.length} open)`);
+    const goalFooter = panel.notice ? warn(sanitizeChatText(panel.notice)) : muted("↑↓ select · g/Esc back to rooms");
+    const selectedGoal = Math.max(0, Math.min(panel.goalSelected ?? 0, view.set_goals.length - 1));
+    const body: string[] = [];
+    let selectedStart = 0;
+    let selectedEnd = 0;
+    view.set_goals.forEach((goal, index) => {
+      const isSelected = index === selectedGoal;
+      const rollup = setGoalRollupLabel(goal.rollup, width < NARROW_COLUMNS);
+      const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
+      const rowLabel = `${isSelected ? "›" : " "} ${goal.goal_id} · ${rollup} · ${brief}`;
+      const lines = [isSelected ? selectedRow(context, rowLabel) : rowLabel];
+      if (isSelected) {
+        lines.push(muted(`   done when: ${sanitizeChatText(goal.completion_criterion).replace(/\s+/g, " ").trim()}`));
+        for (const child of goal.rollup.children) {
+          const outside = child.in_set ? "" : ", room no longer in set";
+          const childBrief = sanitizeChatText(child.brief).replace(/\s+/g, " ").trim();
+          lines.push(`   ${sanitizeChatText(child.room_name)} ${child.goal_id} (${child.status}${outside}) · ${childBrief}`);
+        }
+      }
+      if (isSelected) { selectedStart = body.length; selectedEnd = body.length + lines.length - 1; }
+      body.push(...lines);
+    });
+    const capacity = Math.max(1, height - 2);
+    const start = Math.min(selectedStart, Math.max(0, selectedEnd - capacity + 1));
+    return [goalHeader, ...body.slice(start, start + capacity), goalFooter].slice(-height);
+  }
+  const goalsHint = view.set_goals.length > 0 ? " · g goals" : "";
+  const footer = panel.notice ? warn(sanitizeChatText(panel.notice))
+    : muted(`↑↓ select · Enter open room${goalsHint} · Esc ${panel.picked ? "back" : "close"}`);
   const header = accent(`Set ${sanitizeChatText(view.set)} · ${setStatusSummaryLine(view, width < NARROW_COLUMNS)}`);
   const problem = view.workers_problem ? [warn(sanitizeChatText(view.workers_problem))] : [];
-  const maxGoalLines = Math.max(0, height - 3 - problem.length);
-  const goalLines = view.set_goals.slice(0, maxGoalLines).map((goal) => {
-    const rollup = setGoalRollupLabel(goal.rollup, width < NARROW_COLUMNS);
-    const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
-    return `  ${accent(goal.goal_id)} · ${rollup} · ${brief}`;
-  });
+  const available = Math.max(0, height - 2 - problem.length);
+  // Reserve at least 60% of the viewport (minimum 3 rows when space allows) for rooms so open set goals never starve them.
+  const maxGoalRows = view.set_goals.length === 0 ? 0
+    : available <= 2 ? Math.max(0, available - 1)
+    : Math.min(3, Math.max(1, available - Math.max(3, Math.ceil(available * 0.6))));
+  const goalLines: string[] = [];
+  if (maxGoalRows > 0) {
+    if (view.set_goals.length <= maxGoalRows) {
+      for (const goal of view.set_goals) {
+        const rollup = setGoalRollupLabel(goal.rollup, width < NARROW_COLUMNS);
+        const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
+        goalLines.push(`  ${accent(goal.goal_id)} · ${rollup} · ${brief}`);
+      }
+    } else if (maxGoalRows === 1) {
+      goalLines.push(muted(`  ${view.set_goals.length} open set goals · g view all · rooms goal list --set ${sanitizeChatText(view.set)}`));
+    } else {
+      const shown = view.set_goals.slice(0, maxGoalRows - 1);
+      for (const goal of shown) {
+        const rollup = setGoalRollupLabel(goal.rollup, width < NARROW_COLUMNS);
+        const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
+        goalLines.push(`  ${accent(goal.goal_id)} · ${rollup} · ${brief}`);
+      }
+      const hidden = view.set_goals.length - shown.length;
+      goalLines.push(muted(`  +${hidden} more set ${hidden === 1 ? "goal" : "goals"} · g view all · rooms goal list --set ${sanitizeChatText(view.set)}`));
+    }
+  }
   const body: string[] = [];
   let selectedStart = 0;
   let selectedEnd = 0;
