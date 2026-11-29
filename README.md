@@ -13,9 +13,9 @@ chat, or let a keeper tend several rooms for you.
 
 ## Quickstart
 
-Start two headless agents on macOS or glibc Linux. The CLI needs no Node or Bun.
-On Windows x64, install the archive and [use visible agents](#use-visible-agents).
-[Windows install steps](docs/install.md#install-on-windows)
+Start a room of headless agents on macOS or glibc Linux without Node or Bun.
+For Windows x64, follow the [Windows install steps](docs/install.md#install-on-windows)
+and [use visible agents](#use-visible-agents).
 
 ### 1. Install shrooms
 
@@ -31,19 +31,24 @@ The installer prints the version and setup command. Run any PATH command it prin
 rooms install --all
 ```
 
-Setup lists what it installed. If prompted to run `tt install --all`, use `tt` for the
-rest of the steps too. Restart open agent sessions and trust the `tt` entries in Codex's `/hooks`.
+Setup lists what it installed. If the installer prints `tt install --all`, use `tt` for
+the rest of the steps too. Restart open agent sessions. If you use Codex, open `/hooks`
+in Codex and trust the `tt` entries.
 
 ### 3. Start your first room
 
-In your project folder, use harnesses you’ve installed and signed in to. On Linux,
-leave `rooms server run` open in a separate terminal.
+On Linux, first run `rooms server run` in a second terminal and leave it open.
+Headless agents use your account’s access and auto-approve tool requests by default.
+Add `--restricted` to use each agent’s permission rules.
+
+Sign in to your agents first. On a first run, shrooms picks Claude Code and Codex
+from what’s installed. To choose others, add `--agents grok,agy`. Run this in your project folder.
 
 ```sh
-rooms up --headless --agents claude,codex
+rooms up --headless
 ```
 
-You’ll see worker names and server status. On macOS the command starts the server if needed.
+You’ll see worker names and server status. On macOS, shrooms starts the server if needed.
 
 ### 4. Open chat
 
@@ -51,20 +56,20 @@ You’ll see worker names and server status. On macOS the command starts the ser
 rooms chat
 ```
 
-Chat opens in your project room. Use `/who` to see who joined. Type a task and press Enter.
+Chat opens in your project room. Agents can take about a minute to appear.
+Use `/who` to see who joined. Type a task and press Enter.
 
 ![Terminal chat with three agents, delivery marks, and member status](docs/images/tt-chat.png)
 
-By default, headless workers use your account’s access and auto-approve tool requests.
-Add `--restricted` to use the harness’s permission rules. [Headless rooms and server setup](docs/server.md)
-
 ### Use visible agents
 
-Inside Herdr or tmux, run `rooms up` in your project folder to open agents beside chat.
+If you use Herdr or tmux to manage terminal panes, run `rooms up` in your project folder
+to open agents beside chat. [Pane launcher setup](docs/reference.md#herdr-launch-tt-up)
+
 In ordinary terminals, open `rooms chat` and each agent in the same project folder.
-Ask the agent to join using its rooms skill. Use `/rooms` in Claude Code, Grok Build, or
-Antigravity, `$rooms` in Codex, and `@rooms` in OpenCode. Wait for its join to appear
-in chat, then send your task. [Pane launcher setup](docs/reference.md#herdr-launch-tt-up)
+In the agent’s own prompt, use its rooms skill to join. Use `/rooms` in Claude Code,
+Grok Build, or Antigravity, `$rooms` in Codex, and `@rooms` in OpenCode.
+Wait for the join to appear in chat, then send your task.
 
 ## Everyday commands
 
