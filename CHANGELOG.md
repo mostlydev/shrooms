@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- `rooms gc --dry-run` and chat `/gc` show reclaimable profile records by owner and list legacy backups. Explicit cleanup removes stale session records and legacy backups, and can compact the databases.
+
 ### Changed
 
 - Long-lived workers and rooms keep bounded history, by count rather than age. The server keeps each worker's live generations and newest 20 ended ones (with their inputs, requests and enrolments), its newest 5 crashes, and the newest 5,000 audit rows plus every row a decision reads (each worker's latest pane handoff and latest-generation membership stop). Rooms keep each member's newest 20 settled delivery batches, a room's newest 100 answered visitor questions, and the latest claimed invite per harness. Anything still in flight is kept. `tt server status` counts uncertain inputs and denied requests only over retained generations.

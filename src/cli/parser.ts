@@ -48,6 +48,7 @@ const BOOLEAN_FLAGS = new Set([
   "stop",
   "text",
   "user",
+  "vacuum",
   "verbose",
   "version",
   "wait"

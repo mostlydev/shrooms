@@ -242,6 +242,31 @@ export class RoomHandoffStore {
     return deleted;
   }
 
+  /** Only explicit GC checks orphaned active logbooks against the disk. */
+  pruneOrphanedActiveSnapshots(): void {
+    const candidates = this.db.prepare<[], Pick<SnapshotRow, "snapshot_id" | "declaration_id" | "room_scope" | "source_path">>(`
+      SELECT s.snapshot_id, s.declaration_id, s.room_scope, s.source_path FROM room_handoff_snapshots s
+      WHERE s.retired = 0 AND NOT EXISTS (SELECT 1 FROM path_rooms r WHERE r.room_id = s.source_room_id)
+        AND NOT EXISTS (SELECT 1 FROM room_moves m WHERE m.snapshot_id = s.snapshot_id)
+        AND NOT EXISTS (SELECT 1 FROM room_down_attempts a WHERE a.snapshot_id = s.snapshot_id)`).all();
+    if (!candidates.length) return;
+    // A moved declaration can still own the logbook after its original
+    // source path is gone, including while a saved destination is idle-closed.
+    const live = new Set(this.db.prepare<[], { canonical_path: string }>(`
+      SELECT canonical_path FROM path_rooms UNION SELECT canonical_path FROM room_set_members`)
+      .all().map(row => declarationIdentity(row.canonical_path)).filter(Boolean).map(identity =>
+        JSON.stringify([identity!.id, identity!.scope])));
+    const remove = this.db.prepare("DELETE FROM room_handoff_snapshots WHERE snapshot_id = ?");
+    for (const candidate of candidates) {
+      if (live.has(JSON.stringify([candidate.declaration_id, candidate.room_scope]))) continue;
+      try {
+        fs.statSync(candidate.source_path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") remove.run(candidate.snapshot_id);
+      }
+    }
+  }
+
   setActivityCursor(snapshotId: string, afterEventSeq: number): void {
     this.db.prepare("UPDATE room_handoff_snapshots SET after_event_seq = ? WHERE snapshot_id = ?")
       .run(afterEventSeq, snapshotId);

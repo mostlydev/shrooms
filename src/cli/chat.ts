@@ -1,3 +1,5 @@
+import { collectProfileGarbage } from "../profile-gc.js";
+import { formatProfileGc } from "./gc.js";
 import { reconfirmLabel } from "./open-summary.js";
 import { formatRoomDown, roomDownStatusLine } from "./room-down.js";
 import { formatRoomHandoffHeader, NO_ACTIVE_ROOM_HANDOFF } from "./room-handoff-view.js";
@@ -202,6 +204,8 @@ export interface ChatSessionOptions {
    * terminal qualifies; a piped or harness-run chat leaves them pending.
    */
   profile_notices?: boolean;
+  /** Apply profile cleanup only in a console launched by the operator. */
+  profile_gc_apply?: boolean;
   input: Readable;
   output: Writable;
   terminal: boolean;
@@ -274,6 +278,7 @@ export async function handleChatCommand(
   const themeSource = explicitTheme !== undefined ? "--theme" : process.env.TT_THEME !== undefined ? "TT_THEME" : savedTheme ? "saved" : "default";
   setChatTheme(theme);
   const terminal = chatTerminalCapable(process.stdin, process.stdout, process.env);
+  const operator = runningInsideHarness() === null;
 
   // `tt chat #api` names a room; a plain positional is still a path.
   const positional = parsed.positionals[0];
@@ -292,7 +297,8 @@ export async function handleChatCommand(
     output: process.stdout,
     terminal,
     color: terminal && !process.env.NO_COLOR,
-    profile_notices: terminal && !shouldUseJson(parsed) && runningInsideHarness() === null,
+    profile_notices: terminal && !shouldUseJson(parsed) && operator,
+    profile_gc_apply: operator,
     theme_source: themeSource,
     history: parseOptionalInteger(parsed, "history") ?? DEFAULT_HISTORY,
     show_turn_events: hasOption(parsed, "events"),
@@ -2226,6 +2232,24 @@ export async function runChatSession(
         const stories = logbook.stories.flatMap(story => [`${nameOf(story.agent_id)} · handoff story`, story.body.trim()]);
         print([formatRoomHandoffHeader(summary), `Source room: ${logbook.source_path}`, logbook.context.trim(),
           ...(stories.length ? stories : ["No stories have been submitted."])].filter(Boolean).map(sanitizeChatText).join("\n"));
+        return;
+      }
+      case "gc": {
+        const action = args.trim();
+        if (action && action !== "apply" && action !== "vacuum") {
+          print("Usage: /gc [apply|vacuum]");
+          return;
+        }
+        if (action && options.profile_gc_apply === false) {
+          print("Open chat from an operator shell to apply profile GC. Use /gc to preview.");
+          return;
+        }
+        try {
+          const report = collectProfileGarbage({ dryRun: !action, vacuum: action === "vacuum" });
+          print(formatProfileGc(report, true));
+        } catch (error) {
+          print(`! ${error instanceof Error ? error.message : String(error)}`);
+        }
         return;
       }
       case "keeper": {

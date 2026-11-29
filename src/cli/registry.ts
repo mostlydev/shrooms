@@ -1,3 +1,4 @@
+import { GC_USAGE, handleGcCommand } from "./gc.js";
 import { ROOM_MOVE_USAGE } from "./room-move.js";
 import { handlePark, PARK_USAGE, ROOM_DOWN_USAGE } from "./room-down.js";
 import { ROOM_HANDOFF_USAGE, handleRoomHandoffCommand } from "./room-handoff-commands.js";
@@ -75,7 +76,7 @@ export const HELP_GROUPS = [
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
-  { title: "Setup", commands: ["install", "uninstall", "update", "prompt", "instructions", "whoami"] }
+  { title: "Setup", commands: ["install", "uninstall", "update", "prompt", "instructions", "whoami", "gc"] }
 ] as const;
 
 export function helpGroups(): Array<{ title: string; usages: string[] }> {
@@ -89,6 +90,11 @@ export function helpGroups(): Array<{ title: string; usages: string[] }> {
 }
 
 export const COMMAND_REGISTRY: CommandEntry[] = [
+  {
+    name: "gc", needsRuntime: false, startupMaintenance: false, internal: false,
+    usage: GC_USAGE, description: "Preview or reclaim stale profile data and legacy backups.",
+    handler: ({ parsed }) => handleGcCommand(parsed)
+  },
   {
     name: "opencode-hook", needsRuntime: false, startupMaintenance: false, internal: true,
     usage: "tt opencode-hook <start|end|delivery>", description: "Bridge a native OpenCode conversation.",

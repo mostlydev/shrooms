@@ -9180,6 +9180,11 @@ export class TalkingStickService {
     );
   }
 
+  /** Run the same guarded sweep as routine room maintenance. */
+  collectGarbage(): void {
+    this.purgeExpiredIdleRooms(this.now());
+  }
+
   private purgeExpiredIdleRooms(now: Date): void {
     // Hook state can precede enrollment. Bound abandoned, unjoined sessions;
     // enrolled sessions keep their high-water until their lifecycle hook ends.
