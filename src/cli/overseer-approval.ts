@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { detectVisitorReturnAddress } from "../native-wake.js";
 import type { DerivedIdentity } from "../identity.js";
-import { requestOverseerApproval, type ApprovalPrompter } from "../overseer-approval.js";
+import { approvalErrorReason, requestOverseerApproval, type ApprovalPrompter } from "../overseer-approval.js";
 import type { OverseerApprovalResult, PendingOverseerApproval } from "../types.js";
 import { hasOption, type ParsedCommand } from "./parser.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -13,17 +13,25 @@ export async function fulfillOverseerApproval(
   fallback: string,
   prompt: ApprovalPrompter
 ): Promise<OverseerApprovalResult> {
-  const decision = await Promise.resolve().then(() => prompt(pending.request)).catch(() => "unavailable" as const);
+  const outcome = await Promise.resolve().then(() => prompt(pending.request)).catch(error => ({
+    decision: "unavailable" as const, reason: `The approval prompt failed. ${approvalErrorReason(error)}`
+  }));
+  const decision = typeof outcome === "string" ? outcome : outcome.decision;
   if (decision === "declined") {
     try { pending.rememberDecline?.(); }
     catch (error) { return changedApproval(error); }
     return { overseer_approval: "declined", overseer_message: "Overseer approval declined." };
   }
   if (decision !== "approved") {
+    const reason = typeof outcome !== "string" ? outcome.reason : decision === "timed_out"
+      ? "Browser approval timed out." : "The approval prompter reported that it is unavailable.";
     try { pending.registerForManualApproval?.(); }
-    catch (error) { return changedApproval(error); }
+    catch (error) {
+      const changed = changedApproval(error);
+      return { ...changed, overseer_message: `${reason} ${changed.overseer_message}` };
+    }
     return { overseer_approval: "needs_operator",
-      overseer_message: `Operator approval needed. ${fallback}` };
+      overseer_message: `Operator approval needed. ${reason} ${fallback}` };
   }
   try {
     const inbox = pending.commit();
@@ -77,10 +85,10 @@ export async function approveRoomOverseer(
       : `Run ${command} explicitly to request overseer approval again.` };
   }
   const fallback = `Run tt overseer set ${designation.request.caller.alias} --in ${roomId} from the operator shell.`;
-  return fulfillOverseerApproval(designation, fallback, prompt ?? (request => requestOverseerApproval(request, env, () => {
+  return fulfillOverseerApproval(designation, fallback, prompt ?? (request => requestOverseerApproval(request, env, { onOpened: () => {
     const room = request.rooms[0];
     process.stderr.write(`[${automatic ? "rooms launch" : "tt overseer"}] ${automatic ? "Launch is complete. " : ""}Waiting for browser approval to designate ${request.caller.alias} for ${sanitizeChatText(room.canonical_path)}.\n`);
-  })));
+  } })));
 }
 
 export async function approveOverseerAfterLaunch(

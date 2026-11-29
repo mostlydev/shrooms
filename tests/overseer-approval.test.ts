@@ -40,16 +40,47 @@ test("browser consent requires both tokens on the exact loopback origin and is s
   expect(result).toBe("approved");
 });
 
-test("no response times out and SSH reports unavailable without opening a page", async () => {
+test("no response times out", async () => {
   expect(await promptOverseerInBrowser(request, async () => {}, 25)).toBe("timed_out");
-  expect(await requestOverseerApproval(request, { SSH_CONNECTION: "fixture" })).toBe("unavailable");
 });
 
 test("the default prompt switch also applies when a caller passes its own environment", async () => {
   expect(process.env.TT_DISABLE_OVERSEER_PROMPTS).toBe("1");
   const opened = vi.fn();
-  expect(await requestOverseerApproval(request, { DISPLAY: ":0" }, opened)).toBe("unavailable");
+  expect(await requestOverseerApproval(request, { DISPLAY: ":0" }, { onOpened: opened })).toEqual({
+    decision: "unavailable", reason: "Browser prompts are disabled by TT_DISABLE_OVERSEER_PROMPTS."
+  });
   expect(opened).not.toHaveBeenCalled();
+});
+
+test("an SSH caller gets the reason without attempting to open a browser", async () => {
+  vi.stubEnv("TT_DISABLE_OVERSEER_PROMPTS", undefined);
+  try {
+    expect(await requestOverseerApproval(request, { SSH_CONNECTION: "fixture" })).toEqual({
+      decision: "unavailable", reason: "Browser approval is unavailable over SSH."
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+test("browser opener failures report the cause without printing the secret route", async () => {
+  let secretUrl = "";
+  const outcome = await promptOverseerInBrowser(request, async url => {
+    secretUrl = url;
+    throw Object.assign(new Error(`Unable to open ${url}`), { code: 1, stderr: `Unable to open ${url}\nNo browser is registered.` });
+  });
+  expect(secretUrl).toContain("/approve/");
+  expect(outcome).toEqual({ decision: "unavailable", reason:
+    "The browser opener failed. code 1 · Unable to open [URL removed] No browser is registered." });
+  expect(JSON.stringify(outcome)).not.toContain(secretUrl);
+});
+
+test("the fallback preserves the actual reason from the prompter on one line", async () => {
+  const outcome = await fulfillOverseerApproval({ request, commit: () => { throw new Error("unexpected"); } },
+    "Run tt overseer set fixture-overseer.", async () => { throw new Error("Console lookup failed.\nNo local display."); });
+  expect(outcome).toEqual({ overseer_approval: "needs_operator",
+    overseer_message: "Operator approval needed. The approval prompt failed. Console lookup failed. No local display. Run tt overseer set fixture-overseer." });
 });
 
 test.each(["declined", "timed_out", "unavailable"] as const)("%s never commits a designation", async decision => {
