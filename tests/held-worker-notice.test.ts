@@ -285,6 +285,31 @@ describe("held-worker keeper notices", () => {
     expect(f.requests).toHaveLength(1);
   });
 
+  test("a delivery that becomes a refusal between the eligibility read and the write is left alone", async () => {
+    let at = Date.parse("2026-11-29T09:00:00.000Z");
+    let liveness: "alive" | "unknown" = "alive";
+    const f = setup({ now: () => new Date(at), keeperLiveness: () => liveness });
+    f.keeper("alpha", KEEPER, f.roomId);
+    f.held("w1", "crash_loop");
+    const server = f.make();
+    liveness = "unknown";
+    expect(await server.noticeHolds()).toBe(1);
+    expect(f.requests).toHaveLength(0);
+    at += 6 * 60_000;
+    liveness = "alive";
+    const key = { worker_id: "w1", generation: 0, hold_reason: "crash_loop" };
+    // Another writer settles the row as a refusal after the read found it eligible.
+    const rearm = (f.service as unknown as { rearmEligibleDelivery: (...args: unknown[]) => boolean }).rearmEligibleDelivery;
+    (f.service as unknown as { rearmEligibleDelivery: (...args: unknown[]) => boolean }).rearmEligibleDelivery = (...args) => {
+      f.service.db.prepare("UPDATE keeper_deliveries SET error = 'not_admitted'").run();
+      return rearm.apply(f.service, args);
+    };
+    expect(f.service.rearmWorkerHoldDelivery(key)).toBe(false);
+    expect(f.service.db.prepare<[], { status: string; error: string }>("SELECT status, error FROM keeper_deliveries").get())
+      .toEqual({ status: "failed", error: "not_admitted" });
+    expect(f.requests).toHaveLength(0);
+  });
+
   test("a refused or possibly delivered notice is never sent again", async () => {
     let at = Date.parse("2026-11-29T09:00:00.000Z");
     const f = setup({ now: () => new Date(at) });

@@ -5016,18 +5016,25 @@ export class TalkingStickService {
    */
   rearmWorkerHoldDelivery(input: { worker_id: string; generation: number; hold_reason: string }): boolean {
     const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
-    const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
-      FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = n.event_seq
-      WHERE n.worker_id = ? AND n.generation = ? AND n.hold_reason = ?
-        AND d.status = 'failed' AND d.acknowledged_at IS NULL
+    // One predicate for the cheap read and for the write, so a row that turned
+    // into a refusal, or whose keeper changed, between the two is left alone.
+    const eligible = `d.status = 'failed' AND d.acknowledged_at IS NULL
         AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
-        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
+    const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
+      FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = n.event_seq
+      WHERE n.worker_id = ? AND n.generation = ? AND n.hold_reason = ? AND ${eligible}`)
       .get(input.worker_id, input.generation, input.hold_reason, cutoff);
     if (!due) return false;
-    return this.writeTransaction(() => this.db.prepare(
-      "UPDATE keeper_deliveries SET status = 'pending', error = NULL, error_detail = NULL WHERE event_seq = ? AND status = 'failed'")
-      .run(due.event_seq).changes > 0);
+    return this.rearmEligibleDelivery(due.event_seq, eligible, cutoff);
+  }
+
+  /** The write half of rearmWorkerHoldDelivery; it re-checks eligibility under the write lock. */
+  private rearmEligibleDelivery(eventSeq: number, eligible: string, cutoff: string): boolean {
+    return this.writeTransaction(() => this.db.prepare(`UPDATE keeper_deliveries AS d
+      SET status = 'pending', error = NULL, error_detail = NULL WHERE d.event_seq = ? AND ${eligible}`)
+      .run(eventSeq, cutoff).changes > 0);
   }
 
   /** Rooms with a held-worker notice still waiting for its keeper delivery. */
