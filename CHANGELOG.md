@@ -17,6 +17,7 @@ changes will be called out under **Breaking changes**.
 - Shared target disambiguation across `up`, `down`, and `invite --in`: explicit paths (`./`, `/`, `~`) never match sets, `--set <name>` targets a set explicitly, and any clash between a saved set and a directory or open room selector refuses with `ambiguous_target`.
 - `rooms move <new-path>` rejects set names as move destinations, checks for set member collisions in preflight, fences concurrent set edits during active moves, and updates `room_set_members` atomically when a move completes.
 - `tt chat` `/rooms` renders saved sets as collapsible group headers with rolled-up counts and opens any member room (including unopened set rooms) on `Enter`.
+- `rooms status <set>` (or `--set <set>`) is a read-only live view of every room in a saved set, in saved order: room id or not-open/down/missing state, stick holder, members with harness and liveness, open goals and blockers, and every headless worker including held and stopped ones, with the one repair command for each hold. `--json` has a stable shape; an unreadable roster still shows the rooms. `tt chat` `/set [name]` shows the same view as a panel whose Enter opens a room, and `rooms set show` points at the live view.
 
 ### Fixed
 

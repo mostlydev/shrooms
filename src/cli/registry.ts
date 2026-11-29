@@ -38,7 +38,7 @@ import {
   handleWhoAmICommand
 } from "./room-commands.js";
 import type { Runtime } from "./runtime.js";
-import { handleSetCommand, SET_USAGE } from "./room-sets.js";
+import { handleSetCommand, SET_STATUS_USAGE, SET_USAGE } from "./room-sets.js";
 import { handleUpCommand, UP_USAGE } from "./up.js";
 import { handleServerCommand, SERVER_USAGE } from "./server-commands.js";
 import {
@@ -356,8 +356,8 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt health [path] [--verbose|--all]",
-    description: "Show a concise room health action card.",
+    usage: "tt health [path] [--verbose|--all]\n" + SET_STATUS_USAGE,
+    description: "Show a concise room health action card. With a saved set, show every room in it (stick, members, goals, blockers, headless workers) without joining or opening anything.",
     handler: ({ runtime, parsed }) => handleHealthCommand(requireRuntime(runtime), parsed)
   },
   {

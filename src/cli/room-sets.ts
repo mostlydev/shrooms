@@ -5,9 +5,11 @@ import { ProtocolError } from "../errors.js";
 import { resolveContextPath } from "../path-resolution.js";
 import {
   expandHomePath,
+  isPathOnlyArg,
   LITERAL_GLOB_PATTERN,
   MAX_SET_ROOMS,
   resolveTargetOrSet,
+  ROOM_SET_NAME_PATTERN,
   validateRoomSetName,
   type ResolvedTarget,
   type RoomSet
@@ -18,6 +20,7 @@ import { inspectServerState, prepareServerRoot } from "../server/root.js";
 import type { PathRoom } from "../types.js";
 import { parseLaunchAgents, type LaunchAgent } from "../workspace-launch.js";
 import { printResult } from "./output.js";
+import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import { resolveRoomSelector, RoomSelectorError } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
@@ -37,6 +40,7 @@ import {
 } from "./up-headless.js";
 
 export const SET_USAGE = "tt set list | show <name> | remove <name> [--json]";
+export const SET_STATUS_USAGE = "tt status <set> | tt status --set <set> [--json]";
 
 const SET_UP_PANE_ONLY_FLAGS = ["in", "new-tab", "new-workspace", "choose", "room", "timeout", "pane"];
 
@@ -160,7 +164,36 @@ function renderSetDetail(
     const roomId = member.room_id ? ` · ${member.room_id}` : "";
     lines.push(`  ${member.position + 1}. ${member.canonical_path}${roomId}${missing}`);
   }
+  lines.push(`Live view: rooms status ${set.name}`);
   return lines.join("\n");
+}
+
+/**
+ * The saved set `tt status`/`tt health` should show, or null for today's
+ * single-room card. Only `--set NAME`, or a bare name that is a saved set,
+ * selects one; a name that is also a directory is refused as ambiguous.
+ */
+export function statusSetTarget(runtime: Runtime, parsed: ParsedCommand, cwd = process.cwd()): RoomSet | null {
+  const forced = hasOption(parsed, "set");
+  const arg = forced ? getStringOption(parsed, "set") : parsed.positionals[0];
+  if (forced && arg === undefined) throw new Error(`--set needs a value. Usage: ${SET_STATUS_USAGE}`);
+  if (arg === undefined) return null;
+  if (!forced && (isPathOnlyArg(arg) || !ROOM_SET_NAME_PATTERN.test(arg) || !runtime.commands.getRoomSet(arg))) return null;
+  if ((forced && parsed.positionals.length > 0) || parsed.positionals.length > 1) {
+    throw new Error(`Give one set. Usage: ${SET_STATUS_USAGE}`);
+  }
+  for (const flag of ["all", "verbose"]) {
+    if (hasOption(parsed, flag)) throw new Error(`--${flag} applies to a single room. Usage: ${SET_STATUS_USAGE}`);
+  }
+  const resolved = resolveCliTargetOrSet(runtime, arg, { cwd, forceSet: forced });
+  return resolved.kind === "set" ? resolved.set : null;
+}
+
+/** `rooms status <set>`: a read-only live view of every room in a saved set. */
+export function handleSetStatus(runtime: Runtime, parsed: ParsedCommand, set: RoomSet, env: NodeJS.ProcessEnv = process.env): void {
+  const snapshot = readSeatSnapshot(resolveDataDir({ env }), { env });
+  const view = readSetStatus(setStatusReader(runtime.commands), set, snapshot);
+  printResult(parsed, view, () => renderSetStatusText(view));
 }
 
 export interface HandleSetUpInput {

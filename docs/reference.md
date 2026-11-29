@@ -54,6 +54,7 @@ tt try [path] [--park|--claim] [--after N]                # non-blocking claim/e
 tt state [path] [--all]                                   # compact room state; --all shows older rows
 tt health [path] [--verbose|--all]                        # concise safety/action check
 tt status [path] [--verbose|--all]                        # alias for health
+tt status <set> | tt status --set <set> [--json]          # read-only live view of every room in a saved set
 tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
@@ -244,10 +245,26 @@ Once saved, the same verb family accepts a saved set name or `--set <name>`:
 - `rooms up <set>` (or `rooms up --set <set>`): starts every room in the set headlessly, prints the resolved directory list and per-room outcomes, continues across individual room failures (exiting non-zero on any failure), and suppresses automatic per-room keeper approval prompts. An unreadable or unmigrated server roster refuses the whole set upfront.
 - `rooms down <set>` (or `rooms down --set <set>`): shuts down every open room in the set, continues across individual failures, and skips already-down rooms on retry without creating a second shutdown attempt.
 - `rooms invite <harness> --in <set>` (or `--set <set>`): invites `<harness>` headlessly across the set, skipping rooms where that harness already occupies a seat.
-- `rooms set list | show <name> | remove <name>`: inspects or removes a saved set definition without touching directories, rooms, or running workers.
+- `rooms set list | show <name> | remove <name>`: inspects or removes a saved set definition without touching directories, rooms, or running workers. `show` ends with a pointer to the live view.
+- `rooms status <set>` (or `rooms status --set <set>`; `health` takes the same arguments): the live view, described below.
 - `rooms move <new-path>`: rejects a saved set name as destination, refuses in preflight if `<new-path>` collides with another member in the same set, and atomically updates `room_set_members` when the move finishes.
 
 When a bare argument matches both a saved set and a directory on disk (or an open room selector on `down` / `invite --in`), the command refuses with `ambiguous_target` and tells you to pass `./<arg>` (or `--in <room-id>`) for the room or `--set <arg>` for the set. In `tt chat`, `/rooms` renders saved sets as collapsible group headers (`Enter` toggles a set header or opens a member room).
+
+#### Set status (`rooms status <set>`)
+
+`rooms status <set>` reads every room in a saved set, in the set's saved order, without joining, opening or starting anything and without writing to the database. With no argument or a path, `rooms status` is still the single-room health card; only a bare name that is a saved set, or `--set <set>`, selects the set view, and a name that is both a saved set and a directory refuses with `ambiguous_target`. For each room it shows:
+
+- the folder, the room id, and whether the room is `open`, `down`, `not open yet`, or its folder is missing on disk (a member saved before its room existed is matched by path);
+- who holds the stick, and each member with its harness and liveness (`live`, `inactive`, `gone`);
+- open goals (id and brief) and open blockers (id and first line);
+- every headless worker recorded for that room, including held, stopped and exited ones: worker id, harness, desired state, latest generation and its state, and for a held worker its hold reason and the one command that clears it (`fix: tt server resume <worker>`, `tt server restart <worker> --fresh`, or for `folder_missing` restoring the folder).
+
+The first line sums it up: rooms open / total, agents live, workers held, open blockers. If the server's worker roster cannot be read or needs migration, rooms, members, goals and blockers are still shown and one line says the workers could not be read and which command to run (`tt server status` or `tt server migrate`). The command exits 0 unless the set does not exist. The same state prints the same bytes; the text view shows no relative times.
+
+`--json` prints `{ kind: "set_status", set, rooms: [...], workers_problem, summary }`. Each room is `{ position, name, canonical_path, folder_exists, room_id, state: "open"|"down"|"not_open"|"missing", lifecycle, stick: { owner, reserved_for, room_state }, members: [{ agent_id, kind: "agent"|"console", harness, live, status, process_liveness }], goals, blockers, workers }`, with goals and blockers as the full objects `tt goal list` and `tt blocker list` return. `workers` is `[{ worker_id, harness, cwd, desired, generation, generation_state, generation_ended, state, hold_reason, remedy, start_error?, start_remedy? }]`, or `null` when the roster could not be read. `summary` is `{ rooms_total, rooms_open, agents_live, workers, workers_held, open_goals, open_blockers }` (`workers` and `workers_held` are `null` when unreadable).
+
+In `tt chat`, `/set [name]` shows the same view as a panel with one selectable row per room; held workers and their fix stand out in the warn color. `Enter` switches to an open room or opens a not-open one from its folder, and `Esc` closes. With no name and one saved set, `/set` shows it; with several, it lists them to pick from; with none, it says how to save one.
 
 ### Herdr launch (`tt up`)
 
@@ -893,6 +910,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | Ctrl+V, `/attach <file>` | Attach an image: Ctrl+V reads the clipboard (macOS `osascript`; Linux `wl-paste` or `xclip`), and a pasted or dragged-in image path does the same. The draft shows `[Image #N]`; delete the marker to drop the image. See [Images](#images) |
 | `/blockers` | Use ↑/↓ to select and read a blocker below the list, Page Up/Page Down to scroll its text, and Enter to draft a resolution. In a short terminal, Enter opens the reader, `r` drafts a resolution, and Esc returns to the list. |
 | `/roles` | Edit roles: arrows select, Space toggles, Tab switches room assignments / harness defaults, Enter applies, Esc closes (confirms a draft). `e` edits a role, `n` adds one, `i` edits project instructions, `p` previews, `v` lists notifications, `?` shows all keys. `/roles set <agent|harness> <roles|none|clear>` and `/roles default <harness> <roles|none|clear>` work as text |
+| `/set [name]` | Live view of a saved set (see [Set status](#set-status-rooms-status-set)): ↑/↓ select a room, Enter opens it, Esc closes. Without a terminal, prints the same text as `rooms status <set>` |
 | `/rooms [room]`, Ctrl+T | Open Folders, or open an exact room ID/name/path. Tab switches to the active room-only tree: `/` filters, `s` sorts, `a` toggles Active / All open. See [Room navigator](#room-navigator). Without a terminal, prints active host rooms |
 | `/go` (↑↓ choose, Enter open; Tab fills) or Alt+←/→ | Switch to another open room, including one with no agents; Ctrl+PgUp/PgDn is a fallback when the terminal captures Alt+Arrow. Drafts and memberships are kept until chat exits. `/go <dir>` (relative to the active repository's checkout) opens a directory's room even if nobody has joined it yet, e.g. a committed declaration; `#name` never falls back to a directory |
 | `/bottom` or Ctrl+End | Fullscreen: return to latest messages. Default mode: use the terminal's scroll-to-bottom shortcut |

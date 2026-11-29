@@ -33,6 +33,9 @@ import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../p
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
 import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-navigator.js";
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
+import { readSeatSnapshot } from "../seat-census.js";
+import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
+import { refreshSetPanelView, renderSetPanel, setPanelKey, type SetPanel } from "./set-panel.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
@@ -616,7 +619,7 @@ export async function runChatSession(
   };
   const openRoomTree = () => {
     if (!consoleState || !editor) { print("Use /go <directory> to open a room."); return; }
-    if (rolesPanel || memberMenu || blockersPanel) { print("Close the current editor before opening rooms."); return; }
+    if (rolesPanel || memberMenu || blockersPanel || setPanel) { print("Close the current editor before opening rooms."); return; }
     treeResolvedCache.clear();
     refreshHeadless(true);
     const sets = treeSets();
@@ -658,7 +661,7 @@ export async function runChatSession(
   };
   const openMemberMenu = (target?: string) => {
     if (roomTree) { print("Close /rooms before opening member actions."); return; }
-    if (rolesPanel || blockersPanel) { print("Close the current menu before opening member actions."); return; }
+    if (rolesPanel || blockersPanel || setPanel) { print("Close the current menu before opening member actions."); return; }
     if (!editor) { print("Use /who to list members and /kick <agent> to remove one."); return; }
     refreshMembers();
     // Lost members stay reachable: a message waits for them, and a kick ends the membership.
@@ -725,7 +728,7 @@ export async function runChatSession(
       print(rows.map(item => `${item.blocker_id} · ${sanitizeChatText(item.body)}`).join("\n") + "\n/resolve ID <answer>");
       return;
     }
-    if (roomTree || memberMenu || rolesPanel) { print("Close the current menu first."); return; }
+    if (roomTree || memberMenu || rolesPanel || setPanel) { print("Close the current menu first."); return; }
     blockersPanel = { rows, selected: 0, offset: 0, reading: false };
     editor.setModal(key => {
       if (!blockersPanel) return;
@@ -760,6 +763,81 @@ export async function runChatSession(
     });
     redraw();
   };
+  let setPanel: SetPanel | null = null;
+  const readSetView = (name: string) => {
+    const set = runtime.commands.getRoomSet(name);
+    if (!set) return null;
+    let snapshot: ServerSnapshot;
+    try { snapshot = readSeatSnapshot(resolveDataDir()); }
+    catch { snapshot = { kind: "unavailable", reason: "state" }; }
+    return readSetStatus(setStatusReader(runtime.commands), set, snapshot);
+  };
+  const refreshSetPanel = () => {
+    if (setPanel?.mode !== "view") return;
+    refreshSetPanelView(setPanel, readSetView(setPanel.view.set));
+  };
+  const closeSetPanel = () => { setPanel = null; editor?.setModal(null); };
+  const onSetPanelKey = (key: ChatModalKey) => {
+    if (!setPanel) return;
+    const panel = setPanel;
+    try {
+      const action = setPanelKey(panel, key);
+      if (action.kind === "close") closeSetPanel();
+      else if (action.kind === "back") openSet("");
+      else if (action.kind === "show") {
+        const view = readSetView(action.name);
+        if (!view) panel.notice = `No saved set named "${action.name}".`;
+        else setPanel = { mode: "view", view, selected: 0, notice: null, picked: true };
+      } else if (action.kind === "room" || action.kind === "go") {
+        if (!consoleState) { panel.notice = "This console shows one room; open it with tt chat in that folder."; redraw(); return; }
+        const room = action.kind === "room"
+          ? runtime.commands.listRooms({}).rooms.find(room => room.room_id === action.id && room.state !== "closed")
+            ?? openRoomAtPath(action.path, true)
+          : openRoomAtPath(action.path, true);
+        if (!room) throw new Error("Directory is no longer available.");
+        closeSetPanel();
+        switchTo(room, true);
+      }
+    } catch (error) {
+      if (setPanel) setPanel.notice = sanitizeChatText(error instanceof Error ? error.message : String(error));
+    }
+    redraw();
+  };
+  const openSet = (args: string) => {
+    const name = args.trim();
+    if (!editor) {
+      const sets = runtime.commands.listRoomSets();
+      const chosen = name || (sets.length === 1 ? sets[0].name : "");
+      if (!chosen) {
+        print(sets.length ? `Saved sets: ${sets.map(set => sanitizeChatText(set.name)).join(", ")}. Use /set <name>.`
+          : "No saved sets. Save one with: rooms up <dir1> <dir2> --save <name>");
+        return;
+      }
+      const view = readSetView(chosen);
+      print(view ? sanitizeChatText(renderSetStatusText(view)) : `No saved set named "${sanitizeChatText(chosen)}". /set lists saved sets.`);
+      return;
+    }
+    if (roomTree || memberMenu || rolesPanel || blockersPanel) { print("Close the current menu first."); return; }
+    if (name) {
+      const view = readSetView(name);
+      if (!view) { closeSetPanel(); print(`No saved set named "${sanitizeChatText(name)}". /set lists saved sets.`); return; }
+      setPanel = { mode: "view", view, selected: 0, notice: null, picked: false };
+    } else {
+      const sets = runtime.commands.listRoomSets();
+      if (!sets.length) { closeSetPanel(); print("No saved sets. Save one with: rooms up <dir1> <dir2> --save <name>"); return; }
+      if (sets.length === 1) {
+        const view = readSetView(sets[0].name);
+        if (!view) { closeSetPanel(); print("That saved set was just removed."); return; }
+        setPanel = { mode: "view", view, selected: 0, notice: null, picked: false };
+      } else {
+        const previous = setPanel?.mode === "view" ? setPanel.view.set : null;
+        const selected = Math.max(0, sets.findIndex(set => set.name === previous));
+        setPanel = { mode: "pick", sets: sets.map(set => ({ name: set.name, rooms: set.members.length })), selected, notice: null };
+      }
+    }
+    editor.setModal(onSetPanelKey);
+    redraw();
+  };
   let rolesPanel: RolesEditorState | null = null;
   let rolesBase = { projectText: "", defaults: {} as Record<string, string[]>, versions: {} as Record<string, number>, version: 0 };
   let roleBusy = false;
@@ -771,6 +849,7 @@ export async function runChatSession(
   const rolesPanelLines = () => roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
     : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
+    : setPanel ? renderSetPanel(setPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : undefined;
   const closeRolesPanel = () => {
     rolesPanel = null;
@@ -793,7 +872,7 @@ export async function runChatSession(
     }
   };
   const openRolesPanel = (selection?: Pick<RolesEditorState, "tab" | "row" | "col">) => {
-    if (roomTree || memberMenu) { print("Close the current panel before opening /roles."); return; }
+    if (roomTree || memberMenu || setPanel) { print("Close the current panel before opening /roles."); return; }
     const { version, assignments } = runtime.commands.getRoomRoles({ room_id: roomId });
     rolePreviewKey = null;
     const file = resolveInstructionPaths(roleOptions).project;
@@ -1910,6 +1989,10 @@ export async function runChatSession(
         openBlockers(args);
         return;
       }
+      case "set": {
+        openSet(args);
+        return;
+      }
       case "resolve": {
         const resolution = /^(B[1-9]\d*)\s+([\s\S]+)$/i.exec(args);
         if (!resolution) { print("Use /resolve ID <answer>."); return; }
@@ -2617,7 +2700,8 @@ export async function runChatSession(
           announceBlockers();
           const changed = refreshStrip();
           refreshTree();
-          if (changed || headlessChanged || roomTree) redraw();
+          refreshSetPanel();
+          if (changed || headlessChanged || roomTree || setPanel) redraw();
         } else if (headlessChanged) redraw();
         hydrateReceipts(result.events);
         for (const event of result.events) {
