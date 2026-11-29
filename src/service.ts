@@ -7,6 +7,7 @@ import type {
   GoalOutcome,
   InviteMode,
   OverseerInboxSummary,
+  PendingOverseerApproval,
   RoomBlocker,
   RoomBlockerEvent,
   RoomGoal,
@@ -249,6 +250,8 @@ interface VisitorRequestRow {
   return_pid: number | null;
   return_process_started_at: string | null;
 }
+
+type AutomaticOverseerRequestStatus = "requested" | "declined" | "needs_operator" | "approved";
 
 interface OverseerInboxRow {
   inbox_id: string;
@@ -4595,7 +4598,7 @@ export class TalkingStickService {
     }
   }
 
-  registerOverseer(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): OverseerInboxSummary {
+  private verifiedOverseerInbox(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): OverseerInboxRow {
     assertNonEmpty(input.agent_id, "agent_id");
     const alias = input.alias.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(alias)) {
@@ -4611,23 +4614,36 @@ export class TalkingStickService {
     const inbox = { ...endpoint, alias, agent_id: input.agent_id, inbox_id: randomUUID(),
       pid: endpoint.pid, process_started_at: endpoint.process_started_at };
     if (!this.overseerAlive(inbox)) throw new ProtocolError("invalid_input", "The overseer's exact process could not be verified.");
+    return inbox;
+  }
+
+  private sameOverseerIncarnation(left: OverseerInboxRow, right: OverseerInboxRow): boolean {
+    const fields = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
+    return fields.every(field => left[field] === right[field]);
+  }
+
+  registerOverseer(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): OverseerInboxSummary {
+    const inbox = this.verifiedOverseerInbox(input);
     return this.writeTransaction(() => {
-      const existing = this.overseerInbox(alias);
+      const existing = this.overseerInbox(inbox.alias);
       if (existing) {
-        const fields = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
-        if (fields.every(field => inbox[field] === existing[field])) return this.publicOverseer(existing);
-        throw new ProtocolError("invalid_input", "That alias is already registered. Unregister its old inbox first.");
+        if (this.sameOverseerIncarnation(inbox, existing)) return this.publicOverseer(existing);
+        throw new ProtocolError("overseer_alias_in_use", "That alias is already registered to another session.");
       }
-      if (this.db.prepare("SELECT 1 FROM overseer_inboxes WHERE host_id = ? AND harness_session_id = ?")
-        .get(inbox.host_id, inbox.harness_session_id)) {
-        throw new ProtocolError("overseer_registered", "This session already has an inbox.");
-      }
-      this.db.prepare(`INSERT INTO overseer_inboxes
-        (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(inbox.inbox_id, alias, inbox.agent_id, inbox.harness_session_id,
-          inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret);
+      this.insertOverseerInbox(inbox);
       return this.publicOverseer(inbox);
     });
+  }
+
+  private insertOverseerInbox(inbox: OverseerInboxRow): void {
+    if (this.db.prepare("SELECT 1 FROM overseer_inboxes WHERE host_id = ? AND harness_session_id = ?")
+      .get(inbox.host_id, inbox.harness_session_id)) {
+      throw new ProtocolError("overseer_registered", "This session already has an inbox.");
+    }
+    this.db.prepare(`INSERT INTO overseer_inboxes
+      (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id,
+        inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret);
   }
 
   unregisterOverseer(input: { alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null }): boolean {
@@ -4658,23 +4674,174 @@ export class TalkingStickService {
       const previous = this.designatedOverseer(input.room_id);
       const inbox = input.alias === null ? null : this.overseerInbox(input.alias.trim().toLowerCase());
       if (input.alias !== null && !inbox) throw new ProtocolError("overseer_not_found", "No registered overseer matches that alias.");
-      if (inbox && this.db.prepare(`SELECT 1 FROM room_members WHERE room_id = ? AND
-        (agent_id = ? OR (harness_session_id = ? AND COALESCE(harness_host_id, host_id) = ?)) LIMIT 1`)
-        .get(input.room_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id)) {
-        throw new ProtocolError("overseer_registered", "A room member cannot oversee that same room.");
-      }
+      if (inbox) this.assertOverseerIsNotMember(room.room_id, inbox);
       if (previous?.inbox_id === inbox?.inbox_id) return this.getRoomOverseer(input.room_id);
-      this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_changed'
-        WHERE room_id = ? AND status = 'pending'`).run(input.room_id);
-      if (inbox) {
-        this.db.prepare(`INSERT INTO room_overseers (room_id, inbox_id) VALUES (?, ?)
-          ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id`).run(input.room_id, inbox.inbox_id);
-      } else {
-        this.db.prepare("DELETE FROM room_overseers WHERE room_id = ?").run(input.room_id);
-      }
-      this.roomLifecycleEvent(room, input.agent_id, "overseer_changed", this.now(), null,
-        inbox ? `Overseer set to ${inbox.alias}` : "Overseer cleared");
+      this.setRoomOverseerLocked(room, input.agent_id, inbox ?? null);
       return this.getRoomOverseer(input.room_id);
+    });
+  }
+
+  private overseerMember(roomId: string, inbox: OverseerInboxRow): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM room_members WHERE room_id = ? AND
+      (agent_id = ? OR (harness_session_id = ? AND COALESCE(harness_host_id, host_id) = ?)) LIMIT 1`)
+      .get(roomId, inbox.agent_id, inbox.harness_session_id, inbox.host_id);
+  }
+
+  private assertOverseerIsNotMember(roomId: string, inbox: OverseerInboxRow): void {
+    if (this.overseerMember(roomId, inbox)) {
+      throw new ProtocolError("overseer_registered", "A room member cannot oversee that same room.");
+    }
+  }
+
+  private setRoomOverseerLocked(room: PathRoomRow, actor: string, inbox: OverseerInboxRow | null): void {
+    this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_changed'
+      WHERE room_id = ? AND status = 'pending'`).run(room.room_id);
+    if (inbox) {
+      this.db.prepare(`INSERT INTO room_overseers (room_id, inbox_id) VALUES (?, ?)
+        ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id`).run(room.room_id, inbox.inbox_id);
+    } else {
+      this.db.prepare("DELETE FROM room_overseers WHERE room_id = ?").run(room.room_id);
+    }
+    this.roomLifecycleEvent(room, actor, "overseer_changed", this.now(), null,
+      inbox ? `Overseer set to ${inbox.alias}` : "Overseer cleared");
+  }
+
+  private roomOverseerRevision(roomId: string): number | null {
+    return this.db.prepare<[string], { seq: number | null }>(`SELECT MAX(event_seq) AS seq FROM room_events
+      WHERE room_id = ? AND event_type IN ('overseer_changed', 'room_moved', 'close')`).get(roomId)!.seq;
+  }
+
+  prepareOverseerDesignation(input: { room_id: string; alias: string; agent_id: string; endpoint: VisitorReturnAddressInput;
+    automatic: boolean }): PendingOverseerApproval | {
+    preserved?: string;
+    prior?: { status: AutomaticOverseerRequestStatus; alias: string; registered: boolean };
+  } {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      const caller = this.verifiedOverseerInbox(input);
+      if (room.state === "closed" || this.roomMoves.source(room.room_id)) {
+        throw new ProtocolError("room_closed", "Choose an open room that has not moved.");
+      }
+      if (input.automatic && this.overseerMember(room.room_id, caller)) return {};
+      this.assertOverseerIsNotMember(room.room_id, caller);
+      const previous = this.designatedOverseer(room.room_id);
+      if (previous && (input.automatic || previous.alias === caller.alias) && this.sameOverseerIncarnation(previous, caller)) return {};
+      if (previous && input.automatic) return { preserved: previous.alias };
+
+      // Reuse the calling session's inbox on automatic launches.
+      const registeredSession = this.overseerInboxForSession(caller);
+      const registered = input.automatic ? registeredSession : this.overseerInbox(caller.alias);
+      if (!registered && registeredSession) {
+        throw new ProtocolError("overseer_registered", `This session has an inbox named ${registeredSession.alias}.`);
+      }
+      if (registered && !this.sameOverseerIncarnation(registered, caller)) {
+        throw new ProtocolError("overseer_alias_in_use", "This inbox belongs to another session. Request its transfer with tt overseer register.");
+      }
+      const inbox = registered ?? caller;
+      if (!registered && this.overseerInbox(inbox.alias)) {
+        throw new ProtocolError("overseer_alias_in_use", "That alias is already registered to another session.");
+      }
+      const key = [room.room_id, inbox.host_id, inbox.harness_session_id] as const;
+      const remember = (status: AutomaticOverseerRequestStatus) => {
+        if (!input.automatic) return;
+        this.db.prepare(`UPDATE overseer_automatic_approval_requests SET status = ?
+          WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).run(status, ...key);
+      };
+      if (input.automatic) {
+        const prior = this.db.prepare<[string, string, string], { status: AutomaticOverseerRequestStatus }>(
+          `SELECT status FROM overseer_automatic_approval_requests WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).get(...key);
+        if (prior) return { prior: { status: prior.status, alias: inbox.alias, registered: !!registered } };
+        this.db.prepare(`INSERT INTO overseer_automatic_approval_requests (room_id, host_id, harness_session_id, status)
+          VALUES (?, ?, ?, 'requested')`).run(...key);
+      }
+      const revision = this.roomOverseerRevision(room.room_id);
+      const request = this.overseerApprovalRequest(inbox, [room], previous);
+      const checkTarget = () => {
+        const current = this.overseerInbox(inbox.alias);
+        const target = this.requireRoom(room.room_id);
+        const matches = registered ? current?.inbox_id === registered.inbox_id &&
+          this.sameOverseerIncarnation(current, registered) : !current;
+        if (!matches || !this.overseerAlive(inbox) || target.state === "closed" || target.canonical_path !== room.canonical_path ||
+            this.roomMoves.source(room.room_id) || this.roomOverseerRevision(room.room_id) !== revision ||
+            this.designatedOverseer(room.room_id)?.inbox_id !== previous?.inbox_id) {
+          throw new ProtocolError("overseer_approval_stale", "The room or inbox changed while approval was pending.");
+        }
+        this.assertOverseerIsNotMember(room.room_id, inbox);
+        return target;
+      };
+      return {
+        request,
+        commit: () => this.writeTransaction(() => {
+          const target = checkTarget();
+          if (!registered) this.insertOverseerInbox(inbox);
+          this.setRoomOverseerLocked(target, inbox.agent_id, inbox);
+          remember("approved");
+          return this.publicOverseer(inbox);
+        }),
+        ...(input.automatic ? { rememberDecline: () => this.writeTransaction(() => remember("declined")) } : {}),
+        ...(!registered || input.automatic ? { registerForManualApproval: () => this.writeTransaction(() => {
+          checkTarget();
+          if (!registered) this.insertOverseerInbox(inbox);
+          remember("needs_operator");
+        }) } : {})
+      };
+    });
+  }
+
+  private overseerApprovalRequest(inbox: OverseerInboxRow, rooms: PathRoomRow[], previous?: OverseerInboxRow) {
+    return {
+      caller: { alias: inbox.alias, agent_id: inbox.agent_id, pid: inbox.pid, transport: inbox.transport },
+      rooms: rooms.map(({ room_id, canonical_path }) => ({ room_id, canonical_path })),
+      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.overseerAlive(previous) } } : {})
+    };
+  }
+
+  private overseerInboxForSession(inbox: OverseerInboxRow): OverseerInboxRow | undefined {
+    return this.db.prepare<[string, string], OverseerInboxRow>("SELECT * FROM overseer_inboxes WHERE host_id = ? AND harness_session_id = ?")
+      .get(inbox.host_id, inbox.harness_session_id);
+  }
+
+  private overseerRooms(inboxId: string): PathRoomRow[] {
+    return this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_overseers r
+      JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ? ORDER BY room_id`).all(inboxId);
+  }
+
+  prepareOverseerTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): PendingOverseerApproval {
+    return this.writeTransaction(() => {
+      const caller = this.verifiedOverseerInbox(input);
+      const inbox = this.overseerInbox(caller.alias);
+      if (!inbox || this.sameOverseerIncarnation(inbox, caller)) {
+        throw new ProtocolError("overseer_approval_stale", "The alias registration changed. Run tt overseer register again.");
+      }
+      const existingSession = this.overseerInboxForSession(caller);
+      if (existingSession && existingSession.inbox_id !== inbox.inbox_id) {
+        throw new ProtocolError("overseer_registered", "The requesting session already has another inbox.");
+      }
+      const rooms = this.overseerRooms(inbox.inbox_id);
+      for (const room of rooms) this.assertOverseerIsNotMember(room.room_id, caller);
+      const snapshot = (entries: PathRoomRow[]) => JSON.stringify(entries.map(room =>
+        [room.room_id, room.canonical_path, room.state === "closed", this.roomOverseerRevision(room.room_id)]));
+      const roster = snapshot(rooms);
+      return { request: this.overseerApprovalRequest(caller, rooms, inbox), commit: () => this.writeTransaction(() => {
+        const current = this.overseerInbox(inbox.alias);
+        if (!current || current.inbox_id !== inbox.inbox_id || !this.sameOverseerIncarnation(current, inbox) ||
+            !this.overseerAlive(caller) || snapshot(this.overseerRooms(inbox.inbox_id)) !== roster) {
+          throw new ProtocolError("overseer_approval_stale", "The inbox or its rooms changed while approval was pending.");
+        }
+        for (const room of rooms) this.assertOverseerIsNotMember(room.room_id, caller);
+        const other = this.overseerInboxForSession(caller);
+        if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("overseer_registered", "The requesting session already has another inbox.");
+        this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_changed'
+          WHERE inbox_id = ? AND status IN ('pending', 'dispatching')`).run(inbox.inbox_id);
+        this.db.prepare(`UPDATE overseer_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
+          process_started_at = ?, transport = ?, address = ?, secret = ? WHERE inbox_id = ?`)
+          .run(caller.agent_id, caller.harness_session_id, caller.host_id, caller.pid, caller.process_started_at,
+            caller.transport, caller.address, caller.secret, inbox.inbox_id);
+        const now = this.now();
+        for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "overseer_changed", now, null,
+          `Overseer ${caller.alias} moved to ${caller.agent_id}`);
+        return this.publicOverseer(caller);
+      }) };
     });
   }
 
@@ -4744,7 +4911,8 @@ export class TalkingStickService {
           SELECT 1 FROM room_overseers WHERE room_id = ? AND inbox_id = ?)`)
         .run(row.event_seq, row.room_id, row.inbox_id).changes), () => {
       try {
-        if (this.designatedOverseer(row.room_id)?.inbox_id === row.inbox_id) return true;
+        const current = this.designatedOverseer(row.room_id);
+        if (current?.inbox_id === row.inbox_id && this.sameOverseerIncarnation(current, claimed.inbox)) return true;
         finish({ outcome: "failed", error: "overseer_changed" });
       } catch {
         // An asynchronous transport callback must fail closed if the DB is unavailable.

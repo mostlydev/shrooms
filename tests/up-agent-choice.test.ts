@@ -1,3 +1,4 @@
+import type { ApprovalPrompter } from "../src/overseer-approval.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import {
   saveAgentChoice
 } from "../src/launch-defaults.js";
 import type { LaunchAgent } from "../src/workspace-launch.js";
-import { launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
+import { acquireLaunchLock, launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
 import { FakeHerdr } from "./fixtures/fake-herdr.js";
 
 const tempRoots: string[] = [];
@@ -168,7 +169,7 @@ function setup(installed: string[] = ["claude", "codex", "grok", "opencode", "ag
     activateRoom: () => { room.lifecycle = undefined; },
     getRoomState: () => ({ members: herdr.members() })
   } } as unknown as Runtime;
-  const up = async (args: string[], options: { tty?: boolean; markers?: NodeJS.ProcessEnv; pick?: AgentPickerPrompt } = {}) => {
+  const up = async (args: string[], options: { tty?: boolean; markers?: NodeJS.ProcessEnv; pick?: AgentPickerPrompt; approvalPrompter?: ApprovalPrompter } = {}) => {
     const output: string[] = [];
     const progress: string[] = [];
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output.push(String(chunk)); return true; });
@@ -179,13 +180,13 @@ function setup(installed: string[] = ["claude", "codex", "grok", "opencode", "ag
         homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
         stdinIsTTY: options.tty ?? false, stdoutIsTTY: options.tty ?? false,
         startLocalChat: async () => {},
-        pickAgents: options.pick
+        pickAgents: options.pick, approvalPrompter: options.approvalPrompter
       });
     } finally { stdout.mockRestore(); stderr.mockRestore(); }
     return { output: output.join(""), progress: progress.join("") };
   };
   const launched = () => herdr.calls.filter((call) => call[1] === "split").length;
-  return { up, dataDir, repo, launched, room, herdr };
+  return { up, dataDir, repo, launched, room, herdr, runtime };
 }
 
 describe("tt up agent choice", () => {
@@ -372,4 +373,25 @@ describe("tt up recovers stale room launches", () => {
     expect(result.output).toContain("claude: confirmed");
     expect(room.lifecycle).toBeUndefined();
   });
+});
+
+test("pane up finishes launching and drops its lock before requesting approval", async () => {
+  const { up, dataDir, repo, launched, runtime } = setup();
+  const room = { room_id: "room-1", canonical_path: repo };
+  const commit = vi.fn();
+  runtime.commands.prepareOverseerDesignation = () => ({ request: {
+    caller: { alias: "fixture", agent_id: "codex:fixture", transport: "codex_queue", pid: 1234 },
+    rooms: [room]
+  }, commit });
+  const prompt = vi.fn<ApprovalPrompter>(async () => {
+    expect(launched()).toBe(1);
+    acquireLaunchLock(dataDir, repo, { timeoutMs: 10 })();
+    return "declined";
+  });
+  const result = await up(["--agents", "claude", "--json"], {
+    markers: { CODEX_THREAD_ID: "b906826a-c8a9-4e27-ad16-1bdfc68fa212" }, approvalPrompter: prompt
+  });
+  expect(prompt).toHaveBeenCalledOnce();
+  expect(commit).not.toHaveBeenCalled();
+  expect(JSON.parse(result.output)).toMatchObject({ status: "launched", overseer_approval: "declined" });
 });

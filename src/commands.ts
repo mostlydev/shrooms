@@ -178,6 +178,14 @@ export class TalkingStickCommands {
     return this.service.registerOverseer({ alias, agent_id: identity.agent_id, endpoint });
   }
 
+  prepareOverseerDesignation(input: Parameters<TalkingStickService["prepareOverseerDesignation"]>[0]) {
+    return this.service.prepareOverseerDesignation(input);
+  }
+
+  prepareOverseerTakeover(input: Parameters<TalkingStickService["prepareOverseerTakeover"]>[0]) {
+    return this.service.prepareOverseerTakeover(input);
+  }
+
   unregisterOverseer(identity: DerivedIdentity, alias: string) {
     return this.service.unregisterOverseer({ alias, agent_id: identity.agent_id,
       harness_session_id: identity.process_metadata.harness_session_id,

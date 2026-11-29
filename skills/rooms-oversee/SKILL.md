@@ -36,7 +36,7 @@ same command resumes an interrupted move.
 
 ## Speak for the operator in a room
 
-Register your native inbox with `tt overseer register <alias>` and check `tt overseer show --in <room> --json`. If this room has no designation, ask the operator once to run `tt overseer set <alias> --in <room>` or use `/overseer set <alias>` in chat. The verified delegate appears as `overseer <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
+Register your native inbox with `tt overseer register <alias>` and check `tt overseer show --in <room> --json`. A native launch or invite can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `tt overseer set <alias> --in <room>` or use `/overseer set <alias>` in chat. The verified delegate appears as `overseer <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
 
 Relay the operator's exact scope and any reserved decisions. Include the reviewed SHA and required evidence on merge and release approvals. Use the blocker resolution flow when a room raises a question. Delegation does not grant the talking stick or change permissions on the host.
 
@@ -109,7 +109,7 @@ If the operator wants ongoing notifications, register this session once with
 with `tt overseer set <alias> --in <room>`. This inbox receives new blockers,
 blocker closures and goal outcomes. Acknowledge an envelope with the supplied
 `tt ack` command. Read `tt room brief` for detail or when push is unavailable.
-A session can belong to another room while overseeing this one. Clear this room’s designation before joining it.
+If this session replaces an earlier one, register the same alias to request one approval for all rooms using it. A session can belong to another room while overseeing this one. Clear this room’s designation before joining it.
 
 A `tt room ask` with a return address can push replies to this session
 independently of the designation. When push is unavailable, wait once with

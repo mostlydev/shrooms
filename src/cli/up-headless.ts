@@ -1,3 +1,5 @@
+import type { ApprovalPrompter } from "../overseer-approval.js";
+import { approveOverseerAfterLaunch } from "./overseer-approval.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -46,6 +48,7 @@ const PANE_ONLY_FLAGS = ["in", "new-tab", "new-workspace", "save", "choose", "ro
 const PREFIX = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 
 export interface HeadlessUpOptions {
+  approvalPrompter?: ApprovalPrompter;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -418,6 +421,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const root = prepareSupervisorRoot(dataDir, env);
   const release = acquireLaunchLock(dataDir, roomPath);
   let workers: HeadlessWorker[];
+  let targetRoomId: string;
   try {
     const store = new SupervisorStore(supervisorPaths(root.dir).database);
     try {
@@ -427,6 +431,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       plan(readSupervisorWorkers(store.db), readMembers(room?.room_id), []);
       const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
         ?? runtime.commands.openRoom({ context_path: cwd });
+      targetRoomId = target.room_id;
       if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);
       workers = store.transaction(() => {
@@ -464,7 +469,9 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
 
   const service = ensureService(dataDir, root, platform, options, launchctl, searchPath);
   const result = buildResult(workers.some((worker) => worker.action === "added" || worker.action === "restart_queued") ? "started" : "nothing_to_add", workers, service);
-  printResult(parsed, result, () => renderHeadless(result));
+  const approval = service.state === "not_started" ? undefined
+    : await approveOverseerAfterLaunch(runtime, parsed, targetRoomId, env, options.approvalPrompter);
+  printResult(parsed, { ...result, ...approval }, () => [renderHeadless(result), approval?.overseer_message].filter(Boolean).join("\n"));
   if (service.state === "not_started") process.exitCode = 1;
 }
 

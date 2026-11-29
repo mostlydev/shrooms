@@ -1,3 +1,5 @@
+import type { ApprovalPrompter } from "../overseer-approval.js";
+import { approveOverseerAfterLaunch } from "./overseer-approval.js";
 import { resolveDataDir } from "../config.js";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
@@ -63,6 +65,7 @@ export interface UpCommandOptions {
   startLocalChat?: (runtime: Runtime, contextPath: string, roomId: string) => Promise<void>;
   pickAgents?: AgentPickerPrompt;
   headless?: HeadlessUpOptions;
+  approvalPrompter?: ApprovalPrompter;
 }
 
 const pickAgentsInTerminal: AgentPickerPrompt = (picker, roomName) =>
@@ -82,7 +85,7 @@ export async function handleUpCommand(
   const env = options.env ?? process.env;
   // Supervised workers have no panes, chat or launch record: a separate path.
   if (hasOption(parsed, "headless")) {
-    await handleHeadlessUp(runtime, parsed, { env, homeDir: options.homeDir, ...options.headless });
+    await handleHeadlessUp(runtime, parsed, { env, homeDir: options.homeDir, approvalPrompter: options.approvalPrompter, ...options.headless });
     return;
   }
   if (hasOption(parsed, "prefix") || hasOption(parsed, "restricted")) {
@@ -193,6 +196,7 @@ export async function handleUpCommand(
   // launcher cannot act on the same stale view of the room and record.
   const release = preview ? () => {} : acquireLaunchLock(dataDir, roomKey);
   let localChatRoomId: string | null = null;
+  let completed: { plan: WorkspaceLaunchPlan; result: WorkspaceLaunchResult; roomId: string | null } | undefined;
   try {
     let record: LaunchRecord | null = null;
     let recordWarning: string | undefined;
@@ -302,12 +306,17 @@ export async function handleUpCommand(
       }
     }
     if (options.onResult) options.onResult(result);
-    else {
-      printResult(parsed, result, () => renderResult(plan, result));
-      if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
-    }
+    else completed = { plan, result, roomId: targetRoomId };
   } finally {
     release();
+  }
+  if (completed) {
+    const { result, plan, roomId } = completed;
+    const approval = roomId && (result.status === "launched" || result.status === "nothing_to_do" ||
+      result.agents.some(agent => agent.state === "started" || agent.state === "confirmed"))
+      ? await approveOverseerAfterLaunch(runtime, parsed, roomId, env, options.approvalPrompter) : undefined;
+    printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result), approval?.overseer_message].filter(Boolean).join("\n"));
+    if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
   }
   // The invoking pane becomes chat only after the launch lock has been
   // released. This same process stays attached to the caller's terminal.

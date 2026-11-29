@@ -1,3 +1,4 @@
+import { acquireLaunchLock } from "../src/launch-record.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -80,7 +81,7 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
     const row = store().worker(worker);
     return row ? JSON.parse(row.spec_json) : null;
   };
-  return { root, home, repo, other, bin, dataDir, env, up, store, spec, launchctl, installs,
+  return { root, home, repo, other, bin, dataDir, env, up, store, spec, launchctl, installs, runtime,
     setLoaded: (value: boolean) => { loaded = value; } };
 }
 
@@ -423,4 +424,27 @@ describe("tt up --headless", () => {
     expect(headlessPrefix("!!!")).toBe("room");
     expect(headlessPrefix("a".repeat(60))).toHaveLength(40);
   });
+});
+
+test("headless up keeps the launched worker when the approval waits for the operator", async () => {
+  const f = setup();
+  f.env.CODEX_THREAD_ID = "b906826a-c8a9-4e27-ad16-1bdfc68fa212";
+  const commit = vi.fn();
+  f.runtime.commands.prepareOverseerDesignation = () => ({ request: {
+    caller: { alias: "fixture", agent_id: "codex:fixture", transport: "codex_queue", pid: 1234 },
+    rooms: [{ room_id: "room-1", canonical_path: f.repo }]
+  }, commit });
+  let sawRunning = false;
+  const result = await f.up(["--agents", "claude"], {
+    approvalPrompter: async () => {
+      const running = f.store().worker("shrooms-claude")?.desired === "running";
+      acquireLaunchLock(f.dataDir, f.repo, { timeoutMs: 10 })();
+      sawRunning = running;
+      return "timed_out";
+    }
+  });
+  expect(sawRunning).toBe(true);
+  expect(result).toMatchObject({ status: "started", overseer_approval: "needs_operator" });
+  expect(result.overseer_message).toContain("tt overseer set fixture --in room-1");
+  expect(commit).not.toHaveBeenCalled();
 });
