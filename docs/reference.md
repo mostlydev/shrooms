@@ -468,6 +468,11 @@ immediately revoke a live lease.
 
 ### Room goals
 
+`tt join` and a successful `tt take` show a short summary of open room goals and blockers
+when it changes for that caller. The line marks blockers the caller raised and is omitted
+when nothing is open. In JSON it appears as `open_summary`. In chat, use `/goals` and
+`/blockers` to read those items.
+
 A goal belongs to the room. Give it a brief and a completion criterion that the
 room can test. An outside manager can add a goal without joining the room.
 

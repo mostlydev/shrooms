@@ -14,6 +14,7 @@ export interface CliSession {
   guardian_pid?: number | null;
   guardian_process_started_at?: string | null;
   event_cursor_seq?: number;
+  last_open_summary?: string;
   /** Proves this session to the room after a lost membership; keep private. */
   recovery_credential?: string;
   updated_at: string;
@@ -163,6 +164,25 @@ export function findCliSessionByRoom(
         session.agent_id === agentId && session.room_id === roomId
     ) ?? null
   );
+}
+
+// Join and take share this receipt across CLI processes. Updating it under
+// the session lock keeps concurrent calls from emitting the same reminder.
+export function claimOpenSummary(
+  sessionPath: string,
+  agentId: string,
+  roomId: string,
+  summary: string | undefined
+): string | undefined {
+  return withSessionLock(sessionPath, () => {
+    const sessions = readCliSessions(sessionPath);
+    const session = sessions.find((candidate) =>
+      candidate.agent_id === agentId && candidate.room_id === roomId);
+    if (!session || session.last_open_summary === summary) return undefined;
+    session.last_open_summary = summary;
+    writeCliSessionsUnlocked(sessionPath, sessions);
+    return summary;
+  });
 }
 
 export function clearCliSessionLease(

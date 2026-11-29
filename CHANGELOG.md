@@ -20,6 +20,8 @@ changes will be called out under **Breaking changes**.
 
 - Restyled the loopback browser keeper and set approval pages (along with their launch-test and confirmation views) with a self-contained modern sans-serif layout, inline mushroom mark, and warm light/dark theme (`prefers-color-scheme`) under a per-request CSP style nonce while keeping session identity, PID, replacement warnings, full folder paths, and separated Approve/Decline buttons clear.
 
+- `tt join` and `tt take` show changed open goals and blockers in one short line. Unlinked blockers suggest `--goal` when the room has open goals, and goal list and show label room goals and set goals.
+
 ### Fixed
 
 - `tt server restart` no longer leaves a dead generation for a whole 30-second tick: the server starts the next generation as soon as the old process has exited. Until then `tt server status` and chat show the restart as pending, and a `tt server stop` or `pause` in that window says it cancels the pending restart (#308).

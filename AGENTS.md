@@ -22,6 +22,22 @@ This repo uses strict TypeScript with ESM (`"type": "module"` and `moduleResolut
 - On a room-wide question, only the agent that last held or released the stick answers. Other agents reply only to add or correct information.
 - Every tag push, deploy build, server restart, and release-verification step has exactly one named owner, set in the approval or plan. Nobody else runs that step, even if it looks stalled or the owner seems slow. If you think the owner is stuck, say so in the room and ask the keeper rather than acting on it yourself.
 
+## Room workflow
+
+- The liaison reads the live roles list, assigns each stage to someone who holds that role,
+  and posts the assignments in the room.
+- Follow the stage order: architect → implementer → reviewer → tester. Say why when a
+  stage does not apply.
+- Each adjacent stage has a different owner. Review and testing are independent of implementation.
+- When two agents hold architect, debate the design briefly and post one agreed design
+  before implementation starts.
+- Apply the same order to PRs. The reviewer checks the exact head and the tester runs
+  the pinned check for that head.
+- Keep turn handoffs to one or two lines stating what the turn did and why. Use the
+  posted assignments for who goes next.
+- Bring independent reasoning to each stage. Compare your evidence with peers' accounts
+  and report any differences.
+
 ## Review, Release, and Deploy
 
 - Use isolated branches or worktrees for implementation. Before writing to the shared checkout, verify `your_turn` and a live guardian. Preserve other operators' work.

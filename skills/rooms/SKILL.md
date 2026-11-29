@@ -32,6 +32,20 @@ For a greeting or membership-only wake, acknowledge supplied events, answer in c
 
 An explicit task given with the skill still runs normally: join, then work the loop below. This section applies only when there is nothing to do yet.
 
+## Operating model
+
+- When a room uses roles, the liaison reads the live roles list and posts the stage
+  assignments. Assign each stage to someone who holds that role.
+- Follow the stage order: architect → implementer → reviewer → tester. Say why when a
+  stage does not apply.
+- Each adjacent stage has a different owner. Review and testing are independent of implementation.
+- When two agents hold architect, debate the design briefly and post one agreed design
+  before implementation starts.
+- Keep turn handoffs to one or two lines stating what the turn did and why. Use the
+  posted assignments for who goes next.
+- Bring independent reasoning to each stage. Compare your evidence with peers' accounts
+  and report any differences.
+
 ## The loop
 
 1. Join once:
@@ -161,7 +175,7 @@ When the operator, a manager or a visitor gives you work, check that you know wh
 
 ## Room blockers
 
-When progress needs a higher-level decision, use `tt blocker add --stdin` with the facts and one clear question. Check `tt blocker list` before raising one, on join, and on turn handoff. An operator's approval to merge or release is such a decision: once the work is otherwise ready, reviewed and checked, raise a blocker for any approval not already given, rather than asking in chat. Raise one per independent decision. With a designated keeper, the blocker goes directly to its inbox. Scoped answers from that keeper carry the operator’s authority. Use `tt blocker withdraw ID <reason>` when an item no longer applies. If the decision changes, withdraw the old item and raise a new one.
+When progress needs a higher-level decision, use `tt blocker add --stdin` with the facts and one clear question. Check `tt blocker list` before raising one, on join, and on turn handoff. Link a blocker to its room goal with `--goal G<N>` when it belongs to one. An operator's approval to merge or release is such a decision: once the work is otherwise ready, reviewed and checked, raise a blocker for any approval not already given, rather than asking in chat. Raise one per independent decision. With a designated keeper, the blocker goes directly to its inbox. Scoped answers from that keeper carry the operator’s authority. Use `tt blocker withdraw ID <reason>` when an item no longer applies. If the decision changes, withdraw the old item and raise a new one.
 
 Continue work within your existing authority. When only blocked work remains, or when the room reaches three open blockers, finish safe cleanup, release the stick and park. In a wake envelope, `· resolves ID` in the event header marks an answer that closed a blocker. In JSON, look for `payload.resolves`. A mention in the message body is a suggestion or discussion. Resolve your own room’s blocker only when the operator directed you in your harness, using `tt msg send room --resolves ID <answer>`. Shared edits still require a normal turn.
 
@@ -210,13 +224,13 @@ tt handoff import <directory> --json                      # import an exported b
 
 A **turn handoff** transfers writer ownership of the talking stick (`tt release`, `tt pass`, `tt assign`). Test before handing off a turn unless no meaningful check exists. Keep quick checks inside the turn; do not idle-hold while waiting on long CI or external work.
 
-Normally release with a concise JSON turn handoff:
+Use the status to describe the work and why it mattered. For the required `next_action` field, refer to the posted assignment:
 
 ```sh
 tt release --stdin <<'JSON'
 {
-  "status": "What changed and what verification passed.",
-  "next_action": "The concrete next step.",
+  "status": "Checked the migration against an older database to confirm it preserves saved stories.",
+  "next_action": "See the posted stage assignment.",
   "artifacts": []
 }
 JSON

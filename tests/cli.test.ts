@@ -2030,6 +2030,40 @@ describe("tt notes", () => {
       event_type: "goal_closed", goal: { goal_id: "G1", status: "done", evidence: "Build passed at abc1234" } }));
   });
 
+  test("join and take share a sparse open-work reminder per caller", async () => {
+    const { project } = setupIsolatedCli(tempDirs);
+    const member = ["--agent", "human:open-work"];
+    const other = ["--agent", "human:other-reader"];
+    const json = async (...args: string[]) => JSON.parse(await captureStdout([...args, "--json"]));
+    const { room_id, open_summary } = await json("join", project, ...member);
+    const room = ["--in", room_id];
+    expect(open_summary).toBeUndefined();
+    expect((await json("blocker", "add", "Before any goal", ...room, ...member)).goal_hint).toBeUndefined();
+    await expect(captureStdout(["goal", "add", "Missing criterion", ...room, ...member]))
+      .rejects.toThrow('Use tt goal add "brief" --done-when "completion criterion".');
+    await json("goal", "add", "Check the build", "--done-when", "Build passes", ...room, ...member);
+    expect(await captureStdout(["goal", "list", ...room, "--text"])).toContain("Room goal G1 (open)");
+    expect(await captureStdout(["goal", "show", "G1", ...room, "--text"])).toContain("Room goal G1 (open)");
+    expect((await json("blocker", "add", "Linked", "--goal", "G1", ...room, ...member)).goal_hint).toBeUndefined();
+    expect(await captureStdout(["blocker", "add", "Unlinked", ...room, ...member, "--text"]))
+      .toContain("Open goals: G1 — pass --goal G<N> if this blocker belongs to one.");
+
+    const reminder = "Open: G1 · B1 (yours), B2 (yours), B3 (yours)";
+    expect(await captureStdout(["join", project, ...member, "--text"])).toContain(reminder);
+    expect((await json("join", project, ...member)).open_summary).toBeUndefined();
+    expect((await json("join", project, ...other)).open_summary).toBe("Open: G1 · B1, B2, B3");
+
+    await json("blocker", "withdraw", "B3", "Scope clarified", ...room, ...member);
+    try {
+      const take = await json("take", project, ...member);
+      expect(take.status).toBe("your_turn");
+      expect(take.open_summary).toBe("Open: G1 · B1 (yours), B2 (yours)");
+      expect((await json("join", project, ...member)).open_summary).toBeUndefined();
+    } finally {
+      await releaseIfHeld(project, "human:open-work");
+    }
+  });
+
   test("an outside caller can still resolve a blocker without joining when no keeper is designated", async () => {
     const { project } = setupIsolatedCli(tempDirs);
     const call = async (...args: string[]) => JSON.parse(await captureStdout([...args, "--json"]));
