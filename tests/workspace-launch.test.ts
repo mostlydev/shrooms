@@ -145,6 +145,32 @@ describe("tt up planning", () => {
     ]);
   });
 
+  test("every pane step carries the launcher's data and server locations when they are set", () => {
+    const { base, repo } = fixture();
+    const stateEnv = { ...base.env, TALKING_STICK_DATA_DIR: "/scratch/data", TT_SERVER_STATE_DIR: "/scratch/server",
+      TT_SERVER_SOCKET_DIR: "/scratch/sock" };
+    const forwarded = ["--env", "TT_ROOM=<room-id>", "--env", "TALKING_STICK_DATA_DIR=/scratch/data",
+      "--env", "TT_SERVER_STATE_DIR=/scratch/server", "--env", "TT_SERVER_SOCKET_DIR=/scratch/sock"];
+    // In the current tab: each agent's own split.
+    const here = planWorkspaceLaunch({ ...base, env: stateEnv });
+    expect(here.steps.filter((step) => step.kind === "split").map((step) => step.argv.slice(step.argv.indexOf("--env"), -1)))
+      .toEqual([forwarded, forwarded]);
+    // A new tab and a new workspace: the anchor that chat and the first agent share.
+    for (const topology of ["new-tab", "new-workspace"] as const) {
+      const plan = planWorkspaceLaunch({ ...base, topology, env: stateEnv });
+      const creating = plan.steps.filter((step) => step.kind === "anchor" || step.kind === "split");
+      expect(creating.length).toBeGreaterThan(1);
+      for (const step of creating) expect(step.argv.join(" ")).toContain(forwarded.join(" "));
+    }
+    // Only what the launcher was given is passed on, and a relative data directory is made absolute.
+    const partial = planWorkspaceLaunch({ ...base, env: { ...base.env, TALKING_STICK_DATA_DIR: "rel/data", TT_SERVER_STATE_DIR: "  " } });
+    const split = partial.steps.find((step) => step.kind === "split")!.argv;
+    expect(split.filter((arg) => arg.includes("="))).toEqual(["TT_ROOM=<room-id>", `TALKING_STICK_DATA_DIR=${path.resolve("rel/data")}`]);
+    // Nothing set: the steps are what they were.
+    expect(planWorkspaceLaunch(base).steps.find((step) => step.kind === "split")!.argv).toEqual(
+      ["herdr", "pane", "split", "--pane", "w1:p1", "--direction", "right", "--cwd", repo, "--env", "TT_ROOM=<room-id>", "--no-focus"]);
+  });
+
   test("a new tab anchors chat and places agents beside then below it", () => {
     const { base, repo } = fixture();
     const plan = planWorkspaceLaunch({ ...base, topology: "new-tab" });

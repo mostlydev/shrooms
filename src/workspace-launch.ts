@@ -426,7 +426,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     : [];
   const steps = input.herdr && !blocked
     ? planSteps(input.topology, input.herdr, canonicalPath, chat.action === "launch", agents,
-        input.pin_room_id ?? input.room?.room_id ?? "<room-id>", input.agent_env)
+        input.pin_room_id ?? input.room?.room_id ?? "<room-id>", input.agent_env, paneStateEnv(env))
     : [];
 
   return {
@@ -495,6 +495,28 @@ function decideAgent(
   return { action: "launch" };
 }
 
+/** Where tt keeps its rooms and finds its server. A pane must agree with the command that opened it. */
+const PANE_STATE_ENV = ["TALKING_STICK_DATA_DIR", "TT_SERVER_STATE_DIR", "TT_SERVER_SOCKET_DIR"] as const;
+
+/**
+ * A pane takes its environment from the tmux or Herdr session, not from the
+ * shell that ran the launch. So a launcher pointed at its own data directory or
+ * server passes that on; without it the pane's agent and its hooks would use
+ * the defaults and join a different room database.
+ */
+export function paneStateEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const forwarded: Record<string, string> = {};
+  for (const name of PANE_STATE_ENV) {
+    const value = env[name]?.trim();
+    if (!value) continue;
+    // tt resolves a relative data directory against the launcher's folder; the pane
+    // starts in the room's folder, so it gets the resolved path. The server
+    // locations are only valid when absolute and pass through as they are.
+    forwarded[name] = name === "TALKING_STICK_DATA_DIR" ? path.resolve(value) : value;
+  }
+  return forwarded;
+}
+
 function planSteps(
   topology: LaunchTopology,
   herdr: HerdrContext,
@@ -502,11 +524,14 @@ function planSteps(
   openChat: boolean,
   agents: LaunchAgentPlan[],
   pinRoomId: string,
-  agentEnv?: Partial<Record<LaunchAgent, Record<string, string>>>
+  agentEnv?: Partial<Record<LaunchAgent, Record<string, string>>>,
+  stateEnv: Record<string, string> = {}
 ): LaunchStep[] {
   const steps: LaunchStep[] = [];
-  // Every tt command in a launched pane inherits the pinned room.
-  const pin = ["--env", `TT_ROOM=${pinRoomId}`];
+  // Every tt command in a launched pane inherits the pinned room, and the
+  // launcher's own data and server locations when it was pointed at them.
+  const pin = ["--env", `TT_ROOM=${pinRoomId}`,
+    ...Object.entries(stateEnv).flatMap(([key, value]) => ["--env", `${key}=${value}`])];
   const launching = agents.filter((agent) => agent.action === "launch");
   if (!openChat && launching.length === 0) return steps;
   // New tabs/workspaces get a fresh anchor. In the current tab, the caller
