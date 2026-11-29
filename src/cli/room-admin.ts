@@ -92,6 +92,7 @@ export async function handleKeeperCommand(
   const identity = deriveCliIdentity(parsed);
   if (action === "register") {
     if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use keeper set to designate it for a room.");
+    if (hasOption(parsed, "set")) throw new Error("Register the inbox on its own. Use keeper set <alias> --set <set> to designate it for a saved set.");
     try {
       const inbox = runtime.commands.registerKeeper(identity, alias);
       printResult(parsed, inbox, () => `Registered keeper inbox ${inbox.alias} via ${inbox.transport}.`);
@@ -112,6 +113,7 @@ export async function handleKeeperCommand(
   }
   if (action === "unregister") {
     if (hasOption(parsed, "in")) throw new Error("Use keeper clear to remove one room's designation.");
+    if (hasOption(parsed, "set")) throw new Error("Use keeper clear --set <set> to remove a saved set's approval.");
     const unregistered = runtime.commands.unregisterKeeper(identity, alias);
     printResult(parsed, { unregistered }, () => unregistered ? "Keeper inbox unregistered." : "No such keeper inbox.");
     return;

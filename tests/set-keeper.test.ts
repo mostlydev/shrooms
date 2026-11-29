@@ -267,6 +267,63 @@ describe("set-wide keeper approval", () => {
     expect(f.service.getSetKeeper("flux")!.keeper!.alias).toBe(holder);
   });
 
+  test("a folder dropped in the same re-save that adds another leaves the approval, so putting it back asks again", async () => {
+    const f = setup();
+    seedFlux(f);
+    const extra = f.repo("extra");
+    await f.approve("alpha", async () => "approved");
+    // Drop web and add extra in one re-save; the operator never approves extra.
+    f.save([f.api, f.docs, extra]);
+    expect(f.service.getSetKeeper("flux")).toMatchObject({ status: "needs_renewal", new_paths: [extra],
+      approved_paths: [f.api, f.docs].sort() });
+    // Swap extra back out for web: web was removed, so it is new again.
+    f.save([f.api, f.docs, f.web]);
+    expect(f.service.getSetKeeper("flux")).toMatchObject({ status: "needs_renewal", new_paths: [f.web],
+      approved_paths: [f.api, f.docs].sort() });
+  });
+
+  test("a room move drops the old path from the approval", async () => {
+    const f = setup();
+    seedFlux(f);
+    await f.approve("alpha", async () => "approved");
+    const moved = f.repo("moved");
+    // What finishRoomMove does to the set, followed by its narrowing step.
+    const narrow = (f.service as unknown as { narrowSetApproval: (name: string) => void }).narrowSetApproval.bind(f.service);
+    f.service.db.prepare("UPDATE room_set_members SET canonical_path = ? WHERE set_name = 'flux' AND canonical_path = ?").run(moved, f.api);
+    narrow("flux");
+    expect(f.service.getSetKeeper("flux")).toMatchObject({ status: "needs_renewal", new_paths: [moved] });
+    expect(f.service.getSetKeeper("flux")!.approved_paths).not.toContain(f.api);
+    // Moving back does not restore the approval for the old path.
+    f.service.db.prepare("UPDATE room_set_members SET canonical_path = ? WHERE set_name = 'flux' AND canonical_path = ?").run(f.api, moved);
+    narrow("flux");
+    expect(f.service.getSetKeeper("flux")).toMatchObject({ status: "needs_renewal", new_paths: [f.api] });
+  });
+
+  test("replacing a set keeper fails if that keeper changed session while the approval was pending", async () => {
+    const f = setup();
+    // A set whose only folder is not open: no room revision changes when its keeper moves session.
+    f.save([f.docs], "s2");
+    await f.approve("alpha", async () => "approved", undefined, "s2");
+    const holder = f.service.getSetKeeper("s2")!.keeper!;
+    const result = await f.approve("gamma", async (request) => {
+      expect(request.previous).toMatchObject({ agent_id: "codex:alpha" });
+      f.service.prepareKeeperTakeover({ alias: holder.alias, agent_id: "codex:alpha2", endpoint: f.endpoint("alpha2", 5151) }).commit();
+      return "approved";
+    }, "gamma", "s2");
+    expect(result?.keeper_approval).toBe("changed");
+    expect(f.service.getSetKeeper("s2")!.keeper).toMatchObject({ alias: holder.alias, agent_id: "codex:alpha2" });
+  });
+
+  test("keeper register and unregister reject --set", async () => {
+    const f = setup();
+    seedFlux(f);
+    for (const action of ["register", "unregister"]) {
+      await expect(withEnv({ TALKING_STICK_DATA_DIR: f.dataDir }, () =>
+        handleKeeperCommand(f.runtime, parseCommand(["keeper", action, "beta", "--set", "flux", "--agent", "human:test"]))))
+        .rejects.toThrow(/--set <set>/);
+    }
+  });
+
   test.each([
     ["the roster", (f: Fixture) => f.save([f.api, f.web])],
     ["a room opening", (f: Fixture) => f.open(f.docs)],

@@ -4619,6 +4619,8 @@ export class TalkingStickService {
       this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
         `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`, keeperAlias);
       this.roomSets.relocateMember(source.canonical_path, destination.canonical_path, destination.room_id);
+      // The old path leaves every set's approval; the new one needs approving.
+      for (const setName of this.roomSets.setsContainingPath(destination.canonical_path)) this.narrowSetApproval(setName);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });
@@ -5315,16 +5317,21 @@ export class TalkingStickService {
       .run(name, inboxId, JSON.stringify(sorted), setRosterHash(sorted), this.now().toISOString());
   }
 
-  /** A roster that shrank inside its approval keeps it; the approval then covers only the remaining paths. */
+  /**
+   * An approval covers only paths still in the set. A path that leaves the
+   * roster, by a re-save or a move, is dropped from it at once, also when
+   * another path was added in the same change, so putting it back asks again.
+   */
   private narrowSetApproval(name: string): void {
     const row = this.setKeeperRow(name);
     const set = this.roomSets.get(name);
     if (!row || !set) return;
-    const approved = new Set(JSON.parse(row.approved_paths_json) as string[]);
-    const roster = [...new Set(set.members.map((member) => member.canonical_path))].sort();
-    if (!roster.every((entry) => approved.has(entry)) || setRosterHash(roster) === row.roster_hash) return;
+    const approved = JSON.parse(row.approved_paths_json) as string[];
+    const roster = new Set(set.members.map((member) => member.canonical_path));
+    const remaining = [...new Set(approved.filter((entry) => roster.has(entry)))].sort();
+    if (remaining.length === new Set(approved).size) return;
     this.db.prepare("UPDATE set_keepers SET approved_paths_json = ?, roster_hash = ? WHERE set_name = ?")
-      .run(JSON.stringify(roster), setRosterHash(roster), name);
+      .run(JSON.stringify(remaining), setRosterHash(remaining), name);
   }
 
   /**
@@ -5399,7 +5406,12 @@ export class TalkingStickService {
           this.sameKeeperIncarnation(current, registered) : !current;
         const currentSet = this.roomSets.get(name);
         const replanned = currentSet ? this.planSetFolders(currentSet, inbox, approved, replace) : [];
-        if (!matches || !this.keeperAlive(inbox) || !currentSet || JSON.stringify([
+        // The keeper shown as being replaced must still be that same session, and
+        // an unregistered caller must not have registered under another alias meanwhile.
+        const replaced = previous ? this.keeperInboxById(previous.inbox_id) : undefined;
+        const previousChanged = Boolean(previous && (!replaced || !this.sameKeeperIncarnation(replaced, previous)));
+        const registeredElsewhere = !registered && Boolean(this.keeperInboxForSession(inbox));
+        if (!matches || previousChanged || registeredElsewhere || !this.keeperAlive(inbox) || !currentSet || JSON.stringify([
           currentSet.members.map((member) => member.canonical_path), this.setKeeperRow(name) ?? null,
           replanned.map(({ room: _room, ...folder }) => folder),
           replanned.map(({ room }) => room && [room.room_id, room.canonical_path, this.roomKeeperRevision(room.room_id)])
