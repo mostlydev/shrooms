@@ -38,6 +38,7 @@ import {
 import { kickAndStop, previewKickStop } from "./kick-stop.js";
 import { describeLossCauseShort, isDormant } from "../lost-member.js";
 import { registerNativeWake, type Runtime } from "./runtime.js";
+import { handleSetStatus, statusSetTarget } from "./room-sets.js";
 
 export function handleListCommand(
   runtime: Runtime,
@@ -292,6 +293,11 @@ export function handleHealthCommand(
   runtime: Runtime,
   parsed: ParsedCommand
 ): void {
+  const set = statusSetTarget(runtime, parsed);
+  if (set) {
+    handleSetStatus(runtime, parsed, set);
+    return;
+  }
   const identity = deriveCliIdentity(parsed);
   const contextPath = parsed.positionals[0] ?? process.cwd();
   const verbose = hasOption(parsed, "verbose") || hasOption(parsed, "all");

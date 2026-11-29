@@ -101,6 +101,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "keeper", usage: "/keeper [set <alias>|clear]", description: "show or change the room’s keeper" },
   { name: "up", usage: "/up", description: "reopen this room" },
   { name: "rooms", usage: "/rooms [room]", description: "browse host rooms or folders; / filter, Tab views (Ctrl+T)" },
+  { name: "set", usage: "/set [name]", description: "live view of a saved set: stick, goals, blockers, held workers; Enter opens a room" },
   { name: "go", usage: "/go <room|dir>", description: "choose an open room with ↑↓ Enter; a directory opens its room" },
   { name: "attach", usage: "/attach <file>", description: "add an image to the draft (Ctrl+V pastes the clipboard's image)" },
   { name: "older", usage: "/older", description: "load an earlier page of saved messages" },
