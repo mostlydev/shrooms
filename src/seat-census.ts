@@ -2,7 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveContextPath } from "./path-resolution.js";
 import { isLiveMember } from "./launch-identity.js";
-import type { ServerWorkerStatus } from "./server/snapshot.js";
+import { holdRemedy } from "./server/hold-remedy.js";
+import { readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import type { RoomMember } from "./types.js";
 import type { LaunchAgent } from "./workspace-launch.js";
 
@@ -27,10 +28,35 @@ export function realDirectoryPath(dir: string): string {
   }
 }
 
-/** True when a server worker's cwd resolves to the same room. */
-export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string): boolean {
+/** The canonical path of the room a folder belongs to, or null when unknown. */
+export type RoomResolver = (cwd: string) => string | null;
+
+/**
+ * A cached resolver over the room database's own lookup (the deepest
+ * existing room on the path, as join and chat use). A failed lookup is null.
+ */
+export function roomResolver(peek: (cwd: string) => { room_path: string }): RoomResolver {
+  const cache = new Map<string, string | null>();
+  return (cwd) => {
+    if (!cache.has(cwd)) {
+      let room: string | null = null;
+      try { room = peek(cwd).room_path; } catch { room = null; }
+      cache.set(cwd, room);
+    }
+    return cache.get(cwd) ?? null;
+  };
+}
+
+/**
+ * True when a server worker's cwd resolves to the same room. With a resolver
+ * the room database decides, so a nested room keeps its own workers; without
+ * one (or when it knows nothing) the folder's intrinsic room path is used.
+ */
+export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string, resolveRoom?: RoomResolver): boolean {
   const realRoom = realDirectoryPath(roomCanonicalPath);
   if (realDirectoryPath(workerCwd) === realRoom) return true;
+  const resolved = resolveRoom?.(workerCwd);
+  if (resolved) return realDirectoryPath(resolved) === realRoom;
   if (!fs.statSync(workerCwd, { throwIfNoEntry: false })?.isDirectory()) return false;
   try {
     return realDirectoryPath(resolveContextPath(workerCwd).room_path) === realRoom;
@@ -39,13 +65,48 @@ export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string
   }
 }
 
-/** True when a server worker is actively running, starting, or has a live generation. */
+/**
+ * True when a server worker holds its harness seat: running (even held),
+ * paused, or stopped with a generation that has not ended yet.
+ */
 export function isActiveServerWorker(worker: ServerWorkerStatus): boolean {
-  if (worker.desired === "running" && !worker.hold_reason) return true;
-  if (worker.generation && worker.generation.ended_at === null) {
-    return true;
+  if (worker.desired === "running" || worker.desired === "paused") return true;
+  return Boolean(worker.generation && worker.generation.ended_at === null);
+}
+
+/** The workers the census counts, or why they could not be read. Only a server that was never set up has none. */
+export type SeatRoster =
+  | { kind: "known"; workers: ServerWorkerStatus[] }
+  | { kind: "unknown"; detail: string; remedy: string };
+
+export function seatRoster(snapshot: ServerSnapshot): SeatRoster {
+  if (snapshot.kind === "ready") return { kind: "known", workers: snapshot.workers };
+  const problem = snapshotProblem(snapshot);
+  if (problem === null) return { kind: "known", workers: [] };
+  return { kind: "unknown", detail: `Cannot tell which headless workers hold seats here. ${problem}`,
+    remedy: snapshot.kind === "needs_migration" ? "tt server migrate" : "tt server status" };
+}
+
+const ROSTER_READ_ATTEMPTS = 4;
+const ROSTER_RETRY_MS = 60;
+
+export function readSeatRoster(dataDir: string, env?: NodeJS.ProcessEnv): SeatRoster {
+  // The snapshot gives a busy database 25 ms. A launch should not be refused for one busy moment.
+  let snapshot = readServerSnapshot(dataDir, { env });
+  for (let attempt = 1; snapshot.kind === "unavailable" && snapshot.reason !== "state" && attempt < ROSTER_READ_ATTEMPTS; attempt++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ROSTER_RETRY_MS);
+    snapshot = readServerSnapshot(dataDir, { env });
   }
-  return false;
+  return seatRoster(snapshot);
+}
+
+function workerSeatState(worker: ServerWorkerStatus): { state: string; next?: string } {
+  if (worker.desired === "running" && worker.hold_reason) {
+    return { state: `held: ${worker.hold_reason}`, next: holdRemedy(worker.worker_id, worker.hold_reason) };
+  }
+  if (worker.desired === "paused") return { state: "paused", next: `tt server resume ${worker.worker_id}` };
+  if (worker.desired === "stopped") return { state: "stopping", next: "wait for it to exit, then try again" };
+  return { state: worker.generation?.state ?? "starting" };
 }
 
 /**
@@ -58,6 +119,7 @@ export function findOccupiedSeat(input: {
   roomCanonicalPath: string;
   members: readonly RoomMember[];
   workers: readonly ServerWorkerStatus[];
+  resolveRoom?: RoomResolver;
 }): SeatOccupant | null {
   const label = seatHarnessLabel(input.harness);
   const liveMember = input.members.find((member) =>
@@ -74,18 +136,19 @@ export function findOccupiedSeat(input: {
   }
   const activeWorker = input.workers.find((worker) =>
     worker.harness === input.harness &&
-    workerBelongsToRoom(worker.cwd, input.roomCanonicalPath) &&
+    workerBelongsToRoom(worker.cwd, input.roomCanonicalPath, input.resolveRoom) &&
     isActiveServerWorker(worker)
   );
   if (activeWorker) {
-    const state = activeWorker.generation?.state ?? "starting";
+    const { state, next } = workerSeatState(activeWorker);
     return {
       source: "worker",
       harness: input.harness,
       id: activeWorker.worker_id,
       state,
       cwd: activeWorker.cwd,
-      detail: `${label} already has a headless worker ${activeWorker.worker_id} (${state}) for this room (${activeWorker.cwd}).`
+      detail: `${label} already has a headless worker ${activeWorker.worker_id} (${state}) for this room (${activeWorker.cwd}).` +
+        (next ? ` Next: ${next}.` : "")
     };
   }
   return null;

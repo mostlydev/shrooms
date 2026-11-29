@@ -418,6 +418,93 @@ describe("tt up --headless", () => {
     expect(t.spec("shrooms-claude").env).toEqual([{ name: "PATH", from: "literal", value: `${local}:${t.bin}` }]);
   });
 
+  test("a live pane member keeps its seat: preview and launch skip it and start the rest", async () => {
+    const t = setup();
+    const member = { agent_id: "claude:pane-1", harness_name: "claude", status: "active", process_liveness: "alive" };
+    t.runtime.commands.getRoomState = (() => ({ members: [member] })) as never;
+    const preview = await t.up(["--agents", "claude,codex", "--print"]);
+    const started = await t.up(["--agents", "claude,codex"]);
+    for (const result of [preview, started]) {
+      expect(result.workers.map((worker: { agent: string }) => worker.agent)).toEqual(["codex"]);
+      expect(result.skipped).toEqual(["claude is already live in this room as claude:pane-1."]);
+    }
+    expect(t.spec("shrooms-claude")).toBeNull();
+  });
+
+  test("a worker another folder of the room runs keeps its seat, even when held", async () => {
+    const t = setup();
+    const sub = path.join(t.repo, "pkg");
+    fs.mkdirSync(sub);
+    const at = new Date().toISOString();
+    const store = t.store();
+    store.addWorker({ worker_id: "mine-claude", harness: "claude", cwd: t.repo, env: [],
+      permissions: { harness: "claude", mode: "default" } }, "human:test", at);
+    store.addWorker({ worker_id: "mine-codex", harness: "codex", cwd: t.repo, env: [],
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" } }, "human:test", at);
+    store.db.prepare("UPDATE workers SET hold_reason = 'crash_loop' WHERE worker_id = 'mine-codex'").run();
+    const run = (extra: string[]) => handleUpCommand(t.runtime,
+      parseCommand(["up", "--headless", "--path", sub, "--json", "--agents", "claude,codex,grok", ...extra]),
+      { env: t.env, homeDir: t.home, headless: { platform: "linux", liveness: () => "gone" } });
+    const results: Array<{ workers: Array<{ agent: string; worker: string; action: string }>; skipped: string[] }> = [];
+    for (const extra of [["--print"], []]) {
+      const output: string[] = [];
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output.push(String(chunk)); return true; });
+      try { await run(extra); } finally { stdout.mockRestore(); }
+      results.push(JSON.parse(output.join("")));
+    }
+    const [preview, started] = results;
+    expect(preview.skipped).toEqual(started.skipped);
+    expect(started.skipped).toEqual([
+      `claude already has a headless worker mine-claude (starting) for this room (${t.repo}).`,
+      `codex already has a headless worker mine-codex (held: crash_loop) for this room (${t.repo}). Next: tt server resume mine-codex.`
+    ]);
+    expect(started.workers).toMatchObject([{ agent: "grok", worker: "shrooms-grok", action: "added" }]);
+    expect(t.spec("shrooms-claude")).toBeNull();
+    expect(t.spec("shrooms-codex")).toBeNull();
+  });
+
+  test("this folder's own held worker is reported as set up, with its remedy", async () => {
+    const t = setup();
+    await t.up(["--agents", "codex"]);
+    t.store().db.prepare("UPDATE workers SET hold_reason = 'crash_loop' WHERE worker_id = 'shrooms-codex'").run();
+    const again = await t.up(["--agents", "codex"]);
+    expect(again).toMatchObject({ status: "nothing_to_add", skipped: [],
+      workers: [{ worker: "shrooms-codex", action: "exists", hold_reason: "crash_loop" }] });
+    expect(again.next_steps).toContain("shrooms-codex is held (crash_loop); tt server resume shrooms-codex.");
+  });
+
+  test("re-reads the census under the room lock", async () => {
+    const t = setup();
+    const listRooms = t.runtime.commands.listRooms;
+    let added = false;
+    // A pane launcher records a member after this launch resolved the room but before it locks.
+    t.runtime.commands.listRooms = ((...args: Parameters<typeof listRooms>) => {
+      if (!added) {
+        added = true;
+        t.runtime.commands.getRoomState = (() => ({ members: [
+          { agent_id: "codex:pane-2", harness_name: "codex", status: "active", process_liveness: "alive" }
+        ] })) as never;
+      }
+      return listRooms(...args);
+    }) as never;
+    const result = await t.up(["--agents", "claude,codex"]);
+    expect(result.workers.map((worker: { agent: string }) => worker.agent)).toEqual(["claude"]);
+    expect(result.skipped).toEqual(["codex is already live in this room as codex:pane-2."]);
+  });
+
+  test("an unreadable worker roster refuses the preview and the launch alike", async () => {
+    const t = setup();
+    const store = t.store();
+    store.addWorker({ worker_id: "broken-claude", harness: "claude", cwd: t.other, env: [],
+      permissions: { harness: "claude", mode: "default" } }, "human:test", new Date().toISOString());
+    store.db.prepare("UPDATE workers SET spec_json = '{' WHERE worker_id = 'broken-claude'").run();
+    const message = "Cannot tell which headless workers hold seats here. Server database is unreadable; see tt server status. Nothing was added.";
+    await expect(t.up(["--agents", "codex", "--print"])).rejects.toThrow(message);
+    await expect(t.up(["--agents", "codex"])).rejects.toThrow(message);
+    expect(t.spec("shrooms-codex")).toBeNull();
+    expect(t.installs).toHaveLength(0);
+  });
+
   test("worker-name prefixes are lowercase and worker-id safe", () => {
     expect(headlessPrefix("Talking Stick")).toBe("talking-stick");
     expect(headlessPrefix("__api")).toBe("api");

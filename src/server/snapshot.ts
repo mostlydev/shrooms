@@ -114,6 +114,15 @@ export type ServerSnapshot =
   | { kind: "unavailable"; reason: "state" | "database" }
   | { kind: "ready"; daemon: ServerDaemonStatus; workers: ServerWorkerStatus[] };
 
+/** Why a snapshot holds no roster, or null when its roster is complete. */
+export function snapshotProblem(snapshot: ServerSnapshot): string | null {
+  if (snapshot.kind === "needs_migration") return "Server state must move first: stop the server, then run tt server migrate.";
+  if (snapshot.kind === "unavailable") {
+    return `Server ${snapshot.reason === "state" ? "state" : "database"} is unreadable; see tt server status.`;
+  }
+  return null;
+}
+
 export function readServerDaemonStatus(lockPath: string, liveness?: ProcessLivenessReader): ServerDaemonStatus {
   const owner = readServerOwnerLock(lockPath);
   if (owner === "missing") return "stopped";

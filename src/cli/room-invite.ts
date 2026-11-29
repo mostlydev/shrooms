@@ -6,7 +6,15 @@ import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
 import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
-import { findOccupiedSeat, realDirectoryPath, seatHarnessLabel, workerBelongsToRoom } from "../seat-census.js";
+import {
+  findOccupiedSeat,
+  realDirectoryPath,
+  roomResolver,
+  seatHarnessLabel,
+  seatRoster,
+  workerBelongsToRoom,
+  type RoomResolver
+} from "../seat-census.js";
 import { resolveDataDir } from "../config.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
@@ -17,6 +25,7 @@ import { serverPaths } from "../server/run.js";
 import {
   readServerSnapshot,
   readServerWorkers,
+  type ServerSnapshot,
   type ServerWorkerStatus
 } from "../server/snapshot.js";
 import { ServerStore } from "../server/state.js";
@@ -221,12 +230,12 @@ export async function handleInviteCommand(
   const dataDir = resolveDataDir({ env });
   const members = readMembers();
   const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
-  const existingWorkers = snapshot.kind === "ready" ? snapshot.workers : [];
   const occupied = findOccupiedSeat({
     harness,
     roomCanonicalPath: room.canonical_path,
     members,
-    workers: existingWorkers
+    workers: knownSeatWorkers(snapshot),
+    resolveRoom: inviteRoomResolver(runtime)
   });
   if (occupied) {
     throw new Error(occupied.detail);
@@ -245,6 +254,17 @@ export async function handleInviteCommand(
     ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
   const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
   printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
+}
+
+/** Workers the census counts; a roster that cannot be read refuses the invite. */
+function knownSeatWorkers(snapshot: ServerSnapshot): ServerWorkerStatus[] {
+  const roster = seatRoster(snapshot);
+  if (roster.kind === "unknown") throw new Error(`${roster.detail} Nothing was started.`);
+  return roster.workers;
+}
+
+function inviteRoomResolver(runtime: Runtime): RoomResolver {
+  return roomResolver((dir) => runtime.commands.peekRoomForPath({ context_path: dir }));
 }
 
 async function inviteHeadless(
@@ -290,26 +310,21 @@ async function inviteHeadless(
     throw new Error(`Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`);
   }
 
+  const resolveRoom = inviteRoomResolver(runtime);
   const planWorker = (workers: readonly ServerWorkerStatus[]): { workerId: string; action: "add" | "restart" } => {
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,
       members: runtime.commands.getRoomState({ room_id: room.room_id }).members,
-      workers
+      workers,
+      resolveRoom
     });
     if (occupied) throw new Error(occupied.detail);
     const same = workers.find((worker) =>
-      worker.harness === harness && workerBelongsToRoom(worker.cwd, room.canonical_path)
+      worker.harness === harness && workerBelongsToRoom(worker.cwd, room.canonical_path, resolveRoom)
     );
-    if (same) {
-      if (same.desired === "paused") {
-        throw new Error(`${same.worker_id} is paused for this room; resume it with \`tt server resume ${same.worker_id}\` or remove it first.`);
-      }
-      if (same.hold_reason && same.desired !== "stopped") {
-        throw new Error(`${same.worker_id} is held (${same.hold_reason}) for this room; check \`tt server status\` or stop and remove it first.`);
-      }
-      return { workerId: same.worker_id, action: "restart" };
-    }
+    // The census above leaves only a stopped worker with no live generation.
+    if (same) return { workerId: same.worker_id, action: "restart" };
     return { workerId: chooseWorkerName(roomName, cwd, harness, workers), action: "add" };
   };
 
@@ -323,7 +338,7 @@ async function inviteHeadless(
 
   if (preview) {
     const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
-    const planned = planWorker(snapshot.kind === "ready" ? snapshot.workers : []);
+    const planned = planWorker(knownSeatWorkers(snapshot));
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
     const result: InviteHeadlessResult = {
@@ -347,86 +362,92 @@ async function inviteHeadless(
 
   const inviteId = randomUUID();
   const root = prepareServerRoot(dataDir, env);
-  const store = new ServerStore(serverPaths(root.dir).database);
+  // The room lock pane up, headless up and pane invite share; planWorker re-reads the census under it.
+  const release = acquireLaunchLock(dataDir, room.canonical_path);
   let applied: { workerId: string; action: "added" | "restarted"; previousRow: ReturnType<ServerStore["worker"]> };
-  try {
-    const at = new Date().toISOString();
-    applied = store.transaction(() => {
-      runtime.commands.assertRoomAdmission(room.room_id);
-      const planned = planWorker(readServerWorkers(store.db));
-      const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
-      const spec: WorkerSpec = {
-        worker_id: planned.workerId,
-        harness,
-        cwd,
-        ...(model ? { model } : {}),
-        permissions: defaultWorkerPermissions(harness, { restricted }),
-        env: [
-          ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
-          ...(harness === "opencode" && availability.openCodeExecutable
-            ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: availability.openCodeExecutable }]
-            : []),
-          { name: "TT_INVITE_ID", from: "literal" as const, value: inviteId }
-        ]
-      };
-      if (planned.action === "restart") {
-        const previousRow = store.worker(planned.workerId);
-        // Re-arm a stopped worker cleanly with the invited spec (model, permissions, invite id).
-        store.db.prepare(
-          `UPDATE workers
-           SET spec_json = ?, desired = 'running', desired_version = desired_version + 1,
-               fresh_next = 1, restart_next = 0, hold_reason = NULL, next_start_at = NULL
-           WHERE worker_id = ?`
-        ).run(JSON.stringify(spec), planned.workerId);
-        store.audit(at, actor, "invite_restart", planned.workerId, { harness, invite_id: inviteId });
-        return { workerId: planned.workerId, action: "restarted" as const, previousRow };
-      }
-      store.addWorker(spec, actor, at);
-      return { workerId: planned.workerId, action: "added" as const, previousRow: null };
-    });
-  } finally {
-    store.close();
-  }
-
   let created: ReturnType<Runtime["commands"]["createRoomInvite"]>;
   try {
-    created = runtime.commands.createRoomInvite(identity, {
-      invite_id: inviteId,
-      room_id: room.room_id,
-      harness,
-      mode: "headless",
-      worker_id: applied.workerId,
-      model: model ?? null,
-      restricted
-    });
-  } catch (error) {
-    // Roll back the server worker mutation so no worker is left without a matching invite.
-    const rollback = new ServerStore(serverPaths(root.dir).database);
+    const store = new ServerStore(serverPaths(root.dir).database);
     try {
-      rollback.transaction(() => {
-        if (applied.action === "added") {
-          rollback.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(applied.workerId);
-        } else if (applied.previousRow) {
-          rollback.db.prepare(
+      const at = new Date().toISOString();
+      applied = store.transaction(() => {
+        runtime.commands.assertRoomAdmission(room.room_id);
+        const planned = planWorker(readServerWorkers(store.db));
+        const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
+        const spec: WorkerSpec = {
+          worker_id: planned.workerId,
+          harness,
+          cwd,
+          ...(model ? { model } : {}),
+          permissions: defaultWorkerPermissions(harness, { restricted }),
+          env: [
+            ...(pinPath ? [{ name: "PATH", from: "literal" as const, value: searchPath }] : []),
+            ...(harness === "opencode" && availability.openCodeExecutable
+              ? [{ name: "OPENCODE_EXECUTABLE", from: "literal" as const, value: availability.openCodeExecutable }]
+              : []),
+            { name: "TT_INVITE_ID", from: "literal" as const, value: inviteId }
+          ]
+        };
+        if (planned.action === "restart") {
+          const previousRow = store.worker(planned.workerId);
+          // Re-arm a stopped worker cleanly with the invited spec (model, permissions, invite id).
+          store.db.prepare(
             `UPDATE workers
-             SET spec_json = ?, desired = ?, desired_version = ?, fresh_next = ?, restart_next = ?, hold_reason = ?, next_start_at = ?
+             SET spec_json = ?, desired = 'running', desired_version = desired_version + 1,
+                 fresh_next = 1, restart_next = 0, hold_reason = NULL, next_start_at = NULL
              WHERE worker_id = ?`
-          ).run(
-            applied.previousRow.spec_json,
-            applied.previousRow.desired,
-            applied.previousRow.desired_version,
-            applied.previousRow.fresh_next,
-            applied.previousRow.restart_next,
-            applied.previousRow.hold_reason,
-            applied.previousRow.next_start_at,
-            applied.workerId
-          );
+          ).run(JSON.stringify(spec), planned.workerId);
+          store.audit(at, actor, "invite_restart", planned.workerId, { harness, invite_id: inviteId });
+          return { workerId: planned.workerId, action: "restarted" as const, previousRow };
         }
+        store.addWorker(spec, actor, at);
+        return { workerId: planned.workerId, action: "added" as const, previousRow: null };
       });
     } finally {
-      rollback.close();
+      store.close();
     }
-    throw error;
+
+    try {
+      created = runtime.commands.createRoomInvite(identity, {
+        invite_id: inviteId,
+        room_id: room.room_id,
+        harness,
+        mode: "headless",
+        worker_id: applied.workerId,
+        model: model ?? null,
+        restricted
+      });
+    } catch (error) {
+      // Roll back the server worker mutation so no worker is left without a matching invite.
+      const rollback = new ServerStore(serverPaths(root.dir).database);
+      try {
+        rollback.transaction(() => {
+          if (applied.action === "added") {
+            rollback.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(applied.workerId);
+          } else if (applied.previousRow) {
+            rollback.db.prepare(
+              `UPDATE workers
+               SET spec_json = ?, desired = ?, desired_version = ?, fresh_next = ?, restart_next = ?, hold_reason = ?, next_start_at = ?
+               WHERE worker_id = ?`
+            ).run(
+              applied.previousRow.spec_json,
+              applied.previousRow.desired,
+              applied.previousRow.desired_version,
+              applied.previousRow.fresh_next,
+              applied.previousRow.restart_next,
+              applied.previousRow.hold_reason,
+              applied.previousRow.next_start_at,
+              applied.workerId
+            );
+          }
+        });
+      } finally {
+        rollback.close();
+      }
+      throw error;
+    }
+  } finally {
+    release();
   }
   const service = ensureService(
     dataDir,
@@ -529,7 +550,8 @@ async function invitePane(
       harness,
       roomCanonicalPath: room.canonical_path,
       members: readMembers(),
-      workers: snapshot.kind === "ready" ? snapshot.workers : []
+      workers: knownSeatWorkers(snapshot),
+      resolveRoom: inviteRoomResolver(runtime)
     });
     if (occupied) throw new Error(occupied.detail);
 

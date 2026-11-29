@@ -2,6 +2,7 @@ import type { ApprovalPrompter } from "../src/keeper-approval.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AgentPicker, pickerFits, renderAgentPicker } from "../src/cli/agent-picker.js";
 import { parseCommand } from "../src/cli/parser.js";
@@ -15,6 +16,9 @@ import {
 } from "../src/launch-defaults.js";
 import type { LaunchAgent } from "../src/workspace-launch.js";
 import { acquireLaunchLock, launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
 import { FakeHerdr } from "./fixtures/fake-herdr.js";
 
 const tempRoots: string[] = [];
@@ -394,4 +398,134 @@ test("pane up finishes launching and drops its lock before requesting approval",
   expect(prompt).toHaveBeenCalledOnce();
   expect(commit).not.toHaveBeenCalled();
   expect(JSON.parse(result.output)).toMatchObject({ status: "launched", keeper_approval: "declined" });
+});
+
+describe("tt up and headless workers share one seat per harness", () => {
+  const stateEnv = () => ({ TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR });
+  const openStore = (dataDir: string) => {
+    const store = new ServerStore(serverPaths(prepareServerRoot(dataDir, { TALKING_STICK_DATA_DIR: dataDir, ...stateEnv() }).dir).database);
+    return store;
+  };
+  const addWorker = (store: ServerStore, workerId: string, harness: "claude" | "codex", cwd: string) =>
+    store.addWorker({ worker_id: workerId, harness, cwd, env: [],
+      permissions: harness === "codex" ? { harness, sandbox: "workspace-write", approval: "on-request" } : { harness, mode: "default" } },
+      "human:test", new Date().toISOString());
+
+  test.each([
+    ["starting", undefined, "starting"],
+    ["running", "busy", "busy"]
+  ] as const)("a %s headless worker skips that harness in preview and launch alike", async (_label, generationState, shown) => {
+    const { up, dataDir, repo, launched } = setup();
+    const store = openStore(dataDir);
+    try {
+      addWorker(store, "repo-codex", "codex", repo);
+      if (generationState) {
+        store.recordGeneration({ worker_id: "repo-codex", generation: 1, pid: 12, process_started_at: "started",
+          pgid: 12, session_id: "native-1", state: generationState, started_at: new Date().toISOString() });
+      }
+      const detail = `codex already has a headless worker repo-codex (${shown}) for this room (${repo}).`;
+      const preview = JSON.parse((await up(["--agents", "claude,codex", "--print", "--json"], { markers: stateEnv() })).output);
+      expect(preview.agents.find((agent: { agent: string }) => agent.agent === "codex")).toMatchObject({ action: "skip", reason: detail });
+      expect(preview.checks.some((check: { name: string }) => check.name === "codex skill")).toBe(false);
+      const result = JSON.parse((await up(["--agents", "claude,codex", "--json"], { markers: stateEnv() })).output);
+      expect(result.agents).toMatchObject([{ agent: "claude", state: "confirmed" }, { agent: "codex", state: "skipped", detail }]);
+      expect(launched()).toBe(1);
+    } finally { store.close(); }
+  });
+
+  test("a held running worker blocks a pane launch and names the resume command", async () => {
+    const { up, dataDir, repo, launched } = setup();
+    const store = openStore(dataDir);
+    try {
+      addWorker(store, "repo-codex", "codex", repo);
+      store.db.prepare("UPDATE workers SET hold_reason = 'crash_loop' WHERE worker_id = 'repo-codex'").run();
+      const { output } = await up(["--agents", "codex", "--text"], { markers: stateEnv() });
+      expect(output).toContain(`codex: skipped — codex already has a headless worker repo-codex (held: crash_loop) for this room (${repo}). Next: tt server resume repo-codex.`);
+      expect(launched()).toBe(0);
+      expect(process.exitCode).toBeUndefined();
+    } finally { store.close(); }
+  });
+
+  test("a stopped worker whose session ended frees the seat", async () => {
+    const { up, dataDir, repo, launched } = setup();
+    const store = openStore(dataDir);
+    try {
+      addWorker(store, "repo-claude", "claude", repo);
+      const at = new Date().toISOString();
+      store.recordGeneration({ worker_id: "repo-claude", generation: 1, pid: 12, process_started_at: "started",
+        pgid: 12, session_id: "native-1", state: "idle", started_at: at });
+      store.setDesired("repo-claude", "stopped", "human:test", at);
+      store.endGeneration("repo-claude", 1, at, { reason: "stopped" });
+      const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
+      expect(result.agents).toMatchObject([{ agent: "claude", state: "confirmed" }]);
+      expect(launched()).toBe(1);
+    } finally { store.close(); }
+  });
+
+  test("a worker in a subdirectory of the same room holds the seat", async () => {
+    const { up, dataDir, repo, launched } = setup();
+    execFileSync("git", ["init", "-q", repo]);
+    const sub = path.join(repo, "pkg");
+    fs.mkdirSync(sub);
+    const store = openStore(dataDir);
+    try {
+      addWorker(store, "pkg-claude", "claude", sub);
+      const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
+      expect(result.agents).toMatchObject([{ agent: "claude", state: "skipped",
+        detail: `claude already has a headless worker pkg-claude (starting) for this room (${sub}).` }]);
+      expect(launched()).toBe(0);
+    } finally { store.close(); }
+  });
+
+  test.each([
+    ["an unreadable worker database", "Server database is unreadable; see tt server status.", "tt server status"],
+    ["server state that needs migrating", "Server state must move first: stop the server, then run tt server migrate.", "tt server migrate"]
+  ] as const)("%s blocks the launch in preview and for real", async (label, problem, remedy) => {
+    const { up, dataDir, launched } = setup();
+    if (label.startsWith("an unreadable")) {
+      const store = openStore(dataDir);
+      try {
+        addWorker(store, "broken-codex", "codex", path.join(dataDir, "elsewhere"));
+        store.db.prepare("UPDATE workers SET spec_json = '{' WHERE worker_id = 'broken-codex'").run();
+      } finally { store.close(); }
+    } else {
+      fs.mkdirSync(path.join(dataDir, "supervisor", "logs"), { recursive: true });
+    }
+    const check = { name: "headless workers", status: "failed",
+      detail: `Cannot tell which headless workers hold seats here. ${problem}`, remedy };
+    const preview = await up(["--agents", "claude", "--print", "--text"], { markers: stateEnv() });
+    expect(preview.output).toContain(`failed    headless workers: ${check.detail} (fix: ${remedy})`);
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+    const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
+    expect(result.status).toBe("blocked");
+    expect(launched()).toBe(0);
+    expect(process.exitCode).toBe(1);
+    const plan = JSON.parse((await up(["--agents", "claude", "--print", "--json"], { markers: stateEnv() })).output);
+    expect(plan.checks).toContainEqual(check);
+  });
+
+  test("a server that was never set up has no workers and launches normally", async () => {
+    const { up, launched } = setup();
+    const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
+    expect(result).toMatchObject({ status: "launched", agents: [{ agent: "claude", state: "confirmed" }] });
+    expect(launched()).toBe(1);
+  });
+
+  test("re-reads the census under the launch lock", async () => {
+    const { up, dataDir, repo, launched, runtime } = setup();
+    const store = openStore(dataDir);
+    try {
+      const listRooms = runtime.commands.listRooms;
+      let added = false;
+      // A headless launch records its worker after this launch resolved the room but before it locks.
+      runtime.commands.listRooms = ((...args: Parameters<typeof listRooms>) => {
+        if (!added) { added = true; addWorker(store, "repo-codex", "codex", repo); }
+        return listRooms(...args);
+      }) as never;
+      const result = JSON.parse((await up(["--agents", "claude,codex", "--json"], { markers: stateEnv() })).output);
+      expect(result.agents).toMatchObject([{ agent: "claude", state: "confirmed" }, { agent: "codex", state: "skipped" }]);
+      expect(launched()).toBe(1);
+    } finally { store.close(); }
+  });
 });
