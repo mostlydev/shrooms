@@ -28,14 +28,15 @@ Full notes: [`docs/releases/0.43.0.md`](docs/releases/0.43.0.md).
 
 ### Changed
 
-- After a restart the supervisor starts two workers, then one every three seconds, instead of all of them at once.
-- A worker whose folder is missing is held as `folder_missing` and starts again when the folder returns. Its record is kept.
-- A headless worker that never joins its room is stopped two minutes after it starts and marked `join_timeout`. `rooms supervisor resume <worker>` starts it again.
-- `rooms supervisor stop` now records that the worker left its room, and the last session on a shared host is stopped once every session on it is finished.
+- After a restart the supervisor starts up to two workers at once and spaces later starts at least three seconds apart, instead of starting all of them together. Workers that were held or stopped stay that way.
+- A worker that should be running but whose folder is missing is held as `folder_missing`, with its record kept, and starts again when the folder returns.
+- A headless worker that has not joined its room two minutes after it starts is stopped, and the supervisor log records `join_timeout`. `rooms supervisor resume <worker>` starts it again.
+- `rooms supervisor stop` now records that the worker left its room. When every session on a shared host has left its room, the last one is stopped too.
 - `rooms supervisor install --print` and `uninstall --print` preview the change, and `rooms supervisor` refuses options it does not know.
 - Adding a restricted headless worker says that anything its harness would ask about is refused, not prompted.
 - A restricted Grok worker's refused permission requests are listed in `rooms supervisor approvals`.
 - An outside manager is told to send room-wide requests to the room, so one member answers for it.
+- The README quick start covers the everyday commands: `rooms up`, `rooms down`, `rooms move`, `rooms invite`, and `/rooms`, `/who` and `/handoff` in chat.
 
 ### Fixed
 
@@ -47,7 +48,8 @@ Full notes: [`docs/releases/0.43.0.md`](docs/releases/0.43.0.md).
 
 ### Upgrading
 
-- Run `rooms update`, then restart the supervisor so headless workers run the new version. On macOS, `rooms supervisor install` reinstalls and restarts it. Reopen long-running chat consoles and harness sessions.
+- For an installed release, run `rooms update`. For a source checkout, check out the `v0.43.0` tag and run `npm run build`. Then restart the supervisor so headless workers run the new version; on macOS, `rooms supervisor install` reinstalls and restarts it. Reopen long-running chat consoles and harness sessions.
+- A worker that was stopped because it left or was removed from its room may refuse `rooms supervisor resume`. Start it with `rooms supervisor restart <worker> --fresh`. A worker stopped only for `join_timeout` resumes normally.
 - `rooms supervisor <action> --some-option` now fails when the option is not one that action takes. Check any scripts that pass extra flags.
 - A real harness started by `rooms move` in a folder it has not seen before can stop at that harness's own first-time trust prompt. Answer it in the agent's pane and run the move again.
 
