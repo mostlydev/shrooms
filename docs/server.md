@@ -562,6 +562,17 @@ another base finds either the old state or the marker, never an empty data direc
   prompt. A session that is still in the room is not prompted again.
 - `crashes`, and an `audit` log of every operator action and denial.
 
+History is bounded by count, never by age. Once after startup and then about hourly, the daemon
+keeps, per worker, every generation that has not ended and its newest 20 ended generations, and
+deletes older ended generations with their inputs and requests. A request among the 20 newest that
+`tt server approvals` lists stays, and so does an enrolment, with its input, while a kept
+generation can still resume its session. Each worker keeps its newest 5 crashes, which is all the
+crash-loop window reads. The audit log keeps its newest 5,000 rows plus, whatever their age, each
+worker's latest pane-handoff step and the membership stop of its latest generation. The deleted
+uncertain inputs and denied requests no longer count in `tt server status`. Each batch is at most
+500 rows per table in its own short transaction and records one `history_pruned` audit row; the
+newest 20 of those are kept apart from the 5,000.
+
 Server migration 3 only adds the enrolment table; it does not change the room schema.
 For rollback, stop the preview daemon first. Older builds leave the extra table and native
 histories intact but cannot run this new adapter. Preserve CODEX_HOME when retaining a session.

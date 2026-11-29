@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
+import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
 import type { InputMode, InputOutcome, WorkerSpec } from "./adapter.js";
 
 // The server's durable desired and observed state, in its own database
@@ -651,7 +652,7 @@ export class ServerStore {
   }
 
   /** The most recent requests, newest first: what workers asked for and what became of it. */
-  recentApprovals(limit = 20): ApprovalRow[] {
+  recentApprovals(limit = RECENT_APPROVALS_SHOWN): ApprovalRow[] {
     return this.db.prepare<[number], ApprovalRow>("SELECT * FROM approvals ORDER BY requested_at DESC, rowid DESC LIMIT ?").all(limit);
   }
 
@@ -663,6 +664,27 @@ export class ServerStore {
 
   recordAnswer(approvalId: string, answer: "delivered" | "failed"): void {
     this.db.prepare("UPDATE approvals SET answer_status = ? WHERE approval_id = ?").run(answer, approvalId);
+  }
+
+  /**
+   * Bounds worker history by count (see history.ts). A real call runs up
+   * to `maxBatches` batches of at most `batch` rows per table, each in its own
+   * short transaction. A dry run deletes nothing and reports every row that
+   * repeated passes would delete, from the same predicates.
+   */
+  pruneHistory(options: { dryRun?: boolean; batch?: number; maxBatches?: number; at?: string } = {}): ServerHistoryPruneResult {
+    if (options.dryRun) return censusServerHistory(this.db);
+    const total = emptyServerHistoryResult(false);
+    for (let batch = 0; batch < Math.max(1, options.maxBatches ?? 1); batch++) {
+      const result = this.transaction(() => pruneServerHistoryBatch(this.db, options.at ?? new Date().toISOString(),
+        options.batch ?? HISTORY_PRUNE_BATCH));
+      total.more = result.more;
+      for (const [workerId, counts] of Object.entries(result.workers)) {
+        for (const [table, count] of Object.entries(counts) as Array<[ServerHistoryTable, number]>) addHistoryCount(total, table, workerId || null, count);
+      }
+      if (!result.more) break;
+    }
+    return total;
   }
 
   auditRows(workerId?: string): Array<{ at: string; actor: string; action: string; worker_id: string | null; detail: string | null }> {

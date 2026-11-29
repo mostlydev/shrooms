@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Changed
+
+- Long-lived workers and rooms keep bounded history, by count rather than age. The server keeps each worker's live generations and newest 20 ended ones (with their inputs, requests and enrolments), its newest 5 crashes, and the newest 5,000 audit rows plus every row a decision reads (each worker's latest pane handoff and latest-generation membership stop). Rooms keep each member's newest 20 settled delivery batches, a room's newest 100 answered visitor questions, and the latest claimed invite per harness. Anything still in flight is kept. `tt server status` counts uncertain inputs and denied requests only over retained generations.
+
 ### Fixed
 
 - Orphaned records in `rooms.sqlite`, `server.sqlite`, and `attachments/` are now garbage-collected by owner: unregistering a keeper clears its deliveries and automatic approval rows; removing a worker clears its crashes, inputs, approvals, and audit rows; retired handoff snapshots, dead-process managed memberships and guards, orphaned removed-set goals and child archives, and unreferenced image attachments are swept cleanly.

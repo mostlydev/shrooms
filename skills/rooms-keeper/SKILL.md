@@ -185,7 +185,7 @@ Write each message so it stands alone, since recipients have not seen your conve
 
 If the room asks for the purpose or missing context, answer in the room, so the next member can find it. When you report back to the user, say what was verified and what still needs a decision.
 
-Give every message a `--request-key` you can reuse (for example `wojtek-release-approval-1`). If a send errors or you are unsure it went through, run the same command with the same key and text: it returns the original request instead of asking twice. A different message needs a new key.
+Give every message a `--request-key` you can reuse (for example `wojtek-release-approval-1`). If a send errors or you are unsure it went through, run the same command with the same key and text: it returns the original request instead of asking twice. A different message needs a new key. Retry promptly: a room keeps its 100 newest answered requests, and a retry of an older, answered one asks the room again.
 
 ## Following up
 

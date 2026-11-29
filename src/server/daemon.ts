@@ -12,6 +12,7 @@ import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
 import { MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
+import { CRASH_LIMIT } from "./history.js";
 
 // The reconcile loop: it compares each worker's desired state with what is
 // running and acts. Its probes never prompt a worker or touch room presence. The
@@ -20,7 +21,7 @@ import { MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./
 export const BACKOFF_BASE_MS = 5_000;
 export const BACKOFF_MAX_MS = 5 * 60_000;
 export const CRASH_WINDOW_MS = 15 * 60_000;
-export const CRASH_LIMIT = 5;
+export { CRASH_LIMIT };
 /** What a denied worker is told: nobody is at a headless worker's keyboard to approve a prompt. */
 export const DENY_NOTE = "Denied: this headless worker has no one to approve prompts. " +
   "Work within what the harness settings already allow, or ask the operator through the room.";
@@ -33,6 +34,10 @@ export const PROBE_TIMEOUT_MS = 5_000;
 /** How many desired-running workers a tick may start. The rest wait a few seconds. */
 export const BOOT_START_CAP = 2;
 export const BOOT_STAGGER_MS = 3_000;
+/** How often the server bounds its own history once it has caught up. */
+export const HISTORY_PRUNE_INTERVAL_MS = 60 * 60_000;
+/** Batches one history pass may run; a longer backlog continues on the next tick. */
+export const HISTORY_PRUNE_BATCHES = 10;
 
 type PriorGenerationHold = "prior_generation_alive" | "prior_generation_unknown";
 
@@ -132,6 +137,8 @@ export class Server {
   /** Workers whose last probe could not be read get no input until it reads alive. */
   private readonly probeUnknown = new Set<string>();
   private shuttingDown = false;
+  /** The first pass runs on the first tick after startup reconciliation. */
+  private nextHistoryPruneAt = 0;
   private readonly pendingStarts = new Map<string, { controller: AbortController; done: Promise<void> }>();
 
   constructor(options: ServerOptions) {
@@ -215,6 +222,18 @@ export class Server {
     await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
     if (!this.shuttingDown) this.reapGuards();
     return this.nextStartDelay();
+  }
+
+  /**
+   * Bounds the server's history (ServerStore.pruneHistory): once after startup, then
+   * hourly. Each batch is its own short transaction, so a first pass over an
+   * old profile never holds the write lock for long. Returns rows deleted.
+   */
+  pruneHistory(): number {
+    if (!this.reconciled || this.shuttingDown || this.now().getTime() < this.nextHistoryPruneAt) return 0;
+    const result = this.store.pruneHistory({ maxBatches: HISTORY_PRUNE_BATCHES, at: this.at() });
+    this.nextHistoryPruneAt = result.more ? 0 : this.now().getTime() + HISTORY_PRUNE_INTERVAL_MS;
+    return result.deleted;
   }
 
   /**

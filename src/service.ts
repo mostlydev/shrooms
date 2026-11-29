@@ -52,6 +52,7 @@ import {
 } from "./db.js";
 import { ProtocolError } from "./errors.js";
 import { describeLossCause } from "./lost-member.js";
+import { pruneRoomHistory, type RoomHistoryPruneResult } from "./room-history.js";
 import { pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
 import {
   extractReferencedAttachmentNames,
@@ -6052,7 +6053,7 @@ export class TalkingStickService {
       .get(requestId);
     if (!request || !this.getRoomRow(request.room_id)) {
       throw new ProtocolError("request_not_found",
-        "No such request; its room may have closed, which deletes its questions and answers.", { request_id: requestId });
+        "No such request; its room may have closed, or it was answered long enough ago to be removed (a room keeps its 100 newest answered requests).", { request_id: requestId });
     }
     return request;
   }
@@ -9216,6 +9217,8 @@ export class TalkingStickService {
       this.writeTransaction(() => {
         this.roomDown.pruneSuperseded();
         this.pruneCompletedMoves();
+        // A long-lived room's settled deliveries, answered questions and claimed invites.
+        pruneRoomHistory(this.db);
         // Heal saved paths whose room was deleted by an earlier version.
         this.db.prepare(`UPDATE room_set_members SET room_id = NULL WHERE rowid IN (
           SELECT s.rowid FROM room_set_members s WHERE s.room_id IS NOT NULL
@@ -9448,6 +9451,14 @@ export class TalkingStickService {
         LIMIT ?
       )
     `).run(limit).changes;
+  }
+
+  /**
+   * What room maintenance would delete from long-lived rooms' history, per
+   * room and table, by the same rules it deletes with. Deletes nothing.
+   */
+  previewRoomHistoryPrune(): RoomHistoryPruneResult {
+    return pruneRoomHistory(this.db, { dryRun: true });
   }
 
   private pruneOrphanedRecords(now: Date): void {
