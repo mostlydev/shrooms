@@ -172,8 +172,9 @@ test("preview includes committed WAL rows and preserves a moved declaration's ac
     expect(service.db.prepare("SELECT 1 FROM room_handoff_snapshots WHERE snapshot_id = ?").get(orphanLogbook.snapshot_id))
       .toBeDefined();
 
-    const actual = collectProfileGarbage({ dataDir, now, dryRun: false });
+    const actual = collectProfileGarbage({ dataDir, now, dryRun: false, vacuum: true });
     expect(actual.owners).toEqual(preview.owners);
+    expect(fs.statSync(path.join(dataDir, "rooms.sqlite-wal")).size).toBe(0);
     expect(service.showRoomHandoff(destination.room_id)).toMatchObject({ snapshot_id: sourceLogbook.snapshot_id });
     expect(service.db.prepare("SELECT 1 FROM room_handoff_snapshots WHERE snapshot_id = ?").get(orphanLogbook.snapshot_id))
       .toBeUndefined();

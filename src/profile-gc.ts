@@ -79,6 +79,13 @@ function reusableBytes(db: SqliteDatabase): number {
   return pageSize * free;
 }
 
+function compactDatabase(db: SqliteDatabase): void {
+  db.exec("VACUUM");
+  // Chat and the daemon can keep other connections open. Checkpoint the
+  // compacted pages so the size reflects both the database and its WAL.
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+}
+
 function directoryBytes(file: string, stat: fs.Stats): number {
   if (stat.isFile()) return stat.size;
   if (!stat.isDirectory()) return 0;
@@ -222,7 +229,7 @@ export function collectProfileGarbage(options: ProfileGcOptions): ProfileGcRepor
           : removedAttachments;
         sessionOwners = existingSessionOwners(service.db);
         const reusable = priorReusable + reusableBytes(service.db);
-        if (options.vacuum && !options.dryRun) service.db.exec("VACUUM");
+        if (options.vacuum && !options.dryRun) compactDatabase(service.db);
         report.databases.rooms = { before_bytes: before, after_bytes: before, reusable_bytes: reusable };
       } finally {
         service.close();
@@ -237,7 +244,7 @@ export function collectProfileGarbage(options: ProfileGcOptions): ProfileGcRepor
       try {
         sweep(store.db, serverTables, () => store.pruneOrphanedWorkerRecords() > 0, report.owners);
         const reusable = priorReusable + reusableBytes(store.db);
-        if (options.vacuum && !options.dryRun) store.db.exec("VACUUM");
+        if (options.vacuum && !options.dryRun) compactDatabase(store.db);
         report.databases.server = { before_bytes: before, after_bytes: before, reusable_bytes: reusable };
       } finally {
         store.close();
