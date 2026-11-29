@@ -22,6 +22,7 @@ changes will be called out under **Breaking changes**.
 ### Fixed
 
 - Keep the chat pane-invite result visible after long folder-trust and undo notices.
+- Sending a message to a live `tt chat` operator console (`human_chat`) now reports `delivery_status: "receiver"` instead of `"unreachable"`, reserving `"unreachable"` for dead, stale, or missing consoles.
 
 ## [0.45.0] — 2026-11-29
 
