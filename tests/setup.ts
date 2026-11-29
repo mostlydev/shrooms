@@ -10,6 +10,7 @@ export default function setup() {
   const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-svs-"));
   process.env.TT_SUPERVISOR_STATE_DIR = stateDir;
   process.env.TT_NO_AUTO_UPDATE = "1";
+  process.env.TT_DISABLE_OVERSEER_PROMPTS = "1";
   // A test shell inside Antigravity should not supply a live conversation ID.
   for (const name of ["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID"]) {
     delete process.env[name];

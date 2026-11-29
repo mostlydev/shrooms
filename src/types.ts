@@ -715,11 +715,12 @@ export interface OverseerApprovalRequest {
 export interface PendingOverseerApproval {
   request: OverseerApprovalRequest;
   commit(): OverseerInboxSummary;
+  rememberDecline?(): void;
   registerForManualApproval?(): void;
 }
 
 export interface OverseerApprovalResult {
-  overseer_approval: "approved" | "declined" | "needs_operator" | "preserved" | "changed";
+  overseer_approval: "approved" | "declined" | "needs_operator" | "pending" | "preserved" | "changed";
   overseer_message: string;
 }
 

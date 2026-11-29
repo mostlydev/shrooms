@@ -794,6 +794,16 @@ const migrations: Migration[] = [
     );
     CREATE UNIQUE INDEX room_move_destination ON room_moves (destination_room_id)
       WHERE destination_room_id IS NOT NULL;`
+  }, {
+    id: 46,
+    name: "overseer_automatic_approval_requests",
+    up: `CREATE TABLE overseer_automatic_approval_requests (
+      room_id TEXT NOT NULL REFERENCES path_rooms (room_id) ON DELETE CASCADE,
+      host_id TEXT NOT NULL,
+      harness_session_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('requested', 'declined', 'needs_operator', 'approved')),
+      PRIMARY KEY (room_id, host_id, harness_session_id)
+    );`
   }
 ];
 

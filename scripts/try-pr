@@ -94,6 +94,7 @@ done
 export TALKING_STICK_DATA_DIR="$work/data"
 # Startup maintenance would otherwise refresh the skills installed in the real home directory.
 export TALKING_STICK_DISABLE_SKILL_SYNC=1
+export TT_DISABLE_OVERSEER_PROMPTS=1
 export TT_SUPERVISOR_STATE_DIR="$work/supervisor"
 export PATH="$work/bin:$PATH"
 export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work"

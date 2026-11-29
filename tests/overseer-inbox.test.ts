@@ -388,7 +388,7 @@ test("automatic designation verifies the intended inbox and preserves existing d
   expect(() => initial.commit()).toThrow("changed while approval was pending");
   expect(f.service.prepareOverseerDesignation(input)).toEqual({ preserved: "latest" });
   f.designate(null);
-  const pending = f.service.prepareOverseerDesignation(input);
+  const pending = f.service.prepareOverseerDesignation({ ...input, automatic: false });
   if (!("request" in pending)) throw new Error("missing approval");
   f.gone.add("harness:alpha");
   expect(() => pending.commit()).toThrow("changed while approval was pending");
@@ -418,5 +418,24 @@ test("re-registering the same native tuple changes the approved inbox identity",
   expect(f.service.unregisterOverseer({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
   f.register("alpha", ALPHA);
   expect(() => pending.commit()).toThrow("changed while approval was pending");
+  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+});
+
+test.each(["declined", "timed_out"] as const)("a %s automatic request is not repeated but explicit set can still ask", async decision => {
+  const f = setup();
+  const input = { room_id: f.roomId, alias: "alpha", agent_id: ALPHA, endpoint: f.endpoint("alpha"), automatic: true };
+  const pending = f.service.prepareOverseerDesignation(input);
+  if (!("request" in pending)) throw new Error("missing approval");
+  expect(f.service.prepareOverseerDesignation(input)).toEqual({
+    prior: { status: "requested", alias: "alpha", registered: false }
+  });
+  const outcome = await fulfillOverseerApproval(pending, "Run tt overseer set alpha.", async () => decision);
+  const status = decision === "declined" ? "declined" : "needs_operator";
+  expect(outcome.overseer_approval).toBe(status);
+  expect(f.service.prepareOverseerDesignation(input)).toEqual({
+    prior: { status, alias: "alpha", registered: decision !== "declined" }
+  });
+  const explicit = f.service.prepareOverseerDesignation({ ...input, automatic: false });
+  expect("request" in explicit).toBe(true);
   expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
 });

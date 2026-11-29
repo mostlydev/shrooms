@@ -23,6 +23,7 @@ Decline to see the earlier agent ID remain. Cold automated runs inject approval 
 Fail if any live room appears or the designation changes before approval.
 TEXT
 
+export TT_DISABLE_OVERSEER_PROMPTS=1
 node --input-type=module - <<'JS'
 const dist = process.env.TRY_CLONE + "/dist/";
 const { TalkingStickService } = await import(dist + "index.js");
@@ -44,8 +45,9 @@ try {
   service.setRoomOverseer({ room_id: room.room_id, agent_id: "human:fixture-operator", alias: earlier.alias });
   const pending = service.prepareOverseerTakeover(restarted);
   const fallback = `Set fixture-manager from the operator shell after registering the new inbox.`;
-  const result = await fulfillOverseerApproval(pending, fallback,
-    process.env.ROOMS_TRY_OVERSEER_PROMPT === "1" ? requestOverseerApproval : async () => "approved");
+  const realPrompt = process.env.ROOMS_TRY_OVERSEER_PROMPT === "1";
+  if (realPrompt) delete process.env.TT_DISABLE_OVERSEER_PROMPTS;
+  const result = await fulfillOverseerApproval(pending, fallback, realPrompt ? requestOverseerApproval : async () => "approved");
   const expected = result.overseer_approval === "approved" ? restarted.agent_id : earlier.agent_id;
   if (service.getRoomOverseer(room.room_id)?.agent_id !== expected) throw new Error("Approval did not preserve the expected designation.");
   console.log(result.overseer_message);

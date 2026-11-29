@@ -1,6 +1,7 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { promptOverseerInBrowser, requestOverseerApproval } from "../src/overseer-approval.js";
-import { fulfillOverseerApproval } from "../src/cli/overseer-approval.js";
+import type { Runtime } from "../src/cli/runtime.js";
+import { approveRoomOverseer, fulfillOverseerApproval } from "../src/cli/overseer-approval.js";
 import type { OverseerApprovalRequest } from "../src/types.js";
 
 const request: OverseerApprovalRequest = {
@@ -44,6 +45,13 @@ test("no response times out and SSH reports unavailable without opening a page",
   expect(await requestOverseerApproval(request, { SSH_CONNECTION: "fixture" })).toBe("unavailable");
 });
 
+test("the default prompt switch also applies when a caller passes its own environment", async () => {
+  expect(process.env.TT_DISABLE_OVERSEER_PROMPTS).toBe("1");
+  const opened = vi.fn();
+  expect(await requestOverseerApproval(request, { DISPLAY: ":0" }, opened)).toBe("unavailable");
+  expect(opened).not.toHaveBeenCalled();
+});
+
 test.each(["declined", "timed_out", "unavailable"] as const)("%s never commits a designation", async decision => {
   let committed = false;
   let registered = false;
@@ -55,4 +63,23 @@ test.each(["declined", "timed_out", "unavailable"] as const)("%s never commits a
   expect(registered).toBe(decision !== "declined");
   expect(result.overseer_approval).toBe(decision === "declined" ? "declined" : "needs_operator");
   if (decision !== "declined") expect(result.overseer_message).toContain("tt overseer set fixture-overseer --in fixture-room");
+});
+
+test("a repeated timed-out launch returns the operator command without opening a prompt", async () => {
+  const prepareOverseerDesignation = vi.fn(() => ({
+    prior: { status: "needs_operator", alias: "fixture-overseer", registered: true }
+  }));
+  const runtime = { commands: { prepareOverseerDesignation } } as unknown as Runtime;
+  const thread = "b906826a-c8a9-4e27-ad16-1bdfc68fa212";
+  const result = await approveRoomOverseer(runtime, "fixture-room", {
+    agent_id: "codex:fixture",
+    process_metadata: { harness_name: "codex", harness_session_id: `harness:${thread}` }
+  }, { CODEX_THREAD_ID: thread }, undefined, vi.fn(() => {
+    throw new Error("Unexpected prompt");
+  }));
+  expect(prepareOverseerDesignation).toHaveBeenCalledOnce();
+  expect(result).toEqual({
+    overseer_approval: "needs_operator",
+    overseer_message: "Operator approval needed. Run tt overseer set fixture-overseer --in fixture-room from the operator shell."
+  });
 });

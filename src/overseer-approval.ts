@@ -1,8 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, openSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
-import { ReadStream } from "node:tty";
 import { promisify } from "node:util";
 import type { OverseerApprovalRequest } from "./types.js";
 
@@ -120,49 +118,13 @@ export async function promptOverseerInBrowser(
   });
 }
 
-function promptOverseerOnTty(request: OverseerApprovalRequest): Promise<ApprovalDecision> {
-  let fd: number;
-  try { fd = openSync("/dev/tty", "r+"); }
-  catch { return Promise.resolve("unavailable"); }
-  try {
-    const tty = new ReadStream(fd);
-    const raw = tty.isRaw;
-    return new Promise(resolve => {
-      const finish = (decision: ApprovalDecision) => {
-        clearTimeout(timer);
-        tty.removeListener("data", onKey);
-        tty.removeListener("error", onError);
-        tty.pause();
-        try {
-          tty.setRawMode(raw);
-          writeSync(fd, "\n");
-        } catch { /* Terminal disconnected. */ }
-        tty.destroy();
-        resolve(decision);
-      };
-      const onKey = (chunk: Buffer) => finish(chunk[0] === 121 || chunk[0] === 89 ? "approved" : "declined");
-      const onError = () => finish("unavailable");
-      const timer = setTimeout(() => finish("timed_out"), APPROVAL_TIMEOUT_MS);
-      try {
-        writeSync(fd, `${requestLabel(request)}\n${requestDetails(request).join("\n")}\nApprove? [y/N] `);
-        tty.setRawMode(true);
-        tty.once("data", onKey);
-        tty.once("error", onError);
-      } catch {
-        finish("unavailable");
-      }
-    });
-  } catch {
-    closeSync(fd);
-    return Promise.resolve("unavailable");
-  }
-}
-
 export async function requestOverseerApproval(
   request: OverseerApprovalRequest,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  onOpened?: () => void
 ): Promise<ApprovalDecision> {
-  if (env.SSH_CONNECTION || env.SSH_TTY) return "unavailable";
+  if (process.env.TT_DISABLE_OVERSEER_PROMPTS === "1" || env.TT_DISABLE_OVERSEER_PROMPTS === "1" ||
+      env.SSH_CONNECTION || env.SSH_TTY) return "unavailable";
   let opener: string | undefined;
   if (process.platform === "darwin") {
     const manager = await execute("/bin/launchctl", ["managername"], { timeout: 1_500 }).catch(() => null);
@@ -170,11 +132,10 @@ export async function requestOverseerApproval(
   } else if (process.platform === "linux" && (env.DISPLAY || env.WAYLAND_DISPLAY)) {
     opener = "xdg-open";
   }
-  if (opener) {
-    const decision = await promptOverseerInBrowser(request, async url => {
-      await execute(opener, [url], { env, timeout: 5_000 });
-    });
-    if (decision !== "unavailable") return decision;
-  }
-  return promptOverseerOnTty(request);
+  if (!opener) return "unavailable";
+  return promptOverseerInBrowser(request, async url => {
+    await execute(opener, [url], { env, timeout: 5_000 });
+    if (onOpened) onOpened();
+    else process.stderr.write(`[tt overseer] Waiting for browser approval for ${request.caller.alias}.\n`);
+  });
 }

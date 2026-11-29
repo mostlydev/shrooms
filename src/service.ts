@@ -251,6 +251,8 @@ interface VisitorRequestRow {
   return_process_started_at: string | null;
 }
 
+type AutomaticOverseerRequestStatus = "requested" | "declined" | "needs_operator" | "approved";
+
 interface OverseerInboxRow {
   inbox_id: string;
   alias: string;
@@ -4710,7 +4712,10 @@ export class TalkingStickService {
   }
 
   prepareOverseerDesignation(input: { room_id: string; alias: string; agent_id: string; endpoint: VisitorReturnAddressInput;
-    automatic: boolean }): PendingOverseerApproval | { preserved?: string } {
+    automatic: boolean }): PendingOverseerApproval | {
+    preserved?: string;
+    prior?: { status: AutomaticOverseerRequestStatus; alias: string; registered: boolean };
+  } {
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
       const caller = this.verifiedOverseerInbox(input);
@@ -4736,6 +4741,19 @@ export class TalkingStickService {
       if (!registered && this.overseerInbox(inbox.alias)) {
         throw new ProtocolError("overseer_alias_in_use", "That alias is already registered to another session.");
       }
+      const key = [room.room_id, inbox.host_id, inbox.harness_session_id] as const;
+      const remember = (status: AutomaticOverseerRequestStatus) => {
+        if (!input.automatic) return;
+        this.db.prepare(`UPDATE overseer_automatic_approval_requests SET status = ?
+          WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).run(status, ...key);
+      };
+      if (input.automatic) {
+        const prior = this.db.prepare<[string, string, string], { status: AutomaticOverseerRequestStatus }>(
+          `SELECT status FROM overseer_automatic_approval_requests WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).get(...key);
+        if (prior) return { prior: { status: prior.status, alias: inbox.alias, registered: !!registered } };
+        this.db.prepare(`INSERT INTO overseer_automatic_approval_requests (room_id, host_id, harness_session_id, status)
+          VALUES (?, ?, ?, 'requested')`).run(...key);
+      }
       const revision = this.roomOverseerRevision(room.room_id);
       const request = this.overseerApprovalRequest(inbox, [room], previous);
       const checkTarget = () => {
@@ -4757,11 +4775,14 @@ export class TalkingStickService {
           const target = checkTarget();
           if (!registered) this.insertOverseerInbox(inbox);
           this.setRoomOverseerLocked(target, inbox.agent_id, inbox);
+          remember("approved");
           return this.publicOverseer(inbox);
         }),
-        ...(!registered ? { registerForManualApproval: () => this.writeTransaction(() => {
+        ...(input.automatic ? { rememberDecline: () => this.writeTransaction(() => remember("declined")) } : {}),
+        ...(!registered || input.automatic ? { registerForManualApproval: () => this.writeTransaction(() => {
           checkTarget();
-          this.insertOverseerInbox(inbox);
+          if (!registered) this.insertOverseerInbox(inbox);
+          remember("needs_operator");
         }) } : {})
       };
     });

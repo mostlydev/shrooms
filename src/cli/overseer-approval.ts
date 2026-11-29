@@ -4,6 +4,7 @@ import type { DerivedIdentity } from "../identity.js";
 import { requestOverseerApproval, type ApprovalPrompter } from "../overseer-approval.js";
 import type { OverseerApprovalResult, PendingOverseerApproval } from "../types.js";
 import { hasOption, type ParsedCommand } from "./parser.js";
+import { sanitizeChatText } from "./chat-format.js";
 import { resolveCliIdentity } from "./identity.js";
 import type { Runtime } from "./runtime.js";
 
@@ -14,6 +15,8 @@ export async function fulfillOverseerApproval(
 ): Promise<OverseerApprovalResult> {
   const decision = await Promise.resolve().then(() => prompt(pending.request)).catch(() => "unavailable" as const);
   if (decision === "declined") {
+    try { pending.rememberDecline?.(); }
+    catch (error) { return changedApproval(error); }
     return { overseer_approval: "declined", overseer_message: "Overseer approval declined." };
   }
   if (decision !== "approved") {
@@ -40,7 +43,7 @@ export async function approveRoomOverseer(
   identity: DerivedIdentity,
   env: NodeJS.ProcessEnv,
   alias?: string,
-  prompt: ApprovalPrompter = request => requestOverseerApproval(request, env)
+  prompt?: ApprovalPrompter
 ): Promise<OverseerApprovalResult | undefined> {
   const endpoint = detectVisitorReturnAddress(env, identity);
   if (!endpoint || !identity.process_metadata.harness_name || !endpoint.harness_session_id?.startsWith("harness:")) {
@@ -54,11 +57,30 @@ export async function approveRoomOverseer(
     room_id: roomId, alias: proposed, agent_id: identity.agent_id, endpoint, automatic
   });
   if (!("request" in designation)) {
-    return designation.preserved ? { overseer_approval: "preserved", overseer_message:
-      `Keeping designated overseer ${designation.preserved}. The operator can replace it with tt overseer set <alias> --in ${roomId}.` } : undefined;
+    if (designation.preserved) {
+      return { overseer_approval: "preserved", overseer_message:
+        `Keeping designated overseer ${designation.preserved}. The operator can replace it with tt overseer set <alias> --in ${roomId}.` };
+    }
+    const prior = designation.prior;
+    if (!prior) return undefined;
+    const command = `tt overseer set ${prior.alias} --in ${roomId}`;
+    if (prior.status === "declined") {
+      return { overseer_approval: "declined", overseer_message:
+        `Overseer approval was already declined. Run ${command} explicitly to request it again.` };
+    }
+    if (prior.status === "requested") {
+      return { overseer_approval: "pending", overseer_message:
+        `An automatic overseer request was already made. Run ${command} explicitly if a new request is needed.` };
+    }
+    return { overseer_approval: "needs_operator", overseer_message: prior.registered
+      ? `Operator approval needed. Run ${command} from the operator shell.`
+      : `Run ${command} explicitly to request overseer approval again.` };
   }
   const fallback = `Run tt overseer set ${designation.request.caller.alias} --in ${roomId} from the operator shell.`;
-  return fulfillOverseerApproval(designation, fallback, prompt);
+  return fulfillOverseerApproval(designation, fallback, prompt ?? (request => requestOverseerApproval(request, env, () => {
+    const room = request.rooms[0];
+    process.stderr.write(`[${automatic ? "rooms launch" : "tt overseer"}] ${automatic ? "Launch is complete. " : ""}Waiting for browser approval to designate ${request.caller.alias} for ${sanitizeChatText(room.canonical_path)}.\n`);
+  })));
 }
 
 export async function approveOverseerAfterLaunch(
