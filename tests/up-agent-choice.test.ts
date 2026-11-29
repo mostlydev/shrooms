@@ -495,14 +495,20 @@ describe("tt up and headless workers share one seat per harness", () => {
       detail: `Cannot tell which headless workers hold seats here. ${problem}`, remedy };
     const preview = await up(["--agents", "claude", "--print", "--text"], { markers: stateEnv() });
     expect(preview.output).toContain(`failed    headless workers: ${check.detail} (fix: ${remedy})`);
+    expect(preview.output).toContain("Chat console: blocked — nothing will launch until failed checks pass");
+    expect(preview.output).toContain("claude: blocked — nothing will launch until failed checks pass");
+    expect(preview.output).not.toContain("claude: launch");
+    expect(preview.output).not.toContain("Steps (nothing has been run)");
     expect(process.exitCode).toBe(1);
     process.exitCode = undefined;
     const result = JSON.parse((await up(["--agents", "claude", "--json"], { markers: stateEnv() })).output);
     expect(result.status).toBe("blocked");
+    expect(result.chat.state).toBe("not_started");
     expect(launched()).toBe(0);
     expect(process.exitCode).toBe(1);
     const plan = JSON.parse((await up(["--agents", "claude", "--print", "--json"], { markers: stateEnv() })).output);
     expect(plan.checks).toContainEqual(check);
+    expect(plan.steps).toEqual([]);
   });
 
   test("a server that was never set up has no workers and launches normally", async () => {

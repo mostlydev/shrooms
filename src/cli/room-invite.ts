@@ -8,6 +8,7 @@ import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import {
   findOccupiedSeat,
+  readSeatSnapshot,
   realDirectoryPath,
   roomResolver,
   seatHarnessLabel,
@@ -23,7 +24,6 @@ import { systemLaunchctl, type LaunchctlRunner } from "../server/launchd.js";
 import { inspectServerState, prepareServerRoot } from "../server/root.js";
 import { serverPaths } from "../server/run.js";
 import {
-  readServerSnapshot,
   readServerWorkers,
   type ServerSnapshot,
   type ServerWorkerStatus
@@ -229,7 +229,7 @@ export async function handleInviteCommand(
 
   const dataDir = resolveDataDir({ env });
   const members = readMembers();
-  const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
+  const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
   const occupied = findOccupiedSeat({
     harness,
     roomCanonicalPath: room.canonical_path,
@@ -337,7 +337,7 @@ async function inviteHeadless(
   };
 
   if (preview) {
-    const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
+    const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
     const planned = planWorker(knownSeatWorkers(snapshot));
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
@@ -545,7 +545,7 @@ async function invitePane(
 
     // Re-check admission & seat census under the launch lock before mutating anything.
     runtime.commands.assertRoomAdmission(room.room_id);
-    const snapshot = readServerSnapshot(dataDir, { env, liveness: options.liveness });
+    const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,

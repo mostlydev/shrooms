@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveContextPath } from "./path-resolution.js";
 import { isLiveMember } from "./launch-identity.js";
+import type { ProcessLivenessReader } from "./server/daemon.js";
 import { holdRemedy } from "./server/hold-remedy.js";
 import { readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import type { RoomMember } from "./types.js";
@@ -90,14 +91,23 @@ export function seatRoster(snapshot: ServerSnapshot): SeatRoster {
 const ROSTER_READ_ATTEMPTS = 4;
 const ROSTER_RETRY_MS = 60;
 
-export function readSeatRoster(dataDir: string, env?: NodeJS.ProcessEnv): SeatRoster {
+export function readSeatSnapshot(
+  dataDir: string,
+  options: { env?: NodeJS.ProcessEnv; liveness?: ProcessLivenessReader; attempts?: number; retryMs?: number } = {}
+): ServerSnapshot {
+  const attempts = Math.max(1, options.attempts ?? ROSTER_READ_ATTEMPTS);
+  const retryMs = Math.max(0, options.retryMs ?? ROSTER_RETRY_MS);
   // The snapshot gives a busy database 25 ms. A launch should not be refused for one busy moment.
-  let snapshot = readServerSnapshot(dataDir, { env });
-  for (let attempt = 1; snapshot.kind === "unavailable" && snapshot.reason !== "state" && attempt < ROSTER_READ_ATTEMPTS; attempt++) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ROSTER_RETRY_MS);
-    snapshot = readServerSnapshot(dataDir, { env });
+  let snapshot = readServerSnapshot(dataDir, { env: options.env, liveness: options.liveness });
+  for (let attempt = 1; snapshot.kind === "unavailable" && snapshot.reason !== "state" && attempt < attempts; attempt++) {
+    if (retryMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, retryMs);
+    snapshot = readServerSnapshot(dataDir, { env: options.env, liveness: options.liveness });
   }
-  return seatRoster(snapshot);
+  return snapshot;
+}
+
+export function readSeatRoster(dataDir: string, env?: NodeJS.ProcessEnv): SeatRoster {
+  return seatRoster(readSeatSnapshot(dataDir, { env }));
 }
 
 function workerSeatState(worker: ServerWorkerStatus): { state: string; next?: string } {

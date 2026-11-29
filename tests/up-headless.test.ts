@@ -463,6 +463,71 @@ describe("tt up --headless", () => {
     expect(t.spec("shrooms-codex")).toBeNull();
   });
 
+  test("a stopped ended worker in another folder of the same room is restarted or reused instead of duplicated", async () => {
+    const t = setup();
+    const sub = path.join(t.repo, "pkg");
+    fs.mkdirSync(sub);
+    const at = new Date().toISOString();
+    const db = t.store();
+    db.addWorker({ worker_id: "mine-claude", harness: "claude", cwd: t.repo, env: [],
+      permissions: { harness: "claude", mode: "default" } }, "human:test", at);
+    db.addWorker({ worker_id: "mine-codex", harness: "codex", cwd: t.repo, env: [],
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" } }, "human:test", at);
+    db.addWorker({ worker_id: "mine-grok", harness: "grok", cwd: t.repo, env: [],
+      permissions: { harness: "grok", mode: "default" } }, "human:test", at);
+    // claude: stopped after room departure and generation ended -> restart existing worker.
+    const claudeGen = { worker_id: "mine-claude", generation: 1, pid: 12, process_started_at: "started",
+      pgid: 12, session_id: "native-1", state: "idle" as const, started_at: at };
+    db.recordGeneration(claudeGen);
+    expect(db.requestGenerationStop({ ...claudeGen, desired_version: 1 }, "server", at,
+      { reason: "room_down", room_id: "room-1", agent_id: "claude:test" })).toBe(true);
+    db.endGeneration("mine-claude", 1, at, { reason: "stopped" });
+    // codex: manually stopped with ended generation -> reported as exists (stopped), never duplicated.
+    const codexGen = { worker_id: "mine-codex", generation: 1, pid: 13, process_started_at: "started",
+      pgid: 13, session_id: "native-2", state: "idle" as const, started_at: at };
+    db.recordGeneration(codexGen);
+    db.setDesired("mine-codex", "stopped", "human:test", at);
+    db.endGeneration("mine-codex", 1, at, { reason: "stopped" });
+    // grok: stopped with generation still live (not ended) -> seat stays occupied (stopping).
+    const grokGen = { worker_id: "mine-grok", generation: 1, pid: 14, process_started_at: "started",
+      pgid: 14, session_id: "native-3", state: "idle" as const, started_at: at };
+    db.recordGeneration(grokGen);
+    db.setDesired("mine-grok", "stopped", "human:test", at);
+
+    const run = async (extra: string[]) => {
+      const output: string[] = [];
+      const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output.push(String(chunk)); return true; });
+      try {
+        await handleUpCommand(t.runtime,
+          parseCommand(["up", "--headless", "--path", sub, "--json", "--agents", "claude,codex,grok", ...extra]),
+          { env: t.env, homeDir: t.home, headless: { platform: "linux", liveness: () => "gone" } });
+      } finally { stdout.mockRestore(); }
+      return JSON.parse(output.join(""));
+    };
+
+    const preview = await run(["--print"]);
+    expect(preview.workers).toMatchObject([
+      { agent: "claude", worker: "mine-claude", action: "restart" },
+      { agent: "codex", worker: "mine-codex", action: "exists", desired: "stopped" }
+    ]);
+    expect(preview.skipped).toEqual([
+      `grok already has a headless worker mine-grok (stopping) for this room (${t.repo}). Next: wait for it to exit, then try again.`
+    ]);
+
+    const started = await run([]);
+    expect(started.status).toBe("started");
+    expect(started.workers).toMatchObject([
+      { agent: "claude", worker: "mine-claude", action: "restart_queued", desired: "running" },
+      { agent: "codex", worker: "mine-codex", action: "exists", desired: "stopped" }
+    ]);
+    expect(started.skipped).toEqual(preview.skipped);
+    expect(started.next_steps).toContain("mine-codex is stopped; tt server resume mine-codex starts it again.");
+    expect(db.worker("mine-claude")).toMatchObject({ desired: "running", fresh_next: 1, restart_next: 1 });
+    expect(t.spec("shrooms-claude")).toBeNull();
+    expect(t.spec("shrooms-codex")).toBeNull();
+    expect(t.spec("shrooms-grok")).toBeNull();
+  });
+
   test("this folder's own held worker is reported as set up, with its remedy", async () => {
     const t = setup();
     await t.up(["--agents", "codex"]);
