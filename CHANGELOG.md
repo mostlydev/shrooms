@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Changed
+
+- `tt msg send` takes several recipients separated by commas, such as `tt msg send codex,grok "…"`. It is one message that wakes each named agent, so an agent no longer sends the same text once per peer and the operator's chat shows it once.
+
 ## [0.43.1] — 2026-11-29
 
 Full notes: [`docs/releases/0.43.1.md`](docs/releases/0.43.1.md).

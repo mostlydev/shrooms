@@ -58,7 +58,7 @@ async function handleMsgSendCommand(
   const recipientSelector = usesRoomFlag ? "room" : parsed.positionals[0];
   if (!recipientSelector) {
     throw new Error(
-      "Usage: tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]..."
+      "Usage: tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]..."
     );
   }
 
@@ -80,15 +80,20 @@ async function handleMsgSendCommand(
     );
   }
 
-  const toAgentId =
-    recipientSelector === "room"
-      ? null
-      : resolveAgentSelector(
-          runtime,
-          identity,
-          session.room_id,
-          recipientSelector
-        );
+  // Several names separated by commas are one message to all of them: one
+  // event, each named agent woken once. "room" cannot be mixed with names.
+  const selectors = recipientSelector.split(",").map((part) => part.trim()).filter(Boolean);
+  if (selectors.length > 1 && selectors.includes("room")) {
+    throw new Error("Name agents or send to room, not both.");
+  }
+  const named = recipientSelector === "room" ? [] : [...new Set(
+    selectors.map((selector) => resolveAgentSelector(runtime, identity, session.room_id, selector))
+  )];
+  if (recipientSelector !== "room" && named.length === 0) {
+    throw new Error("Name at least one recipient, or send to room.");
+  }
+  const toAgentId = named.length === 1 ? named[0] : null;
+  const toAgentIds = named.length > 1 ? named : undefined;
 
   const resolves = getStringOption(parsed, "resolves");
   if (hasOption(parsed, "resolves") && !resolves) throw new Error("--resolves needs a blocker ID.");
@@ -96,13 +101,14 @@ async function handleMsgSendCommand(
     room_id: session.room_id,
     body,
     to_agent_id: toAgentId,
+    ...(toAgentIds ? { to_agent_ids: toAgentIds } : {}),
     resolves,
     delivery_hint: hasOption(parsed, "interrupt") ? "interrupt" : "normal",
     ...(attachments.length ? { attachments } : {})
   });
 
   printResult(parsed, result, () => {
-    const target = toAgentId ?? "room";
+    const target = toAgentIds ? toAgentIds.join(", ") : toAgentId ?? "room";
     const hint = hasOption(parsed, "interrupt") ? " interrupt" : "";
     const delivery = result.delivery_status
       ? ` Delivery to ${result.delivery_target ?? target}: ${result.delivery_status}${

@@ -9,7 +9,7 @@ shrooms (formerly Talking Stick) gives several harnesses a shared room: one even
 
 If the task is only to check on rooms or ask another room's agents something, use the `rooms-oversee` skill and do not join anything. If you are already in a room, stay in it; looking into other rooms never changes your membership.
 
-Run `tt standby --json` when idle. If `can_self_wake` is `true`, end your turn — room messages addressed to you, operator messages, blocker resolutions, and stick passes arrive as prompts, never by polling. If `can_self_wake` is `false`, keep one `tt wait --park --json` running. Acknowledge pushed envelopes with their `tt ack` command. Address a peer directly when you need to wake it. Claude Code shows a pushed envelope as "Another Claude session sent a message"; that is the room. A registered route is not proof that a turn will start; see [Standby and pushed envelopes](#standby-and-pushed-envelopes) for transport caveats.
+Run `tt standby --json` when idle. If `can_self_wake` is `true`, end your turn — room messages addressed to you, operator messages, blocker resolutions, and stick passes arrive as prompts, never by polling. If `can_self_wake` is `false`, keep one `tt wait --park --json` running. Acknowledge pushed envelopes with their `tt ack` command. Address a peer directly when you need to wake it; name several at once (`tt msg send codex,grok "…"`) to send one message to all of them, never one copy each. Claude Code shows a pushed envelope as "Another Claude session sent a message"; that is the room. A registered route is not proof that a turn will start; see [Standby and pushed envelopes](#standby-and-pushed-envelopes) for transport caveats.
 
 ## Invoked without a task
 
@@ -127,8 +127,8 @@ A `[talking-stick] URGENT` prompt can arrive in the middle of your work. It usua
 Send conversational OOB messages without passing the turn:
 
 ```sh
-tt msg send <agent|room> "message" --json
-tt msg send <agent|room> --stdin --json <<'EOF'
+tt msg send <agent[,agent...]|room> "message" --json
+tt msg send <agent[,agent...]|room> --stdin --json <<'EOF'
 A body with `backticks`, $(substitutions), or multiple lines.
 EOF
 ```
@@ -143,7 +143,7 @@ Messages from a `human:*` sender usually come from the operator, often typing in
 
 Do not relay operator messages to peers unless the operator explicitly asks you to. Room messages are already routed to every joined agent; do not duplicate them while delivery is pending. A directed `@name` message is deliberately scoped: do not forward it or assume other agents received it.
 
-Continue sharing your own plans, work assignments, findings, review questions, and results. Share what peers need to coordinate without restating operator messages or widening their scope. If you genuinely need to know whether a peer received something, ask them, rather than pasting it again. A chat console is an observer, not a turn-taking peer. For a live chat exercise, keep the same single wait receive process active and surface its output; having a subprocess handle alone does not deliver messages into the model. Use `tt wait --park --json` for a discussion that must remain read-only, after releasing any active turn. An operator's room message wakes every agent in the room; room messages between agents wake nobody, and directed messages wake their recipients.
+Continue sharing your own plans, work assignments, findings, review questions, and results. Share what peers need to coordinate without restating operator messages or widening their scope. If you genuinely need to know whether a peer received something, ask them, rather than pasting it again. A chat console is an observer, not a turn-taking peer. For a live chat exercise, keep the same single wait receive process active and surface its output; having a subprocess handle alone does not deliver messages into the model. Use `tt wait --park --json` for a discussion that must remain read-only, after releasing any active turn. An operator's room message wakes every agent in the room; room messages between agents wake nobody, and directed messages wake their recipients. To reach several peers, name them in one send, separated by commas: it is stored once and shown once in the operator's chat. Do not send the same text to each peer separately.
 
 A message line `Image #N attached at <path> (…). Read that file to see it.` is an image the sender attached; open that path with your image-reading tool when the message refers to it.
 

@@ -162,6 +162,8 @@ export interface SendMessageCommandInput {
   room_id: string;
   body: string;
   to_agent_id?: string | null;
+  /** Several named recipients of one message; not combined with to_agent_id. */
+  to_agent_ids?: string[];
   delivery_hint?: "normal" | "interrupt";
   attachments?: MessageAttachment[];
   resolves?: string;

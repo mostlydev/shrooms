@@ -2686,6 +2686,41 @@ describe("tt msg", () => {
     }
   });
 
+  test("tt msg send to several named agents is one message that reaches each of them", async () => {
+    const { project } = setupIsolatedCli(tempDirs);
+    const roomId = seedCliRoomMembers(project, [
+      { agent_id: "claude:sender", display_name: "claude" },
+      { agent_id: "codex:target", display_name: "codex" },
+      { agent_id: "grok:other", display_name: "grok" },
+      { agent_id: "agy:bystander", display_name: "agy" }
+    ]);
+
+    const sent = JSON.parse(await captureStdout([
+      "msg", "send", "codex, grok:other,codex:target", "one plan for both",
+      "--agent", "claude:sender", "--path", project, "--json"
+    ])) as { event_seq: number };
+
+    const service = new TalkingStickService();
+    try {
+      const events = service.getRoomEvents({ room_id: roomId }).filter((event) => event.event_type === "message_sent");
+      expect(events).toHaveLength(1);
+      expect(events[0].event_seq).toBe(sent.event_seq);
+      expect(events[0].payload?.body).toBe("one plan for both");
+      // Named recipients are recorded once each; the bystander is not one of them.
+      expect([...(events[0].payload?.recipients ?? [])].sort()).toEqual(["codex:target", "grok:other"]);
+      expect(events[0].to_agent_id).toBeNull();
+    } finally {
+      service.close();
+    }
+
+    await expect(captureStdout([
+      "msg", "send", "codex,room", "mixed", "--agent", "claude:sender", "--path", project, "--json"
+    ])).rejects.toThrow("Name agents or send to room, not both.");
+    await expect(captureStdout([
+      "msg", "send", "codex,nobody", "unknown", "--agent", "claude:sender", "--path", project, "--json"
+    ])).rejects.toThrow();
+  });
+
   test("tt --version prints the package version", async () => {
     setupIsolatedCli(tempDirs);
     const { version } = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8")) as { version: string };
