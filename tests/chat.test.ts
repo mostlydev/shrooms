@@ -3998,3 +3998,134 @@ test("chat distinguishes a rejected Codex queue call from an unconfirmed wake", 
   expect(describeChatDelivery({ ...target, status: "endpoint", state: "ambiguous", error: "codex_queue_unconfirmed" }))
     .toBe("Codex queue acceptance unconfirmed");
 });
+
+describe("/keeper list and the /keeper set picker", () => {
+  const KEEPER_HOST = "fixture-host";
+  /** alpha is live, beta's process is gone; neither keeps the room yet. */
+  function keeperRoom() {
+    const gone = new Set<string>();
+    const { root, service } = setupService({ hostId: KEEPER_HOST,
+      processLivenessChecker: (proc) => gone.has(proc.harness_session_id ?? "") ? "gone" : "alive" });
+    const joined = service.joinPath({ agent_id: "codex:aa", context_path: root });
+    for (const alias of ["alpha", "beta"]) {
+      service.registerKeeper({ alias, agent_id: `codex:${alias}`, endpoint: { transport: "codex_queue", address: alias, secret: null,
+        harness_session_id: `harness:${alias}`, host_id: KEEPER_HOST, pid: 4242, process_started_at: "exact start" } });
+    }
+    gone.add("harness:beta");
+    return { root, service, roomId: joined.room_id };
+  }
+  function startChat(service: TalkingStickService, root: string, columns = 120, rows = 24) {
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns, rows });
+    const state = { out: "" };
+    output.on("data", chunk => { state.out += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands: new TalkingStickCommands(service), close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    return { input, state, session };
+  }
+
+  test("/keeper list prints every inbox and the unregister hint", async () => {
+    const { root, service } = keeperRoom();
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper list\r");
+      await until(() => state.out.includes("To remove a stale inbox"));
+      expect(state.out).toContain("alpha · codex:alpha · codex/codex_queue · live · no ack yet · keeps nothing");
+      expect(state.out).toContain("beta · codex:beta · codex/codex_queue · UNREACHABLE · no ack yet · keeps nothing");
+      expect(state.out).toContain("Unreachable: beta. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test("/keeper set opens the picker, ↓ and Enter designate, and u then y unregisters an unreachable inbox", async () => {
+    const { root, service, roomId } = keeperRoom();
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keeper inboxes · 2 registered"));
+      input.write("\u001b[B\r");
+      await until(() => service.getRoomKeeper(roomId)?.alias === "beta");
+      state.out = "";
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("beta · current keeper · UNREACHABLE"));
+      input.write("u");
+      await until(() => state.out.includes("Unregister beta? y unregisters"));
+      expect(service.listKeepers().map(keeper => keeper.alias)).toEqual(["alpha", "beta"]);
+      input.write("y");
+      await until(() => state.out.includes("Unregistered beta."));
+      expect(service.listKeepers().map(keeper => keeper.alias)).toEqual(["alpha"]);
+      expect(service.getRoomKeeper(roomId)).toBeNull();
+      input.write("\u001b");
+      await new Promise(resolve => setTimeout(resolve, 60));
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test("Esc closes the picker without designating, and no inboxes opens nothing", async () => {
+    const { root, service, roomId } = keeperRoom();
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keeper inboxes · 2 registered"));
+      input.write("\u001b[B");
+      input.write("\u001b");
+      await new Promise(resolve => setTimeout(resolve, 60));
+      input.write("/keeper\r");
+      await until(() => state.out.includes("No keeper designated."));
+      expect(service.getRoomKeeper(roomId)).toBeNull();
+      for (const alias of ["alpha", "beta"]) service.unregisterKeeper({ alias, agent_id: "human:op" });
+      state.out = "";
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("No keeper inboxes are registered."));
+      expect(state.out).not.toContain("Keeper inboxes ·");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test.each([[100, true], [40, true], [100, false], [40, false]])(
+    "the picker keeps a blank row above it at %i columns (inline=%s)", async (columns, inline) => {
+      const { root, service } = keeperRoom();
+      const rows = 24;
+      const input = Object.assign(new PassThrough(), { setRawMode() {} });
+      const output = Object.assign(new PassThrough(), { columns, rows });
+      const vt = new Terminal({ cols: columns, rows, allowProposedApi: true });
+      vt.onData(data => input.write(data));
+      let bytes = "";
+      output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+      const flush = () => new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
+      const screen = () => Array.from({ length: rows }, (_, i) =>
+        vt.buffer.active.getLine(vt.buffer.active.baseY + i)?.translateToString(true) ?? "");
+      service.sendMessage({ agent_id: "codex:aa", room_id: service.listRooms({}).rooms[0].room_id, body: "chat-stream-line" });
+      const session = runChatConsole({ runtime: { commands: new TalkingStickCommands(service), close() {} },
+        identity: observerIdentity(), context_path: root, input, output, terminal: true, inline,
+        color: false, history: 10, show_turn_events: false, poll_ms: 5 });
+      try {
+        await until(() => bytes.includes("chat-stream-line"));
+        input.write("/keeper set\r");
+        const title = columns < 60 ? "Keepers · 2" : "Keeper inboxes · 2 registered";
+        await until(() => bytes.includes(title));
+        await flush();
+        const lines = screen();
+        const top = lines.findIndex(line => line.includes(title));
+        expect(top, JSON.stringify(lines)).toBeGreaterThan(0);
+        expect(lines[top - 1], JSON.stringify(lines)).toBe("");
+        expect(lines.some(line => line.includes("UNREACHABLE")), JSON.stringify(lines)).toBe(true);
+        input.write("\u001b");
+        await new Promise(resolve => setTimeout(resolve, 60));
+      } finally {
+        input.end(); await session; vt.dispose();
+      }
+    });
+});

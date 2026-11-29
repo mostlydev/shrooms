@@ -829,6 +829,17 @@ export interface RoomKeeperSummary extends KeeperInboxSummary {
   failed: number;
 }
 
+/** One registered keeper inbox, with everything it keeps. */
+export interface KeeperListEntry extends KeeperInboxSummary {
+  /** The harness half of the agent id, e.g. `codex`. */
+  harness: string;
+  /** When the inbox last acknowledged a delivery; null when it never has. Inboxes record no other activity. */
+  last_acknowledged_at: string | null;
+  rooms: Array<{ room_id: string; path: string; name: string }>;
+  /** Saved sets this inbox holds the keeper approval for. */
+  sets: string[];
+}
+
 export interface RoomBlocker {
   blocker_id: string;
   goal_id?: string | null;

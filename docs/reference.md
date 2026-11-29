@@ -45,6 +45,7 @@ tt move <new-path> [--print] [--timeout D]              # move the current room;
 tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]
 tt set list | show <name> | remove <name> [--json]        # list, inspect, or remove saved room sets
 tt liaison set <agent> | clear [--in ROOM]                # pin or clear the member answering room-wide outside questions
+tt keeper list [--json]                                   # every keeper inbox: live or UNREACHABLE, last ack, rooms and sets it keeps
 tt keeper register <alias> | unregister <alias>           # register or remove a native keeper inbox outside rooms
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
@@ -499,6 +500,19 @@ recorded return address.
 The session or operator can run `tt keeper unregister launch-manager` to
 clear its inbox and associated designations. Unregister before joining a room.
 Unregistering also drops any saved-set approval the inbox held.
+
+`tt keeper list` shows every registered inbox, reachable ones first: alias,
+agent ID, harness and transport, `live` or `UNREACHABLE`, when it last
+acknowledged a delivery, and the rooms and saved sets it keeps. Inboxes record
+no other activity, so `no ack yet` means the inbox has not confirmed a delivery,
+not that it is idle. When any inbox is unreachable the list ends with one line
+naming them and `rooms keeper unregister <alias>` for the operator shell.
+`--json` prints `{ "keepers": [...] }` with `alias`, `agent_id`, `harness`,
+`transport`, `reachable`, `last_acknowledged_at`, `rooms` (`room_id`, `path`,
+`name`) and `sets`. In chat, `/keeper list` prints the same lines and
+`/keeper set` without an alias opens a picker: ↑/↓ choose, Enter designates the
+inbox for the current room, `u` on an unreachable inbox asks `y` to unregister
+it, Esc closes.
 
 #### Set keeper (`rooms keeper set <alias> --set <set>`)
 
@@ -991,6 +1005,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
 | `/handoff` | Show the room logbook and each member's saved handoff story |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
+| `/keeper [list\|set [alias]\|clear]` | Show this room's keeper. `list` prints every registered inbox. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |

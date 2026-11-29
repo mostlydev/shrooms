@@ -559,3 +559,67 @@ describe("rooms up <set> from a native session", () => {
     expect(roomPrepare).not.toHaveBeenCalled();
   });
 });
+
+describe("keeper list", () => {
+  /** alpha keeps api and set flux, beta keeps web and is gone, gamma keeps nothing. */
+  function seedInventory(f: Fixture) {
+    const { apiRoom } = seedFlux(f);
+    f.register("alpha");
+    f.register("gamma");
+    f.service.setSetKeeper({ set_name: "flux", agent_id: OPERATOR, alias: "alpha" });
+    f.service.db.prepare(`INSERT INTO keeper_deliveries
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, acknowledged_at)
+      SELECT 900, 'fixture-token', ?, inbox_id, agent_id, harness_session_id, host_id, transport, 'queued', ?
+      FROM keeper_inboxes WHERE alias = 'alpha'`).run(apiRoom, "2026-01-02T03:04:05.000Z");
+    f.gone.add("harness:beta");
+    return { apiRoom };
+  }
+
+  test("the service lists every inbox, reachable first, with its rooms, sets and last acknowledgement", () => {
+    const f = setup();
+    const { apiRoom } = seedInventory(f);
+    const webRoom = f.service.listRooms({ read_only: true }).rooms.find((room) => room.canonical_path === f.web)!.room_id;
+    expect(f.commands.listKeepers()).toEqual([
+      { alias: "alpha", agent_id: "codex:alpha", harness: "codex", transport: "codex_queue", reachable: true,
+        last_acknowledged_at: "2026-01-02T03:04:05.000Z", rooms: [{ room_id: apiRoom, path: f.api, name: "api" }], sets: ["flux"] },
+      { alias: "gamma", agent_id: "codex:gamma", harness: "codex", transport: "codex_queue", reachable: true,
+        last_acknowledged_at: null, rooms: [], sets: [] },
+      { alias: "beta", agent_id: "codex:beta", harness: "codex", transport: "codex_queue", reachable: false,
+        last_acknowledged_at: null, rooms: [{ room_id: webRoom, path: f.web, name: "web" }], sets: [] }
+    ]);
+  });
+
+  test("rooms keeper list prints one line per inbox and one hint naming the unreachable ones", async () => {
+    const f = setup();
+    seedInventory(f);
+    const text = await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--text"])));
+    const lines = text.trimEnd().split("\n");
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toMatch(/^alpha · codex:alpha · codex\/codex_queue · live · last ack \d+[smhd] ago · keeps api · set flux$/);
+    expect(lines.slice(1)).toEqual([
+      "gamma · codex:gamma · codex/codex_queue · live · no ack yet · keeps nothing",
+      "beta · codex:beta · codex/codex_queue · UNREACHABLE · no ack yet · keeps web",
+      "Unreachable: beta. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell."
+    ]);
+
+    const json = JSON.parse(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--json"]))));
+    expect(json).toEqual({ keepers: f.commands.listKeepers() });
+    expect(json.keepers.map((keeper: { alias: string; reachable: boolean }) => [keeper.alias, keeper.reachable]))
+      .toEqual([["alpha", true], ["gamma", true], ["beta", false]]);
+  });
+
+  test("no hint when every inbox is reachable, one line when none is registered, and list takes no alias, --in or --set", async () => {
+    const f = setup();
+    expect(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--text"]))))
+      .toBe("No keeper inboxes are registered. From a harness session run rooms keeper register <alias>.\n");
+    expect(JSON.parse(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--json"]))))).toEqual({ keepers: [] });
+    f.register("alpha");
+    expect(await capture(() => handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "--text"]))))
+      .toBe("alpha · codex:alpha · codex/codex_queue · live · no ack yet · keeps nothing\n");
+    for (const flag of [["--in", "api"], ["--set", "flux"]]) {
+      await expect(handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", ...flag])))
+        .rejects.toThrow("keeper list shows every inbox with all its rooms and sets; it takes no --in or --set.");
+    }
+    await expect(handleKeeperCommand(f.runtime, parseCommand(["keeper", "list", "alpha"]))).rejects.toThrow("tt keeper list | register");
+  });
+});

@@ -216,6 +216,10 @@ export class TalkingStickCommands {
     return this.service.getRoomKeeper(roomId);
   }
 
+  listKeepers() {
+    return this.service.listKeepers();
+  }
+
   listGoals(input: Parameters<TalkingStickService["listGoals"]>[0]) {
     return this.service.listGoals(input);
   }

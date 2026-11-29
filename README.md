@@ -95,7 +95,8 @@ task and how to verify the result. It can tend several rooms without joining any
 
 A keeper can request designation when it starts a room. When the approval page opens,
 check the session and room and approve if they match. Use `/keeper` in chat to see the
-designation. To designate a registered keeper from your terminal, use
+designation and `/keeper set` to pick a registered keeper. `rooms keeper list` shows every
+registered keeper and flags unreachable ones. To designate a registered keeper from your terminal, use
 `rooms keeper set <alias> --in <room>`. [Keeper workflow](docs/reference.md#observing-rooms-from-outside)
 
 ## Turns and room roles

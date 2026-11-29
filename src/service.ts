@@ -17,6 +17,7 @@ import type {
   RoomInvite,
   RoomInviteEvent,
   RoomKeeperSummary,
+  KeeperListEntry,
   SetGoalChild,
   SetGoalRollup,
   SetGoalWithRollup,
@@ -31,10 +32,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { effectiveRoles, readUserRoleDefaults, type RoleSubject, type RoomRoleAssignment } from "./roles.js";
+import { effectiveRoles, harnessOf, readUserRoleDefaults, type RoleSubject, type RoomRoleAssignment } from "./roles.js";
 import {
+  ROOM_DECLARATION_FILE,
   insideNestedRepository,
   isWithinOrSame,
+  readDeclaration,
   resolveContextPath,
   roomCandidatePaths,
   type ResolvedContextPath
@@ -5544,6 +5547,26 @@ export class TalkingStickService {
         COUNT(*) FILTER (WHERE status = 'failed') AS failed
       FROM keeper_deliveries WHERE room_id = ? AND inbox_id = ?`).get(roomId, inbox.inbox_id)!;
     return { room_id: roomId, ...this.publicKeeper(inbox), ...counts };
+  }
+
+  /** Every registered keeper inbox, reachable ones first. A read: callers need not be room members. */
+  listKeepers(): KeeperListEntry[] {
+    const inboxes = this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes").all();
+    const acknowledged = this.db.prepare<[string], { at: string | null }>(
+      "SELECT MAX(acknowledged_at) AS at FROM keeper_deliveries WHERE inbox_id = ?");
+    const sets = this.db.prepare<[string], { set_name: string }>(
+      "SELECT set_name FROM set_keepers WHERE inbox_id = ? ORDER BY set_name");
+    return inboxes.map((inbox): KeeperListEntry => ({
+      ...this.publicKeeper(inbox),
+      harness: harnessOf(inbox.agent_id),
+      last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
+      rooms: this.keeperRooms(inbox.inbox_id).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
+        // The declared name when there is one, as room selectors show it.
+        name: readDeclaration(path.join(room.canonical_path, ROOM_DECLARATION_FILE)).name ??
+          (path.basename(room.canonical_path) || room.canonical_path) }))
+        .sort((left, right) => left.path.localeCompare(right.path)),
+      sets: sets.all(inbox.inbox_id).map((row) => row.set_name)
+    })).sort((a, b) => Number(b.reachable) - Number(a.reachable) || a.alias.localeCompare(b.alias));
   }
 
   /** Snapshot the explicitly designated recipient within the event transaction. */

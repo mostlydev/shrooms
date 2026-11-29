@@ -14,6 +14,7 @@ changes will be called out under **Breaking changes**.
 ### Added
 
 - Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
+- `rooms keeper list [--json]` lists every registered keeper inbox with its harness, `live` or `UNREACHABLE`, last acknowledged delivery, and the rooms and saved sets it keeps, and names `rooms keeper unregister <alias>` for stale ones. In chat, `/keeper list` prints the same, and `/keeper set` without an alias opens a picker that marks the current keeper, labels unreachable inboxes, designates with Enter and unregisters an unreachable inbox with `u` then `y`.
 
 ### Changed
 

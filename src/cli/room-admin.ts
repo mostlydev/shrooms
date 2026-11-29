@@ -22,6 +22,7 @@ import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
+import { keeperListLines } from "./keeper-picker.js";
 import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 
 // `tt room create|list|adopt|remove`. Declarations are files in the checkout;
@@ -69,7 +70,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 }
 
 export const KEEPER_USAGE = [
-  "tt keeper register <alias> | unregister <alias>",
+  "tt keeper list | register <alias> | unregister <alias>",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
 ].join("\n");
@@ -84,6 +85,15 @@ export async function handleKeeperCommand(
   runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestKeeperApproval
 ): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
+  if (action === "list") {
+    if (alias || rest.length) throw new Error(KEEPER_USAGE);
+    if (hasOption(parsed, "in") || hasOption(parsed, "set")) {
+      throw new Error("keeper list shows every inbox with all its rooms and sets; it takes no --in or --set.");
+    }
+    const keepers = runtime.commands.listKeepers();
+    printResult(parsed, { keepers }, () => keeperListLines(keepers).join("\n"));
+    return;
+  }
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(KEEPER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(KEEPER_USAGE);
   if ((action === "set" || action === "clear") && hasOption(parsed, "agent") && isKnownHarnessCliEnv()) {
