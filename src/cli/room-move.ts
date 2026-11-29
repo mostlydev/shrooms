@@ -351,7 +351,8 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
   if (!fs.statSync(destination).isDirectory()) throw new Error("The destination must be a directory.");
   const source = resolveSource();
   const dataDir = resolveDataDir();
-  const actor = deriveCliIdentity(parsed).agent_id;
+  const caller = deriveCliIdentity(parsed);
+  const actor = caller.agent_id;
   const preview = hasOption(parsed, "print");
   const unlock = preview ? () => {} : acquireLaunchLock(dataDir, `move:${source.canonical_path}`);
   let releaseSource: (() => void) | undefined;
@@ -374,17 +375,19 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
     const roster = { panes: plan.panes, headless: plan.workers.map(item => ({ harness: item.spec.harness, worker: item.spec.worker_id })) };
     const warningsText = () => warnings.map(warning => `Warning · ${sanitizeChatText(warning)}`);
     if (preview) {
-      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings }, () => [
+      const overseer = runtime.commands.getRoomOverseer(source.room_id);
+      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings, overseer }, () => [
         `Move preview · ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
         `Panes · ${roster.panes.join(", ") || "none"}`, `Headless · ${roster.headless.map(worker => worker.worker).join(", ") || "none"}`,
+        ...(overseer ? [`Carries overseer ${overseer.alias} (${sanitizeChatText(overseer.agent_id)})`] : []),
         ...warningsText()
       ].join("\n"));
       return;
     }
 
-    let move = runtime.commands.beginRoomMove({ room_id: source.room_id, actor, destination, plan });
+    let move = runtime.commands.beginRoomMove({ room_id: source.room_id, actor, destination, plan, process_metadata: caller.process_metadata });
     const initial = !move.completed_at && !move.destination_room_id
-      ? runtime.commands.startRoomDown({ room_id: source.room_id, agent_id: actor, timeout_ms: timeout ?? 600_000, handoff: true })
+      ? runtime.commands.startRoomDown({ room_id: source.room_id, agent_id: actor, process_metadata: caller.process_metadata, timeout_ms: timeout ?? 600_000, handoff: true })
       : null;
     releaseSource?.();
     releaseSource = undefined;
@@ -393,19 +396,19 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
         await runtime.commands.flushWakes(source.room_id);
         const down = await finishRoomDown(runtime, source, actor, initial, progress => {
           if (!hasOption(parsed, "json")) process.stderr.write(`${roomDownStatusLine(progress)}\n`);
-        });
+        }, caller.process_metadata);
         if (down.phase !== "down") throw new Error("The source shutdown was cancelled.");
         await verifySourceStopped(source, down, plan, dataDir, () => {
           if (!hasOption(parsed, "json")) process.stderr.write("Waiting for the source supervisor workers to exit.\n");
         });
-        const snapshot = runtime.commands.moveSnapshot(source.room_id, actor);
+        const snapshot = runtime.commands.moveSnapshot(source.room_id, actor, caller.process_metadata);
         checkDeclaration(source.canonical_path, destination, true);
-        move = runtime.commands.openMoveDestination(source.room_id, actor, snapshot);
+        move = runtime.commands.openMoveDestination(source.room_id, actor, snapshot, caller.process_metadata);
       }
       queueHeadless(move, dataDir, actor);
       await openPanes(runtime, move, actor, timeout);
       await waitForHeadless(runtime, move, dataDir, timeout ?? 120_000);
-      move = runtime.commands.finishRoomMove(source.room_id, actor);
+      move = runtime.commands.finishRoomMove(source.room_id, actor, caller.process_metadata);
     }
     const reports = runtime.commands.getRoomDown(source.room_id);
     const unpushed = reports?.members.flatMap(member => member.report?.unpushed ?? []) ?? [];

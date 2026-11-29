@@ -1458,3 +1458,10 @@ in `auth_required` and rechecks the login. Unsupported auth modes cause `wrong_a
 A restricted worker's native permission prompts are denied and recorded.
 For launchd executable paths, recovery fences and known limits, see
 [the supervisor guide](supervisor.md).
+
+
+### Designated overseers
+
+The operator can designate a registered inbox with `tt overseer set <alias> --in <room>` or `/overseer set <alias>` in chat. Verified `overseer <alias>` events carry the operator's authority within the room and any scoped relay. The operator controls designation and may reserve decisions for personal confirmation. Ordinary `visitor <id>` requests carry the sender's own authority. In a room with a designation, a visitor can propose a blocker answer with `tt room ask`. Blocker resolution without a designation continues to work as before and prompts the caller to set one. Room brief, room list, and the chat `/who` and `/overseer` views show the designation.
+
+The service verifies the local harness session and process against the designated inbox. The CLI's identity checks assume cooperating processes running under the same user account.

@@ -547,7 +547,7 @@ export class Supervisor {
     const text = `Use the rooms skill (${resolveBundledSkillPath()}/SKILL.md). ` +
       "Run these as separate commands: `tt join --json`, then `tt instructions show --json`. " +
       "You have no task yet: use `tt standby --json`, or one `tt wait --park --json` if it cannot self-wake. " +
-      "Do not claim the stick or start work; wait for the operator in tt chat.";
+      "Do not claim the stick or start work; wait for instructions from the operator in tt chat or from this room's designated overseer.";
     void this.dispatchInput(handle, workerId, inputId, text, "start_turn").then((result) => {
       if (result.outcome === "uncertain" || result.outcome === "rejected") this.store.hold(workerId, "bootstrap_failed", this.at());
     }).catch(() => {

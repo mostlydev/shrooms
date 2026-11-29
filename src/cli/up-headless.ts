@@ -311,10 +311,11 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
   const prefix = prefixOption ?? headlessPrefix(roomName);
 
   const dataDir = resolveDataDir({ env });
-  const actor = deriveCliIdentity(parsed).agent_id;
+  const caller = deriveCliIdentity(parsed);
+  const actor = caller.agent_id;
   if (!preview && room?.lifecycle) {
     const unlock = acquireLaunchLock(dataDir, roomPath);
-    try { runtime.commands.activateRoom(room.room_id, actor); }
+    try { runtime.commands.activateRoom(room.room_id, actor, caller.process_metadata); }
     finally { unlock(); }
   }
   const state = inspectSupervisorState(dataDir, env);
@@ -426,7 +427,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       plan(readSupervisorWorkers(store.db), readMembers(room?.room_id), []);
       const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
         ?? runtime.commands.openRoom({ context_path: cwd });
-      if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor);
+      if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);
       workers = store.transaction(() => {
         const planned = plan(readSupervisorWorkers(store.db), members, skipped);

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService, type NativeWakeRequest, type NativeWakeResult, type VisitorReturnAddressInput } from "../src/index.js";
-import { deliverClaudeInbox } from "../src/native-wake.js";
+import { deliverClaudeInbox, formatNativeEventText } from "../src/native-wake.js";
 
 const HOST = "fixture-host";
 const MEMBER = "agy:worker";
@@ -191,24 +191,76 @@ test("refuses to wake uncertain processes and does not retry an ambiguous write"
   expect(f.service.getRoomOverseer(f.roomId)?.unconfirmed).toBe(1);
 });
 
-test("registration and membership are mutually exclusive for the native session", () => {
+test("designation and membership are mutually exclusive only in the target room", () => {
   const f = setup();
   const meta = { harness_host_id: HOST, harness_session_id: "harness:alpha" };
   f.service.joinPath({ agent_id: "claude:old-id", context_path: f.workspace, process_metadata: meta });
-  expect(() => f.register("alpha", ALPHA)).toThrow("Leave room membership");
-  f.service.leaveRoom({ room_id: f.roomId, agent_id: "claude:old-id" });
   const registered = f.register("alpha", ALPHA);
   expect(f.register("alpha", ALPHA)).toEqual(registered);
   expect(JSON.stringify(registered)).not.toMatch(/address|secret|harness_session_id/);
-  expect(() => f.service.joinPath({ agent_id: "codex:new-id", context_path: f.workspace, process_metadata: meta }))
-    .toThrow("Unregister");
+  expect(() => f.designate("alpha")).toThrow("cannot oversee that same room");
+  const otherPath = path.join(f.dir, "other");
+  fs.mkdirSync(otherPath);
+  const room = f.service.openRoom({ context_path: otherPath });
+  f.service.setRoomOverseer({ room_id: room.room_id, agent_id: OPERATOR, alias: "alpha" });
+  expect(() => f.service.joinPath({ agent_id: "codex:new-id", context_path: otherPath, process_metadata: meta }))
+    .toThrow("already oversees this room");
   expect(() => f.register("alpha", BETA)).toThrow("already registered");
-  f.designate("alpha");
   expect(() => f.service.unregisterOverseer({ alias: "alpha", agent_id: BETA })).toThrow("Only the registered session or operator");
   expect(f.service.unregisterOverseer({ alias: "alpha", agent_id: ALPHA, host_id: HOST, harness_session_id: "harness:alpha" })).toBe(true);
-  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
-  expect(f.service.joinPath({ agent_id: ALPHA, context_path: f.workspace, process_metadata: meta }).room_id).toBe(f.roomId);
+  expect(f.service.getRoomOverseer(room.room_id)).toBeNull();
+  expect(f.service.joinPath({ agent_id: ALPHA, context_path: otherPath, process_metadata: meta }).room_id).toBe(room.room_id);
 });
+
+test("verified authority is room-scoped and recorded independently of later designation", async () => {
+  const f = setup();
+  const endpoint = f.endpoint("alpha");
+  const metadata = { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+    harness_pid: endpoint.pid, harness_process_started_at: " exact start " };
+  const caller = { agent_id: ALPHA, process_metadata: metadata };
+  const ask = { room_id: f.roomId, to: [MEMBER], body: "Proceed with the reviewed work." };
+  f.register("alpha", ALPHA);
+  f.register("latest", BETA);
+  f.designate("alpha");
+  const first = await f.service.askRoom({ ...ask, ...caller });
+  const wrong = { ...caller, process_metadata: { ...metadata, harness_process_started_at: "stale incarnation" } };
+  const visitor = await f.service.askRoom({ ...ask, ...wrong });
+  const blocker = f.open("Proceed?");
+  const answer = { room_id: f.roomId, resolves: blocker.blocker_id, body: "Proceed." };
+  expect(() => f.service.sendMessage({ ...answer, ...wrong })).toThrow("No blocker was resolved. This room designates overseer alpha.");
+  f.uncertain.add("harness:alpha");
+  expect(() => f.service.sendMessage({ ...answer, ...caller })).toThrow("No blocker was resolved. This room designates overseer alpha.");
+  f.uncertain.clear();
+  const resolution = f.service.sendMessage({ ...answer, ...caller });
+  expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
+  const goal = f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: "Build", completion_criterion: "Test passed" });
+  const closed = f.service.closeGoal({ room_id: f.roomId, goal_id: goal.goal_id, status: "done", evidence: "Test passed", ...caller });
+
+  const other = path.join(f.dir, "other");
+  fs.mkdirSync(other);
+  const otherRoom = f.service.openRoom({ context_path: other }).room_id;
+  const change = (room_id: string) => ({ room_id, changes: [{ subject: "agent:agy:worker" as const, roles: ["test"] }],
+    notify: () => ({ to_agent_ids: [MEMBER], body: "Roles changed" }) });
+  expect(() => f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId), change(otherRoom)] })).toThrow("designated overseer");
+  expect(f.service.getRoomRoles({ room_id: f.roomId }).assignments).toEqual([]);
+  const [roles] = f.service.setRoomRolesBatch({ ...caller, rooms: [change(f.roomId)] });
+  expect(() => f.service.startRoomDown({ room_id: f.roomId, ...wrong, timeout_ms: 0 })).toThrow("designated overseer");
+  f.service.startRoomDown({ room_id: f.roomId, ...caller, timeout_ms: 0 });
+
+  f.designate("latest");
+  const events = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 40 });
+  const get = (seq: number) => events.find(event => event.event_seq === seq)!;
+  for (const seq of [first.event_seq, resolution.event_seq, closed.closure_event_seq!, roles.event_seq!]) {
+    expect(get(seq).payload?.overseer_alias).toBe("alpha");
+  }
+  expect(get(visitor.event_seq).payload?.overseer_alias).toBeUndefined();
+  expect(events.find(event => event.event_type === "room_closing")?.payload?.overseer_alias).toBe("alpha");
+  const text = formatNativeEventText({ token: "fixture", room_id: f.roomId, path: f.workspace,
+    recipient: MEMBER, events: [get(first.event_seq), get(visitor.event_seq)] });
+  expect(text).toContain(`#${first.event_seq} overseer alpha → you · reply:`);
+  expect(text).toContain(`#${visitor.event_seq} visitor ${ALPHA} → you · reply:`);
+});
+
 
 test("retains pull events even without a native designation", () => {
   const f = setup();

@@ -90,9 +90,12 @@ function handleInstructionsShowCommand(parsed: ParsedCommand, runtime?: Runtime)
   });
   // In a room, the live role table replaces the bundled default-role line, so
   // instructions and the /roles editor can never disagree.
-  const roles = scope === "effective" && runtime ? currentRoleBlock(runtime, parsed, contextPath, identity.agent_id) : null;
+  const room = scope === "effective" && runtime ? currentInstructionRoom(runtime, parsed, contextPath) : null;
+  const roles = room && runtime ? roomRoleBlock(runtime, room.room_id, identity.agent_id) : null;
+  const overseer = room && runtime ? runtime.commands.getRoomOverseer(room.room_id) : null;
   const result = {
     ...shown,
+    overseer,
     text: roles ? `${stripDefaultRoleLines(shown.text)}\n\n## Roles\n\n${roles}` : shown.text,
     updates
   };
@@ -104,6 +107,7 @@ function handleInstructionsShowCommand(parsed: ParsedCommand, runtime?: Runtime)
     if (result.text.trim().length > 0) {
       return [
         result.text,
+        ...(overseer ? [`Designated overseer: ${overseer.alias} (${overseer.agent_id}, ${overseer.reachable ? "live" : "unverified"})`] : []),
         ...pending.map((update) => `Update available: ${update.message}`)
       ].join("\n\n");
     }
@@ -174,11 +178,10 @@ function resolveContextPathArg(parsed: ParsedCommand): string {
   return pathOption ?? parsed.positionals[0] ?? process.cwd();
 }
 
-function currentRoleBlock(runtime: Runtime, parsed: ParsedCommand, contextPath: string, agentId: string): string | null {
+function currentInstructionRoom(runtime: Runtime, parsed: ParsedCommand, contextPath: string) {
   try {
-    const room = selectedRoom(runtime, parsed) ??
+    return selectedRoom(runtime, parsed) ??
       pickDeepestRoom(runtime.commands.listRooms({ context_path: contextPath }).rooms);
-    return room ? roomRoleBlock(runtime, room.room_id, agentId) : null;
   } catch {
     return null;
   }

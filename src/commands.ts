@@ -209,7 +209,7 @@ export class TalkingStickCommands {
   }
 
   closeGoal(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["closeGoal"]>[0], "agent_id">) {
-    return this.service.closeGoal({ ...input, agent_id: identity.agent_id });
+    return this.service.closeGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
   listBlockers(input: Parameters<TalkingStickService["listBlockers"]>[0]) {
@@ -299,21 +299,19 @@ export class TalkingStickCommands {
 
   getRoomMove(roomId: string) { return this.service.getRoomMove(roomId); }
   beginRoomMove(input: Parameters<TalkingStickService["beginRoomMove"]>[0]) { return this.service.beginRoomMove(input); }
-  moveSnapshot(roomId: string, actor: string) { return this.service.moveSnapshot(roomId, actor); }
-  openMoveDestination(roomId: string, actor: string, snapshot: string) {
-    return this.service.openMoveDestination(roomId, actor, snapshot);
-  }
-  finishRoomMove(roomId: string, actor: string) { return this.service.finishRoomMove(roomId, actor); }
+  moveSnapshot(...args: Parameters<TalkingStickService["moveSnapshot"]>) { return this.service.moveSnapshot(...args); }
+  openMoveDestination(...args: Parameters<TalkingStickService["openMoveDestination"]>) { return this.service.openMoveDestination(...args); }
+  finishRoomMove(...args: Parameters<TalkingStickService["finishRoomMove"]>) { return this.service.finishRoomMove(...args); }
 
   getRoomDown(roomId: string) { return this.service.getRoomDown(roomId); }
   startRoomDown(input: Parameters<TalkingStickService["startRoomDown"]>[0]) { return this.service.startRoomDown(input); }
   parkRoomDown(input: Parameters<TalkingStickService["parkRoomDown"]>[0]) { return this.service.parkRoomDown(input); }
-  cancelRoomDown(roomId: string, actor: string) { return this.service.cancelRoomDown(roomId, actor); }
+  cancelRoomDown(...args: Parameters<TalkingStickService["cancelRoomDown"]>) { return this.service.cancelRoomDown(...args); }
   prepareRoomDownStops(...args: Parameters<TalkingStickService["prepareRoomDownStops"]>) { return this.service.prepareRoomDownStops(...args); }
   claimRoomDownStop(...args: Parameters<TalkingStickService["claimRoomDownStop"]>) { return this.service.claimRoomDownStop(...args); }
   recordRoomDownStop(...args: Parameters<TalkingStickService["recordRoomDownStop"]>) { return this.service.recordRoomDownStop(...args); }
   finishRoomDown(...args: Parameters<TalkingStickService["finishRoomDown"]>) { return this.service.finishRoomDown(...args); }
-  activateRoom(roomId: string, actor: string) { this.service.activateRoom(roomId, actor); }
+  activateRoom(...args: Parameters<TalkingStickService["activateRoom"]>) { return this.service.activateRoom(...args); }
 
   retireUnoccupiedRoom(input: { room_id: string }): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);
@@ -689,6 +687,7 @@ export class TalkingStickCommands {
     return this.service.askRoom({
       ...input,
       agent_id: identity.agent_id,
+      process_metadata: identity.process_metadata,
       ...(returnAddress ? { return_address: returnAddress } : {})
     });
   }

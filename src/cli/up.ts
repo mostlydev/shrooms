@@ -128,10 +128,11 @@ export async function handleUpCommand(
   // into one room serialize. A room opened below keeps this same path.
   const roomKey = resolvedRoom?.canonical_path ?? resolved.room_path;
   const dataDir = resolveDataDir({ env });
-  const actor = deriveCliIdentity(parsed).agent_id;
+  const caller = deriveCliIdentity(parsed);
+  const actor = caller.agent_id;
   if (!preview && resolvedRoom?.lifecycle) {
     const unlock = acquireLaunchLock(dataDir, roomKey);
-    try { runtime.commands.activateRoom(resolvedRoom.room_id, actor); }
+    try { runtime.commands.activateRoom(resolvedRoom.room_id, actor, caller.process_metadata); }
     finally { unlock(); }
   }
   if (hasOption(parsed, "forget") && !shouldUseJson(parsed)) {
@@ -238,7 +239,7 @@ export async function handleUpCommand(
     let targetRoomId = resolvedRoom?.room_id ?? null;
     if (!preview && targetRoomId) {
       const current = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === targetRoomId);
-      if (current?.lifecycle) runtime.commands.activateRoom(targetRoomId, actor);
+      if (current?.lifecycle) runtime.commands.activateRoom(targetRoomId, actor, caller.process_metadata);
     }
     let plan = planFor(targetRoomId);
     // A room that does not exist yet is opened only under the lock, after the
