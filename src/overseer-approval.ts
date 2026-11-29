@@ -18,6 +18,7 @@ interface ApprovalPromptOptions {
   onPageFetched?: (userAgent: string | undefined) => void;
   timeoutMs?: number;
   slowOpenAfterMs?: number;
+  observeOnly?: boolean;
 }
 
 function unavailable(reason: string): ApprovalPromptOutcome {
@@ -100,12 +101,21 @@ export async function promptOverseerInBrowser(
           pageFetched = true;
           res.once("finish", () => options.onPageFetched?.(req.headers["user-agent"]));
         }
+        if (options.observeOnly) {
+          res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Rooms approval test</title>
+<h1>Browser launch test</h1><p>This is a test. No approval was recorded. You can close this tab.</p></html>`);
+          return;
+        }
         const details = requestDetails(request).map(row => `<li>${escapeHtml(row)}</li>`).join("");
         res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Rooms approval</title>
 <h1>${requestLabel(request)}</h1><ul>${details}</ul>
 <form method="post" action="${route}"><input type="hidden" name="token" value="${token}">
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="decline">Decline</button></form></html>`);
+        return;
+      }
+      if (options.observeOnly) {
+        res.writeHead(405, { Allow: "GET" }).end("This is a test. No approval was recorded.");
         return;
       }
       if (req.method !== "POST" || req.headers.origin && req.headers.origin !== origin ||

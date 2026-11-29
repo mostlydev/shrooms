@@ -40,6 +40,29 @@ test("browser consent requires both tokens on the exact loopback origin and is s
   expect(result).toBe("approved");
 });
 
+test("an observation serves a test notice and never accepts a form submission", async () => {
+  let check: Promise<void> | undefined;
+  const outcome = await promptOverseerInBrowser(request, async url => {
+    check = (async () => {
+      const page = await fetch(url);
+      expect(page.status).toBe(200);
+      const html = await page.text();
+      expect(html).toContain("Browser launch test");
+      expect(html).toContain("No approval was recorded");
+      expect(html).not.toMatch(/<form|<button/);
+      const response = await fetch(url, {
+        method: "POST", headers: { origin: new URL(url).origin },
+        body: new URLSearchParams({ token: "", decision: "approve" })
+      });
+      expect(response.status).toBe(405);
+      expect(await response.text()).toContain("No approval was recorded");
+    })();
+    await check;
+  }, { observeOnly: true, timeoutMs: 1_000 });
+  await check;
+  expect(outcome).toBe("timed_out");
+});
+
 test("no response times out", async () => {
   let openerSignal: AbortSignal | undefined;
   const outcome = await promptOverseerInBrowser(request, async (_url, signal) => {

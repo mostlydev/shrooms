@@ -49,10 +49,11 @@ try {
   const observeOnly = realPrompt && process.env.ROOMS_TRY_OVERSEER_OBSERVE === "1";
   if (realPrompt) delete process.env.TT_DISABLE_OVERSEER_PROMPTS;
   if (observeOnly) {
-    console.log("Observing the browser launch only. Leave the form untouched.");
+    console.log("Observing the browser launch only. The test page has no approval buttons.");
     let opened = false;
     let fetchedByBrowser = false;
     const outcome = await requestOverseerApproval(pending.request, process.env, {
+      observeOnly: true,
       timeoutMs: 15_000,
       onOpened: () => { opened = true; console.log("The operating system accepted the browser open request."); },
       onPageFetched: userAgent => {
@@ -71,7 +72,12 @@ try {
     const result = await fulfillOverseerApproval(pending, fallback, realPrompt ? requestOverseerApproval : async () => "approved");
     const expected = result.overseer_approval === "approved" ? restarted.agent_id : earlier.agent_id;
     if (service.getRoomOverseer(room.room_id)?.agent_id !== expected) throw new Error("Approval did not preserve the expected designation.");
-    console.log(result.overseer_message);
+    if (realPrompt && result.overseer_approval !== "approved" && result.overseer_approval !== "declined") {
+      console.error(result.overseer_message);
+      process.exitCode = 1;
+    } else {
+      console.log(result.overseer_message);
+    }
   }
 } finally {
   service.close();
