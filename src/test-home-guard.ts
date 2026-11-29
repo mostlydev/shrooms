@@ -4,6 +4,7 @@ import path from "node:path";
 
 const PROTECTED_HOME_SUBDIRS: readonly string[] = [
   ".claude",
+  ".claude.json",
   ".agents",
   ".gemini",
   ".codex",

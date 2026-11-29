@@ -17,6 +17,13 @@ import {
   type RoomResolver
 } from "../seat-census.js";
 import { resolveDataDir } from "../config.js";
+import {
+  ensureFolderTrust,
+  renderFolderTrustPreviewLines,
+  renderFolderTrustSummaryLines,
+  type FolderTrustEntry,
+  type FolderTrustOptions
+} from "../folder-trust.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
 import type { ProcessLivenessReader } from "../server/daemon.js";
@@ -130,6 +137,7 @@ export interface InvitePaneResult {
   plan?: WorkspaceLaunchPlan;
   agent?: LaunchAgentOutcome;
   launch?: WorkspaceLaunchResult;
+  folder_trust?: FolderTrustEntry[];
   next_steps: string[];
 }
 
@@ -317,7 +325,7 @@ export async function handleInviteCommand(
     ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
   const approval = launched && !preview
     ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
-  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
+  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result, { env, homeDir: options.homeDir });
   printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
 }
 
@@ -624,6 +632,7 @@ async function invitePane(
         model: model ?? null,
         invited_by: actor,
         plan,
+        ...(plan.folder_trust?.length ? { folder_trust: plan.folder_trust } : {}),
         next_steps: []
       };
       if (plan.status !== "ready") process.exitCode = 1;
@@ -658,6 +667,10 @@ async function invitePane(
       process.exitCode = 1;
       return result;
     }
+
+    const folderTrust = plan.agents.some((agent) => agent.action === "launch")
+      ? ensureFolderTrust([harness], plan.canonical_path, { env, homeDir: options.homeDir, now: options.now })
+      : [];
 
     // Reserve the room_invites token before launch so TT_INVITE_ID resolves on
     // join, but emit the transcript event only once the pane actually started.
@@ -698,6 +711,7 @@ async function invitePane(
       process.off("SIGTERM", cancelStartup);
     }
 
+    if (folderTrust.length > 0) launch.folder_trust = folderTrust;
     const agent = launch.agents[0];
     const ok = launch.status === "launched" || launch.status === "nothing_to_do";
     const launchFailedBeforeStart = !ok && (agent?.state === "failed" || agent?.state === "blocked" || agent?.state === "not_started");
@@ -723,6 +737,7 @@ async function invitePane(
       ...(eventSeq !== undefined ? { event_seq: eventSeq } : {}),
       agent,
       launch,
+      ...(folderTrust.length > 0 ? { folder_trust: folderTrust } : {}),
       next_steps: launch.next_steps
     };
     if (!ok) process.exitCode = 1;
@@ -756,11 +771,18 @@ export function renderHeadlessInvite(result: InviteHeadlessResult): string {
   return lines.join("\n");
 }
 
-export function renderPaneInvite(result: InvitePaneResult): string {
+export function renderPaneInvite(
+  result: InvitePaneResult,
+  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
+): string {
   const label = seatHarnessLabel(result.harness);
   const modelText = result.model ? ` · model ${result.model}` : "";
   if (result.status === "preview" && result.plan) {
     const lines = [`Invite preview: ${label} in a pane for #${result.room} (${result.canonical_path})${modelText}`];
+    const previewTrust = result.folder_trust ?? result.plan.folder_trust;
+    if (previewTrust && previewTrust.length > 0) {
+      lines.push("", "Folder trust:", ...renderFolderTrustPreviewLines(previewTrust, trustDisplay));
+    }
     if (result.plan.steps.length > 0) {
       lines.push("", "Steps (nothing has been run):");
       result.plan.steps.forEach((step, index) => {
@@ -785,6 +807,10 @@ export function renderPaneInvite(result: InvitePaneResult): string {
   const lines = [
     `Invited ${label} in a pane for #${result.room} (${result.canonical_path})${modelText}: ${result.agent?.state ?? result.status}${pane}${member}${detail}`
   ];
+  const trustLines = result.folder_trust ? renderFolderTrustSummaryLines(result.folder_trust, trustDisplay) : [];
+  if (trustLines.length > 0) {
+    lines.push("", ...trustLines);
+  }
   if (result.next_steps.length > 0) {
     lines.push("", "Next:", ...result.next_steps.map((step) => `  - ${step}`));
   }

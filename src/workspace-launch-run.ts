@@ -20,6 +20,7 @@ import {
   type LaunchRecord
 } from "./launch-record.js";
 import type { ProcessInspector } from "./process-utils.js";
+import type { FolderTrustEntry } from "./folder-trust.js";
 import type { RoomMember } from "./types.js";
 import {
   AGENT_PROMPT_TIMEOUT_MS,
@@ -68,6 +69,7 @@ export interface WorkspaceLaunchResult {
   canonical_path: string;
   chat: { state: "ready" | "opened" | "submitted" | "skipped" | "inspect" | "failed" | "ambiguous" | "not_started"; pane_id: string | null; detail: string };
   agents: LaunchAgentOutcome[];
+  folder_trust?: FolderTrustEntry[];
   next_steps: string[];
   destination: { workspace_id: string | null; tab_id: string | null; tab_number: number | null; label: string; focused: boolean; focus_error?: string } | null;
 }
