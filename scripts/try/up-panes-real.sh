@@ -61,9 +61,10 @@ This run is REAL in four places, and scratch everywhere else:
   2. Before the pane opens, the folder below is marked trusted for Claude in your real config:
        file: \${CLAUDE_CONFIG_DIR:-\$HOME}/.claude.json
        key:  projects["$room"].hasTrustDialogAccepted = true
-     The cleanup at the end removes exactly that mark again.
-  3. Claude Code keeps its own session files for that folder under ~/.claude/projects/. The cleanup
-     prints the folder; removing it is up to you.
+     The cleanup removes exactly that mark again. It runs at the end, on an error, on Ctrl-C
+     and on a kill, and it reads the file back to prove the entry is gone.
+  3. Claude Code itself adds an entry for that folder under the same projects key, and session
+     files under ~/.claude/projects/. The cleanup removes both, after closing the pane.
   4. Until the cleanup, this tmux session's environment carries six variables that point tt at the
      scratch data (${pane_env[*]%%=*}), so the new pane
      reports to the scratch room and not to your live rooms. Panes you open yourself in this tmux
@@ -77,8 +78,33 @@ echo
 server_pid=""
 session=""
 saved_env=()
+cleaned=0
+claude_config="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+handoff_log="$TRY_WORK/handoff.txt"
+has_project_entry() {
+  node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).projects ?? {};
+    process.exit(Object.hasOwn(p, process.argv[2]) ? 0 : 1)' "$claude_config" "$room" 2>/dev/null
+}
+# Claude Code processes whose working directory is the scratch room: the headless worker and the pane.
+claude_in_room() {
+  for pid in $(pgrep -f claude 2>/dev/null); do
+    [ "$pid" != "$$" ] || continue
+    [ "$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" = "$room" ] || continue
+    case "$(ps -o comm= -p "$pid" 2>/dev/null)" in *claude*|*node*) echo "$pid" ;; esac
+  done
+}
+had_entry=0
+has_project_entry && had_entry=1
+
+# Runs on every way out: the end of the script, an error, Ctrl-C, a kill and a closed terminal.
 cleanup() {
   status=$?
+  [ "$cleaned" -eq 0 ] || exit "$status"
+  cleaned=1
+  # Nothing may cut the cleanup short: not a second Ctrl-C, and not a closed terminal or
+  # a reader such as tee that the same Ctrl-C already killed (a failed echo must not end it).
+  set +e
+  trap '' INT TERM HUP PIPE
   echo
   echo "Cleaning up:"
   for line in ${saved_env[@]+"${saved_env[@]}"}; do
@@ -88,34 +114,69 @@ cleanup() {
     esac
   done
   [ "${#saved_env[@]}" -eq 0 ] || echo "  - put this tmux session's environment back as it was"
-  if [ -n "$session" ] && pgrep -f -- "--resume $session" >/dev/null 2>&1; then
-    echo "  - the resumed Claude is STILL RUNNING; close its pane (type /exit in it), it was not stopped for you"
-  fi
   "$TT" server stop "$worker" >/dev/null 2>&1 || true
   if [ -n "$server_pid" ] && kill -0 "$server_pid" 2>/dev/null; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
     echo "  - stopped the scratch server (pid $server_pid)"
   fi
-  node --input-type=module - "$room" <<'JS' || echo "  - could not remove the trust mark; remove projects[\"$room\"] from your .claude.json by hand"
+  # Close the pane this run opened, then make sure no Claude Code is left in the scratch
+  # room: one that is still running would write its config entry back after it is removed.
+  pane=$(sed -n 's/.*claude \[[^]]*\]: [a-z_]* (\(%[0-9]*\)).*/\1/p' "$handoff_log" 2>/dev/null | head -1)
+  if [ -n "$pane" ] && [ "$pane" != "${TMUX_PANE:-}" ] && tmux kill-pane -t "$pane" 2>/dev/null; then
+    echo "  - closed the pane this run opened ($pane)"
+  fi
+  for round in 1 2 3 4 5 6 7 8 9 10; do
+    left=$(claude_in_room)
+    [ -n "$left" ] || break
+    if [ "$round" -lt 8 ]; then kill $left 2>/dev/null || true; else kill -9 $left 2>/dev/null || true; fi
+    sleep 1
+  done
+  if [ -n "$(claude_in_room)" ]; then
+    echo "  - PROBLEM: a Claude Code process is still running in $room: $(claude_in_room | tr '\n' ' ')"
+    status=1
+  else
+    echo "  - no Claude Code process is left in the scratch room"
+  fi
+  node --input-type=module - "$room" <<'JS' || { echo "  - PROBLEM: could not remove the folder trust mark"; status=1; }
 const { removeFolderTrust } = await import(process.env.TRY_CLONE + "/dist/folder-trust.js");
 for (const entry of removeFolderTrust(["claude"], process.argv[2])) {
   console.log(`  - folder trust for claude: ${entry.status} (${entry.config_path ?? "no config file"})`);
 }
 JS
+  # Claude Code also keeps its own entry and session files for every folder it ran in.
+  if [ "$had_entry" -eq 0 ]; then
+    result=$(node "$TRY_CLONE/scripts/try/remove-claude-project-entry.mjs" "$claude_config" "$room" 2>&1) ||
+      { echo "  - PROBLEM: $result"; status=1; }
+    echo "  - Claude Code's own entry projects[\"$room\"] in $claude_config: ${result:-not removed}"
+  fi
   slug=$(printf '%s' "$room" | sed 's/[^A-Za-z0-9]/-/g')
-  if [ -d "$HOME/.claude/projects/$slug" ]; then
-    echo "  - Claude Code's own session files for this folder remain: $HOME/.claude/projects/$slug"
-    echo "    remove them with: rm -rf '$HOME/.claude/projects/$slug'"
+  sessions="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$slug"
+  case "$slug" in
+    -private-tmp-shrooms-try-*-room|-tmp-shrooms-try-*-room)
+      if [ -d "$sessions" ]; then rm -rf "$sessions" && echo "  - removed Claude Code's session files for the scratch room ($sessions)"; fi ;;
+  esac
+  # The proof, read back from the real files.
+  if has_project_entry; then
+    echo "  - PROBLEM: $claude_config still has projects[\"$room\"]"
+    status=1
+  else
+    echo "  - checked: $claude_config has no entry for the scratch room"
   fi
-  if node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).projects ?? {};
-      process.exit(Object.hasOwn(p, process.argv[2]) ? 0 : 1)' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" "$room" 2>/dev/null; then
-    echo "  - Claude Code keeps its own usage entry projects[\"$room\"] in .claude.json (no trust flag in it)."
-    echo "    It is harmless; delete that key by hand with no Claude running if you want it gone."
-  fi
+  for other in "${CODEX_HOME:-$HOME/.codex}/config.toml" "${GROK_HOME:-$HOME/.grok}/trusted_folders.toml"; do
+    if [ -f "$other" ] && grep -qF "$room" "$other"; then
+      echo "  - PROBLEM: $other mentions the scratch room"
+      status=1
+    else
+      echo "  - checked: $other has no entry for the scratch room (this run starts no Codex or Grok)"
+    fi
+  done
   exit "$status"
 }
 trap cleanup EXIT
+trap 'echo; echo "Interrupted."; exit 130' INT
+trap 'echo; echo "Terminated."; exit 143' TERM
+trap 'exit 129' HUP
 
 "$TT" join "$room" --agent "$operator" --json >/dev/null
 
@@ -155,6 +216,7 @@ for _ in $(seq 1 90); do
       process.stdout.write(hit ? String(hit.payload?.body ?? "").trim().slice(0, 80) : "");
     });' "$agent")
   [ -n "$replied" ] && break
+  kill -0 "$server_pid" 2>/dev/null || { echo "The scratch server exited. Its log:" >&2; tail -20 "$TRY_WORK/server.log" >&2; exit 1; }
   sleep 2
 done
 [ -n "$replied" ] || { echo "The headless worker did not reply within 3 minutes (messages before: $before)." >&2; exit 1; }
@@ -182,8 +244,8 @@ echo "== rooms up --panes --print"
 echo
 echo "== rooms up --panes"
 set +e
-"$ROOMS" up --panes --text --agent "$operator" --timeout 120s
-handoff=$?
+"$ROOMS" up --panes --text --agent "$operator" --timeout 120s 2>&1 | tee "$handoff_log"
+handoff=${PIPESTATUS[0]}
 set -e
 echo "(exit status $handoff)"
 echo
@@ -204,6 +266,6 @@ Fail if:
 TEXT
 echo
 if [ -t 0 ]; then
-  printf 'Close the Claude pane (type /exit in it), then press Enter here to clean up. '
+  printf 'Press Enter here when you have checked the pane. The cleanup closes it. '
   read -r _
 fi
