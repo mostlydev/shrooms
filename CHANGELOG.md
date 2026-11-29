@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
+
 ## [0.45.0] — 2026-11-29
 
 Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).

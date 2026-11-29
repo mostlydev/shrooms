@@ -550,6 +550,6 @@ describe("a member lost to a Codex app-server", () => {
     expect(() => resolveChatKick("codex:b", [lookalike], OP, [codex])).toThrow("Ambiguous agent codex:b: grok:cc, codex:bb.");
     expect(renderMemberMenu(createMemberMenu(["claude:aa", "codex:bb", "codex:dd"]), 7, (id) => id,
       { lost: new Map([["codex:bb", "dormant"], ["codex:dd", "lost, recoverable"]]) }))
-      .toEqual(["Room members", "› claude:aa", "  codex:bb · dormant", "  codex:dd · lost, recoverable", "↑↓ choose · Enter select · Esc cancel"]);
+      .toEqual(["Room members", "› claude:aa", "  codex:bb · dormant", "  codex:dd · lost, recoverable", "  Invite…", "↑↓ choose · Enter select · Esc cancel"]);
   });
 });
