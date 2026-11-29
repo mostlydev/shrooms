@@ -23,6 +23,7 @@ changes will be called out under **Breaking changes**.
 
 - Keep the chat pane-invite result visible after long folder-trust and undo notices.
 - Sending a message to a live `tt chat` operator console (`human_chat`) now reports `delivery_status: "receiver"` instead of `"unreachable"`, reserving `"unreachable"` for dead, stale, or missing consoles.
+- Node-based CLI installs fall back to built-in SQLite when the installed native addon targets another Node version. When the fallback is unavailable, the CLI reports how to rebuild the addon.
 
 ## [0.45.0] — 2026-11-29
 

@@ -1,11 +1,11 @@
 import { createRequire } from "node:module";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import type BetterSqlite3 from "better-sqlite3";
 
-// The store speaks better-sqlite3's API. Under Node that is the real driver;
-// under Bun (the standalone binary) a thin wrapper over bun:sqlite provides
-// the subset this codebase uses, because better-sqlite3's native addon cannot
-// load from a compiled executable.
+// The store speaks better-sqlite3's API. Node normally uses that driver, with
+// node:sqlite as a fallback when the installed addon targets another Node ABI.
+// The standalone Bun binary uses bun:sqlite.
 export type SqliteDatabase = BetterSqlite3.Database;
 
 export interface OpenSqliteOptions {
@@ -30,14 +30,21 @@ export function isBunRuntime(): boolean {
 export function openSqlite(file: string, options: OpenSqliteOptions = {}): SqliteDatabase {
   if (!isBunRuntime()) {
     if (options.immutable) throw new Error("Immutable SQLite reads require Bun");
-    const Database = requireModule("better-sqlite3") as typeof BetterSqlite3;
     // better-sqlite3 rejects options that are present but undefined.
     const access = options.readonly ? { readonly: true, fileMustExist: true }
       : options.fileMustExist === undefined ? {} : { fileMustExist: options.fileMustExist };
-    return new Database(file, {
-      ...access,
-      ...(options.timeout !== undefined ? { timeout: options.timeout } : {})
-    });
+    try {
+      const Database = requireModule("better-sqlite3") as typeof BetterSqlite3;
+      return new Database(file, {
+        ...access,
+        ...(options.timeout !== undefined ? { timeout: options.timeout } : {})
+      });
+    } catch (error) {
+      // The addon is loaded by the constructor, after require() succeeds.
+      if (!(error instanceof Error) || !("code" in error) ||
+          error.code !== "ERR_DLOPEN_FAILED" || !error.message.includes("NODE_MODULE_VERSION")) throw error;
+      return openNodeSqlite(file, options, error);
+    }
   }
   const { Database } = requireModule("bun:sqlite") as { Database: BunDatabaseConstructor };
   // strict: a missing bind throws, as in better-sqlite3, instead of binding NULL.
@@ -53,6 +60,71 @@ export function openSqlite(file: string, options: OpenSqliteOptions = {}): Sqlit
   }
   if (options.timeout !== undefined) db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(options.timeout))}`);
   return wrapBunDatabase(db);
+}
+
+function openNodeSqlite(file: string, options: OpenSqliteOptions, bindingError: Error): SqliteDatabase {
+  const unsupported = () => new Error(
+    `The installed better-sqlite3 addon targets a different Node.js version. ` +
+    `Run npm rebuild better-sqlite3 with Node ${process.version}, use the Node version that installed it, ` +
+    "or install the standalone rooms binary.",
+    { cause: bindingError }
+  );
+  let Database: typeof DatabaseSync;
+  try {
+    ({ DatabaseSync: Database } = requireModule("node:sqlite") as typeof import("node:sqlite"));
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ERR_UNKNOWN_BUILTIN_MODULE") {
+      throw unsupported();
+    }
+    throw error;
+  }
+  let filename = file;
+  if (options.fileMustExist && !options.readonly && file !== ":memory:") {
+    // SQLite's mode=rw tests existence at open time, without a stat/open race.
+    const uri = pathToFileURL(file);
+    uri.searchParams.set("mode", "rw");
+    filename = uri.href;
+  }
+  const db = new Database(filename, {
+    open: false,
+    readOnly: options.readonly ?? false,
+    timeout: options.timeout ?? 5000
+  });
+  // isTransaction and the busy timeout option arrived in Node 22.16.
+  if (!("isTransaction" in db)) throw unsupported();
+  db.open();
+
+  const wrapper = {
+    prepare(sql: string) {
+      const statement = db.prepare(sql);
+      return {
+        run: (...params: SQLInputValue[]) => statement.run(...params),
+        get: (...params: SQLInputValue[]) => {
+          const row = statement.get(...params);
+          return row === undefined ? undefined : { ...row };
+        },
+        all: (...params: SQLInputValue[]) => statement.all(...params).map(row => ({ ...row }))
+      };
+    },
+    get inTransaction() {
+      return db.isOpen && db.isTransaction;
+    },
+    get open() {
+      return db.isOpen;
+    },
+    exec(sql: string) {
+      db.exec(sql);
+      return wrapper;
+    },
+    pragma(source: string) {
+      return wrapper.prepare(`PRAGMA ${source}`).all();
+    },
+    close() {
+      db.close();
+      return wrapper;
+    }
+  };
+  return wrapper as unknown as SqliteDatabase;
 }
 
 interface BunStatement {
