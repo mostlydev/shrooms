@@ -354,6 +354,11 @@ export async function runHeadlessRoom(
   const dataDir = resolveDataDir({ env });
   const caller = deriveCliIdentity(parsed);
   const actor = caller.agent_id;
+  if (!preview && room?.lifecycle) {
+    const unlock = acquireLaunchLock(dataDir, roomPath);
+    try { runtime.commands.activateRoom(room.room_id, actor, caller.process_metadata); }
+    finally { unlock(); }
+  }
   const state = inspectServerState(dataDir, env);
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);

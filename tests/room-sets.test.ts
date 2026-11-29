@@ -526,7 +526,7 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
     ].sort());
   });
 
-  test("failed rooms up <set> does not reopen down rooms and preview where all rooms fail reports failed", async () => {
+  test("failed rooms up <set> reopens down rooms (matching 0.43.1 contract) and reports failed in both preview and launch", async () => {
     const f = createFixture(["claude"]);
     f.seedRunningDaemon();
     const d1 = f.makeRepo("down-a");
@@ -546,7 +546,7 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
       () => f.captureJson(() =>
         handleRoomDown(
           f.runtime,
-          parseCommand(["room", "down", "downset", "--timeout", "1s", "--json"]),
+          parseCommand(["room", "down", "downset", "--agent", "human:test", "--timeout", "1s", "--json"]),
           () => { throw new Error("unused"); }
         )
       )
@@ -554,19 +554,21 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
     expect(f.commands.getRoomDown(r1.room_id)?.phase).toBe("down");
     expect(f.commands.getRoomDown(r2.room_id)?.phase).toBe("down");
 
-    // Preview with an unusable agent reports "failed" (matching real run).
-    const preview = await f.runUp<{ status: string }>(["downset", "--agents", "opencode", "--print"]);
+    // Preview with an unusable agent reports "failed" without reopening down rooms.
+    const preview = await f.runUp<{ status: string }>(["downset", "--agents", "opencode", "--agent", "human:test", "--print"]);
     expect(preview.status).toBe("failed");
-    expect(process.exitCode).toBe(1);
-    process.exitCode = undefined;
-
-    // Real run fails for both rooms and leaves both shutdown records in phase "down" (never "reopened").
-    const failed = await f.runUp<{ status: string; rooms: Array<{ status: string }> }>(["downset", "--agents", "opencode"]);
-    expect(failed.status).toBe("failed");
-    expect(failed.rooms.map((r) => r.status)).toEqual(["failed", "failed"]);
     expect(process.exitCode).toBe(1);
     expect(f.commands.getRoomDown(r1.room_id)?.phase).toBe("down");
     expect(f.commands.getRoomDown(r2.room_id)?.phase).toBe("down");
+    process.exitCode = undefined;
+
+    // Real run fails for both rooms, reports "failed", and reopens the down rooms per the rooms-up contract.
+    const failed = await f.runUp<{ status: string; rooms: Array<{ status: string }> }>(["downset", "--agents", "opencode", "--agent", "human:test"]);
+    expect(failed.status).toBe("failed");
+    expect(failed.rooms.map((r) => r.status)).toEqual(["failed", "failed"]);
+    expect(process.exitCode).toBe(1);
+    expect(f.commands.getRoomDown(r1.room_id)?.phase).toBe("reopened");
+    expect(f.commands.getRoomDown(r2.room_id)?.phase).toBe("reopened");
   });
 });
 
@@ -605,7 +607,7 @@ describe("rooms down <set> partial-failure recovery and idempotent retry", () =>
     }>(() =>
       handleRoomDown(
         f.runtime,
-        parseCommand(["room", "down", "ops", "--timeout", "1s", "--json"]),
+        parseCommand(["room", "down", "ops", "--agent", "human:test", "--timeout", "1s", "--json"]),
         () => { throw new Error("unused"); }
       )
     ));
@@ -629,7 +631,7 @@ describe("rooms down <set> partial-failure recovery and idempotent retry", () =>
     }>(() =>
       handleRoomDown(
         f.runtime,
-        parseCommand(["room", "down", "ops", "--timeout", "1s", "--json"]),
+        parseCommand(["room", "down", "ops", "--agent", "human:test", "--timeout", "1s", "--json"]),
         () => { throw new Error("unused"); }
       )
     ));
@@ -676,7 +678,7 @@ describe("rooms down <set> partial-failure recovery and idempotent retry", () =>
       () => f.captureJson<{ status: string; rooms: Array<{ status: string }> }>(() =>
         handleRoomDown(
           f.runtime,
-          parseCommand(["room", "down", "reopenset", "--timeout", "1s", "--json"]),
+          parseCommand(["room", "down", "reopenset", "--agent", "human:test", "--timeout", "1s", "--json"]),
           () => { throw new Error("unused"); }
         )
       )
