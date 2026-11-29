@@ -4650,7 +4650,7 @@ export class TalkingStickService {
       UNION ALL
       SELECT 1 FROM keeper_deliveries d JOIN room_keepers k USING (room_id, inbox_id)
       WHERE d.room_id = ? AND d.acknowledged_at IS NULL
-        AND d.status IN ('pending', 'dispatching', 'queued', 'woken', 'ambiguous')
+        AND d.status IN ('pending', 'dispatching')
       LIMIT 1`).get(roomId, roomId));
   }
 

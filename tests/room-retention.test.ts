@@ -130,7 +130,7 @@ test("maintenance clears saved-set IDs that were already dangling", () => {
     .toEqual([{ room_id: null, canonical_path: directory }]);
 });
 
-test("idle cleanup keeps rooms with unacknowledged keeper work", () => {
+test("idle cleanup protects keeper deliveries until the transport settles", () => {
   const { db, service, folder, expire } = fixture();
   const room = service.openRoom({ context_path: folder("room") }).room_id;
   service.registerKeeper({ alias: "fixture-keeper", agent_id: "codex:keeper", endpoint: {
@@ -140,11 +140,14 @@ test("idle cleanup keeps rooms with unacknowledged keeper work", () => {
   service.setRoomKeeper({ room_id: room, agent_id: operator, alias: "fixture-keeper" });
   db.prepare(`INSERT INTO keeper_deliveries (event_seq, token, room_id, inbox_id, agent_id,
     harness_session_id, host_id, transport, status)
-    SELECT -1, 'fixture', k.room_id, k.inbox_id, i.agent_id, i.harness_session_id, i.host_id, i.transport, 'queued'
+    SELECT -1, 'fixture', k.room_id, k.inbox_id, i.agent_id, i.harness_session_id, i.host_id, i.transport, 'pending'
     FROM room_keepers k JOIN keeper_inboxes i USING (inbox_id) WHERE k.room_id = ?`).run(room);
 
   expect(expire()).toEqual([room]);
-  db.prepare("UPDATE keeper_deliveries SET acknowledged_at = '2026-11-29T10:00:00Z' WHERE token = 'fixture'").run();
+  const setStatus = db.prepare("UPDATE keeper_deliveries SET status = ? WHERE token = 'fixture'");
+  setStatus.run("dispatching");
+  expect(expire()).toEqual([room]);
+  setStatus.run("queued");
   expect(expire()).toEqual([]);
 });
 

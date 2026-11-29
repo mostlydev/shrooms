@@ -524,12 +524,10 @@ test("resuming with open work queues one summary to the designated keeper", asyn
   f.service.confirmBlockers({ room_id: f.roomId, agent_id: MEMBER, blocker_ids: ["B1"] });
   f.service.closeGoal({ room_id: f.roomId, agent_id: MEMBER, goal_id: "G1", status: "done", evidence: "Clean build." });
   f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: "B1", reason: "Builder was available." });
-  expect(f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER }).status).toBe("left");
-  expect(f.rows()).toEqual(expect.arrayContaining([
-    expect.objectContaining({ event_seq: f.service.getRoomReconfirmation(f.roomId).restart_seq })
-  ]));
-  f.designate(null);
-  expect(f.service.retireUnoccupiedRoom({ room_id: f.roomId })).toEqual({ retired: true });
+  await f.service.flushWakes();
+  expect(f.rows()).not.toEqual([]);
+  expect(f.rows().every(row => row.status === "queued")).toBe(true);
+  expect(f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER }).status).toBe("room_deleted");
   expect(f.service.db.prepare("SELECT event_seq FROM room_events WHERE room_id = ?").all(f.roomId)).toEqual([]);
   expect(f.rows()).toEqual([]);
 });
