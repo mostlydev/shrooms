@@ -1,4 +1,4 @@
-import { detectsIdleResume, reconfirmLabel } from "./open-summary.js";
+import { reconfirmLabel } from "./open-summary.js";
 import { formatRoomDown, roomDownStatusLine } from "./room-down.js";
 import { formatRoomHandoffHeader, NO_ACTIVE_ROOM_HANDOFF } from "./room-handoff-view.js";
 import { createSystemHerdrRunner, readHerdrContext, type HerdrRunner } from "../herdr.js";
@@ -358,7 +358,7 @@ export async function runChatSession(
   const joined = runtime.commands.joinPath(identity, {
     context_path: options.context_path,
     room_id: options.room_id,
-    resume_if_idle: detectsIdleResume()
+    resume_if_idle: true
   });
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);

@@ -520,6 +520,13 @@ test("resuming with open work queues one summary to the designated keeper", asyn
   expect(f.requests).toHaveLength(1);
   expect(f.requests[0].text).toContain("Room resumed. Reconfirm or close open work: G1, B1.");
   expect(f.rows()).toMatchObject([{ event_seq: f.service.getRoomReconfirmation(f.roomId).restart_seq }]);
+  f.service.confirmGoals({ room_id: f.roomId, agent_id: MEMBER, goal_ids: ["G1"] });
+  f.service.confirmBlockers({ room_id: f.roomId, agent_id: MEMBER, blocker_ids: ["B1"] });
+  f.service.closeGoal({ room_id: f.roomId, agent_id: MEMBER, goal_id: "G1", status: "done", evidence: "Clean build." });
+  f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: "B1", reason: "Builder was available." });
+  expect(f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER }).status).toBe("room_deleted");
+  expect(f.service.db.prepare("SELECT event_seq FROM room_events WHERE room_id = ?").all(f.roomId)).toEqual([]);
+  expect(f.rows()).toEqual([]);
 });
 
 test("an operator or verified keeper can confirm a blocker without joining", () => {

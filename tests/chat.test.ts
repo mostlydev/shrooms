@@ -4205,6 +4205,7 @@ test("chat shows the reconfirm count and c confirms the selected blocker without
   const output = Object.assign(new PassThrough(), { columns: 55, rows: 28 });
   let bytes = "";
   output.on("data", chunk => { bytes += chunk.toString(); });
+  vi.stubEnv("TT_SERVER_ENDPOINT", "/tmp/fixture-worker.sock#w1@1");
   const session = runChatSession({
     runtime: { commands: new TalkingStickCommands(service), close() {} },
     identity: createChatIdentity("human:op"), room_id, context_path: root, input, output,
@@ -4229,6 +4230,6 @@ test("chat shows the reconfirm count and c confirms the selected blocker without
     expect(service.getRoomReconfirmation(room_id).goals).toEqual([]);
   } finally {
     input.end();
-    await session;
+    try { await session; } finally { vi.unstubAllEnvs(); }
   }
 });

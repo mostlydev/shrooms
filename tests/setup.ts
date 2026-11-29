@@ -30,7 +30,10 @@ export default function setup() {
     "ANTIGRAVITY_TRAJECTORY_ID",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
-    "GROK_HOME"
+    "GROK_HOME",
+    "TT_SERVER_ENDPOINT",
+    "TT_SERVER_TOKEN",
+    "TT_SERVER_PROCESS_FILE"
   ]) {
     delete process.env[name];
   }
