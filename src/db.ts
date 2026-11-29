@@ -878,9 +878,14 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
   }
 
   const db = openSqlite(dbPath);
-  applyPragmas(db);
-  migrate(db);
-  return db;
+  try {
+    applyPragmas(db);
+    migrate(db, dbPath);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 export function applyPragmas(db: SqliteDatabase): void {
@@ -890,7 +895,40 @@ export function applyPragmas(db: SqliteDatabase): void {
   db.pragma("foreign_keys = ON");
 }
 
-export function migrate(db: SqliteDatabase): void {
+export function keeperServerBackupPath(dbPath: string): string {
+  return dbPath.replace(/\.sqlite$/, "") + ".before-keeper-server.sqlite";
+}
+
+function backupBeforeKeeperServerRename(dbPath: string): void {
+  const destination = keeperServerBackupPath(dbPath);
+  const temp = fs.mkdtempSync(path.join(path.dirname(dbPath), ".rooms-backup-"));
+  const snapshot = path.join(temp, "rooms.sqlite");
+  try {
+    // The caller holds the write lock. A separate reader can snapshot the
+    // committed state, including the WAL, before any schema changes run.
+    const source = openSqlite(dbPath, { readonly: true, timeout: 5000 });
+    try { source.prepare("VACUUM INTO ?").run(snapshot); }
+    finally { source.close(); }
+    fs.chmodSync(snapshot, 0o600);
+    const copy = openSqlite(snapshot, { readonly: true });
+    try {
+      if (copy.prepare<[], { quick_check: string }>("PRAGMA quick_check").get()?.quick_check !== "ok") {
+        throw new Error("The backup taken before the keeper/server upgrade did not pass SQLite's check.");
+      }
+    } finally { copy.close(); }
+    const fd = fs.openSync(snapshot, "r+");
+    try { fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(snapshot, destination);
+    if (process.platform !== "win32") {
+      const directory = fs.openSync(path.dirname(destination), "r");
+      try { fs.fsyncSync(directory); }
+      finally { fs.closeSync(directory); }
+    }
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+}
+
+export function migrate(db: SqliteDatabase, dbPath?: string): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id INTEGER PRIMARY KEY,
@@ -911,6 +949,9 @@ export function migrate(db: SqliteDatabase): void {
     if (pending.length === 0) return;
     // A profile that already had migrations is being upgraded, not created.
     const existing = pending.length < migrations.length;
+    if (dbPath && existing && pending.some(migration => migration.id === 47 || migration.id === 48)) {
+      backupBeforeKeeperServerRename(dbPath);
+    }
     for (const migration of pending) {
       db.exec(migration.up);
       migration.after?.(db, { existing });

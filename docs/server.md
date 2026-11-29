@@ -418,6 +418,43 @@ On Linux, stop a manually launched daemon before upgrading. The next room comman
 moves its stored worker state. Start the replacement with `rooms server run` as
 you would for a fresh install.
 
+Before applying room schema migrations 47 and 48, Shrooms writes a checked
+SQLite snapshot to `rooms.before-keeper-server.sqlite` beside `rooms.sqlite`.
+The snapshot includes committed WAL records and is written before the old tables
+and event fields change. To inspect it with the previous build, copy the snapshot
+to `rooms.sqlite` in a fresh data directory, point `TALKING_STICK_DATA_DIR`
+there, and run the previous build in the room folder. Keep the live database in
+place. Restoring the snapshot over a live profile would discard later writes.
+
+Reopen existing chat consoles and restart parked `tt wait` calls with the new
+build. A pre-rename client with designated keeper support can exit when it reads
+an old table or flushes wakes, even after printing its wait result. The previous
+lease guardian's heartbeat was tested across the rename. It can renew its lease
+and the new CLI can release that lease normally.
+
+### Source checkout cutover
+
+Use a terminal independent of the installed worker service. An old managed
+worker is refused if it tries to upgrade its own service.
+
+1. Build the target commit in a separate checkout with the Node version matching
+   its SQLite addon. From the operator terminal run that build's
+   `tt server install --print` against the intended data directory. Verify
+   the old label and PID, live and unverified process counts, old and new
+   state paths, retired plist path, and room backup location.
+2. After the operator approves the preview, coordinate a pause in launches and
+   hold the room's turn for the shared checkout change. Fast-forward the shared
+   checkout and rebuild it. The build retains the previous `dist` at
+   `.dist-before-server` for a pre-schema bootstrap rollback.
+3. From the same independent terminal run the shared checkout's
+   `tt server install` immediately. Keep other hosts and old consoles from
+   invoking the rebuilt CLI until the switch is underway. The first new room
+   command can otherwise initiate the cutover itself.
+4. Compare the old and new jobs and the worker roster. Verify the old label
+   is absent, the new label and owner are active, held and stopped workers
+   kept their state, and a keeper can resolve a test blocker. Reopen chat and
+   parked waits using the rebuilt CLI.
+
 ### Migration from the old layout
 
 Older versions kept `<data>/supervisor.sqlite` (with `-wal` and `-shm`) beside the data, and

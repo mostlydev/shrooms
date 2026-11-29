@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { openDatabase } from "../src/db.js";
+import { keeperServerBackupPath, openDatabase } from "../src/db.js";
 import { openSqlite } from "../src/sqlite.js";
 import { installRenamedServer } from "../src/server/install-cutover.js";
 import { LAUNCHD_LABEL, PREVIOUS_LAUNCHD_LABEL, launchAgentPath, launchAgentPlist, type LaunchctlRunner } from "../src/server/launchd.js";
@@ -188,6 +188,8 @@ test("room migration renames the stored transport without changing unrelated row
   dirs.push(temp);
   const database = path.join(temp, "rooms.sqlite");
   openDatabase({ dbPath: database }).close();
+  const backup = keeperServerBackupPath(database);
+  expect(fs.existsSync(backup)).toBe(false);
   const old = openSqlite(database);
   try {
     old.exec(`ALTER TABLE room_down_members RENAME COLUMN server_address TO supervisor_address;
@@ -198,14 +200,21 @@ test("room migration renames the stored transport without changing unrelated row
       INSERT INTO member_wake_endpoints
         (room_id, agent_id, transport, address, harness_session_id, host_id, generation, recorded_at, last_error)
         VALUES ('r', 'claude:x', 'supervisor', '/tmp/intake.sock#w@1', 'h', 'host', 1, 't', 'supervisor_timeout');`);
+    const next = openDatabase({ dbPath: database });
+    try {
+      expect(next.prepare("SELECT standby_transport FROM room_members ORDER BY agent_id").all()).toEqual([
+        { standby_transport: "server" }, { standby_transport: "cmux" }
+      ]);
+      expect(next.prepare("SELECT transport, address, last_error FROM member_wake_endpoints").get()).toEqual({
+        transport: "server", address: "/tmp/intake.sock#w@1", last_error: "server_timeout"
+      });
+    } finally { next.close(); }
+    const snapshot = openSqlite(backup, { readonly: true });
+    try {
+      expect(snapshot.prepare("SELECT transport, last_error FROM member_wake_endpoints").get()).toEqual({
+        transport: "supervisor", last_error: "supervisor_timeout"
+      });
+      expect(snapshot.prepare("SELECT 1 FROM schema_migrations WHERE id = 48").get()).toBeUndefined();
+    } finally { snapshot.close(); }
   } finally { old.close(); }
-  const next = openDatabase({ dbPath: database });
-  try {
-    expect(next.prepare("SELECT standby_transport FROM room_members ORDER BY agent_id").all()).toEqual([
-      { standby_transport: "server" }, { standby_transport: "cmux" }
-    ]);
-    expect(next.prepare("SELECT transport, address, last_error FROM member_wake_endpoints").get()).toEqual({
-      transport: "server", address: "/tmp/intake.sock#w@1", last_error: "server_timeout"
-    });
-  } finally { next.close(); }
 });

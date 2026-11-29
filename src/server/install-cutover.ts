@@ -77,6 +77,10 @@ function switchLaunchAgent(root: ServerRoot, guards: MigrationGuards, options: C
     throw new Error("The previous launchd job and worker root marker name different state directories.");
   }
 
+  const previousArchive = previous ? `${previous.path}.retired` : null;
+  if (previousArchive && fs.existsSync(previousArchive)) {
+    throw new Error(`The archive ${previousArchive} already exists. Move it outside LaunchAgents before switching the service.`);
+  }
   const nextJob = readInstalledLaunchAgent(options.homeDir);
   if (readLaunchAgentRuntime(launchctl).loaded && (!nextJob?.parsed.dataDir ||
       canonicalPath(nextJob.parsed.dataDir) !== root.dataDir ||
@@ -114,7 +118,10 @@ function switchLaunchAgent(root: ServerRoot, guards: MigrationGuards, options: C
     if (roomSchemaAlreadyRenamed(root.dataDir)) {
       throw new Error("The room schema has already changed. Stop the previous service before retrying the server install.");
     }
-    launchctl(["bootout", `${domain}/${PREVIOUS_LAUNCHD_LABEL}`]);
+    // An interrupted cutover may re-enter while launchd is still tearing down
+    // a job whose earlier bootout request already succeeded.
+    try { launchctl(["bootout", `${domain}/${PREVIOUS_LAUNCHD_LABEL}`]); }
+    catch { /* The absence check below decides whether it is safe to continue. */ }
     if (!waitForLaunchAgentAbsent(launchctl, domain, {
       timeoutMs: options.bootoutWaitMs ?? DEFAULT_BOOTOUT_WAIT_MS,
       pollIntervalMs: options.pollIntervalMs ?? 100, sleep: options.sleep ?? defaultSleepSync
@@ -151,10 +158,8 @@ function switchLaunchAgent(root: ServerRoot, guards: MigrationGuards, options: C
     fs.rmSync(intentFile, { force: true });
     throw error;
   }
-  if (previous) {
-    const archive = `${previous.path}.retired`;
-    if (fs.existsSync(archive)) throw new Error(`The previous job is unloaded; move ${previous.path} outside LaunchAgents without overwriting ${archive}.`);
-    fs.renameSync(previous.path, archive);
+  if (previous && previousArchive) {
+    fs.renameSync(previous.path, previousArchive);
     fs.rmSync(`${previous.path}.rollback-executable`, { force: true });
   }
   fs.rmSync(intentFile, { force: true });

@@ -14,7 +14,7 @@ changes will be called out under **Breaking changes**.
 ### Breaking changes
 
 - Renamed `overseer` to `keeper` across the CLI (`rooms keeper` / `tt keeper`), chat (`/keeper`, `/who`, footer badge, and `keeper <alias>` labels), prompts, JSON fields, error codes, and bundled skill (`rooms-keeper`, replacing `rooms-oversee`). Stored designations, pending deliveries, and historical events migrate automatically in SQLite; `tt overseer` now fails with a one-line pointer to `keeper`.
-- Renamed the headless worker service to the **rooms server** (`rooms server`, `TT_SERVER_*`, macOS label `com.talking-stick.server`). Existing worker records, held states, and the installed service migrate automatically on upgrade; `tt supervisor` now fails with a one-line pointer to `server`.
+- Renamed the headless worker service to the **rooms server** (`rooms server`, `TT_SERVER_*`, macOS label `com.talking-stick.server`). Existing worker records, held states, and the installed service migrate on upgrade. A loaded macOS service restarts its running workers to switch their transport and environment. `tt supervisor` now fails with a one-line pointer to `server`.
 
 ### Deprecated
 
@@ -23,7 +23,8 @@ changes will be called out under **Breaking changes**.
 ### Upgrading
 
 - `overseer` is now `keeper` (`rooms-keeper`), `supervisor` is now `server`, and `rooms update` replaces `self-update`.
-- Run `rooms update` — your rooms database, server state directory, macOS launchd service, and skill links migrate automatically with no manual steps needed.
+- Run `rooms update` to migrate installed state and skill links. Reopen any chat console or parked wait started before the rename. The upgrade saves a checked SQLite snapshot as `rooms.before-keeper-server.sqlite` beside the room database.
+- Stop a manually launched Linux daemon before migrating its state. For a checkout that owns the launchd job, use the [source checkout cutover](docs/server.md#source-checkout-cutover).
 
 
 ## [0.43.1] — 2026-11-29

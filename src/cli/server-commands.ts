@@ -28,7 +28,7 @@ import { acquireOwnerLock, readServerOwnerLock, type ProcessLivenessReader } fro
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { ServerStore, type GenerationRow } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
-import { resolveDatabasePath } from "../db.js";
+import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
 import { hasUnrestrictedPermissions, readServerDaemonStatus, readServerWorkers } from "../server/snapshot.js";
 import { deriveCliIdentity } from "./identity.js";
@@ -236,6 +236,23 @@ function countActiveWorkersInDb(databasePath: string): number {
   } catch {
     return 0;
   }
+}
+
+function previousProcessCount(database: string, liveness: ProcessLivenessReader): { live: number; uncertain: number } {
+  if (!fs.existsSync(database)) return { live: 0, uncertain: 0 };
+  const db = openSqlite(database, { readonly: true, timeout: 1_000 });
+  try {
+    const generations = db.prepare<[], { pid: number | null; process_started_at: string | null }>(`
+      SELECT DISTINCT pid, process_started_at FROM generations WHERE ended_at IS NULL
+    `).all();
+    let live = 0, uncertain = 0;
+    for (const { pid, process_started_at: startedAt } of generations) {
+      const state = pid && startedAt ? liveness(pid, startedAt) : "unknown";
+      if (state === "alive") live++;
+      if (state === "unknown") uncertain++;
+    }
+    return { live, uncertain };
+  } finally { db.close(); }
 }
 
 function resolvePlistRoot(plist: ParsedLaunchAgentPlist): ServerRoot | null {
@@ -517,7 +534,19 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     } : null;
     const workers = priorRoot ? countActiveWorkersInDb(path.join(priorRoot, "supervisor.sqlite")) : before.workersToRestart;
     if (preview) {
-      const plist = launchAgentPlist({ program, dataDir, logPath: paths.launchdLog, stateBase, searchPath });
+      const installPath = previous?.parsed.searchPath ?? searchPath;
+      const plist = launchAgentPlist({ program, dataDir, logPath: paths.launchdLog, stateBase, searchPath: installPath });
+      const cutover = renameInstall ? {
+        previous_label: previous?.parsed.label ?? null,
+        previous_plist: previous?.path ?? null,
+        retired_plist: previous ? `${previous.path}.retired` : null,
+        previous_state_dir: priorRoot,
+        previous_loaded: priorJob?.loaded ?? false,
+        processes_to_stop: priorRoot ? previousProcessCount(path.join(priorRoot, "supervisor.sqlite"),
+          options.liveness ?? systemProcessLiveness()) : { live: 0, uncertain: 0 },
+        room_migrations: [47, 48],
+        room_backup: keeperServerBackupPath(resolveDatabasePath({ dataDir }))
+      } : null;
       const result = {
         status: "preview" as const,
         action: "install" as const,
@@ -527,7 +556,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
         data_dir: dataDir,
         state_dir: root.dir,
         state_base: stateBase,
-        path: searchPath ?? null,
+        path: installPath ?? null,
         log: paths.launchdLog,
         daemon_log: paths.log,
         existing_plist: existing ? {
@@ -536,14 +565,20 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           state_base: existing.parsed.stateBase,
           path: existing.parsed.searchPath
         } : null,
-        ...(renameInstall ? { previous_plist: previous?.path ?? null, previous_state_dir: priorRoot } : {}),
+        ...(cutover ? { cutover } : {}),
         running_daemon: oldDaemon ?? stripStartTime(before.running),
         workers_to_restart: workers
       };
       printResult(parsed, result, () => [
         "Server install preview (nothing was written or restarted):",
         `  Plist:     ${result.plist_path}`,
-        ...(renameInstall ? [`  Replaces:  ${previous?.path ?? priorRoot ?? "previous state"}`] : []),
+        ...(cutover ? [
+          `  Boot out:  ${cutover.previous_loaded ? cutover.previous_label : "none (previous job is unloaded)"}`,
+          `  Processes: ${cutover.processes_to_stop.live} live, ${cutover.processes_to_stop.uncertain} unverified`,
+          `  State copy: ${cutover.previous_state_dir ?? "(none)"} -> ${root.dir}`,
+          `  Retire:    ${cutover.previous_plist ?? "(none)"} -> ${cutover.retired_plist ?? "(none)"}`,
+          `  Room DB:   migrations 47 and 48; backup ${cutover.room_backup}`
+        ] : []),
         `  Program:   ${result.program.join(" ")}`,
         `  Data dir:  ${result.data_dir}`,
         `  State dir: ${result.state_dir}`,

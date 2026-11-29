@@ -297,7 +297,7 @@ A keeper session tends rooms from outside without joining; see
 ## Guides
 
 - [Install, update, or uninstall](docs/install.md). Run `rooms update` to update an installed copy.
-  Existing users upgrading to `0.44.0`: `overseer` is now `keeper` (`rooms-keeper`), `supervisor` is now `server`, and `rooms update` replaces `self-update`. Running `rooms update` migrates your rooms database, server state, launchd service, and skill links automatically—no manual steps needed.
+  Existing users upgrading to `0.44.0`: `overseer` is now `keeper` (`rooms-keeper`), `supervisor` is now `server`, and `rooms update` replaces `self-update`. Run `rooms update` to migrate installed state and skill links. Reopen chat and waits started before the upgrade. [See the cutover instructions for manually launched daemons and source checkouts.](docs/server.md#upgrade-the-installed-worker-service)
 - [Operator chat, room commands, and troubleshooting](docs/reference.md)
 - [Customize collaboration instructions and roles](docs/reference.md#editable-collaboration-instructions)
 - [Headless rooms and the server (preview)](docs/server.md)
