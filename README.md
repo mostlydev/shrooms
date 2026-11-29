@@ -76,7 +76,8 @@ Wait for the join to appear in chat, then send your task.
 | Command | What you'll see |
 |---|---|
 | `rooms up --print` | Preview which pane agents would start and which seats are already taken. |
-| `rooms invite grok` | Add Grok to the current room. Use `--pane` or `--headless` to choose where it runs. |
+| `rooms invite grok` | Add Grok to the current room. Use `--pane` or `--headless` to choose where it runs. In chat, `/invite grok` does the same. |
+| `rooms up --panes` | Move a headless room's agents into Herdr or tmux panes, each continuing its own session where the harness allows it. |
 | `rooms down` | Ask members to park, then see who parked and what stopped. |
 | `rooms move ../new-checkout` | Move the current room to another checkout and carry its logbook. |
 | `rooms room brief` | Read the room’s latest handoff, blockers, and recent messages. |

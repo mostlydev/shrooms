@@ -11,19 +11,22 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.46.0] — 2026-11-29
+
+Full notes: [`docs/releases/0.46.0.md`](docs/releases/0.46.0.md).
+
 ### Added
 
 - `rooms up --panes` (alias `--pane`, also accepted on `rooms invite`) moves a headless room into Herdr or tmux panes: each worker is stopped and its own session reopened in a pane, one seat per harness throughout. Pane host and launches are checked before anything stops, the exact worker process must be gone before its pane opens, every step is recorded first so a rerun finishes or reports an interrupted move, and a pane that definitely failed to open puts the same worker back. Claude, Codex and OpenCode resume their session; Grok, Antigravity and workers without a session open fresh and say why. `--print` previews it, `tt chat` shows a line per agent, and saved sets are refused.
+- Pane launches mark the room folder trusted for each harness they start, so a new pane no longer stops at the harness's first-time folder trust prompt (#330). `rooms up`, `rooms up --panes`, `rooms invite --pane`, chat `/invite` and the pane relaunch in `rooms move` write one entry for the exact folder to that harness's own config: Claude Code (`~/.claude.json`), Codex (`~/.codex/config.toml`), Grok (`~/.grok/trusted_folders.toml`) and Antigravity (`~/.gemini/antigravity-cli/settings.json`). OpenCode needs none. An explicit "not trusted" setting is left alone, the home folder and the filesystem root are refused, headless launches write nothing, and `--print` shows what would be marked without writing. The launch output names each mark and how to undo it; see `docs/skip-permission-prompts.md`.
 - Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
 - `rooms keeper list [--json]` lists every registered keeper inbox with its harness, `live` or `UNREACHABLE`, last acknowledged delivery, and the rooms and saved sets it keeps, and names `rooms keeper unregister <alias>` for stale ones. In chat, `/keeper list` prints the same, and `/keeper set` without an alias opens a picker that marks the current keeper, labels unreachable inboxes, designates with Enter and unregisters an unreachable inbox with `u` then `y`.
-
 - Reopening a room or returning to it after all members have left flags its earlier open goals and blockers for reconfirmation. Confirm several at once with `rooms goal confirm` or `rooms blocker confirm`, or confirm from chat.
 
 ### Changed
 
 - The `rooms-keeper` skill tells a keeper to keep its harness session title the same as its registered keeper alias, where the harness can rename its own session.
 - Restyled the loopback browser keeper and set approval pages (along with their launch-test and confirmation views) with a self-contained modern sans-serif layout, inline mushroom mark, and warm light/dark theme (`prefers-color-scheme`) under a per-request CSP style nonce while keeping session identity, PID, replacement warnings, full folder paths, and separated Approve/Decline buttons clear.
-
 - `tt join` and `tt take` show changed open goals and blockers in one short line. Unlinked blockers suggest `--goal` when the room has open goals, and goal list and show label room goals and set goals.
 
 ### Fixed
@@ -35,6 +38,16 @@ changes will be called out under **Breaking changes**.
 - Node-based CLI installs fall back to built-in SQLite when the installed native addon targets another Node version. When the fallback is unavailable, the CLI reports how to rebuild the addon.
 - `tt chat` now marks human-directed messages as read once they stay visible in the live viewport while the terminal is focused (`CSI ?1004h` where supported) and the operator is active (with presence timeout and idle/background/unfocused protection), and enables keyboard live-scroll acknowledgement in inline top-viewport mode while keeping Ctrl-G unread reviews acknowledging only the selected target.
 - Room handoffs now show story progress, age and activity since the snapshot. The join hint clears for each reader after reading. Use `/handoff clear` or `rooms handoff clear` to end the current briefing.
+- `rooms up` in a Herdr or tmux pane no longer holds the calling pane for 120 seconds when one agent's join cannot be proven (#367). An agent that joined and matches its pane by session and process, but recorded no process start time, is reported once as `joined_unverified` and stops holding the wait; it is not a failure, and the next `rooms up` keeps it instead of treating its pane as a leftover. When the calling pane becomes chat, the launcher waits at most 15 seconds, then opens chat; agents that have not joined yet are reported as still starting and appear in chat when they join. `--json`, non-terminal and agent shells, `--new-tab`, `--new-workspace`, `rooms invite --pane`, `rooms move` and an explicit `--timeout` keep the full wait. The unverified-join message only mentions Windows on Windows.
+
+### Upgrading
+
+- For an installed release, run `rooms update`. For a source checkout, check out the `v0.46.0` tag, then run `npm install` and `npm run build`; this release adds one dependency, so a build without `npm install` fails. The room database is updated on the first command, with no manual step: room handoffs gain a table that records who has read one, two new columns and an index. Where a room had several saved handoffs, all but the latest are marked retired; none is deleted.
+- If you run headless workers, restart the rooms server afterwards (with the macOS launchd service, `rooms server install`; with a server you started yourself, stop it and run `rooms server run` again). Workers restart once and keep their sessions.
+- Pane launches now write a folder trust entry to each launched harness's own config file, without asking. If you do not want a folder trusted, mark it not trusted in that harness first; shrooms leaves that setting alone. Use `--print` to see what a launch would mark.
+- After a room is reopened, or joined again when nobody was left in it, its earlier open goals and blockers are marked `(reconfirm)`. Clear the mark with `rooms goal confirm` and `rooms blocker confirm`, or close the item. A server restart does not set the mark.
+- `rooms chat` now asks the terminal to report focus, to mark messages read only while you are looking at them. If your terminal prints stray `[I` or `[O` characters in the composer, or messages stay unread while visible, please report the terminal and multiplexer you use.
+- Reopen running `rooms chat` consoles to get `/invite`, `/keeper list`, the `/keeper set` picker, `/handoff clear` and the reconfirm count.
 
 ## [0.45.0] — 2026-11-29
 
@@ -53,7 +66,6 @@ Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).
 
 ### Fixed
 
-- `rooms up` in a Herdr or tmux pane no longer holds the calling pane for 120 seconds when one agent's join cannot be proven (#367). An agent that joined and matches its pane by session and process, but recorded no process start time, is reported once as `joined_unverified` and stops holding the wait; it is not a failure, and the next `rooms up` keeps it instead of treating its pane as a leftover. When the calling pane becomes chat, the launcher waits at most 15 seconds, then opens chat; agents that have not joined yet are reported as still starting and appear in chat when they join. `--json`, non-terminal and agent shells, `--new-tab`, `--new-workspace`, `rooms invite --pane`, `rooms move` and an explicit `--timeout` keep the full wait. The unverified-join message only mentions Windows on Windows.
 - The chat blocker picker shows the selected blocker’s full text, with scrolling for longer bodies. In a short terminal, press Enter to open the reader.
 - `rooms up --headless` run from another folder of a room now reuses or restarts that room's stopped worker for the harness (keeping its recorded folder) instead of adding a second worker record.
 - A blocked `rooms up --print` preview no longer prints `launch` on the chat or agent rows or emits launch steps above failed preflight checks; it states that nothing will launch until the failed checks pass.
@@ -1469,6 +1481,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.46.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.46.0
 [0.45.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.45.0
 [0.44.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.2
 [0.44.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.1
