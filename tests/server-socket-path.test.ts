@@ -458,6 +458,76 @@ describe("intake bind-private-rename and reap protection", () => {
           awaiting_wait = 0, wake_pending = 0
       WHERE room_id = ? AND agent_id = 'claude:w1' AND transport = 'server'`).run(joined.room_id);
     expect(await service.flushServerWakes(liveSocket)).toBe(0);
+
+    // Pre-armed wake_pending = 1 connect failure (e.g. interrupted between re-arm and dispatch) IS picked up.
+    service.db.prepare(`UPDATE member_wake_endpoints
+      SET last_status = 'failed', last_error = 'wake_delivery_failed', last_error_detail = 'connect:ENOENT',
+          awaiting_wait = 0, wake_pending = 1
+      WHERE room_id = ? AND agent_id = 'claude:w1' AND transport = 'server'`).run(joined.room_id);
+    expect(await service.flushServerWakes(liveSocket)).toBe(1);
+  });
+
+  test.skipIf(process.platform === "win32")("a SQLITE_BUSY failure during wake retry does not delay or skip worker reconciliation on that tick", async () => {
+    const base = makeTempDir("tt-busy-");
+    const dataDir = path.join(base, "data");
+    const roomDir = path.join(base, "room");
+    const stateBase = path.join(base, "state");
+    const socketDir = path.join(base, "sock");
+    for (const dir of [dataDir, roomDir, stateBase, socketDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.chmodSync(dir, 0o700);
+    }
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TT_SERVER_STATE_DIR: stateBase, TT_SERVER_SOCKET_DIR: socketDir };
+    const root = prepareServerRoot(dataDir, env);
+    const paths = serverPaths(root.dir);
+    const store = new ServerStore(paths.database);
+    cleanups.push(() => store.close());
+    store.addWorker({
+      worker_id: "wbusy",
+      harness: "claude",
+      cwd: roomDir,
+      permissions: { harness: "claude", mode: "default" },
+      env: []
+    }, "human:op", new Date().toISOString());
+
+    const service = new TalkingStickService({ dataDir });
+    cleanups.push(() => service.close());
+    let failOnce = true;
+    const origFlush = service.flushServerWakes.bind(service);
+    service.flushServerWakes = async (sock: string) => {
+      if (failOnce) {
+        failOnce = false;
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      }
+      return origFlush(sock);
+    };
+
+    const adapter = new FakeAdapter("claude");
+    const logs: string[] = [];
+    const controller = new AbortController();
+    // Long tickIntervalMs proves the worker starts on the very first tick despite SQLITE_BUSY in flushServerWakes.
+    const running = runServer({
+      dataDir,
+      adapters: { claude: adapter },
+      signal: controller.signal,
+      tickIntervalMs: 30_000,
+      log: (line) => logs.push(line),
+      processLiveness: () => "alive",
+      service,
+      env
+    });
+    cleanups.push(async () => {
+      controller.abort();
+      await running.catch(() => {});
+    });
+
+    const deadline = Date.now() + 3_000;
+    while ((adapter.handles.length < 1 || !logs.some((l) => l.includes("server wake retry failed"))) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(adapter.handles).toHaveLength(1);
+    expect(logs.some((l) => l.includes("server wake retry failed: database is locked"))).toBe(true);
   });
 });
 

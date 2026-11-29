@@ -151,26 +151,34 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     const tick = async () => {
       if (stopping) return;
       let delay = interval;
+      let intakeHealthy = false;
       try {
-        let intakeHealthy = false;
-        try {
-          const rebound = await intake.ensureListening();
-          intakeHealthy = true;
-          if (rebound) log(`intake socket missing; rebound ${intake.socketPath}`);
-        } catch (error) {
-          log(`intake socket check failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
-        if (intakeHealthy) {
-          await service.flushServerWakes(intake.socketPath);
-        }
+        const rebound = await intake.ensureListening();
+        intakeHealthy = true;
+        if (rebound) log(`intake socket missing; rebound ${intake.socketPath}`);
+      } catch (error) {
+        log(`intake socket check failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
         const sooner = await server.tick();
         if (sooner != null && sooner < delay) delay = Math.max(0, sooner);
-        if (priorSocketPaths.length && !server.hasPriorGenerations()) {
-          const retained = service.referencedServerSocketPaths(priorSocketPaths);
-          pruneKnownSocketPaths(root, intake.socketPath, retained);
-        }
       } catch (error) {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (intakeHealthy && !stopping) {
+        try {
+          await service.flushServerWakes(intake.socketPath);
+        } catch (error) {
+          log(`server wake retry failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (priorSocketPaths.length && !stopping && !server.hasPriorGenerations()) {
+        try {
+          const retained = service.referencedServerSocketPaths(priorSocketPaths);
+          pruneKnownSocketPaths(root, intake.socketPath, retained);
+        } catch (error) {
+          log(`socket path prune failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
       if (!stopping) timer = setTimeout(() => { void tick(); }, delay);
     };
