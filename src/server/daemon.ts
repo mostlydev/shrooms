@@ -435,9 +435,11 @@ export class Server {
     const current = this.store.worker(worker.worker_id);
     if (!current || current.desired !== "running" || current.hold_reason || this.starting.has(worker.worker_id) ||
         this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id)) return;
-    if (worker.restart_next) this.store.clearRestart(worker.worker_id);
     if (worker.next_start_at && Date.parse(worker.next_start_at) > this.now().getTime()) return;
     if (this.shuttingDown) return;
+    // The restart is pending until its replacement is actually started, so a start the
+    // stagger put off still shows as a restart and not as a worker that just died.
+    if (current.restart_next) this.store.clearRestart(worker.worker_id);
     const controller = new AbortController();
     const done = this.start(worker, controller.signal).finally(() => this.pendingStarts.delete(worker.worker_id));
     this.pendingStarts.set(worker.worker_id, { controller, done });

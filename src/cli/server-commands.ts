@@ -764,15 +764,12 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "pause" || action === "resume" || action === "stop") {
-      const before = store.worker(workerArg(parsed));
-      // A stop or pause that lands on an unfinished restart keeps the next generation from starting.
-      const cancelled = action !== "resume" && before?.desired === "running" && Boolean(before.restart_next);
       const row = store.setDesired(workerArg(parsed), action === "pause" ? "paused" : action === "stop" ? "stopped" : "running",
         actor, now(), action === "resume");
       printResult(parsed, { worker: row.worker_id, desired: row.desired, desired_version: row.desired_version,
-        ...(cancelled ? { cancelled_restart: true } : {}) },
+        ...(row.cancelled_restart ? { cancelled_restart: true } : {}) },
         () => `${row.worker_id} is now ${row.desired}.` +
-          (cancelled ? ` This cancels its pending restart: no new generation starts until tt server resume ${row.worker_id}.` : ""));
+          (row.cancelled_restart ? ` This cancels its pending restart: no new generation starts until tt server resume ${row.worker_id}.` : ""));
       return;
     }
     if (action === "restart") {
