@@ -211,6 +211,38 @@ export class Server {
     return this.nextStartDelay();
   }
 
+  /**
+   * Tells each held worker's room, and its designated keeper, once per
+   * (worker, generation, reason). Runs apart from tick so a busy room
+   * database delays only the notice; the next call retries what failed.
+   */
+  async noticeHolds(): Promise<number> {
+    if (!this.bridge?.noticeHold) return 0;
+    let announced = 0;
+    let failure: unknown;
+    for (const worker of this.store.heldWorkers()) {
+      let cwd: string;
+      try {
+        cwd = (JSON.parse(worker.spec_json) as WorkerSpec).cwd;
+      } catch {
+        continue;
+      }
+      try {
+        if (this.bridge.noticeHold({ worker_id: worker.worker_id, generation: worker.generation,
+          hold_reason: worker.hold_reason, cwd })) announced++;
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    try {
+      await this.bridge.flushHoldNotices?.();
+    } catch (error) {
+      failure ??= error;
+    }
+    if (failure !== undefined) throw failure;
+    return announced;
+  }
+
   /** Close unowned generations only after proving their exact process has exited. */
   private refreshPriorGenerations(reason: "gone_at_startup" | "prior_generation_gone"): void {
     const holds = new Map<string, PriorGenerationHold>();
