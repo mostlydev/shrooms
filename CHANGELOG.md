@@ -11,11 +11,28 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.44.2] — 2026-11-29
+
+Full notes: [`docs/releases/0.44.2.md`](docs/releases/0.44.2.md).
+
+### Changed
+
+- The rooms server's socket now lives in a private folder outside the home folder (`/tmp/tt-srv-<uid>/` on macOS, `$XDG_RUNTIME_DIR/tt-srv/` on Linux when available), so `rooms server` commands, `rooms up --headless` and `rooms invite --headless` work whatever the length of the home path. The running server records its socket in its lock file and `rooms server status` shows it. If the socket file is removed, the server re-creates it on its next 30-second tick and re-sends wakes that failed meanwhile. Set `TT_SERVER_SOCKET_DIR` to choose the folder yourself.
+- The installer ends by printing the next step and runs nothing itself: `rooms install --all` after a fresh install (or `tt install --all` when another program named `rooms` comes first on `PATH`), the command that adds the install folder to `PATH` for your shell when it is missing, and after an upgrade the old and new version, or that the migration did not complete and what to re-run.
+- The README opens with a four-step quickstart: install, set up skills and hooks, start a first room, open chat.
+
 ### Fixed
 
 - `rooms up` in panes and `rooms up --headless` no longer start a second agent of a harness the other one already runs in the same room. Pane launch, headless launch and `rooms invite` now share one seat check and one per-room launch lock. A harness whose seat is taken is skipped with a line naming the member or worker that holds it, and the rest of the launch goes ahead.
 - A held or paused headless worker keeps its seat. A launch or invite for that harness names the worker and the command that brings it back instead of adding a duplicate. `rooms invite --headless` now refuses a paused or held worker with that same line.
 - A headless worker is counted for the deepest existing room that contains its folder, so a room nested inside another keeps its own seats. When the worker roster cannot be read or still has to be migrated, `rooms up` and `rooms invite` start nothing and point at `rooms server status` or `rooms server migrate`, instead of launching as if there were no workers.
+- After a server restart, a headless worker whose previous process was still exiting stayed held with `prior_generation_alive` until someone ran `rooms server resume`. The server now re-checks that hold on every tick, ends the old generation once its process is gone, and starts the worker through the normal queue if it is still meant to run and has no other hold. While the old process is alive or cannot be checked the worker stays held, and a manual resume no longer starts a second copy.
+
+### Upgrading
+
+- For an installed release, run `rooms update`. For a source checkout, check out the `v0.44.2` tag and run `npm run build`.
+- If you run headless workers, restart the rooms server afterwards so they run the same version and the socket moves. With the macOS launchd service, run `rooms server install`, which rewrites and restarts that job. With a server you started yourself, stop it and run `rooms server run` again. Headless workers restart once. Until you restart, a running 0.44.1 server stays reachable at its old socket. If you only use rooms without headless workers, there is nothing to restart.
+- From 0.44.1 there is no database migration. From 0.43.1 or earlier, follow the [0.44.0 upgrade notes](docs/releases/0.44.0.md#upgrading) as well.
 
 ## [0.44.1] — 2026-11-29
 
@@ -1397,6 +1414,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.44.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.2
 [0.44.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.1
 [0.44.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.0
 [0.43.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.1
