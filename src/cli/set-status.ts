@@ -1,3 +1,4 @@
+import { reconfirmLabel } from "./open-summary.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
@@ -219,6 +220,7 @@ export function setGoalRollupLabel(rollup: SetGoalRollup, compact = false): stri
   } else if (rollup.failed > 0) {
     parts.push(`${rollup.failed} failed`);
   }
+  if (rollup.needs_reconfirm) parts.push(`${rollup.needs_reconfirm} to reconfirm`);
   if (rollup.outside_set > 0) parts.push(`${rollup.outside_set} outside set`);
   return parts.join(", ");
 }
@@ -318,12 +320,12 @@ export function renderSetStatusText(view: SetStatusView): string {
     if (room.goals.length) {
       lines.push(
         `   goals: ${room.goals.length} open`,
-        ...room.goals.map((goal) => `     ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · ${oneLine(goal.brief)}`)
+        ...room.goals.map((goal) => `     ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · ${oneLine(goal.brief)}`)
       );
     }
     if (room.blockers.length) {
       lines.push(`   blockers: ${room.blockers.length} open`,
-        ...room.blockers.map((blocker) => `     ${blocker.blocker_id} · ${oneLine(blocker.body)}`));
+        ...room.blockers.map((blocker) => `     ${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${oneLine(blocker.body)}`));
     }
     if (room.workers === null) lines.push("   workers: unknown (see above)");
     else if (room.workers.length) {

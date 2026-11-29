@@ -182,13 +182,13 @@ export function formatNativeEventText(input: {
       const blocker = event.blocker;
       const target = `${blocker.blocker_id}${blocker.goal_id ? ` · goal ${blocker.goal_id}` : ""}`;
       lines.push(...quote(blocker.status === "open" ? `${target} · opened\n${blocker.body}`
-        : `${target} · withdrawn\n${blocker.reason}`));
+        : blocker.status === "confirmed" ? `${target} · reconfirmed` : `${target} · withdrawn\n${blocker.reason}`));
     }
     if (event.goal) {
       const goal = event.goal;
       const goalTarget = `${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""}`;
       lines.push(...quote(goal.status === "open" ? `${goalTarget} · opened\n${goal.brief}\nDone when ${goal.completion_criterion}`
-        : `${goalTarget} · ${goal.status}\n${goal.evidence}`));
+        : goal.status === "confirmed" ? `${goalTarget} · reconfirmed` : `${goalTarget} · ${goal.status}\n${goal.evidence}`));
     }
     if (event.handoff) {
       lines.push(...quote(`status: ${event.handoff.status}`), ...quote(`next: ${event.handoff.next_action}`));

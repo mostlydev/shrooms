@@ -62,6 +62,7 @@ export interface JoinPathCommandInput {
   recover?: boolean;
   /** Only set for an explicit join from an unmanaged session. */
   reopen_down?: boolean;
+  resume_if_idle?: boolean;
   recovery_credentials?: Record<string, string>;
   invite_id?: string;
 }
@@ -222,6 +223,18 @@ export class TalkingStickCommands {
 
   listKeepers() {
     return this.service.listKeepers();
+  }
+
+  getRoomReconfirmation(roomId: string) {
+    return this.service.getRoomReconfirmation(roomId);
+  }
+
+  confirmGoals(identity: DerivedIdentity, input: { room_id: string; goal_ids: string[] }) {
+    return this.service.confirmGoals({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
+  confirmBlockers(identity: DerivedIdentity, input: { room_id: string; blocker_ids: string[] }) {
+    return this.service.confirmBlockers({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
   listGoals(input: Parameters<TalkingStickService["listGoals"]>[0]) {
@@ -437,7 +450,8 @@ export class TalkingStickCommands {
       process_metadata: identity.process_metadata,
       ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {}),
       ...(input.invite_id ? { invite_id: input.invite_id } : {}),
-      ...(input.reopen_down ? { reopen_down: true } : {})
+      ...(input.reopen_down ? { reopen_down: true } : {}),
+      ...(input.resume_if_idle ? { resume_if_idle: true } : {})
     });
   }
 

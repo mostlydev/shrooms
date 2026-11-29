@@ -1,3 +1,4 @@
+import { reconfirmLabel } from "./open-summary.js";
 import { formatRoomDown, roomDownStatusLine } from "./room-down.js";
 import { formatRoomHandoffHeader, NO_ACTIVE_ROOM_HANDOFF } from "./room-handoff-view.js";
 import { createSystemHerdrRunner, readHerdrContext, type HerdrRunner } from "../herdr.js";
@@ -43,7 +44,7 @@ import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
-import { createDeclaredRoom } from "./room-admin.js";
+import { createDeclaredRoom, formatReconfirmed } from "./room-admin.js";
 import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
 import type { LaunchAgent } from "../workspace-launch.js";
 import { resolveChatKick } from "./chat-kick.js";
@@ -152,7 +153,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "leave",
   "kick",
   "invite",
-  "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_handoff_saved", "room_moved",
+  "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_resumed", "room_handoff_saved", "room_moved",
   "worker_held", "pane_handoff"
 ];
 
@@ -356,12 +357,18 @@ export async function runChatSession(
   const selfId = identity.agent_id;
   const joined = runtime.commands.joinPath(identity, {
     context_path: options.context_path,
-    room_id: options.room_id
+    room_id: options.room_id,
+    resume_if_idle: true
   });
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
   let keeper = joined.keeper;
   const keeperBadge = () => keeper ? `keeper ${sanitizeChatText(keeper.alias)}` : null;
+  const countReconfirmation = () => {
+    const pending = runtime.commands.getRoomReconfirmation(roomId);
+    return pending.goals.length + pending.blockers.length;
+  };
+  let reconfirmCount = countReconfirmation();
   const lifecycleFooter = () => {
     const status = roomDownStatusLine(downProgress);
     return downProgress?.phase === "down" ? `${status} · /up to reopen` : status;
@@ -487,8 +494,10 @@ export async function runChatSession(
   const refreshStrip = (): boolean => {
     lastStripRefresh = Date.now();
     const previousCount = blockerCount(roomId);
+    const previousReconfirmCount = reconfirmCount;
+    reconfirmCount = countReconfirmation();
     blockerCounts = new Map(runtime.commands.getBlockerCounts().map(row => [row.room_id, row.count]));
-    const blockerChanged = previousCount !== blockerCount(roomId);
+    const blockerChanged = previousCount !== blockerCount(roomId) || previousReconfirmCount !== reconfirmCount;
     if (!consoleState) { composeStrip(); return blockerChanged; }
     const rooms = runtime.commands.listRooms({}).rooms.filter((room) =>
       room.state !== "closed" && room.room_id !== roomId && isWithinOrSame(room.canonical_path, consoleState.anchor) &&
@@ -732,7 +741,17 @@ export async function runChatSession(
     } catch (error) { print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`); }
   };
   let blockersPanel: BlockersPanel | null = null;
+  const confirmBlockers = (ids: string[]) => {
+    const confirmed = runtime.commands.confirmBlockers(identity, { room_id: roomId, blocker_ids: ids });
+    refreshStrip();
+    print(formatReconfirmed(confirmed));
+  };
   const openBlockers = (args: string) => {
+    const confirm = /^confirm\s+(.+)$/.exec(args);
+    if (confirm) {
+      confirmBlockers(confirm[1].trim().split(/\s+/));
+      return;
+    }
     const add = /^add\s+([\s\S]+)$/.exec(args);
     const withdraw = /^withdraw\s+(B[1-9]\d*)\s+([\s\S]+)$/i.exec(args);
     if (add || withdraw) {
@@ -761,13 +780,13 @@ export async function runChatSession(
     if (args) {
       const id = /^show\s+(B[1-9]\d*)$/i.exec(args)?.[1]?.toUpperCase();
       const blocker = rows.find(item => item.blocker_id === id);
-      print(blocker ? `${blocker.blocker_id} · ${sanitizeChatText(blocker.author_agent_id)}\n${sanitizeChatText(blocker.body)}`
-        : "Use /blockers, /blockers show ID, /blockers add <question>, or /blockers withdraw ID <reason>.");
+      print(blocker ? `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${sanitizeChatText(blocker.author_agent_id)}\n${sanitizeChatText(blocker.body)}`
+        : "Use /blockers, /blockers show ID, /blockers add <question>, /blockers confirm ID…, or /blockers withdraw ID <reason>.");
       return;
     }
     if (!rows.length) { print("No open blockers."); return; }
     if (!editor) {
-      print(rows.map(item => `${item.blocker_id} · ${sanitizeChatText(item.body)}`).join("\n") + "\n/resolve ID <answer>");
+      print(rows.map(item => `${reconfirmLabel(item.blocker_id, item.needs_reconfirm)} · ${sanitizeChatText(item.body)}`).join("\n") + "\n/resolve ID <answer>");
       return;
     }
     if (roomTree || memberMenu || rolesPanel || setPanel || keeperPicker) { print("Close the current menu first."); return; }
@@ -782,7 +801,16 @@ export async function runChatSession(
         blockersPanel = null;
         editor?.setModal(null);
       };
-      if (key === "escape") {
+      if (key === "confirm" && blocker.needs_reconfirm) {
+        try {
+          confirmBlockers([blocker.blocker_id]);
+          panel.rows = runtime.commands.listBlockers({ room_id: roomId });
+          panel.selected = Math.max(0, Math.min(panel.selected, panel.rows.length - 1));
+          if (!panel.rows.length) close();
+        } catch (error) {
+          print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+        }
+      } else if (key === "escape") {
         if (panel.reading) { panel.reading = false; panel.offset = 0; }
         else close();
       } else if ((key === "enter" && !panel.reading && preview) || (key === "reset" && panel.reading)) {
@@ -1244,7 +1272,7 @@ export async function runChatSession(
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     return {
       room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
-      status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge() },
+      status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount },
       draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
     };
@@ -1335,7 +1363,7 @@ export async function runChatSession(
       const frame = renderInlinePanel({
         room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
-          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge() },
+          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount },
         draft, hint: currentHint(),
         completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0,
@@ -1407,7 +1435,7 @@ export async function runChatSession(
             interrupt_statuses: interruptStatuses(),
             lost_members: lostMembers,
             busy_members: busyMembers(),
-            lifecycle: lifecycleFooter(), keeper: keeperBadge()
+            lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount
           },
           draft: editor?.draft ?? { line: "", cursor: 0 },
           hint: currentHint(),
@@ -1549,7 +1577,7 @@ export async function runChatSession(
       const panel = resolveAttentionFrame(attention, pins => {
         const frame = renderInlinePanel({ room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
-          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge() },
+          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount },
         draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0, ...dimensions() });
         const height = Math.max(0, dimensions().rows - frame.lines.length);
@@ -2137,8 +2165,15 @@ export async function runChatSession(
       }
       case "goals": {
         const arg = args.trim();
+        const confirm = /^confirm\s+(.+)$/.exec(arg);
+        if (confirm) {
+          const confirmed = runtime.commands.confirmGoals(identity, { room_id: roomId, goal_ids: confirm[1].split(/\s+/) });
+          refreshStrip();
+          print(formatReconfirmed(confirmed));
+          return;
+        }
         if (arg && arg !== "all" && arg !== "--all") {
-          print("Usage: /goals [all]");
+          print("Usage: /goals [all | confirm ID…]");
           return;
         }
         const all = arg === "all" || arg === "--all";
@@ -2151,7 +2186,7 @@ export async function runChatSession(
         const lines = goals.map((goal) => {
           const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
           const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
-          return `  ${goal.goal_id}${link} (${goal.status}) · ${brief}`;
+          return `  ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${link} (${goal.status}) · ${brief}`;
         });
         print([heading, ...lines].join("\n"));
         return;
@@ -2890,7 +2925,10 @@ export async function runChatSession(
           refreshMembers();
         }
         const headlessChanged = refreshHeadless();
-        if (Date.now() - lastStripRefresh >= STRIP_REFRESH_MS || result.events.some(event => event.payload?.resolves)) {
+        if (Date.now() - lastStripRefresh >= STRIP_REFRESH_MS || result.events.some(event => event.payload?.resolves ||
+            event.event_type === "room_reopened" || event.event_type === "room_resumed" ||
+            event.event_type === "goal_confirmed" || event.event_type === "goal_closed" ||
+            event.event_type === "blocker_confirmed" || event.event_type === "blocker_withdrawn")) {
           announceBlockers();
           const changed = refreshStrip();
           refreshTree();

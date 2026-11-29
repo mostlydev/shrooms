@@ -1,3 +1,4 @@
+import { reconfirmLabel } from "./open-summary.js";
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
 import { formatRelativeTime } from "./output.js";
@@ -121,9 +122,9 @@ function roomLines(room: SetStatusRoom, selected: boolean, width: number, contex
         `${agent(member.agent_id)} (${member.kind === "console" ? "console" : sanitizeChatText(member.harness ?? "?")}, ${member.live ? "live" : member.process_liveness === "gone" ? "gone" : "inactive"})`).join(", ")}`);
     }
     for (const goal of room.goals) {
-      lines.push(`     ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · ${sanitizeChatText(goal.brief).replace(/\s+/g, " ")}`);
+      lines.push(`     ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · ${sanitizeChatText(goal.brief).replace(/\s+/g, " ")}`);
     }
-    for (const blocker of room.blockers) lines.push(warn(`     ${blocker.blocker_id} · ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
+    for (const blocker of room.blockers) lines.push(warn(`     ${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
   }
   for (const worker of room.workers ?? []) {
     if (!worker.hold_reason) {

@@ -25,7 +25,7 @@ function fixture() {
   const roomId = project("one");
   const goal = (room_id = roomId) => service.addGoal({ room_id, agent_id: MANAGER,
     brief: "Audit the checkout instructions", completion_criterion: "A clean checkout can run the documented build" });
-  return { service, roomId, project, goal, advance: () => { now = new Date(now.getTime() + 2_000); } };
+  return { service, roomId, project, goal, root, advance: () => { now = new Date(now.getTime() + 2_000); } };
 }
 
 test("allocates room-scoped IDs and records the outside manager without joining", async () => {
@@ -110,4 +110,40 @@ test("an open goal keeps an empty room until it is closed", () => {
   expect(service.listRooms().rooms.map(room => room.room_id)).toContain(roomId);
   advance();
   expect(service.listRooms().rooms.map(room => room.room_id)).not.toContain(roomId);
+});
+
+
+test("reconfirm is set once on return to an empty room and cleared by one batch", () => {
+  const { service, roomId, goal, root } = fixture();
+  const room_id = roomId;
+  const context_path = path.join(root, "one");
+  const first = goal();
+  const second = goal();
+  const blocker = service.addBlocker({ room_id, agent_id: MEMBER, body: "Do we still need this build?" });
+  service.leaveRoom({ room_id, agent_id: MEMBER });
+  service.joinPath({ context_path, agent_id: MEMBER, resume_if_idle: true });
+  const pending = service.getRoomReconfirmation(roomId);
+  expect(pending).toMatchObject({ goals: [first.goal_id, second.goal_id], blockers: [blocker.blocker_id] });
+  expect(service.listGoals({ room_id }).every(item => item.needs_reconfirm)).toBe(true);
+  expect(service.listBlockers({ room_id })[0].needs_reconfirm).toBe(true);
+  service.joinPath({ context_path, agent_id: MEMBER, resume_if_idle: true });
+  const peer = "codex:peer";
+  service.joinPath({ context_path, agent_id: peer, resume_if_idle: true });
+  service.leaveRoom({ room_id, agent_id: peer });
+  service.joinPath({ context_path, agent_id: peer, resume_if_idle: true });
+  expect(service.getRoomReconfirmation(roomId)).toEqual(pending);
+
+  // The new item has the same timestamp in the fixture, but its event came later.
+  expect(goal().needs_reconfirm).toBeUndefined();
+  expect(() => service.confirmGoals({ room_id, agent_id: MANAGER, goal_ids: ["G1"] })).toThrow("Only a room member");
+  expect(() => service.confirmGoals({ room_id, agent_id: MEMBER, goal_ids: ["G1", "G99"] })).toThrow("No goal G99");
+  expect(service.getRoomReconfirmation(roomId)).toEqual(pending);
+  expect(service.confirmGoals({ room_id, agent_id: MEMBER, goal_ids: ["g1", "G2", "G2"] })).toEqual(["G1", "G2"]);
+  expect(service.confirmBlockers({ room_id, agent_id: MEMBER, blocker_ids: ["B1"] })).toEqual(["B1"]);
+  expect(service.confirmBlockers({ room_id, agent_id: MEMBER, blocker_ids: ["b1"] })).toEqual([]);
+  expect(service.getRoomReconfirmation(roomId)).toEqual({ restart_seq: pending.restart_seq, goals: [], blockers: [] });
+  expect(service.listGoals({ room_id })).toHaveLength(3);
+  expect(service.listBlockers({ room_id })).toHaveLength(1);
+  const confirmations = service.getRecentRoomEvents({ room_id, event_types: ["goal_confirmed", "blocker_confirmed"], limit: 10 });
+  expect(confirmations.map(event => event.blocker?.blocker_id ?? event.goal?.goal_id).sort()).toEqual(["B1", "G1", "G2"]);
 });

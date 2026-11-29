@@ -7,7 +7,7 @@ import { runCodexInboxHookCommand } from "./codex-inbox-hook.js";
 import { runSessionHookCommand } from "./session-hook.js";
 import { runAntigravityHookCommand } from "./antigravity-hook.js";
 import { runInterruptHookCommand } from "./interrupt-hook.js";
-import { GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
+import { BLOCKER_USAGE, GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
 import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 import { handleRolesCommand } from "./role-commands.js";
 import { deriveCliIdentity } from "./identity.js";
@@ -492,8 +492,8 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt blocker add <facts and question> [--goal G<N>] | list [--all] | withdraw <id> <reason> [--in ROOM] [--stdin]",
-    description: "Raise, list, or withdraw a room blocker. Close it explicitly with a resolution message.",
+    usage: BLOCKER_USAGE,
+    description: "Raise, list, confirm, or withdraw a room blocker. Close it explicitly with a resolution message.",
     handler: ({ runtime, parsed }) => handleBlockerCommand(requireRuntime(runtime), parsed)
   },
   {

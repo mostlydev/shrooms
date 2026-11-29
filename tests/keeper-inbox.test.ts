@@ -502,3 +502,53 @@ test("migration 47 renames overseer tables, deliveries, and historical events wh
     check.close();
   }
 });
+
+test("resuming with open work queues one summary to the designated keeper", async () => {
+  const f = setup();
+  f.open("Is the builder still needed?");
+  f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: "Build", completion_criterion: "Tests pass" });
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER });
+  const join = { context_path: f.workspace, agent_id: MEMBER, resume_if_idle: true };
+  f.service.joinPath({ ...join, resume_if_idle: false });
+  expect(f.service.getRoomReconfirmation(f.roomId).restart_seq).toBe(0);
+  f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER });
+  f.service.joinPath(join);
+  f.service.joinPath(join);
+  await f.service.flushWakes();
+  expect(f.requests).toHaveLength(1);
+  expect(f.requests[0].text).toContain("Room resumed. Reconfirm or close open work: G1, B1.");
+  expect(f.rows()).toMatchObject([{ event_seq: f.service.getRoomReconfirmation(f.roomId).restart_seq }]);
+  f.service.confirmGoals({ room_id: f.roomId, agent_id: MEMBER, goal_ids: ["G1"] });
+  f.service.confirmBlockers({ room_id: f.roomId, agent_id: MEMBER, blocker_ids: ["B1"] });
+  f.service.closeGoal({ room_id: f.roomId, agent_id: MEMBER, goal_id: "G1", status: "done", evidence: "Clean build." });
+  f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: "B1", reason: "Builder was available." });
+  expect(f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER }).status).toBe("room_deleted");
+  expect(f.service.db.prepare("SELECT event_seq FROM room_events WHERE room_id = ?").all(f.roomId)).toEqual([]);
+  expect(f.rows()).toEqual([]);
+});
+
+test("an operator or verified keeper can confirm a blocker without joining", () => {
+  const f = setup();
+  const first = f.open("Is the builder still needed?");
+  const second = f.open("Is the rollout still needed?");
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER });
+  f.service.joinPath({ context_path: f.workspace, agent_id: MEMBER, resume_if_idle: true });
+  const endpoint = f.endpoint("alpha");
+  const caller = { room_id: f.roomId, agent_id: ALPHA, blocker_ids: [second.blocker_id] };
+  expect(() => f.service.confirmBlockers(caller)).toThrow("Only a room member");
+  expect(f.service.confirmBlockers({ room_id: f.roomId, agent_id: OPERATOR, blocker_ids: [first.blocker_id] }))
+    .toEqual([first.blocker_id]);
+  expect(f.service.confirmBlockers({ ...caller, process_metadata: {
+    harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+    harness_pid: endpoint.pid, harness_process_started_at: endpoint.process_started_at
+  } })).toEqual([second.blocker_id]);
+  expect(f.service.getRecentRoomEvents({ room_id: f.roomId, event_types: ["blocker_confirmed"], limit: 2 }))
+    .toContainEqual(expect.objectContaining({ from_agent_id: ALPHA,
+      payload: expect.objectContaining({ keeper_alias: "alpha" }),
+      blocker: expect.objectContaining({ blocker_id: second.blocker_id, status: "confirmed" }) }));
+  expect(f.service.getRoomState({ room_id: f.roomId }).members.map(member => member.agent_id)).toEqual([MEMBER]);
+});

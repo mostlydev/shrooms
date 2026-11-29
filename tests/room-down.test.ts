@@ -259,3 +259,49 @@ test("chat preserves the lifecycle label at narrow widths", () => {
     now: new Date(), columns: 22, lifecycle: "Closing · 0/3 parked" }, { self_agent_id: OPERATOR, name_of: id => id, color: false, show_turn_events: false }))
     .toBe("Closing · 0/3 parked");
 });
+
+
+test("a reopen flags retained work once and the first join does not flag it again", () => {
+  const { project, room, service } = setup();
+  service.addGoal({ room_id: room, agent_id: OPERATOR, brief: "Check the build", completion_criterion: "Clean checkout builds" });
+  service.leaveRoom({ room_id: room, agent_id: WORKER });
+  const closing = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 });
+  service.prepareRoomDownStops(room, OPERATOR, closing.attempt_id, []);
+  expect(service.finishRoomDown(room, OPERATOR, closing.attempt_id).phase).toBe("down");
+  service.activateRoom(room, OPERATOR);
+  const pending = service.getRoomReconfirmation(room);
+  expect(pending.goals).toEqual(["G1"]);
+  service.joinPath({ room_id: room, context_path: project, agent_id: WORKER, resume_if_idle: true });
+  expect(service.getRoomReconfirmation(room)).toEqual(pending);
+  const restartEvents = service.getRecentRoomEvents({ room_id: room, limit: 10, event_types: ["room_reopened", "room_resumed"] });
+  expect(restartEvents.map(event => event.event_type)).toEqual(["room_reopened"]);
+});
+
+test("a managed worker can finish the reopen before a later idle resume", () => {
+  const { project, room, service } = setup();
+  service.addGoal({ room_id: room, agent_id: OPERATOR, brief: "Check the build", completion_criterion: "Clean checkout builds" });
+  service.addBlocker({ room_id: room, agent_id: WORKER, body: "Use the clean builder?" });
+  service.leaveRoom({ room_id: room, agent_id: WORKER });
+  const shutdown = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 });
+  service.prepareRoomDownStops(room, OPERATOR, shutdown.attempt_id, []);
+  service.finishRoomDown(room, OPERATOR, shutdown.attempt_id);
+  service.activateRoom(room, OPERATOR);
+  const before = service.getRoomReconfirmation(room);
+  const console = { agent_id: "human:op:chat:12345678", context_path: project, room_id: room,
+    resume_if_idle: true, process_metadata: { session_kind: "human_chat" } };
+  service.joinPath(console);
+  expect(service.getRoomReconfirmation(room)).toEqual(before);
+  expect(service.getRecentRoomEvents({ room_id: room, limit: 10, event_types: ["join"] })).toEqual([]);
+  service.leaveRoom({ room_id: room, agent_id: console.agent_id });
+  service.joinPath({ context_path: project, room_id: room, agent_id: WORKER, resume_if_idle: false });
+  expect(service.getRecentRoomEvents({ room_id: room, limit: 10, event_types: ["join"] }))
+    .toMatchObject([{ from_agent_id: WORKER }]);
+  expect(service.getRoomReconfirmation(room)).toEqual(before);
+  expect(service.confirmGoals({ room_id: room, agent_id: WORKER, goal_ids: ["G1"] })).toEqual(["G1"]);
+  expect(service.confirmBlockers({ room_id: room, agent_id: WORKER, blocker_ids: ["B1"] })).toEqual(["B1"]);
+  service.leaveRoom({ room_id: room, agent_id: WORKER });
+  service.joinPath({ context_path: project, room_id: room, agent_id: "human:later", resume_if_idle: true });
+  const resumed = service.getRoomReconfirmation(room);
+  expect(resumed.restart_seq).toBeGreaterThan(before.restart_seq);
+  expect(resumed).toMatchObject({ goals: ["G1"], blockers: ["B1"] });
+});

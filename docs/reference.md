@@ -500,6 +500,20 @@ linked blockers explicitly when their decision is settled. An open goal keeps
 its room available after the last member leaves.
 
 
+When a room reopens or an explicit join returns to a room with open work and no live
+members, open room goals and blockers from before that event are marked `(reconfirm)`.
+A server restart alone leaves the flags unchanged. Rejoining a room with another live
+member also leaves the flags unchanged. A down/up cycle can flag work even if it is quick.
+
+Use `rooms goal confirm G1 G2 --in api` or `rooms blocker confirm B1 --in api` to
+keep the items open and clear their flags. Closing or withdrawing them clears the flags
+as well. Chat shows the count in the footer and the item flags in `/goals`, `/blockers`
+and `/set`. Use `/goals confirm G1 G2`, `/blockers confirm B1` or press `c` on a flagged
+blocker. Set goals stay unflagged and report the number of linked room goals to reconfirm.
+
+The join or take reminder includes one action line, and a designated keeper gets one
+summary for the restart when open work needs reconfirmation. No timer changes item state.
+
 ### Designated keeper inbox
 
 A keeper invoked to manage rooms can register its own native inbox from
