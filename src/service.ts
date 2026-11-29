@@ -1625,9 +1625,9 @@ export class TalkingStickService {
         // remaining agent rows, even stale ones, are left to idle purge.
         if (
           !remainingMembers.some((remaining) => !isObserverMember(remaining)) &&
-          !this.hasLiveObserver(remainingMembers) && !this.retainLifecycleRoom(room) &&
-          !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id) &&
-          !this.hasPendingRoomInvite(input.room_id)
+          !this.hasLiveObserver(remainingMembers) && !this.retainLifecycleRoom(room.room_id) &&
+          !this.hasRetainedRoomState(input.room_id) && !this.hasOpenBlockers(input.room_id) &&
+          !this.hasOpenGoals(input.room_id) && !this.hasPendingRoomInvite(input.room_id)
         ) {
           this.deleteRoom(input.room_id);
           return {
@@ -1644,7 +1644,8 @@ export class TalkingStickService {
           remaining_members: remainingMembers.length
         };
       }
-      if (!this.retainLifecycleRoom(room) && !this.shouldKeepRoom(remainingMembers, now) &&
+      if (!this.retainLifecycleRoom(room.room_id) && !this.hasRetainedRoomState(room.room_id) &&
+          !remainingMembers.some(member => this.shouldRetainIdleRoom(member, now)) &&
           !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id) &&
           !this.hasPendingRoomInvite(input.room_id)) {
         this.deleteRoom(input.room_id);
@@ -1844,7 +1845,8 @@ export class TalkingStickService {
       });
 
       const remainingMembers = this.getMembers(input.room_id);
-      if (!input.stop_target && !this.retainLifecycleRoom(room) && !this.shouldKeepRoom(remainingMembers, now) &&
+      if (!input.stop_target && !this.retainLifecycleRoom(room.room_id) && !this.hasRetainedRoomState(room.room_id) &&
+          !remainingMembers.some(member => this.shouldRetainIdleRoom(member, now)) &&
           !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id) &&
           !this.hasPendingRoomInvite(input.room_id)) {
         this.deleteRoom(input.room_id);
@@ -4619,6 +4621,7 @@ export class TalkingStickService {
     const current = this.roomDown.progress(room.room_id)!;
     const now = this.now();
     this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
+    if (move?.completed_at) this.roomMoves.clearCompletedSource(room.room_id);
     this.recordRoomRestart(room, actor, "room_reopened", now, source, keeperAlias);
   }
 
@@ -4637,9 +4640,24 @@ export class TalkingStickService {
     if (count) this.queueKeeperEvent(room.room_id, seq, null);
   }
 
-  private retainLifecycleRoom(room: PathRoomRow): boolean {
-    return this.roomDown.retainRoom(room.room_id) ||
-      this.roomMoves.destination(room.canonical_path)?.destination_room_id === room.room_id;
+  private retainLifecycleRoom(roomId: string): boolean {
+    return this.roomDown.retainRoom(roomId) || this.roomMoves.retainRoom(roomId);
+  }
+
+  private hasRetainedRoomState(roomId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM lost_room_members WHERE room_id = ?
+      UNION ALL
+      SELECT 1 FROM keeper_deliveries d JOIN room_keepers k USING (room_id, inbox_id)
+      WHERE d.room_id = ? AND d.acknowledged_at IS NULL
+        AND d.status IN ('pending', 'dispatching', 'queued', 'woken', 'ambiguous')
+      LIMIT 1`).get(roomId, roomId));
+  }
+
+  private pruneCompletedMoves(removedDestination?: string): void {
+    for (const move of this.roomMoves.pruneCompleted(removedDestination)) {
+      this.roomDown.forgetMovedSource(move.source_room_id, move.completed_at);
+    }
   }
 
   private get roomMoves(): RoomMoveStore {
@@ -7701,6 +7719,9 @@ export class TalkingStickService {
       }
       if (this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.");
       if (this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.");
+      if (this.roomMoves.retainRoom(room.room_id)) {
+        throw new ProtocolError("room_blocked", "Finish the move before removing the room.");
+      }
       this.deleteRoom(room.room_id);
       return { retired: true };
     });
@@ -9172,6 +9193,21 @@ export class TalkingStickService {
     this.purgeEndedLostMembers(now);
     const expireRooms = this.policy.idleRoomTtlMs > 0;
     const cutoffMs = now.getTime() - this.policy.idleRoomTtlMs;
+    const cutoff = new Date(cutoffMs).toISOString();
+    // Room-state reads can run inside a write, such as notifying role
+    // recipients. Defer housekeeping to the next top-level maintenance pass.
+    if (!this.db.inTransaction) {
+      this.writeTransaction(() => {
+        this.roomDown.pruneSuperseded();
+        this.pruneCompletedMoves();
+        // Heal saved paths whose room was deleted by an earlier version.
+        this.db.prepare(`UPDATE room_set_members SET room_id = NULL WHERE rowid IN (
+          SELECT s.rowid FROM room_set_members s WHERE s.room_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM path_rooms r WHERE r.room_id = s.room_id)
+          ORDER BY s.rowid LIMIT 100
+        )`).run();
+      });
+    }
 
     // Process inspection can fork ps and stall under system pressure. Do it
     // without a writer lock, then validate the snapshot before any deletion.
@@ -9218,13 +9254,13 @@ export class TalkingStickService {
           return !stored || stored.identity !== livenessIdentity(member) ||
             stored.first_gone_at !== observations.get(member.agent_id);
         })) return;
-        if (expire && !this.retainLifecycleRoom(room) &&
-          !this.hasPendingRoomInvite(room.room_id, new Date(cutoffMs).toISOString()) &&
+        if (expire && !this.retainLifecycleRoom(room.room_id) && !this.hasRetainedRoomState(room.room_id) &&
+          !this.hasPendingRoomInvite(room.room_id, cutoff) &&
           !this.db.prepare(`SELECT 1 FROM room_goals
           WHERE room_id = ? AND (status = 'open' OR closed_at > ?) LIMIT 1`)
-          .get(room.room_id, new Date(cutoffMs).toISOString()) && !this.db.prepare(`SELECT 1 FROM room_blockers
+          .get(room.room_id, cutoff) && !this.db.prepare(`SELECT 1 FROM room_blockers
           WHERE room_id = ? AND (closed_at IS NULL OR closed_at > ?) LIMIT 1`)
-          .get(room.room_id, new Date(cutoffMs).toISOString())) {
+          .get(room.room_id, cutoff)) {
           this.deleteRoom(room.room_id);
           return;
         }
@@ -9366,6 +9402,8 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM room_blockers WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_events WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_members WHERE room_id = ?").run(roomId);
+    this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
+    this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);
   }
 
@@ -9508,15 +9546,6 @@ export class TalkingStickService {
     );
   }
 
-  private hasActiveTurnTakingMember(
-    members: RoomMemberRow[],
-    now: Date
-  ): boolean {
-    return members.some(
-      (member) => !isObserverMember(member) && this.isMemberActive(member, now)
-    );
-  }
-
   // An operator chat console keeps its room open after the agents leave, so
   // the operator can wait for them to come back. Only a console whose exact
   // process is verifiably alive counts; a crashed console retains nothing.
@@ -9540,13 +9569,6 @@ export class TalkingStickService {
     if (liveness === "alive") return true;
     if (liveness === "gone") return false;
     return this.hasRecentPresence(member, now);
-  }
-
-  private shouldKeepRoom(members: RoomMemberRow[], now: Date): boolean {
-    return (
-      this.hasActiveTurnTakingMember(members, now) ||
-      this.hasLiveObserver(members)
-    );
   }
 
   private priorOwnerReleaseCooldownMs(): number {

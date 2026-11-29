@@ -85,8 +85,28 @@ export class RoomDownStore {
   }
 
   retainRoom(roomId: string): boolean {
-    return Boolean(this.db.prepare<[string], { present: number }>(`
-      SELECT 1 AS present FROM room_down_attempts WHERE room_id = ? AND phase != 'cancelled' LIMIT 1`).get(roomId));
+    return Boolean(this.db.prepare(`SELECT 1 FROM room_down_attempts a
+      WHERE a.room_id = ? AND a.phase IN ('closing', 'stopping', 'down')
+        AND (a.phase != 'down' OR NOT EXISTS (
+          SELECT 1 FROM room_moves m WHERE m.source_room_id = a.room_id
+            AND m.completed_at >= a.ended_at
+        ))`).get(roomId));
+  }
+
+  pruneSuperseded(): void {
+    // The latest attempt is still used to report the result to a racing caller.
+    this.db.prepare(`DELETE FROM room_down_attempts WHERE rowid IN (
+      SELECT rowid FROM room_down_attempts
+      WHERE phase IN ('cancelled', 'reopened')
+        AND rowid NOT IN (SELECT MAX(rowid) FROM room_down_attempts GROUP BY room_id)
+      ORDER BY rowid LIMIT 100
+    )`).run();
+  }
+
+  forgetMovedSource(roomId: string, completedAt: string): void {
+    // The shutdown that backed the move is over. Preserve a subsequent down.
+    this.db.prepare(`DELETE FROM room_down_attempts
+      WHERE room_id = ? AND phase = 'down' AND ended_at <= ?`).run(roomId, completedAt);
   }
 
   parkCursor(roomId: string, agentId: string): number | undefined {

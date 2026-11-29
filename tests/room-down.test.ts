@@ -118,8 +118,8 @@ test("cancel resumes admission, while down is durable, chat is observational, an
     expect(reloaded.getRoomDown(room)?.phase).toBe("down");
     reloaded.activateRoom(room, OPERATOR);
     expect(reloaded.getRoomDown(room)?.phase).toBe("reopened");
-    reloaded.leaveRoom({ room_id: room, agent_id: observer.agent_id });
-    expect(reloaded.getRoomDown(room)?.phase).toBe("reopened");
+    expect(reloaded.leaveRoom({ room_id: room, agent_id: observer.agent_id }).status).toBe("room_deleted");
+    expect(reloaded.getRoomDown(room)).toBeNull();
     expect(reloaded.joinPath({ agent_id: WORKER, context_path: project }).room_state.owner).toBeNull();
   } finally { reloaded.close(); }
 });

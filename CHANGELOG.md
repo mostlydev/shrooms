@@ -28,6 +28,8 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- Reopened rooms and completed room moves no longer pin idle room data. Removing a room clears the saved-set room ID while retaining the folder in the set.
+
 - Panes opened by `rooms up`, `rooms up --panes`, `rooms invite --pane` and chat `/invite` now use the same data directory and server as the command that opened them. A launcher run with `TALKING_STICK_DATA_DIR`, `TT_SERVER_STATE_DIR` or `TT_SERVER_SOCKET_DIR` set passes them to each pane; before, a pane fell back to the defaults and could not join the room it was opened for (#382).
 - `tt server restart` no longer leaves a dead generation for a whole 30-second tick: the server starts the next generation as soon as the old process has exited. Until then `tt server status` and chat show the restart as pending, and a `tt server stop` or `pause` in that window says it cancels the pending restart (#308).
 - Keep the chat pane-invite result visible after long folder-trust and undo notices.
