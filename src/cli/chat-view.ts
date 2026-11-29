@@ -7,6 +7,7 @@ import type { RoomBlocker, RoomEvent } from "../types.js";
 import type { ReleaseNotice } from "../release-status.js";
 import {
   formatChatEvent,
+  formatChatTime,
   chatSectionLabel,
   startsChatConversation,
   isChatConversationActivity,
@@ -26,17 +27,62 @@ export const MAX_COMPOSER_ROWS = 5;
 export const MAX_TRANSCRIPT_BLOCKS = 2_000;
 const MAX_MENU_ROWS = 3;
 
-export function renderBlockersMenu(panel: { rows: RoomBlocker[]; selected: number }, height: number,
+export interface BlockersPanel {
+  rows: RoomBlocker[];
+  selected: number;
+  offset: number;
+  reading: boolean;
+}
+
+/** Leave at least two body rows below the list before showing a preview. */
+function blockerPreviewRows(panel: BlockersPanel, height: number): number {
+  return height < 7 ? 0 : Math.min(panel.rows.length, MAX_MENU_ROWS, height - 6);
+}
+
+export function blockerPage(panel: BlockersPanel, height: number, width: number) {
+  const listRows = panel.reading ? 0 : blockerPreviewRows(panel, height);
+  const blocker = panel.rows[panel.selected];
+  const body = sanitizeChatText(blocker.body).split("\n").flatMap(line => wrapStyledLine(line, width));
+  const pageSize = Math.max(1, height - (listRows ? listRows + 4 : 2));
+  const start = Math.max(0, Math.min(panel.offset, body.length - pageSize));
+  const end = Math.min(body.length, start + pageSize);
+  return { listRows, start, end, pageSize, total: body.length, lines: body.slice(start, end) };
+}
+
+export function hasBlockerPreview(panel: BlockersPanel, height: number): boolean {
+  return blockerPreviewRows(panel, height) > 0;
+}
+
+export function renderBlockersMenu(panel: BlockersPanel, height: number, width: number,
   context: ChatFormatContext): string[] {
-  const capacity = Math.max(1, height - 1);
-  const start = Math.max(0, panel.selected - capacity + 1);
-  const rows = panel.rows.slice(start, start + capacity).map((row, index) => {
-    const selected = start + index === panel.selected;
-    const body = sanitizeChatText(row.body).replace(/\s+/g, " ");
-    const label = `${selected ? "›" : " "} ${row.blocker_id}  ${body}`;
-    return selected ? paintStyle(context.color, `1;${themeStyle("selection", context.color_mode, true)};${themeStyle("selectionText", context.color_mode)}`, label) : label;
-  });
-  return ["Blockers · Enter resolve · Esc close", ...rows];
+  const preview = !panel.reading && hasBlockerPreview(panel, height);
+  const page = panel.reading || preview ? blockerPage(panel, height, width) : null;
+  const menu: string[] = [];
+  if (!panel.reading) {
+    const capacity = page?.listRows ?? Math.max(1, height - 1);
+    const start = Math.max(0, Math.min(panel.selected - capacity + 1, panel.rows.length - capacity));
+    menu.push(preview ? "Blockers · ↑↓ move · Enter resolve" : "Blockers · Enter read · Esc close");
+    panel.rows.slice(start, start + capacity).forEach((row, index) => {
+      const selected = start + index === panel.selected;
+      const body = sanitizeChatText(row.body).replace(/\s+/g, " ");
+      const label = `${selected ? "›" : " "} ${row.blocker_id}  ${body}`;
+      menu.push(selected ? paintStyle(context.color,
+        `1;${themeStyle("selection", context.color_mode, true)};${themeStyle("selectionText", context.color_mode)}`, label) : label);
+    });
+  }
+  if (page) {
+    const blocker = panel.rows[panel.selected];
+    const id = paintStyle(context.color, themeStyle("mention", context.color_mode), blocker.blocker_id);
+    const author = paintStyle(context.color, agentStyle(blocker.author_agent_id, context.color_mode),
+      sanitizeChatText(context.name_of?.(blocker.author_agent_id) ?? blocker.author_agent_id));
+    const raised = formatChatTime(blocker.created_at, context.now);
+    const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
+    if (preview) menu.push("");
+    menu.push(`${id} · ${author} · ${raised}${range}`, ...page.lines);
+    menu.push(dim(context, panel.reading ? "↑↓ scroll · r resolve · Esc back"
+      : page.total > page.pageSize ? "PgUp/PgDn scroll · Esc close" : "Esc close"));
+  }
+  return menu;
 }
 
 export interface ChatCommandInfo {
@@ -48,7 +94,7 @@ export interface ChatCommandInfo {
 export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "quit", usage: "/quit", description: "leave the chat" },
   { name: "members", usage: "/members", description: "choose a member to message, remove, or stop (right-click status with --fullscreen --mouse)" },
-  { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "manage room blockers" },
+  { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
