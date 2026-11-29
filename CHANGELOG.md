@@ -11,9 +11,47 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.43.0] — 2026-11-29
+
+Full notes: [`docs/releases/0.43.0.md`](docs/releases/0.43.0.md).
+
 ### Added
 
+- `rooms down [ROOM]` shuts a room down in one command. It asks each member to park, shows each park in chat, waits up to `--timeout`, then stops what it can verify and reports who never parked, any dirty or unpushed work, and any process it could not confirm stopped. A down room stays down, and can still be read in chat, until `rooms up` brings it back. `--print` previews and `--cancel` stops a shutdown that is still closing.
+- `rooms move <new-path>` moves the current room to another checkout: it checks the destination, shuts the source down, carries the room declaration, the logbook, the overseer designation and the launch roster, and brings the room up there. It refuses before any shutdown when the destination conflicts, and the same command retries an unfinished move. When a relaunched pane agent does not join in time, the summary names the agent and its pane.
+- `rooms invite <harness>` adds one agent to a running room. It starts a pane inside Herdr or tmux and a headless worker anywhere else, and says which. A harness that already has a seat in the room is not started twice. Chat shows who invited whom, and `/who` shows "invited by".
+- `/handoff` in `rooms chat` shows the room logbook and each member's story, including a logbook inherited after a move.
+- `tt park` is how an agent answers a shutdown request, with its Git state and any unpushed refs.
+- [Make agents skip permission prompts by default](docs/skip-permission-prompts.md) gives the user-level setting for Claude Code, Codex, Grok, Antigravity and OpenCode, and how to undo it.
+- `scripts/try-pr <n>[@<sha>]` builds a pull request in a scratch directory with throwaway data and opens `rooms chat` on a mock room, so a chat change can be tried without touching live rooms.
 - `rooms handoff` asks each live member for a story and saves a private room logbook with shared context. A new room for the same declared project inherits the logbook after a folder move. Export it as `CONTEXT.md` and individual stories for a portable copy.
+
+### Changed
+
+- After a restart the supervisor starts up to two workers at once and spaces later starts at least three seconds apart, instead of starting all of them together. Workers that were held or stopped stay that way.
+- A worker that should be running but whose folder is missing is held as `folder_missing`, with its record kept, and starts again when the folder returns.
+- A headless worker that has not joined its room two minutes after it starts is stopped, and the supervisor log records `join_timeout`. `rooms supervisor resume <worker>` starts it again.
+- `rooms supervisor stop` now records that the worker left its room. When every session on a shared host has left its room, the last one is stopped too.
+- `rooms supervisor install --print` and `uninstall --print` preview the change, and `rooms supervisor` refuses options it does not know.
+- Adding a restricted headless worker says that anything its harness would ask about is refused, not prompted.
+- A restricted Grok worker's refused permission requests are listed in `rooms supervisor approvals`.
+- An outside manager is told to send room-wide requests to the room, so one member answers for it.
+- The README quick start covers the everyday commands: `rooms up`, `rooms down`, `rooms move`, `rooms invite`, and `/rooms`, `/who` and `/handoff` in chat.
+
+### Fixed
+
+- A headless worker is no longer stopped and held when its harness prints one very long line, such as the result of reading a large file. The limit is now 32 MiB.
+- Reinstalling the supervisor service waits for the old one to unload, retries, and restores the previous service if the new one cannot load, instead of leaving the supervisor stopped.
+- A resumed headless session that is no longer in its room is asked to join again.
+- `rooms up --headless` uses the running supervisor's `PATH` when checking that a harness is installed, so it works from a shell that cannot see the harness itself.
+- Restarting the supervisor no longer counts its workers' exits as crashes.
+
+### Upgrading
+
+- For an installed release, run `rooms update`. For a source checkout, check out the `v0.43.0` tag and run `npm run build`. Then restart the supervisor so headless workers run the new version; on macOS, `rooms supervisor install` reinstalls and restarts it. Reopen long-running chat consoles and harness sessions.
+- A worker that was stopped because it left or was removed from its room may refuse `rooms supervisor resume`. Start it with `rooms supervisor restart <worker> --fresh`. A worker stopped only for `join_timeout` resumes normally.
+- `rooms supervisor <action> --some-option` now fails when the option is not one that action takes. Check any scripts that pass extra flags.
+- A real harness started by `rooms move` in a folder it has not seen before can stop at that harness's own first-time trust prompt. Answer it in the agent's pane and run the move again.
 
 ## [0.42.0] — 2026-11-26
 
@@ -1291,6 +1329,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.43.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.0
 [0.42.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.42.0
 [0.41.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.41.0
 [0.40.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.40.1
