@@ -65,7 +65,7 @@ export function parseCommand(argv: string[]): ParsedCommand {
     }
 
     if (!name && token.startsWith("--")) {
-      index = consumeLongOption(argv, index, options);
+      index = consumeLongOption(argv, index, options, name);
       continue;
     }
 
@@ -79,7 +79,7 @@ export function parseCommand(argv: string[]): ParsedCommand {
       continue;
     }
 
-    index = consumeLongOption(argv, index, options);
+    index = consumeLongOption(argv, index, options, name);
   }
 
   return { name, positionals, options };
@@ -88,10 +88,28 @@ export function parseCommand(argv: string[]): ParsedCommand {
 function consumeLongOption(
   argv: string[],
   index: number,
-  options: Map<string, string | true>
+  options: Map<string, string | true>,
+  commandName: string
 ): number {
   const token = argv[index];
+  if (commandName === "up" && token.startsWith("--save=")) {
+    options.set("save", token.slice("--save=".length));
+    return index;
+  }
+  if (token.startsWith("--set=")) {
+    options.set("set", token.slice("--set=".length));
+    return index;
+  }
   const key = token.slice(2);
+  if (key === "save" && commandName === "up") {
+    const next = argv[index + 1];
+    if (!next || next === "-h" || next.startsWith("--")) {
+      options.set(key, true);
+      return index;
+    }
+    options.set(key, next);
+    return index + 1;
+  }
   if (BOOLEAN_FLAGS.has(key)) {
     options.set(key, true);
     return index;

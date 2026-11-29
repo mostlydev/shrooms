@@ -40,17 +40,23 @@ import { getStringOption, hasOption, parseCommand, parseWaitTimeout, type Parsed
 import type { Runtime } from "./runtime.js";
 import { RoomSelectorError, roomShortName, selectedRoom } from "./room-selector.js";
 import { pickDeepestRoom } from "./session.js";
+import { ProtocolError } from "../errors.js";
+import { LITERAL_GLOB_PATTERN } from "../room-sets.js";
+import { handleSetUp, resolveCliTargetOrSet } from "./room-sets.js";
 import { handleHeadlessUp, type HeadlessUpOptions } from "./up-headless.js";
 
 export const UP_USAGE = [
-  "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
-  "tt up --headless [--path DIR] [--agents claude,codex,grok,agy] [--prefix NAME] [--restricted] [--print] [--json]"
+  "tt up [DIR] [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
+  "tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy] [--prefix NAME] [--restricted] [--print] [--json]",
+  "tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json]",
+  "tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json]"
 ].join("\n");
 
 export type AgentPickerPrompt = (picker: AgentPicker, roomName: string) =>
   Promise<{ agents: LaunchAgent[]; scope: PickerScope } | null>;
 
 export interface UpCommandOptions {
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   runner?: HerdrRunner;
   startRunner?: HerdrStartRunner;
@@ -85,9 +91,72 @@ export async function handleUpCommand(
   options: UpCommandOptions = {}
 ): Promise<void> {
   const env = options.env ?? process.env;
+  const cwd = options.cwd ?? process.cwd();
+  const headlessOptions: HeadlessUpOptions = {
+    env,
+    homeDir: options.homeDir,
+    approvalPrompter: options.approvalPrompter,
+    ...options.headless
+  };
+
+  // Explicit saved-set target: `rooms up --set <name>`.
+  if (hasOption(parsed, "set")) {
+    const setName = getStringOption(parsed, "set");
+    if (!setName) throw new Error("--set needs a saved set name.");
+    if (parsed.positionals.length > 0 || hasOption(parsed, "path") || hasOption(parsed, "save")) {
+      throw new Error("Use --set <name> alone to launch a saved set; use <dirs...> --save <name> to define or update one.");
+    }
+    const target = resolveCliTargetOrSet(runtime, setName, { cwd, homeDir: options.homeDir, forceSet: true });
+    if (target.kind !== "set") throw new Error(`No saved set named "${setName}".`);
+    await handleSetUp(runtime, parsed, { set: target.set, cwd }, headlessOptions);
+    return;
+  }
+
+  let resolvedDirArg: string | undefined;
+  const saveRaw = parsed.options.get("save");
+  if (parsed.positionals.length > 0) {
+    if (hasOption(parsed, "path")) {
+      throw new Error("Pass target directories as arguments or with --path, not both.");
+    }
+    if (saveRaw === true) {
+      throw new ProtocolError("invalid_input", "--save requires a set name when directories are given, e.g. rooms up <dirs...> --save <name>.");
+    }
+    const saveSetName = typeof saveRaw === "string" ? saveRaw : undefined;
+    const hasLiteralGlob = parsed.positionals.some((arg) => LITERAL_GLOB_PATTERN.test(arg));
+    const preview = hasOption(parsed, "print");
+    if ((parsed.positionals.length > 1 || hasLiteralGlob) && saveSetName === undefined && !preview) {
+      throw new ProtocolError(
+        "invalid_input",
+        "Starting multiple directories or a glob requires --save <name> or --print so rooms are not created unseen."
+      );
+    }
+    if (saveSetName !== undefined || parsed.positionals.length > 1 || hasLiteralGlob) {
+      await handleSetUp(runtime, parsed, { rawDirs: parsed.positionals, saveSetName, cwd }, headlessOptions);
+      return;
+    }
+    const target = resolveCliTargetOrSet(runtime, parsed.positionals[0], { cwd, homeDir: options.homeDir });
+    if (target.kind === "set") {
+      await handleSetUp(runtime, parsed, { set: target.set, cwd }, headlessOptions);
+      return;
+    }
+    if (target.kind === "path") {
+      resolvedDirArg = target.path;
+    }
+  } else if (typeof saveRaw === "string") {
+    const pathOption = getStringOption(parsed, "path");
+    if (!pathOption) {
+      throw new ProtocolError("invalid_input", "Provide at least one directory before --save <name>, e.g. rooms up <dir1> <dir2> --save <name>.");
+    }
+    await handleSetUp(runtime, parsed, { rawDirs: [pathOption], saveSetName: saveRaw, cwd }, headlessOptions);
+    return;
+  }
+
   // Supervised workers have no panes, chat or launch record: a separate path.
   if (hasOption(parsed, "headless")) {
-    await handleHeadlessUp(runtime, parsed, { env, homeDir: options.homeDir, approvalPrompter: options.approvalPrompter, ...options.headless });
+    const effectiveParsed = resolvedDirArg
+      ? { ...parsed, positionals: [resolvedDirArg] }
+      : parsed;
+    await handleHeadlessUp(runtime, effectiveParsed, headlessOptions);
     return;
   }
   if (hasOption(parsed, "prefix") || hasOption(parsed, "restricted")) {
@@ -104,7 +173,7 @@ export async function handleUpCommand(
   if ((choose || save) && hasOption(parsed, "print")) throw new Error("--print changes nothing; drop --choose or --save.");
   const topology = parseTopology(parsed);
   const joinTimeoutMs = parseWaitTimeout(parsed) ?? DEFAULT_JOIN_TIMEOUT_MS;
-  const contextPath = getStringOption(parsed, "path") ?? process.cwd();
+  const contextPath = resolvedDirArg ?? getStringOption(parsed, "path") ?? cwd;
   const resolved = resolveContextPath(contextPath);
   const canonicalPath = resolved.canonical_context_path;
   const preview = hasOption(parsed, "print");

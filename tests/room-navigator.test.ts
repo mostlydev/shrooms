@@ -184,3 +184,43 @@ test("a collapsed branch rolls up blocked headless workers below it", () => {
   ], "name", new Set(), new Set(["/r/a"]), false);
   expect(rows.find(row => row.path === "/r/a")).toMatchObject({ expanded: false, blocked: 1 });
 });
+
+test("Rooms view renders saved sets as collapsible group headers and Enter opens open or unopened members", () => {
+  const { root, rooms } = fixture();
+  const unopened = path.join(root, "three");
+  fs.mkdirSync(unopened, { recursive: true });
+  const nav = new RoomNavigator(root, [
+    { ...rooms[0], headless: 1, blocked: 1 },
+    rooms[1]
+  ], rooms[0].path, [
+    { name: "flux", paths: [rooms[0].path, unopened] }
+  ]);
+  nav.view = "rooms";
+
+  const expanded = nav.render(12, "", false).join("\n");
+  expect(expanded).toContain("1 set");
+  expect(expanded).toContain("▾ set flux · 2 rooms");
+  expect(expanded).toContain("one * · 1 agents · 0 consoles · 1 headless · 1 blocked");
+  expect(expanded).toContain("three · not open");
+  // Ungrouped room `two` remains visible below the set.
+  expect(expanded).toContain("two");
+
+  // Move to set header and collapse with Enter; rolled-up counts appear on the header and members hide.
+  nav.key("up");
+  expect(nav.selected).toBe("set:flux");
+  expect(nav.key("enter")).toEqual({ kind: "none" });
+  const collapsed = nav.render(12, "", false).join("\n");
+  expect(collapsed).toContain("▸ set flux · 2 rooms · 1 agents · 0 consoles · 1 headless · 2 for you · 1 blocked");
+  expect(collapsed).not.toContain("three · not open");
+
+  // Expand with Right, move into unopened member `three`, and press Enter -> opens by path.
+  nav.key("right");
+  nav.key("down"); // one
+  nav.key("down"); // three
+  expect(nav.selected).toBe(unopened);
+  expect(nav.key("enter")).toEqual({ kind: "go", path: unopened });
+
+  // Move back up to open member `one` and press Enter -> opens by room id.
+  nav.key("up");
+  expect(nav.key("enter")).toEqual({ kind: "room", id: "a" });
+});

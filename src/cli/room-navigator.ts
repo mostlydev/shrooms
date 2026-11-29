@@ -25,8 +25,43 @@ export interface NavigatorRoom extends TreeRoom {
   /** An existing directory that resolves to this room, when `path` itself may not exist. */
   open_path?: string;
 }
+
+export interface NavigatorSet {
+  name: string;
+  paths: string[];
+}
+
 export type NavigatorAction = TreeAction | { kind: "room"; id: string };
 const SORTS = ["name", "path", "activity", "members"] as const;
+
+type NavigatorViewRow =
+  | {
+      kind: "set";
+      key: string;
+      name: string;
+      expanded: boolean;
+      memberCount: number;
+      children: string[];
+      agents: number;
+      consoles: number;
+      unread: number;
+      headless: number;
+      blocked: number;
+      open_blockers: number;
+    }
+  | {
+      kind: "set_member";
+      key: string;
+      setName: string;
+      parentKey: string;
+      path: string;
+      room: NavigatorRoom;
+    }
+  | {
+      kind: "hierarchy";
+      key: string;
+      row: RoomHierarchyRow;
+    };
 
 export class RoomNavigator {
   tree: RoomTree;
@@ -37,15 +72,19 @@ export class RoomNavigator {
   sort: typeof SORTS[number] = "name";
   /** A server-wide condition, shown as one muted line. */
   serverNotice: string | null = null;
-  private selectedPath: string;
+  private selectedKey: string;
   private entries: NavigatorRoom[];
+  private setEntries: NavigatorSet[];
   private readonly expandedRooms = new Set<string>();
   private readonly collapsedRooms = new Set<string>();
+  private readonly collapsedSets = new Set<string>();
 
-  constructor(root: string, rooms: NavigatorRoom[], readonly current: string) {
+  constructor(root: string, rooms: NavigatorRoom[], readonly current: string, sets: NavigatorSet[] = []) {
     this.entries = rooms;
+    this.setEntries = sets;
     this.tree = new RoomTree(root, rooms, current, true);
-    this.selectedPath = current;
+    const currentSet = sets.find(set => set.paths.includes(current));
+    this.selectedKey = currentSet ? setMemberKey(currentSet.name, current) : current;
     let ancestor = current;
     for (;;) {
       this.expandedRooms.add(ancestor);
@@ -57,7 +96,16 @@ export class RoomNavigator {
 
   get rooms(): NavigatorRoom[] { return this.entries; }
   set rooms(rooms: NavigatorRoom[]) { this.entries = rooms; this.tree.rooms = rooms; }
-  get selected(): string { return this.view === "folders" ? this.tree.selected : this.selection()?.path ?? ""; }
+  get sets(): NavigatorSet[] { return this.setEntries; }
+  set sets(sets: NavigatorSet[]) { this.setEntries = sets; }
+  get selected(): string {
+    if (this.view === "folders") return this.tree.selected;
+    const row = this.selection();
+    if (!row) return "";
+    if (row.kind === "hierarchy") return row.row.path;
+    if (row.kind === "set_member") return row.path;
+    return row.key;
+  }
   get confirm(): string | null { return this.tree.confirm; }
   set confirm(value: string | null) { this.tree.confirm = value; }
   get notice(): string | null { return this.tree.notice; }
@@ -74,13 +122,101 @@ export class RoomNavigator {
     });
   }
 
-  private rows(rooms = this.list()): RoomHierarchyRow[] {
-    return roomHierarchyRows(rooms, this.sort, this.expandedRooms, this.collapsedRooms, Boolean(this.query), this.entries);
+  private viewRows(rooms = this.list()): NavigatorViewRow[] {
+    if (this.setEntries.length === 0) {
+      return roomHierarchyRows(rooms, this.sort, this.expandedRooms, this.collapsedRooms, Boolean(this.query), this.entries)
+        .map(row => ({ kind: "hierarchy", key: row.path, row }));
+    }
+
+    const query = this.query.toLocaleLowerCase();
+    const entryByPath = new Map(this.entries.map(room => [room.path, room]));
+    const groupedPaths = new Set<string>();
+    const rows: NavigatorViewRow[] = [];
+
+    for (const set of this.setEntries) {
+      const allMembers: NavigatorRoom[] = set.paths.map(memberPath => {
+        const known = entryByPath.get(memberPath);
+        if (known) return known;
+        return {
+          id: "",
+          path: memberPath,
+          name: path.basename(memberPath) || memberPath,
+          agents: 0,
+          consoles: 0,
+          unread: 0,
+          active: false,
+          last_activity_at: "",
+          open: false,
+          open_path: memberPath
+        };
+      });
+      const setMatchesQuery = Boolean(query) && set.name.toLocaleLowerCase().includes(query);
+      const visibleMembers = !query || setMatchesQuery
+        ? allMembers
+        : allMembers.filter(room => `${room.name}\n${room.path}`.toLocaleLowerCase().includes(query));
+      if (visibleMembers.length === 0) continue;
+
+      const expanded = Boolean(query) || !this.collapsedSets.has(set.name);
+      const headerKey = setHeaderKey(set.name);
+      const childKeys = visibleMembers.map(member => setMemberKey(set.name, member.path));
+      let agents = 0;
+      let consoles = 0;
+      let unread = 0;
+      let headless = 0;
+      let blocked = 0;
+      let openBlockers = 0;
+      for (const member of visibleMembers) {
+        groupedPaths.add(member.path);
+        agents += member.agents;
+        consoles += member.consoles;
+        unread += member.unread;
+        headless += member.headless ?? 0;
+        blocked += member.blocked ?? 0;
+        openBlockers += member.open_blockers ?? 0;
+      }
+      rows.push({
+        kind: "set",
+        key: headerKey,
+        name: set.name,
+        expanded,
+        memberCount: visibleMembers.length,
+        children: childKeys,
+        agents,
+        consoles,
+        unread,
+        headless,
+        blocked,
+        open_blockers: openBlockers
+      });
+      if (expanded) {
+        for (const member of visibleMembers) {
+          rows.push({
+            kind: "set_member",
+            key: setMemberKey(set.name, member.path),
+            setName: set.name,
+            parentKey: headerKey,
+            path: member.path,
+            room: member
+          });
+        }
+      }
+    }
+
+    const ungrouped = rooms.filter(room => !groupedPaths.has(room.path));
+    if (ungrouped.length > 0) {
+      const hierarchy = roomHierarchyRows(ungrouped, this.sort, this.expandedRooms, this.collapsedRooms, Boolean(this.query), this.entries);
+      for (const row of hierarchy) {
+        rows.push({ kind: "hierarchy", key: row.path, row });
+      }
+    }
+    return rows;
   }
 
-  private selection(rows = this.rows()): RoomHierarchyRow | undefined {
-    return rows.find(row => row.path === this.selectedPath)
-      ?? rows.find(row => row.room) ?? rows[0];
+  private selection(rows = this.viewRows()): NavigatorViewRow | undefined {
+    return rows.find(row => row.key === this.selectedKey)
+      ?? rows.find(row => row.kind === "set_member" && row.path === this.selectedKey)
+      ?? rows.find(row => row.kind === "set_member" || (row.kind === "hierarchy" && Boolean(row.row.room)))
+      ?? rows[0];
   }
 
   /** A search consumes literal shortcut letters before the modal key mapping. */
@@ -90,7 +226,9 @@ export class RoomNavigator {
     else if (char >= " " && char !== "\u007f") this.query += char;
     else return false;
     this.collapsedRooms.clear();
-    this.selectedPath = this.rows().find(row => row.room)?.path ?? "";
+    const rows = this.viewRows();
+    const firstRoom = rows.find(row => row.kind === "set_member" || (row.kind === "hierarchy" && Boolean(row.row.room)));
+    this.selectedKey = firstRoom?.key ?? rows[0]?.key ?? "";
     return true;
   }
 
@@ -104,7 +242,9 @@ export class RoomNavigator {
     if (key === "tab") {
       if (this.view === "rooms") {
         const selected = this.selection();
-        if (selected) this.tree = treeForSelection(this.tree, selected.path, this.rooms, this.current);
+        const targetPath = selected?.kind === "hierarchy" ? selected.row.path
+          : selected?.kind === "set_member" ? selected.path : undefined;
+        if (targetPath) this.tree = treeForSelection(this.tree, targetPath, this.rooms, this.current);
       }
       this.view = this.view === "rooms" ? "folders" : "rooms";
       return { kind: "none" };
@@ -117,27 +257,57 @@ export class RoomNavigator {
     if (key === "search") { this.searching = true; return { kind: "none" }; }
     if (key === "sort") this.sort = SORTS[(SORTS.indexOf(this.sort) + 1) % SORTS.length];
     if (key === "all") this.allOpen = !this.allOpen;
-    const rows = this.rows();
+    const rows = this.viewRows();
     const selected = this.selection(rows);
     if (key === "up" || key === "down" || key === "page_up" || key === "page_down") {
       const delta = key === "up" ? -1 : key === "down" ? 1 : key === "page_up" ? -10 : 10;
-      const index = rows.findIndex(row => row.path === selected?.path);
-      this.selectedPath = rows[Math.max(0, Math.min(rows.length - 1, index + delta))]?.path ?? "";
+      const index = rows.findIndex(row => row.key === selected?.key);
+      this.selectedKey = rows[Math.max(0, Math.min(rows.length - 1, index + delta))]?.key ?? "";
+      return { kind: "none" };
     }
-    if (selected && (key === "left" || key === "parent")) {
-      if (key === "left" && selected.children.length && selected.expanded) {
-        this.expandedRooms.delete(selected.path); this.collapsedRooms.add(selected.path);
-      } else this.selectedPath = selected.parent ?? selected.path;
+    if (!selected) return { kind: "none" };
+
+    if (selected.kind === "set") {
+      if (key === "left" && selected.expanded) {
+        this.collapsedSets.add(selected.name);
+      } else if (key === "right") {
+        if (!selected.expanded) this.collapsedSets.delete(selected.name);
+        else if (selected.children[0]) this.selectedKey = selected.children[0];
+      } else if (key === "enter") {
+        if (selected.expanded) this.collapsedSets.add(selected.name);
+        else this.collapsedSets.delete(selected.name);
+      }
+      return { kind: "none" };
     }
-    if (selected && (key === "right" || (key === "enter" && !selected.room))) {
-      if (selected.children.length && !selected.expanded) {
-        this.expandedRooms.add(selected.path); this.collapsedRooms.delete(selected.path);
-      } else if (key === "right") this.selectedPath = selected.children[0] ?? selected.path;
-      else { this.expandedRooms.delete(selected.path); this.collapsedRooms.add(selected.path); }
+
+    if (selected.kind === "set_member") {
+      if (key === "left" || key === "parent") {
+        this.selectedKey = selected.parentKey;
+        return { kind: "none" };
+      }
+      if (key === "enter") {
+        return selected.room.open === false
+          ? { kind: "go", path: selected.room.open_path ?? selected.room.path }
+          : { kind: "room", id: selected.room.id };
+      }
+      return { kind: "none" };
     }
-    if (key === "enter" && selected?.room) {
-      return selected.room.open === false ? { kind: "go", path: selected.room.open_path ?? selected.room.path }
-        : { kind: "room", id: selected.room.id };
+
+    const row = selected.row;
+    if (key === "left" || key === "parent") {
+      if (key === "left" && row.children.length && row.expanded) {
+        this.expandedRooms.delete(row.path); this.collapsedRooms.add(row.path);
+      } else this.selectedKey = row.parent ?? row.path;
+    }
+    if (key === "right" || (key === "enter" && !row.room)) {
+      if (row.children.length && !row.expanded) {
+        this.expandedRooms.add(row.path); this.collapsedRooms.delete(row.path);
+      } else if (key === "right") this.selectedKey = row.children[0] ?? row.path;
+      else { this.expandedRooms.delete(row.path); this.collapsedRooms.add(row.path); }
+    }
+    if (key === "enter" && row.room) {
+      return row.room.open === false ? { kind: "go", path: row.room.open_path ?? row.room.path }
+        : { kind: "room", id: row.room.id };
     }
     return { kind: "none" };
   }
@@ -145,43 +315,84 @@ export class RoomNavigator {
   render(maxLines: number, resolvedRoom: string, color: boolean): string[] {
     const safe = sanitizeChatText;
     const accent = (text: string) => paintStyle(color, themeStyle("accent"), text);
+    const warn = (text: string) => paintStyle(color, themeStyle("warn"), text);
+    const muted = (text: string) => paintStyle(color, themeStyle("muted"), text);
+
     if (this.view === "folders") {
       const lines = this.tree.render(Math.max(1, maxLines - 1), resolvedRoom, color);
       return [`Folders · Tab rooms · Backspace up · ${safe(this.tree.root)}`, ...lines].slice(0, maxLines);
     }
+
     const list = this.list();
-    const rows = this.rows(list);
+    const rows = this.viewRows(list);
     const selected = this.selection(rows);
-    const notice = this.serverNotice ? paintStyle(color, themeStyle("muted"), safe(this.serverNotice)) : null;
+    const notice = this.serverNotice ? muted(safe(this.serverNotice)) : null;
     const capacity = Math.max(1, maxLines - 3 - (notice ? 1 : 0));
-    const index = Math.max(0, rows.findIndex(row => row.path === selected?.path));
+    const index = Math.max(0, rows.findIndex(row => row.key === selected?.key));
     const start = Math.max(0, index - capacity + 1);
-    const lines = rows.slice(start, start + capacity).map(row => {
+    const home = os.homedir();
+    const displayPath = (p: string) => p === home ? "~" : p.startsWith(home + path.sep) ? path.join("~", path.relative(home, p)) : p;
+
+    const formatRoomDetails = (room: NavigatorRoom, roomPath: string): string => {
+      const headless = room.headless ? ` · ${room.headless} headless${room.blocked ? warn(` · ${room.blocked} blocked`) : ""}` : "";
+      const blockers = room.open_blockers ? warn(` · ${room.open_blockers} blocker${room.open_blockers === 1 ? "" : "s"}`) : "";
+      const state = room.move ?? room.lifecycle;
+      const lifecycle = state ? warn(` · ${state}`) : "";
+      const counts = room.open === false
+        ? ` · not open${headless}${fs.existsSync(room.open_path ?? room.path) ? "" : " (unavailable)"}`
+        : `${roomPath === this.current ? " *" : ""} · ${room.agents} agents · ${room.consoles} consoles${headless}${room.unread ? ` · ${room.unread} for you` : ""}${fs.existsSync(room.path) ? "" : " (unavailable)"}${room.last_activity_at ? ` · ${formatRelativeTime(room.last_activity_at)}` : " · no events"}`;
+      return `${lifecycle}${blockers}${counts}`;
+    };
+
+    const lines = rows.slice(start, start + capacity).map(entry => {
+      const cursor = entry.key === selected?.key ? accent("›") : " ";
+      if (entry.kind === "set") {
+        const caret = entry.expanded ? "▾" : "▸";
+        const heading = accent(`set ${safe(entry.name)}`);
+        const roomCount = `${entry.memberCount} ${entry.memberCount === 1 ? "room" : "rooms"}`;
+        const blocked = entry.blocked ? warn(` · ${entry.blocked} blocked`) : "";
+        const blockers = entry.open_blockers ? warn(` · ${entry.open_blockers} blocker${entry.open_blockers === 1 ? "" : "s"}`) : "";
+        const rollup = !entry.expanded
+          ? ` · ${entry.agents} agents · ${entry.consoles} consoles${entry.headless ? ` · ${entry.headless} headless` : ""}${entry.unread ? ` · ${entry.unread} for you` : ""}${blocked}${blockers}`
+          : `${blocked}${blockers}`;
+        return `${cursor} ${caret} ${heading} · ${roomCount}${rollup}`;
+      }
+      if (entry.kind === "set_member") {
+        const room = entry.room;
+        const short = safe(room.name);
+        const pathHint = muted(` ${safe(displayPath(entry.path))}`);
+        return `${cursor}   · ${accent(short)}${formatRoomDetails(room, entry.path)}${pathHint}`;
+      }
+      const row = entry.row;
       const room = row.room;
-      const home = os.homedir();
-      const rootLabel = row.path === home ? "~" : row.path.startsWith(home + path.sep) ? path.join("~", path.relative(home, row.path)) : row.path;
+      const rootLabel = displayPath(row.path);
       const directory = row.parent ? path.relative(row.parent, row.path) : rootLabel;
       const name = safe(directory) + (room && room.name !== path.basename(row.path) ? ` #${safe(room.name)}` : "");
       const hidden = row.hiddenRoom ? row.hiddenRoom.active ? " (room outside filter)" : " (inactive room)" : "";
-      const label = room ? accent(name) : paintStyle(color, themeStyle("muted"), name + hidden);
-      const warn = (text: string) => paintStyle(color, themeStyle("warn"), text);
-      const headless = room?.headless ? ` · ${room.headless} headless${room.blocked ? warn(` · ${room.blocked} blocked`) : ""}` : "";
-      const blockers = room?.open_blockers ? warn(` · ${room.open_blockers} blocker${room.open_blockers === 1 ? "" : "s"}`) : "";
-      const state = room?.move ?? room?.lifecycle;
-      const lifecycle = state ? warn(` · ${state}`) : "";
-      const counts = !room ? ""
-        : room.open === false ? ` · not open${headless}${fs.existsSync(room.open_path ?? room.path) ? "" : " (unavailable)"}`
-        : `${row.path === this.current ? " *" : ""} · ${room.agents} agents · ${room.consoles} consoles${headless}${room.unread ? ` · ${room.unread} for you` : ""}${fs.existsSync(room.path) ? "" : " (unavailable)"}${room.last_activity_at ? ` · ${formatRelativeTime(room.last_activity_at)}` : " · no events"}`;
+      const label = room ? accent(name) : muted(name + hidden);
+      const details = room ? formatRoomDetails(room, row.path) : "";
       const blockedBelow = row.blocked - (room?.blocked ?? 0);
       const rollup = !row.expanded && row.children.length
         ? ` · +${row.agents - (room?.agents ?? 0)} agents · ${row.consoles - (room?.consoles ?? 0)} consoles${row.unread - (room?.unread ?? 0) ? ` · ${row.unread - (room?.unread ?? 0)} for you` : ""}${blockedBelow ? warn(` · ${blockedBelow} blocked`) : ""} below` : "";
-      return `${row.path === selected?.path ? accent("›") : " "} ${"  ".repeat(row.depth)}${row.children.length ? row.expanded ? "▾" : "▸" : "·"} ${label}${lifecycle}${blockers}${counts}${rollup}`;
+      return `${cursor} ${"  ".repeat(row.depth)}${row.children.length ? row.expanded ? "▾" : "▸" : "·"} ${label}${details}${rollup}`;
     });
+
     if (!lines.length) lines.push("No matching rooms.");
-    return [`Rooms · ${this.allOpen ? "All open" : "Active"} · sort: ${this.sort} · ${list.length} rooms`,
+    const setsNote = this.setEntries.length > 0
+      ? ` · ${this.setEntries.length} ${this.setEntries.length === 1 ? "set" : "sets"}`
+      : "";
+    return [`Rooms${setsNote} · ${this.allOpen ? "All open" : "Active"} · sort: ${this.sort} · ${list.length} rooms`,
       `${this.searching ? "Filter ›" : "Filter:"} ${safe(this.query) || "—"}`,
       ...lines, ...(notice ? [notice] : []), this.notice ?? "↑↓ select · ←→ branches · Enter open · / filter · s sort · a active/all · Tab folders · Esc close"].slice(0, maxLines);
   }
+}
+
+function setHeaderKey(name: string): string {
+  return `set:${name}`;
+}
+
+function setMemberKey(name: string, memberPath: string): string {
+  return `set:${name}:${memberPath}`;
 }
 
 function treeForSelection(tree: RoomTree, selected: string, rooms: NavigatorRoom[], current: string): RoomTree {

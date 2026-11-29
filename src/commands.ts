@@ -311,6 +311,17 @@ export class TalkingStickCommands {
   openMoveDestination(...args: Parameters<TalkingStickService["openMoveDestination"]>) { return this.service.openMoveDestination(...args); }
   finishRoomMove(...args: Parameters<TalkingStickService["finishRoomMove"]>) { return this.service.finishRoomMove(...args); }
 
+  listRoomSets() { return this.service.listRoomSets(); }
+  getRoomSet(name: string) { return this.service.getRoomSet(name); }
+  saveRoomSet(input: Parameters<TalkingStickService["saveRoomSet"]>[0]) { return this.service.saveRoomSet(input); }
+  removeRoomSet(name: string) { return this.service.removeRoomSet(name); }
+  checkRoomSetMoveCollision(sourcePath: string, destinationPath: string) {
+    return this.service.checkRoomSetMoveCollision(sourcePath, destinationPath);
+  }
+  syncRoomSetMemberRoom(canonicalPath: string, roomId: string) {
+    return this.service.syncRoomSetMemberRoom(canonicalPath, roomId);
+  }
+
   getRoomDown(roomId: string) { return this.service.getRoomDown(roomId); }
   startRoomDown(input: Parameters<TalkingStickService["startRoomDown"]>[0]) { return this.service.startRoomDown(input); }
   parkRoomDown(input: Parameters<TalkingStickService["parkRoomDown"]>[0]) { return this.service.parkRoomDown(input); }
