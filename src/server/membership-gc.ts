@@ -161,28 +161,29 @@ export interface ManagedProcessProbe {
   process_started_at: string;
 }
 
-interface ManagedScanCursors {
-  membershipRowId: number;
-  guardRowId: number;
+const MEMBERSHIP_CURSOR_NAME = "managed_memberships";
+const GUARD_CURSOR_NAME = "managed_guards";
+
+function readGcCursor(db: SqliteDatabase, name: string): number {
+  return db.prepare<[string], { cursor_rowid: number }>(
+    "SELECT cursor_rowid FROM gc_cursors WHERE name = ?"
+  ).get(name)?.cursor_rowid ?? 0;
 }
 
-const managedScanCursors = new WeakMap<SqliteDatabase, ManagedScanCursors>();
-
-function cursorsFor(db: SqliteDatabase): ManagedScanCursors {
-  let cursors = managedScanCursors.get(db);
-  if (!cursors) {
-    cursors = { membershipRowId: 0, guardRowId: 0 };
-    managedScanCursors.set(db, cursors);
+function writeGcCursor(db: SqliteDatabase, name: string, cursorRowId: number): void {
+  if (cursorRowId <= 0) {
+    db.prepare("DELETE FROM gc_cursors WHERE name = ?").run(name);
+  } else {
+    db.prepare("INSERT OR REPLACE INTO gc_cursors (name, cursor_rowid) VALUES (?, ?)").run(name, cursorRowId);
   }
-  return cursors;
 }
 
 /**
  * Removes departed/missing-room managed memberships and released/missing-room
- * guards once their exact recorded process reads gone. Advances a per-connection
- * rowid cursor across bounded batches so live rows cannot starve later dead
- * orphans. Liveness probes run before taking the write transaction, and each
- * row is re-checked before delete.
+ * guards once their exact recorded process reads gone. Persists bounded scan
+ * rowid cursors in `gc_cursors` so separate CLI invocations advance across
+ * non-deletable live rows without starvation. Liveness probes run before taking
+ * the write transaction, and each row is re-checked before delete.
  */
 export function pruneOrphanedManagedRecords(
   db: SqliteDatabase,
@@ -190,7 +191,7 @@ export function pruneOrphanedManagedRecords(
   writeTransaction: <T>(fn: () => T) => T,
   limit = 50
 ): { memberships: number; guards: number } {
-  const cursors = cursorsFor(db);
+  const membershipCursor = readGcCursor(db, MEMBERSHIP_CURSOR_NAME);
   const membershipRows = db.prepare<[number, number], {
     rowid: number; host_id: string; address: string; token_hash: string; room_id: string; agent_id: string;
     pid: number; process_started_at: string;
@@ -199,11 +200,12 @@ export function pruneOrphanedManagedRecords(
     LEFT JOIN path_rooms r ON r.room_id = m.room_id
     WHERE m.rowid > ? AND (m.departure IS NOT NULL OR r.room_id IS NULL)
     ORDER BY m.rowid ASC
-    LIMIT ?`).all(cursors.membershipRowId, limit);
-  cursors.membershipRowId = membershipRows.length === limit ? membershipRows[membershipRows.length - 1]!.rowid : 0;
+    LIMIT ?`).all(membershipCursor, limit);
+  const nextMembershipCursor = membershipRows.length === limit ? membershipRows[membershipRows.length - 1]!.rowid : 0;
   const deadMemberships = membershipRows.filter((row) =>
     isProcessGone({ host_id: row.host_id, pid: row.pid, process_started_at: row.process_started_at }));
 
+  const guardCursor = readGcCursor(db, GUARD_CURSOR_NAME);
   const guardRows = db.prepare<[number, number], {
     rowid: number; host_id: string; pid: number; process_started_at: string; room_id: string; agent_id: string; lease_id: string;
   }>(`SELECT g.rowid, g.host_id, g.pid, g.process_started_at, g.room_id, g.agent_id, g.lease_id
@@ -211,12 +213,13 @@ export function pruneOrphanedManagedRecords(
     LEFT JOIN path_rooms r ON r.room_id = g.room_id
     WHERE g.rowid > ? AND (r.room_id IS NULL OR r.owner IS NOT g.agent_id OR r.lease_id IS NOT g.lease_id)
     ORDER BY g.rowid ASC
-    LIMIT ?`).all(cursors.guardRowId, limit);
-  cursors.guardRowId = guardRows.length === limit ? guardRows[guardRows.length - 1]!.rowid : 0;
+    LIMIT ?`).all(guardCursor, limit);
+  const nextGuardCursor = guardRows.length === limit ? guardRows[guardRows.length - 1]!.rowid : 0;
   const deadGuards = guardRows.filter((row) =>
     isProcessGone({ host_id: row.host_id, pid: row.pid, process_started_at: row.process_started_at }));
 
-  if (!deadMemberships.length && !deadGuards.length) return { memberships: 0, guards: 0 };
+  const cursorChanged = nextMembershipCursor !== membershipCursor || nextGuardCursor !== guardCursor;
+  if (!deadMemberships.length && !deadGuards.length && !cursorChanged) return { memberships: 0, guards: 0 };
 
   return writeTransaction(() => {
     let memberships = 0;
@@ -245,6 +248,9 @@ export function pruneOrphanedManagedRecords(
         row.host_id, row.pid, row.process_started_at, row.room_id, row.agent_id, row.lease_id
       ).changes;
     }
+
+    if (nextMembershipCursor !== membershipCursor) writeGcCursor(db, MEMBERSHIP_CURSOR_NAME, nextMembershipCursor);
+    if (nextGuardCursor !== guardCursor) writeGcCursor(db, GUARD_CURSOR_NAME, nextGuardCursor);
     return { memberships, guards };
   });
 }

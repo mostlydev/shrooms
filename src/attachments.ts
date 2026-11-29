@@ -1,8 +1,9 @@
-import crypto from "node:crypto";
+import crypto, { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-write.js";
 import { ProtocolError } from "./errors.js";
+import { createSystemProcessInspector, getCurrentProcessStartedAt } from "./process-utils.js";
 
 // Images attached to room messages. Every attachment is a copy in the data
 // directory named by its content hash, so a pasted temp file or a moved
@@ -63,6 +64,92 @@ function isStoredObject(file: string, dir: string, expected: { mime: string; byt
   }
 }
 
+const ATTACHMENT_LOCK_TIMEOUT_MS = 5_000;
+let cachedProcessStartedAt: string | undefined;
+
+function currentProcessStartedAt(): string {
+  cachedProcessStartedAt ??= getCurrentProcessStartedAt();
+  return cachedProcessStartedAt;
+}
+
+function tryReapAttachmentLock(lockPath: string): void {
+  const reaper = `${lockPath}.reap`;
+  let reaping = false;
+  try {
+    fs.mkdirSync(reaper);
+    reaping = true;
+    const ownerPath = path.join(lockPath, "owner.json");
+    let raw: string;
+    try {
+      raw = fs.readFileSync(ownerPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        // Reap an orphaned empty lock directory only after the full lock timeout,
+        // so a live caller between mkdirSync and writeFileAtomic is never disrupted.
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > ATTACHMENT_LOCK_TIMEOUT_MS) {
+          fs.rmSync(lockPath, { recursive: true, force: true });
+        }
+      }
+      return;
+    }
+    const previous = JSON.parse(raw) as { pid?: unknown; started_at?: unknown };
+    if (Number.isInteger(previous.pid) && typeof previous.started_at === "string") {
+      const live = createSystemProcessInspector().inspect(previous.pid as number);
+      if (live === null || (live?.startTime && live.startTime.trim() !== previous.started_at.trim())) {
+        fs.rmSync(lockPath, { recursive: true, force: true });
+      }
+    }
+  } catch {
+    // Uncertain owner evidence: never break an active lock.
+  } finally {
+    if (reaping) fs.rmSync(reaper, { recursive: true, force: true });
+  }
+}
+
+function acquireAttachmentLock(dir: string, blocking: boolean): (() => void) | null {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(dir, ".lock");
+  const ownerPath = path.join(lockPath, "owner.json");
+  const owner = { pid: process.pid, started_at: currentProcessStartedAt(), token: randomUUID() };
+  const deadline = Date.now() + ATTACHMENT_LOCK_TIMEOUT_MS;
+  const sleeper = blocking ? new Int32Array(new SharedArrayBuffer(4)) : null;
+  let reapedOnce = false;
+
+  while (true) {
+    try {
+      fs.mkdirSync(lockPath);
+      try {
+        writeFileAtomic(ownerPath, JSON.stringify(owner));
+      } catch (error) {
+        fs.rmSync(lockPath, { recursive: true, force: true });
+        throw error;
+      }
+      return () => {
+        try {
+          if (JSON.parse(fs.readFileSync(ownerPath, "utf8")).token === owner.token) {
+            fs.rmSync(lockPath, { recursive: true, force: true });
+          }
+        } catch {
+          /* Lock was already removed or replaced. */
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    tryReapAttachmentLock(lockPath);
+    if (!blocking) {
+      if (reapedOnce || fs.existsSync(lockPath)) return null;
+      reapedOnce = true;
+      continue;
+    }
+    if (!fs.existsSync(lockPath)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for attachment store lock at ${lockPath}.`);
+    }
+    Atomics.wait(sleeper!, 0, 0, 10);
+  }
+}
+
 /** Stores image bytes once per content hash and describes the stored copy. */
 export function storeAttachment(data: Uint8Array, options: { dataDir: string; name?: string }): MessageAttachment {
   const mime = sniffImageMime(data);
@@ -73,14 +160,18 @@ export function storeAttachment(data: Uint8Array, options: { dataDir: string; na
   const sha256 = crypto.createHash("sha256").update(data).digest("hex");
   const dir = attachmentsDir(options.dataDir);
   const file = path.join(dir, `${sha256}.${EXTENSIONS[mime]}`);
-  // Reuse a stored copy only while it is intact; renaming over a damaged
-  // object (or a link planted at its name) replaces it, not its target.
-  if (!isStoredObject(file, dir, { mime, bytes: data.byteLength, sha256 })) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileAtomic(file, Buffer.from(data));
-  } else {
-    // Refresh mtime so a re-attached draft image is not mistaken for an abandoned orphan.
-    try { const now = new Date(); fs.utimesSync(file, now, now); } catch { /* best effort */ }
+  const release = acquireAttachmentLock(dir, true)!;
+  try {
+    // Reuse a stored copy only while it is intact; renaming over a damaged
+    // object (or a link planted at its name) replaces it, not its target.
+    if (!isStoredObject(file, dir, { mime, bytes: data.byteLength, sha256 })) {
+      writeFileAtomic(file, Buffer.from(data));
+    } else {
+      // Refresh mtime so a re-attached draft image is not mistaken for an abandoned orphan.
+      try { const now = new Date(); fs.utimesSync(file, now, now); } catch { /* best effort */ }
+    }
+  } finally {
+    release();
   }
   return { path: file, mime, bytes: data.byteLength, sha256, ...(options.name ? { name: options.name } : {}) };
 }
@@ -232,23 +323,30 @@ export function unlinkAgedUnreferencedAttachments(
   options: { nowMs?: number; minAgeMs?: number; limit?: number } = {}
 ): string[] {
   const dir = attachmentsDir(dataDir);
+  if (!fs.existsSync(dir)) return [];
+  const release = acquireAttachmentLock(dir, false);
+  if (!release) return [];
   const nowMs = options.nowMs ?? Date.now();
   const minAgeMs = options.minAgeMs ?? DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS;
   const limit = options.limit ?? 50;
   const removed: string[] = [];
-  for (const name of candidates) {
-    if (removed.length >= limit) break;
-    if (!STORED_ATTACHMENT_FILE.test(name) || referencedNames.has(name)) continue;
-    const full = path.join(dir, name);
-    try {
-      const stat = fs.lstatSync(full);
-      if (!stat.isFile()) continue;
-      if (nowMs - stat.mtimeMs < minAgeMs) continue;
-      fs.unlinkSync(full);
-      removed.push(name);
-    } catch {
-      // Best effort: concurrent removal or unreadable entry.
+  try {
+    for (const name of candidates) {
+      if (removed.length >= limit) break;
+      if (!STORED_ATTACHMENT_FILE.test(name) || referencedNames.has(name)) continue;
+      const full = path.join(dir, name);
+      try {
+        const stat = fs.lstatSync(full);
+        if (!stat.isFile()) continue;
+        if (nowMs - stat.mtimeMs < minAgeMs) continue;
+        fs.unlinkSync(full);
+        removed.push(name);
+      } catch {
+        // Best effort: concurrent removal or unreadable entry.
+      }
     }
+  } finally {
+    release();
   }
   return removed;
 }

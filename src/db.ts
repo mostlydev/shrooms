@@ -958,6 +958,13 @@ const migrations: Migration[] = [
       agent_id TEXT NOT NULL,
       PRIMARY KEY (snapshot_id, agent_id)
     );`
+  }, {
+    id: 54,
+    name: "gc_cursors",
+    up: `CREATE TABLE gc_cursors (
+      name TEXT PRIMARY KEY,
+      cursor_rowid INTEGER NOT NULL
+    );`
   }
 ];
 

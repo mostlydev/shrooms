@@ -1,11 +1,13 @@
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS,
   attachmentsDir,
-  storeAttachment
+  storeAttachment,
+  unlinkAgedUnreferencedAttachments
 } from "../src/attachments.js";
 import { TalkingStickService } from "../src/service.js";
 import { Server } from "../src/server/daemon.js";
@@ -16,6 +18,7 @@ import {
   recordManagedMembership
 } from "../src/server/membership-gc.js";
 import { enableRoomHandoff } from "../src/room-handoff.js";
+import { createSystemProcessInspector } from "../src/process-utils.js";
 import type { SqliteDatabase } from "../src/sqlite.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 
@@ -467,13 +470,34 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     insertMembership.run(HOST, "/tmp/s.sock#dead@1", "tok-dead", "harness:s-dead", 99901, "Mon Mar  1 12:00:00 2026", room_id, "claude:dead", at);
     insertGuard.run(HOST, "/tmp/s.sock#dead@1", "tok-dead", room_id, "claude:dead", "old-lease-dead", 99902, "Mon Mar  1 12:00:00 2026");
 
-    // Pass 1 scans rows 1..50 (all live); pass 2 advances past them and deletes row 53.
-    service.listRooms();
-    service.listRooms();
-    expect(service.db.prepare("SELECT agent_id FROM managed_room_memberships WHERE agent_id = 'claude:dead'").get()).toBeUndefined();
-    expect(service.db.prepare("SELECT agent_id FROM managed_room_guards WHERE agent_id = 'claude:dead'").get()).toBeUndefined();
-    expect(service.db.prepare("SELECT COUNT(*) AS count FROM managed_room_memberships").get()).toEqual({ count: 52 });
-    expect(service.db.prepare("SELECT COUNT(*) AS count FROM managed_room_guards").get()).toEqual({ count: 52 });
+    // Pass 1..2 across separate TalkingStickService connections (CLI invocations) must
+    // persist scan progress in gc_cursors and reach row 53 without starving.
+    service.close();
+    services.pop();
+    const runCliPass = () => {
+      const cli = new TalkingStickService({
+        dataDir: path.join(dir, "data"),
+        processLivenessChecker: (target) => deadPids.has(target.pid ?? target.harness_pid ?? 0) ? "gone" : "alive"
+      });
+      try {
+        cli.listRooms();
+      } finally {
+        cli.close();
+      }
+    };
+    runCliPass();
+    runCliPass();
+
+    const verify = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      processLivenessChecker: (target) => deadPids.has(target.pid ?? target.harness_pid ?? 0) ? "gone" : "alive"
+    });
+    services.push(verify);
+    expect(verify.db.prepare("SELECT agent_id FROM managed_room_memberships WHERE agent_id = 'claude:dead'").get()).toBeUndefined();
+    expect(verify.db.prepare("SELECT agent_id FROM managed_room_guards WHERE agent_id = 'claude:dead'").get()).toBeUndefined();
+    expect(verify.db.prepare("SELECT COUNT(*) AS count FROM managed_room_memberships").get()).toEqual({ count: 52 });
+    expect(verify.db.prepare("SELECT COUNT(*) AS count FROM managed_room_guards").get()).toEqual({ count: 52 });
+    expect(verify.db.prepare("SELECT * FROM gc_cursors").all()).toEqual([]);
 
     // Server daemon drains > 50 pre-existing orphan worker rows across startup + ticks.
     const store = new ServerStore(serverDatabasePath(path.join(dir, "server")));
@@ -489,6 +513,102 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     expect(countMatching(store.db, "crashes", "worker_id", "gone-worker")).toBe(20);
     await daemon.tick();
     expect(countMatching(store.db, "crashes", "worker_id", "gone-worker")).toBe(0);
+  });
+
+  test("attachments: lock serializes storeAttachment with aged-file unlinking across processes and recovers stale locks", async () => {
+    const dir = makeTempDir("tt-gc-att-lock-");
+    const dataDir = path.join(dir, "data");
+    const ws = path.join(dir, "room");
+    fs.mkdirSync(ws);
+
+    const nowMs = Date.parse("2026-03-01T12:00:00Z");
+    const aged = storeAttachment(PNG_OTHER, { dataDir, name: "aged.png" });
+    const oldTime = new Date(nowMs - DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS - 60_000);
+    fs.utimesSync(aged.path, oldTime, oldTime);
+
+    const attDir = attachmentsDir(dataDir);
+    const lockPath = path.join(attDir, ".lock");
+
+    // 1. Sweeper holds .lock before lstatSync and keeps holding it through unlinkSync.
+    let lockHeldAtStat = false;
+    let lockHeldAtUnlink = false;
+    const origLstat = fs.lstatSync;
+    const origUnlink = fs.unlinkSync;
+    const lstatSpy = vi.spyOn(fs, "lstatSync").mockImplementation((...args) => {
+      if (String(args[0]) === aged.path) lockHeldAtStat = fs.existsSync(path.join(lockPath, "owner.json"));
+      return origLstat(...(args as Parameters<typeof fs.lstatSync>));
+    });
+    const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((...args) => {
+      if (String(args[0]) === aged.path) lockHeldAtUnlink = fs.existsSync(path.join(lockPath, "owner.json"));
+      return origUnlink(...(args as Parameters<typeof fs.unlinkSync>));
+    });
+    try {
+      expect(unlinkAgedUnreferencedAttachments(dataDir, [path.basename(aged.path)], new Set(), { nowMs }))
+        .toEqual([path.basename(aged.path)]);
+    } finally {
+      lstatSpy.mockRestore();
+      unlinkSpy.mockRestore();
+    }
+    expect(lockHeldAtStat).toBe(true);
+    expect(lockHeldAtUnlink).toBe(true);
+    expect(fs.existsSync(lockPath)).toBe(false);
+
+    // 2. Sweeper skips when a live process holds .lock (e.g. storeAttachment mid-stage);
+    //    and storeAttachment waits for a live sweeper holding .lock to unlink and release,
+    //    then re-stages a fresh intact copy that sends cleanly.
+    const aged2 = storeAttachment(PNG_OTHER, { dataDir, name: "aged2.png" });
+    fs.utimesSync(aged2.path, oldTime, oldTime);
+    const holder = spawn(process.execPath, ["-e", `
+      const fs = require("node:fs");
+      const lock = process.argv[1];
+      const target = process.argv[2];
+      process.stdin.resume();
+      process.stdin.once("data", () => {
+        setTimeout(() => {
+          try { fs.unlinkSync(target); } catch {}
+          fs.rmSync(lock, { recursive: true, force: true });
+          process.exit(0);
+        }, 200);
+      });
+    `, lockPath, aged2.path], { stdio: ["pipe", "ignore", "ignore"] });
+    const holderClosed = new Promise<void>((resolve) => holder.once("close", () => resolve()));
+    try {
+      const holderStarted = createSystemProcessInspector().inspect(holder.pid!)?.startTime ?? new Date().toISOString();
+      fs.mkdirSync(lockPath);
+      fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
+        pid: holder.pid,
+        started_at: holderStarted,
+        token: "child"
+      }));
+      // Concurrent sweeper sees live lock and skips without unlinking.
+      expect(unlinkAgedUnreferencedAttachments(dataDir, [path.basename(aged2.path)], new Set(), { nowMs })).toEqual([]);
+      // Signal child to unlink aged2.path and release .lock after 200ms, then call storeAttachment
+      // while the lock is still held; it blocks until release and writes a fresh intact copy.
+      holder.stdin!.write("go\n");
+      const restaged = storeAttachment(PNG_OTHER, { dataDir, name: "restaged.png" });
+      expect(fs.existsSync(restaged.path)).toBe(true);
+      expect(fs.statSync(restaged.path).mtimeMs).toBeGreaterThan(oldTime.getTime());
+      const service = new TalkingStickService({ dataDir, processLivenessChecker: () => "alive" });
+      services.push(service);
+      const { room_id } = service.joinPath({ context_path: ws, agent_id: "claude:a" });
+      expect(() => service.sendMessage({ room_id, agent_id: "claude:a", body: "sent", attachments: [restaged] })).not.toThrow();
+    } finally {
+      holder.stdin?.end();
+      if (holder.exitCode === null) holder.kill();
+      await holderClosed;
+    }
+
+    // 3. A stale .lock owned by an exited process is reaped cleanly by both GC and storeAttachment.
+    const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    fs.mkdirSync(lockPath, { recursive: true });
+    fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
+      pid: dead.pid,
+      started_at: "Mon Jan  1 00:00:00 2020",
+      token: "stale"
+    }));
+    const freshAfterStale = storeAttachment(PNG_1X1, { dataDir, name: "after-stale.png" });
+    expect(fs.existsSync(freshAfterStale.path)).toBe(true);
+    expect(fs.existsSync(lockPath)).toBe(false);
   });
 
   test("orphan cleanup defers cleanly when invoked inside an active SQLite transaction", () => {
