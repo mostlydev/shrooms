@@ -1,14 +1,16 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS,
+  attachmentLockPath,
   attachmentsDir,
   storeAttachment,
   unlinkAgedUnreferencedAttachments
 } from "../src/attachments.js";
+import { isSqliteBusy } from "../src/errors.js";
 import { TalkingStickService } from "../src/service.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
@@ -18,8 +20,7 @@ import {
   recordManagedMembership
 } from "../src/server/membership-gc.js";
 import { enableRoomHandoff } from "../src/room-handoff.js";
-import { createSystemProcessInspector } from "../src/process-utils.js";
-import type { SqliteDatabase } from "../src/sqlite.js";
+import { openSqlite, type SqliteDatabase } from "../src/sqlite.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 
 const HOST = "test-host";
@@ -515,7 +516,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     expect(countMatching(store.db, "crashes", "worker_id", "gone-worker")).toBe(0);
   });
 
-  test("attachments: lock serializes storeAttachment with aged-file unlinking across processes and recovers stale locks", async () => {
+  test("attachments: process-lifetime lock serializes storeAttachment with aged-file unlinking, survives SIGKILL, and never steals a paused live holder", async () => {
     const dir = makeTempDir("tt-gc-att-lock-");
     const dataDir = path.join(dir, "data");
     const ws = path.join(dir, "room");
@@ -526,20 +527,53 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     const oldTime = new Date(nowMs - DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS - 60_000);
     fs.utimesSync(aged.path, oldTime, oldTime);
 
-    const attDir = attachmentsDir(dataDir);
-    const lockPath = path.join(attDir, ".lock");
+    const lockPath = attachmentLockPath(dataDir);
+    const isAttachmentLockHeld = () => {
+      const probe = openSqlite(lockPath, { timeout: 0 });
+      try {
+        probe.exec("BEGIN IMMEDIATE");
+        probe.exec("ROLLBACK");
+        return false;
+      } catch (error) {
+        if (isSqliteBusy(error)) return true;
+        throw error;
+      } finally {
+        probe.close();
+      }
+    };
 
-    // 1. Sweeper holds .lock before lstatSync and keeps holding it through unlinkSync.
+    const spawnLockHolder = (script: string, args: string[]) => {
+      const child = spawn(process.execPath, ["-e", `
+        const openLock = (file) => {
+          try {
+            const BetterSqlite3 = require("better-sqlite3");
+            return new BetterSqlite3(file, { timeout: 5000 });
+          } catch {
+            const { DatabaseSync } = require("node:sqlite");
+            return new DatabaseSync(file, { timeout: 5000 });
+          }
+        };
+        ${script}
+      `, ...args], { stdio: ["pipe", "pipe", "inherit"] });
+      const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+      const ready = new Promise<void>((resolve, reject) => {
+        child.stdout!.once("data", () => resolve());
+        child.once("exit", (code) => reject(new Error(`lock holder exited before ready (code=${code})`)));
+      });
+      return { child, closed, ready };
+    };
+
+    // 1. Sweeper holds the OS lock before lstatSync and keeps holding it through unlinkSync.
     let lockHeldAtStat = false;
     let lockHeldAtUnlink = false;
     const origLstat = fs.lstatSync;
     const origUnlink = fs.unlinkSync;
     const lstatSpy = vi.spyOn(fs, "lstatSync").mockImplementation((...args) => {
-      if (String(args[0]) === aged.path) lockHeldAtStat = fs.existsSync(path.join(lockPath, "owner.json"));
+      if (String(args[0]) === aged.path) lockHeldAtStat = isAttachmentLockHeld();
       return origLstat(...(args as Parameters<typeof fs.lstatSync>));
     });
     const unlinkSpy = vi.spyOn(fs, "unlinkSync").mockImplementation((...args) => {
-      if (String(args[0]) === aged.path) lockHeldAtUnlink = fs.existsSync(path.join(lockPath, "owner.json"));
+      if (String(args[0]) === aged.path) lockHeldAtUnlink = isAttachmentLockHeld();
       return origUnlink(...(args as Parameters<typeof fs.unlinkSync>));
     });
     try {
@@ -551,40 +585,31 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     }
     expect(lockHeldAtStat).toBe(true);
     expect(lockHeldAtUnlink).toBe(true);
-    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(isAttachmentLockHeld()).toBe(false);
 
-    // 2. Sweeper skips when a live process holds .lock (e.g. storeAttachment mid-stage);
-    //    and storeAttachment waits for a live sweeper holding .lock to unlink and release,
-    //    then re-stages a fresh intact copy that sends cleanly.
+    // 2. Cross-process interleaving: sweeper skips while a live process holds the lock;
+    //    storeAttachment waits until the holder unlinks aged2 and releases, then writes a fresh copy.
     const aged2 = storeAttachment(PNG_OTHER, { dataDir, name: "aged2.png" });
     fs.utimesSync(aged2.path, oldTime, oldTime);
-    const holder = spawn(process.execPath, ["-e", `
+    const holder = spawnLockHolder(`
       const fs = require("node:fs");
-      const lock = process.argv[1];
-      const target = process.argv[2];
+      const db = openLock(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      process.stdout.write("ready\\n");
       process.stdin.resume();
       process.stdin.once("data", () => {
         setTimeout(() => {
-          try { fs.unlinkSync(target); } catch {}
-          fs.rmSync(lock, { recursive: true, force: true });
+          try { fs.unlinkSync(process.argv[2]); } catch {}
+          db.exec("ROLLBACK");
+          db.close();
           process.exit(0);
         }, 200);
       });
-    `, lockPath, aged2.path], { stdio: ["pipe", "ignore", "ignore"] });
-    const holderClosed = new Promise<void>((resolve) => holder.once("close", () => resolve()));
+    `, [lockPath, aged2.path]);
     try {
-      const holderStarted = createSystemProcessInspector().inspect(holder.pid!)?.startTime ?? new Date().toISOString();
-      fs.mkdirSync(lockPath);
-      fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
-        pid: holder.pid,
-        started_at: holderStarted,
-        token: "child"
-      }));
-      // Concurrent sweeper sees live lock and skips without unlinking.
+      await holder.ready;
       expect(unlinkAgedUnreferencedAttachments(dataDir, [path.basename(aged2.path)], new Set(), { nowMs })).toEqual([]);
-      // Signal child to unlink aged2.path and release .lock after 200ms, then call storeAttachment
-      // while the lock is still held; it blocks until release and writes a fresh intact copy.
-      holder.stdin!.write("go\n");
+      holder.child.stdin!.write("go\n");
       const restaged = storeAttachment(PNG_OTHER, { dataDir, name: "restaged.png" });
       expect(fs.existsSync(restaged.path)).toBe(true);
       expect(fs.statSync(restaged.path).mtimeMs).toBeGreaterThan(oldTime.getTime());
@@ -593,22 +618,68 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
       const { room_id } = service.joinPath({ context_path: ws, agent_id: "claude:a" });
       expect(() => service.sendMessage({ room_id, agent_id: "claude:a", body: "sent", attachments: [restaged] })).not.toThrow();
     } finally {
-      holder.stdin?.end();
-      if (holder.exitCode === null) holder.kill();
-      await holderClosed;
+      holder.child.stdin?.end();
+      if (holder.child.exitCode === null) holder.child.kill();
+      await holder.closed;
     }
 
-    // 3. A stale .lock owned by an exited process is reaped cleanly by both GC and storeAttachment.
-    const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
-    fs.mkdirSync(lockPath, { recursive: true });
-    fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
-      pid: dead.pid,
-      started_at: "Mon Jan  1 00:00:00 2020",
-      token: "stale"
-    }));
-    const freshAfterStale = storeAttachment(PNG_1X1, { dataDir, name: "after-stale.png" });
-    expect(fs.existsSync(freshAfterStale.path)).toBe(true);
-    expect(fs.existsSync(lockPath)).toBe(false);
+    // 3. SIGKILL while holding the lock releases it immediately via the OS kernel (no stale lock or reaper).
+    const crashed = spawnLockHolder(`
+      const db = openLock(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      process.stdout.write("ready\\n");
+      setTimeout(() => {}, 30000);
+    `, [lockPath]);
+    try {
+      await crashed.ready;
+      expect(isAttachmentLockHeld()).toBe(true);
+      crashed.child.kill("SIGKILL");
+      await crashed.closed;
+    } finally {
+      if (crashed.child.exitCode === null) crashed.child.kill("SIGKILL");
+      await crashed.closed;
+    }
+    expect(isAttachmentLockHeld()).toBe(false);
+    const afterCrash = storeAttachment(PNG_1X1, { dataDir, name: "after-crash.png" });
+    expect(fs.existsSync(afterCrash.path)).toBe(true);
+    fs.utimesSync(afterCrash.path, oldTime, oldTime);
+    expect(unlinkAgedUnreferencedAttachments(dataDir, [path.basename(afterCrash.path)], new Set(), { nowMs }))
+      .toEqual([path.basename(afterCrash.path)]);
+
+    // 4. A live holder paused longer than lockTimeoutMs is never stolen or overwritten;
+    //    waiters fail cleanly with SQLITE_BUSY until the holder releases.
+    const paused = spawnLockHolder(`
+      const db = openLock(process.argv[1]);
+      db.exec("BEGIN IMMEDIATE");
+      process.stdout.write("ready\\n");
+      process.stdin.resume();
+      process.stdin.once("data", () => {
+        db.exec("ROLLBACK");
+        db.close();
+        process.exit(0);
+      });
+    `, [lockPath]);
+    try {
+      await paused.ready;
+      let busyError: unknown;
+      try {
+        storeAttachment(PNG_1X1, { dataDir, name: "while-paused.png", lockTimeoutMs: 120 });
+      } catch (error) {
+        busyError = error;
+      }
+      expect(isSqliteBusy(busyError)).toBe(true);
+      // Paused holder still owns the lock exclusively after the waiter timed out.
+      expect(isAttachmentLockHeld()).toBe(true);
+      paused.child.stdin!.write("release\n");
+      await paused.closed;
+      expect(isAttachmentLockHeld()).toBe(false);
+      const afterRelease = storeAttachment(PNG_1X1, { dataDir, name: "after-release.png" });
+      expect(fs.existsSync(afterRelease.path)).toBe(true);
+    } finally {
+      paused.child.stdin?.end();
+      if (paused.child.exitCode === null) paused.child.kill();
+      await paused.closed;
+    }
   });
 
   test("orphan cleanup defers cleanly when invoked inside an active SQLite transaction", () => {
