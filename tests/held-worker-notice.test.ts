@@ -21,7 +21,7 @@ const OTHER_KEEPER = "codex:other";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
-function setup() {
+function setup(options: { now?: () => Date; keeperLiveness?: () => "alive" | "gone" | "unknown" } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-held-notice-"));
   cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const dataDir = path.join(dir, "data");
@@ -32,7 +32,8 @@ function setup() {
   const workspace = folder("room");
   const otherWorkspace = folder("other");
   const requests: NativeWakeRequest[] = [];
-  const service = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive",
+  const service = new TalkingStickService({ dataDir, hostId: HOST,
+    processLivenessChecker: () => options.keeperLiveness?.() ?? "alive", ...(options.now ? { now: options.now } : {}),
     nativeWakeTransport: { deliver: (request) => {
       if (request.transport === "codex_queue" && !request.on_queue?.()) return { outcome: "failed", error: "not_admitted" };
       requests.push(request);
@@ -247,6 +248,57 @@ describe("held-worker keeper notices", () => {
     f.store.setDesired("w1", "paused", "human:op", "t");
     f.store.hold("w1", "crash_loop", "t");
     expect(await f.make().noticeHolds()).toBe(0);
+  });
+
+  test("a notice whose keeper could not be verified is retried later with the same event, once", async () => {
+    let at = Date.parse("2026-11-29T09:00:00.000Z");
+    let liveness: "alive" | "unknown" = "alive";
+    const f = setup({ now: () => new Date(at), keeperLiveness: () => liveness });
+    f.keeper("alpha", KEEPER, f.roomId);
+    f.held("w1", "crash_loop");
+    f.generation("w1", 2);
+    const server = f.make();
+
+    liveness = "unknown";
+    expect(await server.noticeHolds()).toBe(1);
+    expect(f.requests).toHaveLength(0);
+    const [failed] = f.service.db.prepare<[], { event_seq: number; token: string; status: string; error: string }>(
+      "SELECT event_seq, token, status, error FROM keeper_deliveries").all();
+    expect(failed).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+
+    // Too soon: nothing is re-armed, whatever the keeper's state.
+    liveness = "alive";
+    at += 60_000;
+    expect(await server.noticeHolds()).toBe(0);
+    expect(f.requests).toHaveLength(0);
+
+    at += 5 * 60_000;
+    expect(await server.noticeHolds()).toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0].text).toContain("Next: tt server resume w1");
+    expect(f.requests[0].text).toContain(failed.token);
+    expect(f.events()).toHaveLength(1);
+    expect(f.notices()).toHaveLength(1);
+
+    at += 60 * 60_000;
+    expect(await server.noticeHolds()).toBe(0);
+    expect(f.requests).toHaveLength(1);
+  });
+
+  test("a refused or possibly delivered notice is never sent again", async () => {
+    let at = Date.parse("2026-11-29T09:00:00.000Z");
+    const f = setup({ now: () => new Date(at) });
+    f.keeper("alpha", KEEPER, f.roomId);
+    f.held("w1", "crash_loop");
+    const server = f.make();
+    expect(await server.noticeHolds()).toBe(1);
+    expect(f.requests).toHaveLength(1);
+    for (const [status, error] of [["failed", "not_admitted"], ["ambiguous", null], ["failed", "keeper_changed"]] as const) {
+      f.service.db.prepare("UPDATE keeper_deliveries SET status = ?, error = ?, attempted_at = ?").run(status, error, new Date(at).toISOString());
+      at += 60 * 60_000;
+      expect(await server.noticeHolds()).toBe(0);
+      expect(f.requests).toHaveLength(1);
+    }
   });
 
   test("a worker waiting for its previous process to exit is not announced; one that cannot be checked is", async () => {

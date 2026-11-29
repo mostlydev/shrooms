@@ -414,6 +414,8 @@ function safeWakeDetail(detail: string | undefined): string | undefined {
 const DEFAULT_EVENT_VIEW_LIMIT = 50;
 /** The actor of a held-worker notice: the worker server, not a room member. */
 const WORKER_HOLD_ACTOR = "server";
+/** How long a held-worker notice waits before its keeper delivery is tried again. */
+const WORKER_HOLD_RETRY_MS = 5 * 60_000;
 const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "join",
   "leave",
@@ -5002,6 +5004,30 @@ export class TalkingStickService {
       this.queueKeeperEvent(room.room_id, seq, WORKER_HOLD_ACTOR);
       return { room_id: room.room_id, event_seq: seq };
     });
+  }
+
+  /**
+   * Puts a held-worker notice back in the keeper's queue when its last attempt
+   * definitely never left: the keeper's process could not be verified, there
+   * was no transport, or the connection failed before any write. It keeps the
+   * same event and delivery token, waits between attempts, and only applies
+   * while the same keeper still tends the room. A send that may have arrived
+   * is never repeated.
+   */
+  rearmWorkerHoldDelivery(input: { worker_id: string; generation: number; hold_reason: string }): boolean {
+    const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
+    const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
+      FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = n.event_seq
+      WHERE n.worker_id = ? AND n.generation = ? AND n.hold_reason = ?
+        AND d.status = 'failed' AND d.acknowledged_at IS NULL
+        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+        AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
+      .get(input.worker_id, input.generation, input.hold_reason, cutoff);
+    if (!due) return false;
+    return this.writeTransaction(() => this.db.prepare(
+      "UPDATE keeper_deliveries SET status = 'pending', error = NULL, error_detail = NULL WHERE event_seq = ? AND status = 'failed'")
+      .run(due.event_seq).changes > 0);
   }
 
   /** Rooms with a held-worker notice still waiting for its keeper delivery. */

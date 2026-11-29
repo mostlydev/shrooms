@@ -185,7 +185,10 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
       return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
     },
     noticeHold(input) {
-      return service.recordWorkerHold({ ...input, body: heldWorkerNoticeText(input) }) !== null;
+      if (service.recordWorkerHold({ ...input, body: heldWorkerNoticeText(input) }) !== null) return true;
+      // Already announced: while the worker is still held, retry a delivery that never left.
+      service.rearmWorkerHoldDelivery(input);
+      return false;
     },
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
