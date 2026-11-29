@@ -27,20 +27,37 @@ TT="$TRY_WORK/bin/tt"
 
 "$TT" join "$TRY_ROOM" --agent human:try-lead --json >/dev/null
 
-# Announce two holds the way the server does after a tick, each of them three
-# times. Nothing here starts a server, a harness or launchd.
+# Record two held workers in the scratch server's roster, then announce them the
+# way the server does after a tick, three times each. Nothing here starts a
+# server, a harness or launchd.
 node --input-type=module - <<'JS'
 import fs from "node:fs";
 const dist = process.env.TRY_CLONE + "/dist/";
 const { TalkingStickService } = await import(dist + "index.js");
 const { heldWorkerNoticeText } = await import(dist + "server/room-bridge.js");
+const { prepareServerRoot } = await import(dist + "server/root.js");
+const { ServerStore, serverDatabasePath } = await import(dist + "server/state.js");
 const cwd = fs.realpathSync(process.env.TRY_ROOM);
+const at = new Date().toISOString();
+
+const store = new ServerStore(serverDatabasePath(prepareServerRoot(process.env.TALKING_STICK_DATA_DIR).dir));
+let holds;
+try {
+  store.addWorker({ worker_id: "try-claude", harness: "claude", cwd,
+    permissions: { harness: "claude", mode: "default" }, env: [] }, "human:try-lead", at);
+  store.hold("try-claude", "bootstrap_failed", at);
+  store.addWorker({ worker_id: "try-codex", harness: "codex", cwd,
+    permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, "human:try-lead", at);
+  store.hold("try-codex", "wrong_auth_mode", at);
+  // The same rows the server reads after a tick.
+  holds = store.heldWorkers().map((worker) => ({ worker_id: worker.worker_id, generation: worker.generation,
+    hold_reason: worker.hold_reason, cwd: JSON.parse(worker.spec_json).cwd }));
+} finally {
+  store.close();
+}
+
 const service = new TalkingStickService({ dataDir: process.env.TALKING_STICK_DATA_DIR });
 try {
-  const holds = [
-    { worker_id: "try-claude", generation: 3, hold_reason: "bootstrap_failed", cwd },
-    { worker_id: "try-codex", generation: 0, hold_reason: "wrong_auth_mode", cwd }
-  ];
   let announced = 0;
   for (let tick = 0; tick < 3; tick++) {
     for (const hold of holds) {
@@ -59,11 +76,12 @@ echo "tt room brief, held-worker events only:"
 cat <<'TEXT'
 What to look for:
   - Above: "Announced 2 holds over 3 passes (expected 2)." and the brief showing each of these once:
-      Server worker try-claude is held (bootstrap_failed, generation 3) in <room>. Next: tt server restart try-claude --fresh
+      Server worker try-claude is held (bootstrap_failed, never started) in <room>. Next: tt server restart try-claude --fresh
       Server worker try-codex is held (wrong_auth_mode, never started) in <room>. Next: tt server resume try-codex
   - In tt chat the same two lines appear once each in the transcript, dim, each ending "· /who".
-    Type /who to see where held workers are listed.
+  - Type /who: under "Headless workers here (tt server)" both try-claude and try-codex are listed as held,
+    each with the same command as its notice.
 Fail if:
   - Either line appears more than once or not at all, a line has no "Next:" command,
-    or anything from outside $TRY_WORK appears.
+    /who does not list both held workers, or anything from outside $TRY_WORK appears.
 TEXT
