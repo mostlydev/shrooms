@@ -286,7 +286,7 @@ export async function handleInviteCommand(
     ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
   const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
   printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
-  if (result.mode === "headless" ? result.service.state === "not_started"
+  if (result.mode === "headless" ? !preview && result.service.state === "not_started"
     : result.status !== "invited" && result.status !== "preview") process.exitCode = 1;
 }
 

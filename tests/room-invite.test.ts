@@ -276,6 +276,19 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
     expect(fs.existsSync(serverPaths(prepareServerRoot(t.dataDir, t.env).dir).database)).toBe(false);
   });
 
+  test("a headless preview on Linux succeeds even when the server is stopped", async () => {
+    const t = createTestEnv();
+    const result = await t.runInvite(["codex", "--print"], { platform: "linux" });
+    expect(result).toMatchObject({
+      status: "preview",
+      mode: "headless",
+      worker_action: "add",
+      service: { state: "not_started" }
+    });
+    expect(process.exitCode).toBeUndefined();
+    expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(0);
+  });
+
   test("refuses --pane outside a pane host in one line", async () => {
     const t = createTestEnv();
     await expect(t.runInvite(["claude", "--pane"])).rejects.toThrow(
