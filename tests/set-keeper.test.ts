@@ -580,13 +580,35 @@ describe("keeper list", () => {
     const { apiRoom } = seedInventory(f);
     const webRoom = f.service.listRooms({ read_only: true }).rooms.find((room) => room.canonical_path === f.web)!.room_id;
     expect(f.commands.listKeepers()).toEqual([
-      { alias: "alpha", agent_id: "codex:alpha", harness: "codex", transport: "codex_queue", reachable: true,
+      { alias: "alpha", inbox_id: expect.any(String), agent_id: "codex:alpha", harness: "codex", transport: "codex_queue", reachable: true,
         last_acknowledged_at: "2026-01-02T03:04:05.000Z", rooms: [{ room_id: apiRoom, path: f.api, name: "api" }], sets: ["flux"] },
-      { alias: "gamma", agent_id: "codex:gamma", harness: "codex", transport: "codex_queue", reachable: true,
+      { alias: "gamma", inbox_id: expect.any(String), agent_id: "codex:gamma", harness: "codex", transport: "codex_queue", reachable: true,
         last_acknowledged_at: null, rooms: [], sets: [] },
-      { alias: "beta", agent_id: "codex:beta", harness: "codex", transport: "codex_queue", reachable: false,
+      { alias: "beta", inbox_id: expect.any(String), agent_id: "codex:beta", harness: "codex", transport: "codex_queue", reachable: false,
         last_acknowledged_at: null, rooms: [{ room_id: webRoom, path: f.web, name: "web" }], sets: [] }
     ]);
+  });
+
+  test("a stale inbox is removed only if it is still the same registration and still unreachable", () => {
+    const f = setup();
+    seedInventory(f);
+    const pick = (alias: string) => f.commands.listKeepers().find((keeper) => keeper.alias === alias)!;
+    const beta = pick("beta");
+    expect(() => f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: "codex:alpha" })).toThrow("Only the operator");
+    // Its process comes back while the operator's confirmation is open.
+    f.gone.delete("harness:beta");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: OPERATOR })).toBe("reachable");
+    expect(pick("beta")).toMatchObject({ reachable: true, rooms: [expect.objectContaining({ name: "web" })] });
+    // Another session takes the alias: the old confirmation no longer names this inbox.
+    f.service.unregisterKeeper({ alias: "beta", agent_id: OPERATOR });
+    f.register("beta", "beta2");
+    expect(pick("beta").inbox_id).not.toBe(beta.inbox_id);
+    f.gone.add("harness:beta2");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: OPERATOR })).toBe("replaced");
+    expect(pick("beta").agent_id).toBe("codex:beta2");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: pick("beta").inbox_id, agent_id: OPERATOR })).toBe("removed");
+    expect(f.commands.listKeepers().map((keeper) => keeper.alias)).toEqual(["alpha", "gamma"]);
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: OPERATOR })).toBe("gone");
   });
 
   test("rooms keeper list prints one line per inbox and one hint naming the unreachable ones", async () => {

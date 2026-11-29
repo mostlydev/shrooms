@@ -45,8 +45,8 @@ export interface KeeperPicker {
   /** Alias of the current room's keeper. */
   current: string | null;
   selected: number;
-  /** Alias waiting for the unregister confirmation key. */
-  confirm: string | null;
+  /** The exact registration waiting for the unregister confirmation key. */
+  confirm: { alias: string; inbox_id: string } | null;
   notice: string | null;
 }
 
@@ -54,7 +54,7 @@ export type KeeperPickerAction =
   | { kind: "none" }
   | { kind: "close" }
   | { kind: "designate"; alias: string }
-  | { kind: "unregister"; alias: string };
+  | { kind: "unregister"; alias: string; inbox_id: string };
 
 export function createKeeperPicker(keepers: KeeperListEntry[], current: string | null): KeeperPicker {
   return { keepers, current, selected: Math.max(0, keepers.findIndex((keeper) => keeper.alias === current)), confirm: null, notice: null };
@@ -71,11 +71,11 @@ export function refreshKeeperPicker(picker: KeeperPicker, keepers: KeeperListEnt
 
 export function keeperPickerKey(picker: KeeperPicker, key: ChatModalKey): KeeperPickerAction {
   if (picker.confirm) {
-    const alias = picker.confirm;
+    const target = picker.confirm;
     picker.confirm = null;
     // Only the confirmation key removes; anything else, Esc included, keeps the inbox.
-    if (key === "yes") return { kind: "unregister", alias };
-    picker.notice = `Kept ${alias}.`;
+    if (key === "yes") return { kind: "unregister", ...target };
+    picker.notice = `Kept ${target.alias}.`;
     return { kind: "none" };
   }
   picker.notice = null;
@@ -90,9 +90,22 @@ export function keeperPickerKey(picker: KeeperPicker, key: ChatModalKey): Keeper
   if (key === "enter") return { kind: "designate", alias: keeper.alias };
   if (key === "undo") {
     if (keeper.reachable) picker.notice = `${keeper.alias} is live; only an unreachable inbox can be removed here.`;
-    else picker.confirm = keeper.alias;
+    else picker.confirm = { alias: keeper.alias, inbox_id: keeper.inbox_id };
   }
   return { kind: "none" };
+}
+
+/** Plain text cut into rows of at most `width` columns, breaking at spaces where it can. */
+function wrapPlain(text: string, width: number): string[] {
+  const rows: string[] = [];
+  let rest = text;
+  while (rest.length > width) {
+    const space = rest.lastIndexOf(" ", width);
+    const at = space > 0 ? space : width;
+    rows.push(rest.slice(0, at));
+    rest = rest.slice(at).trimStart();
+  }
+  return rest ? [...rows, rest] : rows;
 }
 
 /** Below this width rows drop the harness and the footer shortens. */
@@ -108,13 +121,19 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
   const rowLines = (keeper: KeeperListEntry, selected: boolean): string[] => {
     const current = keeper.alias === picker.current;
     // Text carries every state; color only reinforces it.
+    // The state cues keep their place; a long alias gives way to them and is
+    // spelled out in full under the selected row.
+    const cues = [...(current ? ["current keeper"] : []), keeper.reachable ? "live" : UNREACHABLE,
+      ...(narrow ? [] : [sanitizeChatText(keeper.harness)])];
+    const room = Math.max(4, width - 2 - cues.reduce((sum, cue) => sum + cue.length + 3, 0));
+    const cut = keeper.alias.length > room;
+    const alias = cut ? `${keeper.alias.slice(0, room - 1)}…` : keeper.alias;
     const parts = keeper.reachable
-      ? [paint(agentStyle(keeper.agent_id, context.color_mode), keeper.alias),
+      ? [paint(agentStyle(keeper.agent_id, context.color_mode), alias),
         ...(current ? [accent("current keeper")] : []),
         paint(themeStyle("ok", context.color_mode), "live"),
         ...(narrow ? [] : [sanitizeChatText(keeper.harness)])]
-      : [muted([keeper.alias, ...(current ? ["current keeper"] : []), UNREACHABLE,
-        ...(narrow ? [] : [sanitizeChatText(keeper.harness)])].join(" · "))];
+      : [muted([alias, ...cues].join(" · "))];
     let row = `${paint(`1;${themeStyle("accent", context.color_mode)}`, selected ? "›" : " ")} ${parts.join(" · ")}`;
     if (selected && context.color) {
       const bg = `\u001b[${themeStyle("selection", context.color_mode, true)}m`;
@@ -122,6 +141,7 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
     }
     if (!selected) return [row];
     return [row,
+      ...(cut ? wrapPlain(keeper.alias, Math.max(1, width - 4)).map((line) => muted(`    ${line}`)) : []),
       muted(`    ${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`),
       muted(`    ${keeps(keeper)}`)];
   };
@@ -134,13 +154,15 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
     body.push(...lines);
   });
   // On a narrow row the confirmation key comes first so truncation never cuts it off.
+  // The confirmation names its whole target, wrapped when it has to be, so two
+  // aliases with a long shared start cannot be confused.
   const footer = picker.confirm
-    ? warn(narrow ? `y unregisters ${picker.confirm} · other key keeps it` : `Unregister ${picker.confirm}? y unregisters · any other key keeps it`)
-    : picker.notice ? warn(sanitizeChatText(picker.notice))
-      : muted(narrow ? "↑↓ · Enter set · u remove · Esc" : "↑↓ choose · Enter set for this room · u remove unreachable · Esc cancel");
+    ? [...wrapPlain(`Unregister ${picker.confirm.alias}?`, width), narrow ? "y unregisters · other key keeps" : "y unregisters · any other key keeps it"].map(warn)
+    : picker.notice ? wrapPlain(sanitizeChatText(picker.notice), width).map(warn)
+      : [muted(narrow ? "↑↓ · Enter set · u remove · Esc" : "↑↓ choose · Enter set for this room · u remove unreachable · Esc cancel")];
   const title = accent(narrow ? `Keepers · ${picker.keepers.length}` : `Keeper inboxes · ${picker.keepers.length} registered`);
-  const capacity = Math.max(1, height - 2);
+  const capacity = Math.max(1, height - 1 - footer.length);
   const start = Math.min(selectedStart, Math.max(0, selectedEnd - capacity + 1));
-  const lines = [title, ...body.slice(start, start + capacity), footer].slice(-height);
+  const lines = [title, ...body.slice(start, start + capacity), ...footer].slice(-height);
   return lines.map((line) => textWidth(line) > width ? truncateStyled(line, width) : line);
 }

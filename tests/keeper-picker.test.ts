@@ -9,7 +9,7 @@ const plain: ChatFormatContext = { self_agent_id: "human:op", name_of: (id) => i
 const strip = (line: string) => line.replace(/\u001b\[[0-9;]*m/g, "");
 
 function keeper(alias: string, overrides: Partial<KeeperListEntry> = {}): KeeperListEntry {
-  return { alias, agent_id: `codex:${alias}`, harness: "codex", transport: "codex_queue", reachable: true,
+  return { alias, inbox_id: `inbox-${alias}`, agent_id: `codex:${alias}`, harness: "codex", transport: "codex_queue", reachable: true,
     last_acknowledged_at: null, rooms: [], sets: [], ...overrides };
 }
 
@@ -41,15 +41,15 @@ describe("keeper picker", () => {
     const picker = createKeeperPicker(keepers(), null);
     keeperPickerKey(picker, "up");
     expect(keeperPickerKey(picker, "undo")).toEqual({ kind: "none" });
-    expect(picker.confirm).toBe("beta");
-    expect(renderKeeperPicker(picker, 12, 100, plain).at(-1)).toBe("Unregister beta? y unregisters · any other key keeps it");
+    expect(picker.confirm).toEqual({ alias: "beta", inbox_id: "inbox-beta" });
+    expect(renderKeeperPicker(picker, 12, 100, plain).slice(-2)).toEqual(["Unregister beta?", "y unregisters · any other key keeps it"]);
     expect(keeperPickerKey(picker, "escape")).toEqual({ kind: "none" });
     expect(picker.confirm).toBeNull();
     expect(renderKeeperPicker(picker, 12, 100, plain).at(-1)).toBe("Kept beta.");
     keeperPickerKey(picker, "undo");
     expect(keeperPickerKey(picker, "enter")).toEqual({ kind: "none" });
     keeperPickerKey(picker, "undo");
-    expect(keeperPickerKey(picker, "yes")).toEqual({ kind: "unregister", alias: "beta" });
+    expect(keeperPickerKey(picker, "yes")).toEqual({ kind: "unregister", alias: "beta", inbox_id: "inbox-beta" });
     expect(picker.confirm).toBeNull();
   });
 
@@ -103,7 +103,28 @@ describe("keeper picker", () => {
     for (const line of colored) expect(textWidth(line)).toBeLessThanOrEqual(40);
     keeperPickerKey(picker, "up");
     keeperPickerKey(picker, "undo");
-    expect(renderKeeperPicker(picker, 12, 40, plain).at(-1)).toBe("y unregisters a-very-long-keeper-alias-f");
+    expect(renderKeeperPicker(picker, 12, 40, plain).at(-1)).toBe("y unregisters · other key keeps");
+  });
+
+  test("at 40 columns a 48-character alias gives way to the state cues and is spelled out in full", () => {
+    const long = "a".repeat(40) + "-keeper1";
+    const twin = "a".repeat(40) + "-keeper2";
+    const picker = createKeeperPicker([keeper("alpha"), keeper(long, { reachable: false }), keeper(twin, { reachable: false })], long);
+    const lines = renderKeeperPicker(picker, 14, 40, plain);
+    for (const line of lines) expect(textWidth(line)).toBeLessThanOrEqual(40);
+    const row = lines.find((line) => line.startsWith("›"))!;
+    expect(row).toContain("current keeper");
+    expect(row).toContain("UNREACHABLE");
+    expect(row).toContain("…");
+    // The unselected twin still shows its state, and the selected row names itself in full below.
+    expect(lines.filter((line) => line.includes("UNREACHABLE"))).toHaveLength(2);
+    expect(lines.map((line) => line.trim()).join("")).toContain(long);
+    keeperPickerKey(picker, "undo");
+    const asking = renderKeeperPicker(picker, 14, 40, plain);
+    for (const line of asking) expect(textWidth(line)).toBeLessThanOrEqual(40);
+    const question = asking.slice(asking.findIndex((line) => line.startsWith("Unregister")), -1).join("");
+    expect(question).toBe(`Unregister ${long}?`.replace(" ", ""));
+    expect(asking.at(-1)).toBe("y unregisters · other key keeps");
   });
 
   test("a short panel keeps the selected row in view", () => {

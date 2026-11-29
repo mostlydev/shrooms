@@ -85,7 +85,7 @@ What to look for:
         try-stale · UNREACHABLE · codex
       ↑↓ choose · Enter set for this room · u remove unreachable · Esc cancel
     try-live is in the codex color with "live" in green; the try-stale row is dimmed.
-  - ↓ then u: the footer reads "Unregister try-stale? y unregisters · any other key keeps it".
+  - ↓ then u: the last two rows read "Unregister try-stale?" and "y unregisters · any other key keeps it".
     Any key but y leaves "Kept try-stale." in the footer; y shows "Unregistered try-stale." and the row disappears.
   - u on try-live says "try-live is live; only an unreachable inbox can be removed here."
   - Enter designates the selected inbox; /keeper then shows it. Esc closes without changing anything.

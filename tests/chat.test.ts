@@ -4056,12 +4056,39 @@ describe("/keeper list and the /keeper set picker", () => {
       input.write("/keeper set\r");
       await until(() => state.out.includes("beta · current keeper · UNREACHABLE"));
       input.write("u");
-      await until(() => state.out.includes("Unregister beta? y unregisters"));
+      await until(() => state.out.includes("Unregister beta?") && state.out.includes("y unregisters · any other key keeps it"));
       expect(service.listKeepers().map(keeper => keeper.alias)).toEqual(["alpha", "beta"]);
       input.write("y");
       await until(() => state.out.includes("Unregistered beta."));
       expect(service.listKeepers().map(keeper => keeper.alias)).toEqual(["alpha"]);
       expect(service.getRoomKeeper(roomId)).toBeNull();
+      input.write("\u001b");
+      await new Promise(resolve => setTimeout(resolve, 60));
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test("y removes nothing when the confirmed alias was registered again by a live session meanwhile", async () => {
+    const { root, service, roomId } = keeperRoom();
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keeper inboxes · 2 registered"));
+      input.write("\u001b[B");
+      input.write("u");
+      await until(() => state.out.includes("Unregister beta?"));
+      // While the question is open, a new live session takes the alias and is made this room's keeper.
+      service.unregisterKeeper({ alias: "beta", agent_id: "human:op" });
+      service.registerKeeper({ alias: "beta", agent_id: "codex:beta2", endpoint: { transport: "codex_queue", address: "beta2", secret: null,
+        harness_session_id: "harness:beta2", host_id: KEEPER_HOST, pid: 4343, process_started_at: "exact start" } });
+      service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "beta" });
+      input.write("y");
+      await until(() => state.out.includes("beta was registered again by another session; nothing was removed."));
+      expect(service.listKeepers().find(keeper => keeper.alias === "beta")).toMatchObject({ agent_id: "codex:beta2", reachable: true });
+      expect(service.getRoomKeeper(roomId)?.agent_id).toBe("codex:beta2");
       input.write("\u001b");
       await new Promise(resolve => setTimeout(resolve, 60));
     } finally {

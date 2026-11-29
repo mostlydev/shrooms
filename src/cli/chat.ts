@@ -899,15 +899,21 @@ export async function runChatSession(
         refreshMembers();
       } else if (action.kind === "unregister") {
         // The operator console may unregister, as rooms keeper unregister does from the operator shell.
-        const removed = runtime.commands.unregisterKeeper(identity, action.alias);
+        // The list on screen can be old: only the registration that was confirmed is removed,
+        // and not if its process has come back.
+        const outcome = runtime.commands.unregisterStaleKeeper(identity, { alias: action.alias, inbox_id: action.inbox_id });
+        const said = outcome === "removed" ? `Unregistered ${action.alias}.`
+          : outcome === "gone" ? `${action.alias} was already unregistered.`
+            : outcome === "replaced" ? `${action.alias} was registered again by another session; nothing was removed.`
+              : `${action.alias} is live again; nothing was removed.`;
         refreshMembers();
         const keepers = runtime.commands.listKeepers();
         if (!keepers.length) {
           closeKeeperPicker();
-          print(`${removed ? "Unregistered" : "Already gone:"} ${action.alias}. ${keeperListLines(keepers)[0]}`);
+          print(`${said} ${keeperListLines(keepers)[0]}`);
         } else {
           refreshKeeperPicker(picker, keepers, keeper?.alias ?? null);
-          picker.notice = removed ? `Unregistered ${action.alias}.` : `${action.alias} was already unregistered.`;
+          picker.notice = said;
         }
       }
     } catch (error) {

@@ -5119,16 +5119,37 @@ export class TalkingStickService {
           input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id)) {
         throw new ProtocolError("operator_only", "Only the registered session or operator can unregister this inbox.");
       }
-      this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_unregistered'
-        WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
-      const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
-        JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
-      for (const room of rooms) {
-        this.roomLifecycleEvent(room, input.agent_id, "keeper_changed", this.now(), null, "Keeper cleared");
-      }
-      this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
+      this.deleteKeeperInbox(inbox, input.agent_id);
       return true;
     });
+  }
+
+  /**
+   * Removes the inbox an operator picked from a list, and only that one: the list
+   * may be old by the time they confirm. Nothing is removed when the alias now
+   * belongs to another registration, or when its process has come back.
+   */
+  unregisterStaleKeeper(input: { alias: string; inbox_id: string; agent_id: string }): "removed" | "gone" | "replaced" | "reachable" {
+    if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator removes a stale keeper inbox.");
+    return this.writeTransaction(() => {
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+      if (!inbox) return "gone";
+      if (inbox.inbox_id !== input.inbox_id) return "replaced";
+      if (this.keeperAlive(inbox)) return "reachable";
+      this.deleteKeeperInbox(inbox, input.agent_id);
+      return "removed";
+    });
+  }
+
+  private deleteKeeperInbox(inbox: KeeperInboxRow, actor: string): void {
+    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_unregistered'
+      WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
+    const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
+      JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
+    for (const room of rooms) {
+      this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null, "Keeper cleared");
+    }
+    this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
   }
 
   setRoomKeeper(input: { room_id: string; agent_id: string; alias: string | null }): RoomKeeperSummary | null {
@@ -5587,6 +5608,7 @@ export class TalkingStickService {
       "SELECT set_name FROM set_keepers WHERE inbox_id = ? ORDER BY set_name");
     return inboxes.map((inbox): KeeperListEntry => ({
       ...this.publicKeeper(inbox),
+      inbox_id: inbox.inbox_id,
       harness: harnessOf(inbox.agent_id),
       last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
       rooms: this.keeperRooms(inbox.inbox_id).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
