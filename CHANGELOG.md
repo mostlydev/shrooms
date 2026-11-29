@@ -11,10 +11,20 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.44.0] — 2026-11-29
+
+Full notes: [`docs/releases/0.44.0.md`](docs/releases/0.44.0.md).
+
 ### Breaking changes
 
 - Renamed `overseer` to `keeper` across the CLI (`rooms keeper` / `tt keeper`), chat (`/keeper`, `/who`, footer badge, and `keeper <alias>` labels), prompts, JSON fields, error codes, and bundled skill (`rooms-keeper`, replacing `rooms-oversee`). Stored designations, pending deliveries, and historical events migrate automatically in SQLite; `tt overseer` now fails with a one-line pointer to `keeper`.
-- Renamed the headless worker service to the **rooms server** (`rooms server`, `TT_SERVER_*`, macOS label `com.talking-stick.server`). Existing worker records, held states, and the installed service migrate on upgrade. A loaded macOS service restarts its running workers to switch their transport and environment. `tt supervisor` now fails with a one-line pointer to `server`.
+- Renamed the headless worker service to the **rooms server** (`rooms server`, `TT_SERVER_*`, macOS label `com.talking-stick.server`). Existing worker records, held states, and the installed service migrate on upgrade. A loaded macOS service restarts its running workers to switch their transport and environment; running `rooms server install` after the automatic switch restarts them once more. `tt supervisor` now fails with a one-line pointer to `server`.
+
+### Added
+
+- A room's designated keeper now carries the operator's authority and can relay scoped decisions without a second confirmation in chat. Set it with `rooms keeper set <alias> --in <room>` or, new, `/keeper set <alias>` in chat. The service checks the sender's session and process against the room's designation before granting keeper authority or applying the keeper label, and chat labels verified messages `keeper <alias>`; other outside senders are labelled `visitor`. `/who`, `/keeper`, the footer badge, room list and room brief show the designation.
+- A harness with a native inbox that starts or invites agents into a room without a keeper asks for a local browser approval to become its keeper, once per room and native session, after the launch completes. `rooms keeper set` from that harness asks the same way, and after a restart `rooms keeper register <same-alias>` can move every room using that alias with one approval. Over SSH, without a local browser, or after 90 seconds, the command prints the reason and the operator-shell command instead. `TT_DISABLE_KEEPER_PROMPTS=1` turns the prompts off.
+- `tt msg send` takes several recipients in one message: a comma-separated list (`tt msg send claude,codex,grok ...`), or a `room` message that starts with `@claude @codex`. Either writes one event, attempts a wake for each live named peer, holds the message for a peer that lost its membership, and shows once in chat. An unknown name refuses the whole send. An `@name` later in the text does not narrow a room message. The rooms skill tells agents to send one message instead of a copy per peer.
 
 ### Deprecated
 
@@ -25,7 +35,6 @@ changes will be called out under **Breaking changes**.
 - `overseer` is now `keeper` (`rooms-keeper`), `supervisor` is now `server`, and `rooms update` replaces `self-update`.
 - Run `rooms update` to migrate installed state and skill links. Reopen any chat console or parked wait started before the rename. The upgrade saves a checked SQLite snapshot as `rooms.before-keeper-server.sqlite` beside the room database.
 - Stop a manually launched Linux daemon before migrating its state. For a checkout that owns the launchd job, use the [source checkout cutover](docs/server.md#source-checkout-cutover).
-
 
 ## [0.43.1] — 2026-11-29
 
@@ -1369,6 +1378,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.44.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.0
 [0.43.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.1
 [0.43.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.0
 [0.42.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.42.0
