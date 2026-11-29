@@ -1,3 +1,5 @@
+import { collectProfileGarbage } from "../profile-gc.js";
+import { formatProfileGc } from "./gc.js";
 import { reconfirmLabel } from "./open-summary.js";
 import { formatRoomDown, roomDownStatusLine } from "./room-down.js";
 import { formatRoomHandoffHeader, NO_ACTIVE_ROOM_HANDOFF } from "./room-handoff-view.js";
@@ -2226,6 +2228,20 @@ export async function runChatSession(
         const stories = logbook.stories.flatMap(story => [`${nameOf(story.agent_id)} · handoff story`, story.body.trim()]);
         print([formatRoomHandoffHeader(summary), `Source room: ${logbook.source_path}`, logbook.context.trim(),
           ...(stories.length ? stories : ["No stories have been submitted."])].filter(Boolean).map(sanitizeChatText).join("\n"));
+        return;
+      }
+      case "gc": {
+        const action = args.trim();
+        if (action && action !== "apply" && action !== "vacuum") {
+          print("Usage: /gc [apply|vacuum]");
+          return;
+        }
+        try {
+          const report = collectProfileGarbage({ dryRun: !action, vacuum: action === "vacuum" });
+          print(formatProfileGc(report, true));
+        } catch (error) {
+          print(`! ${error instanceof Error ? error.message : String(error)}`);
+        }
         return;
       }
       case "keeper": {

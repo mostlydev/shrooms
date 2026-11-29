@@ -1,5 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeFileAtomic } from "./atomic-write.js";
+import { createSystemProcessInspector } from "./process-utils.js";
+import { openSqlite } from "./sqlite.js";
 import { resolveDataDir, type ResolveDataDirOptions } from "./config.js";
 
 export const DEFAULT_GROK_SESSION_RECORD_MAX_AGE_MS = 4 * 60 * 60 * 1000;
@@ -47,11 +50,11 @@ export function appendGrokSessionRecord(
   const logPath =
     options.logPath ?? resolveGrokSessionLogPath(options.dataDirOptions ?? {});
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  if (!shouldAppendGrokSessionRecord(record, readGrokSessionRecords(logPath))) {
-    return false;
-  }
-  fs.appendFileSync(logPath, `${JSON.stringify(record)}\n`, "utf8");
-  return true;
+  return withGrokSessionLogLock(logPath, () => {
+    if (!shouldAppendGrokSessionRecord(record, readGrokSessionRecords(logPath))) return false;
+    fs.appendFileSync(logPath, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+    return true;
+  });
 }
 
 export function readGrokSessionRecords(logPath: string): GrokSessionRecord[] {
@@ -65,6 +68,10 @@ export function readGrokSessionRecords(logPath: string): GrokSessionRecord[] {
     throw error;
   }
 
+  return parseGrokSessionRecords(raw);
+}
+
+function parseGrokSessionRecords(raw: string): GrokSessionRecord[] {
   const records: GrokSessionRecord[] = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
@@ -78,6 +85,54 @@ export function readGrokSessionRecords(logPath: string): GrokSessionRecord[] {
     }
   }
   return records;
+}
+
+function withGrokSessionLogLock<T>(logPath: string, run: () => T): T {
+  const lock = openSqlite(`${logPath}.lock.sqlite`, { timeout: 5000 });
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    return run();
+  } finally {
+    lock.close();
+  }
+}
+
+export function compactGrokSessionLog(logPath: string, now: Date, dryRun: boolean): number {
+  try {
+    if (!fs.lstatSync(logPath).isFile()) return 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+  const compact = () => {
+    if (!fs.lstatSync(logPath).isFile()) return 0;
+    const raw = fs.readFileSync(logPath, "utf8");
+    const records = parseGrokSessionRecords(raw);
+    const inspector = createSystemProcessInspector();
+    const key = (record: GrokSessionRecord) => JSON.stringify([
+      normalizeWorkspaceRoot(record.workspace_root), record.grok_session_id
+    ]);
+    const live = new Set<GrokSessionRecord>();
+    const liveSessions = new Set<string>();
+    for (const record of records) {
+      if (record.grok_pid === null || record.grok_process_started_at === null) continue;
+      const observed = inspector.inspect(record.grok_pid);
+      if (observed === null || (observed?.startTime &&
+          observed.startTime.trim() !== record.grok_process_started_at.trim())) continue;
+      live.add(record);
+    }
+    const current = new Set(records.filter(record =>
+      !isStaleRecord(record, now.getTime(), DEFAULT_GROK_SESSION_RECORD_MAX_AGE_MS) || live.has(record)));
+    for (const record of current) liveSessions.add(key(record));
+    const kept = records.filter(record => current.has(record) ||
+      (isGrokSessionEndEvent(record.event) && liveSessions.has(key(record))));
+    const removed = raw.split("\n").filter(line => line.trim()).length - kept.length;
+    if (removed && !dryRun) {
+      writeFileAtomic(logPath, kept.map(record => `${JSON.stringify(record)}\n`).join(""), 0o600);
+    }
+    return removed;
+  };
+  return dryRun ? compact() : withGrokSessionLogLock(logPath, compact);
 }
 
 export function findGrokSessionRecord(

@@ -234,6 +234,24 @@ export function removeCliSessionsForRoom(
   });
 }
 
+export function pruneCliSessions(sessionPath: string, retain: (session: CliSession) => boolean, dryRun: boolean): number {
+  try {
+    if (!fs.lstatSync(sessionPath).isFile()) return 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+  const prune = () => {
+    if (!fs.lstatSync(sessionPath).isFile()) return 0;
+    const sessions = readCliSessions(sessionPath);
+    const retained = sessions.filter(retain);
+    const removed = sessions.length - retained.length;
+    if (removed && !dryRun) writeCliSessionsUnlocked(sessionPath, retained);
+    return removed;
+  };
+  return dryRun ? prune() : withSessionLock(sessionPath, prune);
+}
+
 function withSessionLock<T>(sessionPath: string, fn: () => T): T {
   const lockPath = `${sessionPath}.lock`;
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });

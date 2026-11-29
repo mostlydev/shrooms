@@ -1081,6 +1081,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |
+| `/gc [apply\|vacuum]` | Preview profile cleanup, apply it, or apply it and compact the databases |
 | `/help`, `/help keys` | Show chat commands, or keyboard shortcuts |
 | `/older` | Print an earlier page of saved messages; in fullscreen, scroll into older history |
 | `/clear` | Clear the pane and remember a resume marker for this human in this room |
@@ -1526,6 +1527,26 @@ hook deliveries may retry after one minute at the next hook. Hooks never auto-jo
   the wait loop. No daemon required.
 - **Per-call identity derivation.** Harness-launched CLI calls derive identity from harness
   environment or ancestry. Human CLI callers get a stable `human:<username>` identity.
+
+## Profile garbage collection
+
+`rooms gc --dry-run` reports reclaimable room, keeper, worker, and set rows,
+unreferenced attachments, stale session records, known legacy backup paths,
+and each database's size and reusable space. The preview opens the source
+databases read-only and runs the sweeps on temporary SQLite snapshots, including
+committed WAL contents. `--json` includes the per-table counts.
+
+`rooms gc` applies the cleanup for the current profile, including removing
+legacy migration backups such as `rooms.before-keeper-server.sqlite`,
+`talking-stick.db`, timestamped legacy server directories, and `backups/`.
+Routine maintenance leaves these backups alone. Review the paths with
+`--dry-run` before applying. Add `--vacuum` to compact both existing SQLite
+databases after cleanup. Vacuum requires extra disk space and SQLite may wait
+for other writers.
+
+In chat, `/gc` previews the profile, `/gc apply` applies the cleanup, and
+`/gc vacuum` applies and compacts. The report covers the whole profile, including
+rooms other than the current room.
 
 ## Storage
 

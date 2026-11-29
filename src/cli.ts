@@ -78,6 +78,13 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     throw new Error(`Unknown command: ${parsed.name}. Run ${invokedCommandName()} --help for the commands.`);
   }
 
+  // GC owns its profile access. Startup maintenance can write even before a
+  // command opens a runtime, including when this invocation is a dry run.
+  if (command.name === "gc") {
+    await command.handler({ parsed, cliEntryUrl: import.meta.url });
+    return;
+  }
+
   const lifecyclePreview = hasOption(parsed, "print") &&
     (["down", "move"].includes(command.name) ||
       (command.name === "room" && ["down", "move"].includes(parsed.positionals[0])));
