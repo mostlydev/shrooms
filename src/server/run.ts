@@ -179,6 +179,12 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       }
       if (!stopping) {
         try {
+          const pruned = server.pruneHistory();
+          if (pruned) log(`pruned ${pruned} old server history row${pruned === 1 ? "" : "s"}`);
+        } catch (error) {
+          log(`server history prune failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        try {
           const announced = await server.noticeHolds();
           if (announced) log(`announced ${announced} held worker${announced === 1 ? "" : "s"} to their rooms`);
         } catch (error) {

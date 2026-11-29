@@ -1,0 +1,237 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, test } from "vitest";
+import { CRASH_LIMIT, CRASH_WINDOW_MS, HISTORY_PRUNE_INTERVAL_MS, Server } from "../src/server/daemon.js";
+import { AUDIT_ROWS_KEPT, ENDED_GENERATIONS_KEPT, HISTORY_PRUNED_ACTION } from "../src/server/history.js";
+import { latestPaneHandoff, restorePaneHandoff, type PaneHandoffRecord } from "../src/server/pane-handoff.js";
+import { readServerWorkers } from "../src/server/snapshot.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import type { WorkerSpec } from "../src/server/adapter.js";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+
+const base = Date.parse("2026-01-01T00:00:00.000Z");
+const at = (minutes: number) => new Date(base + minutes * 60_000).toISOString();
+
+function spec(workerId: string, cwd: string): WorkerSpec {
+  return { worker_id: workerId, harness: "claude", cwd, permissions: { harness: "claude", mode: "default" },
+    env: [{ name: "PATH", from: "inherit" }] };
+}
+
+/**
+ * w1: 31 generations. Generation 5 never ended (a prior process still unproven),
+ * the rest ended, and the latest left its room. Every generation has two inputs
+ * and one denied request; gen 1 enrolled a session nobody resumes, gen 2 one
+ * that the latest generation still resumes. w2: a stopped worker whose latest
+ * pane handoff, like w1's membership stop, is older than 5,000 audit rows.
+ */
+function fixture() {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-server-history-"));
+  cleanup.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const store = new ServerStore(serverDatabasePath(dataDir));
+  cleanup.push(() => store.close());
+  store.addWorker(spec("w1", dataDir), "human:op", at(0));
+  store.addWorker(spec("w2", dataDir), "human:op", at(0));
+  for (let generation = 1; generation <= 31; generation++) {
+    const session = generation === 1 ? "s-old" : generation === 2 || generation === 31 ? "s-shared" : `s-${generation}`;
+    store.recordGeneration({ worker_id: "w1", generation, pid: 1000 + generation, process_started_at: "start",
+      pgid: null, session_id: session, state: "idle", started_at: at(generation) });
+    for (const suffix of ["a", "b"]) {
+      const inputId = `i-${generation}-${suffix}`;
+      if (suffix === "a" && generation <= 2) {
+        store.claimBootstrap("w1", session, inputId, generation, at(generation));
+      } else {
+        store.journalInput({ input_id: inputId, worker_id: "w1", generation, mode: "start_turn", source: "tt_envelope",
+          created_at: at(generation) });
+      }
+    }
+    store.recordRefusedApproval({ approval_id: `a-${generation}`, worker_id: "w1", generation, native_request_id: "r",
+      tool: "Bash", summary: "ls", detail: "{}",
+      // Generation 11's request is the newest one recorded, so tt server approvals lists it.
+      requested_at: generation === 11 ? at(10_000) : at(generation) });
+    if (generation !== 5) store.endGeneration("w1", generation, at(generation + 0.5), { code: 1 });
+  }
+  for (let crash = 0; crash < 10; crash++) store.recordCrash("w1", at(100 + crash));
+  store.recordGeneration({ worker_id: "w2", generation: 1, pid: 2001, process_started_at: "start",
+    pgid: null, session_id: "s-w2", state: "idle", started_at: at(1) });
+  store.endGeneration("w2", 1, at(2), { code: 0 });
+
+  const handoff = (state: PaneHandoffRecord["state"], extra: Partial<PaneHandoffRecord> = {}): PaneHandoffRecord => ({
+    handoff_id: "h1", state, room_id: "room", room_path: dataDir, harness: "claude", generation: 1, pid: 2001,
+    process_started_at: "start", session_id: "s-w2", mode: "resume", at: at(3), ...extra });
+  store.audit(at(3), "human:op", "pane_handoff", "w2", handoff("recorded"));
+  const stopped = store.setDesired("w2", "stopped", "human:op", at(3));
+  store.audit(at(3), "human:op", "pane_handoff", "w2", handoff("stop_requested", { desired_version: stopped.desired_version }));
+  for (const generation of [30, 31]) {
+    store.audit(at(40), "server", "membership_stop", "w1", { reason: "kicked", room_id: "room", agent_id: "claude:w1",
+      generation, pid: 1000 + generation, desired_version: 2 });
+  }
+  store.setDesired("w1", "stopped", "server", at(40));
+  const insert = store.db.prepare("INSERT INTO audit (at, actor, action, worker_id, detail) VALUES (?, 'server', 'exit', ?, NULL)");
+  store.transaction(() => { for (let row = 0; row < AUDIT_ROWS_KEPT + 100; row++) insert.run(at(200), row % 2 ? "w1" : "w2"); });
+  return { dataDir, store };
+}
+
+const rows = (store: ServerStore, sql: string) => store.db.prepare(sql).all();
+const generations = (store: ServerStore) =>
+  (store.db.prepare("SELECT generation FROM generations WHERE worker_id = 'w1' ORDER BY generation").all() as Array<{ generation: number }>)
+    .map(row => row.generation);
+const readers = (store: ServerStore) => ({
+  status: readServerWorkers(store.db).map(({ denied_requests: _denied, ...worker }) => worker),
+  handoff: latestPaneHandoff(store.db, "w2"),
+  recent: store.recentApprovals(),
+  pending: store.pendingApprovals(),
+  latest: store.latestGeneration("w1"),
+  next: store.nextGenerationNumber("w1"),
+  crashLoop: store.crashesSince("w1", at(105)) >= CRASH_LIMIT,
+  crashes: Math.min(store.crashesSince("w1", at(107)), CRASH_LIMIT)
+});
+const refusal = (store: ServerStore) => {
+  try {
+    store.setDesired("w1", "running", "human:op", at(500));
+    return null;
+  } catch (error) {
+    return (error as Error).message;
+  }
+};
+
+test("keeps live and newest ended generations, and every row a reader decides from", () => {
+  const { store } = fixture();
+  const before = readers(store);
+  const refusedBefore = refusal(store);
+  expect(refusedBefore).toContain("stopped after its room membership ended");
+  expect(before.status.find(worker => worker.worker_id === "w1")!.stop_reason).toBe("kicked");
+  expect(before.status.find(worker => worker.worker_id === "w2")!.pane_handoff).toMatchObject({ state: "stop_requested" });
+  const oldHandoff = (store.db.prepare("SELECT MIN(id) AS id FROM audit WHERE action = 'pane_handoff'").get() as { id: number }).id;
+  const oldStop = (store.db.prepare(`SELECT id FROM audit WHERE action = 'membership_stop'
+    AND json_extract(detail, '$.generation') = 30`).get() as { id: number }).id;
+
+  const result = store.pruneHistory({ at: at(600) });
+
+  // Generation 5 never ended; 12-31 are the newest 20 ended ones.
+  const kept = [5, ...Array.from({ length: ENDED_GENERATIONS_KEPT }, (_, index) => 12 + index)];
+  expect(generations(store)).toEqual(kept);
+  expect(rows(store, "SELECT generation FROM generations WHERE worker_id = 'w2'")).toEqual([{ generation: 1 }]);
+  // gen 2's enrolment stays with the session the latest generation resumes, and its input with it.
+  expect(rows(store, "SELECT session_id, input_id FROM bootstrap_sessions ORDER BY session_id"))
+    .toEqual([{ session_id: "s-shared", input_id: "i-2-a" }]);
+  const inputGenerations = (store.db.prepare("SELECT DISTINCT generation FROM inputs ORDER BY generation").all() as Array<{ generation: number }>)
+    .map(row => row.generation);
+  expect(inputGenerations).toEqual([2, ...kept]);
+  expect(rows(store, "SELECT COUNT(*) AS count FROM inputs")).toEqual([{ count: kept.length * 2 + 1 }]);
+  // The newest request outlives its generation while tt server approvals lists it.
+  const approvalGenerations = (store.db.prepare("SELECT generation FROM approvals ORDER BY generation").all() as Array<{ generation: number }>)
+    .map(row => row.generation);
+  expect(approvalGenerations).toEqual([5, 11, ...kept.slice(1)]);
+  expect(rows(store, "SELECT COUNT(*) AS count FROM crashes")).toEqual([{ count: CRASH_LIMIT }]);
+  expect(store.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+
+  const audit = store.db.prepare("SELECT id, action, detail FROM audit ORDER BY id").all() as Array<{ id: number; action: string; detail: string | null }>;
+  const history = audit.filter(row => row.action !== HISTORY_PRUNED_ACTION);
+  const older = history.slice(0, -AUDIT_ROWS_KEPT);
+  // Beyond the newest 5,000: only w2's latest handoff and w1's latest-generation stop.
+  expect(older.map(row => row.action)).toEqual(["pane_handoff", "membership_stop"]);
+  expect(older.map(row => row.id)).not.toContain(oldHandoff);
+  expect(older.map(row => row.id)).not.toContain(oldStop);
+  expect(JSON.parse(older[1].detail!).generation).toBe(31);
+  // This pass's own record sits outside the cap.
+  expect(history).toHaveLength(AUDIT_ROWS_KEPT + 2);
+  const marker = audit.filter(row => row.action === HISTORY_PRUNED_ACTION);
+  expect(marker).toHaveLength(1);
+  expect(JSON.parse(marker[0].detail!)).toEqual(result.counts);
+  expect(result.counts).toEqual({ generations: 10, inputs: 19, approvals: 9, bootstrap_sessions: 1, crashes: 5, audit: 106 });
+  expect(result.workers.w1).toMatchObject({ generations: 10, inputs: 19, approvals: 9, bootstrap_sessions: 1, crashes: 5 });
+  expect(result.more).toBe(false);
+
+  // Every reader answers as before. denied_requests counts what remains.
+  expect(readers(store)).toEqual(before);
+  expect(readServerWorkers(store.db).find(worker => worker.worker_id === "w1")!.denied_requests).toBe(approvalGenerations.length);
+  expect(refusal(store)).toBe(refusedBefore);
+  const record = latestPaneHandoff(store.db, "w2")!;
+  expect(restorePaneHandoff(store, "w2", record, "human:op", at(700), "pane never opened")).toMatchObject({ state: "restored" });
+  expect(store.worker("w2")!.desired).toBe("running");
+});
+
+test("a second pass deletes and records nothing", () => {
+  const { store } = fixture();
+  expect(store.pruneHistory({ at: at(600) }).deleted).toBeGreaterThan(0);
+  const snapshot = () => ["generations", "inputs", "approvals", "bootstrap_sessions", "crashes", "audit"]
+    .map(table => rows(store, `SELECT * FROM ${table} ORDER BY rowid`));
+  const before = snapshot();
+  expect(store.pruneHistory({ at: at(601) })).toMatchObject({ deleted: 0, more: false });
+  expect(snapshot()).toEqual(before);
+});
+
+test("each batch deletes at most its limit from each table and converges on the same survivors", () => {
+  const { store } = fixture();
+  const { store: reference } = fixture();
+  reference.pruneHistory({ at: at(600) });
+  let batches = 0;
+  for (;;) {
+    const result = store.pruneHistory({ at: at(600 + batches), batch: 3 });
+    batches++;
+    // The second audit trim makes room for this batch's own record.
+    for (const [table, count] of Object.entries(result.counts)) expect(count, table).toBeLessThanOrEqual(table === "audit" ? 6 : 3);
+    if (!result.more) break;
+    expect(batches).toBeLessThan(100);
+  }
+  expect(batches).toBeGreaterThan(3);
+  for (const table of ["generations", "inputs", "approvals", "bootstrap_sessions", "crashes"]) {
+    expect(rows(store, `SELECT * FROM ${table} ORDER BY rowid`), table).toEqual(rows(reference, `SELECT * FROM ${table} ORDER BY rowid`));
+  }
+  const kept = (s: ServerStore) => rows(s, `SELECT id, action FROM audit WHERE action != '${HISTORY_PRUNED_ACTION}'
+    AND id < (SELECT MIN(id) FROM audit WHERE action = 'exit')`);
+  expect(kept(store)).toEqual(kept(reference));
+  const history = `SELECT COUNT(*) AS count FROM audit WHERE action != '${HISTORY_PRUNED_ACTION}'`;
+  expect(rows(store, history)).toEqual(rows(reference, history));
+});
+
+test("the crash window holds and backs off exactly as before once old crashes are pruned", () => {
+  const { store } = fixture();
+  store.db.prepare("DELETE FROM crashes").run();
+  for (const minutes of [0, 1, 2, 20, 21, 22, 23]) store.recordCrash("w1", at(1_000 + minutes));
+  const since = (minutes: number) => new Date(Date.parse(at(1_000 + minutes)) - CRASH_WINDOW_MS).toISOString();
+  const decide = () => [23, 24, 40].map(minutes => {
+    const count = store.crashesSince("w1", since(minutes)) + 1;
+    return count >= CRASH_LIMIT ? "hold" : count;
+  });
+  const before = decide();
+  store.pruneHistory({ at: at(1_100) });
+  expect(rows(store, "SELECT COUNT(*) AS count FROM crashes")).toEqual([{ count: CRASH_LIMIT }]);
+  expect(decide()).toEqual(before);
+});
+
+test("the daemon prunes after startup, then waits out the interval unless a backlog remains", () => {
+  const { store } = fixture();
+  let clock = new Date(at(600));
+  const server = new Server({ store, adapters: {}, processLiveness: () => "gone", now: () => clock });
+  expect(server.pruneHistory()).toBe(0);
+  server.reconcileStartup();
+  expect(server.pruneHistory()).toBeGreaterThan(0);
+  store.db.prepare("INSERT INTO crashes (worker_id, at) VALUES ('w1', ?)").run(at(1));
+  expect(server.pruneHistory()).toBe(0);
+  clock = new Date(clock.getTime() + HISTORY_PRUNE_INTERVAL_MS);
+  expect(server.pruneHistory()).toBeGreaterThan(0);
+  expect(rows(store, "SELECT COUNT(*) AS count FROM crashes")).toEqual([{ count: CRASH_LIMIT }]);
+});
+
+test("a dry run deletes nothing and counts exactly what full passes then delete", () => {
+  const { store } = fixture();
+  const tables = ["generations", "inputs", "approvals", "bootstrap_sessions", "crashes", "audit"];
+  const snapshot = () => tables.map(table => rows(store, `SELECT * FROM ${table} ORDER BY rowid`));
+  const before = snapshot();
+  const census = store.pruneHistory({ dryRun: true });
+  expect(snapshot()).toEqual(before);
+  expect(census).toMatchObject({ dry_run: true, more: false });
+  // Small batches, so the census must be the total across many passes. The
+  // run's own records stay under their cap here, so none of them is deleted.
+  const done = store.pruneHistory({ at: at(600), batch: 3, maxBatches: 1_000 });
+  expect(done.more).toBe(false);
+  expect(done.counts).toEqual(census.counts);
+  expect(done.workers).toEqual(census.workers);
+  expect(done.deleted).toBe(census.deleted);
+  expect(Object.keys(census.workers).sort()).toEqual(["w1", "w2"]);
+  expect(store.pruneHistory({ dryRun: true }).deleted).toBe(0);
+});

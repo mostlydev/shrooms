@@ -467,6 +467,13 @@ inside that hour. Unknown or remote process liveness is preserved. For a stuck h
 takeover eligibility reported by `tt wait`; a single process-gone observation does not
 immediately revoke a live lease.
 
+A room that lives for months keeps its history bounded by count, never by age. Room maintenance
+deletes a member's delivery batches past its newest 20 once every event in them was read and
+nothing still names them, answered visitor questions past a room's newest 100 once every reply
+push settled (with their replies), and claimed invites past the latest per harness. Unanswered
+questions, unclaimed invites and member tombstones that refuse an ended or removed session are
+kept.
+
 ### Room goals
 
 `tt join` and a successful `tt take` show a short summary of open room goals and blockers
