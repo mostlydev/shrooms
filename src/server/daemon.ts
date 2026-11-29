@@ -32,6 +32,8 @@ export const PROBE_TIMEOUT_MS = 5_000;
 export const BOOT_START_CAP = 2;
 export const BOOT_STAGGER_MS = 3_000;
 
+type PriorGenerationHold = "prior_generation_alive" | "prior_generation_unknown";
+
 export type ProcessLivenessReader = (pid: number, processStartedAt: string) => "alive" | "gone" | "unknown";
 
 export interface ServerOptions {
@@ -99,6 +101,7 @@ export class Server {
   /** The last state a generation's own events reported, restored after an unknown probe. */
   private readonly reportedState = new Map<string, GenerationState>();
   private reconciled = false;
+  private priorWorkers = new Map<string, PriorGenerationHold>();
   private readonly tickWaitMs: number;
   private readonly bridge: RoomBridge | null;
   private readonly socketPath: string | null;
@@ -156,18 +159,7 @@ export class Server {
    * before the first tick.
    */
   reconcileStartup(): void {
-    for (const row of this.store.liveGenerations()) {
-      const liveness = row.pid === null || row.process_started_at === null
-        ? "unknown" : this.processLiveness(row.pid, row.process_started_at);
-      if (liveness === "gone") {
-        this.store.endGeneration(row.worker_id, row.generation, this.at(), { reason: "gone_at_startup" });
-        if (this.socketPath && row.delivery_token_hash) {
-          this.forgetRoomGeneration(`${this.socketPath}#${row.worker_id}@${row.generation}`, row.delivery_token_hash, row.worker_id);
-        }
-      } else {
-        this.store.hold(row.worker_id, liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown", this.at());
-      }
-    }
+    this.refreshPriorGenerations("gone_at_startup");
     // A daemon crash must not silently lose enrolment between reserving it
     // and writing it, or replay a possibly accepted bootstrap prompt.
     for (const row of this.store.db.prepare<[], { worker_id: string }>(`SELECT DISTINCT b.worker_id
@@ -205,11 +197,46 @@ export class Server {
   /** Each worker is reconciled independently and boundedly: one hung handshake freezes no other. */
   async tick(): Promise<number | null> {
     if (!this.reconciled) throw new ServerError("Reconcile recorded generations before the first tick.");
+    this.refreshPriorGenerations("prior_generation_gone");
     this.refreshFolderHolds();
     this.scheduleStarts();
     await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
     if (!this.shuttingDown) this.reapGuards();
     return this.nextStartDelay();
+  }
+
+  /** Close unowned generations only after proving their exact process has exited. */
+  private refreshPriorGenerations(reason: "gone_at_startup" | "prior_generation_gone"): void {
+    const holds = new Map<string, PriorGenerationHold>();
+    for (const row of this.store.liveGenerations()) {
+      if (this.starting.has(row.worker_id) || this.pendingStarts.has(row.worker_id) ||
+          this.handles.get(row.worker_id)?.generation === row.generation) continue;
+      const liveness = row.pid === null || !row.process_started_at?.trim()
+        ? "unknown" : this.processLiveness(row.pid, row.process_started_at);
+      if (liveness !== "gone") {
+        if (holds.get(row.worker_id) !== "prior_generation_alive") {
+          holds.set(row.worker_id, liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown");
+        }
+        continue;
+      }
+      this.store.endGeneration(row.worker_id, row.generation, this.at(), { reason });
+      if (this.socketPath && row.delivery_token_hash) {
+        this.forgetRoomGeneration(`${this.socketPath}#${row.worker_id}@${row.generation}`, row.delivery_token_hash, row.worker_id);
+      }
+    }
+    this.priorWorkers = holds;
+    this.store.transaction(() => {
+      for (const worker of this.store.workers()) {
+        const previous = worker.hold_reason;
+        const priorHold = previous === "prior_generation_alive" || previous === "prior_generation_unknown";
+        const hold = holds.get(worker.worker_id);
+        if (hold && (!previous || priorHold) && previous !== hold) {
+          this.store.hold(worker.worker_id, hold, this.at());
+        } else if (!hold && priorHold) {
+          this.store.releaseHold(worker.worker_id, previous, this.at());
+        }
+      }
+    });
   }
 
   /** A missing folder holds the worker. A returned folder clears only that hold. */
@@ -233,7 +260,7 @@ export class Server {
     // one, so a late tick cannot launch every overdue worker at once.
     const limit = this.handles.size === 0 ? BOOT_START_CAP : 1;
     const waiting = this.store.workers().filter(worker => {
-      if (worker.desired !== "running" || worker.hold_reason) return false;
+      if (worker.desired !== "running" || worker.hold_reason || this.priorWorkers.has(worker.worker_id)) return false;
       if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
           this.starting.has(worker.worker_id) || this.stopping.has(worker.worker_id)) return false;
       return true;
@@ -343,7 +370,7 @@ export class Server {
     // The tick's snapshot can be stale: another worker's reconcile may have held or stopped this one.
     const current = this.store.worker(worker.worker_id);
     if (!current || current.desired !== "running" || current.hold_reason || this.starting.has(worker.worker_id) ||
-        this.stopping.has(worker.worker_id)) return;
+        this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id)) return;
     if (worker.restart_next) this.store.clearRestart(worker.worker_id);
     if (worker.next_start_at && Date.parse(worker.next_start_at) > this.now().getTime()) return;
     if (this.shuttingDown) return;
