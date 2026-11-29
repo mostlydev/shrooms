@@ -706,6 +706,23 @@ export interface OverseerInboxSummary {
   reachable: boolean;
 }
 
+export interface OverseerApprovalRequest {
+  caller: Pick<OverseerInboxSummary, "alias" | "agent_id" | "transport"> & { pid: number };
+  previous?: Pick<OverseerInboxSummary, "agent_id" | "reachable">;
+  rooms: Array<{ room_id: string; canonical_path: string }>;
+}
+
+export interface PendingOverseerApproval {
+  request: OverseerApprovalRequest;
+  commit(): OverseerInboxSummary;
+  registerForManualApproval?(): void;
+}
+
+export interface OverseerApprovalResult {
+  overseer_approval: "approved" | "declined" | "needs_operator" | "preserved" | "changed";
+  overseer_message: string;
+}
+
 export interface RoomOverseerSummary extends OverseerInboxSummary {
   room_id: string;
   pending: number;

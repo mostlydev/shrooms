@@ -1,3 +1,5 @@
+import type { ApprovalPrompter } from "../overseer-approval.js";
+import { approveOverseerAfterLaunch } from "./overseer-approval.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
@@ -61,6 +63,7 @@ const ALLOWED_INVITE_OPTIONS = new Set([
 ]);
 
 export interface InviteCommandOptions {
+  approvalPrompter?: ApprovalPrompter;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -229,35 +232,23 @@ export async function handleInviteCommand(
     throw new Error(occupied.detail);
   }
 
-  if (mode === "headless") {
-    await inviteHeadless(runtime, parsed, room, harness, identity, {
-      env,
-      platform,
-      preview,
-      restricted,
-      model,
-      autoHeadless,
-      dataDir,
-      options
-    });
-    return;
-  }
-
-  await invitePane(runtime, parsed, room, harness, identity, {
-    env,
-    platform,
-    preview,
-    model,
-    dataDir,
-    panes,
-    readMembers,
-    options
-  });
+  const result = mode === "headless"
+    ? await inviteHeadless(runtime, room, harness, identity, {
+        env, platform, preview, restricted, model, autoHeadless, dataDir, options
+      })
+    : await invitePane(runtime, room, harness, identity, {
+        env, platform, preview, model, dataDir, panes, readMembers, options
+      });
+  const launched = result.mode === "headless"
+    ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
+  const approval = launched && !preview
+    ? await approveOverseerAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
+  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
+  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.overseer_message].filter(Boolean).join("\n"));
 }
 
 async function inviteHeadless(
   runtime: Runtime,
-  parsed: ParsedCommand,
   room: PathRoom,
   harness: LaunchAgent,
   identity: DerivedIdentity,
@@ -271,7 +262,7 @@ async function inviteHeadless(
     dataDir: string;
     options: InviteCommandOptions;
   }
-): Promise<void> {
+): Promise<InviteHeadlessResult> {
   const actor = identity.agent_id;
   const { env, platform, preview, restricted, model, autoHeadless, dataDir, options } = context;
   const launchctl = options.launchctl ?? systemLaunchctl;
@@ -351,8 +342,7 @@ async function inviteHeadless(
       service,
       next_steps: buildNextSteps(service)
     };
-    printResult(parsed, result, () => renderHeadlessInvite(result));
-    return;
+    return result;
   }
 
   const inviteId = randomUUID();
@@ -464,13 +454,12 @@ async function inviteHeadless(
     service,
     next_steps: buildNextSteps(service)
   };
-  printResult(parsed, result, () => renderHeadlessInvite(result));
   if (service.state === "not_started") process.exitCode = 1;
+  return result;
 }
 
 async function invitePane(
   runtime: Runtime,
-  parsed: ParsedCommand,
   room: PathRoom,
   harness: LaunchAgent,
   identity: DerivedIdentity,
@@ -484,7 +473,7 @@ async function invitePane(
     readMembers: () => ReturnType<Runtime["commands"]["getRoomState"]>["members"];
     options: InviteCommandOptions;
   }
-): Promise<void> {
+): Promise<InvitePaneResult> {
   const actor = identity.agent_id;
   const { env, platform, preview, model, dataDir, panes, readMembers, options } = context;
   const readStartTime = options.readStartTime ?? createSystemStartTimeReader();
@@ -529,9 +518,8 @@ async function invitePane(
         plan,
         next_steps: []
       };
-      printResult(parsed, result, () => renderPaneInvite(result));
       if (plan.status !== "ready") process.exitCode = 1;
-      return;
+      return result;
     }
 
     // Re-check admission & seat census under the launch lock before mutating anything.
@@ -558,9 +546,8 @@ async function invitePane(
         plan,
         next_steps: []
       };
-      printResult(parsed, result, () => renderPaneInvite(result));
       process.exitCode = 1;
-      return;
+      return result;
     }
 
     // Reserve the room_invites token before launch so TT_INVITE_ID resolves on
@@ -629,8 +616,8 @@ async function invitePane(
       launch,
       next_steps: launch.next_steps
     };
-    printResult(parsed, result, () => renderPaneInvite(result));
     if (!ok) process.exitCode = 1;
+    return result;
   } finally {
     release();
   }

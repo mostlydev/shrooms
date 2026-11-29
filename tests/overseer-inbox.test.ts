@@ -1,3 +1,4 @@
+import { fulfillOverseerApproval } from "../src/cli/overseer-approval.js";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -333,4 +334,89 @@ test("retains pull events even without a native designation", () => {
     { blocker_id: blocker.blocker_id, goal_id: null, status: "open", body: "Still visible" },
     { blocker_id: blocker.blocker_id, goal_id: null, status: "withdrawn", reason: "No longer relevant." }
   ]);
+});
+
+test("one same-alias approval transfers every designation and fails outstanding old deliveries", async () => {
+  const f = setup();
+  const old = f.register("alpha", ALPHA);
+  f.designate("alpha");
+  const secondPath = path.join(f.dir, "second");
+  fs.mkdirSync(secondPath);
+  const second = f.service.openRoom({ context_path: secondPath });
+  f.service.setRoomOverseer({ room_id: second.room_id, agent_id: OPERATOR, alias: "alpha" });
+  f.open("Outstanding decision");
+  const pending = f.service.prepareOverseerTakeover({ alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") });
+  expect(pending.request.previous).toMatchObject({ agent_id: old.agent_id, reachable: true });
+  expect(pending.request.rooms.map(room => room.room_id).sort()).toEqual([f.roomId, second.room_id].sort());
+  expect(f.service.getRoomOverseer(f.roomId)?.agent_id).toBe(ALPHA);
+  expect(pending.commit().agent_id).toBe(BETA);
+  expect(() => pending.commit()).toThrow("changed while approval was pending");
+  for (const roomId of [f.roomId, second.room_id]) {
+    expect(f.service.getRoomOverseer(roomId)).toMatchObject({ alias: "alpha", agent_id: BETA });
+    expect(f.service.getRecentRoomEvents({ room_id: roomId, limit: 10 })).toContainEqual(expect.objectContaining({
+      event_type: "overseer_changed", payload: expect.objectContaining({ body: `Overseer alpha moved to ${BETA}` })
+    }));
+  }
+  expect(f.rows()).toMatchObject([{ status: "failed" }]);
+  await f.service.flushWakes();
+  expect(f.requests).toHaveLength(0);
+});
+
+test("takeover refuses room membership and rolls back if the approved room roster changes", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  const input = { alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") };
+  f.service.joinPath({ agent_id: BETA, room_id: f.roomId, context_path: f.workspace });
+  expect(() => f.service.prepareOverseerTakeover(input)).toThrow("cannot oversee that same room");
+  f.service.leaveRoom({ agent_id: BETA, room_id: f.roomId });
+  const pending = f.service.prepareOverseerTakeover(input);
+  f.designate(null);
+  expect(() => pending.commit()).toThrow("changed while approval was pending");
+  expect(f.register("alpha", ALPHA).agent_id).toBe(ALPHA);
+});
+
+test("automatic designation verifies the intended inbox and preserves existing designations", () => {
+  const f = setup();
+  const input = { room_id: f.roomId, alias: "alpha", agent_id: ALPHA, endpoint: f.endpoint("alpha"), automatic: true };
+  const initial = f.service.prepareOverseerDesignation(input);
+  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
+  expect("request" in initial).toBe(true);
+  if (!("request" in initial)) throw new Error("missing approval");
+  f.register("latest", BETA);
+  f.designate("latest");
+  expect(() => initial.commit()).toThrow("changed while approval was pending");
+  expect(f.service.prepareOverseerDesignation(input)).toEqual({ preserved: "latest" });
+  f.designate(null);
+  const pending = f.service.prepareOverseerDesignation(input);
+  if (!("request" in pending)) throw new Error("missing approval");
+  f.gone.add("harness:alpha");
+  expect(() => pending.commit()).toThrow("changed while approval was pending");
+  f.gone.clear();
+  expect(pending.commit()).toMatchObject({ alias: "alpha", agent_id: ALPHA });
+  expect(f.service.prepareOverseerDesignation(input)).toEqual({});
+});
+
+test.each(["declined", "timed_out"] as const)("a %s transfer preserves the original inbox and pending deliveries", async decision => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.open("Outstanding decision");
+  const pending = f.service.prepareOverseerTakeover({ alias: "alpha", agent_id: BETA, endpoint: f.endpoint("latest") });
+  const result = await fulfillOverseerApproval(pending, "Register the current session from the operator shell.", async () => decision);
+  expect(result.overseer_approval).toBe(decision === "declined" ? "declined" : "needs_operator");
+  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", agent_id: ALPHA, pending: 1 });
+  expect(f.rows()).toMatchObject([{ status: "pending" }]);
+});
+
+test("re-registering the same native tuple changes the approved inbox identity", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  const pending = f.service.prepareOverseerDesignation({ room_id: f.roomId, alias: "alpha",
+    agent_id: ALPHA, endpoint: f.endpoint("alpha"), automatic: true });
+  if (!("request" in pending)) throw new Error("missing approval");
+  expect(f.service.unregisterOverseer({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
+  f.register("alpha", ALPHA);
+  expect(() => pending.commit()).toThrow("changed while approval was pending");
+  expect(f.service.getRoomOverseer(f.roomId)).toBeNull();
 });

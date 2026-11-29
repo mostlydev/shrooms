@@ -16,7 +16,7 @@ import { handleRoomCommand, briefTarget } from "../src/cli/room-admin.js";
 import { formatChatEvent } from "../src/cli/chat-format.js";
 import { formatEventLine } from "../src/cli/event-stream.js";
 import { RESTRICTED_WORKER_NOTE } from "../src/cli/supervisor-commands.js";
-import { readLaunchRecord } from "../src/launch-record.js";
+import { acquireLaunchLock, readLaunchRecord } from "../src/launch-record.js";
 import { findOccupiedSeat } from "../src/seat-census.js";
 import { launchAgentPath } from "../src/supervisor/launchd.js";
 import { prepareSupervisorRoot } from "../src/supervisor/root.js";
@@ -632,4 +632,31 @@ describe("compiled CLI routing for tt invite and tt room invite", () => {
     expect(transcript).toContain("invited codex (headless)");
     expect(transcript).toContain("invited by try-lead");
   });
+});
+
+test("pane invite releases its room lock before waiting for local designation approval", async () => {
+  const t = createTestEnv({ withHerdr: true });
+  const herdr = new FakeHerdr();
+  const commit = vi.fn();
+  t.commands.prepareOverseerDesignation = () => ({ request: {
+    caller: { alias: "fixture", agent_id: "codex:fixture", transport: "codex_queue", pid: 1234 },
+    rooms: [{ room_id: t.room.room_id, canonical_path: t.room.canonical_path }]
+  }, commit });
+  let observedLaunch = false;
+  const prompt = vi.fn(async () => {
+    const didStart = herdr.calls.some(call => call[0] === "agent" && call[1] === "start");
+    acquireLaunchLock(t.dataDir, t.room.canonical_path, { timeoutMs: 10 })();
+    observedLaunch = didStart;
+    return "unavailable" as const;
+  });
+  const result = await t.runInvite(["claude", "--pane"], {
+    runner: herdr.runner, joinTimeoutMs: 0, env: { ...t.env, CODEX_THREAD_ID: "b906826a-c8a9-4e27-ad16-1bdfc68fa212" },
+    approvalPrompter: prompt
+  });
+  expect(prompt).toHaveBeenCalledOnce();
+  expect(observedLaunch).toBe(true);
+  expect(result).toMatchObject({ overseer_approval: "needs_operator" });
+  expect(result.invite).toBeDefined();
+  expect(t.commands.getRoomOverseer(t.room.room_id)).toBeNull();
+  expect(commit).not.toHaveBeenCalled();
 });

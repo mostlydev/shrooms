@@ -1,3 +1,7 @@
+import { ProtocolError } from "../errors.js";
+import { detectVisitorReturnAddress } from "../native-wake.js";
+import { requestOverseerApproval, type ApprovalPrompter } from "../overseer-approval.js";
+import { approveRoomOverseer, fulfillOverseerApproval } from "./overseer-approval.js";
 import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
@@ -72,7 +76,9 @@ function formatOverseer(inbox: RoomOverseerSummary | null): string {
   return `Overseer ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed`;
 }
 
-export function handleOverseerCommand(runtime: Runtime, parsed: ParsedCommand): void {
+export async function handleOverseerCommand(
+  runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestOverseerApproval
+): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(OVERSEER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(OVERSEER_USAGE);
@@ -82,8 +88,22 @@ export function handleOverseerCommand(runtime: Runtime, parsed: ParsedCommand): 
   const identity = deriveCliIdentity(parsed);
   if (action === "register") {
     if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use overseer set to designate it for a room.");
-    const inbox = runtime.commands.registerOverseer(identity, alias);
-    printResult(parsed, inbox, () => `Registered overseer inbox ${inbox.alias} via ${inbox.transport}.`);
+    try {
+      const inbox = runtime.commands.registerOverseer(identity, alias);
+      printResult(parsed, inbox, () => `Registered overseer inbox ${inbox.alias} via ${inbox.transport}.`);
+    } catch (error) {
+      if (!(error instanceof ProtocolError) || error.code !== "overseer_alias_in_use") throw error;
+      const endpoint = detectVisitorReturnAddress(process.env, identity);
+      if (!endpoint || !identity.process_metadata.harness_name || hasOption(parsed, "agent")) throw error;
+      const takeover = runtime.commands.prepareOverseerTakeover({ alias, agent_id: identity.agent_id, endpoint });
+      const normalized = takeover.request.caller.alias;
+      const commands = takeover.request.rooms.map(room => `tt overseer set ${normalized} --in ${room.room_id}`);
+      const fallback = [`From the operator shell run tt overseer unregister ${normalized}.`,
+        `From the new session run tt overseer register ${normalized}.`,
+        ...(commands.length ? [`From the operator shell restore the rooms with ${commands.join(" and ")}.`] : [])].join(" ");
+      const result = await fulfillOverseerApproval(takeover, fallback, prompt);
+      printResult(parsed, { ...result, alias: normalized }, () => result.overseer_message);
+    }
     return;
   }
   if (action === "unregister") {
@@ -94,6 +114,13 @@ export function handleOverseerCommand(runtime: Runtime, parsed: ParsedCommand): 
   }
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
   const room = briefTarget(runtime, parsed, undefined);
+  if (action === "set" && !identity.agent_id.startsWith("human:")) {
+    const result = await approveRoomOverseer(runtime, room.room_id, identity, process.env, alias!, prompt);
+    const overseer = runtime.commands.getRoomOverseer(room.room_id);
+    printResult(parsed, { room_id: room.room_id, overseer, ...result },
+      () => result?.overseer_message ?? formatOverseer(overseer));
+    return;
+  }
   const inbox = action === "show" ? runtime.commands.getRoomOverseer(room.room_id)
     : runtime.commands.setRoomOverseer(identity, { room_id: room.room_id, alias: action === "clear" ? null : alias });
   printResult(parsed, { room_id: room.room_id, overseer: inbox }, () => formatOverseer(inbox));

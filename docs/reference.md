@@ -1465,3 +1465,10 @@ For launchd executable paths, recovery fences and known limits, see
 The operator can designate a registered inbox with `tt overseer set <alias> --in <room>` or `/overseer set <alias>` in chat. Verified `overseer <alias>` events carry the operator's authority within the room and any scoped relay. The operator controls designation and may reserve decisions for personal confirmation. Ordinary `visitor <id>` requests carry the sender's own authority. A visitor can propose a blocker answer with `tt room ask`. If there is no designation or the designated process is confirmed gone, legacy outside resolutions still work and print the command to designate the current inbox. An inconclusive liveness check leaves the designation in effect. Such a resolution carries the visitor’s own authority. Room brief, room list, and the chat `/who` and `/overseer` views show the designation.
 
 The service verifies the local harness session and process against the designated inbox. The CLI's identity checks assume cooperating processes running under the same user account.
+
+
+A native harness that starts or invites agents to a room without an overseer asks for one local approval after it completes the launch. The approval shows the caller’s alias, harness, agent ID, PID, and target room. `tt overseer set <alias> --in <room>` from that harness can request the same approval for its own inbox. A local operator shell or chat `/overseer set` can designate directly. On SSH, when no local prompt is available, or after 90 seconds without a decision, the command prints the operator-shell command. A decline leaves the designation unchanged.
+
+When a native overseer restarts, `tt overseer register <alias>` can request one approval to replace the previous session and move every room using that alias. The prompt lists both sessions and the affected rooms. Rooms or inbox changes during review invalidate the approval.
+
+The browser form runs on loopback. Separate URL and form tokens prevent blind posts and cross-site forgery. A same-user process that can read the opener’s arguments can fetch the page and approve itself. The prompt relies on the same-user trust model.
