@@ -426,6 +426,39 @@ describe("inviting from chat", () => {
     });
   });
 
+  test("quitting chat stops waiting for a pane while a late join can still claim its invite", async () => {
+    const t = createTestEnv({ withHerdr: true });
+    const herdr = new FakeHerdr();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.resume();
+    const operator = deriveHumanCliIdentity({ username: "try-lead", sessionKind: "human_chat" });
+    let exited = false;
+    const chat = runChatSession({
+      runtime: t.runtime, identity: operator, context_path: t.repo, room_id: t.room.room_id,
+      input, output, terminal: false, color: false, history: 0, show_turn_events: false, poll_ms: 5,
+      inviteOptions: { ...t.inviteOptions, runner: herdr.runner, joinTimeoutMs: 3_500 }
+    }).then(() => { exited = true; });
+    try {
+      input.write("/invite codex\n");
+      await vi.waitFor(() => expect(readLaunchRecord(t.dataDir, t.room.canonical_path)?.agents.codex?.state).toBe("started"));
+      input.write("/quit\n");
+      await vi.waitFor(() => expect(exited).toBe(true));
+    } finally {
+      input.end();
+      await chat;
+    }
+
+    const invites = t.commands.listRoomInvites({ room_id: t.room.room_id, pending_only: true });
+    expect(invites).toMatchObject([{ harness: "codex", invited_by: operator.agent_id }]);
+    expect(t.commands.getRoomEvents({ room_id: t.room.room_id, include_all: true })
+      .filter((event) => event.event_type === "invite")).toHaveLength(1);
+    const codex = deriveHarnessCliIdentity({ env: { CODEX_THREAD_ID: "late-pane" } })!;
+    t.commands.joinPath(codex, { context_path: t.repo, room_id: t.room.room_id, invite_id: invites[0].invite_id });
+    expect(t.commands.getRoomState({ room_id: t.room.room_id }).members)
+      .toContainEqual(expect.objectContaining({ agent_id: codex.agent_id, invited_by: operator.agent_id }));
+  });
+
   test("the member menu can invite into an empty room through the pane launch path", async () => {
     const t = createTestEnv({ withHerdr: true });
     const herdr = new FakeHerdr();

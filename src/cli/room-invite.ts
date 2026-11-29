@@ -2,9 +2,10 @@ import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch, approveSetKeeperAfterLaunch, type SetKeeperApprovalResult } from "./keeper-approval.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
 import { createSystemStartTimeReader, type StartTimeReader } from "../launch-identity.js";
-import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
+import { acquireLaunchLock, readLaunchRecord, type LaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import {
   findOccupiedSeat,
@@ -95,6 +96,7 @@ export interface InviteCommandOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   joinTimeoutMs?: number;
+  signal?: AbortSignal;
   onProgress?: (message: string) => void;
 }
 
@@ -297,6 +299,7 @@ export async function inviteToRoom(
   identity: DerivedIdentity,
   options: InviteCommandOptions & { mode?: InviteMode; preview?: boolean; restricted?: boolean; model?: string } = {}
 ): Promise<InviteResult> {
+  options.signal?.throwIfAborted();
   const room = runtime.commands.assertRoomAdmission(roomId);
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -692,7 +695,15 @@ async function invitePane(
       emit_event: false
     });
 
+    const launchRecord: LaunchRecord = record ?? {
+      canonical_path: plan.canonical_path,
+      chat_pane_id: null,
+      agents: {},
+      updated_at: new Date((options.now ?? Date.now)()).toISOString()
+    };
+    const previousAgent = launchRecord.agents[harness];
     const startupAbort = new AbortController();
+    const signal = options.signal ? AbortSignal.any([startupAbort.signal, options.signal]) : startupAbort.signal;
     const cancelStartup = () => startupAbort.abort();
     process.once("SIGINT", cancelStartup);
     process.once("SIGTERM", cancelStartup);
@@ -701,18 +712,26 @@ async function invitePane(
       launch = await executeWorkspaceLaunch(plan, {
         runner: panes.runner,
         startRunner: panes.startRunner,
-        signal: startupAbort.signal,
+        signal,
         readStartTime,
         readMembers: () => readMembers(),
         dataDir,
-        record,
+        record: launchRecord,
         joinTimeoutMs: options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS,
-        sleep: options.sleep,
+        sleep: options.sleep ?? ((ms) => sleep(ms, undefined, { signal })),
         now: options.now,
         onProgress: options.onProgress
       });
     } catch (error) {
-      runtime.commands.deleteUnjoinedRoomInvite(room.room_id, inviteId);
+      const agent = launchRecord.agents[harness];
+      // After a start may have reached the pane, keep the invitation so a
+      // late join can still claim it, even if the console stopped waiting.
+      if (agent && agent !== previousAgent && agent.pane_id &&
+          ["starting", "started", "confirmed", "ambiguous"].includes(agent.state)) {
+        runtime.commands.publishRoomInviteEvent(room.room_id, inviteId);
+      } else {
+        runtime.commands.deleteUnjoinedRoomInvite(room.room_id, inviteId);
+      }
       throw error;
     } finally {
       process.off("SIGINT", cancelStartup);

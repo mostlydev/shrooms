@@ -637,10 +637,14 @@ export async function runChatSession(
   };
   let memberMenu: MemberMenu | null = null;
   let pendingInvite: Promise<void> | undefined;
+  const inviteAbort = new AbortController();
   const invite = (harness: LaunchAgent) => {
     if (pendingInvite) { print("An invite is already in progress."); return; }
     print(`Inviting ${seatHarnessLabel(harness)}…`);
-    pendingInvite = inviteToRoom(runtime, roomId, harness, identity, options.inviteOptions).then((result) => {
+    pendingInvite = inviteToRoom(runtime, roomId, harness, identity, {
+      ...options.inviteOptions,
+      signal: inviteAbort.signal
+    }).then((result) => {
       if (closed) return;
       // The transcript includes the durable invite event. Keep the launch
       // result too, since it explains the mode and any service/startup issue.
@@ -1443,6 +1447,7 @@ export async function runChatSession(
     );
   };
   const stop = () => {
+    inviteAbort.abort();
     if (closed && !screenActive && !inlineActive && !rl) return;
     closed = true;
     if (frameTimer) clearTimeout(frameTimer);
