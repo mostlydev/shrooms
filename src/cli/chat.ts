@@ -41,7 +41,7 @@ import {
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
 import { createDeclaredRoom } from "./room-admin.js";
-import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderPaneInvite, type InviteCommandOptions } from "./room-invite.js";
+import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
 import type { LaunchAgent } from "../workspace-launch.js";
 import { resolveChatKick } from "./chat-kick.js";
 import { kickAndStop, previewKickStop } from "./kick-stop.js";
@@ -648,7 +648,10 @@ export async function runChatSession(
       if (closed) return;
       // The transcript includes the durable invite event. Keep the launch
       // result too, since it explains the mode and any service/startup issue.
-      print(sanitizeChatText(result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result)));
+      const notices = result.mode === "headless"
+        ? [renderHeadlessInvite(result)]
+        : renderChatPaneInvite(result, options.inviteOptions);
+      for (const notice of notices) print(sanitizeChatText(notice));
       refreshMembers();
       refreshHeadless(true);
       redraw();

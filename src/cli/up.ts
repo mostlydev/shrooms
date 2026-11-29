@@ -16,6 +16,7 @@ import { resolveContextPath } from "../path-resolution.js";
 import { findOccupiedSeat, readSeatRoster, roomResolver, type RoomResolver, type SeatOccupant } from "../seat-census.js";
 import type { ServerWorkerStatus } from "../server/snapshot.js";
 import {
+  CHAT_HANDOVER_MS,
   DEFAULT_JOIN_TIMEOUT_MS,
   executeWorkspaceLaunch,
   type WorkspaceLaunchResult
@@ -179,7 +180,8 @@ export async function handleUpCommand(
   if (hasOption(parsed, "room") && !save) throw new Error("--room only applies with --save.");
   if ((choose || save) && hasOption(parsed, "print")) throw new Error("--print changes nothing; drop --choose or --save.");
   const topology = parseTopology(parsed);
-  const joinTimeoutMs = parseWaitTimeout(parsed) ?? DEFAULT_JOIN_TIMEOUT_MS;
+  const explicitTimeoutMs = parseWaitTimeout(parsed);
+  const joinTimeoutMs = explicitTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
   const contextPath = resolvedDirArg ?? getStringOption(parsed, "path") ?? cwd;
   const resolved = resolveContextPath(contextPath);
   const canonicalPath = resolved.canonical_context_path;
@@ -366,6 +368,10 @@ export async function handleUpCommand(
     const cancelStartup = () => startupAbort.abort();
     process.once("SIGINT", cancelStartup);
     process.once("SIGTERM", cancelStartup);
+    // The calling pane becomes chat only here (see localChatRoomId below), and
+    // joins then show in its transcript, so the launch hands over early.
+    const handsOverToChat = plan.topology === "here" && plan.chat.action === "launch" &&
+      terminal && !harnessShell && explicitTimeoutMs === undefined;
     let result: WorkspaceLaunchResult;
     try {
       result = await executeWorkspaceLaunch(plan, {
@@ -377,6 +383,7 @@ export async function handleUpCommand(
         dataDir,
         record,
         joinTimeoutMs,
+        ...(handsOverToChat ? { handoverMs: CHAT_HANDOVER_MS } : {}),
         sleep: options.sleep,
         now: options.now,
         onProgress: options.onResult ? undefined : (message) => { process.stderr.write(`[tt up] ${message}\n`); }
@@ -404,7 +411,7 @@ export async function handleUpCommand(
   if (completed) {
     const { result, plan, roomId } = completed;
     const approval = roomId && (result.status === "launched" || result.status === "nothing_to_do" ||
-      result.agents.some(agent => agent.state === "started" || agent.state === "confirmed"))
+      result.agents.some(agent => agent.state === "started" || agent.state === "confirmed" || agent.state === "joined_unverified"))
       ? await approveKeeperAfterLaunch(runtime, parsed, roomId, env, options.approvalPrompter) : undefined;
     printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result, { env, homeDir: options.homeDir }), approval?.keeper_message].filter(Boolean).join("\n"));
     if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;

@@ -856,6 +856,22 @@ export function renderPaneInvite(
   return lines.join("\n");
 }
 
+export function renderChatPaneInvite(
+  result: InvitePaneResult,
+  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
+): string[] {
+  if (result.status === "preview" || result.status === "blocked" || result.status === "needs_confirmation") {
+    return [renderPaneInvite(result, trustDisplay)];
+  }
+  const lines = result.folder_trust ? renderFolderTrustSummaryLines(result.folder_trust, trustDisplay) : [];
+  if (result.agent?.detail) lines.push(result.agent.detail);
+  lines.push(...result.next_steps);
+  const pane = result.agent?.pane_id ? ` (${result.agent.pane_id})` : "";
+  const state = result.agent?.state ?? result.status;
+  lines.push(`Invited ${seatHarnessLabel(result.harness)} in a pane: ${state}${pane}`);
+  return lines;
+}
+
 interface SetInviteRoomOutcome {
   canonical_path: string;
   room: string;
