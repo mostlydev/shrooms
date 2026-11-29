@@ -7,6 +7,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { resolveDataDir } from "../config.js";
 import { ProtocolError } from "../errors.js";
+import {
+  renderFolderTrustPreviewLines,
+  renderFolderTrustSummaryLines,
+  type FolderTrustEntry
+} from "../folder-trust.js";
 import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import { ROOM_DECLARATION_FILE, readDeclaration, resolveContextPath } from "../path-resolution.js";
@@ -282,8 +287,8 @@ function paneLaunchEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-async function preflightPanes(runtime: Runtime, plan: RoomMovePlan, destination: string, actor: string, destinationId?: string | null): Promise<void> {
-  if (!plan.panes.length) return;
+async function preflightPanes(runtime: Runtime, plan: RoomMovePlan, destination: string, actor: string, destinationId?: string | null): Promise<FolderTrustEntry[]> {
+  if (!plan.panes.length) return [];
   let preview: WorkspaceLaunchPlan | undefined;
   const parsed = parseCommand(["up", "--path", destination, "--agents", plan.panes.join(","), "--agent", actor,
     "--new-tab", "--print", ...(destinationId ? ["--in", destinationId] : [])]);
@@ -292,24 +297,32 @@ async function preflightPanes(runtime: Runtime, plan: RoomMovePlan, destination:
     const failures = preview?.checks.filter(check => check.status === "failed").map(check => check.detail).join(" ");
     throw new Error(`The destination pane launch is unavailable. ${failures ?? ""}`.trim());
   }
+  return preview.folder_trust ?? [];
 }
 
-async function openPanes(runtime: Runtime, move: RoomMove, actor: string, timeout: number | undefined): Promise<void> {
-  if (!move.plan.panes.length) return;
+async function openPanes(runtime: Runtime, move: RoomMove, actor: string, timeout: number | undefined): Promise<FolderTrustEntry[]> {
+  if (!move.plan.panes.length) return [];
   let result: WorkspaceLaunchResult | undefined;
   const parsed = parseCommand(["up", "--path", move.destination_path, "--in", move.destination_room_id!,
     "--agents", move.plan.panes.join(","), "--agent", actor, "--new-tab",
     ...(timeout === undefined ? [] : ["--timeout", `${timeout}ms`])]);
   await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, recoverStaleLaunches: false, onResult: value => { result = value; } });
+  const folderTrust = result?.folder_trust ?? [];
   if (!result || (result.status !== "launched" && result.status !== "nothing_to_do")) {
+    const trustLines = renderFolderTrustSummaryLines(folderTrust);
     const joins = (result?.agents ?? []).flatMap(({ agent, join_timed_out, pane_id }) => {
       if (!join_timed_out || !pane_id) return [];
-      const trust = agent === "opencode" ? "" : " A first-time folder trust prompt is a likely cause.";
+      const trustEntry = folderTrust.find((entry) => entry.agent === agent);
+      const trustApplied = trustEntry?.status === "marked" || trustEntry?.status === "already_trusted";
+      const trust = agent === "opencode" || trustApplied
+        ? ""
+        : " A first-time folder trust prompt is a likely cause.";
       return [`${agent} in pane ${sanitizeChatText(pane_id)} did not enroll within the join window.${trust}`];
     });
-    throw new Error(["The destination launch is incomplete.", ...joins, ...(result?.next_steps ?? []),
+    throw new Error(["The destination launch is incomplete.", ...trustLines, ...joins, ...(result?.next_steps ?? []),
       "Run the same move again after resolving the launch."].join("\n"));
   }
+  return folderTrust;
 }
 
 async function waitForHeadless(runtime: Runtime, move: RoomMove, dataDir: string, timeout: number): Promise<void> {
@@ -389,18 +402,28 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
       }
     }
     const plan = prior?.plan ?? makePlan(runtime, source, destination, dataDir);
+    let previewTrust: FolderTrustEntry[] = [];
     if (!prior?.completed_at) {
       checkLaunch(plan, destination, dataDir, Boolean(prior?.destination_room_id));
-      await preflightPanes(runtime, plan, destination, actor, prior?.destination_room_id);
+      previewTrust = await preflightPanes(runtime, plan, destination, actor, prior?.destination_room_id);
     }
     const roster = { panes: plan.panes, headless: plan.workers.map(item => ({ harness: item.spec.harness, worker: item.spec.worker_id })) };
     const warningsText = () => warnings.map(warning => `Warning · ${sanitizeChatText(warning)}`);
     if (preview) {
       const keeper = runtime.commands.getRoomKeeper(source.room_id);
-      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings, keeper }, () => [
+      printResult(parsed, {
+        status: "preview",
+        source: source.canonical_path,
+        destination,
+        roster,
+        warnings,
+        keeper,
+        ...(previewTrust.length > 0 ? { folder_trust: previewTrust } : {})
+      }, () => [
         `Move preview · ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
         `Panes · ${roster.panes.join(", ") || "none"}`, `Headless · ${roster.headless.map(worker => worker.worker).join(", ") || "none"}`,
         ...(keeper ? [`Carries keeper ${keeper.alias} (${sanitizeChatText(keeper.agent_id)})`] : []),
+        ...(previewTrust.length > 0 ? ["Folder trust:", ...renderFolderTrustPreviewLines(previewTrust)] : []),
         ...warningsText()
       ].join("\n"));
       return;
@@ -412,6 +435,7 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
       : null;
     releaseSource?.();
     releaseSource = undefined;
+    let folderTrust: FolderTrustEntry[] = [];
     if (!move.completed_at) {
       if (initial) {
         await runtime.commands.flushWakes(source.room_id);
@@ -427,16 +451,19 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
         move = runtime.commands.openMoveDestination(source.room_id, actor, snapshot, caller.process_metadata);
       }
       queueHeadless(move, dataDir, actor);
-      await openPanes(runtime, move, actor, timeout);
+      folderTrust = await openPanes(runtime, move, actor, timeout);
       await waitForHeadless(runtime, move, dataDir, timeout ?? 120_000);
       move = runtime.commands.finishRoomMove(source.room_id, actor, caller.process_metadata);
     }
     const reports = runtime.commands.getRoomDown(source.room_id);
     const unpushed = reports?.members.flatMap(member => member.report?.unpushed ?? []) ?? [];
     const dirty = reports?.members.filter(member => member.report?.git_state === "dirty").map(member => member.agent_id) ?? [];
+    const trustSummary = renderFolderTrustSummaryLines(folderTrust);
     printResult(parsed, { status: "moved", source: source.canonical_path, destination, roster, warnings, dirty, unpushed,
-      room_id: move.destination_room_id, handoff: move.snapshot_id }, () => [
+      room_id: move.destination_room_id, handoff: move.snapshot_id,
+      ...(folderTrust.length > 0 ? { folder_trust: folderTrust } : {}) }, () => [
       `Moved ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
+      ...trustSummary,
       ...(roster.headless.length ? [`Headless workers joined · ${roster.headless.map(worker => worker.worker).join(", ")}`] : []),
       ...(dirty.length ? [`Dirty work in the source · ${sanitizeChatText(dirty.join(", "))}`] : []),
       ...(unpushed.length ? [`Unpushed refs in the source · ${sanitizeChatText(unpushed.join(", "))}`] : []),

@@ -23,8 +23,15 @@ export default function setup() {
   process.env.TT_DISABLE_KEEPER_PROMPTS = "1";
   process.env.TALKING_STICK_DISABLE_SKILL_SYNC = "1";
   process.env.TT_DISABLE_SERVER_UPGRADE = "1";
-  // A test shell inside Antigravity should not supply a live conversation ID.
-  for (const name of ["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID"]) {
+  // A test shell inside a harness should not supply live session or config-dir overrides.
+  for (const name of [
+    "ANTIGRAVITY_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_TRAJECTORY_ID",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GROK_HOME"
+  ]) {
     delete process.env[name];
   }
   // Terminal-mode chat tests drive Node's readline directly, and readline
