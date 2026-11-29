@@ -154,3 +154,74 @@ export function listReleasedManagedGuards(db: SqliteDatabase, hostId: string, so
       AND (r.lease_id IS NOT g.lease_id OR r.owner IS NOT g.agent_id)`)
     .all(hostId, socket, socket);
 }
+
+export interface ManagedProcessProbe {
+  host_id: string;
+  pid: number;
+  process_started_at: string;
+}
+
+/**
+ * Removes departed/missing-room managed memberships and released/missing-room
+ * guards once their exact recorded process reads gone. Liveness probes run
+ * before taking the write transaction, and each row is re-checked before delete.
+ */
+export function pruneOrphanedManagedRecords(
+  db: SqliteDatabase,
+  isProcessGone: (target: ManagedProcessProbe) => boolean,
+  writeTransaction: <T>(fn: () => T) => T,
+  limit = 50
+): { memberships: number; guards: number } {
+  const membershipRows = db.prepare<[number], {
+    host_id: string; address: string; token_hash: string; room_id: string; agent_id: string;
+    pid: number; process_started_at: string;
+  }>(`SELECT m.host_id, m.address, m.token_hash, m.room_id, m.agent_id, m.pid, m.process_started_at
+    FROM managed_room_memberships m
+    LEFT JOIN path_rooms r ON r.room_id = m.room_id
+    WHERE m.departure IS NOT NULL OR r.room_id IS NULL
+    LIMIT ?`).all(limit);
+  const deadMemberships = membershipRows.filter((row) =>
+    isProcessGone({ host_id: row.host_id, pid: row.pid, process_started_at: row.process_started_at }));
+
+  const guardRows = db.prepare<[number], {
+    host_id: string; pid: number; process_started_at: string; room_id: string; agent_id: string; lease_id: string;
+  }>(`SELECT g.host_id, g.pid, g.process_started_at, g.room_id, g.agent_id, g.lease_id
+    FROM managed_room_guards g
+    LEFT JOIN path_rooms r ON r.room_id = g.room_id
+    WHERE r.room_id IS NULL OR r.owner IS NOT g.agent_id OR r.lease_id IS NOT g.lease_id
+    LIMIT ?`).all(limit);
+  const deadGuards = guardRows.filter((row) =>
+    isProcessGone({ host_id: row.host_id, pid: row.pid, process_started_at: row.process_started_at }));
+
+  if (!deadMemberships.length && !deadGuards.length) return { memberships: 0, guards: 0 };
+
+  return writeTransaction(() => {
+    let memberships = 0;
+    const deleteMembership = db.prepare(`DELETE FROM managed_room_memberships
+      WHERE host_id = ? AND address = ? AND token_hash = ? AND room_id = ? AND agent_id = ?
+        AND pid = ? AND process_started_at = ?
+        AND (departure IS NOT NULL OR NOT EXISTS (SELECT 1 FROM path_rooms r WHERE r.room_id = managed_room_memberships.room_id))`);
+    for (const row of deadMemberships) {
+      memberships += deleteMembership.run(
+        row.host_id, row.address, row.token_hash, row.room_id, row.agent_id, row.pid, row.process_started_at
+      ).changes;
+    }
+
+    let guards = 0;
+    const deleteGuard = db.prepare(`DELETE FROM managed_room_guards
+      WHERE host_id = ? AND pid = ? AND process_started_at = ?
+        AND room_id = ? AND agent_id = ? AND lease_id = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM path_rooms r
+          WHERE r.room_id = managed_room_guards.room_id
+            AND r.owner = managed_room_guards.agent_id
+            AND r.lease_id = managed_room_guards.lease_id
+        )`);
+    for (const row of deadGuards) {
+      guards += deleteGuard.run(
+        row.host_id, row.pid, row.process_started_at, row.room_id, row.agent_id, row.lease_id
+      ).changes;
+    }
+    return { memberships, guards };
+  });
+}

@@ -201,6 +201,7 @@ export class Server {
         else if (current.next_start_at) this.store.setNextStart(worker.worker_id, null);
       });
     }
+    this.store.pruneOrphanedWorkerRecords();
     this.reconciled = true;
   }
 

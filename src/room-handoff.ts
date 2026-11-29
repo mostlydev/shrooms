@@ -147,8 +147,10 @@ export class RoomHandoffStore {
     const snapshot = this.lookup(directory);
     if (!snapshot) return false;
     this.assertLocalLogbook(snapshot.declaration_id, snapshot.room_scope, roomId);
-    return this.db.prepare("UPDATE room_handoff_snapshots SET retired = 1 WHERE snapshot_id = ? AND retired = 0")
+    const cleared = this.db.prepare("UPDATE room_handoff_snapshots SET retired = 1 WHERE snapshot_id = ? AND retired = 0")
       .run(snapshot.snapshot_id).changes === 1;
+    if (cleared) this.pruneRetiredSnapshots();
+    return cleared;
   }
 
   private materialize(snapshot: SnapshotRow): RoomHandoffLogbook {
@@ -204,7 +206,40 @@ export class RoomHandoffStore {
       .run(snapshotId, identity.id, identity.scope, roomId, source.source_path, source.created_at, source.context,
         JSON.stringify(source.requested), afterEventSeq);
     for (const story of source.stories) this.saveStory(snapshotId, story);
+    this.pruneRetiredSnapshots();
     return { ...source, snapshot_id: snapshotId };
+  }
+
+  /** Removes retired snapshots for a deleted room; active snapshots survive moves and restarts. */
+  pruneRetiredForRoom(roomId: string): number {
+    return this.db.prepare("DELETE FROM room_handoff_snapshots WHERE source_room_id = ? AND retired = 1")
+      .run(roomId).changes;
+  }
+
+  /**
+   * Prunes retired handoff snapshots in small batches: deletes every retired
+   * snapshot whose source room is gone, and keeps at most the latest retired
+   * snapshot per (declaration_id, room_scope) for surviving rooms.
+   */
+  pruneRetiredSnapshots(limit = 50): number {
+    const ids = this.db.prepare<[number], { snapshot_id: string }>(`
+      SELECT snapshot_id FROM room_handoff_snapshots s
+      WHERE s.retired = 1
+        AND (
+          NOT EXISTS (SELECT 1 FROM path_rooms r WHERE r.room_id = s.source_room_id)
+          OR s.rowid NOT IN (
+            SELECT MAX(latest.rowid) FROM room_handoff_snapshots latest
+            WHERE latest.retired = 1
+            GROUP BY latest.declaration_id, latest.room_scope
+          )
+        )
+      ORDER BY s.rowid ASC
+      LIMIT ?
+    `).all(limit);
+    let deleted = 0;
+    const stmt = this.db.prepare("DELETE FROM room_handoff_snapshots WHERE snapshot_id = ? AND retired = 1");
+    for (const row of ids) deleted += stmt.run(row.snapshot_id).changes;
+    return deleted;
   }
 
   setActivityCursor(snapshotId: string, afterEventSeq: number): void {

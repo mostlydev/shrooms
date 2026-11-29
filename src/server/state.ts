@@ -279,6 +279,39 @@ export class ServerStore {
     return this.db.prepare<[string], WorkerRow>("SELECT * FROM workers WHERE worker_id = ?").get(workerId) ?? null;
   }
 
+  /**
+   * Removes a worker and every worker-owned record in server.sqlite. Deleting
+   * the worker row first cascades generations and bootstrap_sessions so inputs
+   * can be removed cleanly without violating bootstrap_sessions.input_id FK.
+   */
+  removeWorker(workerId: string): boolean {
+    return this.transaction(() => {
+      const removed = this.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(workerId).changes === 1;
+      this.db.prepare("DELETE FROM crashes WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM inputs WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM approvals WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM audit WHERE worker_id = ?").run(workerId);
+      return removed;
+    });
+  }
+
+  /** Sweeps pre-existing worker-owned rows whose worker no longer exists. */
+  pruneOrphanedWorkerRecords(limit = 50): number {
+    return this.transaction(() => {
+      let deleted = 0;
+      deleted += this.db.prepare(`DELETE FROM crashes WHERE rowid IN (
+        SELECT rowid FROM crashes WHERE worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
+      deleted += this.db.prepare(`DELETE FROM approvals WHERE approval_id IN (
+        SELECT approval_id FROM approvals WHERE worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
+      deleted += this.db.prepare(`DELETE FROM inputs WHERE input_id IN (
+        SELECT input_id FROM inputs WHERE worker_id NOT IN (SELECT worker_id FROM workers)
+          AND input_id NOT IN (SELECT input_id FROM bootstrap_sessions) LIMIT ?)`).run(limit).changes;
+      deleted += this.db.prepare(`DELETE FROM audit WHERE id IN (
+        SELECT id FROM audit WHERE worker_id IS NOT NULL AND worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
+      return deleted;
+    });
+  }
+
   workers(): WorkerRow[] {
     return this.db.prepare<[], WorkerRow>("SELECT * FROM workers ORDER BY worker_id").all();
   }

@@ -543,7 +543,7 @@ async function inviteHeadless(
       try {
         rollback.transaction(() => {
           if (applied.action === "added") {
-            rollback.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(applied.workerId);
+            rollback.removeWorker(applied.workerId);
           } else if (applied.previousRow) {
             rollback.db.prepare(
               `UPDATE workers

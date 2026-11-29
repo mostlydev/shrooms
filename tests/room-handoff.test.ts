@@ -157,6 +157,7 @@ test("read state is per reader and snapshot, even after a long quiet period", as
   expect(service.clearRoomHandoff(room_id, OPERATOR)).toBe(false);
   expect(service.showRoomHandoff(room_id)).toBeNull();
   expect(service.joinPath({ context_path: project, agent_id: BETA }).room_handoff).toBeUndefined();
-  expect(service.showRoomHandoff(room_id, first.snapshot_id)?.stories).toHaveLength(2);
+  // Only the latest retired snapshot is kept while the room lives; older superseded retired snapshots are pruned.
+  expect(service.showRoomHandoff(room_id, first.snapshot_id)).toBeNull();
   expect(service.showRoomHandoff(room_id, second.snapshot_id)).toMatchObject({ snapshot_id: second.snapshot_id });
 });

@@ -1,0 +1,440 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS,
+  attachmentsDir,
+  storeAttachment
+} from "../src/attachments.js";
+import { TalkingStickService } from "../src/service.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import {
+  recordManagedDeparture,
+  recordManagedGuard,
+  recordManagedMembership
+} from "../src/server/membership-gc.js";
+import { enableRoomHandoff } from "../src/room-handoff.js";
+import type { SqliteDatabase } from "../src/sqlite.js";
+import type { WorkerSpec } from "../src/server/adapter.js";
+
+const HOST = "test-host";
+const OPERATOR = "human:operator";
+const PNG_1X1 = Buffer.from(
+  "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+  "hex"
+);
+const PNG_OTHER = Buffer.from(
+  "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cf0000000301010018dd8db00000000049454e44ae426082",
+  "hex"
+);
+
+const tempDirs: string[] = [];
+const services: TalkingStickService[] = [];
+const stores: ServerStore[] = [];
+
+afterEach(() => {
+  while (services.length) services.pop()!.close();
+  while (stores.length) stores.pop()!.close();
+  while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+/** Walks sqlite_master to find every table that declares `columnName`. */
+function tablesWithColumn(db: SqliteDatabase, columnName: string): string[] {
+  const tables = db.prepare<[], { name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+  ).all();
+  return tables
+    .filter(({ name }) => {
+      const cols = db.prepare<[], { name: string }>(`PRAGMA table_info("${name}")`).all();
+      return cols.some((col) => col.name === columnName);
+    })
+    .map((row) => row.name);
+}
+
+function countMatching(db: SqliteDatabase, table: string, column: string, value: string | number): number {
+  return db.prepare<[string | number], { count: number }>(
+    `SELECT COUNT(*) AS count FROM "${table}" WHERE "${column}" = ?`
+  ).get(value)!.count;
+}
+
+describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
+  test("keeper inbox owner: unregistering removes every inbox-owned row across sqlite_master without touching other keepers", () => {
+    const dir = makeTempDir("tt-gc-keeper-");
+    const wsA = path.join(dir, "room-a");
+    const wsB = path.join(dir, "room-b");
+    fs.mkdirSync(wsA);
+    fs.mkdirSync(wsB);
+
+    let now = new Date("2026-03-01T12:00:00Z");
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      hostId: HOST,
+      now: () => now,
+      processLivenessChecker: () => "alive",
+      wakeTransport: {
+        async deliver() { return { delivered: true, transport: "manual" }; }
+      }
+    });
+    services.push(service);
+
+    const roomA = service.joinPath({ context_path: wsA, agent_id: "claude:a" }).room_id;
+    const roomB = service.joinPath({ context_path: wsB, agent_id: "claude:b" }).room_id;
+    service.saveRoomSet({ name: "set-a", members: [{ canonical_path: wsA, room_id: roomA }] });
+    service.saveRoomSet({ name: "set-b", members: [{ canonical_path: wsB, room_id: roomB }] });
+
+    const endpoint = (name: string, pid: number) => ({
+      transport: "codex_queue" as const,
+      address: name,
+      secret: null,
+      harness_session_id: `harness:${name}`,
+      host_id: HOST,
+      pid,
+      process_started_at: "Mon Mar  1 12:00:00 2026"
+    });
+    service.registerKeeper({ alias: "alpha", agent_id: "codex:alpha", endpoint: endpoint("alpha", 4001) });
+    service.registerKeeper({ alias: "beta", agent_id: "codex:beta", endpoint: endpoint("beta", 4002) });
+
+    const alphaInboxId = service.db.prepare<[string], { inbox_id: string }>(
+      "SELECT inbox_id FROM keeper_inboxes WHERE alias = ?"
+    ).get("alpha")!.inbox_id;
+    const betaInboxId = service.db.prepare<[string], { inbox_id: string }>(
+      "SELECT inbox_id FROM keeper_inboxes WHERE alias = ?"
+    ).get("beta")!.inbox_id;
+
+    // Designate both keepers on rooms and saved sets, add approval request rows and queued deliveries.
+    service.setRoomKeeper({ room_id: roomA, agent_id: OPERATOR, alias: "alpha" });
+    service.setRoomKeeper({ room_id: roomB, agent_id: OPERATOR, alias: "beta" });
+    service.setSetKeeper({ set_name: "set-a", agent_id: OPERATOR, alias: "alpha" });
+    service.setSetKeeper({ set_name: "set-b", agent_id: OPERATOR, alias: "beta" });
+    service.db.prepare(`INSERT INTO keeper_automatic_approval_requests (room_id, host_id, harness_session_id, status)
+      VALUES (?, ?, ?, 'approved'), (?, ?, ?, 'approved')`).run(roomA, HOST, "harness:alpha", roomB, HOST, "harness:beta");
+    service.db.prepare(`INSERT INTO set_keeper_automatic_requests (set_name, host_id, harness_session_id, roster_hash, status)
+      VALUES ('set-a', ?, ?, 'hash-a', 'approved'), ('set-b', ?, ?, 'hash-b', 'approved')`).run(HOST, "harness:alpha", HOST, "harness:beta");
+    service.addBlocker({ room_id: roomA, agent_id: "claude:a", body: "Question for alpha?" });
+    service.addBlocker({ room_id: roomB, agent_id: "claude:b", body: "Question for beta?" });
+
+    // Also plant a pre-existing orphaned keeper_deliveries row for a long-gone inbox_id.
+    service.db.prepare(`INSERT INTO keeper_deliveries
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status)
+      VALUES (999999, 'tok-orphan', ?, 'gone-inbox', 'codex:gone', 'harness:gone', ?, 'codex_queue', 'failed')`)
+      .run(roomA, HOST);
+
+    const inboxTables = tablesWithColumn(service.db, "inbox_id");
+    expect(inboxTables).toEqual(expect.arrayContaining([
+      "keeper_inboxes", "room_keepers", "set_keepers", "keeper_deliveries"
+    ]));
+
+    expect(service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
+    // Run one maintenance pass so pre-existing orphaned deliveries are swept too.
+    now = new Date(now.getTime() + 5_000);
+    service.listRooms();
+
+    for (const table of inboxTables) {
+      expect(countMatching(service.db, table, "inbox_id", alphaInboxId), `table ${table} retained alpha inbox_id`).toBe(0);
+      expect(countMatching(service.db, table, "inbox_id", betaInboxId), `table ${table} lost beta inbox_id`).toBeGreaterThan(0);
+    }
+    expect(countMatching(service.db, "keeper_deliveries", "inbox_id", "gone-inbox")).toBe(0);
+    expect(service.db.prepare("SELECT COUNT(*) AS count FROM keeper_automatic_approval_requests WHERE harness_session_id = ?")
+      .get("harness:alpha")).toEqual({ count: 0 });
+    expect(service.db.prepare("SELECT COUNT(*) AS count FROM set_keeper_automatic_requests WHERE harness_session_id = ?")
+      .get("harness:alpha")).toEqual({ count: 0 });
+    expect(service.db.prepare("SELECT COUNT(*) AS count FROM keeper_automatic_approval_requests WHERE harness_session_id = ?")
+      .get("harness:beta")).toEqual({ count: 1 });
+    expect(service.db.prepare("SELECT COUNT(*) AS count FROM set_keeper_automatic_requests WHERE harness_session_id = ?")
+      .get("harness:beta")).toEqual({ count: 1 });
+  });
+
+  test("worker owner: removing a worker clears every worker_id table in server.sqlite and maintenance prunes dead managed memberships and guards in rooms.sqlite", async () => {
+    const dir = makeTempDir("tt-gc-worker-");
+    const store = new ServerStore(serverDatabasePath(path.join(dir, "server")));
+    stores.push(store);
+
+    const spec = (worker_id: string): WorkerSpec => ({
+      worker_id,
+      harness: "claude",
+      cwd: dir,
+      permissions: { harness: "claude", mode: "default" },
+      env: []
+    });
+    const at = "2026-03-01T12:00:00.000Z";
+    for (const id of ["w1", "w2"]) {
+      store.addWorker(spec(id), OPERATOR, at);
+      store.recordGeneration({
+        worker_id: id,
+        generation: 1,
+        pid: id === "w1" ? 5001 : 5002,
+        process_started_at: "Mon Mar  1 12:00:00 2026",
+        pgid: 5000,
+        session_id: `sess-${id}`,
+        state: "idle",
+        started_at: at
+      });
+      store.claimBootstrap(id, `sess-${id}`, `boot-${id}`, 1, at);
+      store.journalInput({ input_id: `inp-${id}`, worker_id: id, generation: 1, mode: "start_turn", source: "native", created_at: at });
+      store.recordCrash(id, at);
+      store.recordApproval({ approval_id: `app-${id}`, worker_id: id, generation: 1, native_request_id: "req-1",
+        tool: "Bash", summary: "echo hi", detail: "echo hi", requested_at: at });
+      store.endGeneration(id, 1, at, { code: 0, signal: null });
+    }
+    // Pre-existing orphaned rows for a previously deleted worker.
+    store.db.prepare("INSERT INTO crashes (worker_id, at) VALUES ('w-old', ?)").run(at);
+    store.db.prepare(`INSERT INTO inputs (input_id, worker_id, generation, mode, source, state, created_at, updated_at)
+      VALUES ('inp-old', 'w-old', 1, 'start_turn', 'native', 'completed', ?, ?)`).run(at, at);
+    store.db.prepare(`INSERT INTO approvals (approval_id, worker_id, generation, native_request_id, tool, summary, status, requested_at)
+      VALUES ('app-old', 'w-old', 1, 'r', 'Bash', 'x', 'denied', ?)`).run(at);
+    store.audit(at, OPERATOR, "stop", "w-old");
+
+    const workerTables = tablesWithColumn(store.db, "worker_id");
+    expect(workerTables).toEqual(expect.arrayContaining([
+      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "audit"
+    ]));
+
+    expect(store.removeWorker("w1")).toBe(true);
+    expect(store.pruneOrphanedWorkerRecords()).toBe(4);
+
+    for (const table of workerTables) {
+      expect(countMatching(store.db, table, "worker_id", "w1"), `server table ${table} retained w1`).toBe(0);
+      expect(countMatching(store.db, table, "worker_id", "w-old"), `server table ${table} retained w-old`).toBe(0);
+      expect(countMatching(store.db, table, "worker_id", "w2"), `server table ${table} lost w2`).toBeGreaterThan(0);
+    }
+
+    // Managed memberships and guards in rooms.sqlite: dead departed/released rows purge, live ones stay.
+    const ws = path.join(dir, "repo");
+    fs.mkdirSync(ws);
+    const deadPids = new Set<number>([6001, 7001]);
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      processLivenessChecker: (target) => deadPids.has(target.pid ?? target.harness_pid ?? 0) ? "gone" : "alive"
+    });
+    services.push(service);
+
+    const liveMeta = (pid: number, session: string) => ({
+      harness_name: "claude",
+      harness_session_id: session,
+      harness_host_id: HOST,
+      harness_pid: pid,
+      harness_process_started_at: "Mon Mar  1 12:00:00 2026"
+    });
+    const { room_id } = service.joinPath({ context_path: ws, agent_id: "claude:w1", process_metadata: liveMeta(6001, "harness:s1") });
+    service.joinPath({ context_path: ws, agent_id: "claude:w2", process_metadata: liveMeta(6002, "harness:s2") });
+
+    recordManagedMembership(service.db, {
+      host_id: HOST, address: "/tmp/s.sock#w1@1", secret: "sec-1", harness_session_id: "harness:s1", room_id, agent_id: "claude:w1"
+    });
+    recordManagedMembership(service.db, {
+      host_id: HOST, address: "/tmp/s.sock#w2@1", secret: "sec-2", harness_session_id: "harness:s2", room_id, agent_id: "claude:w2"
+    });
+    const claim = await service.waitForTurn({ room_id, agent_id: "claude:w1", max_wait_ms: 0 });
+    expect(claim.status).toBe("your_turn");
+    if (claim.status !== "your_turn") throw new Error("expected your_turn");
+    recordManagedGuard(service.db, {
+      host_id: HOST, address: "/tmp/s.sock#w1@1", secret: "sec-1", lease_id: claim.lease_id,
+      pid: 7001, process_started_at: "Mon Mar  1 12:00:00 2026", room_id, agent_id: "claude:w1"
+    });
+    service.releaseStick({
+      room_id,
+      agent_id: "claude:w1",
+      lease_id: claim.lease_id,
+      expected_turn_id: claim.turn_id,
+      handoff: { status: "done", next_action: "next" }
+    });
+    const claim2 = await service.waitForTurn({ room_id, agent_id: "claude:w2", max_wait_ms: 0 });
+    expect(claim2.status).toBe("your_turn");
+    if (claim2.status !== "your_turn") throw new Error("expected your_turn");
+    recordManagedGuard(service.db, {
+      host_id: HOST, address: "/tmp/s.sock#w2@1", secret: "sec-2", lease_id: claim2.lease_id,
+      pid: 7002, process_started_at: "Mon Mar  1 12:00:00 2026", room_id, agent_id: "claude:w2"
+    });
+
+    recordManagedDeparture(service.db, room_id, "claude:w1", "room_removed", at);
+    service.listRooms();
+
+    expect(service.db.prepare("SELECT agent_id FROM managed_room_memberships ORDER BY agent_id").all())
+      .toEqual([{ agent_id: "claude:w2" }]);
+    expect(service.db.prepare("SELECT agent_id FROM managed_room_guards ORDER BY agent_id").all())
+      .toEqual([{ agent_id: "claude:w2" }]);
+  });
+
+  test("saved set owner: removing a set with no remaining live rooms removes every set-owned row across sqlite_master and preserves active two-phase links until the room dies", () => {
+    const dir = makeTempDir("tt-gc-set-");
+    const wsA1 = path.join(dir, "alpha-1");
+    const wsA2 = path.join(dir, "alpha-2");
+    const wsB = path.join(dir, "beta-1");
+    fs.mkdirSync(wsA1);
+    fs.mkdirSync(wsA2);
+    fs.mkdirSync(wsB);
+
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      hostId: HOST,
+      processLivenessChecker: () => "alive"
+    });
+    services.push(service);
+
+    const roomA1 = service.joinPath({ context_path: wsA1, agent_id: "claude:a1" }).room_id;
+    const roomA2 = service.joinPath({ context_path: wsA2, agent_id: "claude:a2" }).room_id;
+    const roomB = service.joinPath({ context_path: wsB, agent_id: "claude:b1" }).room_id;
+
+    service.saveRoomSet({ name: "alpha", members: [{ canonical_path: wsA1, room_id: roomA1 }, { canonical_path: wsA2, room_id: roomA2 }] });
+    service.saveRoomSet({ name: "beta", members: [{ canonical_path: wsB, room_id: roomB }] });
+
+    service.registerKeeper({
+      alias: "keeper1",
+      agent_id: "codex:k1",
+      endpoint: {
+        transport: "codex_queue", address: "k1", secret: null, harness_session_id: "harness:k1",
+        host_id: HOST, pid: 8001, process_started_at: "Mon Mar  1 12:00:00 2026"
+      }
+    });
+    service.setSetKeeper({ set_name: "alpha", agent_id: OPERATOR, alias: "keeper1" });
+    service.setSetKeeper({ set_name: "beta", agent_id: OPERATOR, alias: "keeper1" });
+    service.db.prepare(`INSERT INTO set_keeper_automatic_requests (set_name, host_id, harness_session_id, roster_hash, status)
+      VALUES ('alpha', ?, 'harness:k1', 'h1', 'approved'), ('beta', ?, 'harness:k1', 'h2', 'approved')`).run(HOST, HOST);
+
+    const sgAlpha = service.addSetGoal({ set_name: "alpha", agent_id: OPERATOR, brief: "Ship alpha", completion_criterion: "Done" });
+    const sgBeta = service.addSetGoal({ set_name: "beta", agent_id: OPERATOR, brief: "Ship beta", completion_criterion: "Done" });
+    service.addGoal({ room_id: roomA1, agent_id: OPERATOR, brief: "A1 work", completion_criterion: "Done", set_goal_id: sgAlpha.goal_id });
+    service.addGoal({ room_id: roomA2, agent_id: OPERATOR, brief: "A2 work", completion_criterion: "Done", set_goal_id: sgAlpha.goal_id });
+    service.addGoal({ room_id: roomB, agent_id: OPERATOR, brief: "B work", completion_criterion: "Done", set_goal_id: sgBeta.goal_id });
+
+    service.closeGoal({ room_id: roomA1, agent_id: OPERATOR, goal_id: "G1", status: "done", evidence: "done" });
+    service.closeGoal({ room_id: roomA2, agent_id: OPERATOR, goal_id: "G1", status: "done", evidence: "done" });
+    service.closeSetGoal({ goal_id: sgAlpha.goal_id, agent_id: OPERATOR, status: "done", evidence: "alpha shipped" });
+
+    // Deleting roomA1 archives its linked goal into set_goal_child_archive.
+    expect(service.leaveRoom({ room_id: roomA1, agent_id: "claude:a1" }).status).toBe("room_deleted");
+    expect(countMatching(service.db, "set_goal_child_archive", "set_goal_id", 1)).toBe(1);
+
+    // Removing alpha while roomA2 still lives preserves SG1 (two-phase contract).
+    expect(service.removeRoomSet("alpha")).toBe(true);
+    expect(service.getSetGoal({ goal_id: sgAlpha.goal_id }).set_removed_at).not.toBeNull();
+
+    // Once roomA2 is also deleted, SG1 has zero live room goals, so both archive and set_goals are cleaned.
+    expect(service.leaveRoom({ room_id: roomA2, agent_id: "claude:a2" }).status).toBe("room_deleted");
+
+    const setNameTables = tablesWithColumn(service.db, "set_name");
+    expect(setNameTables).toEqual(expect.arrayContaining([
+      "room_set_members", "set_keepers", "set_keeper_automatic_requests", "set_goals"
+    ]));
+    for (const table of setNameTables) {
+      expect(countMatching(service.db, table, "set_name", "alpha"), `table ${table} retained alpha`).toBe(0);
+      expect(countMatching(service.db, table, "set_name", "beta"), `table ${table} lost beta`).toBeGreaterThan(0);
+    }
+    expect(countMatching(service.db, "room_sets", "name", "alpha")).toBe(0);
+    expect(countMatching(service.db, "room_sets", "name", "beta")).toBe(1);
+    for (const table of tablesWithColumn(service.db, "set_goal_id")) {
+      expect(countMatching(service.db, table, "set_goal_id", 1), `table ${table} retained removed SG1`).toBe(0);
+    }
+    expect(countMatching(service.db, "set_goals", "id", 2)).toBe(1);
+  });
+
+  test("handoff snapshots: active snapshot survives room deletion while retired snapshots and their stories/reads are pruned", () => {
+    const dir = makeTempDir("tt-gc-handoff-");
+    const ws = path.join(dir, "repo");
+    fs.mkdirSync(ws);
+    enableRoomHandoff(ws);
+
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      hostId: HOST,
+      processLivenessChecker: () => "alive"
+    });
+    services.push(service);
+
+    const { room_id } = service.joinPath({ context_path: ws, agent_id: "claude:a" });
+    const s1 = service.startRoomHandoff(room_id, OPERATOR);
+    service.addRoomHandoffStory(room_id, "claude:a", "Story 1");
+    service.readRoomHandoff(room_id, "claude:a", s1.snapshot_id);
+
+    const s2 = service.startRoomHandoff(room_id, OPERATOR);
+    service.addRoomHandoffStory(room_id, "claude:a", "Story 2");
+    service.readRoomHandoff(room_id, "claude:a", s2.snapshot_id);
+
+    // Starting s3 retires s2 and prunes the older superseded retired snapshot s1 (plus its stories & reads).
+    const s3 = service.startRoomHandoff(room_id, OPERATOR);
+    service.addRoomHandoffStory(room_id, "claude:a", "Story 3");
+    expect(service.db.prepare("SELECT snapshot_id, retired FROM room_handoff_snapshots ORDER BY rowid").all()).toEqual([
+      { snapshot_id: s2.snapshot_id, retired: 1 },
+      { snapshot_id: s3.snapshot_id, retired: 0 }
+    ]);
+    expect(countMatching(service.db, "room_handoff_stories", "snapshot_id", s1.snapshot_id)).toBe(0);
+    expect(countMatching(service.db, "room_handoff_reads", "snapshot_id", s1.snapshot_id)).toBe(0);
+
+    // Deleting the room drops the retired snapshot s2 immediately, while keeping active s3 for a restart/move.
+    expect(service.leaveRoom({ room_id, agent_id: "claude:a" }).status).toBe("room_deleted");
+    expect(service.db.prepare("SELECT snapshot_id, retired FROM room_handoff_snapshots ORDER BY rowid").all()).toEqual([
+      { snapshot_id: s3.snapshot_id, retired: 0 }
+    ]);
+    expect(countMatching(service.db, "room_handoff_stories", "snapshot_id", s2.snapshot_id)).toBe(0);
+    expect(countMatching(service.db, "room_handoff_reads", "snapshot_id", s2.snapshot_id)).toBe(0);
+  });
+
+  test("attachments: room deletion unlinks unreferenced copies while keeping shared ones, and maintenance respects draft grace", () => {
+    const dir = makeTempDir("tt-gc-attachments-");
+    const dataDir = path.join(dir, "data");
+    const wsA = path.join(dir, "room-a");
+    const wsB = path.join(dir, "room-b");
+    fs.mkdirSync(wsA);
+    fs.mkdirSync(wsB);
+
+    let now = new Date("2026-03-01T12:00:00Z");
+    const service = new TalkingStickService({
+      dataDir,
+      now: () => now,
+      processLivenessChecker: () => "alive"
+    });
+    services.push(service);
+
+    const roomA = service.joinPath({ context_path: wsA, agent_id: "claude:a" }).room_id;
+    const roomB = service.joinPath({ context_path: wsB, agent_id: "claude:b" }).room_id;
+
+    const shared = storeAttachment(PNG_1X1, { dataDir, name: "shared.png" });
+    const onlyA = storeAttachment(PNG_OTHER, { dataDir, name: "only-a.png" });
+    service.sendMessage({ room_id: roomA, agent_id: "claude:a", body: "both", attachments: [shared, onlyA] });
+    service.sendMessage({ room_id: roomB, agent_id: "claude:b", body: "shared", attachments: [shared] });
+
+    // Deleting roomA removes onlyA immediately but keeps shared because roomB still references it.
+    expect(service.leaveRoom({ room_id: roomA, agent_id: "claude:a" }).status).toBe("room_deleted");
+    expect(fs.existsSync(onlyA.path)).toBe(false);
+    expect(fs.existsSync(shared.path)).toBe(true);
+
+    // An unsent draft image in attachments/ is protected inside the grace window, then swept once aged past it.
+    const draft = storeAttachment(PNG_OTHER, { dataDir, name: "draft.png" });
+    const staleMtime = new Date(now.getTime() - 10_000);
+    fs.utimesSync(draft.path, staleMtime, staleMtime);
+    service.listRooms();
+    expect(fs.existsSync(draft.path)).toBe(true);
+
+    // Advance beyond grace window and run maintenance: draft is swept, shared remains.
+    now = new Date(now.getTime() + DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS + 60_000);
+    service.listRooms();
+    expect(fs.existsSync(draft.path)).toBe(false);
+    expect(fs.existsSync(shared.path)).toBe(true);
+    expect(fs.readdirSync(attachmentsDir(dataDir))).toEqual([path.basename(shared.path)]);
+  });
+
+  test("orphan cleanup defers cleanly when invoked inside an active SQLite transaction", () => {
+    const dir = makeTempDir("tt-gc-nested-tx-");
+    const ws = path.join(dir, "room");
+    fs.mkdirSync(ws);
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      processLivenessChecker: () => "alive"
+    });
+    services.push(service);
+    const { room_id } = service.joinPath({ context_path: ws, agent_id: "claude:a" });
+    service.db.prepare("BEGIN IMMEDIATE").run();
+    try {
+      expect(() => service.getRoomState({ room_id })).not.toThrow();
+    } finally {
+      service.db.prepare("ROLLBACK").run();
+    }
+  });
+});

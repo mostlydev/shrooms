@@ -787,8 +787,8 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
         fail(`Stop ${workerId} first; a worker is removed only when nothing of it runs.`);
       }
       store.transaction(() => {
-        store.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(workerId);
-        store.audit(now(), actor, "remove", workerId);
+        store.removeWorker(workerId);
+        store.audit(now(), actor, "remove", null, { worker_id: workerId });
       });
       printResult(parsed, { status: "removed", worker: workerId }, () => `Removed ${workerId}.`);
       return;

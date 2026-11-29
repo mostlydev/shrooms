@@ -78,6 +78,9 @@ export function storeAttachment(data: Uint8Array, options: { dataDir: string; na
   if (!isStoredObject(file, dir, { mime, bytes: data.byteLength, sha256 })) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeFileAtomic(file, Buffer.from(data));
+  } else {
+    // Refresh mtime so a re-attached draft image is not mistaken for an abandoned orphan.
+    try { const now = new Date(); fs.utimesSync(file, now, now); } catch { /* best effort */ }
   }
   return { path: file, mime, bytes: data.byteLength, sha256, ...(options.name ? { name: options.name } : {}) };
 }
@@ -138,6 +141,98 @@ export function payloadAttachments(payload: unknown): MessageAttachment[] {
     const item = (entry ?? {}) as Record<string, unknown>;
     return typeof item.path === "string" && typeof item.mime === "string" && typeof item.bytes === "number";
   });
+}
+
+export const DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS = 60 * 60_000;
+const STORED_ATTACHMENT_FILE = /^[0-9a-f]{64}\.(?:png|jpg|gif|webp)$/;
+
+/** Extracts content-addressed attachment basenames from raw event payload JSON strings. */
+export function extractReferencedAttachmentNames(payloadJsons: Iterable<string>): Set<string> {
+  const names = new Set<string>();
+  for (const raw of payloadJsons) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      for (const att of payloadAttachments(parsed)) {
+        const base = path.basename(att.path);
+        if (STORED_ATTACHMENT_FILE.test(base)) names.add(base);
+      }
+    } catch {
+      // Ignore malformed JSON payloads.
+    }
+  }
+  return names;
+}
+
+function unlinkStoredAttachment(dir: string, filename: string): boolean {
+  if (!STORED_ATTACHMENT_FILE.test(filename)) return false;
+  const full = path.join(dir, filename);
+  try {
+    const stat = fs.lstatSync(full);
+    if (!stat.isFile()) return false;
+    fs.unlinkSync(full);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Immediately removes specific attachment files that are no longer referenced by any room event. */
+export function removeUnreferencedAttachments(
+  dataDir: string,
+  candidateNames: Iterable<string>,
+  referencedNames: ReadonlySet<string>
+): string[] {
+  const dir = attachmentsDir(dataDir);
+  const removed: string[] = [];
+  for (const name of new Set(candidateNames)) {
+    if (referencedNames.has(name)) continue;
+    if (unlinkStoredAttachment(dir, name)) removed.push(name);
+  }
+  return removed;
+}
+
+/**
+ * Sweeps unreferenced attachment files older than `minAgeMs` in small batches so
+ * freshly staged draft images are preserved until sent or abandoned. Calls
+ * `getReferencedNames` lazily only when at least one aged candidate file exists.
+ */
+export function pruneOrphanedAttachments(
+  dataDir: string,
+  getReferencedNames: ReadonlySet<string> | (() => ReadonlySet<string>),
+  options: { nowMs?: number; minAgeMs?: number; limit?: number } = {}
+): string[] {
+  const dir = attachmentsDir(dataDir);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const nowMs = options.nowMs ?? Date.now();
+  const minAgeMs = options.minAgeMs ?? DEFAULT_ATTACHMENT_ORPHAN_GRACE_MS;
+  const limit = options.limit ?? 50;
+  const aged: string[] = [];
+  for (const name of entries) {
+    if (!STORED_ATTACHMENT_FILE.test(name)) continue;
+    const full = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(full);
+      if (!stat.isFile()) continue;
+      if (nowMs - stat.mtimeMs < minAgeMs) continue;
+      aged.push(name);
+    } catch {
+      // Best effort: concurrent removal or unreadable entry.
+    }
+  }
+  if (!aged.length) return [];
+  const referencedNames = typeof getReferencedNames === "function" ? getReferencedNames() : getReferencedNames;
+  const removed: string[] = [];
+  for (const name of aged) {
+    if (removed.length >= limit) break;
+    if (referencedNames.has(name)) continue;
+    if (unlinkStoredAttachment(dir, name)) removed.push(name);
+  }
+  return removed;
 }
 
 export function formatBytes(bytes: number): string {
