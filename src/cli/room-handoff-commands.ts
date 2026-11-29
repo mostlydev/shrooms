@@ -2,6 +2,7 @@ import path from "node:path";
 import { exportRoomLogbook, readRoomLogbookExport, renderRoomLogbook, type RoomHandoffDeclarationChange } from "../room-handoff.js";
 import { sanitizeChatText } from "./chat-format.js";
 import { readAllStdin } from "./handoff.js";
+import { formatRoomHandoffHeader, NO_ACTIVE_ROOM_HANDOFF } from "./room-handoff-view.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
@@ -12,6 +13,7 @@ export const ROOM_HANDOFF_USAGE = [
   "tt handoff [--in ROOM]",
   "tt handoff add --stdin [--in ROOM] [--snapshot ID]",
   "tt handoff show [ROOM] [--in ROOM] [--snapshot ID]",
+  "tt handoff clear [--in ROOM]",
   "tt handoff export <new-directory> | import <directory> [--in ROOM]"
 ].join("\n");
 
@@ -41,19 +43,31 @@ export async function handleRoomHandoffCommand(runtime: Runtime, parsed: ParsedC
     printResult(parsed, imported, () => `Imported ${imported.stories.length} stories. See tt handoff show.${declarationNotice(imported.declaration)}`);
     return;
   }
-  if (action !== "show" && !(action === "export" && argument)) {
-    throw new Error(ROOM_HANDOFF_USAGE);
-  }
-  const snapshot = runtime.commands.showRoomHandoff(room.room_id, snapshotId);
-  if (!snapshot) {
-    printResult(parsed, { room_id: room.room_id, handoff: null }, () => "No room handoff.");
+  if (action === "clear" && !argument && !snapshotId) {
+    const cleared = runtime.commands.clearRoomHandoff(deriveCliIdentity(parsed), room.room_id);
+    printResult(parsed, { room_id: room.room_id, cleared },
+      () => cleared ? "Cleared the active room handoff." : NO_ACTIVE_ROOM_HANDOFF);
     return;
   }
   if (action === "show") {
-    printResult(parsed, { room_id: room.room_id, handoff: snapshot }, () => sanitizeChatText([
-      renderRoomLogbook(snapshot),
-      ...snapshot.stories.map(story => `## ${story.agent_id}\n\n${story.body}`)
+    const read = runtime.commands.readRoomHandoff(deriveCliIdentity(parsed), room.room_id, snapshotId);
+    if (!read) {
+      printResult(parsed, { room_id: room.room_id, handoff: null },
+        () => snapshotId ? "No matching room handoff snapshot." : NO_ACTIVE_ROOM_HANDOFF);
+      return;
+    }
+    printResult(parsed, { room_id: room.room_id, handoff: read.logbook, summary: read.summary }, () => sanitizeChatText([
+      formatRoomHandoffHeader(read.summary),
+      renderRoomLogbook(read.logbook),
+      ...read.logbook.stories.map(story => `## ${story.agent_id}\n\n${story.body}`)
     ].join("\n")));
+    return;
+  }
+  if (action !== "export" || !argument) throw new Error(ROOM_HANDOFF_USAGE);
+  const snapshot = runtime.commands.showRoomHandoff(room.room_id, snapshotId);
+  if (!snapshot) {
+    printResult(parsed, { room_id: room.room_id, handoff: null },
+      () => snapshotId ? "No matching room handoff snapshot." : NO_ACTIVE_ROOM_HANDOFF);
     return;
   }
   const contextFile = exportRoomLogbook(path.resolve(argument!), snapshot);

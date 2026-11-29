@@ -12,8 +12,14 @@ export interface RoomHandoffPointer {
   snapshot_id: string;
   source_path: string;
   created_at: string;
+  state: "open" | "complete";
+  active: boolean;
   story_count: number;
+  requested_count: number;
   missing_count: number;
+  missing_agents: string[];
+  messages_since: number;
+  turns_since: number;
   inherited: boolean;
 }
 
@@ -35,10 +41,14 @@ export interface RoomHandoffLogbook {
 interface SnapshotRow {
   snapshot_id: string;
   source_room_id: string;
+  declaration_id: string;
+  room_scope: string;
   source_path: string;
   created_at: string;
   context: string;
   requested_json: string;
+  retired: number;
+  after_event_seq: number | null;
 }
 
 function declarationIdentity(directory: string): { id: string; scope: string } | null {
@@ -97,35 +107,72 @@ export function enableRoomHandoff(directory: string): RoomHandoffDeclarationChan
 export class RoomHandoffStore {
   constructor(private readonly db: SqliteDatabase) {}
 
-  private lookup(directory: string, snapshotId?: string, roomId?: string): SnapshotRow | undefined {
+  private lookup(directory: string, snapshotId?: string): SnapshotRow | undefined {
     const identity = declarationIdentity(directory);
     if (!identity) return undefined;
-    return this.db.prepare<[string, string, string | null, string | null, string | null, string | null], SnapshotRow>(`
+    return this.db.prepare<[string, string, string | null, string | null], SnapshotRow>(`
       SELECT * FROM room_handoff_snapshots
-      WHERE declaration_id = ? AND room_scope = ? AND (? IS NULL OR snapshot_id = ?)
-      ORDER BY CASE WHEN source_room_id = ? THEN 0
-        WHEN snapshot_id = (SELECT snapshot_id FROM room_moves WHERE destination_room_id = ?) THEN 1
-        ELSE 2 END, rowid DESC LIMIT 1`)
-      .get(identity.id, identity.scope, snapshotId ?? null, snapshotId ?? null, roomId ?? null, roomId ?? null);
+      WHERE declaration_id = ? AND room_scope = ? AND
+        (snapshot_id = ? OR (? IS NULL AND retired = 0))`)
+      .get(identity.id, identity.scope, snapshotId ?? null, snapshotId ?? null);
   }
 
-  pointer(directory: string, roomId: string): RoomHandoffPointer | null {
-    const snapshot = this.lookup(directory, undefined, roomId);
-    if (!snapshot) return null;
-    const stories = this.stories(snapshot.snapshot_id);
-    const authors = new Set(stories.map(story => story.agent_id));
-    const requested = JSON.parse(snapshot.requested_json) as string[];
-    return { snapshot_id: snapshot.snapshot_id, source_path: snapshot.source_path, created_at: snapshot.created_at,
-      story_count: authors.size, missing_count: requested.filter(agent => !authors.has(agent)).length,
-      inherited: snapshot.source_room_id !== roomId };
+  pointer(directory: string, roomId: string, unreadBy?: string): RoomHandoffPointer | null {
+    const snapshot = this.lookup(directory);
+    if (!snapshot || (unreadBy && this.db.prepare(`
+      SELECT 1 FROM room_handoff_reads WHERE snapshot_id = ? AND agent_id = ?
+    `).get(snapshot.snapshot_id, unreadBy))) return null;
+    const authors = this.db.prepare<[string], { agent_id: string }>(
+      "SELECT agent_id FROM room_handoff_stories WHERE snapshot_id = ?"
+    ).all(snapshot.snapshot_id);
+    return this.summarize(snapshot, authors, roomId);
   }
 
-  show(directory: string, snapshotId?: string, roomId?: string): RoomHandoffLogbook | null {
-    const snapshot = this.lookup(directory, snapshotId, roomId);
+  show(directory: string, snapshotId?: string): RoomHandoffLogbook | null {
+    const snapshot = this.lookup(directory, snapshotId);
+    return snapshot ? this.materialize(snapshot) : null;
+  }
+
+  read(directory: string, roomId: string, agentId: string, snapshotId?: string) {
+    const snapshot = this.lookup(directory, snapshotId);
     if (!snapshot) return null;
+    const logbook = this.materialize(snapshot);
+    const summary = this.summarize(snapshot, logbook.stories, roomId);
+    this.db.prepare("INSERT OR IGNORE INTO room_handoff_reads (snapshot_id, agent_id) VALUES (?, ?)")
+      .run(snapshot.snapshot_id, agentId);
+    return { logbook, summary };
+  }
+
+  clear(directory: string, roomId: string): boolean {
+    const snapshot = this.lookup(directory);
+    if (!snapshot) return false;
+    this.assertLocalLogbook(snapshot.declaration_id, snapshot.room_scope, roomId);
+    return this.db.prepare("UPDATE room_handoff_snapshots SET retired = 1 WHERE snapshot_id = ? AND retired = 0")
+      .run(snapshot.snapshot_id).changes === 1;
+  }
+
+  private materialize(snapshot: SnapshotRow): RoomHandoffLogbook {
     const { snapshot_id, source_path, created_at, context, requested_json } = snapshot;
     return { snapshot_id, source_path, created_at, context, requested: JSON.parse(requested_json) as string[],
       stories: this.stories(snapshot_id) };
+  }
+
+  private summarize(snapshot: SnapshotRow, stories: { agent_id: string }[], roomId: string): RoomHandoffPointer {
+    const authors = new Set(stories.map(story => story.agent_id));
+    const requested = JSON.parse(snapshot.requested_json) as string[];
+    const missing = requested.filter(agent => !authors.has(agent));
+    // Pre-migration snapshots have only the saved date. New snapshots store
+    // an event cursor so even work at the same timestamp counts.
+    const after = snapshot.after_event_seq === null ? "created_at > ?" : "event_seq > ?";
+    const counts = this.db.prepare<[string, string, string | number], { messages_since: number; turns_since: number }>(`
+      SELECT COUNT(CASE WHEN event_type = 'message_sent' THEN 1 END) AS messages_since,
+        COUNT(CASE WHEN event_type = 'claim' THEN 1 END) AS turns_since
+      FROM room_events WHERE room_id IN (?, ?) AND ${after} AND event_type IN ('message_sent', 'claim')
+    `).get(roomId, snapshot.source_room_id, snapshot.after_event_seq ?? snapshot.created_at)!;
+    return { snapshot_id: snapshot.snapshot_id, source_path: snapshot.source_path, created_at: snapshot.created_at,
+      state: missing.length ? "open" : "complete", active: snapshot.retired === 0,
+      story_count: authors.size, requested_count: requested.length, missing_count: missing.length,
+      missing_agents: missing, inherited: snapshot.source_room_id !== roomId, ...counts };
   }
 
   private stories(snapshotId: string): RoomHandoffStory[] {
@@ -133,32 +180,44 @@ export class RoomHandoffStore {
       SELECT agent_id, created_at, body FROM room_handoff_stories WHERE snapshot_id = ? ORDER BY agent_id`).all(snapshotId);
   }
 
-  insert(directory: string, roomId: string, source: Omit<RoomHandoffLogbook, "snapshot_id">): RoomHandoffLogbook {
-    const identity = declarationIdentity(directory);
-    if (!identity) throw new ProtocolError("invalid_input", "Enable a shrooms declaration for this room first.");
+  private assertLocalLogbook(declarationId: string, scope: string, roomId: string): void {
     const liveSource = this.db.prepare<[string, string, string], { canonical_path: string }>(`
       SELECT r.canonical_path FROM room_handoff_snapshots s JOIN path_rooms r ON r.room_id = s.source_room_id
       WHERE s.declaration_id = ? AND s.room_scope = ? AND s.source_room_id != ? AND r.state != 'closed'
         AND EXISTS (SELECT 1 FROM room_members m WHERE m.room_id = r.room_id AND m.session_kind != 'human_chat')
-      LIMIT 1`).get(identity.id, identity.scope, roomId);
+      LIMIT 1`).get(declarationId, scope, roomId);
     if (liveSource) {
       throw new ProtocolError("target_active", `The live room at ${liveSource.canonical_path} already owns this logbook. Move that room or use a separate declaration ID.`);
     }
+  }
+
+  insert(directory: string, roomId: string, source: Omit<RoomHandoffLogbook, "snapshot_id">, afterEventSeq: number): RoomHandoffLogbook {
+    const identity = declarationIdentity(directory);
+    if (!identity) throw new ProtocolError("invalid_input", "Enable a shrooms declaration for this room first.");
+    this.assertLocalLogbook(identity.id, identity.scope, roomId);
+    this.db.prepare("UPDATE room_handoff_snapshots SET retired = 1 WHERE declaration_id = ? AND room_scope = ? AND retired = 0")
+      .run(identity.id, identity.scope);
     const snapshotId = randomUUID();
     this.db.prepare(`INSERT INTO room_handoff_snapshots
-      (snapshot_id, declaration_id, room_scope, source_room_id, source_path, created_at, context, requested_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      (snapshot_id, declaration_id, room_scope, source_room_id, source_path, created_at, context, requested_json, after_event_seq)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(snapshotId, identity.id, identity.scope, roomId, source.source_path, source.created_at, source.context,
-        JSON.stringify(source.requested));
+        JSON.stringify(source.requested), afterEventSeq);
     for (const story of source.stories) this.saveStory(snapshotId, story);
     return { ...source, snapshot_id: snapshotId };
   }
 
+  setActivityCursor(snapshotId: string, afterEventSeq: number): void {
+    this.db.prepare("UPDATE room_handoff_snapshots SET after_event_seq = ? WHERE snapshot_id = ?")
+      .run(afterEventSeq, snapshotId);
+  }
+
   add(directory: string, roomId: string, story: RoomHandoffStory, snapshotId?: string): { story: RoomHandoffStory; added: boolean } {
-    const snapshot = this.lookup(directory, snapshotId, roomId);
+    const snapshot = this.lookup(directory, snapshotId);
     if (!snapshot || snapshot.source_room_id !== roomId) {
       throw new ProtocolError("invalid_input", "Start a room handoff here before contributing a story.");
     }
+    if (snapshot.retired) throw new ProtocolError("invalid_input", "This room handoff is no longer active.");
     const prior = this.db.prepare<[string, string], RoomHandoffStory>(
       "SELECT agent_id, created_at, body FROM room_handoff_stories WHERE snapshot_id = ? AND agent_id = ?")
       .get(snapshot.snapshot_id, story.agent_id);

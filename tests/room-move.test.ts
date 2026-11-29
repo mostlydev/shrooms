@@ -97,7 +97,8 @@ test("moves a room, exposes the pinned logbook in chat, and records the transiti
     expect(transcript).toContain("no agents to relaunch");
     input.write("/handoff\n");
     await expect.poll(() => transcript).toContain("Handoff story from the source room.");
-    expect(transcript).toContain("Room logbook · source");
+    expect(transcript).toContain("Room handoff · ");
+    expect(transcript).toContain("Source room: ");
   } finally {
     input.write("/quit\n");
     await chat;

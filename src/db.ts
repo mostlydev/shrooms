@@ -943,6 +943,21 @@ const migrations: Migration[] = [
       status TEXT NOT NULL CHECK (status IN ('requested', 'declined', 'needs_operator', 'approved')),
       PRIMARY KEY (set_name, host_id, harness_session_id, roster_hash)
     );`
+  }, {
+    id: 53,
+    name: "room_handoff_lifecycle",
+    up: `ALTER TABLE room_handoff_snapshots ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE room_handoff_snapshots ADD COLUMN after_event_seq INTEGER;
+    UPDATE room_handoff_snapshots SET retired = 1 WHERE rowid NOT IN (
+      SELECT MAX(rowid) FROM room_handoff_snapshots GROUP BY declaration_id, room_scope
+    );
+    CREATE UNIQUE INDEX room_handoff_one_active ON room_handoff_snapshots (declaration_id, room_scope)
+      WHERE retired = 0;
+    CREATE TABLE room_handoff_reads (
+      snapshot_id TEXT NOT NULL REFERENCES room_handoff_snapshots (snapshot_id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      PRIMARY KEY (snapshot_id, agent_id)
+    );`
   }
 ];
 

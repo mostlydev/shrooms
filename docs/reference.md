@@ -93,6 +93,7 @@ tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--
 tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
 tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room handoff story
 tt handoff show [room] [--in ROOM] [--snapshot ID]        # assemble logbook text (or structured JSON with requested + stories) from private SQLite
+tt handoff clear [--in ROOM]                              # clear the active room handoff
 tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
 tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
@@ -745,17 +746,24 @@ likewise requires the operator or a room member. Each member saves its narrative
 `tt handoff add --stdin [--snapshot ID]` without needing the stick; stories are stored in private
 SQLite per member (up to 32 KB each) and never merged away.
 
-`tt handoff show [room] [--snapshot ID]` reads directly from private SQLite: text output assembles
-the current logbook index with every saved story, its author and date, and missing authors, while
-`--json` returns structured `requested` and `stories` fields. Visitors can read it without joining,
-and `tt room brief` includes a `room_handoff` pointer.
+`tt handoff show [room] [--in ROOM] [--snapshot ID]` and chat `/handoff` show the briefing and stories.
+The first line gives its state, story progress, missing authors, saved age, and the messages
+and turns since it was saved. `tt room brief` reports the same progress. Visitors can read the
+handoff without joining. Once a member reads that snapshot, subsequent joins omit its pointer
+for that member. A newer handoff is new to every reader.
+
+A handoff stays active through a break or reopen. A new snapshot replaces it, or a room member
+or the operator can clear it with `tt handoff clear [--in ROOM]` or `/handoff clear`. A cleared or
+replaced snapshot is still readable and exportable by explicit `--snapshot ID`. With none active,
+`tt handoff show` and `/handoff` say “No active room handoff.” In JSON output, `handoff` contains
+the saved briefing and stories and `summary` contains its progress and activity counts.
 
 Stories stay private in the local data directory (never committed to git by default) and are keyed
 by the opaque `id` in `.talking-stick/room.toml` plus the declared room scope (starting or
 importing a handoff reports when it creates or enables that declaration). When a declared project
 folder is moved or renamed, a new room opened there inherits the logbook automatically —
 preserving each story's author and timestamp while copying no members, turns, leases, or
-permissions — and `tt join` reports `room_handoff` on first join. `tt handoff export <new-directory>`
+permissions. A member who has not read the active snapshot sees `room_handoff` on join. `tt handoff export <new-directory>`
 writes `CONTEXT.md` and per-member stories to a new directory (never overwriting an existing
 `CONTEXT.md`), and `tt handoff import <directory>` reads that bundle into a clone or machine
 without a matching declaration.
@@ -989,7 +997,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `@agent <message>` or `/to agent <message>` | Send to every matching ID or display-name prefix, ignoring case. Mention several agents anywhere in the text: `@claude @codex, review this`. `@everyone` (or `@all`) addresses every agent in the room. Leading mentions are stripped from the message; an unknown `@name` blocks the whole send; email addresses and `` `code` `` spans are not mentions |
 | `/interrupt [@agent] <message>`, `!@agent <message>`, or `!@ <message>` | Steer an agent now. A busy Claude Code session gets the prompt at its next tool step and changes course without stopping; Codex steers its active daemon-backed turn, or queues when steering is definitely unavailable. `!@` works anywhere a mention does, and any `!@` makes the whole message an interrupt |
 | `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
-| `/handoff` | Show the room logbook and each member's saved handoff story |
+| `/handoff [clear]` | Read or clear the active room handoff |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |

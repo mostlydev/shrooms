@@ -3998,3 +3998,40 @@ test("chat distinguishes a rejected Codex queue call from an unconfirmed wake", 
   expect(describeChatDelivery({ ...target, status: "endpoint", state: "ambiguous", error: "codex_queue_unconfirmed" }))
     .toBe("Codex queue acceptance unconfirmed");
 });
+
+
+test("/handoff labels the current logbook and /handoff clear leaves an empty view", async () => {
+  const { root, service } = setupService({ processLivenessChecker: () => "alive" });
+  const { room_id } = service.joinPath({ context_path: root, agent_id: "codex:worker" });
+  const snapshot = service.startRoomHandoff(room_id, "human:op");
+  service.addRoomHandoffStory(room_id, "codex:worker", "The fixture story is present.");
+  service.sendMessage({ room_id, agent_id: "codex:worker", body: "Work after the snapshot." });
+  const input = new PassThrough();
+  const output = Object.assign(new PassThrough(), { columns: 120, rows: 28 });
+  let bytes = "";
+  output.on("data", chunk => { bytes += chunk.toString(); });
+  const session = runChatSession({
+    runtime: { commands: new TalkingStickCommands(service), close() {} },
+    identity: createChatIdentity("human:op"), room_id, context_path: root, input, output, terminal: true, inline: true,
+    color: false, history: 0, show_turn_events: false, poll_ms: 5
+  });
+  try {
+    await until(() => bytes.includes("Type to message the room"));
+    bytes = "";
+    input.write("/handoff\r");
+    await until(() => bytes.includes("The fixture story is present."));
+    expect(bytes).toMatch(/Room handoff · complete · 1 story · saved .* ago · 1 message, 0 turns since/);
+    const reopened = new TalkingStickCommands(service).joinPath(createChatIdentity("human:op"), { context_path: root });
+    expect(reopened.room_handoff).toBeUndefined();
+    expect(service.joinPath({ context_path: root, agent_id: "human:op" }).room_handoff).toBeUndefined();
+
+    input.write("/handoff clear\r");
+    await until(() => bytes.includes("Cleared the active room handoff."));
+    input.write("/handoff\r");
+    await until(() => bytes.includes("No active room handoff."));
+    expect(service.showRoomHandoff(room_id, snapshot.snapshot_id)?.stories).toHaveLength(1);
+  } finally {
+    input.end();
+    await session;
+  }
+});

@@ -13,14 +13,14 @@ const OPERATOR = "human:operator";
 const clean: Array<() => void> = [];
 afterEach(() => { for (const fn of clean.splice(0).reverse()) fn(); });
 
-function setup() {
+function setup(now?: () => Date) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "room-handoff-"));
   clean.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data");
   const project = path.join(root, "old project");
   fs.mkdirSync(project);
   execFileSync("git", ["init", "-q", project]);
-  const service = new TalkingStickService({ dataDir, processLivenessChecker: () => "alive" });
+  const service = new TalkingStickService({ dataDir, now, processLivenessChecker: () => "alive" });
   clean.push(() => service.close());
   return { root, project, service };
 }
@@ -57,7 +57,7 @@ test("after a physical rename, the new room inherits stories but no live state",
   expect(joined.members.map(member => member.agent_id)).toEqual(["agy:new"]);
   expect(joined.room_state.owner).toBeNull();
   expect(joined.room_handoff).toMatchObject({ inherited: true, snapshot_id: snapshot.snapshot_id, source_path: original.canonical_path });
-  expect(service.showRoomHandoff(joined.room_id)?.stories).toEqual([story]);
+  expect(service.readRoomHandoff(joined.room_id, "agy:new")?.logbook.stories).toEqual([story]);
   expect(service.joinPath({ context_path: destination, agent_id: "agy:new" }).room_handoff).toBeUndefined();
   expect(() => service.addRoomHandoffStory(joined.room_id, "agy:new", "Old snapshot")).toThrow("Start a room handoff here");
 });
@@ -119,4 +119,44 @@ test("enabling the repository root preserves the original room and its members",
   expect(current.canonical_path).toBe(old.canonical_path);
   expect(current.members.map(member => member.agent_id)).toEqual([ALPHA, BETA]);
   expect(service.startRoomHandoff(old.room_id, OPERATOR).declaration).toBeUndefined();
+});
+
+
+test("read state is per reader and snapshot, even after a long quiet period", async () => {
+  let now = new Date("2026-01-02T00:00:00Z");
+  const { project, service } = setup(() => now);
+  const { room_id } = service.joinPath({ context_path: project, agent_id: ALPHA });
+  service.joinPath({ context_path: project, agent_id: BETA });
+  const first = service.startRoomHandoff(room_id, OPERATOR);
+  expect(service.roomHandoffPointer(room_id)).toMatchObject({
+    state: "open", story_count: 0, requested_count: 2, missing_agents: [ALPHA, BETA],
+    messages_since: 0, turns_since: 0
+  });
+  service.sendMessage({ room_id, agent_id: ALPHA, body: "Actual work after the snapshot, at the same timestamp." });
+  await service.waitForTurn({ room_id, agent_id: ALPHA, max_wait_ms: 0 });
+  service.addRoomHandoffStory(room_id, ALPHA, "Alpha's log.");
+  const read = service.readRoomHandoff(room_id, ALPHA);
+  expect(read?.summary).toMatchObject({
+    snapshot_id: first.snapshot_id, state: "open", story_count: 1, requested_count: 2,
+    missing_agents: [BETA], messages_since: 1, turns_since: 1
+  });
+  expect(service.joinPath({ context_path: project, agent_id: ALPHA }).room_handoff).toBeUndefined();
+  now = new Date("2026-02-02T00:00:00Z");
+  expect(service.joinPath({ context_path: project, agent_id: BETA }).room_handoff?.snapshot_id).toBe(first.snapshot_id);
+  service.addRoomHandoffStory(room_id, BETA, "Beta's log.");
+  expect(service.roomHandoffPointer(room_id)).toMatchObject({ state: "complete", story_count: 2, missing_agents: [] });
+
+  const second = service.startRoomHandoff(room_id, OPERATOR);
+  expect(service.joinPath({ context_path: project, agent_id: ALPHA }).room_handoff?.snapshot_id).toBe(second.snapshot_id);
+  expect(service.readRoomHandoff(room_id, BETA, first.snapshot_id)?.summary.active).toBe(false);
+  expect(service.joinPath({ context_path: project, agent_id: BETA }).room_handoff?.snapshot_id).toBe(second.snapshot_id);
+  expect(() => service.addRoomHandoffStory(room_id, ALPHA, "Late contribution.", first.snapshot_id)).toThrow("no longer active");
+
+  expect(() => service.clearRoomHandoff(room_id, "grok:visitor")).toThrow("Join this room");
+  expect(service.clearRoomHandoff(room_id, OPERATOR)).toBe(true);
+  expect(service.clearRoomHandoff(room_id, OPERATOR)).toBe(false);
+  expect(service.showRoomHandoff(room_id)).toBeNull();
+  expect(service.joinPath({ context_path: project, agent_id: BETA }).room_handoff).toBeUndefined();
+  expect(service.showRoomHandoff(room_id, first.snapshot_id)?.stories).toHaveLength(2);
+  expect(service.showRoomHandoff(room_id, second.snapshot_id)).toMatchObject({ snapshot_id: second.snapshot_id });
 });
