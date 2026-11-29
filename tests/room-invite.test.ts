@@ -490,6 +490,7 @@ describe("inviting from chat", () => {
         const visible = await screen();
         expect(visible).toContain("you invited claude (pane)");
         expect(visible).toContain("Invited claude in a pane");
+        expect(visible).toContain("~/.claude.json");
       });
       expect(herdr.calls.filter(([group, action]) => group === "agent" && action === "start")).toHaveLength(1);
       expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([

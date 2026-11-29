@@ -856,11 +856,14 @@ export function renderPaneInvite(
   return lines.join("\n");
 }
 
-export function renderChatPaneInvite(result: InvitePaneResult): string[] {
+export function renderChatPaneInvite(
+  result: InvitePaneResult,
+  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
+): string[] {
   if (result.status === "preview" || result.status === "blocked" || result.status === "needs_confirmation") {
-    return [renderPaneInvite(result)];
+    return [renderPaneInvite(result, trustDisplay)];
   }
-  const lines = result.folder_trust ? renderFolderTrustSummaryLines(result.folder_trust) : [];
+  const lines = result.folder_trust ? renderFolderTrustSummaryLines(result.folder_trust, trustDisplay) : [];
   if (result.agent?.detail) lines.push(result.agent.detail);
   lines.push(...result.next_steps);
   const pane = result.agent?.pane_id ? ` (${result.agent.pane_id})` : "";
