@@ -19,7 +19,8 @@ import {
   removeHarnessFolderTrust,
   renderFolderTrustPreviewLines,
   renderFolderTrustSummaryLines,
-  resolveTrustConfigPath
+  resolveTrustConfigPath,
+  validateTomlDocument
 } from "../src/folder-trust.js";
 import { writeLaunchRecord } from "../src/launch-record.js";
 import { createSystemProcessInspector } from "../src/process-utils.js";
@@ -465,6 +466,92 @@ describe("folder trust configs", () => {
         }
       })
     ).toThrow(FolderTrustRegressionError);
+  });
+
+  test("TOML inline tables: preserves distrust in root inline table and refuses occupied inline tables without corrupting valid TOML", () => {
+    const root = makeTempDir("tt-trust-toml-inline-");
+    const home = path.join(root, "home");
+    const codexHome = path.join(root, "codex");
+    const grokHome = path.join(root, "grok");
+    const folder = path.join(root, "room");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(grokHome, { recursive: true });
+    fs.mkdirSync(folder, { recursive: true });
+
+    // 1. Codex: [projects] with "<folder>" = {} (occupied inline table, no trust decision yet).
+    const codexToml = path.join(codexHome, "config.toml");
+    const codexOccupied = `[projects]\n"${folder}" = {}\n`;
+    fs.writeFileSync(codexToml, codexOccupied, "utf8");
+    const codexOccupiedRes = ensureHarnessFolderTrust("codex", folder, { homeDir: home, env: { HOME: home, CODEX_HOME: codexHome } });
+    expect(codexOccupiedRes.status).toBe("failed");
+    expect(fs.readFileSync(codexToml, "utf8")).toBe(codexOccupied);
+    expect(validateTomlDocument(fs.readFileSync(codexToml, "utf8"))).toBeNull();
+
+    // 2. Grok: [folders] with "<folder>" = { decided_at = 100 }.
+    const grokToml = path.join(grokHome, "trusted_folders.toml");
+    const grokOccupied = `[folders]\n"${folder}" = { decided_at = 100 }\n`;
+    fs.writeFileSync(grokToml, grokOccupied, "utf8");
+    const grokOccupiedRes = ensureHarnessFolderTrust("grok", folder, { homeDir: home, env: { HOME: home, GROK_HOME: grokHome } });
+    expect(grokOccupiedRes.status).toBe("failed");
+    expect(fs.readFileSync(grokToml, "utf8")).toBe(grokOccupied);
+    expect(validateTomlDocument(fs.readFileSync(grokToml, "utf8"))).toBeNull();
+
+    // 3. Root inline projects table containing explicit untrusted decision.
+    const rootInlineUntrusted = `projects = { "${folder}" = { trust_level = "untrusted" } }\n`;
+    fs.writeFileSync(codexToml, rootInlineUntrusted, "utf8");
+    const rootUntrustedRes = ensureHarnessFolderTrust("codex", folder, { homeDir: home, env: { HOME: home, CODEX_HOME: codexHome } });
+    expect(rootUntrustedRes.status).toBe("explicitly_untrusted");
+    expect(fs.readFileSync(codexToml, "utf8")).toBe(rootInlineUntrusted);
+
+    // 4. Root inline projects = {} (cannot append [projects."<folder>"] under TOML 1.0).
+    const rootInlineEmpty = "projects = {}\n";
+    fs.writeFileSync(codexToml, rootInlineEmpty, "utf8");
+    const rootEmptyRes = ensureHarnessFolderTrust("codex", folder, { homeDir: home, env: { HOME: home, CODEX_HOME: codexHome } });
+    expect(rootEmptyRes.status).toBe("failed");
+    expect(fs.readFileSync(codexToml, "utf8")).toBe(rootInlineEmpty);
+
+    // 5. Independent validator rejects duplicate/conflicting table declarations directly.
+    expect(validateTomlDocument(`[projects]\n"${folder}" = {}\n\n[projects."${folder}"]\ntrust_level = "trusted"\n`)).not.toBeNull();
+    expect(validateTomlDocument(`projects = {}\n\n[projects."${folder}"]\ntrust_level = "trusted"\n`)).not.toBeNull();
+  });
+
+  test("refuses symlinked config files on preview, add, and remove while leaving symlink and target intact", () => {
+    const root = makeTempDir("tt-trust-symlink-");
+    const home = path.join(root, "home");
+    const codexDir = path.join(home, ".codex");
+    const targetDir = path.join(root, "dotfiles");
+    const folder = path.join(root, "room");
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.mkdirSync(folder, { recursive: true });
+
+    const realClaude = path.join(targetDir, "claude.json");
+    const initialClaude = JSON.stringify({ projects: { [folder]: { hasTrustDialogAccepted: true } } }, null, 2) + "\n";
+    fs.writeFileSync(realClaude, initialClaude, "utf8");
+    const linkClaude = path.join(home, ".claude.json");
+    fs.symlinkSync(realClaude, linkClaude);
+
+    const realCodex = path.join(targetDir, "codex.toml");
+    const initialCodex = 'approval_policy = "never"\n';
+    fs.writeFileSync(realCodex, initialCodex, "utf8");
+    const linkCodex = path.join(codexDir, "config.toml");
+    fs.symlinkSync(realCodex, linkCodex);
+
+    const preview = previewFolderTrust(["claude", "codex"], folder, { homeDir: home, env: { HOME: home } });
+    expect(preview.map((e) => e.status)).toEqual(["failed", "failed"]);
+    expect(preview[0].detail).toMatch(/symlink/i);
+
+    const addCodex = ensureHarnessFolderTrust("codex", folder, { homeDir: home, env: { HOME: home } });
+    expect(addCodex.status).toBe("failed");
+    expect(addCodex.detail).toMatch(/symlink/i);
+    expect(fs.lstatSync(linkCodex).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(realCodex, "utf8")).toBe(initialCodex);
+
+    const removeClaude = removeHarnessFolderTrust("claude", folder, { homeDir: home, env: { HOME: home } });
+    expect(removeClaude.status).toBe("failed");
+    expect(removeClaude.detail).toMatch(/symlink/i);
+    expect(fs.lstatSync(linkClaude).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(realClaude, "utf8")).toBe(initialClaude);
   });
 });
 

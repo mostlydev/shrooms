@@ -59,10 +59,10 @@ if [ "${ROOMS_TRY_REAL_TRUST:-0}" = "1" ]; then
   trap cleanup_real_trust EXIT INT TERM
 
   echo "Preview (writes nothing):"
-  rooms up --agents claude,codex --new-tab --print
+  "$TRY_WORK/bin/rooms" up --agents claude,codex --new-tab --print --text
   echo
   echo "Launching real Claude and Codex panes in $real_room (verify they join without a folder-trust prompt):"
-  rooms up --agents claude,codex --new-tab --timeout 120s
+  "$TRY_WORK/bin/rooms" up --agents claude,codex --new-tab --timeout 120s --text
   exit 0
 fi
 
@@ -94,7 +94,8 @@ for bin_name in claude codex grok agy opencode; do
   if [ "$bin_name" = "codex" ]; then
     cat > "$fixture/bin/codex-body.sh" <<'SH'
 if [ -n "${TT_INVITE_ID:-}" ]; then
-  CODEX_THREAD_ID="fixture-codex-invite-1" tt join --json >/dev/null 2>&1 || true
+  env -u CLAUDECODE -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID -u ANTIGRAVITY_TRAJECTORY_ID -u GROK_SESSION_ID -u OPENCODE \
+    CODEX_THREAD_ID="fixture-codex-invite-1" tt join --json >/dev/null 2>&1 || true
 fi
 sleep 120
 SH
@@ -164,7 +165,7 @@ before_codex=$(cat "$fake_home/.codex/config.toml")
 before_grok=$(cat "$fake_home/.grok/trusted_folders.toml")
 before_agy=$(cat "$fake_home/.gemini/antigravity-cli/settings.json")
 
-run_fixture_tt up --agents claude,codex,grok,agy,opencode --print --agent human:fixture
+run_fixture_tt up --agents claude,codex,grok,agy,opencode --print --text --agent human:fixture
 
 # Verify --print made zero writes.
 test "$(cat "$fake_home/.claude.json")" = "$before_claude"
@@ -176,7 +177,7 @@ echo
 
 echo "=== 2. Pane launch: rooms up --agents claude,codex,grok,agy,opencode ==="
 up_out="$fixture/up.out"
-run_fixture_tt up --agents claude,codex,grok,agy,opencode --timeout 250ms --agent human:fixture >"$up_out" 2>"$up_out.err" || true
+run_fixture_tt up --agents claude,codex,grok,agy,opencode --timeout 250ms --text --agent human:fixture >"$up_out" 2>"$up_out.err" || true
 grep -E 'Marked |Undo:|Preserved|Could not' "$up_out"
 echo
 
@@ -213,16 +214,16 @@ echo
 
 echo "=== 3. Explicit distrust preserved in untrusted folder ==="
 untrusted_out="$fixture/untrusted.out"
-run_fixture_tt up --path "$untrusted_room" --agents codex --timeout 250ms --agent human:fixture >"$untrusted_out" 2>"$untrusted_out.err" || true
+run_fixture_tt up --path "$untrusted_room" --agents codex --timeout 250ms --text --agent human:fixture >"$untrusted_out" 2>"$untrusted_out.err" || true
 grep -F 'Preserved existing untrusted setting for codex' "$untrusted_out"
 grep -F 'trust_level = "untrusted"' "$fake_home/.codex/config.toml" >/dev/null
 echo
 
 echo "=== 4. rooms invite codex --pane preview and launch ==="
 invite_room_id=$(cd "$invite_room" && tt join --agent human:fixture --json | "$node_bin" -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).room_id)')
-run_fixture_tt invite codex --pane --in "$invite_room_id" --print --agent human:fixture | grep -E 'Invite preview|Folder trust:|would mark'
+run_fixture_tt invite codex --pane --in "$invite_room_id" --print --text --agent human:fixture | grep -E 'Invite preview|Folder trust:|would mark'
 invite_out="$fixture/invite.out"
-run_fixture_tt invite codex --pane --in "$invite_room_id" --agent human:fixture >"$invite_out" 2>"$invite_out.err" || true
+run_fixture_tt invite codex --pane --in "$invite_room_id" --text --agent human:fixture >"$invite_out" 2>"$invite_out.err" || true
 grep -E 'Marked |Undo:' "$invite_out"
 echo
 

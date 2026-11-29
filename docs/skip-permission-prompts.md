@@ -35,7 +35,8 @@ prompts and are not affected.
   being launched. Parent directories, the home directory, and filesystem roots are never marked.
 - **Explicit distrust is preserved:** if a config already records an explicit untrusted/declined
   decision (`hasTrustDialogAccepted: false`, `trust_level = "untrusted"`, or `trusted = false`),
-  shrooms leaves it untouched and reports it.
+  shrooms leaves it untouched and reports it. Symlinked config files and unsupported inline-table
+  TOML forms that would conflict are also refused without modifying the file.
 - **Preview (`--print`):** lists each harness config file and what would be marked without
   writing anything to disk.
 - **Concurrent-write limits:** each edit takes an advisory sibling lock, checks file `stat`
