@@ -33,8 +33,8 @@ afterEach(() => {
   process.exitCode = undefined;
 });
 
-function createTestEnv(options: { installed?: string[]; withHerdr?: boolean } = {}) {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-invite-")));
+function createTestEnv(options: { installed?: string[]; withHerdr?: boolean; tempPrefix?: string } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), options.tempPrefix ?? "tt-invite-")));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home");
   const repo = path.join(root, "shrooms");
@@ -276,6 +276,19 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
     expect(fs.existsSync(serverPaths(prepareServerRoot(t.dataDir, t.env).dir).database)).toBe(false);
   });
 
+  test("a headless preview on Linux succeeds even when the server is stopped", async () => {
+    const t = createTestEnv();
+    const result = await t.runInvite(["codex", "--print"], { platform: "linux" });
+    expect(result).toMatchObject({
+      status: "preview",
+      mode: "headless",
+      worker_action: "add",
+      service: { state: "not_started" }
+    });
+    expect(process.exitCode).toBeUndefined();
+    expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(0);
+  });
+
   test("refuses --pane outside a pane host in one line", async () => {
     const t = createTestEnv();
     await expect(t.runInvite(["claude", "--pane"])).rejects.toThrow(
@@ -367,6 +380,105 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
     }
     const parsed = JSON.parse(output.join(""));
     expect(parsed).toMatchObject({ status: "preview", mode: "headless", harness: "claude", worker_id: "shrooms-claude" });
+  });
+});
+
+describe("inviting from chat", () => {
+  async function chatInvite(
+    t: ReturnType<typeof createTestEnv>,
+    inviteOptions: InviteCommandOptions,
+    terminal: boolean,
+    check: (input: PassThrough, seen: (text: string) => boolean) => Promise<void>
+  ) {
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 55, rows: 24 });
+    let transcript = "";
+    output.on("data", (chunk) => { transcript += chunk.toString(); });
+    const chat = runChatSession({
+      runtime: t.runtime,
+      identity: deriveHumanCliIdentity({ username: "try-lead", sessionKind: "human_chat" }),
+      context_path: t.room.canonical_path, room_id: t.room.room_id, inviteOptions,
+      input, output, terminal, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    const seen = (text: string) => transcript.includes(text);
+    try {
+      await vi.waitFor(() => expect(seen("Talking Stick chat")).toBe(true));
+      await check(input, seen);
+    } finally {
+      if (terminal) input.write("\u0004");
+      else input.end("/quit\n");
+      await chat;
+    }
+  }
+
+  test("/invite uses headless outside a pane host and records the chat console as inviter", async () => {
+    const t = createTestEnv();
+    await chatInvite(t, t.inviteOptions, false, async (input, seen) => {
+      input.write("/invite codex\n");
+      await vi.waitFor(() => expect(seen("Not in a Herdr or tmux pane; starting headless.")).toBe(true));
+      expect(seen("added headless worker shrooms-codex")).toBe(true);
+      expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
+        { harness: "codex", mode: "headless", invited_by: "human:try-lead" }
+      ]);
+      input.write("/invite codex\n");
+      await vi.waitFor(() => expect(seen("already has a headless worker shrooms-codex")).toBe(true));
+      expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(1);
+    });
+  });
+
+  test("quitting chat stops waiting for a pane while a late join can still claim its invite", async () => {
+    const t = createTestEnv({ withHerdr: true });
+    const herdr = new FakeHerdr();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    output.resume();
+    const operator = deriveHumanCliIdentity({ username: "try-lead", sessionKind: "human_chat" });
+    let exited = false;
+    const chat = runChatSession({
+      runtime: t.runtime, identity: operator, context_path: t.repo, room_id: t.room.room_id,
+      input, output, terminal: false, color: false, history: 0, show_turn_events: false, poll_ms: 5,
+      inviteOptions: { ...t.inviteOptions, runner: herdr.runner, joinTimeoutMs: 3_500 }
+    }).then(() => { exited = true; });
+    try {
+      input.write("/invite codex\n");
+      await vi.waitFor(() => expect(readLaunchRecord(t.dataDir, t.room.canonical_path)?.agents.codex?.state).toBe("started"));
+      input.write("/quit\n");
+      await vi.waitFor(() => expect(exited).toBe(true));
+    } finally {
+      input.end();
+      await chat;
+    }
+
+    const invites = t.commands.listRoomInvites({ room_id: t.room.room_id, pending_only: true });
+    expect(invites).toMatchObject([{ harness: "codex", invited_by: operator.agent_id }]);
+    expect(t.commands.getRoomEvents({ room_id: t.room.room_id, include_all: true })
+      .filter((event) => event.event_type === "invite")).toHaveLength(1);
+    const codex = deriveHarnessCliIdentity({ env: { CODEX_THREAD_ID: "late-pane" } })!;
+    t.commands.joinPath(codex, { context_path: t.repo, room_id: t.room.room_id, invite_id: invites[0].invite_id });
+    expect(t.commands.getRoomState({ room_id: t.room.room_id }).members)
+      .toContainEqual(expect.objectContaining({ agent_id: codex.agent_id, invited_by: operator.agent_id }));
+  });
+
+  test("the member menu can invite into an empty room through the pane launch path", async () => {
+    const tempPrefix = `tt-invite-${"long-path-".repeat(8)}`;
+    const t = createTestEnv({ withHerdr: true, tempPrefix });
+    const herdr = new FakeHerdr();
+    await chatInvite(t, {
+      ...t.inviteOptions, runner: herdr.runner, joinTimeoutMs: 0,
+      readStartTime: (pid) => herdr.startTimes.get(pid) ?? null
+    }, true, async (input, seen) => {
+      input.write("/members\r");
+      await vi.waitFor(() => expect(seen("Invite…")).toBe(true));
+      input.write("\r");
+      await vi.waitFor(() => expect(seen("Invite a harness")).toBe(true));
+      input.write("\r");
+      // A long trust and undo notice can push the earlier summary off-screen.
+      await vi.waitFor(() => expect(seen("you invited claude (pane)")).toBe(true));
+      expect(herdr.calls.filter(([group, action]) => group === "agent" && action === "start")).toHaveLength(1);
+      expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
+        { harness: "claude", mode: "pane", invited_by: "human:try-lead" }
+      ]);
+    });
   });
 });
 

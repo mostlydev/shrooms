@@ -239,6 +239,11 @@ choose explicitly (`--pane` refuses outside a pane host). The command refuses
 when the room is closing, down, or closed, or when that harness already has a
 live member or an active/starting headless worker in the room.
 
+In chat, use `/invite <harness>` to invite directly, or choose **Invite…** in
+`/members` and select a harness. The invite starts immediately using the same
+pane or headless selection as the CLI. Headless invites use the CLI default
+permissions. Use the CLI if you need to choose the mode, model, or permissions.
+
 ### Saved sets
 
 Save a named list of workspace directories (up to 16) with `rooms up <dir1> <dir2> --save <name> [--agents ...] [--restricted] [--print]`. Set names use lowercase letters, digits, `_`, and `-` (up to 48 characters, no `/`, `\`, `.`, or spaces). Each directory is resolved with `realpath` and deduplicated by room identity at save time; missing directories fail before anything is saved or started, and `--print` previews without writing to the database. Starting multiple directories or a glob without `--save <name>` or `--print` is refused.
@@ -1004,7 +1009,8 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/interrupt [@agent] <message>`, `!@agent <message>`, or `!@ <message>` | Steer an agent now. A busy Claude Code session gets the prompt at its next tool step and changes course without stopping; Codex steers its active daemon-backed turn, or queues when steering is definitely unavailable. `!@` works anywhere a mention does, and any `!@` makes the whole message an interrupt |
 | `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
 | `/handoff` | Show the room logbook and each member's saved handoff story |
-| `/members` | Choose a member to message, remove, or **Kick and stop**. The confirmation names the stop target |
+| `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
+| `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |
 | `/help`, `/help keys` | Show chat commands, or keyboard shortcuts |

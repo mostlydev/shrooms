@@ -14,6 +14,7 @@ changes will be called out under **Breaking changes**.
 ### Added
 
 - `rooms up --panes` (alias `--pane`, also accepted on `rooms invite`) moves a headless room into Herdr or tmux panes: each worker is stopped and its own session reopened in a pane, one seat per harness throughout. Pane host and launches are checked before anything stops, the exact worker process must be gone before its pane opens, every step is recorded first so a rerun finishes or reports an interrupted move, and a pane that definitely failed to open puts the same worker back. Claude, Codex and OpenCode resume their session; Grok, Antigravity and workers without a session open fresh and say why. `--print` previews it, `tt chat` shows a line per agent, and saved sets are refused.
+- Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
 
 ## [0.45.0] — 2026-11-29
 
@@ -22,7 +23,6 @@ Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).
 ### Added
 
 - Saved room sets: define a named set of up to 16 workspace directories with `rooms up <dirs...> --save <name> [--agents ...] [--restricted] [--print]`, then manage it with `rooms up <set>`, `rooms down <set>`, `rooms invite <harness> --in <set>`, and `rooms set list | show <name> | remove <name>`.
-- Saved room sets (`#317` Slice 2): define a named set of up to 16 workspace directories with `rooms up <dirs...> --save <name> [--agents ...] [--restricted] [--print]`, then manage it with `rooms up <set>`, `rooms down <set>`, `rooms invite <harness> --in <set>`, and `rooms set list | show <name> | remove <name>`.
 - Shared target disambiguation across `up`, `down`, and `invite --in`: explicit paths (`./`, `/`, `~`) never match sets, `--set <name>` targets a set explicitly, and any clash between a saved set and a directory or open room selector refuses with `ambiguous_target`.
 - `rooms move <new-path>` rejects set names as move destinations, checks for set member collisions in preflight, fences concurrent set edits during active moves, and updates `room_set_members` atomically when a move completes.
 - `tt chat` `/rooms` renders saved sets as collapsible group headers with rolled-up counts and opens any member room (including unopened set rooms) on `Enter`.

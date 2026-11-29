@@ -1,15 +1,17 @@
 import { agentStyle, paintStyle, themeStyle, type ChatColorMode } from "./theme.js";
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText } from "./chat-format.js";
+import { seatHarnessLabel } from "../seat-census.js";
+import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
 
 export interface MemberMenu {
   agents: string[];
   selected: number;
   target: string | null;
-  phase: "members" | "actions" | "confirm";
+  phase: "members" | "actions" | "confirm" | "invite";
   stop?: { detail: string; confirmation: string; reason?: string };
 }
-export type MemberMenuAction = "none" | "close" | "message" | "kick" | "preview_stop" | "kick_stop";
+export type MemberMenuAction = "none" | "close" | "message" | "kick" | "preview_stop" | "kick_stop" | { invite: LaunchAgent };
 
 export function createMemberMenu(agents: string[], target?: string): MemberMenu {
   return { agents, selected: 0, target: target ?? null, phase: target ? "actions" : "members" };
@@ -17,13 +19,20 @@ export function createMemberMenu(agents: string[], target?: string): MemberMenu 
 
 export function memberMenuKey(state: MemberMenu, key: ChatModalKey): MemberMenuAction {
   if (key === "escape") return "close";
-  const count = state.phase === "members" ? state.agents.length : state.phase === "actions" ? 3 : 2;
+  const count = state.phase === "members" ? state.agents.length + 1 : state.phase === "invite" ? LAUNCH_AGENTS.length
+    : state.phase === "actions" ? 3 : 2;
   if (key === "up" || key === "down") {
     state.selected = count ? (state.selected + (key === "up" ? -1 : 1) + count) % count : 0;
     return "none";
   }
   if (key !== "enter") return "none";
+  if (state.phase === "invite") return { invite: LAUNCH_AGENTS[state.selected] };
   if (state.phase === "members") {
+    if (state.selected === state.agents.length) {
+      state.phase = "invite";
+      state.selected = 0;
+      return "none";
+    }
     state.target = state.agents[state.selected] ?? null;
     if (!state.target) return "close";
     state.phase = "actions";
@@ -46,12 +55,18 @@ export function renderMemberMenu(state: MemberMenu, maxLines: number, nameOf: (i
   const label = (id: string) => paint(agentStyle(id, options.color_mode), sanitizeChatText(nameOf(id))) +
     (nameOf(id) === id ? "" : paint(themeStyle("muted", options.color_mode), ` · ${sanitizeChatText(id)}`)) +
     (options.lost?.has(id) ? paint(themeStyle("muted", options.color_mode), ` · ${options.lost.get(id)}`) : "");
-  const title = state.phase === "members" ? paint(`1;${themeStyle("accent", options.color_mode)}`, "Room members") : label(state.target ?? "");
-  const choices = state.phase === "members" ? state.agents.map(label) : state.phase === "actions"
-    ? [paint(themeStyle("command", options.color_mode), "Message"), paint(themeStyle("warn", options.color_mode), "Remove from room…"),
-      paint(themeStyle("warn", options.color_mode), "Kick and stop…")]
-    : [paint(themeStyle("command", options.color_mode), "Cancel"), paint(themeStyle("error", options.color_mode),
-      state.stop ? sanitizeChatText(state.stop.detail) : "Remove from room only")];
+  const title = state.phase === "members" || state.phase === "invite"
+    ? paint(`1;${themeStyle("accent", options.color_mode)}`, state.phase === "invite" ? "Invite a harness" : "Room members")
+    : label(state.target ?? "");
+  const choices = state.phase === "members"
+    ? [...state.agents.map(label), paint(themeStyle("command", options.color_mode), "Invite…")]
+    : state.phase === "invite"
+      ? LAUNCH_AGENTS.map(seatHarnessLabel).map((name) => paint(agentStyle(name, options.color_mode), name))
+      : state.phase === "actions"
+        ? [paint(themeStyle("command", options.color_mode), "Message"), paint(themeStyle("warn", options.color_mode), "Remove from room…"),
+          paint(themeStyle("warn", options.color_mode), "Kick and stop…")]
+        : [paint(themeStyle("command", options.color_mode), "Cancel"), paint(themeStyle("error", options.color_mode),
+          state.stop ? sanitizeChatText(state.stop.detail) : "Remove from room only")];
   const capacity = Math.max(1, maxLines - 2);
   const start = Math.max(0, state.selected - capacity + 1);
   return [title, ...choices.slice(start, start + capacity).map((choice, i) => {
