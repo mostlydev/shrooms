@@ -32,16 +32,20 @@ git -C "$TRY_WORK/workspaces/api" init --quiet
 git -C "$TRY_WORK/workspaces/web" init --quiet
 git -C "$TRY_WORK/workspaces/standalone" init --quiet
 
-tt join "$TRY_ROOM" --agent human:try-lead --json >/dev/null
-tt msg send room "Opened mock room for saved-sets rehearsal." --agent human:try-lead --json >/dev/null
+# Invoke the scratch PR build directly so shell-startup PATH shims cannot shadow it.
+TT="$TRY_WORK/bin/tt"
+ROOMS="$TRY_WORK/bin/rooms"
+
+"$TT" join "$TRY_ROOM" --agent human:try-lead --json >/dev/null
+"$TT" msg send room "Opened mock room for saved-sets rehearsal." --agent human:try-lead --json >/dev/null
 (
   cd "$TRY_WORK/workspaces/api"
-  tt join --agent claude:try-api --json >/dev/null
-  tt msg send room "API room is active inside set flux." --agent claude:try-api --json >/dev/null
+  "$TT" join --agent claude:try-api --json >/dev/null
+  "$TT" msg send room "API room is active inside set flux." --agent claude:try-api --json >/dev/null
 )
 (
   cd "$TRY_WORK/workspaces/standalone"
-  tt join --agent codex:try-standalone --json >/dev/null
+  "$TT" join --agent codex:try-standalone --json >/dev/null
 )
 
 # Save set "flux" via the service store (no real harnesses or server needed).
@@ -72,14 +76,14 @@ try {
 JS
 
 echo "Saved set listing (rooms set list):"
-rooms set list
+"$ROOMS" set list
 echo
 
 cat <<'TEXT'
 What to look for:
   - Type /rooms in tt chat:
     - Opens directly on the Rooms view showing "1 set" in the header and a blank separator row above the menu (including on narrow terminals).
-    - Shows collapsible header "▾ set flux · 3 rooms" with members: room (* current), api (1 agents), and web (not open), plus standalone listed below.
+    - Opens expanded with collapsible header "▾ set flux · 3 rooms" and members: room (* current), api (1 agent), and web (not open), plus standalone listed below.
     - Move to "set flux" and press Left or Enter: collapses to "▸ set flux · 3 rooms · ..." with rolled-up counts; press Right or Enter to expand again.
     - Select "api" and press Enter: switches chat into the api room and shows its message.
     - Open /rooms again, select "web" (not open), and press Enter: opens and switches into the web room.

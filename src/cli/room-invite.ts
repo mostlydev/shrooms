@@ -162,17 +162,27 @@ function validateModelForInvite(harness: LaunchAgent, mode: InviteMode, model: s
   return trimmed;
 }
 
-function chooseWorkerName(roomName: string, canonicalPath: string, harness: LaunchAgent, existing: readonly ServerWorkerStatus[]): string {
+function chooseWorkerName(
+  roomName: string,
+  canonicalPath: string,
+  harness: LaunchAgent,
+  existing: readonly ServerWorkerStatus[],
+  reserved?: ReadonlySet<string>
+): string {
   const prefix = headlessPrefix(roomName);
   const label = agentLabel(harness);
   const base = `${prefix}-${label}`.slice(0, 48).replace(/-+$/, "");
   const conflict = existing.find((worker) => worker.worker_id === base);
-  if (!conflict) return base;
+  if (!conflict && !reserved?.has(base)) return base;
   const hash = createHash("sha256").update(canonicalPath).digest("hex").slice(0, 6);
   const maxPrefix = Math.max(1, 48 - label.length - hash.length - 2);
   const disambiguated = `${prefix.slice(0, maxPrefix).replace(/-+$/, "") || "room"}-${label}-${hash}`;
-  if (existing.some((worker) => worker.worker_id === disambiguated)) {
-    throw new Error(`Worker name ${base} is already used by ${conflict.harness} in ${conflict.cwd}.`);
+  if (existing.some((worker) => worker.worker_id === disambiguated) || reserved?.has(disambiguated)) {
+    throw new Error(
+      conflict
+        ? `Worker name ${base} is already used by ${conflict.harness} in ${conflict.cwd}.`
+        : `Worker name ${base} is already planned for another room in this set.`
+    );
   }
   return disambiguated;
 }
@@ -336,6 +346,8 @@ async function inviteHeadless(
     autoHeadless: boolean;
     dataDir: string;
     skipService?: boolean;
+    openRoomOnCommit?: () => PathRoom;
+    reservedWorkerNames?: Set<string>;
     options: InviteCommandOptions;
   }
 ): Promise<InviteHeadlessResult> {
@@ -367,11 +379,14 @@ async function inviteHeadless(
   }
 
   const resolveRoom = inviteRoomResolver(runtime);
-  const planWorker = (workers: readonly ServerWorkerStatus[]): { workerId: string; action: "add" | "restart" } => {
+  const planWorker = (
+    workers: readonly ServerWorkerStatus[],
+    currentRoomId: string = room.room_id
+  ): { workerId: string; action: "add" | "restart" } => {
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,
-      members: room.room_id ? runtime.commands.getRoomState({ room_id: room.room_id }).members : [],
+      members: currentRoomId ? runtime.commands.getRoomState({ room_id: currentRoomId }).members : [],
       workers,
       resolveRoom
     });
@@ -381,7 +396,7 @@ async function inviteHeadless(
     );
     // The census above leaves only a stopped worker with no live generation.
     if (same) return { workerId: same.worker_id, action: "restart" };
-    return { workerId: chooseWorkerName(roomName, cwd, harness, workers), action: "add" };
+    return { workerId: chooseWorkerName(roomName, cwd, harness, workers, context.reservedWorkerNames), action: "add" };
   };
 
   const buildNextSteps = (service: HeadlessService): string[] => {
@@ -395,6 +410,7 @@ async function inviteHeadless(
   if (preview) {
     const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
     const planned = planWorker(knownSeatWorkers(snapshot));
+    if (planned.action === "add") context.reservedWorkerNames?.add(planned.workerId);
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = context.skipService
       ? { state: "running" as const }
@@ -423,14 +439,25 @@ async function inviteHeadless(
   // The room lock pane up, headless up and pane invite share; planWorker re-reads the census under it.
   const release = acquireLaunchLock(dataDir, room.canonical_path);
   let applied: { workerId: string; action: "added" | "restarted"; previousRow: ReturnType<ServerStore["worker"]> };
+  let resolvedRoomId = room.room_id;
   let created: ReturnType<Runtime["commands"]["createRoomInvite"]>;
   try {
     const store = new ServerStore(serverPaths(root.dir).database);
     try {
       const at = new Date().toISOString();
       applied = store.transaction(() => {
-        runtime.commands.assertRoomAdmission(room.room_id);
-        const planned = planWorker(readServerWorkers(store.db));
+        if (!resolvedRoomId) {
+          const existingRoom = runtime.commands.listRooms({ read_only: true }).rooms
+            .find((candidate) => candidate.state !== "closed" && candidate.canonical_path === room.canonical_path);
+          if (existingRoom) resolvedRoomId = existingRoom.room_id;
+        }
+        if (resolvedRoomId) runtime.commands.assertRoomAdmission(resolvedRoomId);
+        const planned = planWorker(readServerWorkers(store.db), resolvedRoomId);
+        if (!resolvedRoomId && context.openRoomOnCommit) {
+          const opened = context.openRoomOnCommit();
+          resolvedRoomId = opened.room_id;
+          runtime.commands.assertRoomAdmission(resolvedRoomId);
+        }
         const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
         const spec: WorkerSpec = {
           worker_id: planned.workerId,
@@ -468,7 +495,7 @@ async function inviteHeadless(
     try {
       created = runtime.commands.createRoomInvite(identity, {
         invite_id: inviteId,
-        room_id: room.room_id,
+        room_id: resolvedRoomId,
         harness,
         mode: "headless",
         worker_id: applied.workerId,
@@ -521,7 +548,7 @@ async function inviteHeadless(
     status: "invited",
     mode: "headless",
     auto_headless: autoHeadless,
-    room_id: room.room_id,
+    room_id: resolvedRoomId,
     room: roomName,
     canonical_path: cwd,
     harness,
@@ -832,6 +859,7 @@ async function handleSetInvite(
 
   const openRooms = () => runtime.commands.listRooms({ read_only: preview }).rooms.filter((room) => room.state !== "closed");
   const outcomes: SetInviteRoomOutcome[] = [];
+  const reservedWorkerNames = new Set<string>();
 
   for (const member of set.members) {
     if (!fs.statSync(member.canonical_path, { throwIfNoEntry: false })?.isDirectory()) {
@@ -854,7 +882,7 @@ async function handleSetInvite(
       if (existingRoom) {
         runtime.commands.assertRoomAdmission(existingRoom.room_id);
         room = existingRoom;
-      } else if (preview) {
+      } else {
         room = {
           room_id: "",
           canonical_path: member.canonical_path,
@@ -869,10 +897,6 @@ async function handleSetInvite(
           pending_handoff_event_seq: null,
           updated_at: ""
         };
-      } else {
-        room = runtime.commands.openRoom({ context_path: member.canonical_path });
-        runtime.commands.syncRoomSetMemberRoom(member.canonical_path, room.room_id);
-        runtime.commands.assertRoomAdmission(room.room_id);
       }
 
       const result = await inviteHeadless(runtime, room, harness, identity, {
@@ -884,12 +908,20 @@ async function handleSetInvite(
         autoHeadless: false,
         dataDir,
         skipService: true,
+        reservedWorkerNames,
+        openRoomOnCommit: existingRoom
+          ? undefined
+          : () => {
+              const opened = runtime.commands.openRoom({ context_path: member.canonical_path });
+              runtime.commands.syncRoomSetMemberRoom(member.canonical_path, opened.room_id);
+              return opened;
+            },
         options
       });
       outcomes.push({
         canonical_path: member.canonical_path,
         room: result.room,
-        room_id: room.room_id || null,
+        room_id: result.room_id || null,
         status: preview ? "preview" : "invited",
         worker_id: result.worker_id,
         worker_action: result.worker_action,
@@ -939,7 +971,7 @@ async function handleSetInvite(
   const allFailed = outcomes.length > 0 && outcomes.every((outcome) => outcome.status === "failed");
   const anyInvited = outcomes.some((outcome) => outcome.status === "invited");
   const status: SetInviteResult["status"] = preview
-    ? anyFailed ? "partial" : "preview"
+    ? allFailed ? "failed" : anyFailed ? "partial" : "preview"
     : allFailed ? "failed" : anyFailed ? "partial" : anyInvited ? "invited" : "nothing_to_invite";
 
   const result: SetInviteResult = {

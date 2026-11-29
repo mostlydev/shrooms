@@ -46,7 +46,8 @@ import { handleSetUp, resolveCliTargetOrSet } from "./room-sets.js";
 import { handleHeadlessUp, type HeadlessUpOptions } from "./up-headless.js";
 
 export const UP_USAGE = [
-  "tt up [DIR] [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
+  "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
+  "tt up [DIR] [--agents ...] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
   "tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy] [--prefix NAME] [--restricted] [--print] [--json]",
   "tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json]",
   "tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json]"

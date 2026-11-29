@@ -324,6 +324,7 @@ export async function handleSetUp(
   }
 
   const rooms: SetUpRoomOutcome[] = [];
+  const reservedWorkerNames = new Set<string>();
   let serviceSearchPath: string | undefined;
   let serverRoot = state.kind === "ready" ? state.root : undefined;
 
@@ -335,7 +336,9 @@ export async function handleSetUp(
         restricted: effectiveRestricted,
         preview,
         skipService: true,
-        suppressKeeperApproval: true
+        suppressKeeperApproval: true,
+        disambiguateName: true,
+        reservedWorkerNames
       }, options);
       serviceSearchPath ??= outcome.searchPath;
       serverRoot ??= outcome.root;
@@ -382,7 +385,7 @@ export async function handleSetUp(
   const allFailed = rooms.length > 0 && rooms.every((room) => room.status === "failed");
   const anyStarted = rooms.some((room) => room.status === "started");
   const status: SetUpResult["status"] = preview
-    ? anyFailed ? "partial" : "preview"
+    ? allFailed ? "failed" : anyFailed ? "partial" : "preview"
     : allFailed ? "failed" : anyFailed ? "partial" : anyStarted ? "started" : "nothing_to_add";
 
   const result: SetUpResult = {

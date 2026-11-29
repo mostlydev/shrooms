@@ -61,6 +61,7 @@ type NavigatorViewRow =
       kind: "hierarchy";
       key: string;
       row: RoomHierarchyRow;
+      inSet?: string;
     };
 
 export class RoomNavigator {
@@ -131,6 +132,7 @@ export class RoomNavigator {
     const query = this.query.toLocaleLowerCase();
     const entryByPath = new Map(this.entries.map(room => [room.path, room]));
     const groupedPaths = new Set<string>();
+    const setNamesByPath = new Map<string, string[]>();
     const rows: NavigatorViewRow[] = [];
 
     for (const set of this.setEntries) {
@@ -167,6 +169,9 @@ export class RoomNavigator {
       let openBlockers = 0;
       for (const member of visibleMembers) {
         groupedPaths.add(member.path);
+        const existingNames = setNamesByPath.get(member.path);
+        if (existingNames) existingNames.push(set.name);
+        else setNamesByPath.set(member.path, [set.name]);
         agents += member.agents;
         consoles += member.consoles;
         unread += member.unread;
@@ -206,7 +211,13 @@ export class RoomNavigator {
     if (ungrouped.length > 0) {
       const hierarchy = roomHierarchyRows(ungrouped, this.sort, this.expandedRooms, this.collapsedRooms, Boolean(this.query), this.entries);
       for (const row of hierarchy) {
-        rows.push({ kind: "hierarchy", key: row.path, row });
+        const setsForAncestor = setNamesByPath.get(row.path);
+        rows.push({
+          kind: "hierarchy",
+          key: row.path,
+          row,
+          ...(setsForAncestor ? { inSet: setsForAncestor.join(", ") } : {})
+        });
       }
     }
     return rows;
@@ -294,20 +305,22 @@ export class RoomNavigator {
     }
 
     const row = selected.row;
+    const setAncestorRoom = !row.room && selected.inSet ? row.hiddenRoom : undefined;
     if (key === "left" || key === "parent") {
       if (key === "left" && row.children.length && row.expanded) {
         this.expandedRooms.delete(row.path); this.collapsedRooms.add(row.path);
       } else this.selectedKey = row.parent ?? row.path;
     }
-    if (key === "right" || (key === "enter" && !row.room)) {
+    if (key === "right" || (key === "enter" && !row.room && !setAncestorRoom)) {
       if (row.children.length && !row.expanded) {
         this.expandedRooms.add(row.path); this.collapsedRooms.delete(row.path);
       } else if (key === "right") this.selectedKey = row.children[0] ?? row.path;
       else { this.expandedRooms.delete(row.path); this.collapsedRooms.add(row.path); }
     }
-    if (key === "enter" && row.room) {
-      return row.room.open === false ? { kind: "go", path: row.room.open_path ?? row.room.path }
-        : { kind: "room", id: row.room.id };
+    const openable = row.room ?? setAncestorRoom;
+    if (key === "enter" && openable) {
+      return openable.open === false ? { kind: "go", path: openable.open_path ?? openable.path }
+        : { kind: "room", id: openable.id };
     }
     return { kind: "none" };
   }
@@ -333,6 +346,7 @@ export class RoomNavigator {
     const home = os.homedir();
     const displayPath = (p: string) => p === home ? "~" : p.startsWith(home + path.sep) ? path.join("~", path.relative(home, p)) : p;
 
+    const countLabel = (n: number, singular: string, plural: string) => `${n} ${n === 1 ? singular : plural}`;
     const formatRoomDetails = (room: NavigatorRoom, roomPath: string): string => {
       const headless = room.headless ? ` · ${room.headless} headless${room.blocked ? warn(` · ${room.blocked} blocked`) : ""}` : "";
       const blockers = room.open_blockers ? warn(` · ${room.open_blockers} blocker${room.open_blockers === 1 ? "" : "s"}`) : "";
@@ -340,7 +354,7 @@ export class RoomNavigator {
       const lifecycle = state ? warn(` · ${state}`) : "";
       const counts = room.open === false
         ? ` · not open${headless}${fs.existsSync(room.open_path ?? room.path) ? "" : " (unavailable)"}`
-        : `${roomPath === this.current ? " *" : ""} · ${room.agents} agents · ${room.consoles} consoles${headless}${room.unread ? ` · ${room.unread} for you` : ""}${fs.existsSync(room.path) ? "" : " (unavailable)"}${room.last_activity_at ? ` · ${formatRelativeTime(room.last_activity_at)}` : " · no events"}`;
+        : `${roomPath === this.current ? " *" : ""} · ${countLabel(room.agents, "agent", "agents")} · ${countLabel(room.consoles, "console", "consoles")}${headless}${room.unread ? ` · ${room.unread} for you` : ""}${fs.existsSync(room.path) ? "" : " (unavailable)"}${room.last_activity_at ? ` · ${formatRelativeTime(room.last_activity_at)}` : " · no events"}`;
       return `${lifecycle}${blockers}${counts}`;
     };
 
@@ -353,7 +367,7 @@ export class RoomNavigator {
         const blocked = entry.blocked ? warn(` · ${entry.blocked} blocked`) : "";
         const blockers = entry.open_blockers ? warn(` · ${entry.open_blockers} blocker${entry.open_blockers === 1 ? "" : "s"}`) : "";
         const rollup = !entry.expanded
-          ? ` · ${entry.agents} agents · ${entry.consoles} consoles${entry.headless ? ` · ${entry.headless} headless` : ""}${entry.unread ? ` · ${entry.unread} for you` : ""}${blocked}${blockers}`
+          ? ` · ${countLabel(entry.agents, "agent", "agents")} · ${countLabel(entry.consoles, "console", "consoles")}${entry.headless ? ` · ${entry.headless} headless` : ""}${entry.unread ? ` · ${entry.unread} for you` : ""}${blocked}${blockers}`
           : `${blocked}${blockers}`;
         return `${cursor} ${caret} ${heading} · ${roomCount}${rollup}`;
       }
@@ -368,12 +382,16 @@ export class RoomNavigator {
       const rootLabel = displayPath(row.path);
       const directory = row.parent ? path.relative(row.parent, row.path) : rootLabel;
       const name = safe(directory) + (room && room.name !== path.basename(row.path) ? ` #${safe(room.name)}` : "");
-      const hidden = row.hiddenRoom ? row.hiddenRoom.active ? " (room outside filter)" : " (inactive room)" : "";
+      const hidden = entry.inSet
+        ? ` (in set ${safe(entry.inSet)})`
+        : row.hiddenRoom ? row.hiddenRoom.active ? " (room outside filter)" : " (inactive room)" : "";
       const label = room ? accent(name) : muted(name + hidden);
       const details = room ? formatRoomDetails(room, row.path) : "";
       const blockedBelow = row.blocked - (room?.blocked ?? 0);
+      const agentsBelow = row.agents - (room?.agents ?? 0);
+      const consolesBelow = row.consoles - (room?.consoles ?? 0);
       const rollup = !row.expanded && row.children.length
-        ? ` · +${row.agents - (room?.agents ?? 0)} agents · ${row.consoles - (room?.consoles ?? 0)} consoles${row.unread - (room?.unread ?? 0) ? ` · ${row.unread - (room?.unread ?? 0)} for you` : ""}${blockedBelow ? warn(` · ${blockedBelow} blocked`) : ""} below` : "";
+        ? ` · +${countLabel(agentsBelow, "agent", "agents")} · ${countLabel(consolesBelow, "console", "consoles")}${row.unread - (room?.unread ?? 0) ? ` · ${row.unread - (room?.unread ?? 0)} for you` : ""}${blockedBelow ? warn(` · ${blockedBelow} blocked`) : ""} below` : "";
       return `${cursor} ${"  ".repeat(row.depth)}${row.children.length ? row.expanded ? "▾" : "▸" : "·"} ${label}${details}${rollup}`;
     });
 

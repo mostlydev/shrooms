@@ -305,8 +305,10 @@ async function handleSetDown(runtime: Runtime, parsed: ParsedCommand, set: RoomS
     status: "failed" as const,
     error: "Shutdown did not complete."
   });
-  const anyFailed = finalOutcomes.some(outcome => outcome.status === "failed" || outcome.status === "cancelled");
-  const status = anyFailed ? "partial" : "down";
+  const anyIncomplete = finalOutcomes.some(outcome =>
+    outcome.status !== "down" && outcome.status !== "already_down" && outcome.status !== "not_open"
+  );
+  const status = anyIncomplete ? "partial" : "down";
   printResult(parsed, { set: set.name, status, rooms: finalOutcomes }, () => [
     `Shutdown set "${sanitizeChatText(set.name)}" — ${status}`,
     ...finalOutcomes.flatMap(outcome => {
@@ -317,7 +319,7 @@ async function handleSetDown(runtime: Runtime, parsed: ParsedCommand, set: RoomS
       return [`  ${sanitizeChatText(outcome.canonical_path)} · ${sanitizeChatText(summary)}`];
     })
   ].join("\n"));
-  if (anyFailed) process.exitCode = 1;
+  if (anyIncomplete) process.exitCode = 1;
 }
 
 export async function handleRoomDown(runtime: Runtime, parsed: ParsedCommand, resolveRoom: () => PathRoom): Promise<void> {

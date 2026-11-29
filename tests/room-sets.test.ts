@@ -494,6 +494,80 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
     expect(second.rooms[2].workers[0].action).toBe("exists");
     expect(f.readWorkers().map((w) => w.worker_id).sort()).toEqual(["one-claude", "three-claude", "two-claude"]);
   });
+
+  test("same-basename folders in a set disambiguate worker names in both preview and launch", async () => {
+    const f = createFixture();
+    f.seedRunningDaemon();
+    const aApp = f.makeRepo(path.join("a", "app"));
+    const bApp = f.makeRepo(path.join("b", "app"));
+
+    const preview = await f.runUp<{
+      status: string;
+      rooms: Array<{ canonical_path: string; workers: Array<{ worker: string; action: string }> }>;
+    }>([aApp, bApp, "--save", "twin", "--agents", "claude", "--print"]);
+    expect(preview.status).toBe("preview");
+    expect(preview.rooms[0].workers[0]).toMatchObject({ worker: "app-claude", action: "add" });
+    expect(preview.rooms[1].workers[0].worker).toMatch(/^app-claude-[0-9a-f]{6}$/);
+    expect(preview.rooms[1].workers[0].action).toBe("add");
+
+    const started = await f.runUp<{
+      status: string;
+      rooms: Array<{ canonical_path: string; status: string; workers: Array<{ worker: string; action: string }> }>;
+    }>([aApp, bApp, "--save", "twin", "--agents", "claude"]);
+    expect(started.status).toBe("started");
+    expect(process.exitCode).toBeUndefined();
+    expect(started.rooms.map((r) => r.workers[0].worker)).toEqual([
+      preview.rooms[0].workers[0].worker,
+      preview.rooms[1].workers[0].worker
+    ]);
+    expect(f.readWorkers().map((w) => w.worker_id).sort()).toEqual([
+      preview.rooms[0].workers[0].worker,
+      preview.rooms[1].workers[0].worker
+    ].sort());
+  });
+
+  test("failed rooms up <set> does not reopen down rooms and preview where all rooms fail reports failed", async () => {
+    const f = createFixture(["claude"]);
+    f.seedRunningDaemon();
+    const d1 = f.makeRepo("down-a");
+    const d2 = f.makeRepo("down-b");
+    const r1 = f.commands.openRoom({ context_path: d1 });
+    const r2 = f.commands.openRoom({ context_path: d2 });
+    f.commands.saveRoomSet({
+      name: "downset",
+      members: [
+        { canonical_path: d1, room_id: r1.room_id },
+        { canonical_path: d2, room_id: r2.room_id }
+      ]
+    });
+
+    await withEnv(
+      { TALKING_STICK_DATA_DIR: f.dataDir, TT_SERVER_STATE_DIR: f.stateDir },
+      () => f.captureJson(() =>
+        handleRoomDown(
+          f.runtime,
+          parseCommand(["room", "down", "downset", "--timeout", "1s", "--json"]),
+          () => { throw new Error("unused"); }
+        )
+      )
+    );
+    expect(f.commands.getRoomDown(r1.room_id)?.phase).toBe("down");
+    expect(f.commands.getRoomDown(r2.room_id)?.phase).toBe("down");
+
+    // Preview with an unusable agent reports "failed" (matching real run).
+    const preview = await f.runUp<{ status: string }>(["downset", "--agents", "opencode", "--print"]);
+    expect(preview.status).toBe("failed");
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+
+    // Real run fails for both rooms and leaves both shutdown records in phase "down" (never "reopened").
+    const failed = await f.runUp<{ status: string; rooms: Array<{ status: string }> }>(["downset", "--agents", "opencode"]);
+    expect(failed.status).toBe("failed");
+    expect(failed.rooms.map((r) => r.status)).toEqual(["failed", "failed"]);
+    expect(process.exitCode).toBe(1);
+    expect(f.commands.getRoomDown(r1.room_id)?.phase).toBe("down");
+    expect(f.commands.getRoomDown(r2.room_id)?.phase).toBe("down");
+  });
 });
 
 describe("rooms down <set> partial-failure recovery and idempotent retry", () => {
@@ -572,6 +646,47 @@ describe("rooms down <set> partial-failure recovery and idempotent retry", () =>
     expect(callsForR1).toHaveLength(1);
     expect(callsForR3).toHaveLength(1);
   });
+
+  test("reports partial and exits non-zero if a room is reopened during set shutdown", async () => {
+    const f = createFixture();
+    const d1 = f.makeRepo("reopen-a");
+    const d2 = f.makeRepo("reopen-b");
+    const r1 = f.commands.openRoom({ context_path: d1 });
+    const r2 = f.commands.openRoom({ context_path: d2 });
+    f.commands.saveRoomSet({
+      name: "reopenset",
+      members: [
+        { canonical_path: d1, room_id: r1.room_id },
+        { canonical_path: d2, room_id: r2.room_id }
+      ]
+    });
+
+    const originalStart = f.commands.startRoomDown.bind(f.commands);
+    const spy = vi.spyOn(f.commands, "startRoomDown").mockImplementation((input) => {
+      const progress = originalStart(input);
+      if (input.room_id === r2.room_id) {
+        f.commands.activateRoom(r2.room_id, input.agent_id, input.process_metadata);
+        return f.commands.getRoomDown(r2.room_id)!;
+      }
+      return progress;
+    });
+
+    const result = await withEnv(
+      { TALKING_STICK_DATA_DIR: f.dataDir, TT_SERVER_STATE_DIR: f.stateDir },
+      () => f.captureJson<{ status: string; rooms: Array<{ status: string }> }>(() =>
+        handleRoomDown(
+          f.runtime,
+          parseCommand(["room", "down", "reopenset", "--timeout", "1s", "--json"]),
+          () => { throw new Error("unused"); }
+        )
+      )
+    );
+    spy.mockRestore();
+
+    expect(result.status).toBe("partial");
+    expect(result.rooms.map((r) => r.status)).toEqual(["down", "reopened"]);
+    expect(process.exitCode).toBe(1);
+  });
 });
 
 describe("rooms invite <harness> --in <set>", () => {
@@ -620,6 +735,49 @@ describe("rooms invite <harness> --in <set>", () => {
     expect(f.readWorkers().map((w) => w.worker_id)).toEqual(["svc-b-codex"]);
     expect(f.commands.listRoomInvites({ room_id: r1.room_id })).toHaveLength(0);
     expect(f.commands.listRoomInvites({ room_id: r2.room_id })).toHaveLength(1);
+  });
+
+  test("does not open an unopened member room when set invite skips it on an occupied seat", async () => {
+    const f = createFixture();
+    f.seedRunningDaemon();
+    const d1 = f.makeRepo("unopened-occupied");
+    const d2 = f.makeRepo("unopened-free");
+    // Pre-register an active headless worker for codex in d1 even though no room row exists yet.
+    const store = f.openStore();
+    store.addWorker(
+      { worker_id: "existing-codex", harness: "codex", cwd: d1, env: [], permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" } },
+      "human:test",
+      new Date().toISOString()
+    );
+    store.close();
+    f.commands.saveRoomSet({
+      name: "lazy",
+      members: [{ canonical_path: d1 }, { canonical_path: d2 }]
+    });
+
+    const result = await f.captureJson<{
+      status: string;
+      rooms: Array<{ canonical_path: string; status: string; room_id: string | null }>;
+    }>(() =>
+      handleInviteCommand(
+        f.runtime,
+        parseCommand(["invite", "codex", "--in", "lazy", "--json"]),
+        () => { throw new Error("unused"); },
+        { cwd: f.workspaces, env: f.env, homeDir: f.home, platform: "linux" }
+      )
+    );
+
+    expect(result.status).toBe("invited");
+    expect(result.rooms).toEqual([
+      expect.objectContaining({ canonical_path: d1, status: "skipped", room_id: null }),
+      expect.objectContaining({ canonical_path: d2, status: "invited" })
+    ]);
+    // Only d2 was opened; skipped d1 left zero room row behind and its set member room_id stayed null.
+    const openPaths = f.commands.listRooms({}).rooms.map((r) => r.canonical_path);
+    expect(openPaths).toEqual([d2]);
+    const set = f.commands.getRoomSet("lazy")!;
+    expect(set.members[0].room_id).toBeNull();
+    expect(set.members[1].room_id).toBeTruthy();
   });
 });
 

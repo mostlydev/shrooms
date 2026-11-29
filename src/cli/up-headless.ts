@@ -1,5 +1,6 @@
 import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch } from "./keeper-approval.js";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -102,6 +103,21 @@ function shellQuote(value: string): string {
 export function headlessPrefix(roomName: string): string {
   const slug = roomName.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 40).replace(/-+$/, "");
   return slug || "room";
+}
+
+function chooseHeadlessWorkerName(
+  prefix: string,
+  canonicalPath: string,
+  agent: LaunchAgent,
+  takenIds: ReadonlySet<string>
+): string | null {
+  const label = agentLabel(agent);
+  const base = `${prefix}-${label}`.slice(0, 48).replace(/-+$/, "");
+  if (!takenIds.has(base)) return base;
+  const hash = createHash("sha256").update(canonicalPath).digest("hex").slice(0, 6);
+  const maxPrefix = Math.max(1, 48 - label.length - hash.length - 2);
+  const disambiguated = `${prefix.slice(0, maxPrefix).replace(/-+$/, "") || "room"}-${label}-${hash}`;
+  return takenIds.has(disambiguated) ? null : disambiguated;
 }
 
 export function realDirectory(dir: string): string {
@@ -296,6 +312,10 @@ export interface RunHeadlessRoomInput {
   skipService?: boolean;
   /** Suppress automatic per-room keeper approval prompts (used for set launches until S5). */
   suppressKeeperApproval?: boolean;
+  /** Disambiguate colliding default worker names with a path hash (used for saved sets). */
+  disambiguateName?: boolean;
+  /** Worker IDs already planned for earlier rooms in the same batch (so previews avoid duplicate names). */
+  reservedWorkerNames?: Set<string>;
 }
 
 export interface RunHeadlessRoomOutcome {
@@ -334,11 +354,6 @@ export async function runHeadlessRoom(
   const dataDir = resolveDataDir({ env });
   const caller = deriveCliIdentity(parsed);
   const actor = caller.agent_id;
-  if (!preview && room?.lifecycle) {
-    const unlock = acquireLaunchLock(dataDir, roomPath);
-    try { runtime.commands.activateRoom(room.room_id, actor, caller.process_metadata); }
-    finally { unlock(); }
-  }
   const state = inspectServerState(dataDir, env);
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);
@@ -407,8 +422,17 @@ export async function runHeadlessRoom(
           unrestricted: same.unrestricted === true, desired: same.desired, hold_reason: same.hold_reason }];
       }
       const name = `${prefix}-${agentLabel(agent)}`;
+      const takenIds = new Set<string>([
+        ...existing.map((worker) => worker.worker_id),
+        ...(input.reservedWorkerNames ?? [])
+      ]);
+      if (input.disambiguateName && !prefixOption) {
+        const chosen = chooseHeadlessWorkerName(prefix, cwd, agent, takenIds);
+        if (chosen) return [{ agent, worker: chosen, action: "add", unrestricted: !restricted }];
+      }
       const taken = existing.find((worker) => worker.worker_id === name);
       if (taken) conflicts.push(`${name} already runs ${taken.harness} in ${taken.cwd}`);
+      else if (takenIds.has(name)) conflicts.push(`${name} is already planned for another room in this set`);
       return [{ agent, worker: name, action: "add", unrestricted: !restricted }];
     });
     if (conflicts.length > 0) {
@@ -440,6 +464,11 @@ export async function runHeadlessRoom(
     const roster = seatRoster(snapshot);
     if (roster.kind === "unknown") throw new Error(`${roster.detail} Nothing was added.`);
     const workers = plan(roster.workers, readMembers(room?.room_id), skipped);
+    if (input.reservedWorkerNames) {
+      for (const worker of workers) {
+        if (worker.action === "add") input.reservedWorkerNames.add(worker.worker);
+      }
+    }
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
     const service = input.skipService
       ? { state: "running" as const }
