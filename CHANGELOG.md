@@ -11,6 +11,19 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.44.1] — 2026-11-29
+
+Full notes: [`docs/releases/0.44.1.md`](docs/releases/0.44.1.md).
+
+### Fixed
+
+- 0.44.0 was tagged but never published: its release build failed, so 0.44.1 is the first release with the keeper and server renames. Those breaking changes are described in the [0.44.0 notes](docs/releases/0.44.0.md).
+- Room commands failed with "The server state path … is too long for its sockets" when the home folder was deep enough to push the server's state path past the socket length limit, even with no headless workers. The CLI can now start without resolving a server socket when it finds no worker-service state or earlier installed launchd job. This restores `tt join`, `tt room list`, chat `/who`, `rooms down`, `rooms move` and `tt kick --stop` for room-only use. `rooms server` commands, `rooms up --headless` and `rooms invite --headless` still refuse and name `TT_SERVER_STATE_DIR`, which you can set to a shorter absolute folder.
+
+### Upgrading
+
+- From 0.43.1 or earlier, follow the [0.44.0 upgrade notes](docs/releases/0.44.0.md#upgrading): `overseer` is now `keeper`, `supervisor` is now `server`, and `rooms update` replaces `self-update`.
+
 ## [0.44.0] — 2026-11-29
 
 Full notes: [`docs/releases/0.44.0.md`](docs/releases/0.44.0.md).
@@ -1378,6 +1391,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.44.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.1
 [0.44.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.0
 [0.43.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.1
 [0.43.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.43.0
