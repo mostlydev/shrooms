@@ -37,6 +37,26 @@ export class RoomMoveStore {
     return row?.source_room_id === roomId ? row.completed_at ? "moved" : "moving" : row ? "destination" : undefined;
   }
 
+  retainRoom(roomId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM room_moves
+      WHERE completed_at IS NULL AND (source_room_id = ? OR destination_room_id = ?) LIMIT 1`)
+      .get(roomId, roomId));
+  }
+
+  pruneCompleted(removedDestination?: string): { source_room_id: string; completed_at: string }[] {
+    // Keep the move available for retries while both ends exist. Older
+    // versions could leave a completed record with a null destination.
+    return this.db.prepare<[string | null], { source_room_id: string; completed_at: string }>(`
+      DELETE FROM room_moves WHERE source_room_id IN (
+        SELECT source_room_id FROM room_moves WHERE completed_at IS NOT NULL
+          AND destination_room_id IS ? ORDER BY completed_at LIMIT 100
+      ) RETURNING source_room_id, completed_at`).all(removedDestination ?? null);
+  }
+
+  clearCompletedSource(roomId: string): void {
+    this.db.prepare("DELETE FROM room_moves WHERE source_room_id = ? AND completed_at IS NOT NULL").run(roomId);
+  }
+
   source(roomId: string): RoomMove | null {
     return this.map(this.db.prepare<[string], RoomMoveRow>("SELECT * FROM room_moves WHERE source_room_id = ?").get(roomId));
   }
