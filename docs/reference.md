@@ -1585,7 +1585,7 @@ The coordination database lives at:
   `$XDG_DATA_HOME/talking-stick/rooms.sqlite`)
 - Windows: `%APPDATA%\talking-stick\rooms.sqlite`
 
-Override with `TALKING_STICK_DATA_DIR` if you want to keep per-project state.
+Override with `TALKING_STICK_DATA_DIR` if you want to keep per-project state. Panes opened by `tt up` and `tt invite --pane` are given the launcher's `TALKING_STICK_DATA_DIR`, `TT_SERVER_STATE_DIR` and `TT_SERVER_SOCKET_DIR` when those are set, so they use the same rooms and server.
 
 ### Member actions with the mouse
 

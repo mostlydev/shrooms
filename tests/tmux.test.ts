@@ -66,6 +66,19 @@ describe("tmux backend", () => {
     expect(calls).toContainEqual(["tmux", "split-window", "-d", "-t", "%20", "-v", "-l", "67%", "-c", "/repo", "-e", "TT_ROOM=r1", "-P", "-F", "#{pane_id}"]);
   });
 
+  test("passes every --env on to the new pane, so it uses the launcher's data and server locations", () => {
+    const { exec, calls } = fakeTmux({ "tmux split-window": "%22\n", "tmux new-window": "$4\t@8\t2\t%23\n" });
+    const runner = createTmuxHerdrRunner({ exec });
+    const env = ["--env", "TT_ROOM=r1", "--env", "TALKING_STICK_DATA_DIR=/scratch/data", "--env", "TT_SERVER_STATE_DIR=/scratch/server",
+      "--env", "TT_SERVER_SOCKET_DIR=/scratch/sock"];
+    const passed = ["-e", "TT_ROOM=r1", "-e", "TALKING_STICK_DATA_DIR=/scratch/data", "-e", "TT_SERVER_STATE_DIR=/scratch/server",
+      "-e", "TT_SERVER_SOCKET_DIR=/scratch/sock"];
+    runHerdrJson(runner, ["pane", "split", "--pane", "%20", "--direction", "right", "--cwd", "/repo", ...env, "--no-focus"]);
+    runHerdrJson(runner, ["tab", "create", "--workspace", "$4", "--cwd", "/repo", "--label", "talking-stick", ...env, "--no-focus"]);
+    expect(calls).toContainEqual(["tmux", "split-window", "-d", "-t", "%20", "-h", "-c", "/repo", ...passed, "-P", "-F", "#{pane_id}"]);
+    expect(calls).toContainEqual(["tmux", "new-window", "-d", "-t", "$4:", "-n", "talking-stick", "-c", "/repo", ...passed, "-P", "-F", expect.any(String)]);
+  });
+
   test("starts an agent by typing its quoted command line and labels the pane", () => {
     const { exec, calls } = fakeTmux({});
     const runner = createTmuxHerdrRunner({ exec });
