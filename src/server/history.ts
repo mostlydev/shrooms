@@ -153,15 +153,17 @@ export function pruneServerHistoryBatch(db: SqliteDatabase, at: string, limit = 
     run(table, table === "inputs" ? "WHERE NOT EXISTS (SELECT 1 FROM bootstrap_sessions b JOIN inputs i ON i.input_id = b.input_id WHERE i.rowid = x.id)" : "");
   }
   if (result.deleted > 0) {
-    const marker = db.prepare("INSERT INTO audit (at, actor, action, worker_id, detail) VALUES (?, 'server', ?, NULL, NULL)")
-      .run(at, HISTORY_PRUNED_ACTION).lastInsertRowid;
-    // The record just written may put this pass's own records over their cap.
-    // They are trimmed within what is left of the audit limit, so a batch never
-    // deletes more audit rows than its limit, and are not counted as history:
-    // a dry run cannot foresee records a real run writes.
-    const room = limit - result.counts.audit;
-    if (room > 0) db.prepare(`DELETE FROM audit WHERE id IN (${OLD_RECORDS})`).run(room);
-    db.prepare("UPDATE audit SET detail = ? WHERE id = ?").run(JSON.stringify(result.counts), marker);
+    db.prepare("INSERT INTO audit (at, actor, action, worker_id, detail) VALUES (?, 'server', ?, NULL, ?)")
+      .run(at, HISTORY_PRUNED_ACTION, JSON.stringify(result.counts));
   }
+  // The pass's own records keep a cap of their own. They are trimmed in every
+  // batch, also one that found no history to delete, within what is left of
+  // the audit limit, so a batch never deletes more audit rows than its limit.
+  // They are not history: trimming them is not counted and writes no record,
+  // since a dry run cannot foresee records a real run writes.
+  const room = limit - result.counts.audit;
+  if (room > 0) db.prepare(`DELETE FROM audit WHERE id IN (${OLD_RECORDS})`).run(room);
+  // Records still over their cap wait for the next batch.
+  if (db.prepare(`SELECT 1 FROM (${OLD_RECORDS})`).get(1)) result.more = true;
   return result;
 }

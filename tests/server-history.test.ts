@@ -205,6 +205,39 @@ test("a batch never deletes more audit rows than its limit, even when it also tr
   }
 });
 
+test("the pass's own records are trimmed to their cap even when the last history batch used the whole audit limit", () => {
+  const dataDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-server-history-")));
+  const store = new ServerStore(serverDatabasePath(dataDir));
+  cleanup.push(() => { store.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  const insert = store.db.prepare("INSERT INTO audit (at, actor, action, worker_id, detail) VALUES (?, 'server', ?, NULL, NULL)");
+  store.transaction(() => {
+    for (let row = 0; row < AUDIT_ROWS_KEPT + 2; row++) insert.run(at(1), "exit");
+    for (let row = 0; row < HISTORY_RECORDS_KEPT; row++) insert.run(at(2), HISTORY_PRUNED_ACTION);
+  });
+  const records = () => (store.db.prepare("SELECT COUNT(*) AS count FROM audit WHERE action = ?").get(HISTORY_PRUNED_ACTION) as { count: number }).count;
+  const ordinary = () => (store.db.prepare("SELECT COUNT(*) AS count FROM audit WHERE action != ?").get(HISTORY_PRUNED_ACTION) as { count: number }).count;
+  const census = store.pruneHistory({ dryRun: true });
+  expect(census.counts.audit).toBe(2);
+  // Each of the two history batches spends its whole limit of one and writes a record.
+  const done = store.pruneHistory({ at: at(600), batch: 1, maxBatches: 100 });
+  expect(done.more).toBe(false);
+  // Only the two ordinary rows are reported; trimming the records is not.
+  expect(done.counts.audit).toBe(2);
+  expect(done.deleted).toBe(census.deleted);
+  expect(ordinary()).toBe(AUDIT_ROWS_KEPT);
+  expect(records()).toBe(HISTORY_RECORDS_KEPT);
+  // A batch that only trims records writes none, so a later pass finds nothing at all.
+  const before = store.db.prepare("SELECT MAX(id) AS id FROM audit").get();
+  expect(store.pruneHistory({ at: at(700), maxBatches: 100 })).toMatchObject({ deleted: 0, more: false });
+  expect(store.db.prepare("SELECT MAX(id) AS id FROM audit").get()).toEqual(before);
+  // Stopped part-way with records still over their cap, the pass says more remains.
+  insert.run(at(3), HISTORY_PRUNED_ACTION);
+  insert.run(at(3), HISTORY_PRUNED_ACTION);
+  expect(store.pruneHistory({ at: at(800), batch: 1 })).toMatchObject({ deleted: 0, more: true });
+  expect(store.pruneHistory({ at: at(801), batch: 1 })).toMatchObject({ deleted: 0, more: false });
+  expect(records()).toBe(HISTORY_RECORDS_KEPT);
+});
+
 test.each(["constructor", "__proto__", "toString"])("a worker named %s is counted like any other, in a census and in a real pass", (name) => {
   const { store, dataDir } = fixture();
   store.addWorker(spec(name, dataDir), "human:op", at(0));
