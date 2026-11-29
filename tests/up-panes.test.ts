@@ -512,6 +512,18 @@ describe("rooms up --panes", () => {
     expect(t.herdrWrites()).toHaveLength(0);
   });
 
+  test("a pane agent that rejoins without a recorded start time counts as joined, not as an unconfirmed launch", async () => {
+    const t = setup();
+    t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
+    // The pane's process has no readable start time, so its join cannot be proven, only matched.
+    t.herdr.startTimes.set = () => t.herdr.startTimes;
+    const [codex] = (await t.up(["--json"])).agents;
+    expect(codex).toMatchObject({ state: "joined", pane_id: expect.any(String) });
+    expect(codex.detail).toContain("not verified");
+    expect(t.handoff("shrooms-codex")).toMatchObject({ state: "joined", pane_ran: true });
+    expect(t.store.worker("shrooms-codex")!.desired).toBe("stopped");
+  });
+
   test("a marked folder trust is shown with its undo in the text output", async () => {
     const t = setup();
     t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });

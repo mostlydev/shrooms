@@ -459,7 +459,7 @@ function inspectEarlierPane(entry: Entry, record: LaunchRecord | null, runner: H
   const ours = launch && launch.updated_at >= (handoff.opening_at ?? handoff.at) ? launch : undefined;
   const paneId = handoff.pane_id ?? ours?.pane_id ?? null;
   // What the launch itself recorded wins; older rows fall back to the launch record.
-  const ran = handoff.pane_ran ?? (ours ? ["started", "confirmed", "blocked"].includes(ours.state) : Boolean(handoff.pane_id));
+  const ran = handoff.pane_ran ?? (ours ? ["started", "confirmed", "joined_unverified", "blocked"].includes(ours.state) : Boolean(handoff.pane_id));
   const joined = members.find((member) => isLiveMember(member, entry.agent) && member.process_liveness !== "gone" &&
     !isWorkerMember(member, entry.worker) &&
     (member.agent_id === ours?.member_id || (entry.mode === "resume" && member.harness_session_id === `harness:${entry.session_id}`)));
@@ -640,9 +640,12 @@ function settleLaunch(entry: Entry, launched: LaunchAgentOutcome | undefined, co
     entry.record = appendPaneHandoff(context.writer, entry.worker.worker_id,
       { ...entry.record!, state, pane_id: paneId, ...extra, at: context.at() }, context.actor);
   };
-  if (launched?.state === "confirmed") {
-    save("joined", { member_id: launched.member_id });
-    entry.result = outcome(entry, "joined", paneId, `${launched.member_id} rejoined from pane ${paneId}.`, undefined, launched.member_id);
+  // A member that matches the pane by session and pid has rejoined, also when its
+  // join recorded no process start time and so cannot be verified further.
+  if (launched?.state === "confirmed" || launched?.state === "joined_unverified") {
+    const unverified = launched.state === "joined_unverified" ? " Its join recorded no process start time, so it is not verified." : "";
+    save("joined", { member_id: launched.member_id, pane_ran: true });
+    entry.result = outcome(entry, "joined", paneId, `${launched.member_id} rejoined from pane ${paneId}.${unverified}`, undefined, launched.member_id);
     return;
   }
   if (launched?.state === "started" || launched?.state === "blocked") {
