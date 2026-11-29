@@ -165,6 +165,14 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       } catch (error) {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+      if (!stopping) {
+        try {
+          const announced = await server.noticeHolds();
+          if (announced) log(`announced ${announced} held worker${announced === 1 ? "" : "s"} to their rooms`);
+        } catch (error) {
+          log(`held-worker notice failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       if (intakeHealthy && !stopping) {
         try {
           await service.flushServerWakes(intake.socketPath);

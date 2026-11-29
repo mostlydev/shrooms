@@ -430,6 +430,18 @@ export class ServerStore {
       "SELECT * FROM generations WHERE worker_id = ? AND generation = ?").get(workerId, generation) ?? null;
   }
 
+  /**
+   * Held workers that should be running and need someone, with their latest
+   * generation (0 when none started). A worker waiting for its previous process
+   * to exit is left out: that hold clears by itself and follows every restart.
+   */
+  heldWorkers(): Array<WorkerRow & { hold_reason: HoldReason; generation: number }> {
+    return this.db.prepare<[], WorkerRow & { hold_reason: HoldReason; generation: number }>(`SELECT w.*,
+      COALESCE((SELECT MAX(g.generation) FROM generations g WHERE g.worker_id = w.worker_id), 0) AS generation
+      FROM workers w WHERE w.desired = 'running' AND w.hold_reason IS NOT NULL
+        AND w.hold_reason != 'prior_generation_alive' ORDER BY w.worker_id`).all();
+  }
+
   latestGeneration(workerId: string): GenerationRow | null {
     return this.db.prepare<[string], GenerationRow>(
       "SELECT * FROM generations WHERE worker_id = ? ORDER BY generation DESC LIMIT 1").get(workerId) ?? null;

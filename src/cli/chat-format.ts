@@ -402,6 +402,8 @@ function describeSystemEvent(
       return `${sanitizeChatText(name(event.from_agent_id))} saved a handoff story · /handoff`;
     case "room_moved":
       return `${sanitizeChatText(event.payload?.body ?? "Room moved")} · /rooms`;
+    case "worker_held":
+      return `${sanitizeChatText(event.payload?.body ?? "A server worker is held")} · /who`;
     case "session_superseded":
       return context.show_turn_events
         ? `${name(event.to_agent_id ?? event.from_agent_id)} restarted its session`

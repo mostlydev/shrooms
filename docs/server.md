@@ -598,6 +598,24 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   start; after that the latest generation decides.
   An operator's restart stops the running generation and resumes its session. Only a fresh
   restart begins a new conversation.
+- **Held-worker notices.** After each tick, in its own error boundary, the daemon announces
+  every desired-running held worker once per (worker, generation, hold reason). Generation 0
+  stands for a worker that never started one. It records a `worker_held` event in the room the
+  worker's folder belongs to (the room `tt join` there would use; a missing folder still matches
+  its own room). The event names the worker, folder, hold reason and the one repair command, for
+  example `Server worker api-claude is held (bootstrap_failed, generation 3) in /work/api. Next:
+  tt server restart api-claude --fresh`. That room's designated keeper receives it through the
+  usual keeper delivery. The reservation in `keeper_worker_notices`, the room event and the
+  keeper delivery are committed in one transaction. A busy room database leaves nothing and the
+  next tick tries again. While the worker stays held, a keeper delivery that definitely never
+  left (the keeper's process could not be verified, or the connection failed before any write)
+  is tried again after five minutes with the same event; one that was refused or may have
+  arrived is not. Later ticks, a daemon restart, or the same hold clearing and coming
+  back do not repeat it. A different hold reason or a new generation that is held again is
+  announced. A worker held as `prior_generation_alive` is left out: that hold follows every
+  restart and clears by itself once the old process exits. A room with no keeper still gets the event in its history and `tt chat`. A folder
+  that no room covers yet is announced once a room exists for it. On the first tick after an
+  upgrade, workers that were already held are each announced once.
 - **When a generation ends**, its written inputs become `uncertain`, any request still pending
   expires, and nothing carries over to the next generation. A new generation never inherits a writer
   lease: tt's own lease and guardian rules apply to each worker like any member.

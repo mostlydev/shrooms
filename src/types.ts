@@ -169,6 +169,7 @@ export type EventType =
   | "reservation_expired"
   | "keeper_changed"
   | "liaison_set"
+  | "worker_held"
   | "message_sent";
 
 export type DeliveryHint = "normal" | "interrupt";

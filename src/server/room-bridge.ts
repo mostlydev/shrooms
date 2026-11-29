@@ -3,7 +3,8 @@ import type { TalkingStickService } from "../service.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
-import type { GenerationRow } from "./state.js";
+import type { GenerationRow, HoldReason } from "./state.js";
+import { holdRemedy } from "./hold-remedy.js";
 import type { Harness } from "./adapter.js";
 
 // What the server asks of the room. It never writes presence or model
@@ -49,6 +50,28 @@ export interface RoomBridge {
    */
   withUnenrolled?(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }, stop: () => boolean): boolean;
+  /**
+   * Announces a held worker in its folder's room, and to that room's designated
+   * keeper, once per (worker, generation, reason). True when this call announced it.
+   */
+  noticeHold?(input: HeldWorkerNotice): boolean;
+  /** Dispatches held-worker notices still waiting for their keeper. */
+  flushHoldNotices?(): Promise<void>;
+}
+
+export interface HeldWorkerNotice {
+  worker_id: string;
+  /** The latest generation, or 0 when the worker never started one. */
+  generation: number;
+  hold_reason: HoldReason;
+  cwd: string;
+}
+
+/** One line naming the worker, its folder, the hold and the command that clears it. */
+export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
+  const when = input.generation > 0 ? `generation ${input.generation}` : "never started";
+  return `Server worker ${input.worker_id} is held (${input.hold_reason}, ${when}) in ${input.cwd}. ` +
+    `Next: ${holdRemedy(input.worker_id, input.hold_reason)}`;
 }
 
 export function createRoomBridge(service: TalkingStickService, options: { dataDir?: string; hostId?: string } = {}): RoomBridge {
@@ -160,6 +183,15 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     },
     withUnenrolled(input, stop) {
       return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
+    },
+    noticeHold(input) {
+      if (service.recordWorkerHold({ ...input, body: heldWorkerNoticeText(input) }) !== null) return true;
+      // Already announced: while the worker is still held, retry a delivery that never left.
+      service.rearmWorkerHoldDelivery(input);
+      return false;
+    },
+    async flushHoldNotices() {
+      for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
     }
   };
 }

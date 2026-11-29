@@ -859,6 +859,18 @@ const migrations: Migration[] = [
       PRIMARY KEY (set_name, canonical_path)
     );
     CREATE INDEX room_set_members_order ON room_set_members (set_name, position);`
+  }, {
+    id: 50,
+    name: "keeper_worker_notices",
+    up: `CREATE TABLE keeper_worker_notices (
+      worker_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      hold_reason TEXT NOT NULL,
+      room_id TEXT NOT NULL REFERENCES path_rooms (room_id) ON DELETE CASCADE,
+      event_seq INTEGER NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (worker_id, generation, hold_reason)
+    );`
   }
 ];
 

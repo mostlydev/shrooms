@@ -448,6 +448,15 @@ envelope supplies its `tt ack` command, which records receipt. A queued or
 unconfirmed attempt is sent once. Reassignment applies to new events and
 cancels pending notifications for the previous inbox.
 
+The keeper also receives one notice when a headless server worker in its room is held, such as
+`bootstrap_failed`, `wrong_auth_mode`, `resume_failed`, `crash_loop` or `folder_missing`. The
+notice names the worker, its folder, the hold reason and the one command that clears it. It
+arrives once for each worker generation and reason. Later ticks or a server restart don't repeat
+it. A worker only waiting for its previous process to exit (`prior_generation_alive`) is not
+announced. The same `worker_held` event shows in the room's `tt chat` transcript and `tt room brief`.
+A room without a keeper keeps it there for a keeper designated later to read. A keeper of
+another room never receives it.
+
 `tt room brief` and `tt room list --all` show the designation and delivery
 counts. If the keeper session or native route is unavailable, read the room
 brief or event stream. Replies to a question still route to that question's

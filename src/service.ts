@@ -412,6 +412,10 @@ function safeWakeDetail(detail: string | undefined): string | undefined {
 }
 // Bare `tt events` returns a bounded recent tail; --all / --limit widen it.
 const DEFAULT_EVENT_VIEW_LIMIT = 50;
+/** The actor of a held-worker notice: the worker server, not a room member. */
+const WORKER_HOLD_ACTOR = "server";
+/** How long a held-worker notice waits before its keeper delivery is tried again. */
+const WORKER_HOLD_RETRY_MS = 5 * 60_000;
 const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "join",
   "leave",
@@ -431,6 +435,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "reservation_expired",
   "liaison_set",
   "keeper_changed",
+  "worker_held",
   "message_sent",
   "room_closing",
   "down_requested",
@@ -4975,6 +4980,75 @@ export class TalkingStickService {
     this.wakeRooms.add(roomId);
   }
 
+  /**
+   * Announces one hold of a server worker in the room its folder belongs to,
+   * once per (worker, generation, reason). The reservation, the room event and
+   * the designated keeper's delivery commit together. Without a room nothing
+   * is reserved, so a later tick can still announce it.
+   */
+  recordWorkerHold(input: { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string }):
+    { room_id: string; event_seq: number } | null {
+    const key = [input.worker_id, input.generation, input.hold_reason] as const;
+    const reserved = this.db.prepare("SELECT 1 FROM keeper_worker_notices WHERE worker_id = ? AND generation = ? AND hold_reason = ?");
+    if (reserved.get(...key)) return null;
+    const room = this.workerRoom(input.cwd);
+    if (!room) return null;
+    return this.writeTransaction(() => {
+      if (reserved.get(...key)) return null;
+      const timestamp = this.now().toISOString();
+      const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "worker_held",
+        from_agent_id: WORKER_HOLD_ACTOR, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+        payload: { body: input.body, delivery_hint: "normal" } });
+      this.db.prepare(`INSERT INTO keeper_worker_notices (worker_id, generation, hold_reason, room_id, event_seq, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(...key, room.room_id, seq, timestamp);
+      this.queueKeeperEvent(room.room_id, seq, WORKER_HOLD_ACTOR);
+      return { room_id: room.room_id, event_seq: seq };
+    });
+  }
+
+  /**
+   * Puts a held-worker notice back in the keeper's queue when its last attempt
+   * definitely never left: the keeper's process could not be verified, there
+   * was no transport, or the connection failed before any write. It keeps the
+   * same event and delivery token, waits between attempts, and only applies
+   * while the same keeper still tends the room. A send that may have arrived
+   * is never repeated.
+   */
+  rearmWorkerHoldDelivery(input: { worker_id: string; generation: number; hold_reason: string }): boolean {
+    const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
+    // One predicate for the cheap read and for the write, so a row that turned
+    // into a refusal, or whose keeper changed, between the two is left alone.
+    const eligible = `d.status = 'failed' AND d.acknowledged_at IS NULL
+        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+        AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
+    const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
+      FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = n.event_seq
+      WHERE n.worker_id = ? AND n.generation = ? AND n.hold_reason = ? AND ${eligible}`)
+      .get(input.worker_id, input.generation, input.hold_reason, cutoff);
+    if (!due) return false;
+    return this.rearmEligibleDelivery(due.event_seq, eligible, cutoff);
+  }
+
+  /** The write half of rearmWorkerHoldDelivery; it re-checks eligibility under the write lock. */
+  private rearmEligibleDelivery(eventSeq: number, eligible: string, cutoff: string): boolean {
+    return this.writeTransaction(() => this.db.prepare(`UPDATE keeper_deliveries AS d
+      SET status = 'pending', error = NULL, error_detail = NULL WHERE d.event_seq = ? AND ${eligible}`)
+      .run(eventSeq, cutoff).changes > 0);
+  }
+
+  /** Rooms with a held-worker notice still waiting for its keeper delivery. */
+  pendingWorkerHoldRooms(): string[] {
+    return this.db.prepare<[], { room_id: string }>(`SELECT DISTINCT d.room_id FROM keeper_deliveries d
+      JOIN keeper_worker_notices n ON n.event_seq = d.event_seq WHERE d.status = 'pending'`).all().map(row => row.room_id);
+  }
+
+  /** The room `tt join` from a worker's folder would use; a missing folder still matches its own room. */
+  private workerRoom(cwd: string): PathRoomRow | null {
+    const candidates = roomCandidatePaths(resolveContextPath(cwd));
+    return this.findDeepestRoom([...new Set([path.resolve(cwd), ...candidates])]);
+  }
+
   private async dispatchKeeperEvent(row: KeeperDeliveryRow): Promise<void> {
     const finish = (result: NativeWakeResult) => {
       const status = result.outcome === "steered" ? "woken" : result.outcome;
@@ -9036,7 +9110,7 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
-      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" ? stored
+      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || row.event_type === "worker_held" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {
