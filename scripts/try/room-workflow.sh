@@ -44,7 +44,7 @@ tt join
 echo 'Take after withdrawing B1: expect Open: G1 · B2 (yours), then no reminder on join.'
 tt blocker withdraw B1 "A machine is available" >/dev/null
 trap 'release >/dev/null 2>&1 || true' EXIT
-tt take
+tt take --reason "Verify the reminder in the scratch room"
 release >/dev/null
 trap - EXIT
 tt join
