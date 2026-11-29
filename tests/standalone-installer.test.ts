@@ -12,6 +12,7 @@ function buildArchive(options: {
   assetsDir: string;
   version: string;
   postInstallOutput?: string[];
+  postInstallError?: string;
   legacyNoPostInstall?: boolean;
 }) {
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "tt-install-stage-"));
@@ -20,7 +21,15 @@ function buildArchive(options: {
   fs.mkdirSync(path.join(stage, skillDir), { recursive: true });
   const script = options.legacyNoPostInstall
     ? '#!/bin/sh\n[ "$1" = post-install ] && { echo "Unknown command: post-install" >&2; exit 1; }\necho standalone-fixture\n'
-    : `#!/bin/sh
+    : options.postInstallError
+      ? `#!/bin/sh
+if [ "$1" = post-install ]; then
+  printf '%s\\n' '${options.postInstallError.replace(/'/g, "'\\''")}' >&2
+  exit 1
+fi
+echo standalone-fixture-${options.version}
+`
+      : `#!/bin/sh
 if [ "$1" = post-install ]; then
   shift
   bin_dir=
@@ -33,6 +42,7 @@ if [ "$1" = post-install ]; then
   install_dir=$(cd "$(dirname "$0")/../.." && pwd -P)
   release_name=$(basename "$(cd "$(dirname "$0")" && pwd -P)")
   ln -sfn "releases/$release_name" "$install_dir/current"
+${(options.postInstallOutput ?? ["rooms_ready"]).includes("rooms_ready") ? '  [ -n "$bin_dir" ] && ln -sfn "$bin_dir/tt" "$bin_dir/rooms"' : ""}
 ${(options.postInstallOutput ?? ["rooms_ready"]).map((line) => `  printf '%s\\n' '${line.replace(/'/g, "'\\''")}'`).join("\n")}
   exit 0
 fi
@@ -213,5 +223,43 @@ describe.skipIf(process.platform === "win32")("standalone installer", () => {
     expect(result.stdout).toContain("Your PATH currently selects");
     expect(result.stdout).toContain("Next steps: add ~/.local/bin to PATH, then install skills and hooks:\n");
     expect(result.stdout).toContain("rooms install --all");
+  });
+
+  it("falls back to tt install --all when an unrelated rooms binary sits earlier on PATH", () => {
+    const t = throwawayHome();
+    const otherBin = path.join(t.root, "other-bin");
+    fs.mkdirSync(otherBin);
+    fs.writeFileSync(path.join(otherBin, "rooms"), "#!/bin/sh\necho unrelated-rooms\n", { mode: 0o755 });
+    buildArchive({ assetsDir: t.assets, version: "0.44.2", postInstallOutput: ["rooms_ready"] });
+
+    // tt resolves from defaultBin (on PATH), while rooms resolves from otherBin first.
+    const result = spawnSync("sh", ["scripts/install.sh", "--base-url", t.assets], {
+      encoding: "utf8",
+      env: { HOME: t.home, PATH: `${otherBin}:${t.defaultBin}:/usr/bin:/bin`, SHELL: "/bin/zsh" }
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`Your PATH currently selects ${path.join(otherBin, "rooms")} for rooms.`);
+    expect(result.stdout).toContain("Next step: install skills and hooks for your coding agents:\n  tt install --all\n");
+    expect(result.stdout).not.toContain("  rooms install --all");
+  });
+
+  it("does not claim no extra setup needed when post-install reports a real migration failure", () => {
+    const t = throwawayHome();
+    const assetsOld = path.join(t.root, "assets-old");
+    const assetsBroken = path.join(t.root, "assets-broken");
+    fs.mkdirSync(assetsOld);
+    fs.mkdirSync(assetsBroken);
+    buildArchive({ assetsDir: assetsOld, version: "0.44.1", postInstallOutput: ["rooms_ready"] });
+    buildArchive({ assetsDir: assetsBroken, version: "0.44.2", postInstallError: "server state locked by another process" });
+
+    const env = { HOME: t.home, PATH: `${t.defaultBin}:/usr/bin:/bin`, SHELL: "/bin/zsh" };
+    expect(spawnSync("sh", ["scripts/install.sh", "--base-url", assetsOld], { encoding: "utf8", env }).status).toBe(0);
+
+    const upgrade = spawnSync("sh", ["scripts/install.sh", "--base-url", assetsBroken], { encoding: "utf8", env });
+    expect(upgrade.status).toBe(0);
+    expect(upgrade.stderr).toContain("Skipped skill-link migration: server state locked by another process");
+    expect(upgrade.stdout).toContain("Upgraded from 0.44.1 to 0.44.2, but post-install migration did not complete.\n");
+    expect(upgrade.stdout).not.toContain("no extra setup needed");
+    expect(upgrade.stdout).toContain("  tt install --all\n");
   });
 });

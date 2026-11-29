@@ -129,6 +129,7 @@ esac
 # to this release, re-points managed skill links, and looks for an npm copy.
 # A release older than 0.23.1 has no post-install; then only a missing
 # `current` is created. Any other failure leaves `current` and skills alone.
+post_failed=no
 if ! post=$("$release_dir/tt" post-install --bin-dir "$bin_dir" 2>"$task_tmp/post.err"); then
   post=
   if [ ! -e "$install_dir/current" ] && [ ! -L "$install_dir/current" ]; then
@@ -136,6 +137,7 @@ if ! post=$("$release_dir/tt" post-install --bin-dir "$bin_dir" 2>"$task_tmp/pos
   elif grep -q 'Unknown command' "$task_tmp/post.err" 2>/dev/null; then
     :
   else
+    post_failed=yes
     printf 'Skipped skill-link migration: %s\n' "$(head -n 1 "$task_tmp/post.err")" >&2
   fi
 fi
@@ -143,6 +145,7 @@ npm_copy=
 cli_cmd=tt
 skills_updated=no
 server_migrated=no
+npm_blocked=no
 while IFS= read -r line; do
   case "$line" in
     "pinned "*) printf 'Kept your edited skill %s on its current release.\n' "${line#pinned }" ;;
@@ -154,7 +157,7 @@ while IFS= read -r line; do
     "rooms_occupied") printf 'Kept the existing %s/rooms. Use tt for shrooms.\n' "$bin_dir" ;;
     "rooms_unavailable") printf 'Could not create %s/rooms. Use tt for shrooms.\n' "$bin_dir" ;;
     "npm_copy "*) npm_copy=${line#npm_copy } ;;
-    "npm_blocked "*) printf 'Not offering to remove the npm copy: %s still uses its skill. Re-run `tt install` after reviewing it.\n' "${line#npm_blocked }" ;;
+    "npm_blocked "*) npm_blocked=yes; printf 'Not offering to remove the npm copy: %s still uses its skill. Re-run `tt install` after reviewing it.\n' "${line#npm_blocked }" ;;
   esac
 done <<POST
 $post
@@ -227,6 +230,16 @@ needs_path=no
 if [ "$on_path" = no ] || [ "$shadowed_tt" = yes ]; then
   needs_path=yes
 fi
+if [ "$cli_cmd" = rooms ] && [ "$needs_path" = no ]; then
+  resolved_rooms=$(command -v rooms 2>/dev/null || true)
+  if [ -n "$resolved_rooms" ]; then
+    resolved_rooms_dir=$(cd "$(dirname "$resolved_rooms")" 2>/dev/null && pwd -P || true)
+    if [ "$resolved_rooms_dir" != "$bin_dir" ]; then
+      cli_cmd=tt
+      printf 'Your PATH currently selects %s for rooms. Use tt for shrooms, or put %s first.\n' "$resolved_rooms" "$bin_dir"
+    fi
+  fi
+fi
 printf '\n'
 if [ "$is_upgrade" = yes ]; then
   notes=
@@ -237,18 +250,34 @@ if [ "$is_upgrade" = yes ]; then
   elif [ "$server_migrated" = yes ]; then
     notes=' (server updated)'
   fi
-  if [ -n "$prev_version" ] && [ "$prev_version" = "$release_name" ]; then
-    summary="Reinstalled ${release_name}${notes}; no extra setup needed."
-  elif [ -n "$prev_version" ]; then
-    summary="Upgraded from ${prev_version} to ${release_name}${notes}; no extra setup needed."
+  if [ "$post_failed" = yes ] || [ "$npm_blocked" = yes ]; then
+    if [ -n "$prev_version" ] && [ "$prev_version" = "$release_name" ]; then
+      summary="Reinstalled ${release_name}, but post-install migration did not complete."
+    elif [ -n "$prev_version" ]; then
+      summary="Upgraded from ${prev_version} to ${release_name}, but post-install migration did not complete."
+    else
+      summary="Updated to ${release_name}, but post-install migration did not complete."
+    fi
+    printf '%s\n' "$summary"
+    if [ "$needs_path" = yes ]; then
+      printf 'Review the message above, add %s to PATH, then re-run `%s install --all`:\n  %s\n' "$display_bin" "$cli_cmd" "$path_cmd"
+    else
+      printf 'Review the message above, then re-run:\n  %s install --all\n' "$cli_cmd"
+    fi
   else
-    summary="Updated to ${release_name}${notes}; no extra setup needed."
-  fi
-  printf '%s\n' "$summary"
-  if [ "$needs_path" = yes ]; then
-    printf 'Add %s to PATH, then restart open agent sessions or `%s chat`:\n  %s\n' "$display_bin" "$cli_cmd" "$path_cmd"
-  elif [ "$prev_version" != "$release_name" ] || [ -n "$notes" ]; then
-    printf 'Restart any open agent sessions or `%s chat` to use the new version.\n' "$cli_cmd"
+    if [ -n "$prev_version" ] && [ "$prev_version" = "$release_name" ]; then
+      summary="Reinstalled ${release_name}${notes}; no extra setup needed."
+    elif [ -n "$prev_version" ]; then
+      summary="Upgraded from ${prev_version} to ${release_name}${notes}; no extra setup needed."
+    else
+      summary="Updated to ${release_name}${notes}; no extra setup needed."
+    fi
+    printf '%s\n' "$summary"
+    if [ "$needs_path" = yes ]; then
+      printf 'Add %s to PATH, then restart open agent sessions or `%s chat`:\n  %s\n' "$display_bin" "$cli_cmd" "$path_cmd"
+    elif [ "$prev_version" != "$release_name" ] || [ -n "$notes" ]; then
+      printf 'Restart any open agent sessions or `%s chat` to use the new version.\n' "$cli_cmd"
+    fi
   fi
 else
   if [ "$needs_path" = yes ]; then
