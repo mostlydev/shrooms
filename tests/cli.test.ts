@@ -4220,7 +4220,7 @@ describe("tt room", () => {
       {},
       ["--import", signalReadyImport]
     );
-    const closed = waitForProcessClose(waiter.child);
+    let closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | null = null;
     try {
       // Wait for readReplies() to actually install its SIGINT handler rather than sleeping a fixed startup delay.
       const readyDeadline = Date.now() + 15_000;
@@ -4233,15 +4233,18 @@ describe("tt room", () => {
         }
         await delay(20);
       }
+      // Start the bounded close wait only after the handler is installed so slow startup never trips its 3s timer.
       const started = Date.now();
+      closed = waitForProcessClose(waiter.child);
       waiter.child.kill("SIGINT");
       expect(await closed).toMatchObject({ code: 130, signal: null });
       expect(Date.now() - started).toBeLessThan(5_000);
       expect(JSON.parse(waiter.stdout())).toMatchObject({ replies: [], interrupted: true, timed_out: false, cursor_event_seq: asked.event_seq });
     } finally {
       if (waiter.child.exitCode === null && waiter.child.signalCode === null) {
+        const exited = closed ?? new Promise<void>((resolve) => waiter.child.once("close", () => resolve()));
         waiter.child.kill("SIGKILL");
-        await closed;
+        await exited.catch(() => {});
       }
       for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
     }
