@@ -310,7 +310,7 @@ export interface RunHeadlessRoomInput {
   preview: boolean;
   /** Skip calling ensureService / planService per room when orchestrating a set. */
   skipService?: boolean;
-  /** Suppress automatic per-room keeper approval prompts (used for set launches until S5). */
+  /** Suppress the per-room keeper request; batch launches ask once for the whole set instead. */
   suppressKeeperApproval?: boolean;
   /** Disambiguate colliding default worker names with a path hash (used for saved sets). */
   disambiguateName?: boolean;

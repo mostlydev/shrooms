@@ -924,6 +924,25 @@ const migrations: Migration[] = [
       FROM room_goals rg
       WHERE rg.room_id = OLD.room_id AND rg.set_goal_id IS NOT NULL;
     END;`
+  }, {
+    id: 52,
+    name: "set_keepers",
+    up: `CREATE TABLE set_keepers (
+      set_name TEXT PRIMARY KEY REFERENCES room_sets (name) ON DELETE CASCADE,
+      inbox_id TEXT NOT NULL REFERENCES keeper_inboxes (inbox_id) ON DELETE CASCADE,
+      approved_paths_json TEXT NOT NULL,
+      roster_hash TEXT NOT NULL,
+      approved_at TEXT NOT NULL
+    );
+    CREATE INDEX set_keepers_inbox ON set_keepers (inbox_id);
+    CREATE TABLE set_keeper_automatic_requests (
+      set_name TEXT NOT NULL REFERENCES room_sets (name) ON DELETE CASCADE,
+      host_id TEXT NOT NULL,
+      harness_session_id TEXT NOT NULL,
+      roster_hash TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('requested', 'declined', 'needs_operator', 'approved')),
+      PRIMARY KEY (set_name, host_id, harness_session_id, roster_hash)
+    );`
   }
 ];
 

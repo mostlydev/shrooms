@@ -1,7 +1,8 @@
 import { ProtocolError } from "../errors.js";
 import { detectVisitorReturnAddress } from "../native-wake.js";
 import { requestKeeperApproval, type ApprovalPrompter } from "../keeper-approval.js";
-import { approveRoomKeeper, fulfillKeeperApproval } from "./keeper-approval.js";
+import { approveRoomKeeper, approveSetKeeper, describeSetKeeperOutcome, fulfillKeeperApproval } from "./keeper-approval.js";
+import { setKeeperLines } from "./set-status.js";
 import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
@@ -69,7 +70,8 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 
 export const KEEPER_USAGE = [
   "tt keeper register <alias> | unregister <alias>",
-  "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]"
+  "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
+  "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
 ].join("\n");
 
 function formatKeeper(inbox: RoomKeeperSummary | null): string {
@@ -115,6 +117,7 @@ export async function handleKeeperCommand(
     return;
   }
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
+  if (hasOption(parsed, "set")) return handleSetKeeperCommand(runtime, parsed, action as "set" | "show" | "clear", alias, prompt);
   const room = briefTarget(runtime, parsed, undefined);
   if (action === "set" && !identity.agent_id.startsWith("human:")) {
     const result = await approveRoomKeeper(runtime, room.room_id, identity, process.env, alias!, prompt);
@@ -126,6 +129,45 @@ export async function handleKeeperCommand(
   const inbox = action === "show" ? runtime.commands.getRoomKeeper(room.room_id)
     : runtime.commands.setRoomKeeper(identity, { room_id: room.room_id, alias: action === "clear" ? null : alias });
   printResult(parsed, { room_id: room.room_id, keeper: inbox }, () => formatKeeper(inbox));
+}
+
+/** `keeper set|show|clear --set NAME`: one designation and approval for every room of a saved set. */
+async function handleSetKeeperCommand(
+  runtime: Runtime, parsed: ParsedCommand, action: "set" | "show" | "clear", alias: string | undefined, prompt: ApprovalPrompter
+): Promise<void> {
+  const setName = getStringOption(parsed, "set");
+  if (!setName) throw new Error("--set needs a saved set name.");
+  if (hasOption(parsed, "in")) throw new Error("Use either --in or --set, not both.");
+  const missing = () => new ProtocolError("set_not_found", `No saved set named "${setName}". Run \`rooms set list\` to see saved sets.`);
+  if (action === "show") {
+    const state = runtime.commands.getSetKeeper(setName);
+    if (!state) throw missing();
+    printResult(parsed, state, () => setKeeperLines(state).join("\n"));
+    return;
+  }
+  const identity = deriveCliIdentity(parsed);
+  if (action === "set" && !identity.agent_id.startsWith("human:")) {
+    if (!runtime.commands.getRoomSet(setName)) throw missing();
+    const result = await approveSetKeeper(runtime, setName, identity, process.env, alias!, prompt);
+    printResult(parsed, { set: setName, ...result, keeper: runtime.commands.getSetKeeper(setName) },
+      () => result?.keeper_message ?? "No keeper change.");
+    return;
+  }
+  if (action === "set") {
+    const outcome = runtime.commands.setSetKeeper(identity, { set_name: setName, alias: alias! });
+    const state = runtime.commands.getSetKeeper(setName);
+    printResult(parsed, { set: setName, set_keeper: outcome, keeper: state }, () =>
+      [`Approved keeper ${outcome.alias} for every folder of set ${setName}.`, describeSetKeeperOutcome(outcome)].join("\n"));
+    return;
+  }
+  const cleared = runtime.commands.clearSetKeeper(identity, { set_name: setName });
+  printResult(parsed, cleared, () => {
+    if (!cleared.alias) return `Set ${setName} has no keeper approval.`;
+    return [`Dropped keeper ${cleared.alias}'s approval for set ${setName}.`,
+      cleared.cleared.length ? `Cleared ${cleared.alias} from ${cleared.cleared.length} ${cleared.cleared.length === 1 ? "room" : "rooms"}: ${cleared.cleared.map(sanitizeChatText).join(", ")}.` : `No room of the set had ${cleared.alias} as keeper.`,
+      ...(cleared.kept.length ? [`Left unchanged (another keeper): ${cleared.kept.map((room) => `${sanitizeChatText(room.canonical_path)} (${room.alias})`).join(", ")}.`] : [])
+    ].join("\n");
+  });
 }
 
 export const GOAL_USAGE = [

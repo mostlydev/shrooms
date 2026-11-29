@@ -6,7 +6,7 @@ import { roomResolver, workerBelongsToRoom } from "../seat-census.js";
 import { holdRemedy } from "../server/hold-remedy.js";
 import { snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
 import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
-import { HUMAN_CHAT_SESSION_KIND, type PathRoom, type RoomBlocker, type RoomGoal, type RoomMember, type SetGoalRollup, type SetGoalWithRollup } from "../types.js";
+import { HUMAN_CHAT_SESSION_KIND, type PathRoom, type RoomBlocker, type RoomGoal, type RoomMember, type SetGoalRollup, type SetGoalWithRollup, type SetKeeperState } from "../types.js";
 import { workerState } from "./chat-server.js";
 import { roomShortName } from "./room-selector.js";
 
@@ -62,6 +62,8 @@ export interface SetStatusView {
   kind: "set_status";
   set: string;
   set_goals: SetGoalWithRollup[];
+  /** The set-wide keeper approval; absent when the reader cannot tell. */
+  keeper?: SetKeeperState | null;
   rooms: SetStatusRoom[];
   /** Why workers could not be read, with the command to look at; null when they were read. */
   workers_problem: string | null;
@@ -83,6 +85,7 @@ export interface SetStatusReader {
   roomState(roomId: string): { room: PathRoom; members: RoomMember[] };
   goals(roomId: string): RoomGoal[];
   setGoals?(setName: string): SetGoalWithRollup[];
+  setKeeper?(setName: string): SetKeeperState | null;
   blockers(roomId: string): RoomBlocker[];
   peekRoomPath(cwd: string): { room_path: string };
 }
@@ -93,6 +96,7 @@ export function setStatusReader(commands: TalkingStickCommands): SetStatusReader
     roomState: (roomId) => commands.getRoomState({ room_id: roomId, read_only: true }),
     goals: (roomId) => commands.listGoals({ room_id: roomId }),
     setGoals: (setName) => commands.listSetGoals({ set_name: setName }),
+    setKeeper: (setName) => commands.getSetKeeper(setName),
     blockers: (roomId) => commands.listBlockers({ room_id: roomId }),
     peekRoomPath: (cwd) => commands.peekRoomForPath({ context_path: cwd })
   };
@@ -182,6 +186,7 @@ export function readSetStatus(reader: SetStatusReader, set: RoomSet, snapshot: S
     kind: "set_status",
     set: set.name,
     set_goals: setGoals,
+    ...(reader.setKeeper ? { keeper: reader.setKeeper(set.name) } : {}),
     rooms: views,
     workers_problem: workers === null ? `Headless workers could not be read. ${snapshotProblem(snapshot)}` : null,
     summary: {
@@ -259,9 +264,36 @@ export function workerLabel(worker: SetStatusWorker): string {
   return `${worker.worker_id} (${worker.harness}) · desired ${worker.desired} · ${generation} · ${worker.state}`;
 }
 
+/**
+ * The set's keeper approval in one line. `since` renders the approval time:
+ * an absolute stamp in CLI text keeps the same state rendering the same bytes.
+ */
+export function setKeeperLabel(state: SetKeeperState, since: (iso: string) => string = (iso) => `since ${iso}`): string {
+  const others = state.other_keeper_rooms.length
+    ? ` · ${plural(state.other_keeper_rooms.length, "room")} kept by another keeper` : "";
+  if (!state.keeper) return `Keeper: no keeper approved${others}`;
+  const alias = state.keeper.alias;
+  if (state.status === "needs_renewal") {
+    return `Keeper: ${alias} · approval needs renewing: ${plural(state.new_paths.length, "new folder")}${others}`;
+  }
+  return `Keeper: ${alias} approved ${since(state.keeper.approved_at)}${others}`;
+}
+
+/** The keeper line plus what to do about it, for CLI text. */
+export function setKeeperLines(state: SetKeeperState): string[] {
+  const lines = [setKeeperLabel(state)];
+  if (state.status === "needs_renewal") {
+    lines.push(...state.new_paths.map((entry) => `  new: ${entry}`),
+      `  renew: start the set from ${state.keeper!.alias}'s session, or rooms keeper set ${state.keeper!.alias} --set ${state.set_name}`);
+  }
+  for (const room of state.other_keeper_rooms) lines.push(`  kept by ${room.alias}: ${room.canonical_path}`);
+  return lines;
+}
+
 /** One block per room, in the set's saved order. */
 export function renderSetStatusText(view: SetStatusView): string {
   const lines = [`Set ${view.set} · ${setStatusSummaryLine(view)}`];
+  if (view.keeper) lines.push(...setKeeperLines(view.keeper));
   if (view.workers_problem) lines.push(view.workers_problem);
   if (view.set_goals.length) {
     lines.push("", `Set goals: ${view.set_goals.length} open`);

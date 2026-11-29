@@ -196,6 +196,22 @@ export class TalkingStickCommands {
     return this.service.setRoomKeeper({ ...input, agent_id: identity.agent_id });
   }
 
+  prepareSetKeeperDesignation(input: Parameters<TalkingStickService["prepareSetKeeperDesignation"]>[0]) {
+    return this.service.prepareSetKeeperDesignation(input);
+  }
+
+  setSetKeeper(identity: DerivedIdentity, input: { set_name: string; alias: string }) {
+    return this.service.setSetKeeper({ ...input, agent_id: identity.agent_id });
+  }
+
+  clearSetKeeper(identity: DerivedIdentity, input: { set_name: string }) {
+    return this.service.clearSetKeeper({ ...input, agent_id: identity.agent_id });
+  }
+
+  getSetKeeper(name: string) {
+    return this.service.getSetKeeper(name);
+  }
+
   getRoomKeeper(roomId: string) {
     return this.service.getRoomKeeper(roomId);
   }

@@ -1,6 +1,7 @@
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
-import { roomStateLabel, setGoalRollupLabel, setStatusSummaryLine, stickLabel, type SetStatusRoom, type SetStatusView } from "./set-status.js";
+import { formatRelativeTime } from "./output.js";
+import { roomStateLabel, setGoalRollupLabel, setKeeperLabel, setStatusSummaryLine, stickLabel, type SetStatusRoom, type SetStatusView } from "./set-status.js";
 import { agentStyle, paintStyle, themeStyle } from "./theme.js";
 
 // Chat's `/set` panel: a saved-set picker, then one selectable row per room
@@ -186,7 +187,9 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
   const footer = panel.notice ? warn(sanitizeChatText(panel.notice))
     : muted(`↑↓ select · Enter open room${goalsHint} · Esc ${panel.picked ? "back" : "close"}`);
   const header = accent(`Set ${sanitizeChatText(view.set)} · ${setStatusSummaryLine(view, width < NARROW_COLUMNS)}`);
-  const problem = view.workers_problem ? [warn(sanitizeChatText(view.workers_problem))] : [];
+  const keeper = view.keeper ? [(view.keeper.status === "needs_renewal" ? warn : muted)(
+    sanitizeChatText(setKeeperLabel(view.keeper, (iso) => formatRelativeTime(iso))))] : [];
+  const problem = [...keeper, ...(view.workers_problem ? [warn(sanitizeChatText(view.workers_problem))] : [])];
   const available = Math.max(0, height - 2 - problem.length);
   // Reserve at least 60% of the viewport (minimum 3 rows when space allows) for rooms so open set goals never starve them.
   const maxGoalRows = view.set_goals.length === 0 ? 0

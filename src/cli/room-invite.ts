@@ -1,5 +1,5 @@
 import type { ApprovalPrompter } from "../keeper-approval.js";
-import { approveKeeperAfterLaunch } from "./keeper-approval.js";
+import { approveKeeperAfterLaunch, approveSetKeeperAfterLaunch, type SetKeeperApprovalResult } from "./keeper-approval.js";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import type { HerdrRunner, HerdrStartRunner } from "../herdr.js";
@@ -812,6 +812,9 @@ interface SetInviteResult {
   restricted: boolean;
   rooms: SetInviteRoomOutcome[];
   service: HeadlessService;
+  keeper_approval?: SetKeeperApprovalResult["keeper_approval"];
+  keeper_message?: string;
+  set_keeper?: SetKeeperApprovalResult["set_keeper"];
 }
 
 async function handleSetInvite(
@@ -974,6 +977,10 @@ async function handleSetInvite(
     ? allFailed ? "failed" : anyFailed ? "partial" : "preview"
     : allFailed ? "failed" : anyFailed ? "partial" : anyInvited ? "invited" : "nothing_to_invite";
 
+  // Every launch is done and its lock released; one request covers the set.
+  const approval = !preview && anyInvited && service.state !== "not_started"
+    ? await approveSetKeeperAfterLaunch(runtime, parsed, set.name, env, options.approvalPrompter) : undefined;
+
   const result: SetInviteResult = {
     status,
     set: set.name,
@@ -982,7 +989,8 @@ async function handleSetInvite(
     model: model ?? null,
     restricted,
     rooms: outcomes,
-    service
+    service,
+    ...approval
   };
   printResult(parsed, result, () => renderSetInvite(result, preview));
   if (anyFailed || (!preview && service.state === "not_started")) {
@@ -1013,5 +1021,6 @@ function renderSetInvite(result: SetInviteResult, preview: boolean): string {
   if (result.service.state === "not_started" || result.service.state === "unknown") {
     lines.push(`  Next: ${result.service.remedy}`);
   }
+  if (result.keeper_message) lines.push("", result.keeper_message);
   return lines.join("\n");
 }

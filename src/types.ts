@@ -755,6 +755,45 @@ export interface KeeperApprovalRequest {
   caller: Pick<KeeperInboxSummary, "alias" | "agent_id" | "transport"> & { pid: number };
   previous?: Pick<KeeperInboxSummary, "agent_id" | "reachable">;
   rooms: Array<{ room_id: string; canonical_path: string }>;
+  /** Saved sets whose keeper approval moves with a transferred inbox. */
+  sets?: string[];
+  /** Present for a set-wide approval: every folder of the set and what approving does to it. */
+  set?: { name: string; folders: SetKeeperFolder[] };
+}
+
+/**
+ * One folder of a saved set as a set-wide keeper approval sees it. `approved`
+ * says whether the set's current approval already covers the path.
+ */
+export interface SetKeeperFolder {
+  canonical_path: string;
+  room_id: string | null;
+  approved: boolean;
+  /**
+   * designate: approving gives the room this keeper; designated: it just got it;
+   * already: it has it; kept: another keeper stays; member: the keeper is a
+   * member there; not_open: no open room yet.
+   */
+  action: "designate" | "designated" | "already" | "kept" | "member" | "not_open";
+  keeper_alias?: string;
+}
+
+export interface SetKeeperOutcome {
+  set_name: string;
+  alias: string;
+  folders: SetKeeperFolder[];
+}
+
+/** A saved set's keeper approval and how the current roster compares with it. */
+export interface SetKeeperState {
+  set_name: string;
+  status: "none" | "approved" | "needs_renewal";
+  keeper: (KeeperInboxSummary & { approved_at: string }) | null;
+  approved_paths: string[];
+  /** Roster paths the approval does not cover yet (added or moved folders). */
+  new_paths: string[];
+  /** Rooms of the set designated to a different keeper; set approval leaves them unchanged. */
+  other_keeper_rooms: Array<{ canonical_path: string; room_id: string; alias: string }>;
 }
 
 export interface PendingKeeperApproval {
@@ -765,9 +804,23 @@ export interface PendingKeeperApproval {
 }
 
 export interface KeeperApprovalResult {
-  keeper_approval: "approved" | "declined" | "needs_operator" | "pending" | "preserved" | "changed";
+  keeper_approval: "approved" | "declined" | "needs_operator" | "pending" | "preserved" | "changed" | "covered";
   keeper_message: string;
 }
+
+export interface PendingSetKeeperApproval extends PendingKeeperApproval {
+  /** Filled in by a successful commit. */
+  outcome?: SetKeeperOutcome;
+}
+
+export type SetKeeperPreparation =
+  /** The approval held by this inbox covers the roster; keeperless approved rooms were designated. */
+  | { kind: "covered"; outcome: SetKeeperOutcome }
+  /** Nothing to ask: another inbox holds the set's approval, or no new folder could get this keeper. */
+  | { kind: "preserved"; holder: string | null; outcome: SetKeeperOutcome }
+  /** This session already had an automatic request for this roster. */
+  | { kind: "prior"; status: "requested" | "declined" | "needs_operator" | "approved"; alias: string; registered: boolean; outcome: SetKeeperOutcome }
+  | { kind: "pending"; pending: PendingSetKeeperApproval; outcome: SetKeeperOutcome };
 
 export interface RoomKeeperSummary extends KeeperInboxSummary {
   room_id: string;
