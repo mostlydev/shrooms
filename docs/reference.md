@@ -1156,13 +1156,20 @@ While every unread message is still on screen, inline output keeps flowing into 
 scrollback as usual. The bar takes over the top of the pane only once an unread message has
 scrolled off, and stays until nothing is unread.
 
-Scrolling across an unread message reads it, durably, in fullscreen mode and in inline Herdr
-chat where scroll position is known. Browsing during an unread review never does. In inline
-Herdr chat, only rows written while the bar was showing can be placed in native scrollback;
-a message that scrolled off before the bar appeared stays unread until you visit it. While native Herdr scrollback is away from the tail,
-updates buffer without repainting what you are reading; returning flushes the full history.
-Outside Herdr, native scroll position is unknown, so use Ctrl-G, the control, `/unread`, or `/ack`.
-Typing alone never acknowledges a message.
+Scrolling across an unread message reads it, durably, in fullscreen mode, in inline top-viewport
+mode (when the unread bar owns the pane), and in inline Herdr chat where scroll position is known.
+Browsing during an unread review never reads context rows. In inline Herdr chat, only rows written
+while the bar was showing can be placed in native scrollback; a message that scrolled off before
+the bar appeared stays unread until you visit it. While native Herdr scrollback is away from the
+tail, updates buffer without repainting what you are reading; returning flushes the full history.
+Outside Herdr, native scroll position is unknown, so use Ctrl-G, the control, `/unread`, or `/ack`
+for messages that scrolled off while you were away.
+
+A directed message that stays visible in the live viewport (not hidden behind a modal, not in an
+unread review) while the terminal is focused (`CSI ?1004h` where supported) and the console has
+recent keyboard or mouse activity is also marked read durably after a short visibility window,
+including when it scrolls off the top during active use. With no input for a while (presence
+timeout), or while the terminal is unfocused or idle, messages that arrive or scroll by stay unread.
 
 `/ack` acknowledges visible highlighted messages, `/ack #123` one message, and `/ack all`
 every pending message. Acknowledgements persist per room and local human across restarts,

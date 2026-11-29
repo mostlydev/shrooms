@@ -14,6 +14,10 @@ export interface ChatInputOptions {
   onClick?: (column: number, row: number) => void;
   onRightClick?: (column: number, row: number) => void;
   onWheel?: (row: number, direction: number) => void;
+  /** Fired on operator keyboard or mouse interaction (excluding focus reports and Ctrl-G). */
+  onActivity?: () => void;
+  /** Fired when the terminal reports focus gained (CSI I) or lost (CSI O). */
+  onFocusChange?: (focused: boolean) => void;
   onBottom: () => void;
   onQuit: () => void;
   onClear: () => void;
@@ -230,9 +234,16 @@ export class ChatInputController {
     let rest = this.modalPending + text;
     this.modalPending = "";
     while (rest && this.modal) {
+      if (rest.startsWith("\u001b[I") || rest.startsWith("\u001b[O")) {
+        const gained = rest.startsWith("\u001b[I");
+        rest = rest.slice(3);
+        this.options.onFocusChange?.(gained);
+        continue;
+      }
       const click = /^\u001b\[<0;(\d+);(\d+)M/.exec(rest);
       if (this.modalMouse && click) {
         rest = rest.slice(click[0].length);
+        this.options.onActivity?.();
         this.options.onClick?.(Number(click[1]), Number(click[2]));
         continue;
       }
@@ -288,6 +299,7 @@ export class ChatInputController {
       const match = keys.find(([sequence]) => rest.startsWith(sequence));
       if (match) {
         rest = rest.slice(match[0].length);
+        if (match[1] !== "next_unread") this.options.onActivity?.();
         this.modal(match[1]);
         continue;
       }
@@ -416,6 +428,7 @@ export class ChatInputController {
   };
 
   private pressEscape(): void {
+    this.options.onActivity?.();
     if (this.draft.line.length > 0) this.clear();
     else if (this.completionVisible) {
       this.completionDismissed = true;
@@ -424,6 +437,7 @@ export class ChatInputController {
   }
 
   private writeKeys(text: string): void {
+    this.options.onActivity?.();
     this.completionDismissed = false;
     this.verticalColumn = undefined;
     this.selectedCompletion = 0;
@@ -482,6 +496,7 @@ export class ChatInputController {
         } catch {
           // An unreadable dropped file stays as the text that was pasted.
         }
+        this.options.onActivity?.();
         this.insertText(text);
         continue;
       }
@@ -493,6 +508,7 @@ export class ChatInputController {
       }
       if (this.pending[0] === "\u0016") {
         this.pending = this.pending.slice(1);
+        this.options.onActivity?.();
         this.requestImage();
         continue;
       }
@@ -507,6 +523,7 @@ export class ChatInputController {
       if (this.pending[0] === "\u0014") {
         const rest = this.pending.slice(1);
         this.pending = "";
+        this.options.onActivity?.();
         this.options.onRoomTree?.();
         this.pending = this.modal ? this.feedModal(rest) : rest;
         continue;
@@ -518,6 +535,7 @@ export class ChatInputController {
           const metaArrow = /^\u001b\u001b\[([CD])/.exec(this.pending);
           if (metaArrow) {
             this.pending = this.pending.slice(metaArrow[0].length);
+            this.options.onActivity?.();
             this.options.onCycleRoom?.(metaArrow[1] === "D" ? -1 : 1);
             continue;
           }
@@ -532,8 +550,13 @@ export class ChatInputController {
           this.pending = this.pending.slice(sequence.length);
           let legacy: string | null;
           const mouse = /^\u001b\[<(\d+);(\d+);(\d+)([Mm])$/.exec(sequence);
-          if (mouse) {
+          if (sequence === "\u001b[I" || sequence === "\u001b[O") {
+            this.options.onFocusChange?.(sequence === "\u001b[I");
+          } else if (/^\u001b\[\d+;\d+R$/.test(sequence)) {
+            // Terminal cursor position reply; not operator input.
+          } else if (mouse) {
             if (mouse[4] === "M") {
+              this.options.onActivity?.();
               const button = Number(mouse[1]);
               if ((button & 195) === 0 && (button & 32) === 0) this.options.onClick?.(Number(mouse[2]), Number(mouse[3]));
               if ((button & 195) === 2) this.options.onRightClick?.(Number(mouse[2]), Number(mouse[3]));
@@ -544,8 +567,10 @@ export class ChatInputController {
               }
             }
           } else if (isShiftEnter(sequence)) {
+            this.options.onActivity?.();
             this.insertNewline();
           } else if (isSuperPaste(sequence)) {
+            this.options.onActivity?.();
             this.requestImage(true);
           } else if (sequence === "\u001b[27u") {
             // An enhanced Escape report is complete; no timeout is needed.
@@ -554,18 +579,24 @@ export class ChatInputController {
             // An enhanced report of an ordinary key: decode it as typed.
             this.pending = legacy + this.pending;
           } else if (sequence === "\u001b[A" || sequence === "\u001b[B") {
+            this.options.onActivity?.();
             this.moveVertical(sequence.endsWith("A") ? -1 : 1, sequence);
           } else if (sequence === "\u001b[5~" || sequence === "\u001b[6~") {
+            this.options.onActivity?.();
             this.options.onScroll("pages", sequence === "\u001b[5~" ? -1 : 1);
           } else if (sequence === "\u001b[1;2A" || sequence === "\u001b[1;2B") {
+            this.options.onActivity?.();
             this.options.onScroll("lines", sequence.endsWith("A") ? -1 : 1);
           } else if (sequence === "\u001b[1;5F" || sequence === "\u001b[4;5~") {
+            this.options.onActivity?.();
             this.options.onBottom();
           } else if (/^\u001b\[(?:1;)?(?:3|9)[CD]$/.test(sequence)) {
+            this.options.onActivity?.();
             this.options.onCycleRoom?.(sequence.endsWith("D") ? -1 : 1);
           } else if (sequence === "\u001b[5;5~" || sequence === "\u001b[6;5~") {
             // Ctrl+PageUp/PageDown is a fallback when a terminal or pane
             // manager consumes Alt+Arrow before the chat sees it.
+            this.options.onActivity?.();
             this.options.onCycleRoom?.(sequence === "\u001b[5;5~" ? -1 : 1);
           } else if (sequence !== PASTE_END) {
             this.writeKeys(sequence);
@@ -576,12 +607,15 @@ export class ChatInputController {
         const length = this.pending[1] === "O" ? 3 : 2;
         const sequence = this.pending.slice(0, length);
         if (sequence === "\u001b\r" || sequence === "\u001b\n") {
+          this.options.onActivity?.();
           this.insertNewline();
         } else if (sequence === "\u001bOA" || sequence === "\u001bOB") {
+          this.options.onActivity?.();
           this.moveVertical(sequence.endsWith("A") ? -1 : 1, sequence);
         } else if ((sequence === "\u001bb" || sequence === "\u001bf") && this.options.onCycleRoom && !this.draft.line) {
           // macOS terminals commonly encode Option+Arrow as Meta-b/f. In a
           // draft, keep readline's word-back/word-forward bindings.
+          this.options.onActivity?.();
           this.options.onCycleRoom(sequence === "\u001bb" ? -1 : 1);
         } else this.writeKeys(sequence);
         this.pending = this.pending.slice(length);
@@ -591,6 +625,7 @@ export class ChatInputController {
       if (this.pending[0] === "\r" || this.pending[0] === "\n") {
         const key = this.pending[0];
         this.pending = this.pending.slice(1);
+        this.options.onActivity?.();
         const completed = this.completionVisible ? this.options.complete(this.draft, this.completionIndex) : null;
         if (completed && /^\/go(?:\s+#?[^\s]*)?$/i.test(this.draft.line)) {
           // /go is a picker: the selected room opens with one Enter. Other
@@ -609,6 +644,7 @@ export class ChatInputController {
 
       // Tabs belong to completion, not to readline's off-screen candidate list.
       if (this.pending[0] === "\t") {
+        this.options.onActivity?.();
         const completed = this.options.complete(this.draft, this.completionIndex);
         if (completed) {
           this.rl.line = completed.line;
