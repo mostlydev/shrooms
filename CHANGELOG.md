@@ -13,7 +13,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
-- In chat, press Enter on a blocker to read its full text. Scroll with the arrows or Page Up/Page Down, and press `r` to draft a resolution.
+- The chat blocker picker shows the selected blocker’s full text, with scrolling for longer bodies. In a short terminal, press Enter to open the reader.
 - `rooms up --headless` run from another folder of a room now reuses or restarts that room's stopped worker for the harness (keeping its recorded folder) instead of adding a second worker record.
 - A blocked `rooms up --print` preview no longer prints `launch` on the chat or agent rows or emits launch steps above failed preflight checks; it states that nothing will launch until the failed checks pass.
 

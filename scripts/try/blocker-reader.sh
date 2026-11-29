@@ -31,14 +31,16 @@ try {
     "Decision: ship the scratch build?"
   ].join("\n");
   service.addBlocker({ room_id, agent_id, body });
+  service.addBlocker({ room_id, agent_id, body: "Second question.\nCheck the follow-up evidence." });
 } finally {
   service.close();
 }
 JS
 
 cat <<'TEXT'
-Type /blockers. Look for “Blockers · Enter read” and a blank row above the picker.
-Press Enter to read B1. The body wraps to fit. Use Page Down until “Decision: ship the scratch build?” appears.
-Press Esc to return to the list. Open B1 again, press r, then type “Ship the scratch build.” and press Enter.
-B1 should close. Fail if the full question is unreachable, the first Enter opens a draft, or a live room appears.
+In a terminal at least 24 rows tall, type /blockers. Look for “Blockers · ↑↓ move · Enter resolve” and a blank row above the picker.
+The selected B1 body appears below the list without pressing Enter. Page Down to “Decision: ship the scratch build?”
+Select B2 with Down to read “Check the follow-up evidence.” Use Up, then Enter to draft a B1 resolution. Type “Ship the scratch build.” and press Enter to send it.
+In a short terminal, Enter opens the reader, Esc returns to the list, and r drafts an answer.
+Fail if the full question is unreachable, selection does not change the preview, or opening a draft sends a response.
 TEXT
