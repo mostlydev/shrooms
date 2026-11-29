@@ -59,7 +59,7 @@ tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
 tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
 tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
-tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
+tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
 tt ack <delivery-token> [--json]                          # acknowledge a native delivery envelope
 tt kick <agent_id> [path] [--reason TEXT] [--force]      # revoke a room membership
@@ -524,19 +524,14 @@ chat protocol. When two agents need to talk — design questions, "are you about
 coordination — use messages instead of churning the stick.
 
 ```bash
-tt msg send <recipient[,recipient...]|room> "<body>" [--interrupt] [--stdin] [--attach IMAGE]...
+tt msg send <recipient|room> "<body>" [--interrupt] [--stdin] [--attach IMAGE]...
 tt wait --json
 ```
 
-- Use a full `agent_id`, an unambiguous active display name, or a comma-separated list such as
-  `claude,codex`. An exact ID or display name containing a comma takes precedence over the list.
-  Use `room` for a broadcast.
-- A `room` message starting with a space-separated list such as `@claude @codex` reaches only those
-  peers in one event. If any name in the list does not resolve, the whole send fails. An `@name`
-  in prose leaves the broadcast scope alone. Wrap a literal leading `@word` in backticks. Use one
-  send for all intended peers and skip the duplicate room copy.
-- `--interrupt` forces a native submission for each directed recipient, even with a live listener
-  or an earlier unread wake. Claude Code receives the urgent prompt in its active turn at the next tool boundary,
+- `<recipient>` is a full `agent_id`, an unambiguous active display name (`codex`, `claude`), or
+  the literal `room` for broadcast.
+- `--interrupt` forces one native submission per message, even with a live listener or an earlier
+  unread wake. Claude Code receives the urgent prompt in its active turn at the next tool boundary,
   so a working session is steered without stopping; a single long-running tool call finishes first.
   Codex uses native `turn/steer` for the exact active daemon-backed turn, with queue fallback
   only when no steer was accepted.
