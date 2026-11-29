@@ -195,6 +195,7 @@ describe("a running Grok worker", () => {
     });
     expect(refused && "detail" in refused ? refused.detail : "").toContain("Run rm -rf build");
     expect(f.events.some(event => event.type === "approval_requested")).toBe(false);
+    await until(() => f.lines().some(line => line.id === 901));
     expect(f.lines().find(line => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
     await expect(handle.answerApproval("901", "deny")).rejects.toThrow(/no matching denial/);
   });
@@ -207,6 +208,7 @@ describe("a running Grok worker", () => {
     expect(f.events).toContainEqual({ type: "request_refused", method: "session/request_permission" });
     expect(f.events.some(event => event.type === "approval_refused")).toBe(false);
     expect(f.events.some(event => event.type === "approval_requested")).toBe(false);
+    await until(() => f.lines().some(line => line.id === 901));
     expect(f.lines().find(line => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
   });
 
@@ -247,6 +249,7 @@ describe("a running Grok worker", () => {
     expect(workerStatus.denied_requests).toBe(1);
     expect(store.auditRows("w1").some((row) => row.action === "approval_denied")).toBe(true);
     expect(store.auditRows("w1").some((row) => row.action === "native_request_refused")).toBe(false);
+    await until(() => f.lines().some((line) => line.id === 901));
     expect(f.lines().find((line) => line.id === 901)?.result).toEqual({ outcome: { outcome: "cancelled" } });
   });
 
