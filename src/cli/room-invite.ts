@@ -812,7 +812,7 @@ export function renderHeadlessInvite(result: InviteHeadlessResult): string {
 
 export function renderPaneInvite(
   result: InvitePaneResult,
-  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
+  trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> & { surface?: "chat" } = {}
 ): string {
   const label = seatHarnessLabel(result.harness);
   const modelText = result.model ? ` · model ${result.model}` : "";
@@ -843,15 +843,22 @@ export function renderPaneInvite(
   const pane = result.agent?.pane_id ? ` (${result.agent.pane_id})` : "";
   const member = result.agent?.member_id ? ` as ${result.agent.member_id}` : "";
   const detail = result.agent?.detail ? ` — ${result.agent.detail}` : "";
-  const lines = [
-    `Invited ${label} in a pane for #${result.room} (${result.canonical_path})${modelText}: ${result.agent?.state ?? result.status}${pane}${member}${detail}`
-  ];
+  const state = result.agent?.state ?? result.status;
+  const chat = trustDisplay.surface === "chat";
+  const summary = chat
+    ? `Invited ${label} in a pane: ${state}${pane}`
+    : `Invited ${label} in a pane for #${result.room} (${result.canonical_path})${modelText}: ${state}${pane}${member}${detail}`;
+  const lines = chat ? [] : [summary];
   const trustLines = result.folder_trust ? renderFolderTrustSummaryLines(result.folder_trust, trustDisplay) : [];
   if (trustLines.length > 0) {
-    lines.push("", ...trustLines);
+    lines.push(...(lines.length ? [""] : []), ...trustLines);
   }
   if (result.next_steps.length > 0) {
     lines.push("", "Next:", ...result.next_steps.map((step) => `  - ${step}`));
+  }
+  if (chat) {
+    if (result.agent?.detail) lines.push(result.agent.detail);
+    lines.push(summary);
   }
   return lines.join("\n");
 }

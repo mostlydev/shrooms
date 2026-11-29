@@ -15,6 +15,10 @@ changes will be called out under **Breaking changes**.
 
 - Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
 
+### Fixed
+
+- Keep the chat pane-invite result visible after long folder-trust and undo notices.
+
 ## [0.45.0] — 2026-11-29
 
 Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).

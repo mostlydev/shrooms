@@ -648,7 +648,7 @@ export async function runChatSession(
       if (closed) return;
       // The transcript includes the durable invite event. Keep the launch
       // result too, since it explains the mode and any service/startup issue.
-      print(sanitizeChatText(result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result)));
+      print(sanitizeChatText(result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result, { surface: "chat" })));
       refreshMembers();
       refreshHeadless(true);
       redraw();

@@ -472,7 +472,7 @@ describe("inviting from chat", () => {
       input.write("\r");
       await vi.waitFor(() => expect(seen("Invite a harness")).toBe(true));
       input.write("\r");
-      // A long trust and undo notice can push the earlier summary off-screen.
+      await vi.waitFor(() => expect(seen("Invited claude in a pane")).toBe(true));
       await vi.waitFor(() => expect(seen("you invited claude (pane)")).toBe(true));
       expect(herdr.calls.filter(([group, action]) => group === "agent" && action === "start")).toHaveLength(1);
       expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
