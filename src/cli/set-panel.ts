@@ -188,7 +188,7 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
     : muted(`↑↓ select · Enter open room${goalsHint} · Esc ${panel.picked ? "back" : "close"}`);
   const header = accent(`Set ${sanitizeChatText(view.set)} · ${setStatusSummaryLine(view, width < NARROW_COLUMNS)}`);
   const keeper = view.keeper ? [(view.keeper.status === "needs_renewal" ? warn : muted)(
-    sanitizeChatText(setKeeperLabel(view.keeper, (iso) => formatRelativeTime(iso))))] : [];
+    sanitizeChatText(setKeeperLabel(view.keeper, (iso) => formatRelativeTime(iso), width < NARROW_COLUMNS)))] : [];
   const problem = [...keeper, ...(view.workers_problem ? [warn(sanitizeChatText(view.workers_problem))] : [])];
   const available = Math.max(0, height - 2 - problem.length);
   // Reserve at least 60% of the viewport (minimum 3 rows when space allows) for rooms so open set goals never starve them.

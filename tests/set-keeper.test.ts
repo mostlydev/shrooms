@@ -10,9 +10,10 @@ import { promptKeeperInBrowser, type ApprovalPrompter } from "../src/keeper-appr
 import { approveSetKeeper } from "../src/cli/keeper-approval.js";
 import { parseCommand } from "../src/cli/parser.js";
 import { handleKeeperCommand } from "../src/cli/room-admin.js";
+import type { SetKeeperState } from "../src/types.js";
 import { handleSetCommand } from "../src/cli/room-sets.js";
 import type { Runtime } from "../src/cli/runtime.js";
-import { readSetStatus, renderSetStatusText, setStatusReader } from "../src/cli/set-status.js";
+import { readSetStatus, renderSetStatusText, setStatusReader, setKeeperLabel } from "../src/cli/set-status.js";
 import { renderSetPanel } from "../src/cli/set-panel.js";
 import { handleUpCommand } from "../src/cli/up.js";
 import type { ChatFormatContext } from "../src/cli/chat-format.js";
@@ -312,6 +313,27 @@ describe("set-wide keeper approval", () => {
     }, "gamma", "s2");
     expect(result?.keeper_approval).toBe("changed");
     expect(f.service.getSetKeeper("s2")!.keeper).toMatchObject({ alias: holder.alias, agent_id: "codex:alpha2" });
+  });
+
+  test("the keeper line has a compact form that fits a narrow panel and leads with what needs doing", () => {
+    const base = { set_name: "flux", approved_paths: [], new_paths: [], other_keeper_rooms: [] };
+    const keeper = { alias: "codex-0123456789ab", agent_id: "codex:alpha", transport: "codex_queue", reachable: true,
+      approved_at: "2026-11-29T09:00:00.000Z" } as const;
+    const other = [{ canonical_path: "/w/web", room_id: "r", alias: "beta" }];
+    const cases = [
+      [{ ...base, status: "approved", keeper, other_keeper_rooms: other }, "Keeper: codex-0123456789ab approved · 1 with other keeper"],
+      [{ ...base, status: "needs_renewal", keeper, new_paths: ["/w/x", "/w/y"], other_keeper_rooms: other },
+        "Keeper: renew, 2 new · codex-0123456789ab · 1 with other keeper"],
+      [{ ...base, status: "none", keeper: null }, "Keeper: no keeper approved"]
+    ] as const;
+    for (const [state, expected] of cases) {
+      const compact = setKeeperLabel(state as unknown as SetKeeperState, undefined, true);
+      expect(compact).toBe(expected);
+      // The part that needs the operator sits within a 55-column panel even with a generated alias.
+      expect(compact.split(" · ")[0].length).toBeLessThanOrEqual(54);
+    }
+    expect(setKeeperLabel(cases[1][0] as unknown as SetKeeperState))
+      .toBe("Keeper: codex-0123456789ab · approval needs renewing: 2 new folders · 1 room kept by another keeper");
   });
 
   test("keeper register and unregister reject --set", async () => {

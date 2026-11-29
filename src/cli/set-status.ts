@@ -268,15 +268,18 @@ export function workerLabel(worker: SetStatusWorker): string {
  * The set's keeper approval in one line. `since` renders the approval time:
  * an absolute stamp in CLI text keeps the same state rendering the same bytes.
  */
-export function setKeeperLabel(state: SetKeeperState, since: (iso: string) => string = (iso) => `since ${iso}`): string {
-  const others = state.other_keeper_rooms.length
-    ? ` · ${plural(state.other_keeper_rooms.length, "room")} kept by another keeper` : "";
+export function setKeeperLabel(state: SetKeeperState, since: (iso: string) => string = (iso) => `since ${iso}`,
+  compact = false): string {
+  const kept = state.other_keeper_rooms.length;
+  // The compact form puts what needs the operator first and fits a narrow panel.
+  const others = !kept ? "" : compact ? ` · ${kept} with other keeper` : ` · ${plural(kept, "room")} kept by another keeper`;
   if (!state.keeper) return `Keeper: no keeper approved${others}`;
   const alias = state.keeper.alias;
   if (state.status === "needs_renewal") {
-    return `Keeper: ${alias} · approval needs renewing: ${plural(state.new_paths.length, "new folder")}${others}`;
+    return compact ? `Keeper: renew, ${state.new_paths.length} new · ${alias}${others}`
+      : `Keeper: ${alias} · approval needs renewing: ${plural(state.new_paths.length, "new folder")}${others}`;
   }
-  return `Keeper: ${alias} approved ${since(state.keeper.approved_at)}${others}`;
+  return compact ? `Keeper: ${alias} approved${others}` : `Keeper: ${alias} approved ${since(state.keeper.approved_at)}${others}`;
 }
 
 /** The keeper line plus what to do about it, for CLI text. */

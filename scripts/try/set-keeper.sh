@@ -185,6 +185,8 @@ What to look for:
   - rooms set show bare: "Keeper: no keeper approved".
   - In tt chat, type /set and pick each set: the line under the "Set <name>" header shows the same keeper state
     ("approval needs renewing" in the warn color), with a blank row between the chat stream and the panel.
+    On a window narrower than 80 columns the line is short and not cut off: "Keeper: try-keeper approved · 1 with other keeper",
+    "Keeper: renew, 1 new · try-keeper", "Keeper: no keeper approved".
   - /who in the api room shows keeper try-keeper; web keeps try-other.
 Fail if:
   - Any room from outside $TRY_WORK appears, extra has a keeper, web's keeper changed, or the /set panel lost
