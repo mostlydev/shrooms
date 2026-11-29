@@ -11,6 +11,11 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Fixed
+
+- `rooms up --headless` run from another folder of a room now reuses or restarts that room's stopped worker for the harness (keeping its recorded folder) instead of adding a second worker record.
+- A blocked `rooms up --print` preview no longer prints `launch` on the chat or agent rows or emits launch steps above failed preflight checks; it states that nothing will launch until the failed checks pass.
+
 ## [0.44.2] — 2026-11-29
 
 Full notes: [`docs/releases/0.44.2.md`](docs/releases/0.44.2.md).
