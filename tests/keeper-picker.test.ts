@@ -9,7 +9,7 @@ const plain: ChatFormatContext = { self_agent_id: "human:op", name_of: (id) => i
 const strip = (line: string) => line.replace(/\u001b\[[0-9;]*m/g, "");
 
 function keeper(alias: string, overrides: Partial<KeeperListEntry> = {}): KeeperListEntry {
-  return { alias, inbox_id: `inbox-${alias}`, agent_id: `codex:${alias}`, harness: "codex", transport: "codex_queue", reachable: true,
+  return { alias, incarnation: `inc-${alias}`, agent_id: `codex:${alias}`, harness: "codex", transport: "codex_queue", reachable: true,
     last_acknowledged_at: null, rooms: [], sets: [], ...overrides };
 }
 
@@ -41,7 +41,7 @@ describe("keeper picker", () => {
     const picker = createKeeperPicker(keepers(), null);
     keeperPickerKey(picker, "up");
     expect(keeperPickerKey(picker, "undo")).toEqual({ kind: "none" });
-    expect(picker.confirm).toEqual({ alias: "beta", inbox_id: "inbox-beta" });
+    expect(picker.confirm).toEqual({ alias: "beta", incarnation: "inc-beta" });
     expect(renderKeeperPicker(picker, 12, 100, plain).slice(-2)).toEqual(["Unregister beta?", "y unregisters · any other key keeps it"]);
     expect(keeperPickerKey(picker, "escape")).toEqual({ kind: "none" });
     expect(picker.confirm).toBeNull();
@@ -49,7 +49,7 @@ describe("keeper picker", () => {
     keeperPickerKey(picker, "undo");
     expect(keeperPickerKey(picker, "enter")).toEqual({ kind: "none" });
     keeperPickerKey(picker, "undo");
-    expect(keeperPickerKey(picker, "yes")).toEqual({ kind: "unregister", alias: "beta", inbox_id: "inbox-beta" });
+    expect(keeperPickerKey(picker, "yes")).toEqual({ kind: "unregister", alias: "beta", incarnation: "inc-beta" });
     expect(picker.confirm).toBeNull();
   });
 

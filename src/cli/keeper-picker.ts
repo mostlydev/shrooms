@@ -46,7 +46,7 @@ export interface KeeperPicker {
   current: string | null;
   selected: number;
   /** The exact registration waiting for the unregister confirmation key. */
-  confirm: { alias: string; inbox_id: string } | null;
+  confirm: { alias: string; incarnation: string } | null;
   notice: string | null;
 }
 
@@ -54,7 +54,7 @@ export type KeeperPickerAction =
   | { kind: "none" }
   | { kind: "close" }
   | { kind: "designate"; alias: string }
-  | { kind: "unregister"; alias: string; inbox_id: string };
+  | { kind: "unregister"; alias: string; incarnation: string };
 
 export function createKeeperPicker(keepers: KeeperListEntry[], current: string | null): KeeperPicker {
   return { keepers, current, selected: Math.max(0, keepers.findIndex((keeper) => keeper.alias === current)), confirm: null, notice: null };
@@ -90,7 +90,7 @@ export function keeperPickerKey(picker: KeeperPicker, key: ChatModalKey): Keeper
   if (key === "enter") return { kind: "designate", alias: keeper.alias };
   if (key === "undo") {
     if (keeper.reachable) picker.notice = `${keeper.alias} is live; only an unreachable inbox can be removed here.`;
-    else picker.confirm = { alias: keeper.alias, inbox_id: keeper.inbox_id };
+    else picker.confirm = { alias: keeper.alias, incarnation: keeper.incarnation };
   }
   return { kind: "none" };
 }

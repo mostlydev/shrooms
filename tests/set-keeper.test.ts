@@ -580,11 +580,11 @@ describe("keeper list", () => {
     const { apiRoom } = seedInventory(f);
     const webRoom = f.service.listRooms({ read_only: true }).rooms.find((room) => room.canonical_path === f.web)!.room_id;
     expect(f.commands.listKeepers()).toEqual([
-      { alias: "alpha", inbox_id: expect.any(String), agent_id: "codex:alpha", harness: "codex", transport: "codex_queue", reachable: true,
+      { alias: "alpha", incarnation: expect.stringMatching(/^[0-9a-f]{64}$/), agent_id: "codex:alpha", harness: "codex", transport: "codex_queue", reachable: true,
         last_acknowledged_at: "2026-01-02T03:04:05.000Z", rooms: [{ room_id: apiRoom, path: f.api, name: "api" }], sets: ["flux"] },
-      { alias: "gamma", inbox_id: expect.any(String), agent_id: "codex:gamma", harness: "codex", transport: "codex_queue", reachable: true,
+      { alias: "gamma", incarnation: expect.stringMatching(/^[0-9a-f]{64}$/), agent_id: "codex:gamma", harness: "codex", transport: "codex_queue", reachable: true,
         last_acknowledged_at: null, rooms: [], sets: [] },
-      { alias: "beta", inbox_id: expect.any(String), agent_id: "codex:beta", harness: "codex", transport: "codex_queue", reachable: false,
+      { alias: "beta", incarnation: expect.stringMatching(/^[0-9a-f]{64}$/), agent_id: "codex:beta", harness: "codex", transport: "codex_queue", reachable: false,
         last_acknowledged_at: null, rooms: [{ room_id: webRoom, path: f.web, name: "web" }], sets: [] }
     ]);
   });
@@ -594,21 +594,37 @@ describe("keeper list", () => {
     seedInventory(f);
     const pick = (alias: string) => f.commands.listKeepers().find((keeper) => keeper.alias === alias)!;
     const beta = pick("beta");
-    expect(() => f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: "codex:alpha" })).toThrow("Only the operator");
+    expect(() => f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: "codex:alpha" })).toThrow("Only the operator");
     // Its process comes back while the operator's confirmation is open.
     f.gone.delete("harness:beta");
-    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: OPERATOR })).toBe("reachable");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: OPERATOR })).toBe("reachable");
     expect(pick("beta")).toMatchObject({ reachable: true, rooms: [expect.objectContaining({ name: "web" })] });
     // Another session takes the alias: the old confirmation no longer names this inbox.
     f.service.unregisterKeeper({ alias: "beta", agent_id: OPERATOR });
     f.register("beta", "beta2");
-    expect(pick("beta").inbox_id).not.toBe(beta.inbox_id);
+    expect(pick("beta").incarnation).not.toBe(beta.incarnation);
     f.gone.add("harness:beta2");
-    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: OPERATOR })).toBe("replaced");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: OPERATOR })).toBe("replaced");
     expect(pick("beta").agent_id).toBe("codex:beta2");
-    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: pick("beta").inbox_id, agent_id: OPERATOR })).toBe("removed");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: pick("beta").incarnation, agent_id: OPERATOR })).toBe("removed");
     expect(f.commands.listKeepers().map((keeper) => keeper.alias)).toEqual(["alpha", "gamma"]);
-    expect(f.service.unregisterStaleKeeper({ alias: "beta", inbox_id: beta.inbox_id, agent_id: OPERATOR })).toBe("gone");
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: beta.incarnation, agent_id: OPERATOR })).toBe("gone");
+  });
+
+  test("a confirmation taken before an approved transfer does not remove the session that took the alias over", () => {
+    const f = setup();
+    seedInventory(f);
+    const pick = (alias: string) => f.commands.listKeepers().find((keeper) => keeper.alias === alias)!;
+    const stale = pick("beta");
+    // The transfer keeps the inbox row and gives it a new session and process.
+    f.service.prepareKeeperTakeover({ alias: "beta", agent_id: "codex:beta2", endpoint: f.endpoint("beta2", 5252) }).commit();
+    f.gone.add("harness:beta2");
+    expect(pick("beta")).toMatchObject({ agent_id: "codex:beta2", reachable: false });
+    expect(pick("beta").incarnation).not.toBe(stale.incarnation);
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: stale.incarnation, agent_id: OPERATOR })).toBe("replaced");
+    expect(pick("beta").agent_id).toBe("codex:beta2");
+    // A fresh look at the list is a fresh confirmation, and that one does remove it.
+    expect(f.service.unregisterStaleKeeper({ alias: "beta", incarnation: pick("beta").incarnation, agent_id: OPERATOR })).toBe("removed");
   });
 
   test("rooms keeper list prints one line per inbox and one hint naming the unreachable ones", async () => {

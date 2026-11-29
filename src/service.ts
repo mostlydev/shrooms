@@ -583,6 +583,9 @@ function goalText(value: string, instruction: string, limit: number): string {
   return text;
 }
 
+/** What makes a keeper inbox the same registered session and process. */
+const KEEPER_INCARNATION_FIELDS = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
+
 export class TalkingStickService {
   readonly db: SqliteDatabase;
   readonly policy: Policy;
@@ -5083,8 +5086,13 @@ export class TalkingStickService {
   }
 
   private sameKeeperIncarnation(left: KeeperInboxRow, right: KeeperInboxRow): boolean {
-    const fields = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
-    return fields.every(field => left[field] === right[field]);
+    return KEEPER_INCARNATION_FIELDS.every(field => left[field] === right[field]);
+  }
+
+  /** The inbox row and the incarnation behind it, as one token that is safe to show. */
+  private keeperIncarnation(inbox: KeeperInboxRow): string {
+    return createHash("sha256").update(JSON.stringify([inbox.inbox_id, ...KEEPER_INCARNATION_FIELDS.map(field => inbox[field])]))
+      .digest("hex");
   }
 
   registerKeeper(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): KeeperInboxSummary {
@@ -5127,14 +5135,15 @@ export class TalkingStickService {
   /**
    * Removes the inbox an operator picked from a list, and only that one: the list
    * may be old by the time they confirm. Nothing is removed when the alias now
-   * belongs to another registration, or when its process has come back.
+   * belongs to another registration or was transferred to another session, or
+   * when its process has come back.
    */
-  unregisterStaleKeeper(input: { alias: string; inbox_id: string; agent_id: string }): "removed" | "gone" | "replaced" | "reachable" {
+  unregisterStaleKeeper(input: { alias: string; incarnation: string; agent_id: string }): "removed" | "gone" | "replaced" | "reachable" {
     if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator removes a stale keeper inbox.");
     return this.writeTransaction(() => {
       const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
       if (!inbox) return "gone";
-      if (inbox.inbox_id !== input.inbox_id) return "replaced";
+      if (this.keeperIncarnation(inbox) !== input.incarnation) return "replaced";
       if (this.keeperAlive(inbox)) return "reachable";
       this.deleteKeeperInbox(inbox, input.agent_id);
       return "removed";
@@ -5608,7 +5617,7 @@ export class TalkingStickService {
       "SELECT set_name FROM set_keepers WHERE inbox_id = ? ORDER BY set_name");
     return inboxes.map((inbox): KeeperListEntry => ({
       ...this.publicKeeper(inbox),
-      inbox_id: inbox.inbox_id,
+      incarnation: this.keeperIncarnation(inbox),
       harness: harnessOf(inbox.agent_id),
       last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
       rooms: this.keeperRooms(inbox.inbox_id).map((room) => ({ room_id: room.room_id, path: room.canonical_path,

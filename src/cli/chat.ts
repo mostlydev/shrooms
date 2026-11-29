@@ -901,7 +901,7 @@ export async function runChatSession(
         // The operator console may unregister, as rooms keeper unregister does from the operator shell.
         // The list on screen can be old: only the registration that was confirmed is removed,
         // and not if its process has come back.
-        const outcome = runtime.commands.unregisterStaleKeeper(identity, { alias: action.alias, inbox_id: action.inbox_id });
+        const outcome = runtime.commands.unregisterStaleKeeper(identity, { alias: action.alias, incarnation: action.incarnation });
         const said = outcome === "removed" ? `Unregistered ${action.alias}.`
           : outcome === "gone" ? `${action.alias} was already unregistered.`
             : outcome === "replaced" ? `${action.alias} was registered again by another session; nothing was removed.`

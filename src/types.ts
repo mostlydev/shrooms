@@ -832,8 +832,11 @@ export interface RoomKeeperSummary extends KeeperInboxSummary {
 
 /** One registered keeper inbox, with everything it keeps. */
 export interface KeeperListEntry extends KeeperInboxSummary {
-  /** This registration's id. An alias registered again later is a different inbox. */
-  inbox_id: string;
+  /**
+   * Opaque token for this exact registration: the inbox and the session and process
+   * behind it. It changes when the alias is registered again or transferred.
+   */
+  incarnation: string;
   /** The harness half of the agent id, e.g. `codex`. */
   harness: string;
   /** When the inbox last acknowledged a delivery; null when it never has. Inboxes record no other activity. */
