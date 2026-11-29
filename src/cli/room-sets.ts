@@ -19,8 +19,10 @@ import { systemLaunchctl } from "../server/launchd.js";
 import { inspectServerState, prepareServerRoot } from "../server/root.js";
 import type { PathRoom } from "../types.js";
 import { parseLaunchAgents, type LaunchAgent } from "../workspace-launch.js";
+import { approveSetKeeperAfterLaunch, type SetKeeperApprovalResult } from "./keeper-approval.js";
 import { printResult } from "./output.js";
-import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
+import { readSetStatus, renderSetStatusText, setKeeperLines, setStatusReader } from "./set-status.js";
+import type { SetKeeperState } from "../types.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import { resolveRoomSelector, RoomSelectorError } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
@@ -64,6 +66,9 @@ export interface SetUpResult {
   restricted: boolean;
   rooms: SetUpRoomOutcome[];
   service: HeadlessService;
+  keeper_approval?: SetKeeperApprovalResult["keeper_approval"];
+  keeper_message?: string;
+  set_keeper?: SetKeeperApprovalResult["set_keeper"];
 }
 
 export function lookupOpenRoomSelector(
@@ -127,16 +132,20 @@ export function handleSetCommand(runtime: Runtime, parsed: ParsedCommand): void 
       ...member,
       exists: Boolean(fs.statSync(member.canonical_path, { throwIfNoEntry: false })?.isDirectory())
     }));
-    printResult(parsed, { ...set, members }, () => renderSetDetail(set, members));
+    const keeper = runtime.commands.getSetKeeper(name);
+    printResult(parsed, { ...set, members, keeper }, () => renderSetDetail(set, members, keeper));
     return;
   }
+  const keeper = runtime.commands.getSetKeeper(name)?.keeper ?? null;
   const removed = runtime.commands.removeRoomSet(name);
   if (!removed) {
     throw new ProtocolError("set_not_found", `No saved set named "${name}". Run \`rooms set list\` to see saved sets.`);
   }
-  printResult(parsed, { status: "removed", name }, () =>
-    `Removed saved set "${name}". Directories, rooms, and running workers were left untouched.`
-  );
+  // The approval goes with the set; designations it made are ordinary room designations now.
+  printResult(parsed, { status: "removed", name, keeper_approval_dropped: keeper?.alias ?? null }, () => [
+    `Removed saved set "${name}". Directories, rooms, and running workers were left untouched.`,
+    ...(keeper ? [`Dropped its keeper approval for ${keeper.alias}. Rooms keep their designated keepers; clear one with rooms keeper clear --in <room>.`] : [])
+  ].join("\n"));
 }
 
 function renderSetList(sets: RoomSet[]): string {
@@ -151,7 +160,8 @@ function renderSetList(sets: RoomSet[]): string {
 
 function renderSetDetail(
   set: RoomSet,
-  members: Array<{ position: number; canonical_path: string; room_id: string | null; exists: boolean }>
+  members: Array<{ position: number; canonical_path: string; room_id: string | null; exists: boolean }>,
+  keeper: SetKeeperState | null
 ): string {
   const lines = [
     `Set ${set.name} (${members.length} ${members.length === 1 ? "room" : "rooms"})`,
@@ -164,6 +174,7 @@ function renderSetDetail(
     const roomId = member.room_id ? ` · ${member.room_id}` : "";
     lines.push(`  ${member.position + 1}. ${member.canonical_path}${roomId}${missing}`);
   }
+  if (keeper) lines.push(...setKeeperLines(keeper));
   lines.push(`Live view: rooms status ${set.name}`);
   return lines.join("\n");
 }
@@ -369,6 +380,7 @@ export async function handleSetUp(
         restricted: effectiveRestricted,
         preview,
         skipService: true,
+        // One set-wide request follows the whole batch instead of one per room.
         suppressKeeperApproval: true,
         disambiguateName: true,
         reservedWorkerNames
@@ -421,6 +433,10 @@ export async function handleSetUp(
     ? allFailed ? "failed" : anyFailed ? "partial" : "preview"
     : allFailed ? "failed" : anyFailed ? "partial" : anyStarted ? "started" : "nothing_to_add";
 
+  // Launch locks are released by now; the set gets at most one request.
+  const approval = !preview && targetSetName && !allFailed && service.state !== "not_started"
+    ? await approveSetKeeperAfterLaunch(runtime, parsed, targetSetName, env, options.approvalPrompter) : undefined;
+
   const result: SetUpResult = {
     status,
     set: targetSetName,
@@ -430,7 +446,8 @@ export async function handleSetUp(
     default_agents: effectiveAgents ?? null,
     restricted: effectiveRestricted,
     rooms,
-    service
+    service,
+    ...approval
   };
 
   printResult(parsed, result, () => renderSetUp(result, preview));
@@ -474,5 +491,6 @@ export function renderSetUp(result: SetUpResult, preview: boolean): string {
   if (result.service.state === "not_started" || result.service.state === "unknown") {
     lines.push(`  Next: ${result.service.remedy}`);
   }
+  if (result.keeper_message) lines.push("", result.keeper_message);
   return lines.join("\n");
 }

@@ -9,6 +9,7 @@ import type {
   InviteMode,
   KeeperInboxSummary,
   PendingKeeperApproval,
+  PendingSetKeeperApproval,
   RoomBlocker,
   RoomBlockerEvent,
   RoomGoal,
@@ -18,7 +19,11 @@ import type {
   RoomKeeperSummary,
   SetGoalChild,
   SetGoalRollup,
-  SetGoalWithRollup
+  SetGoalWithRollup,
+  SetKeeperFolder,
+  SetKeeperOutcome,
+  SetKeeperPreparation,
+  SetKeeperState
 } from "./types.js";
 import { PROFILE_NOTICES } from "./profile-notices.js";
 import { humanAttentionIdentity, humanAttentionWhere, isHumanDirected } from "./human-attention.js";
@@ -256,6 +261,19 @@ interface VisitorRequestRow {
 }
 
 type AutomaticKeeperRequestStatus = "requested" | "declined" | "needs_operator" | "approved";
+
+interface SetKeeperRow {
+  set_name: string;
+  inbox_id: string;
+  approved_paths_json: string;
+  roster_hash: string;
+  approved_at: string;
+}
+
+/** Order-free digest of a set's canonical paths. */
+function setRosterHash(paths: readonly string[]): string {
+  return createHash("sha256").update(JSON.stringify([...new Set(paths)].sort())).digest("hex");
+}
 
 interface KeeperInboxRow {
   inbox_id: string;
@@ -4472,7 +4490,11 @@ export class TalkingStickService {
   }
 
   saveRoomSet(input: Omit<SaveRoomSetInput, "at">): RoomSet {
-    return this.writeTransaction(() => this.roomSets.save({ ...input, at: this.now().toISOString() }));
+    return this.writeTransaction(() => {
+      const saved = this.roomSets.save({ ...input, at: this.now().toISOString() });
+      this.narrowSetApproval(saved.name);
+      return saved;
+    });
   }
 
   removeRoomSet(name: string): boolean {
@@ -4597,6 +4619,8 @@ export class TalkingStickService {
       this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
         `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`, keeperAlias);
       this.roomSets.relocateMember(source.canonical_path, destination.canonical_path, destination.room_id);
+      // The old path leaves every set's approval; the new one needs approving.
+      for (const setName of this.roomSets.setsContainingPath(destination.canonical_path)) this.narrowSetApproval(setName);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });
@@ -5215,10 +5239,16 @@ export class TalkingStickService {
       const snapshot = (entries: PathRoomRow[]) => JSON.stringify(entries.map(room =>
         [room.room_id, room.canonical_path, room.state === "closed", this.roomKeeperRevision(room.room_id)]));
       const roster = snapshot(rooms);
-      return { request: this.keeperApprovalRequest(caller, rooms, inbox), commit: () => this.writeTransaction(() => {
+      // Set approvals belong to the inbox, so they move with it.
+      const approvals = () => JSON.stringify(this.db.prepare<[string], SetKeeperRow>(
+        "SELECT * FROM set_keepers WHERE inbox_id = ? ORDER BY set_name").all(inbox.inbox_id));
+      const sets = approvals();
+      const setNames = (JSON.parse(sets) as SetKeeperRow[]).map((row) => row.set_name);
+      return { request: { ...this.keeperApprovalRequest(caller, rooms, inbox), ...(setNames.length ? { sets: setNames } : {}) },
+        commit: () => this.writeTransaction(() => {
         const current = this.keeperInbox(inbox.alias);
         if (!current || current.inbox_id !== inbox.inbox_id || !this.sameKeeperIncarnation(current, inbox) ||
-            !this.keeperAlive(caller) || snapshot(this.keeperRooms(inbox.inbox_id)) !== roster) {
+            !this.keeperAlive(caller) || snapshot(this.keeperRooms(inbox.inbox_id)) !== roster || approvals() !== sets) {
           throw new ProtocolError("keeper_approval_stale", "The inbox or its rooms changed while approval was pending.");
         }
         for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
@@ -5236,6 +5266,252 @@ export class TalkingStickService {
         return this.publicKeeper(caller);
       }) };
     });
+  }
+
+  private setKeeperRow(name: string): SetKeeperRow | undefined {
+    return this.db.prepare<[string], SetKeeperRow>("SELECT * FROM set_keepers WHERE set_name = ?").get(name);
+  }
+
+  private keeperInboxById(inboxId: string): KeeperInboxRow | undefined {
+    return this.db.prepare<[string], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE inbox_id = ?").get(inboxId);
+  }
+
+  /** Each saved path's open room, keyed by the path itself so a designation always matches the path shown. */
+  private setMemberRooms(set: RoomSet): Array<{ canonical_path: string; room: PathRoomRow | null }> {
+    return set.members.map(({ canonical_path }) => {
+      const room = this.findRoomByCanonicalPath(canonical_path);
+      const usable = room && room.state !== "closed" && !this.roomMoves.source(room.room_id) ? room : null;
+      return { canonical_path, room: usable };
+    });
+  }
+
+  /** What designating `inbox` for the set would do to each folder. `replace` is an inbox whose rooms it may take over. */
+  private planSetFolders(set: RoomSet, inbox: KeeperInboxRow, approved: ReadonlySet<string> | null,
+    replace: string | null): Array<SetKeeperFolder & { room: PathRoomRow | null }> {
+    return this.setMemberRooms(set).map(({ canonical_path, room }) => {
+      const base = { canonical_path, room_id: room?.room_id ?? null, approved: approved?.has(canonical_path) ?? false, room };
+      if (!room) return { ...base, action: "not_open" as const };
+      const current = this.designatedKeeper(room.room_id);
+      if (current?.inbox_id === inbox.inbox_id) return { ...base, action: "already" as const };
+      if (this.keeperMember(room.room_id, inbox)) return { ...base, action: "member" as const };
+      if (current && current.inbox_id !== replace) return { ...base, action: "kept" as const, keeper_alias: current.alias };
+      return { ...base, action: "designate" as const };
+    });
+  }
+
+  /** Designates `inbox` for the planned rooms whose path is in `only` (every path when null). */
+  private applySetFolders(set: RoomSet, inbox: KeeperInboxRow, only: ReadonlySet<string> | null, replace: string | null,
+    actor: string, approved: ReadonlySet<string> | null = only): SetKeeperFolder[] {
+    return this.planSetFolders(set, inbox, approved, replace).map(({ room, ...folder }) => {
+      if (folder.action !== "designate" || !room || (only && !only.has(folder.canonical_path))) return folder;
+      this.setRoomKeeperLocked(room, actor, inbox);
+      return { ...folder, action: "designated" as const };
+    });
+  }
+
+  private recordSetApproval(name: string, inboxId: string, paths: readonly string[]): void {
+    const sorted = [...new Set(paths)].sort();
+    this.db.prepare(`INSERT INTO set_keepers (set_name, inbox_id, approved_paths_json, roster_hash, approved_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT (set_name) DO UPDATE SET inbox_id = excluded.inbox_id,
+        approved_paths_json = excluded.approved_paths_json, roster_hash = excluded.roster_hash, approved_at = excluded.approved_at`)
+      .run(name, inboxId, JSON.stringify(sorted), setRosterHash(sorted), this.now().toISOString());
+  }
+
+  /**
+   * An approval covers only paths still in the set. A path that leaves the
+   * roster, by a re-save or a move, is dropped from it at once, also when
+   * another path was added in the same change, so putting it back asks again.
+   */
+  private narrowSetApproval(name: string): void {
+    const row = this.setKeeperRow(name);
+    const set = this.roomSets.get(name);
+    if (!row || !set) return;
+    const approved = JSON.parse(row.approved_paths_json) as string[];
+    const roster = new Set(set.members.map((member) => member.canonical_path));
+    const remaining = [...new Set(approved.filter((entry) => roster.has(entry)))].sort();
+    if (remaining.length === new Set(approved).size) return;
+    this.db.prepare("UPDATE set_keepers SET approved_paths_json = ?, roster_hash = ? WHERE set_name = ?")
+      .run(JSON.stringify(remaining), setRosterHash(remaining), name);
+  }
+
+  /**
+   * One approval for a whole saved set. A session whose inbox already holds an
+   * approval that covers the roster is not asked; it gets every keeperless
+   * approved room. Adding or moving a folder needs a new approval, which shows
+   * new and approved folders apart. Rooms with another keeper are left alone.
+   */
+  prepareSetKeeperDesignation(input: { set_name: string; alias: string; agent_id: string; endpoint: VisitorReturnAddressInput;
+    automatic: boolean }): SetKeeperPreparation {
+    return this.writeTransaction((): SetKeeperPreparation => {
+      const name = validateRoomSetName(input.set_name);
+      const caller = this.verifiedKeeperInbox(input);
+      const set = this.roomSets.get(name);
+      if (!set) throw new ProtocolError("set_not_found", `No saved set named "${name}".`);
+      const registeredSession = this.keeperInboxForSession(caller);
+      const registered = input.automatic ? registeredSession : this.keeperInbox(caller.alias);
+      if (!registered && registeredSession) {
+        throw new ProtocolError("keeper_registered", `This session has an inbox named ${registeredSession.alias}.`);
+      }
+      if (registered && !this.sameKeeperIncarnation(registered, caller)) {
+        throw new ProtocolError("keeper_alias_in_use", "This inbox belongs to another session. Request its transfer with tt keeper register.");
+      }
+      const inbox = registered ?? caller;
+      if (!registered && this.keeperInbox(inbox.alias)) {
+        throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
+      }
+      const roster = set.members.map((member) => member.canonical_path);
+      const approval = this.setKeeperRow(name);
+      const holder = approval ? this.keeperInboxById(approval.inbox_id) : undefined;
+      const ours = Boolean(approval && registered && approval.inbox_id === registered.inbox_id);
+      const approved = ours ? new Set(JSON.parse(approval!.approved_paths_json) as string[]) : null;
+      const outcome = (folders: SetKeeperFolder[]): SetKeeperOutcome => ({ set_name: name, alias: inbox.alias, folders });
+      // The operator already approved these paths for this inbox: designate them without asking.
+      const applied = approved ? this.applySetFolders(set, inbox, approved, null, inbox.agent_id) : null;
+      if (applied && roster.every((entry) => approved!.has(entry))) {
+        this.narrowSetApproval(name);
+        return { kind: "covered", outcome: outcome(applied) };
+      }
+      if (approval && !ours && input.automatic) {
+        return { kind: "preserved", holder: holder?.alias ?? null,
+          outcome: outcome(this.planSetFolders(set, inbox, null, null).map(({ room: _room, ...folder }) => folder)) };
+      }
+      const replace = !input.automatic && approval && !ours ? approval.inbox_id : null;
+      const plan = this.planSetFolders(set, inbox, approved, replace);
+      const folders = plan.map(({ room: _room, ...folder }) => folder);
+      if (input.automatic && !folders.some((folder) => !folder.approved && (folder.action === "designate" || folder.action === "not_open"))) {
+        return { kind: "preserved", holder: null, outcome: outcome(applied ?? folders) };
+      }
+      const hash = setRosterHash(roster);
+      const key = [name, inbox.host_id, inbox.harness_session_id, hash] as const;
+      const remember = (status: AutomaticKeeperRequestStatus) => {
+        if (!input.automatic) return;
+        this.db.prepare(`UPDATE set_keeper_automatic_requests SET status = ?
+          WHERE set_name = ? AND host_id = ? AND harness_session_id = ? AND roster_hash = ?`).run(status, ...key);
+      };
+      if (input.automatic) {
+        const prior = this.db.prepare<[string, string, string, string], { status: AutomaticKeeperRequestStatus }>(
+          `SELECT status FROM set_keeper_automatic_requests
+           WHERE set_name = ? AND host_id = ? AND harness_session_id = ? AND roster_hash = ?`).get(...key);
+        if (prior) return { kind: "prior", status: prior.status, alias: inbox.alias, registered: !!registered, outcome: outcome(applied ?? folders) };
+        this.db.prepare(`INSERT INTO set_keeper_automatic_requests (set_name, host_id, harness_session_id, roster_hash, status)
+          VALUES (?, ?, ?, ?, 'requested')`).run(...key);
+      }
+      const previous = approval && !ours ? holder : undefined;
+      const designating = plan.flatMap(({ room, action }) => room && action === "designate" ? [room] : []);
+      const rendered = JSON.stringify([roster, approval ?? null, folders,
+        plan.map(({ room }) => room && [room.room_id, room.canonical_path, this.roomKeeperRevision(room.room_id)])]);
+      const checkTarget = (): RoomSet => {
+        const current = this.keeperInbox(inbox.alias);
+        const matches = registered ? current?.inbox_id === registered.inbox_id &&
+          this.sameKeeperIncarnation(current, registered) : !current;
+        const currentSet = this.roomSets.get(name);
+        const replanned = currentSet ? this.planSetFolders(currentSet, inbox, approved, replace) : [];
+        // The keeper shown as being replaced must still be that same session, and
+        // an unregistered caller must not have registered under another alias meanwhile.
+        const replaced = previous ? this.keeperInboxById(previous.inbox_id) : undefined;
+        const previousChanged = Boolean(previous && (!replaced || !this.sameKeeperIncarnation(replaced, previous)));
+        const registeredElsewhere = !registered && Boolean(this.keeperInboxForSession(inbox));
+        if (!matches || previousChanged || registeredElsewhere || !this.keeperAlive(inbox) || !currentSet || JSON.stringify([
+          currentSet.members.map((member) => member.canonical_path), this.setKeeperRow(name) ?? null,
+          replanned.map(({ room: _room, ...folder }) => folder),
+          replanned.map(({ room }) => room && [room.room_id, room.canonical_path, this.roomKeeperRevision(room.room_id)])
+        ]) !== rendered) {
+          throw new ProtocolError("keeper_approval_stale", "The set's folders, its rooms or the inbox changed while approval was pending.");
+        }
+        return currentSet;
+      };
+      const pending: PendingSetKeeperApproval = {
+        request: { ...this.keeperApprovalRequest(inbox, designating, previous), set: { name, folders } },
+        commit: () => this.writeTransaction(() => {
+          const target = checkTarget();
+          if (!registered) this.insertKeeperInbox(inbox);
+          pending.outcome = outcome(this.applySetFolders(target, inbox, null, replace, inbox.agent_id, approved));
+          this.recordSetApproval(name, inbox.inbox_id, roster);
+          remember("approved");
+          return this.publicKeeper(inbox);
+        }),
+        ...(input.automatic ? { rememberDecline: () => this.writeTransaction(() => remember("declined")) } : {}),
+        ...(!registered || input.automatic ? { registerForManualApproval: () => this.writeTransaction(() => {
+          checkTarget();
+          if (!registered) this.insertKeeperInbox(inbox);
+          remember("needs_operator");
+        }) } : {})
+      };
+      return { kind: "pending", pending, outcome: outcome(applied ?? folders) };
+    });
+  }
+
+  /**
+   * The operator shell's set-wide designation: the named inbox becomes the
+   * keeper of every keeperless room of the set (and of rooms the set's
+   * previous keeper tended), and the approval covers the current roster.
+   * Clearing drops the approval and the designations it holds in the set.
+   */
+  setSetKeeper(input: { set_name: string; agent_id: string; alias: string }): SetKeeperOutcome {
+    return this.writeTransaction(() => {
+      const { name, set, previous } = this.operatorSet(input);
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+      if (!inbox) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
+      const replace = previous && previous.inbox_id !== inbox.inbox_id ? previous.inbox_id : null;
+      const roster = set.members.map((member) => member.canonical_path);
+      const folders = this.applySetFolders(set, inbox, null, replace, input.agent_id, new Set(roster));
+      this.recordSetApproval(name, inbox.inbox_id, roster);
+      return { set_name: name, alias: inbox.alias, folders };
+    });
+  }
+
+  /** Drops the set's approval and clears the rooms of the set that its keeper tends; other keepers stay. */
+  clearSetKeeper(input: { set_name: string; agent_id: string }): { set_name: string; alias: string | null; cleared: string[];
+    kept: Array<{ canonical_path: string; alias: string }> } {
+    return this.writeTransaction(() => {
+      const { name, set, previous } = this.operatorSet(input);
+      const result = { set_name: name, alias: null as string | null, cleared: [] as string[],
+        kept: [] as Array<{ canonical_path: string; alias: string }> };
+      if (!previous) return result;
+      result.alias = this.keeperInboxById(previous.inbox_id)?.alias ?? null;
+      for (const { canonical_path, room } of this.setMemberRooms(set)) {
+        const current = room ? this.designatedKeeper(room.room_id) : undefined;
+        if (!room || !current) continue;
+        if (current.inbox_id !== previous.inbox_id) {
+          result.kept.push({ canonical_path, alias: current.alias });
+          continue;
+        }
+        this.setRoomKeeperLocked(room, input.agent_id, null);
+        result.cleared.push(canonical_path);
+      }
+      this.db.prepare("DELETE FROM set_keepers WHERE set_name = ?").run(name);
+      return result;
+    });
+  }
+
+  private operatorSet(input: { set_name: string; agent_id: string }): { name: string; set: RoomSet; previous: SetKeeperRow | undefined } {
+    if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator designates a set's keeper.");
+    const name = validateRoomSetName(input.set_name);
+    const set = this.roomSets.get(name);
+    if (!set) throw new ProtocolError("set_not_found", `No saved set named "${name}". Run \`rooms set list\` to see saved sets.`);
+    return { name, set, previous: this.setKeeperRow(name) };
+  }
+
+  getSetKeeper(name: string): SetKeeperState | null {
+    const set = this.roomSets.get(name);
+    if (!set) return null;
+    const row = this.setKeeperRow(name);
+    const inbox = row ? this.keeperInboxById(row.inbox_id) : undefined;
+    const approved = row ? JSON.parse(row.approved_paths_json) as string[] : [];
+    const covered = new Set(approved);
+    const newPaths = row ? set.members.map((member) => member.canonical_path).filter((entry) => !covered.has(entry)) : [];
+    const others = this.setMemberRooms(set).flatMap(({ canonical_path, room }) => {
+      const keeper = room ? this.designatedKeeper(room.room_id) : undefined;
+      return room && keeper && keeper.inbox_id !== row?.inbox_id ? [{ canonical_path, room_id: room.room_id, alias: keeper.alias }] : [];
+    });
+    return {
+      set_name: set.name,
+      status: !row || !inbox ? "none" : newPaths.length ? "needs_renewal" : "approved",
+      keeper: row && inbox ? { ...this.publicKeeper(inbox), approved_at: row.approved_at } : null,
+      approved_paths: approved,
+      new_paths: newPaths,
+      other_keeper_rooms: others
+    };
   }
 
   private roomKeeperIdentity(roomId: string): KeeperInboxSummary | null {

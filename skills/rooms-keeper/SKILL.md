@@ -36,7 +36,7 @@ same command resumes an interrupted move.
 
 ## Speak for the operator in a room
 
-Register your native inbox with `tt keeper register <alias>` and check `tt keeper show --in <room> --json`. A native launch or invite can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `tt keeper set <alias> --in <room>` or use `/keeper set <alias>` in chat. The verified delegate appears as `keeper <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
+Register your native inbox with `tt keeper register <alias>` and check `tt keeper show --in <room> --json`. A native launch or invite can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `tt keeper set <alias> --in <room>` or use `/keeper set <alias>` in chat. A saved-set start (`rooms up <set>`) asks once for every folder of the set; without a browser, ask the operator to run `rooms keeper set <alias> --set <set>`. The verified delegate appears as `keeper <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
 
 Relay the operator's exact scope and any reserved decisions. Include the reviewed SHA and required evidence on merge and release approvals. Use the blocker resolution flow when a room raises a question. Delegation does not grant the talking stick or change permissions on the host.
 

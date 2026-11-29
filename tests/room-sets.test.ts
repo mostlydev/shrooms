@@ -223,21 +223,36 @@ describe("parser --save scoping and --set support", () => {
 });
 
 describe("saved sets: save, preview, validation, deduplication, and set helpers", () => {
-  test("saves canonical realpath directories, launches headlessly, suppresses keeper prompts, and supports set list/show/remove", async () => {
+  test("saves canonical realpath directories, launches headlessly, asks one set-wide keeper question, and supports set list/show/remove", async () => {
     const f = createFixture();
     const d1 = f.makeRepo("api");
     const d2 = f.makeRepo("web");
     const aliasD1 = path.join(f.workspaces, "api-link");
     fs.symlinkSync(d1, aliasD1);
 
-    // Stub keeper designation + approval prompter to prove batch set launch never prompts per room.
-    const prompt = vi.fn<ApprovalPrompter>(async () => "approved");
-    f.runtime.commands.prepareKeeperDesignation = () => ({
-      request: {
-        caller: { alias: "keeper-1", agent_id: "codex:keeper", transport: "codex_queue", pid: 1234 },
-        rooms: [{ room_id: "r1", canonical_path: d1 }]
-      },
-      commit: vi.fn()
+    // A batch launch never asks per room; it asks once for the set, after every launch is done.
+    const roomPrepare = vi.fn(() => { throw new Error("per-room keeper request during a set launch"); });
+    f.runtime.commands.prepareKeeperDesignation = roomPrepare;
+    const commit = vi.fn(() => ({ alias: "keeper-1", agent_id: "codex:keeper", transport: "codex_queue" as const, reachable: true }));
+    const setPrepare = vi.fn((input: { set_name: string; automatic: boolean }) => ({
+      kind: "pending" as const,
+      outcome: { set_name: input.set_name, alias: "keeper-1", folders: [] },
+      pending: {
+        request: {
+          caller: { alias: "keeper-1", agent_id: "codex:keeper", transport: "codex_queue" as const, pid: 1234 },
+          rooms: [],
+          set: { name: input.set_name, folders: [d1, d2].map((canonical_path) => ({
+            canonical_path, room_id: null, approved: false, action: "designate" as const })) }
+        },
+        commit,
+        rememberDecline: vi.fn()
+      }
+    }));
+    f.runtime.commands.prepareSetKeeperDesignation = setPrepare as unknown as typeof f.runtime.commands.prepareSetKeeperDesignation;
+    const prompt = vi.fn<ApprovalPrompter>(async (request) => {
+      expect(f.readWorkers()).toHaveLength(2);
+      expect(request.set?.folders.map((folder) => folder.canonical_path)).toEqual([d1, d2]);
+      return "declined";
     });
 
     // --print with --save is strictly read-only (nothing saved, no rooms opened, no workers added).
@@ -254,8 +269,10 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
     expect(f.commands.getRoomSet("flux")).toBeNull();
     expect(f.commands.listRooms({}).rooms).toHaveLength(0);
     expect(f.readWorkers()).toEqual([]);
+    expect(setPrepare).not.toHaveBeenCalled();
 
-    // Real launch saves canonical paths and adds headless workers without triggering keeper prompts.
+    // Real launch saves canonical paths, adds headless workers, then asks once for the whole set.
+    f.seedRunningDaemon();
     const saved = await f.runUp([aliasD1, d2, "--save", "flux", "--agents", "claude", "--restricted"], {
       approvalPrompter: prompt,
       env: { ...f.env, CODEX_THREAD_ID: "b906826a-c8a9-4e27-ad16-1bdfc68fa212" }
@@ -265,9 +282,14 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
       set: "flux",
       saved: true,
       directories: [d1, d2],
-      restricted: true
+      restricted: true,
+      keeper_approval: "declined"
     });
-    expect(prompt).not.toHaveBeenCalled();
+    expect(prompt).toHaveBeenCalledOnce();
+    expect(setPrepare).toHaveBeenCalledOnce();
+    expect(setPrepare.mock.calls[0][0]).toMatchObject({ set_name: "flux", automatic: true });
+    expect(roomPrepare).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
 
     const stored = f.commands.getRoomSet("flux");
     expect(stored).not.toBeNull();
@@ -292,7 +314,7 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
     const removed = await f.captureJson<{ status: string; name: string }>(() =>
       handleSetCommand(f.runtime, parseCommand(["set", "remove", "flux", "--json"]))
     );
-    expect(removed).toEqual({ status: "removed", name: "flux" });
+    expect(removed).toEqual({ status: "removed", name: "flux", keeper_approval_dropped: null });
     expect(f.commands.getRoomSet("flux")).toBeNull();
     expect(fs.existsSync(d1)).toBe(true);
     expect(f.commands.listRooms({}).rooms).toHaveLength(2);
@@ -692,8 +714,9 @@ describe("rooms down <set> partial-failure recovery and idempotent retry", () =>
 });
 
 describe("rooms invite <harness> --in <set>", () => {
-  test("invites across a set skipping rooms with an occupied seat, works when set name equals a harness name, and suppresses keeper prompts", async () => {
+  test("invites across a set skipping rooms with an occupied seat, works when set name equals a harness name, and asks no keeper question when the set approval covers it", async () => {
     const f = createFixture();
+    f.seedRunningDaemon();
     const d1 = f.makeRepo("svc-a");
     const d2 = f.makeRepo("svc-b");
     const r1 = f.commands.openRoom({ context_path: d1 });
@@ -712,19 +735,32 @@ describe("rooms invite <harness> --in <set>", () => {
     f.commands.joinPath(liveCodex, { context_path: d1, room_id: r1.room_id });
 
     const prompt = vi.fn<ApprovalPrompter>(async () => "approved");
+    const roomPrepare = vi.fn(() => { throw new Error("per-room keeper request during a set invite"); });
+    f.runtime.commands.prepareKeeperDesignation = roomPrepare;
+    const setPrepare = vi.fn((input: { set_name: string }) => ({
+      kind: "covered" as const, outcome: { set_name: input.set_name, alias: "keeper-1", folders: [] }
+    }));
+    f.runtime.commands.prepareSetKeeperDesignation = setPrepare as unknown as typeof f.runtime.commands.prepareSetKeeperDesignation;
     const result = await f.captureJson<{
       status: string;
       set: string;
       harness: string;
+      keeper_approval?: string;
       rooms: Array<{ canonical_path: string; status: string; worker_id?: string; detail?: string }>;
     }>(() =>
       handleInviteCommand(
         f.runtime,
         parseCommand(["invite", "codex", "--in", "claude", "--json"]),
         () => { throw new Error("unused"); },
-        { cwd: f.workspaces, env: f.env, homeDir: f.home, platform: "linux", approvalPrompter: prompt }
+        { cwd: f.workspaces, env: { ...f.env, CODEX_THREAD_ID: "b906826a-c8a9-4e27-ad16-1bdfc68fa212" }, homeDir: f.home, platform: "linux",
+          liveness: () => "alive", approvalPrompter: prompt }
       )
     );
+    // An approval that already covers the set is not asked again, and no room is asked on its own.
+    expect(setPrepare).toHaveBeenCalledOnce();
+    expect(setPrepare.mock.calls[0][0]).toMatchObject({ set_name: "claude", automatic: true });
+    expect(roomPrepare).not.toHaveBeenCalled();
+    expect(result.keeper_approval).toBe("covered");
 
     expect(result.status).toBe("invited");
     expect(result.set).toBe("claude");

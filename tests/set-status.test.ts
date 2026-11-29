@@ -417,7 +417,8 @@ describe("chat /set panel", () => {
       ...view.rooms.slice(1)] };
     const lines = renderSetPanel({ mode: "view", view: withConsole, selected: 1, notice: null, picked: false }, 20, 100, plainContext);
     expect(lines[0]).toContain("1 agent live");
-    expect(lines[1]).toContain("· 1 live");
+    expect(lines[1]).toBe("Keeper: no keeper approved");
+    expect(lines[2]).toContain("· 1 live");
   });
 
   test("a refresh that shrinks the set keeps a valid selection, and a removed set leaves a notice", async () => {
@@ -448,7 +449,8 @@ describe("chat /set panel", () => {
     const view = readSetStatus(setStatusReader(f.commands), f.commands.getRoomSet("flux")!, readSeatSnapshot(f.dataDir, { env: f.env }));
     const lines = renderSetPanel({ mode: "view", view, selected: 0, notice: null, picked: false }, 20, 60,
       { ...plainContext, color: true, color_mode: "256" });
-    expect(lines[1]).toContain(themeStyle("selection", "256", true));
+    expect(lines[1]).toContain(themeStyle("muted", "256"));
+    expect(lines[2]).toContain(themeStyle("selection", "256", true));
     const held = lines.find((line) => line.includes("ops-claude"))!;
     expect(held).toContain(themeStyle("warn", "256"));
     expect(lines.find((line) => line.includes("tt server resume ops-claude"))).toContain(themeStyle("warn", "256"));

@@ -244,10 +244,10 @@ Save a named list of workspace directories (up to 16) with `rooms up <dir1> <dir
 
 Once saved, the same verb family accepts a saved set name or `--set <name>`:
 
-- `rooms up <set>` (or `rooms up --set <set>`): starts every room in the set headlessly, prints the resolved directory list and per-room outcomes, continues across individual room failures (exiting non-zero on any failure), and suppresses automatic per-room keeper approval prompts. An unreadable or unmigrated server roster refuses the whole set upfront.
+- `rooms up <set>` (or `rooms up --set <set>`): starts every room in the set headlessly, prints the resolved directory list and per-room outcomes, continues across individual room failures (exiting non-zero on any failure), and never asks a per-room keeper question. From a native harness it asks at most one set-wide keeper approval after every launch is done (see [Set keeper](#set-keeper-rooms-keeper-set-alias---set-set)). An unreadable or unmigrated server roster refuses the whole set upfront. `rooms up <dir1> <dir2>` without `--save` has no set to approve and asks nothing.
 - `rooms down <set>` (or `rooms down --set <set>`): shuts down every open room in the set, continues across individual failures, and skips already-down rooms on retry without creating a second shutdown attempt.
-- `rooms invite <harness> --in <set>` (or `--set <set>`): invites `<harness>` headlessly across the set, skipping rooms where that harness already occupies a seat.
-- `rooms set list | show <name> | remove <name>`: inspects or removes a saved set definition without touching directories, rooms, or running workers. `show` ends with a pointer to the live view.
+- `rooms invite <harness> --in <set>` (or `--set <set>`): invites `<harness>` headlessly across the set, skipping rooms where that harness already occupies a seat. Like `rooms up <set>`, it asks at most one set-wide keeper approval afterwards.
+- `rooms set list | show <name> | remove <name>`: inspects or removes a saved set definition without touching directories, rooms, or running workers. `show` lists the set's keeper state and ends with a pointer to the live view. `remove` drops the set's keeper approval and says so; rooms keep the keepers they were designated.
 - `rooms status <set>` (or `rooms status --set <set>`; `health` takes the same arguments): the live view, described below.
 - `rooms goal add|list|show|close` with `--set <set>` / `--set-goal SG<N>`: set goals and progress rollup across the set's rooms, described below.
 - `rooms move <new-path>`: rejects a saved set name as destination, refuses in preflight if `<new-path>` collides with another member in the same set, and atomically updates `room_set_members` when the move finishes.
@@ -263,11 +263,11 @@ When a bare argument matches both a saved set and a directory on disk (or an ope
 - open goals (id and brief) and open blockers (id and first line);
 - every headless worker recorded for that room, including held, stopped and exited ones: worker id, harness, desired state, latest generation and its state, and for a held worker its hold reason and the one command that clears it (`fix: tt server resume <worker>`, `tt server restart <worker> --fresh`, or for `folder_missing` restoring the folder).
 
-The first line sums it up: rooms open / total, agents live, workers held, open blockers. If the server's worker roster cannot be read or needs migration, rooms, members, goals and blockers are still shown and one line says the workers could not be read and which command to run (`tt server status` or `tt server migrate`). The command exits 0 unless the set does not exist. The same state prints the same bytes; the text view shows no relative times.
+The first line sums it up: rooms open / total, agents live, workers held, open blockers. The next line is the set's keeper state (`Keeper: <alias> approved since <time>`, `Keeper: no keeper approved`, or `Keeper: <alias> · approval needs renewing: N new folder(s)` followed by the new paths and the renew command), with a count of rooms kept by another keeper. If the server's worker roster cannot be read or needs migration, rooms, members, goals and blockers are still shown and one line says the workers could not be read and which command to run (`tt server status` or `tt server migrate`). The command exits 0 unless the set does not exist. The same state prints the same bytes; the text view shows no relative times.
 
-`--json` prints `{ kind: "set_status", set, set_goals: [...], rooms: [...], workers_problem, summary }`. Each room is `{ position, name, canonical_path, folder_exists, room_id, state: "open"|"down"|"not_open"|"missing", lifecycle, stick: { owner, reserved_for, room_state }, members: [{ agent_id, kind: "agent"|"console", harness, live, status, process_liveness }], goals, blockers, workers }`, with goals and blockers as the full objects `tt goal list` and `tt blocker list` return. `workers` is `[{ worker_id, harness, cwd, desired, generation, generation_state, generation_ended, state, hold_reason, remedy, start_error?, start_remedy? }]`, or `null` when the roster could not be read. `summary` is `{ rooms_total, rooms_open, agents_live, workers, workers_held, open_set_goals, open_goals, open_blockers }` (`workers` and `workers_held` are `null` when unreadable).
+`--json` prints `{ kind: "set_status", set, set_goals: [...], rooms: [...], workers_problem, summary }`. The top level also carries `keeper` (the same object as `rooms keeper show --set <set> --json`). Each room is `{ position, name, canonical_path, folder_exists, room_id, state: "open"|"down"|"not_open"|"missing", lifecycle, stick: { owner, reserved_for, room_state }, members: [{ agent_id, kind: "agent"|"console", harness, live, status, process_liveness }], goals, blockers, workers }`, with goals and blockers as the full objects `tt goal list` and `tt blocker list` return. `workers` is `[{ worker_id, harness, cwd, desired, generation, generation_state, generation_ended, state, hold_reason, remedy, start_error?, start_remedy? }]`, or `null` when the roster could not be read. `summary` is `{ rooms_total, rooms_open, agents_live, workers, workers_held, open_set_goals, open_goals, open_blockers }` (`workers` and `workers_held` are `null` when unreadable).
 
-In `tt chat`, `/set [name]` shows the same view as a panel with open set goals and rollup above one selectable row per room; held workers and their fix stand out in the warn color. `Enter` switches to an open room or opens a not-open one from its folder, and `Esc` closes. With no name and one saved set, `/set` shows it; with several, it lists them to pick from; with none, it says how to save one. Inside a room, `/goals [all]` lists that room's goals and any `→ SG<N>` set-goal link.
+In `tt chat`, `/set [name]` shows the same view as a panel: the keeper line (in the warn color when the approval needs renewing), then open set goals and rollup, then one selectable row per room; held workers and their fix stand out in the warn color. `Enter` switches to an open room or opens a not-open one from its folder, and `Esc` closes. With no name and one saved set, `/set` shows it; with several, it lists them to pick from; with none, it says how to save one. Inside a room, `/goals [all]` lists that room's goals and any `→ SG<N>` set-goal link.
 
 #### Set goals (`rooms goal ... --set <set>`)
 
@@ -477,6 +477,52 @@ recorded return address.
 
 The session or operator can run `tt keeper unregister launch-manager` to
 clear its inbox and associated designations. Unregister before joining a room.
+Unregistering also drops any saved-set approval the inbox held.
+
+#### Set keeper (`rooms keeper set <alias> --set <set>`)
+
+A saved set can have one keeper approval that covers all of its folders:
+
+```sh
+rooms keeper set launch-manager --set flux
+rooms keeper show --set flux
+rooms keeper clear --set flux
+```
+
+From an operator shell, `keeper set --set` designates the registered inbox for
+every room of the set that has no keeper (and for rooms the set's previous
+keeper tended) and records the approved folder list. A room designated to a
+different keeper is left unchanged and listed. `keeper clear --set` drops the
+approval and clears that keeper from the set's rooms it tends; other keepers
+stay. From a native harness, `keeper set <alias> --set <set>` asks for the
+same local browser approval as `--in`.
+
+When a native harness runs `rooms up <set>`, `rooms up <dirs...> --save <set>`
+or `rooms invite <harness> --in <set>` and its inbox holds no approval for the
+set, it asks once, after every launch is done and its locks are released. The
+page names the caller's alias, harness, agent ID and PID, and lists every
+folder by its full path with what approving does: gets this keeper, keeps
+another keeper (left unchanged), not open yet, or the caller is a member there.
+Approving designates every keeperless open room and records the approval.
+
+- A later start by the same inbox with the same or a narrower set of folders
+  asks nothing. Rooms within the approved folders that have no keeper, for
+  example folders that were not open before, get the keeper then. Narrowing
+  shrinks the approval to the remaining folders.
+- Adding a folder, or `rooms move` moving one to a new path, makes the approval
+  need renewing. The next start asks again and the page marks each folder
+  `NEW` or `already approved`. Until then new folders get no keeper; approved
+  ones keep theirs.
+- A different inbox does not inherit the approval and is not asked
+  automatically; the operator can replace it with `keeper set --set`. A same-
+  alias transfer with `tt keeper register` moves the set approval along with
+  the room designations, and its page lists the sets.
+- A decline, a timeout, SSH, no local browser or `TT_DISABLE_KEEPER_PROMPTS=1`
+  designates nothing; the launch still succeeds and prints
+  `rooms keeper set <alias> --set <set>` for the operator shell. An automatic
+  request is made once per set, native session and folder list.
+- Changes to the folder list, a room's keeper or membership, a room opening,
+  or the inbox's process during review invalidate the approval.
 
 ### Observing rooms from outside
 
@@ -1538,8 +1584,8 @@ The operator can designate a registered inbox with `tt keeper set <alias> --in <
 The service verifies the local harness session and process against the designated inbox. The CLI's identity checks assume cooperating processes running under the same user account.
 
 
-A native harness that starts or invites agents to a room without a keeper asks for one local approval after it completes the launch. The approval shows the caller’s alias, harness, agent ID, PID, and target room. `tt keeper set <alias> --in <room>` from that harness can request the same approval for its own inbox. A local operator shell or chat `/keeper set` can designate directly. On SSH, without a supported local browser, or after 90 seconds without a decision, the command prints the reason and the operator-shell command. A slow browser launch prints a warning and the approval page stays available for the rest of the 90-second window. A decline leaves the designation unchanged. An automatic request is made once per room and native session. Run `tt keeper set` explicitly to request approval again. `TT_DISABLE_KEEPER_PROMPTS=1` disables local prompts.
+A native harness that starts or invites agents to a room without a keeper asks for one local approval after it completes the launch. The approval shows the caller’s alias, harness, agent ID, PID, and target room. `tt keeper set <alias> --in <room>` from that harness can request the same approval for its own inbox. A local operator shell or chat `/keeper set` can designate directly. On SSH, without a supported local browser, or after 90 seconds without a decision, the command prints the reason and the operator-shell command. A slow browser launch prints a warning and the approval page stays available for the rest of the 90-second window. A decline leaves the designation unchanged. An automatic request is made once per room and native session. Run `tt keeper set` explicitly to request approval again. `TT_DISABLE_KEEPER_PROMPTS=1` disables local prompts. A saved-set start asks once for the whole set instead of once per room; see [Set keeper](#set-keeper-rooms-keeper-set-alias---set-set).
 
-When a native keeper restarts, `tt keeper register <alias>` can request one approval to replace the previous session and move every room using that alias. The prompt lists both sessions and the affected rooms. Rooms or inbox changes during review invalidate the approval.
+When a native keeper restarts, `tt keeper register <alias>` can request one approval to replace the previous session and move every room using that alias. The prompt lists both sessions, the affected rooms and any saved sets whose approval moves with the inbox. Rooms, set approvals or inbox changes during review invalidate the approval.
 
 The browser form runs on loopback. Separate URL and form tokens prevent blind posts and cross-site forgery. A same-user process that can read the opener’s arguments can fetch the page and approve itself. The prompt relies on the same-user trust model.

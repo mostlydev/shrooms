@@ -404,19 +404,21 @@ describe("set goals (SG<N>)", () => {
     // Chat /set panel: wide, narrow (54 cols), and very short (height 4).
     const wide = renderSetPanel({ mode: "view", view, selected: 1, notice: null, picked: false }, 20, 99, plainContext);
     expect(wide[0]).toContain("1 set goal");
-    expect(wide[1]).toBe("  SG1 · 1/2 done, 1 open · Ship S4 rollup");
+    expect(wide[1]).toBe("Keeper: no keeper approved");
+    expect(wide[2]).toBe("  SG1 · 1/2 done, 1 open · Ship S4 rollup");
     expect(wide).toContain("     G1 → SG1 · Ops piece");
 
     const narrow = renderSetPanel({ mode: "view", view, selected: 1, notice: null, picked: false }, 20, 54, plainContext);
     expect(narrow[0]).toBe("Set flux · 2/3 open · 2 live · 0 held · 0 blockers");
     expect(narrow[0].length).toBeLessThanOrEqual(54);
-    expect(narrow[1]).toBe("  SG1 · 1/2 done · Ship S4 rollup");
+    expect(narrow[2]).toBe("  SG1 · 1/2 done · Ship S4 rollup");
 
-    const short = renderSetPanel({ mode: "view", view, selected: 1, notice: null, picked: false }, 4, 54, plainContext);
-    expect(short).toHaveLength(4);
+    const short = renderSetPanel({ mode: "view", view, selected: 1, notice: null, picked: false }, 5, 54, plainContext);
+    expect(short).toHaveLength(5);
     expect(short[0]).toContain("Set flux");
-    expect(short[1]).toBe("  SG1 · 1/2 done · Ship S4 rollup");
-    expect(short[2]).toContain("› 2. ops");
+    expect(short[1]).toBe("Keeper: no keeper approved");
+    expect(short[2]).toBe("  SG1 · 1/2 done · Ship S4 rollup");
+    expect(short[3]).toContain("› 2. ops");
 
     // tt room brief shows G1 → SG1 in Open goals and recent goal events.
     const opsBrief = await withEnv(f.env, () => captureAsync(() =>
@@ -528,13 +530,14 @@ describe("set goals (SG<N>)", () => {
     const view = readSetStatus(setStatusReader(f.commands), f.commands.getRoomSet("flux")!, { kind: "none" });
     const panel: SetPanel = { mode: "view", view, selected: 0, notice: null, picked: false };
 
-    // At height 8, width 60: 2 rows go to goals (SG1 + overflow), leaving 4 full rows for the selected room (header, members, goal, blocker).
-    const lines = renderSetPanel(panel, 8, 60, plainContext);
-    expect(lines).toHaveLength(8);
+    // At height 9, width 60: the keeper line, then 2 rows for goals (SG1 + overflow), leaving 4 full rows for the selected room (header, members, goal, blocker).
+    const lines = renderSetPanel(panel, 9, 60, plainContext);
+    expect(lines).toHaveLength(9);
     expect(lines[0]).toBe("Set flux · 2/3 open · 2 live · 0 held · 1 blocker");
-    expect(lines[1]).toContain("SG1 · 0/1 done · Set goal number 1");
-    expect(lines[2]).toContain("+4 more set goals · g view all · rooms goal list --set flux");
-    expect(lines[3]).toContain("› 1. api");
+    expect(lines[1]).toBe("Keeper: no keeper approved");
+    expect(lines[2]).toContain("SG1 · 0/1 done · Set goal number 1");
+    expect(lines[3]).toContain("+4 more set goals · g view all · rooms goal list --set flux");
+    expect(lines[4]).toContain("› 1. api");
     expect(lines.some((line) => line.includes("G1 → SG1 · API task"))).toBe(true);
     expect(lines.some((line) => line.includes("B1 · Need decision on API"))).toBe(true);
     expect(lines.at(-1)).toContain("g goals");

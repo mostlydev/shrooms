@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer } from "node:http";
 import { promisify } from "node:util";
-import type { KeeperApprovalRequest } from "./types.js";
+import type { KeeperApprovalRequest, SetKeeperFolder } from "./types.js";
 
 const APPROVAL_TIMEOUT_MS = 90_000;
 const SLOW_BROWSER_OPEN_MS = 10_000;
@@ -36,17 +36,43 @@ export function approvalErrorReason(error: unknown): string {
     .filter(Boolean).join(" · ") || "No further error detail was provided.";
 }
 
+const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, " ");
+
 function requestLabel(request: KeeperApprovalRequest): string {
+  if (request.set) return `${request.previous ? "Replace the keeper" : "Designate a keeper"} for set ${clean(request.set.name)}`;
   return request.previous ? "Move a keeper designation" : "Designate a keeper";
 }
 
+function folderEffect(folder: SetKeeperFolder): string {
+  switch (folder.action) {
+    case "designate": return "gets this keeper";
+    case "designated":
+    case "already": return "already has this keeper";
+    case "kept": return `keeps keeper ${clean(folder.keeper_alias ?? "")} (left unchanged)`;
+    case "member": return "this session is a member here (left unchanged)";
+    case "not_open": return "not open yet; gets this keeper when a set start opens it";
+  }
+}
+
+function setDetails(set: NonNullable<KeeperApprovalRequest["set"]>): string[] {
+  const approved = set.folders.filter(folder => folder.approved).length;
+  const fresh = set.folders.length - approved;
+  const count = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  return [
+    `Set ${clean(set.name)} · ${count(set.folders.length, "folder")}${approved ? ` · ${fresh} new, ${approved} already approved` : ""}`,
+    ...set.folders.map(folder => [clean(folder.canonical_path), folder.room_id ?? "no room yet",
+      ...(approved ? [folder.approved ? "already approved" : "NEW"] : []), folderEffect(folder)].join(" · "))
+  ];
+}
+
 function requestDetails(request: KeeperApprovalRequest): string[] {
-  const clean = (value: string) => value.replace(/[\p{Cc}\p{Cf}]/gu, " ");
   const { caller, previous, rooms } = request;
   return [
     `${clean(caller.alias)} · ${caller.transport === "codex_queue" ? "Codex" : "Claude"} · ${clean(caller.agent_id)} · PID ${caller.pid}`,
     ...(previous ? [`Replacing ${clean(previous.agent_id)} (${previous.reachable ? "live" : "unverified"})`] : []),
-    ...(rooms.length ? rooms.map(room => `${clean(room.canonical_path)} · ${room.room_id}`) : ["No rooms currently use this inbox."])
+    ...(request.set ? setDetails(request.set)
+      : rooms.length ? rooms.map(room => `${clean(room.canonical_path)} · ${room.room_id}`) : ["No rooms currently use this inbox."]),
+    ...(request.sets?.length ? [`Also moves the keeper approval of set${request.sets.length === 1 ? "" : "s"} ${request.sets.map(clean).join(", ")}`] : [])
   ];
 }
 
@@ -109,7 +135,8 @@ export async function promptKeeperInBrowser(
         }
         const details = requestDetails(request).map(row => `<li>${escapeHtml(row)}</li>`).join("");
         res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Rooms approval</title>
-<h1>${requestLabel(request)}</h1><ul>${details}</ul>
+<h1>${escapeHtml(requestLabel(request))}</h1><ul>${details}</ul>${request.set ? `
+<p>Approving covers exactly these folders. Adding a folder or moving one to a new path asks again.</p>` : ""}
 <form method="post" action="${route}"><input type="hidden" name="token" value="${token}">
 <button name="decision" value="approve">Approve</button>
 <button name="decision" value="decline">Decline</button></form></html>`);
