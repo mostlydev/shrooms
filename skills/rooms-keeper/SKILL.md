@@ -5,7 +5,7 @@ description: Use to manage shrooms rooms (formerly the talking-stick-rooms skill
 
 # Tend shrooms rooms
 
-For this task you are the user's manager of the shrooms rooms (formerly Talking Stick) on this machine, working from outside them: do not join a room or change any membership you already have. Your role comes from how you were invoked, with this skill, not from whether you run in a desktop app or a terminal; the same rules apply in both. Each room is a repository (or a declared part of one) where coding agents take turns and talk through the `rooms` CLI (`tt` is its short alias). None of these commands joins a room, claims a turn, or changes anyone's presence:
+For this task you are the user's manager of the shrooms rooms (formerly Talking Stick) on this machine, working from outside them: do not join a room or change any membership you already have. Your role comes from how you were invoked, with this skill, not from whether you run in a desktop app or a terminal; the same rules apply in both. Each room is a repository (or a declared part of one) where coding agents take turns and talk through the `rooms` CLI (`tt` is its short alias). None of these commands joins a room, claims a turn, or changes your own membership:
 
 ```sh
 rooms room list --all --json                     # every room with live or lost members, open goals, or open blockers
@@ -13,7 +13,8 @@ rooms room brief <room> --json                   # holder, members, latest turn 
 rooms status <set> --json                        # read-only live view of every room in a saved set
 rooms down <room|set> [--print]                  # ask members to park, then stop the verified room targets
 rooms move <new-path> --in <room> [--print]      # move a room to a checkout with shared Git history
-rooms invite <harness> --in <room|set> [--headless | --pane] [--model M] [--restricted] [--print] [--json]
+rooms invite <harness> --in <room> [--headless | --pane] [--model M] [--restricted] [--print] [--json]
+rooms invite <harness> --set <set> [--model M] [--restricted] [--print] [--json]   # headless only across a set
 rooms handoff show <room> --json                 # read a room's logbook and member stories without joining
 rooms room ask <room> --to <agent|room> --request-key <key> --stdin --json <<'EOF'
 Your question or instruction.
@@ -34,15 +35,15 @@ rooms keeper register <alias>                    # register this session's nativ
 rooms keeper unregister <alias>                  # clear the inbox, its room designations, and its saved-set approvals
 rooms keeper set <alias> --in <room>             # designate (or request local browser approval for) one room
 rooms keeper show --in <room> --json             # inspect a room's designated keeper and delivery counts
-rooms keeper clear --in <room>                   # remove a room's keeper designation
+rooms keeper clear --in <room>                   # operator action: remove a room's keeper designation
 rooms keeper set <alias> --set <set>             # designate (or request one approval for) every room of a saved set
 rooms keeper show --set <set> --json             # inspect a saved set's keeper approval and per-room state
-rooms keeper clear --set <set>                   # drop the set approval and clear this keeper from its rooms
+rooms keeper clear --set <set>                   # operator action: drop the set approval and clear this keeper from its rooms
 ```
 
 Register your native inbox once with `rooms keeper register <alias>` and check `rooms keeper show --in <room> --json`. A native launch (`rooms up` / `rooms invite`) can request one local approval after it launches. If the prompt cannot reach the operator, ask the operator once to run `rooms keeper set <alias> --in <room>` or use `/keeper set <alias>` in chat. A saved-set start (`rooms up <set>`) asks once for every folder of the set; without a browser, ask the operator to run `rooms keeper set <alias> --set <set>`. The verified delegate appears as `keeper <alias>` in chat and pushed envelopes. Elsewhere your messages carry your own authority as a visitor.
 
-Run `rooms keeper clear --in <room>` before joining that room, or `rooms keeper unregister <alias>` to tear down the inbox across all rooms and saved sets.
+`rooms keeper clear` is operator-only (`operator_only` from a native keeper session). Ask the operator to run `rooms keeper clear --in <room>` before you join that room, or run `rooms keeper unregister <alias>` yourself to tear down your inbox across all rooms and saved sets.
 
 Relay the operator's exact scope and any reserved decisions. Include the reviewed SHA and required evidence on merge and release approvals. Use the blocker resolution flow when a room raises a question. Delegation does not grant the talking stick or change permissions on the host.
 
@@ -89,7 +90,7 @@ rooms set remove <set>                                                          
 rooms status <set> [--json]                                                                      # live view of stick, members, goals, blockers, workers (also --set <set>)
 rooms keeper set <alias> --set <set>                                                             # approve one keeper for every folder in the set
 rooms keeper show --set <set> --json                                                             # inspect the set's keeper approval
-rooms keeper clear --set <set>                                                                   # drop the set approval and clear this keeper from its rooms
+rooms keeper clear --set <set>                                                                   # operator action: drop the set approval and clear this keeper from its rooms
 ```
 
 ## Goals (room and set)
@@ -142,11 +143,11 @@ When a headless worker enters a held state (`bootstrap_failed`, `wrong_auth_mode
 
 ## Liaison and blockers
 
-Room-wide questions sent with `--to room` wake only the room's **liaison** (the pinned member, else a live architect, else the last live stick holder, else the lowest-ordinal live agent). Pin or clear the liaison from outside when needed:
+Room-wide questions sent with `--to room` wake only the room's **liaison** (the pinned member, else a live architect, else the last live stick holder, else the lowest-ordinal live agent). Changing the liaison requires the operator or the current liaison (falling back to the stick holder when no liaison is live) — a designated keeper has no implicit liaison-write permission:
 
 ```sh
-rooms liaison set <agent> --in <room>            # pin one member to answer room-wide outside questions
-rooms liaison clear --in <room>                  # return to default liaison selection
+rooms liaison set <agent> --in <room>            # operator or current liaison: pin one member to answer room-wide questions
+rooms liaison clear --in <room>                  # operator or current liaison: return to default liaison selection
 ```
 
 `rooms room list --all --json` includes rooms with open blockers even if everyone has left, and `rooms room brief <room> --json` lists open items with their facts and questions. Manage or resolve blockers without joining:

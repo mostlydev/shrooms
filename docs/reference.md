@@ -66,7 +66,8 @@ tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--
 tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
 tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json] # save a room set and start its rooms headlessly
 tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json] # start every room in a saved set headlessly
-tt invite <harness> [--in ROOM|SET | --set SET] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room or set (alias: tt room invite)
+tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
+tt invite <harness> (--in SET | --set SET) [--model M] [--restricted] [--print] [--json] # invite one harness headlessly across a saved set
 tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
 tt ack <delivery-token> [--json]                          # acknowledge a native delivery envelope
@@ -91,7 +92,7 @@ tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [-
 tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]
 tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
 tt handoff add --stdin [--in ROOM] [--snapshot ID]        # save your own room handoff story
-tt handoff show [room] [--snapshot ID]                    # assemble logbook text (or structured JSON with requested + stories) from private SQLite
+tt handoff show [room] [--in ROOM] [--snapshot ID]        # assemble logbook text (or structured JSON with requested + stories) from private SQLite
 tt handoff export <new-directory> [--in ROOM] [--snapshot ID] # write CONTEXT.md and separate per-member Markdown files to a new directory
 tt handoff import <directory> [--in ROOM]                 # import an exported handoff bundle into this room
 tt blocker add <facts and question> [--goal G<N>] [--stdin] [--in ROOM]  # raise a decision for the room
