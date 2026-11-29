@@ -153,17 +153,33 @@ describe("multi-recipient tt msg send", () => {
     const mentionedJson = JSON.parse(mentioned.stdout) as { event_seq: number; deliveries?: Array<{ agent_id: string }> };
     expect(mentionedJson.deliveries?.map((d) => d.agent_id).sort()).toEqual(["claude:c1", "grok:g1"]);
 
-    // Verify only 2 message_sent events were written in total (no duplicate per-peer copies)
+    const misspelled = runBuiltCli(["msg", "send", "room", "@gork @codex please review", "--json"], envFor("agy:a1"), roomDir);
+    expect(misspelled.status).not.toBe(0);
+    expect(JSON.parse(misspelled.stderr)).toMatchObject({
+      error: "unknown_recipient",
+      message: "No room member matches '@gork'. Wrap a literal @word in backticks."
+    });
+
+    for (const body of ["Everyone: as @codex said, the build is green.", "`@literal` goes to the whole room."]) {
+      const broadcast = runBuiltCli(["msg", "send", "room", body, "--json"], envFor("agy:a1"), roomDir);
+      expect(broadcast.status).toBe(0);
+    }
+
+    // Successful sends create one event each. The misspelled list creates none.
     const eventsOut = execFileSync(process.execPath, [CLI, "events", "--all", "--event", "message_sent", "--json"], {
       cwd: roomDir,
       encoding: "utf8",
       env: { ...process.env, ...envFor("agy:a1") }
     });
-    const events = (JSON.parse(eventsOut) as { events: Array<{ event_seq: number; event_type: string; payload?: { recipients?: string[] } }> })
+    const events = (JSON.parse(eventsOut) as { events: Array<{ event_seq: number; event_type: string; payload?: { recipients?: string[]; body?: string } }> })
       .events.filter((event) => event.event_type === "message_sent");
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(4);
     expect(events[0].payload?.recipients?.sort()).toEqual(["claude:c1", "codex:x1", "grok:g1"]);
     expect(events[1].payload?.recipients?.sort()).toEqual(["claude:c1", "grok:g1"]);
+    expect(events.slice(2).map(event => [event.payload?.body, event.payload?.recipients])).toEqual([
+      ["Everyone: as @codex said, the build is green.", undefined],
+      ["`@literal` goes to the whole room.", undefined]
+    ]);
 
     // 3. Invalid selectors fail cleanly
     expect(runBuiltCli(["msg", "send", "room,claude", "nope", "--json"], envFor("agy:a1"), roomDir).status).not.toBe(0);

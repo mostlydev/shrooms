@@ -135,7 +135,7 @@ EOF
 
 Use `--stdin` whenever the body contains backticks, `$(...)`, quotes, or newlines; the shell rewrites those inside a quoted argument before `tt` sees them.
 
-To address multiple peers, send **one** message with comma-separated recipients (`tt msg send claude,codex,grok --stdin --json`) or `@name` mentions in a `room` message (`tt msg send room "@claude @codex @grok …" --json`). That writes a single event and wakes every named peer. Never paste duplicate copies of the same message to multiple peers or add a redundant `room` copy—and never post a `room` copy for the keeper (the keeper lives outside the room; blockers reach it via `tt blocker add`, and direct replies to a keeper request use `tt msg reply <request-id>`).
+To address multiple peers, send **one** message with comma-separated recipients (`tt msg send claude,codex,grok --stdin --json`) or start a `room` message with a space-separated `@name` list (`tt msg send room "@claude @codex @grok …" --json`). That writes a single event for only the named peers and asks their wake routes to deliver it. A typo in the leading list refuses the whole send. Mentions after the message starts stay in the body, so `As @codex noted, …` goes to the room. Wrap a literal leading `@word` in backticks. Never paste duplicate copies of the same message to multiple peers or add a redundant `room` copy—and never post a `room` copy for the keeper (the keeper lives outside the room; blockers reach it via `tt blocker add`, and direct replies to a keeper request use `tt msg reply <request-id>`).
 
 Receive messages through the same `tt wait --json` process. Messages are room-visible routing, not private ACLs and not write authority.
 

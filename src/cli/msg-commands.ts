@@ -2,6 +2,7 @@ import { deriveCliIdentity } from "./identity.js";
 import { readAllStdin } from "./handoff.js";
 import { attachFile } from "../attachments.js";
 import { resolveDataDir } from "../config.js";
+import { ProtocolError } from "../errors.js";
 import {
   getStringOption,
   getStringOptions,
@@ -13,7 +14,7 @@ import {
   resolveAgentSelector,
   runEventStream
 } from "./event-stream.js";
-import { EVERYONE_SELECTORS, extractMentionSelectors, resolveChatRecipients } from "./chat-format.js";
+import { EVERYONE_SELECTORS, extractLeadingMentionSelectors, resolveChatRecipients } from "./chat-format.js";
 import { resolveSessionForNotes } from "./session.js";
 import type { Runtime } from "./runtime.js";
 import { replyToRequest } from "./visitor-commands.js";
@@ -124,35 +125,29 @@ function resolveSendRecipients(
 ): string[] {
   if (selector === "room") {
     if (resolves !== undefined) return [];
-    const mentions = extractMentionSelectors(body);
-    if (mentions.length === 0 || mentions.some((m) => EVERYONE_SELECTORS.includes(m))) {
-      return [];
-    }
+    const mentions = extractLeadingMentionSelectors(body);
+    const names = mentions.filter((mention) => !EVERYONE_SELECTORS.includes(mention));
+    if (names.length === 0) return [];
     const state = runtime.commands.getRoomState({
       room_id: roomId,
       agent_id: identity.agent_id,
       process_metadata: identity.process_metadata
     });
-    const matched: string[] = [];
-    for (const mention of mentions) {
-      const resolved = resolveChatRecipients([mention], state.members, identity.agent_id);
+    const matched = new Set<string>();
+    for (const name of names) {
+      const resolved = resolveChatRecipients([name], state.members, identity.agent_id);
       if (!("error" in resolved)) {
-        for (const id of resolved.agent_ids) {
-          if (!matched.includes(id)) matched.push(id);
-        }
+        for (const id of resolved.agent_ids) matched.add(id);
         continue;
       }
-      const lost = (state.lost_members ?? []).filter(
-        (member) =>
-          member.agent_id !== identity.agent_id &&
-          (member.agent_id.toLowerCase().startsWith(mention) ||
-            member.agent_id.split(":")[0].toLowerCase().startsWith(mention))
-      );
-      if (lost.length === 1 && !matched.includes(lost[0].agent_id)) {
-        matched.push(lost[0].agent_id);
+      const lost = (state.lost_members ?? []).filter((member) =>
+        member.agent_id !== identity.agent_id && member.agent_id.toLowerCase().startsWith(name));
+      if (lost.length !== 1) {
+        throw new ProtocolError("unknown_recipient", `${resolved.error} Wrap a literal @word in backticks.`);
       }
+      matched.add(lost[0].agent_id);
     }
-    return matched;
+    return mentions.some((name) => EVERYONE_SELECTORS.includes(name)) ? [] : [...matched];
   }
 
   const rawParts = selector.split(",");

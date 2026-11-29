@@ -112,11 +112,11 @@ const LEADING_MENTIONS = new RegExp(`^(?:!?@(?:${NAME})?[,;:]?(?:\\s+|$))+`, "u"
 const ADJACENT_MENTIONS = new RegExp(`(?:^|[^\\p{L}\\p{N}_@.!])!?@${NAME}!?@`, "u");
 export const EVERYONE_SELECTORS: readonly string[] = ["everyone", "all"];
 
-/** Extract lowercased @mention selectors from message text outside inline code spans. */
-export function extractMentionSelectors(text: string): string[] {
-  const withoutCode = text.replace(/`[^`]*`/g, (span) => " ".repeat(span.length));
+/** Read the initial address list without treating mentions in message prose as recipients. */
+export function extractLeadingMentionSelectors(text: string): string[] {
+  const leading = LEADING_MENTIONS.exec(text.trimStart())?.[0] ?? "";
   const selectors: string[] = [];
-  for (const match of withoutCode.matchAll(MENTION_PATTERN)) {
+  for (const match of leading.matchAll(MENTION_PATTERN)) {
     const selector = (match[3] ?? "").replace(/[.:-]+$/, "").toLowerCase();
     if (selector && !selectors.includes(selector)) selectors.push(selector);
   }
