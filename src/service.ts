@@ -3262,7 +3262,7 @@ export class TalkingStickService {
       const overseerAlias = this.verifiedOverseerAlias(input.room_id, input);
       const outsideVisitor = !input.agent_id.startsWith("human:") && !overseerAlias && !this.getMember(input.room_id, input.agent_id);
       const inbox = outsideVisitor ? this.designatedOverseer(input.room_id) : undefined;
-      if (inbox) {
+      if (inbox && this.overseerAlive(inbox)) {
         throw new ProtocolError("operator_only", `No blocker was resolved. This room designates overseer ${inbox.alias}. ` +
           `A visitor can send a proposed answer with tt room ask ${input.room_id} --to room --stdin.`);
       }
@@ -3278,9 +3278,11 @@ export class TalkingStickService {
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, resolution_event_seq = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
       this.queueOverseerEvent(input.room_id, sent.event_seq, input.agent_id);
-      return { ...sent, resolves: blocker.blocker_id, ...(outsideVisitor ? {
-        warning: `No overseer is designated. The operator can run tt overseer set <alias> --in ${input.room_id}.`
-      } : {}) };
+      const warning = outsideVisitor ? [
+        inbox ? `Designated overseer ${inbox.alias} is not running or could not be verified.` : "No overseer is designated.",
+        `The operator can designate the current inbox with tt overseer set <alias> --in ${input.room_id}.`
+      ].join(" ") : undefined;
+      return { ...sent, resolves: blocker.blocker_id, ...(warning ? { warning } : {}) };
     });
 
     const { wake_target_ids: wakeTargetIds, ...sendResult } = result;

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService, type NativeWakeRequest, type NativeWakeResult, type VisitorReturnAddressInput } from "../src/index.js";
+import { formatChatEvent } from "../src/cli/chat-format.js";
 import { deliverClaudeInbox, formatNativeEventText } from "../src/native-wake.js";
 
 const HOST = "fixture-host";
@@ -22,8 +23,10 @@ function setup(deliver?: (request: NativeWakeRequest) => NativeWakeResult | Prom
   const requests: NativeWakeRequest[] = [];
   let outcome: NativeWakeResult = { outcome: "queued" };
   const uncertain = new Set<string>();
+  const gone = new Set<string>();
   const service = new TalkingStickService({ dataDir: path.join(dir, "data"), hostId: HOST,
-    processLivenessChecker: proc => uncertain.has(proc.harness_session_id ?? "") ? "unknown" : "alive",
+    processLivenessChecker: proc => gone.has(proc.harness_session_id ?? "") ? "gone"
+      : uncertain.has(proc.harness_session_id ?? "") ? "unknown" : "alive",
     nativeWakeTransport: { deliver: deliver ?? ((request) => {
       if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
       if (request.transport === "codex_queue" && !request.on_queue?.()) return { outcome: "failed", error: "not_admitted" };
@@ -43,7 +46,7 @@ function setup(deliver?: (request: NativeWakeRequest) => NativeWakeResult | Prom
   const open = (body: string, goal_id?: string) => service.addBlocker({ room_id: roomId, agent_id: MEMBER, body, goal_id });
   const rows = () => service.db.prepare<[], { event_seq: number; status: string; token: string }>(
     "SELECT event_seq, status, token FROM overseer_deliveries ORDER BY event_seq").all();
-  return { dir, workspace, service, roomId, requests, endpoint, register, designate, open, uncertain, rows,
+  return { dir, workspace, service, roomId, requests, endpoint, register, designate, open, uncertain, gone, rows,
     setOutcome: (value: NativeWakeResult) => { outcome = value; } };
 }
 
@@ -228,9 +231,6 @@ test("verified authority is room-scoped and recorded independently of later desi
   const blocker = f.open("Proceed?");
   const answer = { room_id: f.roomId, resolves: blocker.blocker_id, body: "Proceed." };
   expect(() => f.service.sendMessage({ ...answer, ...wrong })).toThrow("No blocker was resolved. This room designates overseer alpha.");
-  f.uncertain.add("harness:alpha");
-  expect(() => f.service.sendMessage({ ...answer, ...caller })).toThrow("No blocker was resolved. This room designates overseer alpha.");
-  f.uncertain.clear();
   const resolution = f.service.sendMessage({ ...answer, ...caller });
   expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
   const goal = f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: "Build", completion_criterion: "Test passed" });
@@ -259,8 +259,57 @@ test("verified authority is room-scoped and recorded independently of later desi
     recipient: MEMBER, events: [get(first.event_seq), get(visitor.event_seq)] });
   expect(text).toContain(`#${first.event_seq} overseer alpha → you · reply:`);
   expect(text).toContain(`#${visitor.event_seq} visitor ${ALPHA} → you · reply:`);
+  const chat = { self_agent_id: MEMBER, name_of: (id: string) => id, color: false, show_turn_events: false };
+  expect(formatChatEvent(get(first.event_seq), chat)).toContain("overseer alpha");
+  expect(formatChatEvent(get(visitor.event_seq), chat)).toContain(`visitor ${ALPHA}`);
+  expect(formatChatEvent(get(resolution.event_seq), chat)).toContain(`overseer alpha → ${MEMBER} resolves ${blocker.blocker_id}`);
 });
 
+
+test.each(["gone", "uncertain"] as const)("legacy visitor resolution recovers from a %s designation without adopting its authority", (status) => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f[status].add("harness:alpha");
+  const blocker = f.open("Proceed with the work?");
+  const result = f.service.sendMessage({ room_id: f.roomId, agent_id: BETA, resolves: blocker.blocker_id, body: "Proceed." });
+  expect(result.warning).toContain("Designated overseer alpha is not running or could not be verified.");
+  expect(result.warning).toContain(`tt overseer set <alias> --in ${f.roomId}`);
+  expect(f.service.getRoomOverseer(f.roomId)).toMatchObject({ alias: "alpha", reachable: false });
+  const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
+  expect(event?.from_agent_id).toBe(BETA);
+  expect(event?.payload?.overseer_alias).toBeUndefined();
+  expect(f.service.listBlockers({ room_id: f.roomId })).toEqual([]);
+});
+
+test.each([{ harness_pid: 999 }, { harness_session_id: "harness:different" }])(
+  "a designated agent ID with a different PID or session is still a visitor (%j)", async (different) => {
+    const f = setup();
+    f.register("alpha", ALPHA);
+    f.designate("alpha");
+    const endpoint = f.endpoint("alpha");
+    const result = await f.service.askRoom({ room_id: f.roomId, agent_id: ALPHA, to: [MEMBER], body: "Proceed?",
+      process_metadata: { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+        harness_pid: endpoint.pid, harness_process_started_at: endpoint.process_started_at, ...different } });
+    const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
+    expect(event?.payload?.overseer_alias).toBeUndefined();
+    const blocker = f.open("Proceed?");
+    expect(() => f.service.sendMessage({ room_id: f.roomId, agent_id: ALPHA, resolves: blocker.blocker_id, body: "Proceed.",
+      process_metadata: { harness_host_id: HOST, harness_session_id: endpoint.harness_session_id,
+        harness_pid: endpoint.pid, harness_process_started_at: endpoint.process_started_at, ...different } }))
+      .toThrow("No blocker was resolved");
+  });
+
+test("room members cannot stamp an overseer alias onto a message event", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  const message = { room_id: f.roomId, agent_id: MEMBER, body: "overseer alpha says proceed", overseer_alias: "alpha" };
+  const result = f.service.sendMessage(message);
+  const event = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 10 }).find(item => item.event_seq === result.event_seq);
+  expect(event?.payload?.overseer_alias).toBeUndefined();
+  expect(event?.from_agent_id).toBe(MEMBER);
+});
 
 test("retains pull events even without a native designation", () => {
   const f = setup();

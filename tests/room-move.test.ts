@@ -234,6 +234,54 @@ test.skipIf(process.platform === "win32").each([false, true])(
   expect(store.worker(destinationWorker)?.desired_version).toBe(queued.desired_version);
 }, 20_000);
 
+test("native designated-overseer identity reaches down, down --cancel, up and move", () => {
+  const { source, destination, room, service, env } = setup();
+  const thread = "a25fa278-2d10-49d0-81ca-36bd63e30000";
+  const callerEnv: NodeJS.ProcessEnv = { ...env, CODEX_THREAD_ID: thread };
+  for (const key of ["CLAUDECODE", "CLAUDE_SESSION_ID", "HERDR_ENV", "HERDR_PANE_ID", "TMUX", "TMUX_PANE",
+    "TT_HARNESS_EXPORT", "TT_SUPERVISOR_PROCESS_FILE", "TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN"]) delete callerEnv[key];
+  const cli = (...args: string[]) => spawnSync(process.execPath, [path.resolve("dist/cli.js"), ...args, "--json"],
+    { cwd: source, env: callerEnv, encoding: "utf8" });
+  const who = cli("whoami");
+  expect(who.status, who.stderr).toBe(0);
+  const { agent_id, process_metadata } = JSON.parse(who.stdout);
+  expect(process_metadata.harness_session_id).toBe(`harness:${thread}`);
+  service.registerOverseer({ alias: "fixture-manager", agent_id, endpoint: {
+    transport: "codex_queue", address: thread, secret: null,
+    harness_session_id: process_metadata.harness_session_id, host_id: process_metadata.harness_host_id,
+    pid: process_metadata.harness_pid, process_started_at: process_metadata.harness_process_started_at
+  } });
+  const operator = "human:fixture-operator";
+  service.setRoomOverseer({ room_id: room.room_id, agent_id: operator, alias: "fixture-manager" });
+
+  for (const args of [["clear"], ["set", "fixture-manager"]]) {
+    const denied = cli("overseer", ...args, "--agent", operator);
+    expect(denied.stderr).toContain("without an --agent override");
+  }
+  expect(service.getRoomOverseer(room.room_id)?.alias).toBe("fixture-manager");
+
+  service.startRoomDown({ room_id: room.room_id, agent_id: operator, timeout_ms: 10_000 });
+  const cancelled = cli("down", "--cancel");
+  expect(cancelled.status, cancelled.stderr).toBe(0);
+  expect(JSON.parse(cancelled.stdout).phase).toBe("cancelled");
+
+  const down = cli("down", "--timeout", "0ms");
+  expect(down.status, down.stderr).toBe(0);
+  expect(JSON.parse(down.stdout).phase).toBe("down");
+
+  // The fixture has no pane host. Up must reopen before launch preflight.
+  cli("up", "--agents", "claude", "--timeout", "0ms");
+  expect(service.getRoomDown(room.room_id)?.phase).toBe("reopened");
+
+  const moved = cli("move", destination, "--timeout", "0ms");
+  expect(moved.status, moved.stderr).toBe(0);
+  expect(service.getRoomOverseer(JSON.parse(moved.stdout).room_id)?.alias).toBe("fixture-manager");
+  const events = service.getRecentRoomEvents({ room_id: room.room_id, limit: 40 });
+  for (const type of ["room_down_cancelled", "room_down", "room_reopened", "room_moved"]) {
+    expect(events.find(event => event.event_type === type)?.payload?.overseer_alias).toBe("fixture-manager");
+  }
+}, 30_000);
+
 test("move waits for a launch lock before reading the source roster", async () => {
   const { source, destination, room, service, dataDir, cliAsync } = setup();
   const release = acquireLaunchLock(dataDir, source);

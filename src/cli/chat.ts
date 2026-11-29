@@ -1965,7 +1965,7 @@ export async function runChatSession(
           print("Room is already open.");
           return;
         }
-        runtime.commands.activateRoom(roomId, selfId);
+        runtime.commands.activateRoom(roomId, selfId, identity.process_metadata);
         refreshMembers();
         redraw();
         return;
