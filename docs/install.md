@@ -69,7 +69,7 @@ exists, `tt` downloads and installs it, then asks you to rerun the command. Agen
 JSON output, redirected terminals, and source checkouts never auto-update. The automatic download
 and install get up to two minutes.
 
-Run `rooms update` to update an installed copy now. `rooms self-update` is an alias.
+Run `rooms update` to update an installed copy now.
 
 The bottom chat status bar shows a newer available version with `tt update`, or
 “installed · restart chat” when an update is already on disk. Windows and hand-extracted copies

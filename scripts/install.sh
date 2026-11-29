@@ -107,7 +107,7 @@ link_tmp="$bin_dir/.tt-install-$$"
 ln -s "$release_dir/tt" "$link_tmp"
 mv -f "$link_tmp" "$bin_dir/tt"
 link_tmp=
-# tt self-update reruns this installer with the same directories.
+# rooms update reruns this installer with the same directories.
 printf 'bin_dir=%s\n' "$bin_dir" > "$install_dir/install-receipt.tmp"
 mv -f "$install_dir/install-receipt.tmp" "$install_dir/install-receipt"
 printf 'Installed talking-stick %s to %s/tt\n' "$release_name" "$bin_dir"

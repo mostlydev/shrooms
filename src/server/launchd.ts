@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "../atomic-write.js";
+import { assertNotForbiddenTestHome } from "../test-home-guard.js";
 
 // The server as a macOS user agent. It is installed by tt server
 // install, or by tt up --headless when no server runs for that data
@@ -118,7 +119,7 @@ export function serverProgram(input: { standalone: boolean; execPath: string; cl
 }
 
 export function launchAgentPath(homeDir = os.homedir(), label = LAUNCHD_LABEL): string {
-  return path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`);
+  return assertNotForbiddenTestHome(path.join(homeDir, "Library", "LaunchAgents", `${label}.plist`), "LaunchAgents");
 }
 
 export function launchdDomain(): string {

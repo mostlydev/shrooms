@@ -674,7 +674,7 @@ The daemon starts a turn only for an idle worker. It steers only a Codex turn it
 umask. `tt up --headless` installs the same agent when no server is running (see
 [Start a headless room](#start-a-headless-room)). Crash output that escapes the daemon goes to `logs/launchd.log`. The daemon rotates this
 log on startup once it reaches 5 MB. The agent runs `node <package>/dist/cli.js server run` under Node, or an installed
-release's `<install-dir>/current/tt server run`, which follows self-update.
+release's `<install-dir>/current/tt server run`, which follows `rooms update`.
 
 `add <worker> --harness … --cwd …`:
 - New workers auto-approve tools; `--restricted` keeps the harness's own rules. Codex also takes

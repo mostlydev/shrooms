@@ -4,6 +4,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
 import { openSqlite } from "../sqlite.js";
+import { assertNotForbiddenTestHome } from "../test-home-guard.js";
 
 // The server's own state lives outside the tt data directory, which
 // workers must be able to write for their room calls. One resolver decides
@@ -64,12 +65,12 @@ export function serverStateBase(env: NodeJS.ProcessEnv = process.env, platform: 
   const explicit = env.TT_SERVER_STATE_DIR;
   if (explicit !== undefined) {
     if (!path.isAbsolute(explicit)) throw new ServerStateError("TT_SERVER_STATE_DIR must be an absolute directory.");
-    return path.resolve(explicit);
+    return assertNotForbiddenTestHome(path.resolve(explicit), "server state");
   }
   const home = env.HOME && path.isAbsolute(env.HOME) ? env.HOME : os.homedir();
-  if (platform === "darwin") return path.join(home, "Library", "Application Support", "talking-stick", "server");
+  if (platform === "darwin") return assertNotForbiddenTestHome(path.join(home, "Library", "Application Support", "talking-stick", "server"), "server state");
   const xdg = env.XDG_STATE_HOME && path.isAbsolute(env.XDG_STATE_HOME) ? env.XDG_STATE_HOME : path.join(home, ".local", "state");
-  return path.join(xdg, "talking-stick", "server");
+  return assertNotForbiddenTestHome(path.join(xdg, "talking-stick", "server"), "server state");
 }
 
 export function serverRootFor(dataDir: string, env: NodeJS.ProcessEnv = process.env): ServerRoot {

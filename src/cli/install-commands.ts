@@ -337,6 +337,9 @@ export async function runSelfUpdateCommand(
   parsed: ParsedCommand,
   cliEntryUrl: string
 ): Promise<void> {
+  if (parsed.name === "self-update") {
+    process.stderr.write("self-update is deprecated; use `rooms update`.\n");
+  }
   const dryRun = hasOption(parsed, "print");
   const managerOverride = getStringOption(parsed, "manager");
 

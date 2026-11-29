@@ -57,7 +57,7 @@ tt status [path] [--verbose|--all]                        # alias for health
 tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
-tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # supervised headless workers
+tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
 tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
 tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
@@ -91,7 +91,7 @@ tt msg send room --resolves <id> <answer>                  # close an item from 
 tt room send <room> --resolves <id> <answer> [--stdin]     # close an item without joining
 tt install <harness...|herdr> | --all [--print] [--copy] [--link] [--replace] [--no-guard]
 tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
-tt update [--print] [--manager npm|pnpm|yarn|bun]         # self-update is an alias
+tt update [--print] [--manager npm|pnpm|yarn|bun]
 tt server status | approvals [show <approval-id>] | logs [--lines N]
 tt server gc --dry-run
 tt server add <worker> --harness claude|codex|grok --cwd PATH [options]
@@ -169,7 +169,6 @@ It keeps the `--install-dir` and `--bin-dir` recorded in `<install-dir>/install-
 binary, then detects how `tt` was installed (npm / pnpm / yarn / bun, including
 npm-via-Homebrew/mise/asdf/nvm) and runs the right global-update command. Pass `--print`
 to see the inferred command without running it, or `--manager` to override detection.
-The command `self-update` remains an alias.
 Running it from a development checkout refuses and tells you to
 `git pull && npm install && npm run build` instead.
 

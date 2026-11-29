@@ -175,7 +175,7 @@ Once installed, these are the commands you use day to day (`rooms` and `tt` are 
 ```sh
 rooms up                                                        # open agents and chat in Herdr or tmux panes
 rooms up --agents claude,codex --save                           # save your default roster and open panes (add --room for this room only)
-rooms up --headless --path ~/dev/ai/shrooms --agents claude,codex # start supervised headless workers (add --print to preview)
+rooms up --headless --path ~/dev/ai/shrooms --agents claude,codex # start headless workers on the rooms server (add --print to preview)
 rooms invite grok --in shrooms                                  # add one harness to an open room (--headless or --pane)
 rooms down shrooms                                              # ask members to park, wait for reports, and stop verified targets (--print previews)
 rooms move ~/dev/ai/shrooms-new                                 # move the current room to another checkout with shared Git history (--print previews)
@@ -297,6 +297,7 @@ A keeper session tends rooms from outside without joining; see
 ## Guides
 
 - [Install, update, or uninstall](docs/install.md). Run `rooms update` to update an installed copy.
+  Existing users upgrading to `0.44.0`: `overseer` is now `keeper` (`rooms-keeper`), `supervisor` is now `server`, and `rooms update` replaces `self-update`. Running `rooms update` migrates your rooms database, server state, launchd service, and skill links automatically—no manual steps needed.
 - [Operator chat, room commands, and troubleshooting](docs/reference.md)
 - [Customize collaboration instructions and roles](docs/reference.md#editable-collaboration-instructions)
 - [Headless rooms and the server (preview)](docs/server.md)

@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 
 export default function setup() {
+  const realHome = process.env.HOME && path.isAbsolute(process.env.HOME) ? path.resolve(process.env.HOME) : os.homedir();
+  const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-home-"));
+  process.env.TT_TEST_FORBID_HOME = realHome;
+  process.env.HOME = testHome;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-data-"));
   process.env.TALKING_STICK_DATA_DIR = tempDir;
   // Server state never lands in the real user state directory during
@@ -26,6 +30,7 @@ export default function setup() {
   }
 
   return () => {
+    fs.rmSync(testHome, { recursive: true, force: true });
     fs.rmSync(tempDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
   };

@@ -2263,7 +2263,7 @@ describe("tt notes", () => {
   test.each(["update", "self-update"])("tt %s uses the same updater", async (command) => {
     const help = await captureStdout([command, "--help"]);
     expect(help).toContain("Usage: tt update");
-    expect(help).toContain("Aliases: self-update");
+    expect(help).not.toContain("self-update");
 
     const out = await captureStdout([command, "--print", "--manager", "pnpm"]);
     expect(out.trim()).toBe("pnpm install -g talking-stick@latest");

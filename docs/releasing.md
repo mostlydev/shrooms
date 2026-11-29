@@ -13,7 +13,7 @@
    on x64 and arm64, plus Windows x64) and publishes the archives and `checksums.txt` to GitHub.
 5. Check the tag target, assets, and checksums. Install the matching platform archive in
    temporary locations and run `tt --version`. For a standalone update check, install the
-   previous release there, run `tt self-update`, and verify the active version and skill links.
+   previous release there, run `rooms update`, and verify the active version and skill links.
 
 GitHub is the distribution channel for standalone releases. The npm package stopped updating
 after 0.23.0.

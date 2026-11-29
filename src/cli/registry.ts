@@ -58,6 +58,7 @@ export interface CommandContext {
 export interface CommandEntry {
   name: string;
   aliases?: string[];
+  deprecatedAliases?: string[];
   needsRuntime: boolean;
   startupMaintenance: boolean;
   internal: boolean;
@@ -195,7 +196,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
   },
   {
     name: "update",
-    aliases: ["self-update"],
+    deprecatedAliases: ["self-update"],
     needsRuntime: false,
     startupMaintenance: false,
     internal: false,
@@ -498,7 +499,10 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
 
 export function getCommand(name: string): CommandEntry | undefined {
   return COMMAND_REGISTRY.find(
-    (command) => command.name === name || command.aliases?.includes(name)
+    (command) =>
+      command.name === name ||
+      command.aliases?.includes(name) ||
+      command.deprecatedAliases?.includes(name)
   );
 }
 

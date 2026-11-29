@@ -25,6 +25,7 @@ import {
   type InstallOptions,
   type InstallTargetState
 } from "./install.js";
+import { assertNotForbiddenTestHome } from "./test-home-guard.js";
 
 export const DEFAULT_SKILL_NAME = "rooms";
 // Installed alongside the default skill wherever it goes.
@@ -84,7 +85,7 @@ export function resolveSharedAgentsSkillsDir(
   options: SkillInstallOptions = {}
 ): string {
   const homeDir = options.homeDir ?? process.env.HOME ?? "";
-  return path.join(homeDir, ".agents", "skills");
+  return assertNotForbiddenTestHome(path.join(homeDir, ".agents", "skills"), "skills");
 }
 
 /**
@@ -118,10 +119,10 @@ export function resolvePrimarySkillTargetPath(
   options: SkillInstallOptions = {}
 ): string {
   const model = skillLoadingModel(harness);
-  if (model === "shared" || model === "shared+proprietary") {
-    return resolveSharedSkillTargetPath(options);
-  }
-  return resolveSkillTargetPath(harness, options);
+  const target = model === "shared" || model === "shared+proprietary"
+    ? resolveSharedSkillTargetPath(options)
+    : resolveSkillTargetPath(harness, options);
+  return assertNotForbiddenTestHome(target, "skills");
 }
 
 export function resolveLegacyOpencodeSkillTargetPath(

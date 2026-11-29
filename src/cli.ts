@@ -28,6 +28,16 @@ export {
   shouldAutoSyncInstalledSkills
 } from "./cli/startup-maintenance.js";
 
+const RENAMED_COMMANDS: Readonly<Record<string, string>> = {
+  overseer: "keeper",
+  supervisor: "server"
+};
+
+function renamedCommandError(name: string): Error {
+  const replacement = RENAMED_COMMANDS[name];
+  return new Error(`\`${name}\` was renamed to \`${replacement}\`. Use \`${invokedCommandName()} ${replacement}\` instead.`);
+}
+
 export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   const parsed = parseCommand(argv);
 
@@ -37,8 +47,15 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  if (parsed.name && parsed.name in RENAMED_COMMANDS) {
+    throw renamedCommandError(parsed.name);
+  }
+
   if (!parsed.name || parsed.name === "help" || hasOption(parsed, "help")) {
     const targetName = parsed.name === "help" ? parsed.positionals[0] : parsed.name;
+    if (targetName && targetName in RENAMED_COMMANDS) {
+      throw renamedCommandError(targetName);
+    }
     const command = targetName ? getCommand(targetName) : undefined;
     if (command) {
       printCommandHelp(command);
