@@ -2,10 +2,10 @@ import type { RoomState } from "./types.js";
 
 export type ProtocolErrorCode =
   | "room_not_found"
-  | "overseer_alias_in_use"
-  | "overseer_approval_stale"
-  | "overseer_registered"
-  | "overseer_not_found"
+  | "keeper_alias_in_use"
+  | "keeper_approval_stale"
+  | "keeper_registered"
+  | "keeper_not_found"
   | "goal_not_found"
   | "goal_closed"
   | "blocker_not_found"

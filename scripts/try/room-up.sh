@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rehearse reopening without starting a real harness or supervisor.
+# Rehearse reopening without starting a real harness or server.
 set -euo pipefail
 
 : "${TRY_WORK:?Run this scenario with scripts/try-pr.}"
@@ -12,9 +12,11 @@ esac
 if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
    [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
    [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
-   [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; then
+   { [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ] &&
+     [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; }; then
   echo "The reopen scenario needs the isolated paths from scripts/try-pr." >&2; exit 1
 fi
+source "$TRY_CLONE/scripts/try-server-scratch.sh"
 
 tt join --agent human:fixture --json >/dev/null
 

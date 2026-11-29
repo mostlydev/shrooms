@@ -11,12 +11,12 @@ import { openPaneSession } from "../pane-backend.js";
 import { ROOM_DECLARATION_FILE, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import type { RoomDownProgress } from "../room-down.js";
 import type { RoomMove, RoomMovePlan } from "../room-move.js";
-import { supervisorPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../supervisor/run.js";
-import { STOP_GRACE_MS } from "../supervisor/daemon.js";
-import { inspectSupervisorState } from "../supervisor/root.js";
-import { readSupervisorSnapshot } from "../supervisor/snapshot.js";
-import { SupervisorStore, type WorkerRow } from "../supervisor/state.js";
-import type { WorkerSpec } from "../supervisor/adapter.js";
+import { serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
+import { STOP_GRACE_MS } from "../server/daemon.js";
+import { inspectServerState } from "../server/root.js";
+import { readServerSnapshot } from "../server/snapshot.js";
+import { ServerStore, type WorkerRow } from "../server/state.js";
+import type { WorkerSpec } from "../server/adapter.js";
 import { openSqlite } from "../sqlite.js";
 import { HUMAN_CHAT_SESSION_KIND, type PathRoom } from "../types.js";
 import { LAUNCH_AGENTS, type WorkspaceLaunchPlan } from "../workspace-launch.js";
@@ -104,12 +104,12 @@ function workerSpecHash(spec: string): string {
 }
 
 function readHeadlessRecords(dataDir: string): Map<string, WorkerRecord> {
-  const state = inspectSupervisorState(dataDir);
+  const state = inspectServerState(dataDir);
   if (state.kind === "legacy" || state.kind === "migrating") {
-    throw new Error("Move the existing supervisor state with tt supervisor migrate before moving the room.");
+    throw new Error("Move the existing server state with tt server migrate before moving the room.");
   }
   if (state.kind !== "ready") return new Map();
-  const db = openSqlite(supervisorPaths(state.root.dir).database, { readonly: true, timeout: 1000 });
+  const db = openSqlite(serverPaths(state.root.dir).database, { readonly: true, timeout: 1000 });
   try {
     return new Map(db.prepare<[], WorkerRecord>("SELECT worker_id, spec_json, created_at FROM workers")
       .all().map(row => [row.worker_id, row]));
@@ -117,8 +117,8 @@ function readHeadlessRecords(dataDir: string): Map<string, WorkerRecord> {
 }
 
 function makePlan(runtime: Runtime, source: PathRoom, destination: string, dataDir: string): RoomMovePlan {
-  const snapshot = readSupervisorSnapshot(dataDir);
-  if (snapshot.kind !== "none" && snapshot.kind !== "ready") throw new Error("Cannot read the supervisor roster.");
+  const snapshot = readServerSnapshot(dataDir);
+  if (snapshot.kind !== "none" && snapshot.kind !== "ready") throw new Error("Cannot read the server roster.");
   const recorded = readLaunchRecord(dataDir, source.canonical_path);
   const state = runtime.commands.getRoomState({ room_id: source.room_id, read_only: true });
   const relevant = state.members.filter(m => m.session_kind !== HUMAN_CHAT_SESSION_KIND &&
@@ -152,7 +152,7 @@ function makePlan(runtime: Runtime, source: PathRoom, destination: string, dataD
     if (realDirectory(original.cwd) !== source.canonical_path || original.harness !== worker.harness) {
       throw new Error(`Source worker ${worker.worker_id} changed while planning the move.`);
     }
-    const { resume_session_id: _session, supervisor_env: _transport, state_dir: _state, ...settings } = original;
+    const { resume_session_id: _session, server_env: _transport, state_dir: _state, ...settings } = original;
     const spec: WorkerSpec = { ...settings, worker_id: `${headlessPrefix(path.basename(destination))}-${worker.harness === "antigravity" ? "agy" : worker.harness}`,
       cwd: destination, env: settings.env.filter(ref => ref.name !== "TT_ROOM") };
     if (panes.includes(spec.harness)) throw new Error(`Both pane and headless launch records exist for ${spec.harness}.`);
@@ -170,9 +170,9 @@ function checkLaunch(plan: RoomMovePlan, destination: string, dataDir: string, m
     throw new Error("This room uses panes. Run rooms move from a Herdr or tmux pane.");
   }
   if (!plan.workers.length) return;
-  const snapshot = readSupervisorSnapshot(dataDir);
+  const snapshot = readServerSnapshot(dataDir);
   if (snapshot.kind !== "ready" || snapshot.daemon !== "running") {
-    throw new Error("The source uses headless workers. Start the supervisor before moving the room.");
+    throw new Error("The source uses headless workers. Start the server before moving the room.");
   }
   const records = readHeadlessRecords(dataDir);
   for (const target of plan.workers) {
@@ -200,7 +200,7 @@ async function verifySourceStopped(source: PathRoom, result: RoomDownProgress, p
   const deadline = Date.now() + TICK_INTERVAL_MS + STOP_GRACE_MS + 5000;
   let announced = false;
   for (;;) {
-    let waitingForSupervisor = false;
+    let waitingForServer = false;
     const unresolved = result.members.flatMap(member => {
       if (member.stop_status === "stopped" || member.agent_id.startsWith("human:")) return [];
       const proof = member.identity;
@@ -209,11 +209,11 @@ async function verifySourceStopped(source: PathRoom, result: RoomDownProgress, p
       const pid = harness ? proof?.harness_pid : proof?.pid;
       const started = harness ? proof?.harness_process_started_at : proof?.process_started_at;
       if (host === os.hostname() && pid && started && liveness(pid, started) === "gone") return [];
-      // An unjoined target can be checked from the current supervisor census below.
-      return member.park_status === "not_joined" && member.agent_id.startsWith("supervisor:")
-        && member.agent_id !== "supervisor:census-unavailable" ? [] : [member.agent_id];
+      // An unjoined target can be checked from the current server census below.
+      return member.park_status === "not_joined" && member.agent_id.startsWith("server:")
+        && member.agent_id !== "server:census-unavailable" ? [] : [member.agent_id];
     });
-    const snapshot = readSupervisorSnapshot(dataDir);
+    const snapshot = readServerSnapshot(dataDir);
     if (snapshot.kind === "ready") {
       for (const worker of snapshot.workers) {
         const generation = worker.generation;
@@ -223,14 +223,14 @@ async function verifySourceStopped(source: PathRoom, result: RoomDownProgress, p
             (generation?.pid && worker.generation_process_started_at &&
               liveness(generation.pid, worker.generation_process_started_at) !== "gone"))) {
           unresolved.push(worker.worker_id);
-          if (worker.desired === "stopped") waitingForSupervisor = true;
+          if (worker.desired === "stopped") waitingForServer = true;
         }
       }
     } else if (snapshot.kind !== "none" || plan.workers.length) {
-      unresolved.push("supervisor census");
+      unresolved.push("server census");
     }
     if (!unresolved.length) return;
-    if (!waitingForSupervisor || Date.now() >= deadline) {
+    if (!waitingForServer || Date.now() >= deadline) {
       throw new Error(`The source is down, but these stops are still unverified: ${[...new Set(unresolved)].join(", ")}. Confirm those processes exited, then run the same move again.`);
     }
     if (!announced) { onWait(); announced = true; }
@@ -240,11 +240,11 @@ async function verifySourceStopped(source: PathRoom, result: RoomDownProgress, p
 
 function queueHeadless(move: RoomMove, dataDir: string, actor: string): void {
   if (!move.plan.workers.length) return;
-  const state = inspectSupervisorState(dataDir);
-  if (state.kind !== "ready") throw new Error("The supervisor roster is unavailable.");
+  const state = inspectServerState(dataDir);
+  if (state.kind !== "ready") throw new Error("The server roster is unavailable.");
   const unlock = acquireLaunchLock(dataDir, move.destination_path);
   try {
-    const store = new SupervisorStore(supervisorPaths(state.root.dir).database);
+    const store = new ServerStore(serverPaths(state.root.dir).database);
     try {
       store.transaction(() => {
         checkLaunch(move.plan, move.destination_path, dataDir, true);
@@ -315,8 +315,8 @@ async function waitForHeadless(runtime: Runtime, move: RoomMove, dataDir: string
   const deadline = Date.now() + timeout;
   const liveness = systemProcessLiveness();
   for (;;) {
-    const state = readSupervisorSnapshot(dataDir);
-    if (state.kind !== "ready") throw new Error("The destination starts are queued, but the supervisor is unavailable.");
+    const state = readServerSnapshot(dataDir);
+    if (state.kind !== "ready") throw new Error("The destination starts are queued, but the server is unavailable.");
     const targets = runtime.commands.getRoomState({ room_id: move.destination_room_id!, read_only: true }).members
       .map(member => runtime.commands.kickTarget(move.destination_room_id!, member.agent_id));
     const pending = move.plan.workers.filter(({ spec }) => {
@@ -375,11 +375,11 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
     const roster = { panes: plan.panes, headless: plan.workers.map(item => ({ harness: item.spec.harness, worker: item.spec.worker_id })) };
     const warningsText = () => warnings.map(warning => `Warning · ${sanitizeChatText(warning)}`);
     if (preview) {
-      const overseer = runtime.commands.getRoomOverseer(source.room_id);
-      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings, overseer }, () => [
+      const keeper = runtime.commands.getRoomKeeper(source.room_id);
+      printResult(parsed, { status: "preview", source: source.canonical_path, destination, roster, warnings, keeper }, () => [
         `Move preview · ${sanitizeChatText(source.canonical_path)} → ${sanitizeChatText(destination)}`,
         `Panes · ${roster.panes.join(", ") || "none"}`, `Headless · ${roster.headless.map(worker => worker.worker).join(", ") || "none"}`,
-        ...(overseer ? [`Carries overseer ${overseer.alias} (${sanitizeChatText(overseer.agent_id)})`] : []),
+        ...(keeper ? [`Carries keeper ${keeper.alias} (${sanitizeChatText(keeper.agent_id)})`] : []),
         ...warningsText()
       ].join("\n"));
       return;
@@ -399,7 +399,7 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
         }, caller.process_metadata);
         if (down.phase !== "down") throw new Error("The source shutdown was cancelled.");
         await verifySourceStopped(source, down, plan, dataDir, () => {
-          if (!hasOption(parsed, "json")) process.stderr.write("Waiting for the source supervisor workers to exit.\n");
+          if (!hasOption(parsed, "json")) process.stderr.write("Waiting for the source server workers to exit.\n");
         });
         const snapshot = runtime.commands.moveSnapshot(source.room_id, actor, caller.process_metadata);
         checkDeclaration(source.canonical_path, destination, true);

@@ -3,14 +3,25 @@ import os from "node:os";
 import path from "node:path";
 
 export default function setup() {
+  const realHome = process.env.HOME && path.isAbsolute(process.env.HOME) ? path.resolve(process.env.HOME) : os.homedir();
+  const realXdg = [process.env.XDG_DATA_HOME, process.env.XDG_CONFIG_HOME, process.env.XDG_STATE_HOME]
+    .map((value) => value?.trim())
+    .filter((value): value is string => Boolean(value && path.isAbsolute(value)))
+    .map((value) => path.resolve(value));
+  const testHome = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-home-"));
+  process.env.TT_TEST_FORBID_HOME = realHome;
+  if (realXdg.length > 0) process.env.TT_TEST_FORBID_XDG = [...new Set(realXdg)].join(path.delimiter);
+  process.env.HOME = testHome;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "talking-stick-test-data-"));
   process.env.TALKING_STICK_DATA_DIR = tempDir;
-  // Supervisor state never lands in the real user state directory during
+  // Server state never lands in the real user state directory during
   // tests, and stays short enough for its UNIX socket paths.
   const stateDir = fs.mkdtempSync(path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "tt-svs-"));
-  process.env.TT_SUPERVISOR_STATE_DIR = stateDir;
+  process.env.TT_SERVER_STATE_DIR = stateDir;
   process.env.TT_NO_AUTO_UPDATE = "1";
-  process.env.TT_DISABLE_OVERSEER_PROMPTS = "1";
+  process.env.TT_DISABLE_KEEPER_PROMPTS = "1";
+  process.env.TALKING_STICK_DISABLE_SKILL_SYNC = "1";
+  process.env.TT_DISABLE_SERVER_UPGRADE = "1";
   // A test shell inside Antigravity should not supply a live conversation ID.
   for (const name of ["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID"]) {
     delete process.env[name];
@@ -24,6 +35,7 @@ export default function setup() {
   }
 
   return () => {
+    fs.rmSync(testHome, { recursive: true, force: true });
     fs.rmSync(tempDir, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
   };

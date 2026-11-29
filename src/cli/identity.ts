@@ -7,7 +7,7 @@ import { resolveDatabasePath } from "../db.js";
 import { resolveDataDir } from "../config.js";
 import { openSqlite } from "../sqlite.js";
 import { ProtocolError } from "../errors.js";
-import { readSupervisedSession } from "../supervisor-process-evidence.js";
+import { readSupervisedSession } from "../server-process-evidence.js";
 import {
   getStringOption,
   hasOption,
@@ -98,10 +98,10 @@ export function resolveCliIdentity(
 }
 
 /**
- * A supervised worker process can run conversations its supervisor did not
+ * A supervised worker process can run conversations its server did not
  * start, such as Codex's memory consolidation thread. They inherit the
  * worker's environment, so without this they would join as a second member,
- * take the stick and share the worker's wake endpoint. Once the supervisor
+ * take the stick and share the worker's wake endpoint. Once the server
  * has bound the worker's own conversation, every other one is refused.
  */
 function assertSupervisedConversation(identity: DerivedIdentity, env: NodeJS.ProcessEnv): void {
@@ -111,8 +111,8 @@ function assertSupervisedConversation(identity: DerivedIdentity, env: NodeJS.Pro
   const session = identity.process_metadata.harness_session_id;
   if (bound.session !== null && session === `harness:${bound.session}`) return;
   throw new ProtocolError("not_worker_session", bound.session === null
-    ? `This ${harness} worker's own conversation is not set up yet, so no conversation in its process can use rooms. Try again once the supervisor has started it.`
-    : `This ${harness} conversation is not the one the supervisor runs for this worker; it may be an internal memory, summary or sub-agent thread. ` +
+    ? `This ${harness} worker's own conversation is not set up yet, so no conversation in its process can use rooms. Try again once the server has started it.`
+    : `This ${harness} conversation is not the one the server runs for this worker; it may be an internal memory, summary or sub-agent thread. ` +
       "Only the worker's own conversation is a room member. This one cannot join, wait, take the stick or send room messages, " +
       "and it needs no stick to edit its own files.", { reason: session ?? "no session" });
 }

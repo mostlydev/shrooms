@@ -167,7 +167,7 @@ export type EventType =
   | "goal_closed"
   | "session_superseded"
   | "reservation_expired"
-  | "overseer_changed"
+  | "keeper_changed"
   | "liaison_set"
   | "message_sent";
 
@@ -186,7 +186,7 @@ export interface MessagePayload {
   request_id?: string;
   in_reply_to?: string;
   resolves?: string;
-  overseer_alias?: string;
+  keeper_alias?: string;
 }
 
 export type InviteMode = "headless" | "pane";
@@ -319,7 +319,7 @@ export interface JoinPathResult {
   room_state: PathRoom;
   handoff_template: Handoff;
   room_handoff?: RoomHandoffPointer;
-  overseer?: OverseerInboxSummary | null;
+  keeper?: KeeperInboxSummary | null;
   recovered?: JoinRecovery;
   /** Issued once per session; keep it private to recover after a loss. */
   recovery_credential?: string;
@@ -601,7 +601,7 @@ export interface GetRoomStateInput {
 
 export interface GetRoomStateResult {
   room: PathRoom;
-  overseer?: OverseerInboxSummary | null;
+  keeper?: KeeperInboxSummary | null;
   members: RoomMember[];
   lost_members?: LostMember[];
   cursor_event_seq: number;
@@ -699,32 +699,32 @@ export type RoomBlockerEvent =
   | { blocker_id: string; goal_id: string | null; status: "open"; body: string }
   | { blocker_id: string; goal_id: string | null; status: "withdrawn"; reason: string };
 
-export interface OverseerInboxSummary {
+export interface KeeperInboxSummary {
   alias: string;
   agent_id: AgentId;
   transport: VisitorReturnTransportName;
   reachable: boolean;
 }
 
-export interface OverseerApprovalRequest {
-  caller: Pick<OverseerInboxSummary, "alias" | "agent_id" | "transport"> & { pid: number };
-  previous?: Pick<OverseerInboxSummary, "agent_id" | "reachable">;
+export interface KeeperApprovalRequest {
+  caller: Pick<KeeperInboxSummary, "alias" | "agent_id" | "transport"> & { pid: number };
+  previous?: Pick<KeeperInboxSummary, "agent_id" | "reachable">;
   rooms: Array<{ room_id: string; canonical_path: string }>;
 }
 
-export interface PendingOverseerApproval {
-  request: OverseerApprovalRequest;
-  commit(): OverseerInboxSummary;
+export interface PendingKeeperApproval {
+  request: KeeperApprovalRequest;
+  commit(): KeeperInboxSummary;
   rememberDecline?(): void;
   registerForManualApproval?(): void;
 }
 
-export interface OverseerApprovalResult {
-  overseer_approval: "approved" | "declined" | "needs_operator" | "pending" | "preserved" | "changed";
-  overseer_message: string;
+export interface KeeperApprovalResult {
+  keeper_approval: "approved" | "declined" | "needs_operator" | "pending" | "preserved" | "changed";
+  keeper_message: string;
 }
 
-export interface RoomOverseerSummary extends OverseerInboxSummary {
+export interface RoomKeeperSummary extends KeeperInboxSummary {
   room_id: string;
   pending: number;
   unconfirmed: number;

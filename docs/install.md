@@ -69,7 +69,7 @@ exists, `tt` downloads and installs it, then asks you to rerun the command. Agen
 JSON output, redirected terminals, and source checkouts never auto-update. The automatic download
 and install get up to two minutes.
 
-Run `rooms update` to update an installed copy now. `rooms self-update` is an alias.
+Run `rooms update` to update an installed copy now.
 
 The bottom chat status bar shows a newer available version with `tt update`, or
 “installed · restart chat” when an update is already on disk. Windows and hand-extracted copies
@@ -112,7 +112,7 @@ removed by `tt uninstall`.
   Restart Antigravity after installing the hooks. Separate conversations opened in
   the same terminal have separate room memberships. Run `tt leave` in a conversation
   before switching away if it should stop receiving room work.
-- OpenCode uses `@rooms` and `@rooms-oversee` in prompts. Run `rooms install opencode`
+- OpenCode uses `@rooms` and `@rooms-keeper` in prompts. Run `rooms install opencode`
   to install the native hooks alongside both skills. Open a session in the target workspace
   to load the plugin. Hooks deliver room messages as user content for the active model turn.
   The room transcript keeps the messages after the turn. If standby

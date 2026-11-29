@@ -24,4 +24,4 @@ Use the last handoff as the initial room-door status, alongside the open count. 
 
 Ship a complete local loop together: raise, list, resolve by message, withdraw, and navigate the same items in `tt chat`. Test duplicate and concurrent resolutions, stale IDs, the cap, outside-room resolution after the last member leaves, and blocker visibility in the chat header and navigation. Exercise the loop from a headless room once implemented.
 
-The published v0.36.0 macOS arm64 binary already passed a disposable headless smoke test. Supervised Claude and Codex joined the same room, answered separate requests from outside it, and stopped cleanly. This exercised `tt supervisor add` and visitor messaging. The [one-command headless launcher](2026-11-13-headless-rooms.md) remains planned.
+The published v0.36.0 macOS arm64 binary already passed a disposable headless smoke test. Supervised Claude and Codex joined the same room, answered separate requests from outside it, and stopped cleanly. This exercised `tt server add` and visitor messaging. The [one-command headless launcher](2026-11-13-headless-rooms.md) remains planned.

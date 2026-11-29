@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { assertNotForbiddenTestHome } from "./test-home-guard.js";
 import type { Policy } from "./types.js";
 
 export const defaultPolicy: Policy = {
@@ -30,21 +31,21 @@ export function resolveDataDir(options: ResolveDataDirOptions = {}): string {
   const pathModule = platform === "win32" ? path.win32 : path.posix;
 
   if (env.TALKING_STICK_DATA_DIR && env.TALKING_STICK_DATA_DIR.trim()) {
-    return path.resolve(env.TALKING_STICK_DATA_DIR);
+    return assertNotForbiddenTestHome(path.resolve(env.TALKING_STICK_DATA_DIR), "data directory");
   }
 
   if (platform === "win32") {
     const appData = env.APPDATA;
     if (!appData) {
-      return pathModule.join(homeDir, "AppData", "Roaming", "talking-stick");
+      return assertNotForbiddenTestHome(pathModule.join(homeDir, "AppData", "Roaming", "talking-stick"), "data directory");
     }
-    return pathModule.join(appData, "talking-stick");
+    return assertNotForbiddenTestHome(pathModule.join(appData, "talking-stick"), "data directory");
   }
 
   const xdgDataHome = env.XDG_DATA_HOME?.trim();
   if (xdgDataHome) {
-    return pathModule.join(xdgDataHome, "talking-stick");
+    return assertNotForbiddenTestHome(pathModule.join(xdgDataHome, "talking-stick"), "data directory");
   }
 
-  return pathModule.join(homeDir, ".local", "share", "talking-stick");
+  return assertNotForbiddenTestHome(pathModule.join(homeDir, ".local", "share", "talking-stick"), "data directory");
 }

@@ -6,15 +6,15 @@ import type {
   CreateRoomInviteResult,
   GoalOutcome,
   InviteMode,
-  OverseerInboxSummary,
-  PendingOverseerApproval,
+  KeeperInboxSummary,
+  PendingKeeperApproval,
   RoomBlocker,
   RoomBlockerEvent,
   RoomGoal,
   RoomGoalEvent,
   RoomInvite,
   RoomInviteEvent,
-  RoomOverseerSummary
+  RoomKeeperSummary
 } from "./types.js";
 import { PROFILE_NOTICES } from "./profile-notices.js";
 import { humanAttentionIdentity, humanAttentionWhere, isHumanDirected } from "./human-attention.js";
@@ -40,7 +40,7 @@ import {
 } from "./db.js";
 import { ProtocolError } from "./errors.js";
 import { describeLossCause } from "./lost-member.js";
-import { recordManagedDeparture, recordManagedMembership } from "./supervisor/membership-gc.js";
+import { recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
 import { validateAttachments } from "./attachments.js";
 import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
 import type { WakeTransport } from "./wake.js";
@@ -251,9 +251,9 @@ interface VisitorRequestRow {
   return_process_started_at: string | null;
 }
 
-type AutomaticOverseerRequestStatus = "requested" | "declined" | "needs_operator" | "approved";
+type AutomaticKeeperRequestStatus = "requested" | "declined" | "needs_operator" | "approved";
 
-interface OverseerInboxRow {
+interface KeeperInboxRow {
   inbox_id: string;
   alias: string;
   agent_id: string;
@@ -266,7 +266,7 @@ interface OverseerInboxRow {
   secret: string | null;
 }
 
-interface OverseerDeliveryRow {
+interface KeeperDeliveryRow {
   event_seq: number;
   token: string;
   room_id: string;
@@ -376,7 +376,7 @@ export function classifyHarnessProcess(harness: string, command: string | null |
 
 export type HarnessProcessKind = "single_session" | "shared_host";
 
-// A receipt n outside every batch already held for native queueing or supervisor writing.
+// A receipt n outside every batch already held for native queueing or server writing.
 const UNFENCED_WAKE_RECEIPT = `NOT EXISTS (SELECT 1 FROM native_delivery_batches mb, json_each(mb.event_seqs_json) mj
   WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq
     AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`;
@@ -429,7 +429,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "session_superseded",
   "reservation_expired",
   "liaison_set",
-  "overseer_changed",
+  "keeper_changed",
   "message_sent",
   "room_closing",
   "down_requested",
@@ -693,7 +693,7 @@ export class TalkingStickService {
     const room = this.requireRoom(roomId);
     const phase = this.roomDown.phase(roomId);
     if (phase === "down") {
-      throw new ProtocolError("room_down", "The room is down. Wait for the operator or designated overseer to reopen it.", { room_id: roomId });
+      throw new ProtocolError("room_down", "The room is down. Wait for the operator or designated keeper to reopen it.", { room_id: roomId });
     }
     if (phase) {
       throw new ProtocolError("room_closing", "The room is closing.", { room_id: roomId });
@@ -862,7 +862,7 @@ export class TalkingStickService {
           this.assertRoomAdmission(roomSelection.room.room_id);
         }
       }
-      this.requireNoOverseerInbox(roomSelection.room.room_id, input.agent_id, joinMetadata);
+      this.requireNoKeeperInbox(roomSelection.room.room_id, input.agent_id, joinMetadata);
       const recovered = !existingMember && input.recover
         ? this.recoverLostMember(roomSelection.room.room_id, input.agent_id, joinMetadata,
           input.recovery_credentials?.[roomSelection.room.room_id])
@@ -960,7 +960,7 @@ export class TalkingStickService {
         members,
         policy: { ...this.policy },
         room_state: this.mapRoom(roomInspection, now),
-        overseer: this.roomOverseerIdentity(roomSelection.room.room_id),
+        keeper: this.roomKeeperIdentity(roomSelection.room.room_id),
         handoff_template: handoffTemplate(),
         ...(!existingMember ? this.joinHandoff(freshRoom) : {}),
         ...(recovered ? { recovered: recovered.recovery } : {}),
@@ -1344,8 +1344,8 @@ export class TalkingStickService {
   }
 
   /**
-   * The supervisor's fence on one tt batch it is writing into a worker it
-   * owns. Only that generation's supervisor endpoint, proven by its delivery
+   * The server's fence on one tt batch it is writing into a worker it
+   * owns. Only that generation's server endpoint, proven by its delivery
    * token, may move it: writing before any byte is written, written after,
    * or unsent on evidence from before the write, which lets tt offer it again.
    * A fenced batch is never re-offered, across generations too.
@@ -1355,9 +1355,9 @@ export class TalkingStickService {
     batch_token: string; transition: "writing" | "written" | "unsent";
   }): { status: "managed_writing" | "managed_written" | "unsent" } {
     const result = this.writeTransaction((): { status: "managed_writing" | "managed_written" | "unsent" } | { stale: string } => {
-      const endpoint = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "supervisor");
+      const endpoint = this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server");
       if (!endpoint || endpoint.address !== input.endpoint_address || endpoint.secret !== input.delivery_secret) {
-        throw new ProtocolError("invalid_input", "This is not the current supervisor endpoint for that member.");
+        throw new ProtocolError("invalid_input", "This is not the current server endpoint for that member.");
       }
       const batch = this.db.prepare<[string], { room_id: string; agent_id: string; harness_session_id: string;
         delivery_mode: string | null; acknowledged_at: string | null; event_seqs_json: string }>(
@@ -1406,7 +1406,7 @@ export class TalkingStickService {
     return result;
   }
 
-  /** fenceManagedDelivery for a supervisor that knows only the batch token, not the room or member. */
+  /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */
   fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
     transition: "writing" | "written" | "unsent" }): { status: "managed_writing" | "managed_written" | "unsent" } {
     const batch = this.db.prepare<[string], { room_id: string; agent_id: string }>(
@@ -1458,7 +1458,7 @@ export class TalkingStickService {
   /**
    * Re-binds a supervised worker's present membership to its current
    * process and endpoint, in one transaction. The membership must still be
-   * exactly the one the supervisor saw (same session and prior process), and
+   * exactly the one the server saw (same session and prior process), and
    * the session's credential must match; a membership removed meanwhile is
    * never recreated. Only a replaced process's stick or reservation is
    * released; the same process keeps its turn.
@@ -1473,7 +1473,7 @@ export class TalkingStickService {
       if (!member) throw new ProtocolError("unknown_member", "That membership no longer exists.", { agent_id: input.agent_id });
       if (member.harness_session_id !== input.harness_session_id || member.harness_pid !== input.prior_pid ||
           member.harness_process_started_at?.trim() !== input.prior_process_started_at.trim()) {
-        throw new ProtocolError("invalid_input", "That membership changed since the supervisor read it.", { agent_id: input.agent_id });
+        throw new ProtocolError("invalid_input", "That membership changed since the server read it.", { agent_id: input.agent_id });
       }
       if (!this.verifyRecoveryCredential({ room_id: input.room_id, agent_id: input.agent_id,
         harness_session_id: input.harness_session_id, credential: input.credential })) {
@@ -1489,7 +1489,7 @@ export class TalkingStickService {
         this.applyPresence(input.room_id, input.agent_id, this.now().toISOString(), {
           processMetadata: input.process_metadata, recordWait: false, allowCreate: false, requireMember: true });
       }
-      this.registerNativeWakeEndpoint({ agent_id: input.agent_id, room_id: input.room_id, transport: "supervisor",
+      this.registerNativeWakeEndpoint({ agent_id: input.agent_id, room_id: input.room_id, transport: "server",
         address: input.endpoint_address, secret: input.delivery_secret, harness_session_id: input.harness_session_id,
         host_id: current.harness_host_id ?? this.hostId });
       return { status: "rebound" as const };
@@ -1513,7 +1513,7 @@ export class TalkingStickService {
       .map((row) => ({ ...row, canonical_path: this.requireRoom(row.room_id).canonical_path }));
   }
 
-  /** The lost memberships of one exact harness process, for its supervisor's recovery join. */
+  /** The lost memberships of one exact harness process, for its server's recovery join. */
   findLostMembersForProcess(input: { harness_name: string; harness_session_id: string; pid: number; process_started_at: string }):
     Array<{ room_id: string; agent_id: AgentId; canonical_path: string }> {
     return this.db.prepare<[string, string, string, number, string], { room_id: string; agent_id: string }>(
@@ -1660,9 +1660,9 @@ export class TalkingStickService {
     const live = this.getMember(roomId, agentId);
     const lost = live ? null : this.getLostMember(roomId, agentId);
     const member = live ?? (lost ? JSON.parse(lost.member_json) as RoomMemberRow : null);
-    const endpoint = live ? this.getNativeWakeEndpoint(roomId, agentId, "supervisor")
+    const endpoint = live ? this.getNativeWakeEndpoint(roomId, agentId, "server")
       : lost ? (JSON.parse(lost.state_json) as LostMemberState).member_wake_endpoints
-        ?.find(row => row.transport === "supervisor") : undefined;
+        ?.find(row => row.transport === "server") : undefined;
     return { canonical_path: room.canonical_path, member: member ? this.mapMember(member, this.now()) : null,
       managed: typeof endpoint?.address === "string" ? { address: endpoint.address,
         secret: typeof endpoint.secret === "string" ? endpoint.secret : null } : null };
@@ -2489,7 +2489,7 @@ export class TalkingStickService {
     }));
     return {
       room: this.mapRoom(inspection, now),
-      overseer: this.roomOverseerIdentity(input.room_id),
+      keeper: this.roomKeeperIdentity(input.room_id),
       members: memberView.rows,
       ...(lostMembers.length ? { lost_members: lostMembers } : {}),
       cursor_event_seq: this.latestEventSeq(input.room_id),
@@ -2897,7 +2897,7 @@ export class TalkingStickService {
   private sendMessageLocked(input: SendMessageInput, body: string, deliveryHint: DeliveryHint, timestamp: string,
     // "known" lets a non-member send (role notices); "visitor" also leaves a
     // member's presence untouched, since asking is not taking part.
-    sender: "member" | "known" | "visitor" = "member", link: { request_id?: string; in_reply_to?: string; overseer_alias?: string } = {}): {
+    sender: "member" | "known" | "visitor" = "member", link: { request_id?: string; in_reply_to?: string; keeper_alias?: string } = {}): {
     event_seq: number; event_id: string; created_at: string; wake_target_ids: AgentId[]; held?: HeldRecipient[];
   } {
     // Validated by sendMessage before the transaction: checking a stored
@@ -2985,7 +2985,7 @@ export class TalkingStickService {
         ...(attachments.length ? { attachments } : {}),
         ...(scoped ? { recipients: scoped } : {}),
         ...(link.request_id ? { request_id: link.request_id } : {}),
-        ...(link.overseer_alias ? { overseer_alias: link.overseer_alias } : {}),
+        ...(link.keeper_alias ? { keeper_alias: link.keeper_alias } : {}),
         ...(link.in_reply_to ? { in_reply_to: link.in_reply_to } : {}),
         // Who a room message went to, for display only. Unlike recipients it
         // never narrows visibility: everyone in the room can still read it.
@@ -3107,9 +3107,9 @@ export class TalkingStickService {
       const room = this.requireRoom(input.room_id);
       const goal = this.getGoal(input);
       const withdrawingOwnGoal = input.status === "withdrawn" && goal.created_by === input.agent_id;
-      const overseerAlias = this.verifiedOverseerAlias(room.room_id, input);
-      if (!input.agent_id.startsWith("human:") && !overseerAlias && !withdrawingOwnGoal && !this.getMember(room.room_id, input.agent_id)) {
-        throw new ProtocolError("unknown_member", "Only a room member, operator, or designated overseer can close this goal. Its creator can withdraw it.");
+      const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !keeperAlias && !withdrawingOwnGoal && !this.getMember(room.room_id, input.agent_id)) {
+        throw new ProtocolError("unknown_member", "Only a room member, operator, or designated keeper can close this goal. Its creator can withdraw it.");
       }
       if (goal.status !== "open") {
         if (goal.status === input.status && goal.evidence === evidence) return goal;
@@ -3118,8 +3118,8 @@ export class TalkingStickService {
       const timestamp = this.now().toISOString();
       const eventSeq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_closed",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        goal: { goal_id: goal.goal_id, status: input.status, evidence }, overseer_alias: overseerAlias });
-      this.queueOverseerEvent(room.room_id, eventSeq, input.agent_id);
+        goal: { goal_id: goal.goal_id, status: input.status, evidence }, keeper_alias: keeperAlias });
+      this.queueKeeperEvent(room.room_id, eventSeq, input.agent_id);
       this.db.prepare(`UPDATE room_goals SET status = ?, evidence = ?, closed_by = ?, closed_at = ?, closure_event_seq = ?
         WHERE room_id = ? AND id = ?`).run(input.status, evidence, input.agent_id, timestamp, eventSeq, room.room_id, goal.goal_id.slice(1));
       return this.getGoal(input);
@@ -3198,7 +3198,7 @@ export class TalkingStickService {
       const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_added",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
         blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "open", body } });
-      this.queueOverseerEvent(room.room_id, seq, input.agent_id);
+      this.queueKeeperEvent(room.room_id, seq, input.agent_id);
       return blocker;
     });
   }
@@ -3220,7 +3220,7 @@ export class TalkingStickService {
       const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_withdrawn",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
         blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "withdrawn", reason } });
-      this.queueOverseerEvent(room.room_id, seq, input.agent_id);
+      this.queueKeeperEvent(room.room_id, seq, input.agent_id);
       return this.requireBlocker(input.room_id, blocker.blocker_id);
     });
   }
@@ -3262,11 +3262,11 @@ export class TalkingStickService {
     const attachments = validateAttachments(input.attachments, this.dataDir);
     const result = this.writeTransaction(() => {
       if (input.resolves === undefined) return this.sendMessageLocked({ ...input, attachments }, body, deliveryHint, timestamp);
-      const overseerAlias = this.verifiedOverseerAlias(input.room_id, input);
-      const outsideVisitor = !input.agent_id.startsWith("human:") && !overseerAlias && !this.getMember(input.room_id, input.agent_id);
-      const inbox = outsideVisitor ? this.designatedOverseer(input.room_id) : undefined;
-      if (inbox && this.overseerLiveness(inbox) !== "gone") {
-        throw new ProtocolError("operator_only", `No blocker was resolved. This room designates overseer ${inbox.alias}. ` +
+      const keeperAlias = this.verifiedKeeperAlias(input.room_id, input);
+      const outsideVisitor = !input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(input.room_id, input.agent_id);
+      const inbox = outsideVisitor ? this.designatedKeeper(input.room_id) : undefined;
+      if (inbox && this.keeperLiveness(inbox) !== "gone") {
+        throw new ProtocolError("operator_only", `No blocker was resolved. This room designates keeper ${inbox.alias}. ` +
           `A visitor can send a proposed answer with tt room ask ${input.room_id} --to room --stdin.`);
       }
       const blocker = this.requireBlocker(input.room_id, input.resolves);
@@ -3277,13 +3277,13 @@ export class TalkingStickService {
           resolves: blocker.blocker_id, deduplicated: true, wake_target_ids: [] };
       }
       const sent = this.sendMessageLocked({ ...input, attachments, resolves: blocker.blocker_id },
-        body, deliveryHint, timestamp, "visitor", { overseer_alias: overseerAlias });
+        body, deliveryHint, timestamp, "visitor", { keeper_alias: keeperAlias });
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, resolution_event_seq = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
-      this.queueOverseerEvent(input.room_id, sent.event_seq, input.agent_id);
+      this.queueKeeperEvent(input.room_id, sent.event_seq, input.agent_id);
       const warning = outsideVisitor ? [
-        inbox ? `Designated overseer ${inbox.alias} is no longer running.` : "No overseer is designated.",
-        `The operator can designate the current inbox with tt overseer set <alias> --in ${input.room_id}.`
+        inbox ? `Designated keeper ${inbox.alias} is no longer running.` : "No keeper is designated.",
+        `The operator can designate the current inbox with tt keeper set <alias> --in ${input.room_id}.`
       ].join(" ") : undefined;
       return { ...sent, resolves: blocker.blocker_id, ...(warning ? { warning } : {}) };
     });
@@ -3452,7 +3452,7 @@ export class TalkingStickService {
     if (!NATIVE_WAKE_TRANSPORTS.includes(input.transport)) {
       throw new ProtocolError(
         "invalid_input",
-        "Native wake transport must be claude_inbox, codex_queue or supervisor."
+        "Native wake transport must be claude_inbox, codex_queue or server."
       );
     }
     const register = (): RegisterNativeWakeEndpointResult => {
@@ -3467,11 +3467,11 @@ export class TalkingStickService {
       // Two conversations in one supervised process can both join before
       // either registers. The address names one worker generation, so a second
       // session claiming it would get the worker's wakes too.
-      if (input.transport === "supervisor") {
+      if (input.transport === "server") {
         const holder = this.db.prepare<[string, string, string], { agent_id: string }>(
           `SELECT e.agent_id FROM member_wake_endpoints e
            JOIN room_members m ON m.room_id = e.room_id AND m.agent_id = e.agent_id
-           WHERE e.transport = 'supervisor' AND e.host_id = ? AND e.address = ? AND e.harness_session_id != ? LIMIT 1`
+           WHERE e.transport = 'server' AND e.host_id = ? AND e.address = ? AND e.harness_session_id != ? LIMIT 1`
         ).get(input.host_id, input.address, input.harness_session_id);
         if (holder) {
           throw new ProtocolError("not_worker_session",
@@ -3480,7 +3480,7 @@ export class TalkingStickService {
         }
       }
       const timestamp = this.now().toISOString();
-      if (input.transport === "supervisor") recordManagedMembership(this.db, input);
+      if (input.transport === "server") recordManagedMembership(this.db, input);
       const existing = this.getNativeWakeEndpoint(
         input.room_id,
         input.agent_id,
@@ -3505,13 +3505,13 @@ export class TalkingStickService {
           generation: existing.generation
         };
       }
-      // A supervised worker is reached only through its supervisor: no other
-      // native endpoint may bypass the supervisor's write fence.
-      if (input.transport === "supervisor") {
-        this.db.prepare("DELETE FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport != 'supervisor'")
+      // A supervised worker is reached only through its server: no other
+      // native endpoint may bypass the server's write fence.
+      if (input.transport === "server") {
+        this.db.prepare("DELETE FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport != 'server'")
           .run(input.room_id, input.agent_id);
-      } else if (this.getNativeWakeEndpoint(input.room_id, input.agent_id, "supervisor")) {
-        throw new ProtocolError("invalid_input", "This member is supervised; only its supervisor endpoint can wake it.");
+      } else if (this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server")) {
+        throw new ProtocolError("invalid_input", "This member is supervised; only its server endpoint can wake it.");
       }
       // A different session, host, or address replaces the row wholesale, so a
       // stale secret never survives into the new generation.
@@ -3580,13 +3580,13 @@ export class TalkingStickService {
             input.transport
           );
       }
-      // A new supervisor generation is offered what the last one never got:
+      // A new server generation is offered what the last one never got:
       // unread work outside every fenced batch.
-      if (input.transport === "supervisor" && this.db.prepare(`SELECT 1 FROM native_event_receipts n
+      if (input.transport === "server" && this.db.prepare(`SELECT 1 FROM native_event_receipts n
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND ${UNFENCED_WAKE_RECEIPT} LIMIT 1`)
         .get(input.room_id, input.agent_id)) {
         this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 1, wake_reason = COALESCE(wake_reason, 'message')
-          WHERE room_id = ? AND agent_id = ? AND transport = 'supervisor' AND awaiting_wait = 0`).run(input.room_id, input.agent_id);
+          WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND awaiting_wait = 0`).run(input.room_id, input.agent_id);
         this.wakeRooms.add(input.room_id);
       }
       return {
@@ -3746,7 +3746,7 @@ export class TalkingStickService {
     // never delivered (killed after commit, or a long wait that queued them).
     const rooms = roomId ? [roomId] : [...new Set([...this.wakeRooms,
       ...this.db.prepare<[], { room_id: string }>(
-        "SELECT room_id FROM member_wake_endpoints WHERE wake_pending = 1 UNION SELECT room_id FROM interrupt_deliveries WHERE status = 'pending' UNION SELECT room_id FROM visitor_reply_deliveries WHERE status = 'pending' UNION SELECT room_id FROM overseer_deliveries WHERE status = 'pending'"
+        "SELECT room_id FROM member_wake_endpoints WHERE wake_pending = 1 UNION SELECT room_id FROM interrupt_deliveries WHERE status = 'pending' UNION SELECT room_id FROM visitor_reply_deliveries WHERE status = 'pending' UNION SELECT room_id FROM keeper_deliveries WHERE status = 'pending'"
       ).all().map((row) => row.room_id)])];
     for (const room of rooms) {
       // A recipient-scoped flush leaves other recipients queued for a later
@@ -3770,12 +3770,12 @@ export class TalkingStickService {
         this.wakeJobs.set(job, { room, agent: row.agent_id });
         void job.finally(() => this.wakeJobs.delete(job)).catch(() => {});
       }
-      const notifications = this.db.prepare<[string], OverseerDeliveryRow>(
-        "SELECT * FROM overseer_deliveries WHERE room_id = ? AND status = 'pending' ORDER BY event_seq"
+      const notifications = this.db.prepare<[string], KeeperDeliveryRow>(
+        "SELECT * FROM keeper_deliveries WHERE room_id = ? AND status = 'pending' ORDER BY event_seq"
       ).all(room);
       for (const row of notifications) {
         if (agentId && row.agent_id !== agentId) continue;
-        const job = this.dispatchOverseerEvent(row);
+        const job = this.dispatchKeeperEvent(row);
         this.wakeJobs.set(job, { room, agent: row.agent_id });
         void job.finally(() => this.wakeJobs.delete(job)).catch(() => {});
       }
@@ -3802,8 +3802,8 @@ export class TalkingStickService {
   ): Promise<SendMessageResult> {
     const result = this.sendMessage(input);
     const targets = result.deliveries?.map((delivery) => delivery.agent_id) ?? [];
-    const overseer = input.resolves ? this.designatedOverseer(input.room_id) : undefined;
-    const notification = overseer ? this.flushWakes(input.room_id, overseer.agent_id) : Promise.resolve();
+    const keeper = input.resolves ? this.designatedKeeper(input.room_id) : undefined;
+    const notification = keeper ? this.flushWakes(input.room_id, keeper.agent_id) : Promise.resolve();
     const held = Promise.all([this.noticeHeldRecipients(input, result.held), notification]).then(([notified]) => notified);
     if (targets.length === 0) return held.then((notified) => ({ ...result, ...(notified ? { held: notified } : {}) }));
     return Promise.all([Promise.all(targets.map((target) => this.flushWakes(input.room_id, target).then(() => {
@@ -3817,7 +3817,7 @@ export class TalkingStickService {
   // A question from outside the room: the requester need not be a member and
   // never becomes one. Recipients are fixed when it is asked, and are woken
   // like any directed message after the request commits.
-  // The one member a room-wide overseer question wakes. A pin wins while that
+  // The one member a room-wide keeper question wakes. A pin wins while that
   // member is live. Otherwise a live architect, then the last live stick
   // holder, then the lowest-ordinal live agent.
   resolveLiaison(roomId: string, now = this.now(), exclude?: AgentId): AgentId | null {
@@ -3923,18 +3923,18 @@ export class TalkingStickService {
 
   private requireRoomLifecycleOperator(roomId: string, actor: string, processMetadata?: ProcessMetadata): string | undefined {
     if (actor.startsWith("human:")) return undefined;
-    const alias = this.verifiedOverseerAlias(roomId, { agent_id: actor, process_metadata: processMetadata });
+    const alias = this.verifiedKeeperAlias(roomId, { agent_id: actor, process_metadata: processMetadata });
     if (!alias) {
-      throw new ProtocolError("operator_only", "Only the operator or the room's designated overseer can change its lifecycle.");
+      throw new ProtocolError("operator_only", "Only the operator or the room's designated keeper can change its lifecycle.");
     }
     return alias;
   }
 
   private roomLifecycleEvent(room: PathRoomRow, actor: string, event: EventType, now: Date,
-    target: string | null = null, body?: string, overseerAlias?: string): number {
+    target: string | null = null, body?: string, keeperAlias?: string): number {
     return this.appendEvent({
       room_id: room.room_id, turn_id: room.turn_id, event_type: event,
-      from_agent_id: actor, to_agent_id: target, handoff: null, reason: null, created_at: now.toISOString(), overseer_alias: overseerAlias,
+      from_agent_id: actor, to_agent_id: target, handoff: null, reason: null, created_at: now.toISOString(), keeper_alias: keeperAlias,
       ...(body ? { payload: { body, delivery_hint: "normal" } } : {})
     });
   }
@@ -3946,7 +3946,7 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const { room_id, agent_id } = input;
       const room = this.requireRoom(room_id);
-      const overseerAlias = this.requireRoomLifecycleOperator(room_id, agent_id, input.process_metadata);
+      const keeperAlias = this.requireRoomLifecycleOperator(room_id, agent_id, input.process_metadata);
       if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
       const now = this.now();
       const attempt = randomUUID();
@@ -3967,14 +3967,14 @@ export class TalkingStickService {
           (member.agent_id === room.owner || this.isMemberActive(member, now)))) {
         if (member.agent_id === agent_id && member.agent_id !== room.owner) continue;
         const body = `Room shutdown requested. Finish or checkpoint in-flight work, then run tt park --in ${room_id} --attempt ${attempt} with --git-state clean, dirty, or unknown, and one --unpushed per ref (use --unpushed none if there are no refs). Add --status or --next-action if helpful. Release the stick when ready. Do not claim a new turn.`;
-        const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body, overseerAlias);
-        const supervisorAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "supervisor")?.address ?? null;
-        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, supervisorAddress });
+        const seq = this.roomLifecycleEvent(room, agent_id, "down_requested", now, member.agent_id, body, keeperAlias);
+        const serverAddress = this.getNativeWakeEndpoint(room_id, member.agent_id, "server")?.address ?? null;
+        this.roomDown.addMember(attempt, member.agent_id, { seq, identity: { ...memberStopProof(member), display_name: member.display_name }, serverAddress });
         this.queueStandbyWake(room_id, member.agent_id);
         this.queueNativeWake(room_id, member.agent_id, "message", agent_id, seq);
       }
       const progress = this.roomDown.progress(room_id)!;
-      this.roomLifecycleEvent(room, agent_id, "room_closing", now, null, `Closing · 0/${progress.members.length} parked`, overseerAlias);
+      this.roomLifecycleEvent(room, agent_id, "room_closing", now, null, `Closing · 0/${progress.members.length} parked`, keeperAlias);
       return progress;
     });
   }
@@ -4011,14 +4011,14 @@ export class TalkingStickService {
   cancelRoomDown(roomId: string, actor: string, processMetadata?: ProcessMetadata): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
+      const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const progress = this.roomDown.progress(roomId);
       if (!progress || progress.phase !== "closing") {
         throw new ProtocolError("down_not_cancellable", "There is no closing shutdown attempt to cancel.");
       }
       const now = this.now();
       this.roomDown.finishPhase(progress.attempt_id, "cancelled", now.toISOString());
-      this.roomLifecycleEvent(room, actor, "room_down_cancelled", now, null, undefined, overseerAlias);
+      this.roomLifecycleEvent(room, actor, "room_down_cancelled", now, null, undefined, keeperAlias);
       return this.roomDown.progress(roomId)!;
     });
   }
@@ -4026,7 +4026,7 @@ export class TalkingStickService {
   prepareRoomDownStops(roomId: string, actor: string, attemptId: string, unmatchedWorkers: string[], processMetadata?: ProcessMetadata): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
+      const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const progress = this.roomDown.progress(roomId);
       if (!progress || progress.attempt_id !== attemptId) {
         throw new ProtocolError("stale_down_attempt", "The room's current shutdown attempt changed.");
@@ -4046,7 +4046,7 @@ export class TalkingStickService {
         lease_id = NULL, lease_expires_at = NULL, pending_handoff_event_seq = NULL,
         claim_expires_at = NULL, updated_at = ? WHERE room_id = ?`).run(now.toISOString(), roomId);
       const parked = progress.members.filter(member => member.park_status === "parked").length;
-      this.roomLifecycleEvent(room, actor, "room_stopping", now, null, `Stopping · ${parked}/${progress.members.length} parked`, overseerAlias);
+      this.roomLifecycleEvent(room, actor, "room_stopping", now, null, `Stopping · ${parked}/${progress.members.length} parked`, keeperAlias);
       return this.roomDown.progress(roomId)!;
     });
   }
@@ -4074,7 +4074,7 @@ export class TalkingStickService {
   finishRoomDown(roomId: string, actor: string, attempt: string, processMetadata?: ProcessMetadata): RoomDownProgress {
     return this.writeTransaction(() => {
       const room = this.requireRoom(roomId);
-      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
+      const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const current = this.roomDown.progress(roomId);
       if (!current || current.attempt_id !== attempt) {
         throw new ProtocolError("stale_down_attempt", "The room's current shutdown attempt changed.");
@@ -4088,7 +4088,7 @@ export class TalkingStickService {
       // even if an external harness remains alive and must be stopped manually.
       this.db.prepare("DELETE FROM room_members WHERE room_id = ? AND session_kind != ?")
         .run(roomId, HUMAN_CHAT_SESSION_KIND);
-      this.roomLifecycleEvent(room, actor, "room_down", now, null, undefined, overseerAlias);
+      this.roomLifecycleEvent(room, actor, "room_down", now, null, undefined, keeperAlias);
       return this.roomDown.progress(roomId)!;
     });
   }
@@ -4097,12 +4097,12 @@ export class TalkingStickService {
     this.writeTransaction(() => {
       const phase = this.roomDown.phase(roomId);
       if (!phase) return;
-      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
-      this.reopenRoomLocked(this.requireRoom(roomId), actor, undefined, overseerAlias);
+      const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
+      this.reopenRoomLocked(this.requireRoom(roomId), actor, undefined, keeperAlias);
     });
   }
 
-  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "explicit_join", overseerAlias?: string): void {
+  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "explicit_join", keeperAlias?: string): void {
     const move = this.roomMoves.source(room.room_id);
     if (move && !move.completed_at) {
       throw new ProtocolError("room_closing", `The room is moving to ${move.destination_path}. Resume that move before bringing the source back.`);
@@ -4110,7 +4110,7 @@ export class TalkingStickService {
     const current = this.roomDown.progress(room.room_id)!;
     const now = this.now();
     this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
-    this.roomLifecycleEvent(room, actor, "room_reopened", now, null, source, overseerAlias);
+    this.roomLifecycleEvent(room, actor, "room_reopened", now, null, source, keeperAlias);
   }
 
   private retainLifecycleRoom(room: PathRoomRow): boolean {
@@ -4182,9 +4182,9 @@ export class TalkingStickService {
         throw new ProtocolError("target_active", `Another room opened at ${move.destination_path}. Use a different destination after resolving the conflict.`);
       }
       const destination = this.createRoom(move.destination_path, this.now().toISOString());
-      const inbox = this.designatedOverseer(source.room_id);
+      const inbox = this.designatedKeeper(source.room_id);
       if (inbox) {
-        this.db.prepare("INSERT INTO room_overseers (room_id, inbox_id) VALUES (?, ?)").run(destination.room_id, inbox.inbox_id);
+        this.db.prepare("INSERT INTO room_keepers (room_id, inbox_id) VALUES (?, ?)").run(destination.room_id, inbox.inbox_id);
       }
       this.roomMoves.open(roomId, destination.room_id, snapshot);
       return this.roomMoves.source(roomId)!;
@@ -4194,16 +4194,16 @@ export class TalkingStickService {
   finishRoomMove(roomId: string, actor: string, processMetadata?: ProcessMetadata): RoomMove {
     return this.writeTransaction(() => {
       const source = this.requireRoom(roomId);
-      const overseerAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
+      const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       const move = this.roomMoves.source(roomId);
       if (!move?.destination_room_id) throw new ProtocolError("invalid_input", "The destination has not opened.");
       if (move.completed_at) return move;
       const destination = this.requireRoom(move.destination_room_id);
       const now = this.now();
-      this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`, overseerAlias);
+      this.roomLifecycleEvent(source, actor, "room_moved", now, null, `Room moved to ${destination.canonical_path}`, keeperAlias);
       const emptyRoster = move.plan.panes.length === 0 && move.plan.workers.length === 0 ? " · no agents to relaunch" : "";
       this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
-        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`, overseerAlias);
+        `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`, keeperAlias);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });
@@ -4356,7 +4356,7 @@ export class TalkingStickService {
       const sent = this.sendMessageLocked({
         agent_id: input.agent_id, room_id: room.room_id, body,
         ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : { to_agent_ids: recipients })
-      }, body, "normal", timestamp, "visitor", { request_id: requestId, overseer_alias: this.verifiedOverseerAlias(room.room_id, input) });
+      }, body, "normal", timestamp, "visitor", { request_id: requestId, keeper_alias: this.verifiedKeeperAlias(room.room_id, input) });
       const returnAddr = this.normalizeVisitorReturnAddress(input.agent_id, input.return_address);
       const request: VisitorRequestRow = {
         request_id: requestId, room_id: room.room_id, requester_agent_id: input.agent_id,
@@ -4551,16 +4551,16 @@ export class TalkingStickService {
     };
   }
 
-  private overseerInbox(alias: string): OverseerInboxRow | undefined {
-    return this.db.prepare<[string], OverseerInboxRow>("SELECT * FROM overseer_inboxes WHERE alias = ?").get(alias);
+  private keeperInbox(alias: string): KeeperInboxRow | undefined {
+    return this.db.prepare<[string], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE alias = ?").get(alias);
   }
 
-  private designatedOverseer(roomId: string): OverseerInboxRow | undefined {
-    return this.db.prepare<[string], OverseerInboxRow>(`SELECT i.* FROM room_overseers r
-      JOIN overseer_inboxes i USING (inbox_id) WHERE r.room_id = ?`).get(roomId);
+  private designatedKeeper(roomId: string): KeeperInboxRow | undefined {
+    return this.db.prepare<[string], KeeperInboxRow>(`SELECT i.* FROM room_keepers r
+      JOIN keeper_inboxes i USING (inbox_id) WHERE r.room_id = ?`).get(roomId);
   }
 
-  private overseerLiveness(inbox: OverseerInboxRow): ProcessLiveness {
+  private keeperLiveness(inbox: KeeperInboxRow): ProcessLiveness {
     const { host_id, pid, process_started_at, harness_session_id } = inbox;
     if (host_id !== this.hostId) return "unknown";
     return this.processLivenessChecker({
@@ -4569,40 +4569,40 @@ export class TalkingStickService {
     });
   }
 
-  private overseerAlive(inbox: OverseerInboxRow): boolean {
-    return this.overseerLiveness(inbox) === "alive";
+  private keeperAlive(inbox: KeeperInboxRow): boolean {
+    return this.keeperLiveness(inbox) === "alive";
   }
 
-  private publicOverseer(inbox: OverseerInboxRow): OverseerInboxSummary {
-    return { alias: inbox.alias, agent_id: inbox.agent_id, transport: inbox.transport, reachable: this.overseerAlive(inbox) };
+  private publicKeeper(inbox: KeeperInboxRow): KeeperInboxSummary {
+    return { alias: inbox.alias, agent_id: inbox.agent_id, transport: inbox.transport, reachable: this.keeperAlive(inbox) };
   }
 
-  private verifiedOverseerAlias(roomId: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | undefined {
-    const inbox = this.designatedOverseer(roomId);
+  private verifiedKeeperAlias(roomId: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | undefined {
+    const inbox = this.designatedKeeper(roomId);
     const metadata = caller.process_metadata;
     if (!inbox || !metadata || inbox.agent_id !== caller.agent_id ||
         inbox.host_id !== (metadata.harness_host_id ?? metadata.host_id) ||
         inbox.harness_session_id !== metadata.harness_session_id ||
         inbox.pid !== (metadata.harness_pid ?? metadata.pid) ||
         inbox.process_started_at.trim() !== (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim() ||
-        !this.overseerAlive(inbox)) return undefined;
+        !this.keeperAlive(inbox)) return undefined;
     return inbox.alias;
   }
 
-  private requireNoOverseerInbox(roomId: string, agentId: string, metadata: RequiredProcessMetadata): void {
-    const inbox = this.designatedOverseer(roomId);
+  private requireNoKeeperInbox(roomId: string, agentId: string, metadata: RequiredProcessMetadata): void {
+    const inbox = this.designatedKeeper(roomId);
     if (inbox && (inbox.agent_id === agentId ||
         (inbox.harness_session_id === metadata.harness_session_id &&
           inbox.host_id === (metadata.harness_host_id ?? metadata.host_id)))) {
-      throw new ProtocolError("overseer_registered", "This session already oversees this room and cannot join it.");
+      throw new ProtocolError("keeper_registered", "This session already tends this room and cannot join it.");
     }
   }
 
-  private verifiedOverseerInbox(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): OverseerInboxRow {
+  private verifiedKeeperInbox(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): KeeperInboxRow {
     assertNonEmpty(input.agent_id, "agent_id");
     const alias = input.alias.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(alias)) {
-      throw new ProtocolError("invalid_input", "Choose an overseer alias of up to 48 letters, digits, underscores or hyphens.");
+      throw new ProtocolError("invalid_input", "Choose a keeper alias of up to 48 letters, digits, underscores or hyphens.");
     }
     const endpoint = this.normalizeVisitorReturnAddress(input.agent_id, input.endpoint);
     if (!endpoint || !endpoint.harness_session_id.startsWith("harness:") || endpoint.harness_session_id.length <= 8 ||
@@ -4613,292 +4613,292 @@ export class TalkingStickService {
     }
     const inbox = { ...endpoint, alias, agent_id: input.agent_id, inbox_id: randomUUID(),
       pid: endpoint.pid, process_started_at: endpoint.process_started_at };
-    if (!this.overseerAlive(inbox)) throw new ProtocolError("invalid_input", "The overseer's exact process could not be verified.");
+    if (!this.keeperAlive(inbox)) throw new ProtocolError("invalid_input", "The keeper's exact process could not be verified.");
     return inbox;
   }
 
-  private sameOverseerIncarnation(left: OverseerInboxRow, right: OverseerInboxRow): boolean {
+  private sameKeeperIncarnation(left: KeeperInboxRow, right: KeeperInboxRow): boolean {
     const fields = ["agent_id", "harness_session_id", "host_id", "pid", "process_started_at", "transport", "address", "secret"] as const;
     return fields.every(field => left[field] === right[field]);
   }
 
-  registerOverseer(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): OverseerInboxSummary {
-    const inbox = this.verifiedOverseerInbox(input);
+  registerKeeper(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): KeeperInboxSummary {
+    const inbox = this.verifiedKeeperInbox(input);
     return this.writeTransaction(() => {
-      const existing = this.overseerInbox(inbox.alias);
+      const existing = this.keeperInbox(inbox.alias);
       if (existing) {
-        if (this.sameOverseerIncarnation(inbox, existing)) return this.publicOverseer(existing);
-        throw new ProtocolError("overseer_alias_in_use", "That alias is already registered to another session.");
+        if (this.sameKeeperIncarnation(inbox, existing)) return this.publicKeeper(existing);
+        throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
       }
-      this.insertOverseerInbox(inbox);
-      return this.publicOverseer(inbox);
+      this.insertKeeperInbox(inbox);
+      return this.publicKeeper(inbox);
     });
   }
 
-  private insertOverseerInbox(inbox: OverseerInboxRow): void {
-    if (this.db.prepare("SELECT 1 FROM overseer_inboxes WHERE host_id = ? AND harness_session_id = ?")
+  private insertKeeperInbox(inbox: KeeperInboxRow): void {
+    if (this.db.prepare("SELECT 1 FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?")
       .get(inbox.host_id, inbox.harness_session_id)) {
-      throw new ProtocolError("overseer_registered", "This session already has an inbox.");
+      throw new ProtocolError("keeper_registered", "This session already has an inbox.");
     }
-    this.db.prepare(`INSERT INTO overseer_inboxes
+    this.db.prepare(`INSERT INTO keeper_inboxes
       (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id,
         inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret);
   }
 
-  unregisterOverseer(input: { alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null }): boolean {
+  unregisterKeeper(input: { alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null }): boolean {
     return this.writeTransaction(() => {
-      const inbox = this.overseerInbox(input.alias.trim().toLowerCase());
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
       if (!inbox) return false;
       if (!input.agent_id.startsWith("human:") && (input.agent_id !== inbox.agent_id ||
           input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id)) {
         throw new ProtocolError("operator_only", "Only the registered session or operator can unregister this inbox.");
       }
-      this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_unregistered'
+      this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_unregistered'
         WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
-      const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_overseers r
+      const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
         JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
       for (const room of rooms) {
-        this.roomLifecycleEvent(room, input.agent_id, "overseer_changed", this.now(), null, "Overseer cleared");
+        this.roomLifecycleEvent(room, input.agent_id, "keeper_changed", this.now(), null, "Keeper cleared");
       }
-      this.db.prepare("DELETE FROM overseer_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
+      this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
       return true;
     });
   }
 
-  setRoomOverseer(input: { room_id: string; agent_id: string; alias: string | null }): RoomOverseerSummary | null {
-    if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator designates a room's overseer.");
+  setRoomKeeper(input: { room_id: string; agent_id: string; alias: string | null }): RoomKeeperSummary | null {
+    if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator designates a room's keeper.");
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
-      if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot change the overseer of a closed room.");
-      const previous = this.designatedOverseer(input.room_id);
-      const inbox = input.alias === null ? null : this.overseerInbox(input.alias.trim().toLowerCase());
-      if (input.alias !== null && !inbox) throw new ProtocolError("overseer_not_found", "No registered overseer matches that alias.");
-      if (inbox) this.assertOverseerIsNotMember(room.room_id, inbox);
-      if (previous?.inbox_id === inbox?.inbox_id) return this.getRoomOverseer(input.room_id);
-      this.setRoomOverseerLocked(room, input.agent_id, inbox ?? null);
-      return this.getRoomOverseer(input.room_id);
+      if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot change the keeper of a closed room.");
+      const previous = this.designatedKeeper(input.room_id);
+      const inbox = input.alias === null ? null : this.keeperInbox(input.alias.trim().toLowerCase());
+      if (input.alias !== null && !inbox) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
+      if (inbox) this.assertKeeperIsNotMember(room.room_id, inbox);
+      if (previous?.inbox_id === inbox?.inbox_id) return this.getRoomKeeper(input.room_id);
+      this.setRoomKeeperLocked(room, input.agent_id, inbox ?? null);
+      return this.getRoomKeeper(input.room_id);
     });
   }
 
-  private overseerMember(roomId: string, inbox: OverseerInboxRow): boolean {
+  private keeperMember(roomId: string, inbox: KeeperInboxRow): boolean {
     return !!this.db.prepare(`SELECT 1 FROM room_members WHERE room_id = ? AND
       (agent_id = ? OR (harness_session_id = ? AND COALESCE(harness_host_id, host_id) = ?)) LIMIT 1`)
       .get(roomId, inbox.agent_id, inbox.harness_session_id, inbox.host_id);
   }
 
-  private assertOverseerIsNotMember(roomId: string, inbox: OverseerInboxRow): void {
-    if (this.overseerMember(roomId, inbox)) {
-      throw new ProtocolError("overseer_registered", "A room member cannot oversee that same room.");
+  private assertKeeperIsNotMember(roomId: string, inbox: KeeperInboxRow): void {
+    if (this.keeperMember(roomId, inbox)) {
+      throw new ProtocolError("keeper_registered", "A room member cannot tend that same room.");
     }
   }
 
-  private setRoomOverseerLocked(room: PathRoomRow, actor: string, inbox: OverseerInboxRow | null): void {
-    this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_changed'
+  private setRoomKeeperLocked(room: PathRoomRow, actor: string, inbox: KeeperInboxRow | null): void {
+    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_changed'
       WHERE room_id = ? AND status = 'pending'`).run(room.room_id);
     if (inbox) {
-      this.db.prepare(`INSERT INTO room_overseers (room_id, inbox_id) VALUES (?, ?)
+      this.db.prepare(`INSERT INTO room_keepers (room_id, inbox_id) VALUES (?, ?)
         ON CONFLICT (room_id) DO UPDATE SET inbox_id = excluded.inbox_id`).run(room.room_id, inbox.inbox_id);
     } else {
-      this.db.prepare("DELETE FROM room_overseers WHERE room_id = ?").run(room.room_id);
+      this.db.prepare("DELETE FROM room_keepers WHERE room_id = ?").run(room.room_id);
     }
-    this.roomLifecycleEvent(room, actor, "overseer_changed", this.now(), null,
-      inbox ? `Overseer set to ${inbox.alias}` : "Overseer cleared");
+    this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null,
+      inbox ? `Keeper set to ${inbox.alias}` : "Keeper cleared");
   }
 
-  private roomOverseerRevision(roomId: string): number | null {
+  private roomKeeperRevision(roomId: string): number | null {
     return this.db.prepare<[string], { seq: number | null }>(`SELECT MAX(event_seq) AS seq FROM room_events
-      WHERE room_id = ? AND event_type IN ('overseer_changed', 'room_moved', 'close')`).get(roomId)!.seq;
+      WHERE room_id = ? AND event_type IN ('keeper_changed', 'room_moved', 'close')`).get(roomId)!.seq;
   }
 
-  prepareOverseerDesignation(input: { room_id: string; alias: string; agent_id: string; endpoint: VisitorReturnAddressInput;
-    automatic: boolean }): PendingOverseerApproval | {
+  prepareKeeperDesignation(input: { room_id: string; alias: string; agent_id: string; endpoint: VisitorReturnAddressInput;
+    automatic: boolean }): PendingKeeperApproval | {
     preserved?: string;
-    prior?: { status: AutomaticOverseerRequestStatus; alias: string; registered: boolean };
+    prior?: { status: AutomaticKeeperRequestStatus; alias: string; registered: boolean };
   } {
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
-      const caller = this.verifiedOverseerInbox(input);
+      const caller = this.verifiedKeeperInbox(input);
       if (room.state === "closed" || this.roomMoves.source(room.room_id)) {
         throw new ProtocolError("room_closed", "Choose an open room that has not moved.");
       }
-      if (input.automatic && this.overseerMember(room.room_id, caller)) return {};
-      this.assertOverseerIsNotMember(room.room_id, caller);
-      const previous = this.designatedOverseer(room.room_id);
-      if (previous && (input.automatic || previous.alias === caller.alias) && this.sameOverseerIncarnation(previous, caller)) return {};
+      if (input.automatic && this.keeperMember(room.room_id, caller)) return {};
+      this.assertKeeperIsNotMember(room.room_id, caller);
+      const previous = this.designatedKeeper(room.room_id);
+      if (previous && (input.automatic || previous.alias === caller.alias) && this.sameKeeperIncarnation(previous, caller)) return {};
       if (previous && input.automatic) return { preserved: previous.alias };
 
       // Reuse the calling session's inbox on automatic launches.
-      const registeredSession = this.overseerInboxForSession(caller);
-      const registered = input.automatic ? registeredSession : this.overseerInbox(caller.alias);
+      const registeredSession = this.keeperInboxForSession(caller);
+      const registered = input.automatic ? registeredSession : this.keeperInbox(caller.alias);
       if (!registered && registeredSession) {
-        throw new ProtocolError("overseer_registered", `This session has an inbox named ${registeredSession.alias}.`);
+        throw new ProtocolError("keeper_registered", `This session has an inbox named ${registeredSession.alias}.`);
       }
-      if (registered && !this.sameOverseerIncarnation(registered, caller)) {
-        throw new ProtocolError("overseer_alias_in_use", "This inbox belongs to another session. Request its transfer with tt overseer register.");
+      if (registered && !this.sameKeeperIncarnation(registered, caller)) {
+        throw new ProtocolError("keeper_alias_in_use", "This inbox belongs to another session. Request its transfer with tt keeper register.");
       }
       const inbox = registered ?? caller;
-      if (!registered && this.overseerInbox(inbox.alias)) {
-        throw new ProtocolError("overseer_alias_in_use", "That alias is already registered to another session.");
+      if (!registered && this.keeperInbox(inbox.alias)) {
+        throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
       }
       const key = [room.room_id, inbox.host_id, inbox.harness_session_id] as const;
-      const remember = (status: AutomaticOverseerRequestStatus) => {
+      const remember = (status: AutomaticKeeperRequestStatus) => {
         if (!input.automatic) return;
-        this.db.prepare(`UPDATE overseer_automatic_approval_requests SET status = ?
+        this.db.prepare(`UPDATE keeper_automatic_approval_requests SET status = ?
           WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).run(status, ...key);
       };
       if (input.automatic) {
-        const prior = this.db.prepare<[string, string, string], { status: AutomaticOverseerRequestStatus }>(
-          `SELECT status FROM overseer_automatic_approval_requests WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).get(...key);
+        const prior = this.db.prepare<[string, string, string], { status: AutomaticKeeperRequestStatus }>(
+          `SELECT status FROM keeper_automatic_approval_requests WHERE room_id = ? AND host_id = ? AND harness_session_id = ?`).get(...key);
         if (prior) return { prior: { status: prior.status, alias: inbox.alias, registered: !!registered } };
-        this.db.prepare(`INSERT INTO overseer_automatic_approval_requests (room_id, host_id, harness_session_id, status)
+        this.db.prepare(`INSERT INTO keeper_automatic_approval_requests (room_id, host_id, harness_session_id, status)
           VALUES (?, ?, ?, 'requested')`).run(...key);
       }
-      const revision = this.roomOverseerRevision(room.room_id);
-      const request = this.overseerApprovalRequest(inbox, [room], previous);
+      const revision = this.roomKeeperRevision(room.room_id);
+      const request = this.keeperApprovalRequest(inbox, [room], previous);
       const checkTarget = () => {
-        const current = this.overseerInbox(inbox.alias);
+        const current = this.keeperInbox(inbox.alias);
         const target = this.requireRoom(room.room_id);
         const matches = registered ? current?.inbox_id === registered.inbox_id &&
-          this.sameOverseerIncarnation(current, registered) : !current;
-        if (!matches || !this.overseerAlive(inbox) || target.state === "closed" || target.canonical_path !== room.canonical_path ||
-            this.roomMoves.source(room.room_id) || this.roomOverseerRevision(room.room_id) !== revision ||
-            this.designatedOverseer(room.room_id)?.inbox_id !== previous?.inbox_id) {
-          throw new ProtocolError("overseer_approval_stale", "The room or inbox changed while approval was pending.");
+          this.sameKeeperIncarnation(current, registered) : !current;
+        if (!matches || !this.keeperAlive(inbox) || target.state === "closed" || target.canonical_path !== room.canonical_path ||
+            this.roomMoves.source(room.room_id) || this.roomKeeperRevision(room.room_id) !== revision ||
+            this.designatedKeeper(room.room_id)?.inbox_id !== previous?.inbox_id) {
+          throw new ProtocolError("keeper_approval_stale", "The room or inbox changed while approval was pending.");
         }
-        this.assertOverseerIsNotMember(room.room_id, inbox);
+        this.assertKeeperIsNotMember(room.room_id, inbox);
         return target;
       };
       return {
         request,
         commit: () => this.writeTransaction(() => {
           const target = checkTarget();
-          if (!registered) this.insertOverseerInbox(inbox);
-          this.setRoomOverseerLocked(target, inbox.agent_id, inbox);
+          if (!registered) this.insertKeeperInbox(inbox);
+          this.setRoomKeeperLocked(target, inbox.agent_id, inbox);
           remember("approved");
-          return this.publicOverseer(inbox);
+          return this.publicKeeper(inbox);
         }),
         ...(input.automatic ? { rememberDecline: () => this.writeTransaction(() => remember("declined")) } : {}),
         ...(!registered || input.automatic ? { registerForManualApproval: () => this.writeTransaction(() => {
           checkTarget();
-          if (!registered) this.insertOverseerInbox(inbox);
+          if (!registered) this.insertKeeperInbox(inbox);
           remember("needs_operator");
         }) } : {})
       };
     });
   }
 
-  private overseerApprovalRequest(inbox: OverseerInboxRow, rooms: PathRoomRow[], previous?: OverseerInboxRow) {
+  private keeperApprovalRequest(inbox: KeeperInboxRow, rooms: PathRoomRow[], previous?: KeeperInboxRow) {
     return {
       caller: { alias: inbox.alias, agent_id: inbox.agent_id, pid: inbox.pid, transport: inbox.transport },
       rooms: rooms.map(({ room_id, canonical_path }) => ({ room_id, canonical_path })),
-      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.overseerAlive(previous) } } : {})
+      ...(previous ? { previous: { agent_id: previous.agent_id, reachable: this.keeperAlive(previous) } } : {})
     };
   }
 
-  private overseerInboxForSession(inbox: OverseerInboxRow): OverseerInboxRow | undefined {
-    return this.db.prepare<[string, string], OverseerInboxRow>("SELECT * FROM overseer_inboxes WHERE host_id = ? AND harness_session_id = ?")
+  private keeperInboxForSession(inbox: KeeperInboxRow): KeeperInboxRow | undefined {
+    return this.db.prepare<[string, string], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?")
       .get(inbox.host_id, inbox.harness_session_id);
   }
 
-  private overseerRooms(inboxId: string): PathRoomRow[] {
-    return this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_overseers r
+  private keeperRooms(inboxId: string): PathRoomRow[] {
+    return this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
       JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ? ORDER BY room_id`).all(inboxId);
   }
 
-  prepareOverseerTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): PendingOverseerApproval {
+  prepareKeeperTakeover(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): PendingKeeperApproval {
     return this.writeTransaction(() => {
-      const caller = this.verifiedOverseerInbox(input);
-      const inbox = this.overseerInbox(caller.alias);
-      if (!inbox || this.sameOverseerIncarnation(inbox, caller)) {
-        throw new ProtocolError("overseer_approval_stale", "The alias registration changed. Run tt overseer register again.");
+      const caller = this.verifiedKeeperInbox(input);
+      const inbox = this.keeperInbox(caller.alias);
+      if (!inbox || this.sameKeeperIncarnation(inbox, caller)) {
+        throw new ProtocolError("keeper_approval_stale", "The alias registration changed. Run tt keeper register again.");
       }
-      const existingSession = this.overseerInboxForSession(caller);
+      const existingSession = this.keeperInboxForSession(caller);
       if (existingSession && existingSession.inbox_id !== inbox.inbox_id) {
-        throw new ProtocolError("overseer_registered", "The requesting session already has another inbox.");
+        throw new ProtocolError("keeper_registered", "The requesting session already has another inbox.");
       }
-      const rooms = this.overseerRooms(inbox.inbox_id);
-      for (const room of rooms) this.assertOverseerIsNotMember(room.room_id, caller);
+      const rooms = this.keeperRooms(inbox.inbox_id);
+      for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
       const snapshot = (entries: PathRoomRow[]) => JSON.stringify(entries.map(room =>
-        [room.room_id, room.canonical_path, room.state === "closed", this.roomOverseerRevision(room.room_id)]));
+        [room.room_id, room.canonical_path, room.state === "closed", this.roomKeeperRevision(room.room_id)]));
       const roster = snapshot(rooms);
-      return { request: this.overseerApprovalRequest(caller, rooms, inbox), commit: () => this.writeTransaction(() => {
-        const current = this.overseerInbox(inbox.alias);
-        if (!current || current.inbox_id !== inbox.inbox_id || !this.sameOverseerIncarnation(current, inbox) ||
-            !this.overseerAlive(caller) || snapshot(this.overseerRooms(inbox.inbox_id)) !== roster) {
-          throw new ProtocolError("overseer_approval_stale", "The inbox or its rooms changed while approval was pending.");
+      return { request: this.keeperApprovalRequest(caller, rooms, inbox), commit: () => this.writeTransaction(() => {
+        const current = this.keeperInbox(inbox.alias);
+        if (!current || current.inbox_id !== inbox.inbox_id || !this.sameKeeperIncarnation(current, inbox) ||
+            !this.keeperAlive(caller) || snapshot(this.keeperRooms(inbox.inbox_id)) !== roster) {
+          throw new ProtocolError("keeper_approval_stale", "The inbox or its rooms changed while approval was pending.");
         }
-        for (const room of rooms) this.assertOverseerIsNotMember(room.room_id, caller);
-        const other = this.overseerInboxForSession(caller);
-        if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("overseer_registered", "The requesting session already has another inbox.");
-        this.db.prepare(`UPDATE overseer_deliveries SET status = 'failed', error = 'overseer_changed'
+        for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
+        const other = this.keeperInboxForSession(caller);
+        if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("keeper_registered", "The requesting session already has another inbox.");
+        this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_changed'
           WHERE inbox_id = ? AND status IN ('pending', 'dispatching')`).run(inbox.inbox_id);
-        this.db.prepare(`UPDATE overseer_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
+        this.db.prepare(`UPDATE keeper_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
           process_started_at = ?, transport = ?, address = ?, secret = ? WHERE inbox_id = ?`)
           .run(caller.agent_id, caller.harness_session_id, caller.host_id, caller.pid, caller.process_started_at,
             caller.transport, caller.address, caller.secret, inbox.inbox_id);
         const now = this.now();
-        for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "overseer_changed", now, null,
-          `Overseer ${caller.alias} moved to ${caller.agent_id}`);
-        return this.publicOverseer(caller);
+        for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "keeper_changed", now, null,
+          `Keeper ${caller.alias} moved to ${caller.agent_id}`);
+        return this.publicKeeper(caller);
       }) };
     });
   }
 
-  private roomOverseerIdentity(roomId: string): OverseerInboxSummary | null {
-    const inbox = this.designatedOverseer(roomId);
-    return inbox ? this.publicOverseer(inbox) : null;
+  private roomKeeperIdentity(roomId: string): KeeperInboxSummary | null {
+    const inbox = this.designatedKeeper(roomId);
+    return inbox ? this.publicKeeper(inbox) : null;
   }
 
-  getRoomOverseer(roomId: string): RoomOverseerSummary | null {
-    const inbox = this.designatedOverseer(roomId);
+  getRoomKeeper(roomId: string): RoomKeeperSummary | null {
+    const inbox = this.designatedKeeper(roomId);
     if (!inbox) return null;
     const counts = this.db.prepare<[string, string], { pending: number; unconfirmed: number; failed: number }>(`
       SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
         COUNT(*) FILTER (WHERE status IN ('dispatching', 'queued', 'woken', 'ambiguous') AND acknowledged_at IS NULL) AS unconfirmed,
         COUNT(*) FILTER (WHERE status = 'failed') AS failed
-      FROM overseer_deliveries WHERE room_id = ? AND inbox_id = ?`).get(roomId, inbox.inbox_id)!;
-    return { room_id: roomId, ...this.publicOverseer(inbox), ...counts };
+      FROM keeper_deliveries WHERE room_id = ? AND inbox_id = ?`).get(roomId, inbox.inbox_id)!;
+    return { room_id: roomId, ...this.publicKeeper(inbox), ...counts };
   }
 
   /** Snapshot the explicitly designated recipient within the event transaction. */
-  private queueOverseerEvent(roomId: string, seq: number, actor: string): void {
-    const inbox = this.designatedOverseer(roomId);
+  private queueKeeperEvent(roomId: string, seq: number, actor: string): void {
+    const inbox = this.designatedKeeper(roomId);
     if (!inbox || inbox.agent_id === actor) return;
-    this.db.prepare(`INSERT OR IGNORE INTO overseer_deliveries
+    this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
       (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
         inbox.harness_session_id, inbox.host_id, inbox.transport);
     this.wakeRooms.add(roomId);
   }
 
-  private async dispatchOverseerEvent(row: OverseerDeliveryRow): Promise<void> {
+  private async dispatchKeeperEvent(row: KeeperDeliveryRow): Promise<void> {
     const finish = (result: NativeWakeResult) => {
       const status = result.outcome === "steered" ? "woken" : result.outcome;
-      this.db.prepare(`UPDATE overseer_deliveries SET status = ?, error = ?, error_detail = ?, attempted_at = ?
+      this.db.prepare(`UPDATE keeper_deliveries SET status = ?, error = ?, error_detail = ?, attempted_at = ?
         WHERE event_seq = ? AND status = 'dispatching'`).run(status, result.error ?? null, safeWakeDetail(result.detail) ?? null,
           this.now().toISOString(), row.event_seq);
     };
     const claimed = this.writeTransaction(() => {
-      const updated = this.db.prepare("UPDATE overseer_deliveries SET status = 'dispatching' WHERE event_seq = ? AND status = 'pending'")
+      const updated = this.db.prepare("UPDATE keeper_deliveries SET status = 'dispatching' WHERE event_seq = ? AND status = 'pending'")
         .run(row.event_seq);
       if (!updated.changes) return null;
-      const inbox = this.designatedOverseer(row.room_id);
+      const inbox = this.designatedKeeper(row.room_id);
       const room = this.getRoomRow(row.room_id);
       const stored = this.getEventBySeq(row.event_seq);
       if (!inbox || inbox.inbox_id !== row.inbox_id || !room || !stored || stored.room_id !== row.room_id) {
-        finish({ outcome: "failed", error: "overseer_changed" });
+        finish({ outcome: "failed", error: "keeper_changed" });
         return null;
       }
-      if (!this.overseerAlive(inbox)) {
-        finish({ outcome: "failed", error: "overseer_process_unverified" });
+      if (!this.keeperAlive(inbox)) {
+        finish({ outcome: "failed", error: "keeper_process_unverified" });
         return null;
       }
       const event = this.mapEvent(stored);
       const text = formatNativeEventText({ token: row.token, room_id: row.room_id, path: room.canonical_path,
         recipient: row.agent_id, events: [{ ...event, to_agent_id: row.agent_id }] });
       if (!text) {
-        finish({ outcome: "failed", error: "overseer_event_too_large" });
+        finish({ outcome: "failed", error: "keeper_event_too_large" });
         return null;
       }
       return { inbox, text };
@@ -4906,14 +4906,14 @@ export class TalkingStickService {
     if (!claimed) return;
     const { transport, address, secret } = claimed.inbox;
     const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, () =>
-      Boolean(this.db.prepare(`UPDATE overseer_deliveries SET delivery_mode = 'codex_queue_held'
+      Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
         WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND EXISTS (
-          SELECT 1 FROM room_overseers WHERE room_id = ? AND inbox_id = ?)`)
+          SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
         .run(row.event_seq, row.room_id, row.inbox_id).changes), () => {
       try {
-        const current = this.designatedOverseer(row.room_id);
-        if (current?.inbox_id === row.inbox_id && this.sameOverseerIncarnation(current, claimed.inbox)) return true;
-        finish({ outcome: "failed", error: "overseer_changed" });
+        const current = this.designatedKeeper(row.room_id);
+        if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
+        finish({ outcome: "failed", error: "keeper_changed" });
       } catch {
         // An asynchronous transport callback must fail closed if the DB is unavailable.
       }
@@ -5096,7 +5096,7 @@ export class TalkingStickService {
       const text = formatNativeWakeText({ reason: "interrupt",
         sender: event?.from_agent_id ? this.describeWakeSender(row.room_id, event.from_agent_id) : null,
         path: this.requireRoom(row.room_id).canonical_path });
-      // An interrupt never re-sends an event a supervisor fenced for writing.
+      // An interrupt never re-sends an event a server fenced for writing.
       if (this.db.prepare(`SELECT 1 FROM native_event_receipts n WHERE n.room_id = ? AND n.agent_id = ?
         AND n.event_seq = ? AND NOT ${UNFENCED_WAKE_RECEIPT}`).get(...key)) {
         finish({ outcome: "failed", error: "interrupt_managed_fenced" });
@@ -5167,7 +5167,7 @@ export class TalkingStickService {
         return null;
       }
       if (!endpoints.some((row) => row.wake_pending && !row.awaiting_wait)) return null;
-      // An envelope already handed to a queue or supervisor stays fenced:
+      // An envelope already handed to a queue or server stays fenced:
       // no wake re-offers it across standby or generation changes.
       const pending = (fenced: boolean) => Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
@@ -5404,7 +5404,7 @@ export class TalkingStickService {
         result = this.nativeWakeTransport ? await this.nativeWakeTransport.deliver({
           transport: endpoint.transport, address: endpoint.address, secret: endpoint.secret, text, interrupt,
           steer,
-          ...(endpoint.transport === "supervisor" && deliveryToken ? { delivery_token: deliveryToken } : {}),
+          ...(endpoint.transport === "server" && deliveryToken ? { delivery_token: deliveryToken } : {}),
           ...(deliveryToken && endpoint.transport === "codex_queue" ? {
             on_queue: () => Boolean(this.db.prepare(`UPDATE native_delivery_batches SET delivery_mode = 'codex_queue_held'
               WHERE token = ? AND acknowledged_at IS NULL AND EXISTS (
@@ -5530,9 +5530,9 @@ export class TalkingStickService {
       for (const member of members) {
         // Ambiguous local identities never receive one another's hook feedback.
         if (members.filter(candidate => candidate.room_id === member.room_id).length !== 1) continue;
-        // A supervised worker receives room work only through its supervisor's
+        // A supervised worker receives room work only through its server's
         // journalled intake, never as hook feedback that bypasses it.
-        if (this.getNativeWakeEndpoint(member.room_id, member.agent_id, "supervisor")) continue;
+        if (this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")) continue;
         if (!recovered.length) {
           const batch = this.db.prepare(`SELECT * FROM native_delivery_batches WHERE room_id = ? AND agent_id = ?
             AND harness_session_id = ? AND host_id = ? AND source = 'native' AND delivery_mode = 'uncertain'
@@ -5601,7 +5601,7 @@ export class TalkingStickService {
 
   private newDeliveryToken(): string {
     const taken = this.db.prepare<[string, string, string], { found: number }>(
-      "SELECT 1 AS found FROM native_delivery_batches WHERE token = ? UNION ALL SELECT 1 AS found FROM visitor_reply_deliveries WHERE token = ? UNION ALL SELECT 1 AS found FROM overseer_deliveries WHERE token = ? LIMIT 1");
+      "SELECT 1 AS found FROM native_delivery_batches WHERE token = ? UNION ALL SELECT 1 AS found FROM visitor_reply_deliveries WHERE token = ? UNION ALL SELECT 1 AS found FROM keeper_deliveries WHERE token = ? LIMIT 1");
     let token = newDeliveryToken();
     while (taken.get(token, token, token)) token = newDeliveryToken();
     return token;
@@ -5611,7 +5611,7 @@ export class TalkingStickService {
     const member = this.getMember(roomId, agentId);
     if (!member) return null;
     // Every wake path, hooks and interrupts included, leaves out messages
-    // already held for a Codex queue or supervisor write.
+    // already held for a Codex queue or server write.
     const fenced = this.db.prepare(`SELECT 1 FROM native_event_receipts n WHERE n.room_id = ? AND n.agent_id = ?
       AND n.event_seq = ? AND NOT ${UNFENCED_WAKE_RECEIPT}`);
     const rows = exactSeqs
@@ -5688,8 +5688,8 @@ export class TalkingStickService {
         return null;
       }
       const member = members[0];
-      // A supervised worker receives room work only through its supervisor.
-      if (this.getNativeWakeEndpoint(room.room_id, member.agent_id, "supervisor")) return null;
+      // A supervised worker receives room work only through its server.
+      if (this.getNativeWakeEndpoint(room.room_id, member.agent_id, "server")) return null;
       // A failed hook write must not strand events forever. Retrying can
       // create another token for the same IDs; model event-ID dedup and exact
       // acknowledgements intentionally make either token safe to accept.
@@ -5743,15 +5743,15 @@ export class TalkingStickService {
         host_id: string; event_seqs_json: string; acknowledged_at: string | null }>(
         "SELECT * FROM native_delivery_batches WHERE token = ?").get(input.token);
       if (!batch) {
-        const overseer = this.db.prepare<[string], OverseerDeliveryRow>("SELECT * FROM overseer_deliveries WHERE token = ?").get(input.token);
-        if (overseer) {
-          if (overseer.agent_id !== input.agent_id || overseer.harness_session_id !== input.harness_session_id ||
-              overseer.host_id !== (input.host_id ?? this.hostId) || overseer.status === "pending" || overseer.status === "failed") {
-            throw new ProtocolError("invalid_input", "Delivery token does not belong to this overseer session.");
+        const keeper = this.db.prepare<[string], KeeperDeliveryRow>("SELECT * FROM keeper_deliveries WHERE token = ?").get(input.token);
+        if (keeper) {
+          if (keeper.agent_id !== input.agent_id || keeper.harness_session_id !== input.harness_session_id ||
+              keeper.host_id !== (input.host_id ?? this.hostId) || keeper.status === "pending" || keeper.status === "failed") {
+            throw new ProtocolError("invalid_input", "Delivery token does not belong to this keeper session.");
           }
-          if (overseer.acknowledged_at) return { status: "already_acknowledged", event_seqs: [overseer.event_seq] };
-          this.db.prepare("UPDATE overseer_deliveries SET acknowledged_at = ? WHERE token = ?").run(this.now().toISOString(), input.token);
-          return { status: "acknowledged", event_seqs: [overseer.event_seq] };
+          if (keeper.acknowledged_at) return { status: "already_acknowledged", event_seqs: [keeper.event_seq] };
+          this.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = ? WHERE token = ?").run(this.now().toISOString(), input.token);
+          return { status: "acknowledged", event_seqs: [keeper.event_seq] };
         }
         const visitorDelivery = this.db.prepare<[string], VisitorReplyDeliveryRow>(
           "SELECT * FROM visitor_reply_deliveries WHERE token = ?"
@@ -6806,9 +6806,9 @@ export class TalkingStickService {
     const timestamp = this.now().toISOString();
     return this.writeTransaction(() => input.rooms.map((room) => {
       this.requireRoom(room.room_id);
-      const overseerAlias = this.verifiedOverseerAlias(room.room_id, input);
-      if (!input.agent_id.startsWith("human:") && !overseerAlias) {
-        throw new ProtocolError("operator_only", "Only the operator or designated overseer assigns roles.");
+      const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !keeperAlias) {
+        throw new ProtocolError("operator_only", "Only the operator or designated keeper assigns roles.");
       }
       // The notification must compare against the state protected by this
       // write transaction, including changes committed by another process.
@@ -6830,13 +6830,13 @@ export class TalkingStickService {
       const state = this.getRoomRoles({ room_id: room.room_id });
       const notice = room.notify({ ...state, before });
       const recipients = [...new Set(notice.to_agent_ids)].filter((id) => id !== input.agent_id);
-      if (recipients.length === 0 && !overseerAlias) return { room_id: room.room_id, version: state.version, event_seq: null, recipients };
+      if (recipients.length === 0 && !keeperAlias) return { room_id: room.room_id, version: state.version, event_seq: null, recipients };
       const body = recipients.length ? notice.body : `Applied room roles v${state.version}.`;
       const sent = this.sendMessageLocked({
         agent_id: input.agent_id, room_id: room.room_id, body,
         ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : recipients.length ? { to_agent_ids: recipients } : {}),
         process_metadata: input.process_metadata
-      }, body, "normal", timestamp, "known", { overseer_alias: overseerAlias });
+      }, body, "normal", timestamp, "known", { keeper_alias: keeperAlias });
       return { room_id: room.room_id, version: state.version, event_seq: sent.event_seq, recipients };
     }));
   }
@@ -7025,7 +7025,7 @@ export class TalkingStickService {
   ): void {
     const existing = this.getMember(roomId, agentId);
     const normalized = normalizeProcessMetadata(options.processMetadata);
-    if (options.allowCreate) this.requireNoOverseerInbox(roomId, agentId, normalized);
+    if (options.allowCreate) this.requireNoKeeperInbox(roomId, agentId, normalized);
     const lost = existing ? null : this.getLostMember(roomId, agentId);
     if (lost) throw this.lostMemberError(lost);
     const revoked = existing ? undefined : this.db.prepare<[string, string], { revoked_at: string; revoked_by: string; harness_session_id: string }>(
@@ -7195,14 +7195,14 @@ export class TalkingStickService {
    * conversation in that exact process, such as a harness's internal memory or
    * summary thread, would share the worker's wake endpoint: each message would
    * wake the worker twice, with a token it cannot acknowledge. The first
-   * conversation to join keeps the process; the supervisor's session binding
+   * conversation to join keeps the process; the server's session binding
    * in the CLI decides which one that is before either reaches the service.
    */
   private assertOneSupervisedSession(process: RequiredProcessMetadata): void {
     if (!process.harness_session_id || !process.harness_pid || !process.harness_process_started_at?.trim()) return;
     const worker = this.db.prepare<[string | null, number, string, string], { agent_id: string; room_id: string }>(
       `SELECT m.agent_id, m.room_id FROM room_members m
-       JOIN member_wake_endpoints e ON e.room_id = m.room_id AND e.agent_id = m.agent_id AND e.transport = 'supervisor'
+       JOIN member_wake_endpoints e ON e.room_id = m.room_id AND e.agent_id = m.agent_id AND e.transport = 'server'
        WHERE m.harness_host_id IS ? AND m.harness_pid = ? AND trim(m.harness_process_started_at) = ?
          AND m.harness_session_id != ? LIMIT 1`
     ).get(process.harness_host_id, process.harness_pid,
@@ -7952,7 +7952,7 @@ export class TalkingStickService {
     goal?: RoomGoalEvent;
     blocker?: RoomBlockerEvent;
     invite?: RoomInviteEvent;
-    overseer_alias?: string;
+    keeper_alias?: string;
   }): number {
     const result = this.db
       .prepare(
@@ -7982,7 +7982,7 @@ export class TalkingStickService {
         input.handoff ? JSON.stringify(input.handoff) : null,
         input.reason,
         input.created_at,
-        input.overseer_alias ? JSON.stringify({ ...(input.payload ?? input.goal ?? input.blocker ?? input.invite), overseer_alias: input.overseer_alias })
+        input.keeper_alias ? JSON.stringify({ ...(input.payload ?? input.goal ?? input.blocker ?? input.invite), keeper_alias: input.keeper_alias })
           : input.payload || input.goal || input.blocker || input.invite
           ? JSON.stringify(input.payload ?? input.goal ?? input.blocker ?? input.invite)
           : null
@@ -8383,7 +8383,7 @@ export class TalkingStickService {
   private markManagedDeparture(roomId: string, agentId: string | null, departure: Parameters<typeof recordManagedDeparture>[3], at: string): void {
     // Upgrade support: capture an existing endpoint even if this version has not registered it yet.
     const endpoints = this.db.prepare<unknown[], NativeWakeEndpointRow>(`SELECT * FROM member_wake_endpoints
-      WHERE transport = 'supervisor' AND room_id = ? AND (? IS NULL OR agent_id = ?)`).all(roomId, agentId, agentId);
+      WHERE transport = 'server' AND room_id = ? AND (? IS NULL OR agent_id = ?)`).all(roomId, agentId, agentId);
     for (const endpoint of endpoints) recordManagedMembership(this.db, endpoint);
     recordManagedDeparture(this.db, roomId, agentId, departure, at);
   }
@@ -8933,8 +8933,8 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
-      row.event_type.startsWith("room_") || row.event_type === "overseer_changed" ? stored
-      : stored?.overseer_alias ? { body: "", delivery_hint: "normal" as const, overseer_alias: stored.overseer_alias } : null;
+      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" ? stored
+      : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {
       event_seq: row.event_seq,

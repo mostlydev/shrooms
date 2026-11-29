@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveContextPath } from "./path-resolution.js";
 import { isLiveMember } from "./launch-identity.js";
-import type { SupervisorWorkerStatus } from "./supervisor/snapshot.js";
+import type { ServerWorkerStatus } from "./server/snapshot.js";
 import type { RoomMember } from "./types.js";
 import type { LaunchAgent } from "./workspace-launch.js";
 
@@ -27,7 +27,7 @@ export function realDirectoryPath(dir: string): string {
   }
 }
 
-/** True when a supervisor worker's cwd resolves to the same room. */
+/** True when a server worker's cwd resolves to the same room. */
 export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string): boolean {
   const realRoom = realDirectoryPath(roomCanonicalPath);
   if (realDirectoryPath(workerCwd) === realRoom) return true;
@@ -39,8 +39,8 @@ export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string
   }
 }
 
-/** True when a supervisor worker is actively running, starting, or has a live generation. */
-export function isActiveSupervisorWorker(worker: SupervisorWorkerStatus): boolean {
+/** True when a server worker is actively running, starting, or has a live generation. */
+export function isActiveServerWorker(worker: ServerWorkerStatus): boolean {
   if (worker.desired === "running" && !worker.hold_reason) return true;
   if (worker.generation && worker.generation.ended_at === null) {
     return true;
@@ -51,13 +51,13 @@ export function isActiveSupervisorWorker(worker: SupervisorWorkerStatus): boolea
 /**
  * Shared one-seat-per-harness census for a room (#304, #317).
  * Checks both live room members (pane or headless) and live/starting
- * supervisor workers targeting the same room before any new launch starts.
+ * server workers targeting the same room before any new launch starts.
  */
 export function findOccupiedSeat(input: {
   harness: LaunchAgent;
   roomCanonicalPath: string;
   members: readonly RoomMember[];
-  workers: readonly SupervisorWorkerStatus[];
+  workers: readonly ServerWorkerStatus[];
 }): SeatOccupant | null {
   const label = seatHarnessLabel(input.harness);
   const liveMember = input.members.find((member) =>
@@ -75,7 +75,7 @@ export function findOccupiedSeat(input: {
   const activeWorker = input.workers.find((worker) =>
     worker.harness === input.harness &&
     workerBelongsToRoom(worker.cwd, input.roomCanonicalPath) &&
-    isActiveSupervisorWorker(worker)
+    isActiveServerWorker(worker)
   );
   if (activeWorker) {
     const state = activeWorker.generation?.state ?? "starting";

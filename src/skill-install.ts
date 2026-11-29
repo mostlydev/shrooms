@@ -25,20 +25,23 @@ import {
   type InstallOptions,
   type InstallTargetState
 } from "./install.js";
+import { assertNotForbiddenTestHome } from "./test-home-guard.js";
 
 export const DEFAULT_SKILL_NAME = "rooms";
 // Installed alongside the default skill wherever it goes.
-export const COMPANION_SKILL_NAMES = ["rooms-oversee"] as const;
+export const COMPANION_SKILL_NAMES = ["rooms-keeper"] as const;
 export const BUNDLED_SKILL_NAMES: readonly string[] = [DEFAULT_SKILL_NAME, ...COMPANION_SKILL_NAMES];
 /**
- * The names the bundled skills had before shrooms 0.39, each with its new name.
- * Their folders still ship as short redirect stubs, because installers from
- * 0.38.0 and earlier refuse an archive without skills/talking-stick/SKILL.md,
- * but they are never installed. Installs under these names move to the new ones.
+ * Legacy bundled skill names mapped to their current replacements.
+ * Pre-0.39 folders (`talking-stick`, `talking-stick-rooms`) still ship as short
+ * redirect stubs because installers from 0.38.0 and earlier refuse an archive
+ * without skills/talking-stick/SKILL.md, but they are never installed.
+ * Installs under any legacy name move to the current name.
  */
 export const LEGACY_SKILL_RENAMES: ReadonlyArray<readonly [legacy: string, current: string]> = [
   ["talking-stick", DEFAULT_SKILL_NAME],
-  ["talking-stick-rooms", "rooms-oversee"]
+  ["talking-stick-rooms", "rooms-keeper"],
+  ["rooms-oversee", "rooms-keeper"]
 ];
 export const LEGACY_SKILL_NAMES: readonly string[] = LEGACY_SKILL_RENAMES.map(([legacy]) => legacy);
 
@@ -82,7 +85,7 @@ export function resolveSharedAgentsSkillsDir(
   options: SkillInstallOptions = {}
 ): string {
   const homeDir = options.homeDir ?? process.env.HOME ?? "";
-  return path.join(homeDir, ".agents", "skills");
+  return assertNotForbiddenTestHome(path.join(homeDir, ".agents", "skills"), "skills");
 }
 
 /**
@@ -116,10 +119,10 @@ export function resolvePrimarySkillTargetPath(
   options: SkillInstallOptions = {}
 ): string {
   const model = skillLoadingModel(harness);
-  if (model === "shared" || model === "shared+proprietary") {
-    return resolveSharedSkillTargetPath(options);
-  }
-  return resolveSkillTargetPath(harness, options);
+  const target = model === "shared" || model === "shared+proprietary"
+    ? resolveSharedSkillTargetPath(options)
+    : resolveSkillTargetPath(harness, options);
+  return assertNotForbiddenTestHome(target, "skills");
 }
 
 export function resolveLegacyOpencodeSkillTargetPath(

@@ -1,6 +1,6 @@
 import type { SqliteDatabase } from "./sqlite.js";
 import type { LaunchAgent } from "./workspace-launch.js";
-import type { WorkerSpec } from "./supervisor/adapter.js";
+import type { WorkerSpec } from "./server/adapter.js";
 
 export interface RoomMovePlan {
   panes: LaunchAgent[];

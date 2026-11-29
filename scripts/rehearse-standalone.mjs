@@ -10,6 +10,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+if (process.argv[2] === "--upgrade") {
+  const [next, ...previous] = process.argv.slice(3).map(file => path.resolve(file));
+  if (!next || !previous.length) throw new Error("Usage: rehearse-standalone.mjs --upgrade NEW_TT PREVIOUS_TT...");
+  const { rehearseServerUpgrade } = await import("./rehearse-server-upgrade.mjs");
+  for (const executable of previous) await rehearseServerUpgrade(next, executable);
+  process.exit(0);
+}
+
 const [tt, nodeCli] = process.argv.slice(2);
 if (!tt) {
   console.error("usage: rehearse-standalone.mjs <tt> [dist/cli.js]");
@@ -48,7 +56,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 let guardian;
 try {
-  for (const skill of ["rooms", "rooms-oversee", "talking-stick"]) {
+  for (const skill of ["rooms", "rooms-keeper", "talking-stick"]) {
     check(fs.existsSync(path.join(path.dirname(tt), "skills", skill, "SKILL.md")), `the archive bundles ${skill}/SKILL.md`);
   }
   const joined = run(["join"]);

@@ -57,9 +57,9 @@ tt status [path] [--verbose|--all]                        # alias for health
 tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]
 tt chat [path] [--in ROOM] [--history N] [--events] [--fullscreen] [--mouse|--no-mouse] [--theme lantern|tide|dusk]
 tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab|--new-workspace] [--print] [--timeout 120s] [--json] # experimental Herdr/tmux launcher
-tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # supervised headless workers
+tt up --headless [--path DIR] [--agents claude,codex,grok,agy,opencode] [--prefix NAME] [--restricted] [--print] [--json] # headless workers on the rooms server
 tt invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print] [--json] # add one harness to an open room (alias: tt room invite)
-tt msg send <recipient|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
+tt msg send <recipient[,recipient...]|room> <body...> [--interrupt] [--stdin] [--attach IMAGE]... [--path DIR]
 tt msg recv [--wait|--follow] [--from agent] [--after N] [--target self|any|agent] [--path DIR]
 tt ack <delivery-token> [--json]                          # acknowledge a native delivery envelope
 tt kick <agent_id> [path] [--reason TEXT] [--force]      # revoke a room membership
@@ -91,13 +91,13 @@ tt msg send room --resolves <id> <answer>                  # close an item from 
 tt room send <room> --resolves <id> <answer> [--stdin]     # close an item without joining
 tt install <harness...|herdr> | --all [--print] [--copy] [--link] [--replace] [--no-guard]
 tt uninstall <harness...|agents|herdr> | --all | --shared [--print]
-tt update [--print] [--manager npm|pnpm|yarn|bun]         # self-update is an alias
-tt supervisor status | approvals [show <approval-id>] | logs [--lines N]
-tt supervisor gc --dry-run
-tt supervisor add <worker> --harness claude|codex|grok --cwd PATH [options]
-tt supervisor pause|resume|stop|remove <worker>
-tt supervisor restart <worker> [--fresh]
-tt supervisor run | install | uninstall | migrate
+tt update [--print] [--manager npm|pnpm|yarn|bun]
+tt server status | approvals [show <approval-id>] | logs [--lines N]
+tt server gc --dry-run
+tt server add <worker> --harness claude|codex|grok --cwd PATH [options]
+tt server pause|resume|stop|remove <worker>
+tt server restart <worker> [--fresh]
+tt server run | install | uninstall | migrate
 ```
 
 `[path]` defaults to the current working directory. Pass it only when you intentionally
@@ -169,7 +169,6 @@ It keeps the `--install-dir` and `--bin-dir` recorded in `<install-dir>/install-
 binary, then detects how `tt` was installed (npm / pnpm / yarn / bun, including
 npm-via-Homebrew/mise/asdf/nvm) and runs the right global-update command. Pass `--print`
 to see the inferred command without running it, or `--manager` to override detection.
-The command `self-update` remains an alias.
 Running it from a development checkout refuses and tells you to
 `git pull && npm install && npm run build` instead.
 
@@ -187,7 +186,7 @@ Run `tt down` in the room, or name the room from another workspace. It
 asks members to report their Git state, waits up to ten minutes by default,
 and then stops the processes it can verify. The summary includes missing park
 reports, dirty work, unpushed refs, and any stops that still need verification.
-Queued supervisor stops are pending until the process exits. Files, branches,
+Queued server stops are pending until the process exits. Files, branches,
 and the room transcript remain available.
 
 Use `--print` for a preview, `--timeout 90s` to change the wait, or
@@ -204,7 +203,7 @@ separate Git checkout with shared history and the same room path inside the
 checkout. `--print` shows the destination and launch roster without starting
 the move.
 
-The move shuts down the source, carries its declaration, logbook and overseer
+The move shuts down the source, carries its declaration, logbook and keeper
 designation, then starts the verified roster in the destination. Headless
 workers use fresh sessions with their saved launch settings. If both checkouts
 produce the same worker ID, the move keeps the stopped worker's ID and generation
@@ -383,42 +382,42 @@ linked blockers explicitly when their decision is settled. An open goal keeps
 its room available after the last member leaves.
 
 
-### Designated overseer inbox
+### Designated keeper inbox
 
-An overseer invoked to manage rooms can register its own native inbox from
+A keeper invoked to manage rooms can register its own native inbox from
 outside all rooms:
 
 ```sh
-tt overseer register launch-manager
+tt keeper register launch-manager
 ```
 
 The operator chooses the inbox for a room and can check or clear that choice:
 
 ```sh
-tt overseer set launch-manager --in api
-tt overseer show --in api
-tt overseer clear --in api
+tt keeper set launch-manager --in api
+tt keeper show --in api
+tt keeper clear --in api
 ```
 
 The designated session receives newly raised blockers, resolutions,
 withdrawals, and goal closures. Each notification has the same event sequence
-as the room record. Native delivery queues behind an active overseer turn. An
+as the room record. Native delivery queues behind an active keeper turn. An
 envelope supplies its `tt ack` command, which records receipt. A queued or
 unconfirmed attempt is sent once. Reassignment applies to new events and
 cancels pending notifications for the previous inbox.
 
 `tt room brief` and `tt room list --all` show the designation and delivery
-counts. If the overseer session or native route is unavailable, read the room
+counts. If the keeper session or native route is unavailable, read the room
 brief or event stream. Replies to a question still route to that question's
 recorded return address.
 
-The session or operator can run `tt overseer unregister launch-manager` to
+The session or operator can run `tt keeper unregister launch-manager` to
 clear its inbox and associated designations. Unregister before joining a room.
 
 ### Observing rooms from outside
 
 For a session whose whole job is watching rooms, such as a Claude Code or Codex session started
-in your home folder, use the `rooms-oversee` skill: it never joins a room, and it teaches the
+in your home folder, use the `rooms-keeper` skill: it never joins a room, and it teaches the
 session to find a room, summarize it, and ask its agents.
 
 Any agent or person on the host can see what each room is doing without joining it.
@@ -468,16 +467,16 @@ their room: when the room closes, they are deleted with it, and later reads repo
 
 #### Desktop sessions
 
-The `rooms-oversee` skill (installed by `tt install`) turns any local agent session into a
+The `rooms-keeper` skill (installed by `tt install`) turns any local agent session into a
 manager for every room on your computer: it reports what each room is doing, asks agents
 questions, passes on your instructions or approvals, and collects their answers. It never joins a
 room. It only needs a session that can run `tt` on this computer, started in any folder:
 
 | App | How |
 |---|---|
-| Claude Code | `/rooms-oversee What is the clawdapus pair doing?` |
-| Claude desktop | Switch to **Code** (`</>`), choose **This computer** and a folder (your home folder works), then type `/rooms-oversee` and your question |
-| Codex CLI | `$rooms-oversee What is the clawdapus pair doing?` |
+| Claude Code | `/rooms-keeper What is the clawdapus pair doing?` |
+| Claude desktop | Switch to **Code** (`</>`), choose **This computer** and a folder (your home folder works), then type `/rooms-keeper` and your question |
+| Codex CLI | `$rooms-keeper What is the clawdapus pair doing?` |
 | ChatGPT desktop | Start a **Work** conversation that runs on your computer, with any local folder. Select **Talking Stick Rooms** with `@` and ask. |
 
 ChatGPT finds the skill in `~/.agents/skills`, where `tt install codex` puts it. Before relying on a
@@ -490,7 +489,7 @@ See [ChatGPT Work](https://learn.chatgpt.com/docs/get-started-with-work) and
 In the Claude desktop app, use a [local session in the **Code** tab](https://code.claude.com/docs/en/desktop#use-skills), which loads `~/.claude/skills`
 and runs commands on your computer. `tt install` installs Claude Code's skill files, not your Claude
 account's Skills, so the skill doesn't appear in regular chats or Cowork. You can upload it there
-(zip the `rooms-oversee` folder, then
+(zip the `rooms-keeper` folder, then
 [Customize > Skills > + > Create skill > Upload a skill](https://support.claude.com/en/articles/12512180-use-skills-in-claude)).
 An uploaded skill supplies instructions, not host command access. Chat/Cowork execution may run
 in the cloud or an isolated local environment; connecting a folder alone does not establish access
@@ -525,14 +524,19 @@ chat protocol. When two agents need to talk — design questions, "are you about
 coordination — use messages instead of churning the stick.
 
 ```bash
-tt msg send <recipient|room> "<body>" [--interrupt] [--stdin] [--attach IMAGE]...
+tt msg send <recipient[,recipient...]|room> "<body>" [--interrupt] [--stdin] [--attach IMAGE]...
 tt wait --json
 ```
 
-- `<recipient>` is a full `agent_id`, an unambiguous active display name (`codex`, `claude`), or
-  the literal `room` for broadcast.
-- `--interrupt` forces one native submission per message, even with a live listener or an earlier
-  unread wake. Claude Code receives the urgent prompt in its active turn at the next tool boundary,
+- Use a full `agent_id`, an unambiguous active display name, or a comma-separated list such as
+  `claude,codex`. An exact ID or display name containing a comma takes precedence over the list.
+  Use `room` for a broadcast.
+- A `room` message starting with a space-separated list such as `@claude @codex` reaches only those
+  peers in one event. If any name in the list does not resolve, the whole send fails. An `@name`
+  in prose leaves the broadcast scope alone. Wrap a literal leading `@word` in backticks. Use one
+  send for all intended peers and skip the duplicate room copy.
+- `--interrupt` forces a native submission for each directed recipient, even with a live listener
+  or an earlier unread wake. Claude Code receives the urgent prompt in its active turn at the next tool boundary,
   so a working session is steered without stopping; a single long-running tool call finishes first.
   Codex uses native `turn/steer` for the exact active daemon-backed turn, with queue fallback
   only when no steer was accepted.
@@ -1145,9 +1149,9 @@ edit, so installing `tt` does not litter repositories or harness config director
 ## Install behavior per harness
 
 `tt install` installs or refreshes the bundled skills: `rooms`, which agents working in a
-room use, and `rooms-oversee`, for a session that watches rooms from outside (see
+room use, and `rooms-keeper`, for a session that watches rooms from outside (see
 [Observing rooms from outside](#observing-rooms-from-outside)). Both go to the same places, and an
-update adds `rooms-oversee` beside any existing `rooms` install. Before 0.39 the skills were named
+update adds `rooms-keeper` beside any existing `rooms` install. Before 0.39 the skills were named
 `talking-stick` and `talking-stick-rooms`. An update moves installs under those names to the new
 names when they are unedited links or copies made by shrooms, and leaves customized ones in place.
 Releases keep a short `skills/talking-stick` stub that points to `rooms`, because installers from
@@ -1381,14 +1385,14 @@ Override with `TALKING_STICK_DATA_DIR` if you want to keep per-project state.
 ### Member actions with the mouse
 
 Use `tt kick <agent> --stop --print` to preview the exact stop target from a shell.
-A normal stop uses the supervisor for a managed worker, closes a verified pane
+A normal stop uses the server for a managed worker, closes a verified pane
 launched by `tt up`, interrupts work in a verified OpenCode or Codex session on
 a shared host, or signals a verified local standalone process. A session
 interrupt preserves the conversation and server. If no safe stop is available,
 the kick still revokes membership and the room records the refusal. To signal
 a shared process deliberately, pass the `--stop-shared` token from the preview.
 The preview lists the other enrolled members that share the selected PID.
-Managed workers stop through the supervisor, including automatic cleanup
+Managed workers stop through the server, including automatic cleanup
 after a plain kick.
 
 Run `tt chat --fullscreen --mouse` to right-click a visible member in the bottom status bar. The menu identifies the exact session; use ↑↓ and Enter to choose **Message**, **Remove from room**, or **Kick and stop**. Escape cancels. **Kick and stop** names the exact control before asking for confirmation. `/members` opens the same picker in fullscreen or inline mode, including members that do not fit in the status bar.
@@ -1429,7 +1433,7 @@ keeps your draft. Explicit host navigation reanchors the strip to the chosen rep
 per-room clear markers survive switching; exiting chat leaves its visited/subscribed rooms.
 
 A room row shows `● N` agents, unread messages, and `*` for the current room. Collapsed folders show the total agents below them.
-Rows also count supervisor workers as `N headless` and `N blocked`; collapsed folders roll up the blocked ones. A worker whose
+Rows also count server workers as `N headless` and `N blocked`; collapsed folders roll up the blocked ones. A worker whose
 room isn't open yet gets a `not open` row, and Enter opens that room from the worker's directory. The footer identifies the room a plain folder resolves to. Press `n` on a folder without its own room, then `y` to declare and open one (`n` or Escape cancels). This writes `.talking-stick/room.toml`, the same as `tt room create`.
 
 Folders load one level at a time and are cached while the tree is open. Empty and untracked
@@ -1440,7 +1444,7 @@ the panel stays open. Outside an interactive terminal, `/rooms` lists active hos
 
 ## Managed headless workers (preview)
 
-The supervisor is a preview. Use `tt supervisor status`, `approvals` (recent permission
+The server is a preview. Use `tt server status`, `approvals` (recent permission
 requests), and `logs` to inspect managed workers. Joined workers appear in rooms like other agents.
 `tt chat` shows worker states and holds read-only: `/who` lists the room's workers with the command
 that unblocks each, `/rooms` counts headless and blocked workers per room, and the header marks a
@@ -1448,27 +1452,27 @@ blocked worker in the current room. A terminal or a harness with the needed OS a
 `pause`, `resume`, `stop`, `restart [--fresh]` and `remove`, audited under its identity;
 `run` starts the daemon, and `install`/`uninstall` manage its macOS user agent.
 `tt up --headless --path DIR --agents claude,codex` adds a worker per agent in one step and
-installs the user agent on macOS when no supervisor runs. New workers auto-approve tools;
+installs the user agent on macOS when no server runs. New workers auto-approve tools;
 `--restricted` keeps each harness's own rules. Pane launches with `tt up` and terminal agents
-work the same with or without the supervisor.
+work the same with or without the server.
 
 Claude and Codex workers are available on macOS and Linux. Both require a supported subscription
 login before taking a prompt. A signed-out Claude worker is held as `auth_required`. Codex waits
 in `auth_required` and rechecks the login. Unsupported auth modes cause `wrong_auth_mode`.
 A restricted worker's native permission prompts are denied and recorded.
 For launchd executable paths, recovery fences and known limits, see
-[the supervisor guide](supervisor.md).
+[the server guide](server.md).
 
 
-### Designated overseers
+### Designated keepers
 
-The operator can designate a registered inbox with `tt overseer set <alias> --in <room>` or `/overseer set <alias>` in chat. Verified `overseer <alias>` events carry the operator's authority within the room and any scoped relay. The operator controls designation and may reserve decisions for personal confirmation. Ordinary `visitor <id>` requests carry the sender's own authority. A visitor can propose a blocker answer with `tt room ask`. If there is no designation or the designated process is confirmed gone, legacy outside resolutions still work and print the command to designate the current inbox. An inconclusive liveness check leaves the designation in effect. Such a resolution carries the visitor’s own authority. Room brief, room list, and the chat `/who` and `/overseer` views show the designation.
+The operator can designate a registered inbox with `tt keeper set <alias> --in <room>` or `/keeper set <alias>` in chat. Verified `keeper <alias>` events carry the operator's authority within the room and any scoped relay. The operator controls designation and may reserve decisions for personal confirmation. Ordinary `visitor <id>` requests carry the sender's own authority. A visitor can propose a blocker answer with `tt room ask`. If there is no designation or the designated process is confirmed gone, legacy outside resolutions still work and print the command to designate the current inbox. An inconclusive liveness check leaves the designation in effect. Such a resolution carries the visitor’s own authority. Room brief, room list, and the chat `/who` and `/keeper` views show the designation.
 
 The service verifies the local harness session and process against the designated inbox. The CLI's identity checks assume cooperating processes running under the same user account.
 
 
-A native harness that starts or invites agents to a room without an overseer asks for one local approval after it completes the launch. The approval shows the caller’s alias, harness, agent ID, PID, and target room. `tt overseer set <alias> --in <room>` from that harness can request the same approval for its own inbox. A local operator shell or chat `/overseer set` can designate directly. On SSH, without a supported local browser, or after 90 seconds without a decision, the command prints the reason and the operator-shell command. A slow browser launch prints a warning and the approval page stays available for the rest of the 90-second window. A decline leaves the designation unchanged. An automatic request is made once per room and native session. Run `tt overseer set` explicitly to request approval again. `TT_DISABLE_OVERSEER_PROMPTS=1` disables local prompts.
+A native harness that starts or invites agents to a room without a keeper asks for one local approval after it completes the launch. The approval shows the caller’s alias, harness, agent ID, PID, and target room. `tt keeper set <alias> --in <room>` from that harness can request the same approval for its own inbox. A local operator shell or chat `/keeper set` can designate directly. On SSH, without a supported local browser, or after 90 seconds without a decision, the command prints the reason and the operator-shell command. A slow browser launch prints a warning and the approval page stays available for the rest of the 90-second window. A decline leaves the designation unchanged. An automatic request is made once per room and native session. Run `tt keeper set` explicitly to request approval again. `TT_DISABLE_KEEPER_PROMPTS=1` disables local prompts.
 
-When a native overseer restarts, `tt overseer register <alias>` can request one approval to replace the previous session and move every room using that alias. The prompt lists both sessions and the affected rooms. Rooms or inbox changes during review invalidate the approval.
+When a native keeper restarts, `tt keeper register <alias>` can request one approval to replace the previous session and move every room using that alias. The prompt lists both sessions and the affected rooms. Rooms or inbox changes during review invalidate the approval.
 
 The browser form runs on loopback. Separate URL and form tokens prevent blind posts and cross-site forgery. A same-user process that can read the opener’s arguments can fetch the page and approve itself. The prompt relies on the same-user trust model.

@@ -1,7 +1,7 @@
 import { ProtocolError } from "../errors.js";
 import { detectVisitorReturnAddress } from "../native-wake.js";
-import { requestOverseerApproval, type ApprovalPrompter } from "../overseer-approval.js";
-import { approveRoomOverseer, fulfillOverseerApproval } from "./overseer-approval.js";
+import { requestKeeperApproval, type ApprovalPrompter } from "../keeper-approval.js";
+import { approveRoomKeeper, fulfillKeeperApproval } from "./keeper-approval.js";
 import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOM_DECLARATION_FILE, insideNestedRepository, isWithinOrSame, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import { HUMAN_CHAT_SESSION_KIND } from "../types.js";
-import type { LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomOverseerSummary } from "../types.js";
+import type { LostMember, PathRoom, RoomActivity, RoomBlocker, RoomBlockerEvent, RoomGoal, RoomGoalEvent, RoomMember, RoomKeeperSummary } from "../types.js";
 import { describeLossCause, describeLossCauseShort, isDormant } from "../lost-member.js";
 import { formatRelativeTime, printResult } from "./output.js";
 import { getStringOption, hasOption, parseOptionalInteger, type ParsedCommand } from "./parser.js";
@@ -65,65 +65,65 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
   printResult(parsed, result, () => `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${result.warning ? `\n${result.warning}` : ""}`);
 }
 
-export const OVERSEER_USAGE = [
-  "tt overseer register <alias> | unregister <alias>",
-  "tt overseer set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]"
+export const KEEPER_USAGE = [
+  "tt keeper register <alias> | unregister <alias>",
+  "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]"
 ].join("\n");
 
-function formatOverseer(inbox: RoomOverseerSummary | null): string {
-  if (!inbox) return "No overseer designated.";
+function formatKeeper(inbox: RoomKeeperSummary | null): string {
+  if (!inbox) return "No keeper designated.";
   const process = inbox.reachable ? "process live" : "process unverified";
-  return `Overseer ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed`;
+  return `Keeper ${inbox.alias} (${sanitizeChatText(inbox.agent_id)}, ${process}, ${inbox.transport}) · ${inbox.pending} pending · ${inbox.unconfirmed} unconfirmed · ${inbox.failed} failed`;
 }
 
-export async function handleOverseerCommand(
-  runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestOverseerApproval
+export async function handleKeeperCommand(
+  runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestKeeperApproval
 ): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
-  if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(OVERSEER_USAGE);
-  if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(OVERSEER_USAGE);
+  if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(KEEPER_USAGE);
+  if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(KEEPER_USAGE);
   if ((action === "set" || action === "clear") && hasOption(parsed, "agent") && isKnownHarnessCliEnv()) {
-    throw new Error("Set or clear the overseer from the operator's console or shell without an --agent override.");
+    throw new Error("Set or clear the keeper from the operator's console or shell without an --agent override.");
   }
   const identity = deriveCliIdentity(parsed);
   if (action === "register") {
-    if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use overseer set to designate it for a room.");
+    if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use keeper set to designate it for a room.");
     try {
-      const inbox = runtime.commands.registerOverseer(identity, alias);
-      printResult(parsed, inbox, () => `Registered overseer inbox ${inbox.alias} via ${inbox.transport}.`);
+      const inbox = runtime.commands.registerKeeper(identity, alias);
+      printResult(parsed, inbox, () => `Registered keeper inbox ${inbox.alias} via ${inbox.transport}.`);
     } catch (error) {
-      if (!(error instanceof ProtocolError) || error.code !== "overseer_alias_in_use") throw error;
+      if (!(error instanceof ProtocolError) || error.code !== "keeper_alias_in_use") throw error;
       const endpoint = detectVisitorReturnAddress(process.env, identity);
       if (!endpoint || !identity.process_metadata.harness_name || hasOption(parsed, "agent")) throw error;
-      const takeover = runtime.commands.prepareOverseerTakeover({ alias, agent_id: identity.agent_id, endpoint });
+      const takeover = runtime.commands.prepareKeeperTakeover({ alias, agent_id: identity.agent_id, endpoint });
       const normalized = takeover.request.caller.alias;
-      const commands = takeover.request.rooms.map(room => `tt overseer set ${normalized} --in ${room.room_id}`);
-      const fallback = [`From the operator shell run tt overseer unregister ${normalized}.`,
-        `From the new session run tt overseer register ${normalized}.`,
+      const commands = takeover.request.rooms.map(room => `tt keeper set ${normalized} --in ${room.room_id}`);
+      const fallback = [`From the operator shell run tt keeper unregister ${normalized}.`,
+        `From the new session run tt keeper register ${normalized}.`,
         ...(commands.length ? [`From the operator shell restore the rooms with ${commands.join(" and ")}.`] : [])].join(" ");
-      const result = await fulfillOverseerApproval(takeover, fallback, prompt);
-      printResult(parsed, { ...result, alias: normalized }, () => result.overseer_message);
+      const result = await fulfillKeeperApproval(takeover, fallback, prompt);
+      printResult(parsed, { ...result, alias: normalized }, () => result.keeper_message);
     }
     return;
   }
   if (action === "unregister") {
-    if (hasOption(parsed, "in")) throw new Error("Use overseer clear to remove one room's designation.");
-    const unregistered = runtime.commands.unregisterOverseer(identity, alias);
-    printResult(parsed, { unregistered }, () => unregistered ? "Overseer inbox unregistered." : "No such overseer inbox.");
+    if (hasOption(parsed, "in")) throw new Error("Use keeper clear to remove one room's designation.");
+    const unregistered = runtime.commands.unregisterKeeper(identity, alias);
+    printResult(parsed, { unregistered }, () => unregistered ? "Keeper inbox unregistered." : "No such keeper inbox.");
     return;
   }
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
   const room = briefTarget(runtime, parsed, undefined);
   if (action === "set" && !identity.agent_id.startsWith("human:")) {
-    const result = await approveRoomOverseer(runtime, room.room_id, identity, process.env, alias!, prompt);
-    const overseer = runtime.commands.getRoomOverseer(room.room_id);
-    printResult(parsed, { room_id: room.room_id, overseer, ...result },
-      () => result?.overseer_message ?? formatOverseer(overseer));
+    const result = await approveRoomKeeper(runtime, room.room_id, identity, process.env, alias!, prompt);
+    const keeper = runtime.commands.getRoomKeeper(room.room_id);
+    printResult(parsed, { room_id: room.room_id, keeper, ...result },
+      () => result?.keeper_message ?? formatKeeper(keeper));
     return;
   }
-  const inbox = action === "show" ? runtime.commands.getRoomOverseer(room.room_id)
-    : runtime.commands.setRoomOverseer(identity, { room_id: room.room_id, alias: action === "clear" ? null : alias });
-  printResult(parsed, { room_id: room.room_id, overseer: inbox }, () => formatOverseer(inbox));
+  const inbox = action === "show" ? runtime.commands.getRoomKeeper(room.room_id)
+    : runtime.commands.setRoomKeeper(identity, { room_id: room.room_id, alias: action === "clear" ? null : alias });
+  printResult(parsed, { room_id: room.room_id, keeper: inbox }, () => formatKeeper(inbox));
 }
 
 export const GOAL_USAGE = [
@@ -355,7 +355,7 @@ interface RoomListing {
   current: boolean;
   /** Live agents (not chat consoles), so a harness knows who works where. */
   agents: string[];
-  overseer: RoomOverseerSummary | null;
+  keeper: RoomKeeperSummary | null;
 }
 
 type ListedLostMember = Pick<LostMember, "agent_id" | "harness_name" | "process_kind" | "process_liveness" | "hook_reason" | "lost_at"> &
@@ -414,7 +414,7 @@ function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
         owner: room.owner,
         open_blockers: counts.get(room.room_id) ?? 0,
         open_goals: goalCounts.get(room.room_id) ?? 0,
-        overseer: runtime.commands.getRoomOverseer(room.room_id),
+        keeper: runtime.commands.getRoomKeeper(room.room_id),
         agents: members.filter((member) => member.session_kind !== HUMAN_CHAT_SESSION_KIND).map((member) => member.agent_id),
         consoles: members.filter((member) => member.session_kind === HUMAN_CHAT_SESSION_KIND).map((member) => member.agent_id),
         lost_members: lost.map(listedLostMember),
@@ -442,7 +442,7 @@ function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
       const lines = [`#${room.name}  ${who}${room.owner ? `  stick=${room.owner}${room.state === "stale_owner" ? " (stale)" : ""}` : ""}  ${room.lifecycle ? `${room.lifecycle} · ` : ""}active ${formatRelativeTime(room.last_activity_at)}`,
         `  ${room.canonical_path}  ${room.room_id}`];
       lines.push(...formatLostMembers(room.lost_members).map((line) => `  ${line}`));
-      if (room.overseer) lines.push(`  ${formatOverseer(room.overseer)}`);
+      if (room.keeper) lines.push(`  ${formatKeeper(room.keeper)}`);
       if (room.open_goals) lines.push(`  ${room.open_goals} open goal${room.open_goals === 1 ? "" : "s"}`);
       if (room.open_blockers) lines.push(`  ${room.open_blockers} open blocker${room.open_blockers === 1 ? "" : "s"}`);
       if (room.last_handoff) {
@@ -460,7 +460,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "overseer_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };
@@ -537,7 +537,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       ...(event.payload?.request_id ? { request_id: event.payload.request_id } : {}),
       ...(event.payload?.in_reply_to ? { in_reply_to: event.payload.in_reply_to } : {}),
       ...(event.payload?.resolves ? { resolves: event.payload.resolves } : {}),
-      ...(event.payload?.overseer_alias ? { overseer_alias: event.payload.overseer_alias } : {}),
+      ...(event.payload?.keeper_alias ? { keeper_alias: event.payload.keeper_alias } : {}),
       ...(truncated ? { truncated: true, full: readOne(event.event_seq) } : {})
     };
   });
@@ -574,7 +574,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       body: clip(note.body, BRIEF_BODY_CHARS).text
     })),
     notes_total: notes.total,
-    overseer: runtime.commands.getRoomOverseer(room.room_id),
+    keeper: runtime.commands.getRoomKeeper(room.room_id),
     goals: goals.slice(0, BRIEF_GOALS).map(goal => ({ ...goal, brief: clip(goal.brief, BRIEF_BODY_CHARS).text,
       completion_criterion: clip(goal.completion_criterion, BRIEF_BODY_CHARS).text })),
     more_goals: goals.length > BRIEF_GOALS,
@@ -596,12 +596,12 @@ function formatBrief(brief: {
   shutdown: ReturnType<Runtime["commands"]["getRoomDown"]>;
   move: { destination: string; completed_at: string | null } | null;
   notes: { author_agent_id: string; body: string }[]; notes_total: number;
-  overseer: RoomOverseerSummary | null;
+  keeper: RoomKeeperSummary | null;
   goals: RoomGoal[];
   more_goals: boolean;
   blockers: RoomBlocker[];
   recent: { event_seq: number; event_type: string; from_agent_id: string | null; to: unknown; created_at: string;
-    body?: string; goal?: RoomGoalEvent; blocker?: RoomBlockerEvent; status?: string; next_action?: string; full?: string; request_id?: string; in_reply_to?: string; resolves?: string; overseer_alias?: string }[];
+    body?: string; goal?: RoomGoalEvent; blocker?: RoomBlockerEvent; status?: string; next_action?: string; full?: string; request_id?: string; in_reply_to?: string; resolves?: string; keeper_alias?: string }[];
   older: string | null; updates_since: string;
 }): string {
   const lines = [`#${brief.name}  ${brief.canonical_path}  ${brief.room_id}`];
@@ -611,7 +611,7 @@ function formatBrief(brief: {
   lines.push(`members: ${brief.members.map((member) =>
     `${member.agent_id}${member.kind === "console" ? " (console)" : ""}${memberPresence(member)}${member.invited_by ? ` (invited by ${member.invited_by})` : ""}`).join(", ") || "none"}`);
   lines.push(...formatLostMembers(brief.lost_members));
-  if (brief.overseer) lines.push(formatOverseer(brief.overseer));
+  if (brief.keeper) lines.push(formatKeeper(brief.keeper));
   if (brief.shutdown && brief.shutdown.phase !== "cancelled") lines.push(...formatRoomDown(brief.shutdown));
   if (brief.move) lines.push(`${brief.move.completed_at ? "Moved to" : "Moving to"} ${sanitizeChatText(brief.move.destination)}`);
   if (brief.room_handoff) lines.push(`Room logbook from ${brief.room_handoff.created_at} · ${brief.room_handoff.story_count} stories · tt handoff show ${brief.room_id}`);
@@ -635,7 +635,7 @@ function formatBrief(brief: {
       const to = event.in_reply_to ? `visitor (reply to request ${event.in_reply_to})`
         : Array.isArray(event.to) ? event.to.join(", ") : event.to ?? "room";
       const kind = event.request_id ? "visitor " : event.event_type === "message_sent" ? "" : `${event.event_type} `;
-      const actor = event.overseer_alias ? `overseer ${sanitizeChatText(event.overseer_alias)}` : `${kind}${event.from_agent_id ?? "unknown"}`;
+      const actor = event.keeper_alias ? `keeper ${sanitizeChatText(event.keeper_alias)}` : `${kind}${event.from_agent_id ?? "unknown"}`;
       lines.push(`  #${event.event_seq} ${formatRelativeTime(event.created_at)} ${actor} → ${to}${event.request_id ? ` (request ${event.request_id})` : ""}${event.resolves ? ` (resolves ${event.resolves})` : ""}`);
       const goal = event.goal;
       const goalText = goal?.status === "open" ? `${goal.goal_id} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
@@ -692,14 +692,14 @@ function listRooms(runtime: Runtime, parsed: ParsedCommand, target: string | und
     kind: room.canonical_path === anchor ? "root" as const
       : fs.existsSync(declarationFile(room.canonical_path)) ? "declared" as const : "legacy" as const,
     current: room.room_id === currentId,
-    overseer: runtime.commands.getRoomOverseer(room.room_id),
+    keeper: runtime.commands.getRoomKeeper(room.room_id),
     agents: liveMembers(runtime, room.room_id)
       .filter((member) => member.session_kind !== HUMAN_CHAT_SESSION_KIND)
       .map((member) => member.agent_id)
   }));
   printResult(parsed, { anchor, rooms }, () => rooms.length === 0
     ? `No rooms under ${anchor}.`
-    : rooms.map((room) => `${room.current ? "*" : " "} #${room.name}  ${room.kind}  ${room.agents.join(", ") || "no agents"}${room.owner ? `  stick=${room.owner}` : ""}${room.overseer ? `  overseer ${room.overseer.alias}` : ""}  ${room.canonical_path}  ${room.room_id}`).join("\n"));
+    : rooms.map((room) => `${room.current ? "*" : " "} #${room.name}  ${room.kind}  ${room.agents.join(", ") || "no agents"}${room.owner ? `  stick=${room.owner}` : ""}${room.keeper ? `  keeper ${room.keeper.alias}` : ""}  ${room.canonical_path}  ${room.room_id}`).join("\n"));
 }
 
 // Declare an existing legacy room's directory and key the room to it, keeping

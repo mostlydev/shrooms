@@ -5,7 +5,7 @@ import { afterEach, expect, test } from "vitest";
 import { parseHarnessList, planSessionHooks, runAction } from "../src/install.js";
 import { planSkillInstall, resolvePrimarySkillTargetPath } from "../src/skill-install.js";
 import { parseLaunchAgents } from "../src/workspace-launch.js";
-import { builtinAdapters } from "../src/supervisor/adapters/index.js";
+import { builtinAdapters } from "../src/server/adapters/index.js";
 
 const supported = [
   { executable: "claude", install: "claude-code", worker: "claude", skills: [".claude", "skills"], hooks: [".claude", "settings.json"] },
@@ -34,7 +34,7 @@ test.each(supported)("$executable ships both skills, lifecycle hooks, and a resu
   expect(parseHarnessList([harness.executable])).toEqual([harness.install]);
   expect(parseLaunchAgents(harness.executable)).toEqual([harness.worker]);
 
-  for (const skillName of ["rooms", "rooms-oversee"]) {
+  for (const skillName of ["rooms", "rooms-keeper"]) {
     const skillOptions = { ...options, skillName };
     const destination = path.join(homeDir, ...harness.skills, skillName);
     expect(resolvePrimarySkillTargetPath(harness.install, skillOptions)).toBe(destination);

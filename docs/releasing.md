@@ -13,7 +13,7 @@
    on x64 and arm64, plus Windows x64) and publishes the archives and `checksums.txt` to GitHub.
 5. Check the tag target, assets, and checksums. Install the matching platform archive in
    temporary locations and run `tt --version`. For a standalone update check, install the
-   previous release there, run `tt self-update`, and verify the active version and skill links.
+   previous release there, run `rooms update`, and verify the active version and skill links.
 
 GitHub is the distribution channel for standalone releases. The npm package stopped updating
 after 0.23.0.
@@ -22,7 +22,7 @@ after 0.23.0.
 
 Claude Code, Codex, Grok Build, and Antigravity are the supported toolchains.
 CI checks that each installs both packaged skills and its native lifecycle hook,
-and provides a supervisor adapter for startup, prompting, resuming, and cancellation
+and provides a server adapter for startup, prompting, resuming, and cancellation
 on platforms that support managed process groups.
 
 When a release changes a toolchain, check it with the real harness in a temporary

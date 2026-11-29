@@ -8,10 +8,10 @@ import { TalkingStickCommands, TalkingStickService } from "../src/index.js";
 import { kickAndStop, previewKickStop } from "../src/cli/kick-stop.js";
 import { createSystemProcessInspector } from "../src/process-utils.js";
 import { deriveHumanCliIdentity } from "../src/identity.js";
-import { SupervisorStore } from "../src/supervisor/state.js";
-import { prepareSupervisorRoot } from "../src/supervisor/root.js";
-import { supervisorPaths } from "../src/supervisor/run.js";
-import { deliveryTokenHash } from "../src/supervisor/membership-gc.js";
+import { ServerStore } from "../src/server/state.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { deliveryTokenHash } from "../src/server/membership-gc.js";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); vi.unstubAllEnvs(); });
@@ -24,7 +24,7 @@ async function setup() {
   const project = path.join(base, "project");
   fs.mkdirSync(project);
   vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
-  vi.stubEnv("TT_SUPERVISOR_STATE_DIR", state);
+  vi.stubEnv("TT_SERVER_STATE_DIR", state);
   const host = os.hostname();
   const service = new TalkingStickService({ dataDir, hostId: host, processLivenessChecker: () => "alive" });
   cleanups.push(() => service.close());
@@ -84,21 +84,21 @@ test.skipIf(process.platform === "win32")("shared process is preserved unless th
   expect(await t.exited).toEqual([null, "SIGTERM"]);
 });
 
-test.skipIf(process.platform === "win32")("managed stops queue through the supervisor and leave signals to that daemon", async () => {
+test.skipIf(process.platform === "win32")("managed stops queue through the server and leave signals to that daemon", async () => {
   const t = await setup();
   t.member("claude:worker", { session: "native-1" });
-  const paths = supervisorPaths(prepareSupervisorRoot(t.dataDir).dir);
-  const store = new SupervisorStore(paths.database);
+  const paths = serverPaths(prepareServerRoot(t.dataDir).dir);
+  const store = new ServerStore(paths.database);
   cleanups.push(() => store.close());
   store.addWorker({ worker_id: "worker", harness: "claude", cwd: t.project, env: [],
     permissions: { harness: "claude", mode: "default" } }, "human:operator", "now");
   store.recordGeneration({ worker_id: "worker", generation: 1, pid: t.pid, process_started_at: t.startedAt,
     pgid: t.pid, state: "idle", session_id: "native-1", started_at: "now", delivery_token_hash: deliveryTokenHash("test") });
-  expect(t.preview("claude:worker")).toMatchObject({ method: "none", description: expect.stringContaining("belongs to the supervisor") });
-  t.service.registerNativeWakeEndpoint({ room_id: t.room, agent_id: "claude:worker", transport: "supervisor",
+  expect(t.preview("claude:worker")).toMatchObject({ method: "none", description: expect.stringContaining("belongs to the server") });
+  t.service.registerNativeWakeEndpoint({ room_id: t.room, agent_id: "claude:worker", transport: "server",
     address: `${paths.socket}#worker@1`, secret: "test", host_id: t.host, harness_session_id: "harness:native-1" });
-  expect(t.preview("claude:worker")).toMatchObject({ method: "supervisor", description: expect.stringContaining("worker#1") });
-  expect((await t.kick("claude:worker")).stop.result).toBe("Supervisor stop queued for worker#1.");
+  expect(t.preview("claude:worker")).toMatchObject({ method: "server", description: expect.stringContaining("worker#1") });
+  expect((await t.kick("claude:worker")).stop.result).toBe("Server stop queued for worker#1.");
   expect(store.worker("worker")?.desired).toBe("stopped");
   expect(t.child.signalCode).toBeNull();
 });

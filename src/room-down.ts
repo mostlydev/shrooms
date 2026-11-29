@@ -35,7 +35,7 @@ interface MemberRow {
   agent_id: string;
   request_event_seq: number | null;
   identity_json: string | null;
-  supervisor_address: string | null;
+  server_address: string | null;
   park_status: ParkStatus;
   report_json: string | null;
   parked_at: string | null;
@@ -51,7 +51,7 @@ export interface RoomDownMember {
   agent_id: string;
   request_event_seq: number | null;
   identity: RoomDownIdentity | null;
-  supervisor_address: string | null;
+  server_address: string | null;
   park_status: ParkStatus;
   report: ParkReport | null;
   parked_at: string | null;
@@ -120,11 +120,11 @@ export class RoomDownStore {
       .run(attempt.attempt_id, attempt.room_id, attempt.actor, attempt.started_at, attempt.deadline_at);
   }
 
-  addMember(attemptId: string, agentId: string, request: { seq: number; identity: RoomDownIdentity; supervisorAddress: string | null } | null): void {
+  addMember(attemptId: string, agentId: string, request: { seq: number; identity: RoomDownIdentity; serverAddress: string | null } | null): void {
     this.db.prepare(`INSERT OR IGNORE INTO room_down_members
-      (attempt_id, agent_id, request_event_seq, identity_json, supervisor_address, park_status) VALUES (?, ?, ?, ?, ?, ?)`)
+      (attempt_id, agent_id, request_event_seq, identity_json, server_address, park_status) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(attemptId, agentId, request?.seq ?? null, request ? JSON.stringify(request.identity) : null,
-        request?.supervisorAddress ?? null, request ? "requested" : "not_joined");
+        request?.serverAddress ?? null, request ? "requested" : "not_joined");
   }
 
   park(attemptId: string, agentId: string, report: ParkReport, at: string): void {

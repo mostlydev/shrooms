@@ -4,7 +4,7 @@ import path from "node:path";
 import { openSqlite, type SqliteDatabase } from "./sqlite.js";
 import { resolveDataDir } from "./config.js";
 import { RENAME_NOTICE_ID } from "./profile-notices.js";
-import { membershipGcSchema } from "./supervisor/membership-gc.js";
+import { membershipGcSchema } from "./server/membership-gc.js";
 
 export type { SqliteDatabase } from "./sqlite.js";
 
@@ -555,7 +555,7 @@ const migrations: Migration[] = [
   {
     id: 31,
     name: "managed_delivery_fence",
-    // A batch a supervisor fenced for writing is held like a possibly accepted steer.
+    // A batch a server fenced for writing is held like a possibly accepted steer.
     up: `DROP TRIGGER IF EXISTS protect_native_steering_expiry;
     CREATE TRIGGER protect_native_steering_expiry
       BEFORE UPDATE OF awaiting_wait, batch_id ON member_wake_endpoints
@@ -804,6 +804,43 @@ const migrations: Migration[] = [
       status TEXT NOT NULL CHECK (status IN ('requested', 'declined', 'needs_operator', 'approved')),
       PRIMARY KEY (room_id, host_id, harness_session_id)
     );`
+  }, {
+    id: 47,
+    name: "rename_keeper_tables",
+    up: `ALTER TABLE overseer_inboxes RENAME TO keeper_inboxes;
+    ALTER TABLE room_overseers RENAME TO room_keepers;
+    DROP INDEX IF EXISTS overseer_deliveries_pending;
+    ALTER TABLE overseer_deliveries RENAME TO keeper_deliveries;
+    CREATE INDEX keeper_deliveries_pending ON keeper_deliveries (room_id, event_seq) WHERE status = 'pending';
+    ALTER TABLE overseer_automatic_approval_requests RENAME TO keeper_automatic_approval_requests;
+    UPDATE keeper_deliveries
+      SET error = 'keeper_' || substr(error, 10)
+      WHERE error LIKE 'overseer_%';
+    UPDATE room_events
+      SET event_type = 'keeper_changed'
+      WHERE event_type = 'overseer_changed';
+    UPDATE room_events
+      SET payload_json = json_remove(
+        json_set(payload_json, '$.keeper_alias', json_extract(payload_json, '$.overseer_alias')),
+        '$.overseer_alias'
+      )
+      WHERE payload_json IS NOT NULL
+        AND json_valid(payload_json)
+        AND json_type(payload_json, '$.overseer_alias') IS NOT NULL;`
+  }, {
+    id: 48,
+    name: "rename_worker_server_transport",
+    up: `ALTER TABLE room_down_members RENAME COLUMN supervisor_address TO server_address;
+    UPDATE room_members SET standby_transport = 'server' WHERE standby_transport = 'supervisor';
+    UPDATE member_wake_endpoints SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE interrupt_deliveries SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE visitor_requests SET return_transport = 'server' WHERE return_transport = 'supervisor';
+    UPDATE visitor_reply_deliveries SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE keeper_deliveries SET transport = 'server' WHERE transport = 'supervisor';
+    UPDATE member_wake_endpoints SET last_error = 'server_' || substr(last_error, 12)
+      WHERE substr(last_error, 1, 11) = 'supervisor_';
+    UPDATE room_members SET standby_last_error = 'server_' || substr(standby_last_error, 12)
+      WHERE substr(standby_last_error, 1, 11) = 'supervisor_';`
   }
 ];
 
@@ -821,6 +858,10 @@ export function resolveDatabasePath(options: OpenDatabaseOptions = {}): string {
 
 export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase {
   const dbPath = resolveDatabasePath(options);
+  const dataDir = path.dirname(dbPath);
+  if (fs.existsSync(path.join(dataDir, "supervisor.root.json")) && !fs.existsSync(path.join(dataDir, "server.root.json"))) {
+    throw new Error("Switch the installed worker service with `tt server install` before opening the room database.");
+  }
   assertLocalFilesystem(path.dirname(dbPath), options.filesystemTypeOptions);
   fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
   try { fs.closeSync(fs.openSync(dbPath, "wx", 0o600)); }
@@ -837,9 +878,14 @@ export function openDatabase(options: OpenDatabaseOptions = {}): SqliteDatabase 
   }
 
   const db = openSqlite(dbPath);
-  applyPragmas(db);
-  migrate(db);
-  return db;
+  try {
+    applyPragmas(db);
+    migrate(db, dbPath);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 export function applyPragmas(db: SqliteDatabase): void {
@@ -849,7 +895,40 @@ export function applyPragmas(db: SqliteDatabase): void {
   db.pragma("foreign_keys = ON");
 }
 
-export function migrate(db: SqliteDatabase): void {
+export function keeperServerBackupPath(dbPath: string): string {
+  return dbPath.replace(/\.sqlite$/, "") + ".before-keeper-server.sqlite";
+}
+
+function backupBeforeKeeperServerRename(dbPath: string): void {
+  const destination = keeperServerBackupPath(dbPath);
+  const temp = fs.mkdtempSync(path.join(path.dirname(dbPath), ".rooms-backup-"));
+  const snapshot = path.join(temp, "rooms.sqlite");
+  try {
+    // The caller holds the write lock. A separate reader can snapshot the
+    // committed state, including the WAL, before any schema changes run.
+    const source = openSqlite(dbPath, { readonly: true, timeout: 5000 });
+    try { source.prepare("VACUUM INTO ?").run(snapshot); }
+    finally { source.close(); }
+    fs.chmodSync(snapshot, 0o600);
+    const copy = openSqlite(snapshot, { readonly: true });
+    try {
+      if (copy.prepare<[], { quick_check: string }>("PRAGMA quick_check").get()?.quick_check !== "ok") {
+        throw new Error("The backup taken before the keeper/server upgrade did not pass SQLite's check.");
+      }
+    } finally { copy.close(); }
+    const fd = fs.openSync(snapshot, "r+");
+    try { fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(snapshot, destination);
+    if (process.platform !== "win32") {
+      const directory = fs.openSync(path.dirname(destination), "r");
+      try { fs.fsyncSync(directory); }
+      finally { fs.closeSync(directory); }
+    }
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+}
+
+export function migrate(db: SqliteDatabase, dbPath?: string): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id INTEGER PRIMARY KEY,
@@ -870,6 +949,9 @@ export function migrate(db: SqliteDatabase): void {
     if (pending.length === 0) return;
     // A profile that already had migrations is being upgraded, not created.
     const existing = pending.length < migrations.length;
+    if (dbPath && existing && pending.some(migration => migration.id === 47 || migration.id === 48)) {
+      backupBeforeKeeperServerRename(dbPath);
+    }
     for (const migration of pending) {
       db.exec(migration.up);
       migration.after?.(db, { existing });

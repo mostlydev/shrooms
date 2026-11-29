@@ -14,7 +14,7 @@ export interface NavigatorRoom extends TreeRoom {
   consoles: number;
   active: boolean;
   last_activity_at: string;
-  /** Supervisor workers in this room, and how many of them are blocked. */
+  /** Server workers in this room, and how many of them are blocked. */
   headless?: number;
   blocked?: number;
   open_blockers?: number;
@@ -35,8 +35,8 @@ export class RoomNavigator {
   searching = false;
   allOpen = false;
   sort: typeof SORTS[number] = "name";
-  /** A supervisor-wide condition, shown as one muted line. */
-  supervisorNotice: string | null = null;
+  /** A server-wide condition, shown as one muted line. */
+  serverNotice: string | null = null;
   private selectedPath: string;
   private entries: NavigatorRoom[];
   private readonly expandedRooms = new Set<string>();
@@ -152,7 +152,7 @@ export class RoomNavigator {
     const list = this.list();
     const rows = this.rows(list);
     const selected = this.selection(rows);
-    const notice = this.supervisorNotice ? paintStyle(color, themeStyle("muted"), safe(this.supervisorNotice)) : null;
+    const notice = this.serverNotice ? paintStyle(color, themeStyle("muted"), safe(this.serverNotice)) : null;
     const capacity = Math.max(1, maxLines - 3 - (notice ? 1 : 0));
     const index = Math.max(0, rows.findIndex(row => row.path === selected?.path));
     const start = Math.max(0, index - capacity + 1);

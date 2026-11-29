@@ -92,10 +92,10 @@ function handleInstructionsShowCommand(parsed: ParsedCommand, runtime?: Runtime)
   // instructions and the /roles editor can never disagree.
   const room = scope === "effective" && runtime ? currentInstructionRoom(runtime, parsed, contextPath) : null;
   const roles = room && runtime ? roomRoleBlock(runtime, room.room_id, identity.agent_id) : null;
-  const overseer = room && runtime ? runtime.commands.getRoomOverseer(room.room_id) : null;
+  const keeper = room && runtime ? runtime.commands.getRoomKeeper(room.room_id) : null;
   const result = {
     ...shown,
-    overseer,
+    keeper,
     text: roles ? `${stripDefaultRoleLines(shown.text)}\n\n## Roles\n\n${roles}` : shown.text,
     updates
   };
@@ -107,7 +107,7 @@ function handleInstructionsShowCommand(parsed: ParsedCommand, runtime?: Runtime)
     if (result.text.trim().length > 0) {
       return [
         result.text,
-        ...(overseer ? [`Designated overseer: ${overseer.alias} (${overseer.agent_id}, ${overseer.reachable ? "live" : "unverified"})`] : []),
+        ...(keeper ? [`Designated keeper: ${keeper.alias} (${keeper.agent_id}, ${keeper.reachable ? "live" : "unverified"})`] : []),
         ...pending.map((update) => `Update available: ${update.message}`)
       ].join("\n\n");
     }

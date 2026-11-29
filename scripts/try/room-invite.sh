@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Seed an isolated invite rehearsal for scripts/try-pr.
-# Never starts a live supervisor daemon or real harness process.
+# Never starts a live server daemon or real harness process.
 set -euo pipefail
 
 : "${TRY_WORK:?Run this scenario with scripts/try-pr.}"
@@ -13,11 +13,13 @@ esac
 if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
    [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
    [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
-   [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; then
-  echo "The invite scenario needs the isolated room, data, and supervisor paths from scripts/try-pr." >&2
+   { [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ] &&
+     [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; }; then
+  echo "The invite scenario needs the isolated room, data, and server paths from scripts/try-pr." >&2
   exit 1
 fi
-unset TT_ROOM TT_SUPERVISOR_ENDPOINT TT_SUPERVISOR_TOKEN TT_SUPERVISOR_WORKER_ID TT_SUPERVISOR_SESSION_ID
+source "$TRY_CLONE/scripts/try-server-scratch.sh"
+unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1
 
 # Provide a stub codex binary and skill inside the scratch directory so
@@ -37,7 +39,7 @@ HOME="$TRY_WORK/home" rooms invite codex --in "$room_id" --print
 echo
 
 # Record a real invite event + token and simulate the invited codex joining
-# with TT_INVITE_ID (no live supervisor daemon or background process).
+# with TT_INVITE_ID (no live server daemon or background process).
 node --input-type=module -e '
   import { pathToFileURL } from "node:url";
   const mod = await import(pathToFileURL(process.env.TRY_CLONE + "/dist/index.js").href);

@@ -11,17 +11,17 @@ import { proveMemberInPane, proveOpencodeV2MemberInPane } from "../launch-identi
 import { readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import { createSystemProcessInspector, terminateKnownProcess, type ProcessInspector } from "../process-utils.js";
-import { deliveryTokenHash } from "../supervisor/membership-gc.js";
-import { inspectSupervisorState } from "../supervisor/root.js";
-import { supervisorPaths } from "../supervisor/run.js";
+import { deliveryTokenHash } from "../server/membership-gc.js";
+import { inspectServerState } from "../server/root.js";
+import { serverPaths } from "../server/run.js";
 import { openSqlite } from "../sqlite.js";
-import { SupervisorStore, type GenerationRow, type WorkerRow } from "../supervisor/state.js";
+import { ServerStore, type GenerationRow, type WorkerRow } from "../server/state.js";
 import { HUMAN_CHAT_SESSION_KIND, type KickMemberProof, type RoomMember } from "../types.js";
 import type { DerivedIdentity } from "../identity.js";
 import { codexControlSocket, interruptCodexThread } from "./codex-interrupt.js";
 import type { Runtime } from "./runtime.js";
 
-type Method = "supervisor" | "pane" | "session" | "process" | "shared_process" | "none";
+type Method = "server" | "pane" | "session" | "process" | "shared_process" | "none";
 export interface KickStopPlan {
   method: Method;
   target: string;
@@ -188,13 +188,13 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
   const blocked = (reason: string, shared = false) => action("none", reason, async () => ({ status: "manual", detail: reason }), shared);
   if (!ref || !live()) return blocked("No matching local process can be safely stopped.");
 
-  const state = inspectSupervisorState(dataDir);
-  const paths = supervisorPaths(state.root.dir);
+  const state = inspectServerState(dataDir);
+  const paths = serverPaths(state.root.dir);
   if (evidence.managed) {
     const endpoint = evidence.managed;
     const match = /#([a-z0-9][a-z0-9._-]*)@(\d+)$/.exec(endpoint.address);
     if (!endpoint.secret || !match || endpoint.address !== `${paths.socket}${match[0]}` || state.kind !== "ready")
-      return blocked("The recorded supervisor generation could not be verified.");
+      return blocked("The recorded server generation could not be verified.");
     const [, workerId, generation] = match;
     const generationNumber = Number(generation);
     const latest = () => {
@@ -212,21 +212,21 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
       } finally { db.close(); }
     };
     let expected: ReturnType<typeof latest>;
-    try { expected = latest(); } catch { return blocked("The recorded supervisor generation could not be read."); }
+    try { expected = latest(); } catch { return blocked("The recorded server generation could not be read."); }
     if (!expected || affected.length) return blocked(affected.length
-      ? `The supervisor process also hosts ${affected.join(", ")}.` : "The supervisor generation changed.");
-    return action("supervisor", `Stop supervisor worker ${workerId}#${generationNumber} (PID ${ref.pid})`, async () => {
+      ? `The server process also hosts ${affected.join(", ")}.` : "The server generation changed.");
+    return action("server", `Stop server worker ${workerId}#${generationNumber} (PID ${ref.pid})`, async () => {
       const queued = runtime.commands.withKickProcessPeers(ref.host, ref.pid, ref.process_started_at, roomId, agentId, current => {
         if (current.length || !live()) return false;
-        const store = new SupervisorStore(paths.database);
+        const store = new ServerStore(paths.database);
         try {
           return store.requestGenerationStop(expected, actor, new Date().toISOString(),
             { reason, room_id: roomId, agent_id: agentId });
         } finally { store.close(); }
       });
       if (!queued) return { status: "unverified",
-        detail: `Supervisor stop was not queued for ${workerId}#${generationNumber}; its status or process ownership changed.` };
-      const detail = `Supervisor stop queued for ${workerId}#${generationNumber}.`;
+        detail: `Server stop was not queued for ${workerId}#${generationNumber}; its status or process ownership changed.` };
+      const detail = `Server stop queued for ${workerId}#${generationNumber}.`;
       if (reason === "room_down") {
         const observed = await observeSignal(ref, inspector, detail);
         if (observed.status === "stopped") return observed;
@@ -240,7 +240,7 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
     try {
       if (db.prepare(`SELECT 1 FROM generations WHERE ended_at IS NULL
         AND pid = ? AND trim(process_started_at) = ? LIMIT 1`).get(ref.pid, ref.process_started_at))
-        return blocked("This process belongs to the supervisor, but its room endpoint is missing.");
+        return blocked("This process belongs to the server, but its room endpoint is missing.");
     } finally { db.close(); }
   }
 
@@ -315,7 +315,7 @@ export async function kickAndStop(runtime: Runtime, identity: DerivedIdentity, i
 /** The shutdown proof was captured before park. A different worker or process
  * must never inherit an earlier shutdown's stop authority. */
 export async function stopRoomMember(runtime: Runtime, roomId: string, agentId: string, actor: string,
-  expected: KickMemberProof, supervisorAddress: string | null, attempt: string): Promise<StopResult> {
+  expected: KickMemberProof, serverAddress: string | null, attempt: string): Promise<StopResult> {
   const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
   const { member, managed } = runtime.commands.kickTarget(roomId, agentId);
   const harness = Boolean(member?.harness_name || expected.harness_session_id);
@@ -332,7 +332,7 @@ export async function stopRoomMember(runtime: Runtime, roomId: string, agentId: 
     ? member.harness_session_id === expected.harness_session_id && member.harness_host_id === host &&
       member.harness_pid === pid && member.harness_process_started_at?.trim() === started
     : member.host_id === host && member.pid === pid && member.process_started_at?.trim() === started);
-  if (!sameProcess || (managed?.address ?? null) !== supervisorAddress) {
+  if (!sameProcess || (managed?.address ?? null) !== serverAddress) {
     return { status: "unverified", detail: "The recorded membership or process identity changed. Check it before stopping manually." };
   }
   return prepareKickStop(runtime, roomId, agentId, actor, inspector, "room_down", () => {

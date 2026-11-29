@@ -7,7 +7,7 @@ import { runCodexInboxHookCommand } from "./codex-inbox-hook.js";
 import { runSessionHookCommand } from "./session-hook.js";
 import { runAntigravityHookCommand } from "./antigravity-hook.js";
 import { runInterruptHookCommand } from "./interrupt-hook.js";
-import { GOAL_USAGE, OVERSEER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleOverseerCommand, handleRoomCommand } from "./room-admin.js";
+import { GOAL_USAGE, KEEPER_USAGE, briefTarget, handleBlockerCommand, handleGoalCommand, handleLiaisonCommand, handleKeeperCommand, handleRoomCommand } from "./room-admin.js";
 import { handleInviteCommand, ROOM_INVITE_USAGE } from "./room-invite.js";
 import { handleRolesCommand } from "./role-commands.js";
 import { deriveCliIdentity } from "./identity.js";
@@ -39,7 +39,7 @@ import {
 } from "./room-commands.js";
 import type { Runtime } from "./runtime.js";
 import { handleUpCommand, UP_USAGE } from "./up.js";
-import { handleSupervisorCommand, SUPERVISOR_USAGE } from "./supervisor-commands.js";
+import { handleServerCommand, SERVER_USAGE } from "./server-commands.js";
 import {
   handleAssignCommand,
   handlePassCommand,
@@ -58,6 +58,7 @@ export interface CommandContext {
 export interface CommandEntry {
   name: string;
   aliases?: string[];
+  deprecatedAliases?: string[];
   needsRuntime: boolean;
   startupMaintenance: boolean;
   internal: boolean;
@@ -69,7 +70,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "supervisor", "overseer", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -195,7 +196,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
   },
   {
     name: "update",
-    aliases: ["self-update"],
+    deprecatedAliases: ["self-update"],
     needsRuntime: false,
     startupMaintenance: false,
     internal: false,
@@ -295,13 +296,13 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), parsed)
   },
   {
-    name: "supervisor",
+    name: "server",
     needsRuntime: false,
     startupMaintenance: false,
     internal: false,
-    usage: SUPERVISOR_USAGE,
-    description: "Manage optional headless workers (preview). Start and manage workers from a terminal or harness. The supervisor denies any permission prompts it receives.",
-    handler: ({ parsed }) => handleSupervisorCommand(parsed)
+    usage: SERVER_USAGE,
+    description: "Manage optional headless workers (preview). Start and manage workers from a terminal or harness. The server denies any permission prompts it receives.",
+    handler: ({ parsed }) => handleServerCommand(parsed)
   },
   {
     name: "join",
@@ -327,7 +328,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     startupMaintenance: true,
     internal: false,
     usage: "tt kick <agent_id> [path] [--reason TEXT] [--force | --stop [--print | --confirm TOKEN | --stop-shared TOKEN]]",
-    description: "Remove a member. Use --force for a live member, or --stop to also stop the exact process, pane, session or supervisor worker. Preview with --stop --print.",
+    description: "Remove a member. Use --force for a live member, or --stop to also stop the exact process, pane, session or server worker. Preview with --stop --print.",
     handler: ({ runtime, parsed }) => handleKickCommand(requireRuntime(runtime), parsed)
   },
   {
@@ -456,10 +457,10 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ parsed, runtime }) => handleRoomHandoffCommand(requireRuntime(runtime), parsed)
   },
   {
-    name: "overseer", needsRuntime: true, startupMaintenance: false, internal: false,
-    usage: OVERSEER_USAGE,
+    name: "keeper", needsRuntime: true, startupMaintenance: false, internal: false,
+    usage: KEEPER_USAGE,
     description: "Register a native inbox outside rooms or designate it for a room's blockers and goal outcomes.",
-    handler: ({ parsed, runtime }) => handleOverseerCommand(runtime!, parsed)
+    handler: ({ parsed, runtime }) => handleKeeperCommand(runtime!, parsed)
   },
   {
     name: "goal", needsRuntime: true, startupMaintenance: false, internal: false,
@@ -498,7 +499,10 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
 
 export function getCommand(name: string): CommandEntry | undefined {
   return COMMAND_REGISTRY.find(
-    (command) => command.name === name || command.aliases?.includes(name)
+    (command) =>
+      command.name === name ||
+      command.aliases?.includes(name) ||
+      command.deprecatedAliases?.includes(name)
   );
 }
 

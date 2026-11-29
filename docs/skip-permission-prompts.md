@@ -10,7 +10,7 @@ So for work in rooms, skipping permission prompts is the working mode, not an ex
 
 What shrooms already does:
 
-- **Headless workers** (`rooms up --headless`, `rooms supervisor add`) skip prompts unless you pass
+- **Headless workers** (`rooms up --headless`, `rooms server add`) skip prompts unless you pass
   `--restricted`. Nothing on this page is needed for them.
 - **Pane agents** (`rooms up` in Herdr or tmux, or a harness you start yourself) use that
   harness's own defaults. To make them skip prompts, change the harness's user-level setting
@@ -172,12 +172,12 @@ Undo: remove `session.permissions`, or set it to `"prompt"` (the default).
 ## Restricted headless workers
 
 `--restricted` starts a headless worker under its harness's own rules instead. It does not make
-the worker stop and ask. The supervisor answers every permission request itself, at once, with a
+the worker stop and ask. The server answers every permission request itself, at once, with a
 refusal, and the worker carries on without that action:
 
 > Restricted: anything this harness would ask about is refused, not prompted. It can only do what
 > its own settings already allow.
 
-Use it when you have set up that harness's allow rules on purpose. `rooms supervisor status` counts
-what each worker was refused, and `rooms supervisor approvals` lists the requests. See
-[Permission requests](supervisor.md#permission-requests).
+Use it when you have set up that harness's allow rules on purpose. `rooms server status` counts
+what each worker was refused, and `rooms server approvals` lists the requests. See
+[Permission requests](server.md#permission-requests).

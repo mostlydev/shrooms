@@ -1,4 +1,4 @@
-import type { ApprovalPrompter } from "../src/overseer-approval.js";
+import type { ApprovalPrompter } from "../src/keeper-approval.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -379,7 +379,7 @@ test("pane up finishes launching and drops its lock before requesting approval",
   const { up, dataDir, repo, launched, runtime } = setup();
   const room = { room_id: "room-1", canonical_path: repo };
   const commit = vi.fn();
-  runtime.commands.prepareOverseerDesignation = () => ({ request: {
+  runtime.commands.prepareKeeperDesignation = () => ({ request: {
     caller: { alias: "fixture", agent_id: "codex:fixture", transport: "codex_queue", pid: 1234 },
     rooms: [room]
   }, commit });
@@ -393,5 +393,5 @@ test("pane up finishes launching and drops its lock before requesting approval",
   });
   expect(prompt).toHaveBeenCalledOnce();
   expect(commit).not.toHaveBeenCalled();
-  expect(JSON.parse(result.output)).toMatchObject({ status: "launched", overseer_approval: "declined" });
+  expect(JSON.parse(result.output)).toMatchObject({ status: "launched", keeper_approval: "declined" });
 });
