@@ -21,6 +21,10 @@ if [ ! -t 0 ] || [ ! -t 1 ]; then
   echo "Run this scenario in a terminal: rooms up only hands over to chat there." >&2; exit 1
 fi
 source "$TRY_CLONE/scripts/try-server-scratch.sh"
+# Once pane launches mark folder trust, the harness configs are found through HOME
+# and these variables. An agent's shell exports some of them; clear them so nothing
+# this scenario does can reach a real harness config.
+unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 
 fixture="$TRY_WORK/up-join-wait"
 state="$fixture/herdr-state.json"
