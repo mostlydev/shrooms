@@ -13,7 +13,7 @@ import {
 } from "../src/server/daemon.js";
 import { startIntakeServer, type IntakeMessage } from "../src/server/intake.js";
 import { deliveryTokenHash, recordManagedMembership } from "../src/server/membership-gc.js";
-import { prepareServerRoot, readLastSocketPath, ServerPathTooLongError, serverRootFor } from "../src/server/root.js";
+import { prepareServerRoot, readKnownSocketPaths, readLastSocketPath, ServerPathTooLongError, serverRootFor } from "../src/server/root.js";
 import { runServer, serverPaths } from "../src/server/run.js";
 import {
   privateSocketName,
@@ -322,6 +322,143 @@ describe("intake bind-private-rename and reap protection", () => {
     expect(secondSend.delivery_state).toBe("queued");
     await waitFor(() => handle.submitted.some((item) => item.text.includes("fresh after rebind")));
   });
+
+  test.skipIf(process.platform === "win32")("raced ENOENT committed after rebind recovers on a later healthy tick, while permanent refusals are not retried", async () => {
+    const base = makeTempDir("tt-race-");
+    const dataDir = path.join(base, "data");
+    const roomDir = path.join(base, "room");
+    const stateBase = path.join(base, "state");
+    const socketDir = path.join(base, "sock");
+    for (const dir of [dataDir, roomDir, stateBase, socketDir]) fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(socketDir, 0o700);
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TT_SERVER_STATE_DIR: stateBase, TT_SERVER_SOCKET_DIR: socketDir };
+    const root = prepareServerRoot(dataDir, env);
+    const paths = serverPaths(root.dir);
+    const store = new ServerStore(paths.database);
+    cleanups.push(() => store.close());
+    store.addWorker({
+      worker_id: "w1",
+      harness: "claude",
+      cwd: roomDir,
+      permissions: { harness: "claude", mode: "default" },
+      env: []
+    }, "human:op", new Date().toISOString());
+
+    const realTransport = createSystemNativeWakeTransport({ timeout_ms: 1_000 });
+    let holdFirstFailure = false;
+    let releaseFailure: (() => void) | null = null;
+    const heldPromise = new Promise<void>((resolve) => { releaseFailure = resolve; });
+    let failureCaptured: (() => void) | null = null;
+    const capturedPromise = new Promise<void>((resolve) => { failureCaptured = resolve; });
+
+    const service = new TalkingStickService({
+      dataDir,
+      nativeWakeTransport: {
+        inspectCodexTurn: realTransport.inspectCodexTurn,
+        async deliver(request) {
+          const result = await realTransport.deliver(request);
+          if (holdFirstFailure && request.transport === "server" && result.outcome === "failed") {
+            holdFirstFailure = false;
+            failureCaptured?.();
+            await heldPromise;
+          }
+          return result;
+        }
+      }
+    });
+    cleanups.push(() => service.close());
+
+    const adapter = new FakeAdapter("claude");
+    const logs: string[] = [];
+    const controller = new AbortController();
+    const running = runServer({
+      dataDir,
+      adapters: { claude: adapter },
+      signal: controller.signal,
+      tickIntervalMs: 30,
+      log: (line) => logs.push(line),
+      processLiveness: () => "alive",
+      service,
+      env
+    });
+    cleanups.push(async () => {
+      controller.abort();
+      await running.catch(() => {});
+    });
+
+    const waitFor = async (predicate: () => boolean, timeoutMs = 4_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      expect(predicate()).toBe(true);
+    };
+
+    await waitFor(() => adapter.handles.length === 1);
+    const handle = adapter.last;
+    handle.emit({ type: "session", session_id: "race-sess-1" });
+    handle.emit({ type: "state", state: "idle" });
+
+    const owner = readServerOwnerLock(paths.lock);
+    const liveSocket = typeof owner === "object" && typeof owner.socket_path === "string" ? owner.socket_path : "";
+    expect(liveSocket).toBeTruthy();
+
+    const joined = service.joinPath({
+      agent_id: "claude:w1",
+      context_path: roomDir,
+      process_metadata: {
+        harness_name: "claude",
+        harness_session_id: "harness:race-sess-1",
+        harness_host_id: os.hostname(),
+        harness_pid: handle.pid,
+        harness_process_started_at: handle.processStartedAt,
+        session_kind: "harness_cli"
+      }
+    });
+    service.joinPath({ agent_id: "human:op", context_path: roomDir });
+    service.registerNativeWakeEndpoint({
+      room_id: joined.room_id,
+      agent_id: "claude:w1",
+      transport: "server",
+      address: handle.spec.server_env!.TT_SERVER_ENDPOINT!,
+      secret: handle.spec.server_env!.TT_SERVER_TOKEN!,
+      harness_session_id: "harness:race-sess-1",
+      host_id: os.hostname()
+    });
+    service.registerStandby({ room_id: joined.room_id, agent_id: "claude:w1", transport: "manual" });
+    await waitFor(() => handle.submitted.length >= 1);
+    handle.emit({ type: "turn_completed", native_turn_id: "boot", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    // Unlink socket, start send so transport gets real connect:ENOENT, hold commit until AFTER rebind logs.
+    const beforeCount = handle.submitted.length;
+    holdFirstFailure = true;
+    fs.unlinkSync(liveSocket);
+    const pendingSend = service.sendMessageAndWake({
+      room_id: joined.room_id,
+      agent_id: "human:op",
+      to_agent_id: "claude:w1",
+      body: "raced after rebind"
+    });
+    await capturedPromise;
+    await waitFor(() => logs.some((line) => line.includes("intake socket missing; rebound")));
+    // Now allow the sender to commit its failed ENOENT after the rebound tick already ran.
+    releaseFailure!();
+    const firstResult = await pendingSend;
+    expect(firstResult.delivery_status).toBe("unreachable");
+    expect(firstResult.delivery_error_detail).toBe("connect:ENOENT");
+
+    // A later healthy tick recovers and delivers the raced wake automatically.
+    await waitFor(() => handle.submitted.slice(beforeCount).some((item) => item.text.includes("raced after rebind")));
+
+    // Permanent refusal (no connect:* detail) must NOT be retried by flushServerWakes.
+    service.db.prepare(`UPDATE member_wake_endpoints
+      SET last_status = 'failed', last_error = 'wake_delivery_failed', last_error_detail = NULL,
+          awaiting_wait = 0, wake_pending = 0
+      WHERE room_id = ? AND agent_id = 'claude:w1' AND transport = 'server'`).run(joined.room_id);
+    expect(await service.flushServerWakes(liveSocket)).toBe(0);
+  });
 });
 
 describe("owner.lock mixed-version cutover and launchd", () => {
@@ -334,6 +471,11 @@ describe("owner.lock mixed-version cutover and launchd", () => {
     fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: "t1" }));
     expect(resolveLiveServerSocket(paths, () => "alive")).toBe(paths.legacySocket);
     expect(resolveLiveServerSocket(paths, () => "gone")).toBeNull();
+
+    // 0.45.0 owner.lock still starting/binding (explicit socket_path: null must NOT fall back to legacySocket)
+    fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: "t1", socket_path: null }));
+    expect(readServerOwnerLock(paths.lock)).toEqual({ pid: process.pid, process_started_at: "t1", socket_path: null });
+    expect(resolveLiveServerSocket(paths, () => "alive")).toBeNull();
 
     // 0.45.0 owner.lock with socket_path
     fs.writeFileSync(paths.lock, JSON.stringify({
@@ -502,6 +644,134 @@ describe("owner.lock mixed-version cutover and launchd", () => {
       type: "deliver", worker_id: "oldw", generation: 1, token: secret, batch_token: "b", text: "hi"
     };
     expect(sample.type).toBe("deliver");
+  });
+
+  test.skipIf(process.platform === "win32")("multi-restart A -> B -> C preserves A's socket path until its held generation exits, then cleans up and prunes", async () => {
+    const base = makeTempDir("tt-abc-");
+    const dataDir = path.join(base, "data");
+    const roomDir = path.join(base, "room");
+    const stateBase = path.join(base, "state");
+    const sockA = path.join(base, "sA");
+    const sockB = path.join(base, "sB");
+    const sockC = path.join(base, "sC");
+    for (const dir of [dataDir, roomDir, stateBase, sockA, sockB, sockC]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.chmodSync(dir, 0o700);
+    }
+
+    const envFor = (socketDir: string): NodeJS.ProcessEnv => ({
+      ...process.env, TT_SERVER_STATE_DIR: stateBase, TT_SERVER_SOCKET_DIR: socketDir
+    });
+    const root = prepareServerRoot(dataDir, envFor(sockA));
+    const paths = serverPaths(root.dir);
+    const service = new TalkingStickService({ dataDir });
+    cleanups.push(() => service.close());
+
+    // Step 1: Daemon A binds socket A and records a live worker generation under socket A.
+    const ctrlA = new AbortController();
+    const runA = runServer({
+      dataDir, adapters: {}, signal: ctrlA.signal, tickIntervalMs: 30,
+      log: () => {}, processLiveness: () => "alive", service, env: envFor(sockA)
+    });
+    const waitSocket = async () => {
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        const owner = readServerOwnerLock(paths.lock);
+        if (typeof owner === "object" && typeof owner.socket_path === "string") return owner.socket_path;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error("timed out waiting for socket_path");
+    };
+    const pathA = await waitSocket();
+    ctrlA.abort();
+    await runA;
+
+    const joined = service.joinPath({
+      agent_id: "claude:gen1",
+      context_path: roomDir,
+      process_metadata: {
+        harness_name: "claude",
+        harness_session_id: "harness:abc-sess",
+        harness_host_id: os.hostname(),
+        harness_pid: 888881,
+        harness_process_started_at: "abc-start",
+        session_kind: "harness_cli"
+      }
+    });
+    const secret = "abc-secret";
+    const addrA = `${pathA}#wabc@1`;
+    recordManagedMembership(service.db, {
+      host_id: os.hostname(),
+      address: addrA,
+      secret,
+      harness_session_id: "harness:abc-sess",
+      room_id: joined.room_id,
+      agent_id: "claude:gen1"
+    });
+    service.db.prepare(`INSERT INTO managed_room_guards
+      (host_id, address, token_hash, room_id, agent_id, lease_id, pid, process_started_at)
+      VALUES (?, ?, ?, ?, ?, 'stale-lease', 888882, 'abc-guard')`)
+      .run(os.hostname(), addrA, deliveryTokenHash(secret), joined.room_id, "claude:gen1");
+
+    const store = new ServerStore(paths.database);
+    cleanups.push(() => store.close());
+    store.addWorker({
+      worker_id: "wabc",
+      harness: "claude",
+      cwd: roomDir,
+      permissions: { harness: "claude", mode: "default" },
+      env: []
+    }, "human:op", new Date().toISOString());
+    store.setDesired("wabc", "stopped", "human:op", new Date().toISOString());
+    store.recordGeneration({
+      worker_id: "wabc",
+      generation: 1,
+      pid: 888881,
+      process_started_at: "abc-start",
+      pgid: 888881,
+      session_id: "abc-sess",
+      state: "idle",
+      started_at: new Date().toISOString(),
+      delivery_token_hash: deliveryTokenHash(secret)
+    });
+
+    // Step 2: Daemon B starts on socket B while gen 1 is STILL alive (prior_generation_alive).
+    const ctrlB = new AbortController();
+    const runB = runServer({
+      dataDir, adapters: {}, signal: ctrlB.signal, tickIntervalMs: 30,
+      log: () => {}, processLiveness: () => "alive", service, env: envFor(sockB)
+    });
+    const pathB = await waitSocket();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(readKnownSocketPaths(root.dir)).toContain(pathA);
+    expect(readKnownSocketPaths(root.dir)).toContain(pathB);
+    ctrlB.abort();
+    await runB;
+
+    // Step 3: Daemon C starts on socket C after gen 1 has exited ("gone").
+    const ctrlC = new AbortController();
+    const runC = runServer({
+      dataDir, adapters: {}, signal: ctrlC.signal, tickIntervalMs: 30,
+      log: () => {}, processLiveness: () => "gone", service, env: envFor(sockC)
+    });
+    cleanups.push(async () => {
+      ctrlC.abort();
+      await runC.catch(() => {});
+    });
+    const pathC = await waitSocket();
+
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      const memberships = service.db.prepare("SELECT COUNT(*) AS n FROM managed_room_memberships").get() as { n: number };
+      const guards = service.db.prepare("SELECT COUNT(*) AS n FROM managed_room_guards").get() as { n: number };
+      const known = readKnownSocketPaths(root.dir);
+      if (memberships.n === 0 && guards.n === 0 && known.length === 1 && known[0] === pathC) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    expect((service.db.prepare("SELECT COUNT(*) AS n FROM managed_room_memberships").get() as { n: number }).n).toBe(0);
+    expect((service.db.prepare("SELECT COUNT(*) AS n FROM managed_room_guards").get() as { n: number }).n).toBe(0);
+    expect(readKnownSocketPaths(root.dir)).toEqual([pathC]);
   });
 
   test("launchAgentPlist omits TT_SERVER_SOCKET_DIR by default and persists it when explicitly set", () => {

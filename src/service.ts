@@ -3793,9 +3793,10 @@ export class TalkingStickService {
   }
 
   /**
-   * Re-arms server endpoints whose delivery failed while this intake socket was
-   * missing (for example during a /tmp reap window) and flushes them once the
-   * listener is back. Only endpoints with unconsumed receipts are retried.
+   * Re-arms server endpoints whose delivery failed before any write (definite
+   * socket-connect failure such as ENOENT/ECONNREFUSED during a /tmp reap
+   * window) and flushes them while the listener is healthy. Permanent server
+   * refusals and post-write ambiguous attempts are never retried here.
    */
   async flushServerWakes(socketPath: string): Promise<number> {
     const targets = this.db.prepare<[string, string, string], { room_id: string; agent_id: string }>(`
@@ -3804,6 +3805,7 @@ export class TalkingStickService {
       WHERE e.transport = 'server' AND e.host_id = ?
         AND substr(e.address, 1, length(?) + 1) = ? || '#'
         AND e.last_status = 'failed' AND e.awaiting_wait = 0 AND e.wake_pending = 0
+        AND e.last_error_detail LIKE 'connect:%'
         AND EXISTS (
           SELECT 1 FROM native_event_receipts n
           WHERE n.room_id = e.room_id AND n.agent_id = e.agent_id AND n.consumed_at IS NULL
@@ -3816,6 +3818,7 @@ export class TalkingStickService {
       WHERE transport = 'server' AND host_id = ?
         AND substr(address, 1, length(?) + 1) = ? || '#'
         AND last_status = 'failed' AND awaiting_wait = 0 AND wake_pending = 0
+        AND last_error_detail LIKE 'connect:%'
         AND EXISTS (
           SELECT 1 FROM native_event_receipts n
           WHERE n.room_id = member_wake_endpoints.room_id
@@ -3825,6 +3828,28 @@ export class TalkingStickService {
     `).run(this.hostId, socketPath, socketPath);
     await Promise.all(targets.map((target) => this.flushWakes(target.room_id, target.agent_id)));
     return targets.length;
+  }
+
+  /** Returns which of the candidate socket paths still have room membership or guard rows. */
+  referencedServerSocketPaths(socketPaths: readonly string[]): Set<string> {
+    const retained = new Set<string>();
+    const hasMemberships = Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'managed_room_memberships'").get());
+    const hasGuards = Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'managed_room_guards'").get());
+    for (const sock of socketPaths) {
+      if (!sock) continue;
+      if (hasMemberships && this.db.prepare(
+        "SELECT 1 FROM managed_room_memberships WHERE host_id = ? AND substr(address, 1, length(?) + 1) = ? || '#' LIMIT 1"
+      ).get(this.hostId, sock, sock)) {
+        retained.add(sock);
+        continue;
+      }
+      if (hasGuards && this.db.prepare(
+        "SELECT 1 FROM managed_room_guards WHERE host_id = ? AND substr(address, 1, length(?) + 1) = ? || '#' LIMIT 1"
+      ).get(this.hostId, sock, sock)) {
+        retained.add(sock);
+      }
+    }
+    return retained;
   }
 
   // Not async on purpose: send errors (closed room, unknown recipient) throw

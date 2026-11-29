@@ -13,7 +13,7 @@ import { openPaneSession } from "../pane-backend.js";
 import { createSystemProcessInspector, terminateKnownProcess, type ProcessInspector } from "../process-utils.js";
 import { deliveryTokenHash } from "../server/membership-gc.js";
 import { resolveLiveServerSocket } from "../server/daemon.js";
-import { inspectServerState, readLastSocketPath } from "../server/root.js";
+import { inspectServerState, readKnownSocketPaths } from "../server/root.js";
 import { serverPaths, systemProcessLiveness } from "../server/run.js";
 import { openSqlite } from "../sqlite.js";
 import { ServerStore, type GenerationRow, type WorkerRow } from "../server/state.js";
@@ -197,7 +197,7 @@ function prepareKickStop(runtime: Runtime, roomId: string, agentId: string, acto
     const liveSocket = resolveLiveServerSocket(paths, systemProcessLiveness());
     const allowedSockets = liveSocket
       ? [liveSocket]
-      : [...new Set([readLastSocketPath(state.root.dir), paths.legacySocket].filter((sock): sock is string => Boolean(sock)))];
+      : [...new Set([...readKnownSocketPaths(state.root.dir), paths.legacySocket])];
     const socketMatches = Boolean(match && allowedSockets.some((sock) => endpoint.address === `${sock}${match[0]}`));
     if (!endpoint.secret || !match || !socketMatches || state.kind !== "ready")
       return blocked("The recorded server generation could not be verified.");

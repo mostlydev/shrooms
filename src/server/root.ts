@@ -34,6 +34,7 @@ interface RootRecord {
   migrated_from_legacy?: boolean;
   worker_state_dir?: string;
   last_socket_path?: string;
+  known_socket_paths?: string[];
 }
 
 export type ServerStateKind =
@@ -193,24 +194,73 @@ export function inspectServerState(dataDir: string, env: NodeJS.ProcessEnv = pro
   return { root, kind: legacy ? "legacy" : "none" };
 }
 
-/** Last socket path recorded by this root's daemon, used to clean up prior generations across restarts. */
+function isSocketPathString(value: unknown): value is string {
+  return typeof value === "string" && (value.startsWith("\\\\.\\pipe\\") || path.isAbsolute(value));
+}
+
+/** Last socket path recorded by this root's daemon. */
 export function readLastSocketPath(stateDir: string): string | null {
   const file = path.join(stateDir, ROOT_FILE);
   if (!fs.existsSync(file)) return null;
   try {
     const record = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<RootRecord> | null;
-    return typeof record?.last_socket_path === "string" && path.isAbsolute(record.last_socket_path)
-      ? record.last_socket_path : null;
+    return isSocketPathString(record?.last_socket_path) ? record.last_socket_path : null;
   } catch {
     return null;
   }
 }
 
+/** All socket paths recorded for this root whose prior generations or guards may still need cleanup. */
+export function readKnownSocketPaths(stateDir: string): string[] {
+  const file = path.join(stateDir, ROOT_FILE);
+  if (!fs.existsSync(file)) return [];
+  try {
+    const record = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<RootRecord> | null;
+    const paths: string[] = [];
+    if (Array.isArray(record?.known_socket_paths)) {
+      for (const candidate of record.known_socket_paths) {
+        if (isSocketPathString(candidate)) paths.push(candidate);
+      }
+    }
+    if (isSocketPathString(record?.last_socket_path)) paths.push(record.last_socket_path);
+    return [...new Set(paths)];
+  } catch {
+    return [];
+  }
+}
+
 export function recordLastSocketPath(root: ServerRoot, socketPath: string): void {
   const record = readRootRecord(root);
-  if (!record || record.last_socket_path === socketPath) return;
+  if (!record) return;
+  const known = [...new Set([
+    ...(Array.isArray(record.known_socket_paths) ? record.known_socket_paths.filter(isSocketPathString) : []),
+    ...(isSocketPathString(record.last_socket_path) ? [record.last_socket_path] : []),
+    socketPath
+  ])];
+  if (record.last_socket_path === socketPath &&
+      Array.isArray(record.known_socket_paths) &&
+      record.known_socket_paths.length === known.length &&
+      record.known_socket_paths.every((item, idx) => item === known[idx])) {
+    return;
+  }
   writeFileAtomic(path.join(root.dir, ROOT_FILE),
-    `${JSON.stringify({ ...record, last_socket_path: socketPath }, null, 2)}\n`, 0o600);
+    `${JSON.stringify({ ...record, last_socket_path: socketPath, known_socket_paths: known }, null, 2)}\n`, 0o600);
+}
+
+/** Drops prior socket paths once no prior generation or room cleanup row still needs them. */
+export function pruneKnownSocketPaths(root: ServerRoot, activeSocketPath: string, retained: ReadonlySet<string>): void {
+  const record = readRootRecord(root);
+  if (!record || !Array.isArray(record.known_socket_paths)) return;
+  const next = [...new Set([
+    ...record.known_socket_paths.filter((item) => isSocketPathString(item) && (item === activeSocketPath || retained.has(item))),
+    activeSocketPath
+  ])];
+  if (next.length === record.known_socket_paths.length &&
+      next.every((item, idx) => item === record.known_socket_paths![idx])) {
+    return;
+  }
+  writeFileAtomic(path.join(root.dir, ROOT_FILE),
+    `${JSON.stringify({ ...record, last_socket_path: activeSocketPath, known_socket_paths: next }, null, 2)}\n`, 0o600);
 }
 
 /**

@@ -17,7 +17,10 @@ export function socketIdFor(stateDir: string): string {
   return createHash("sha256").update(canonicalPath(stateDir)).digest("hex").slice(0, 16);
 }
 
-/** Private bind name used before chmod 0600 and atomic rename onto publicName. */
+/**
+ * Private bind name used before chmod 0600 and atomic rename onto publicName.
+ * The default "ffff" suffix is a 4-hex placeholder used only for length-budget checks.
+ */
 export function privateSocketName(publicName: string, suffix = "ffff"): string {
   const stem = publicName.endsWith(".sock") ? publicName.slice(0, -5) : publicName;
   return `.${stem}-${suffix}.sock`;

@@ -9,7 +9,7 @@ import { Server, acquireServerOwnerLock, type ProcessLivenessReader } from "./da
 import { startIntakeServer } from "./intake.js";
 import { createRoomBridge } from "./room-bridge.js";
 import { ServerStore, serverDatabasePath } from "./state.js";
-import { workerStateDirectory, prepareServerRoot, readLastSocketPath, recordLastSocketPath } from "./root.js";
+import { workerStateDirectory, prepareServerRoot, pruneKnownSocketPaths, readKnownSocketPaths, recordLastSocketPath } from "./root.js";
 import { resolveBindSocketPath } from "./socket-path.js";
 
 // The server daemon: one per data directory, in the foreground. launchd
@@ -102,7 +102,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   const selfStartedAt = getCurrentProcessStartedAt();
   if (!selfStartedAt?.trim()) throw new Error("The server can't read its own process start time, so it won't take ownership.");
   const ownerSelf = { pid: process.pid, process_started_at: selfStartedAt };
-  const lock = acquireServerOwnerLock(paths.lock, ownerSelf, liveness);
+  // Explicit socket_path: null distinguishes a starting 0.45+ daemon from a legacy 0.44.1 lock.
+  const lock = acquireServerOwnerLock(paths.lock, { ...ownerSelf, socket_path: null }, liveness);
   // Everything opened after the lock registers its cleanup, so any failure,
   // at startup or later, closes it all and releases ownership, newest first.
   const cleanups: Array<() => unknown> = [() => lock.release()];
@@ -128,9 +129,9 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       options.signal?.removeEventListener("abort", onSignal);
     });
     if (options.signal?.aborted) stopRequested();
-    const lastSocketPath = readLastSocketPath(root.dir);
+    const knownSocketPaths = readKnownSocketPaths(root.dir);
     const resolvedSocket = resolveBindSocketPath(root.dir, { env: options.env, tmpRoot: options.tmpRoot });
-    const priorSocketPaths = [paths.legacySocket, ...(lastSocketPath ? [lastSocketPath] : [])]
+    const priorSocketPaths = [...new Set([paths.legacySocket, ...knownSocketPaths])]
       .filter((candidate) => candidate !== resolvedSocket.socketPath);
     const server = new Server({ store, adapters: options.adapters, processLiveness: liveness,
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
@@ -151,17 +152,23 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       if (stopping) return;
       let delay = interval;
       try {
+        let intakeHealthy = false;
         try {
           const rebound = await intake.ensureListening();
-          if (rebound) {
-            log(`intake socket missing; rebound ${intake.socketPath}`);
-            await service.flushServerWakes(intake.socketPath);
-          }
+          intakeHealthy = true;
+          if (rebound) log(`intake socket missing; rebound ${intake.socketPath}`);
         } catch (error) {
           log(`intake socket check failed: ${error instanceof Error ? error.message : String(error)}`);
         }
+        if (intakeHealthy) {
+          await service.flushServerWakes(intake.socketPath);
+        }
         const sooner = await server.tick();
         if (sooner != null && sooner < delay) delay = Math.max(0, sooner);
+        if (priorSocketPaths.length && !server.hasPriorGenerations()) {
+          const retained = service.referencedServerSocketPaths(priorSocketPaths);
+          pruneKnownSocketPaths(root, intake.socketPath, retained);
+        }
       } catch (error) {
         log(`tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }

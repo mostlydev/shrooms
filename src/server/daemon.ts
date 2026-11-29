@@ -319,6 +319,10 @@ export class Server {
     }
   }
 
+  hasPriorGenerations(): boolean {
+    return this.priorWorkers.size > 0;
+  }
+
   private allSocketPaths(): string[] {
     return this.socketPath ? [this.socketPath, ...this.priorSocketPaths] : [...this.priorSocketPaths];
   }
@@ -984,7 +988,12 @@ export class Server {
 export interface ServerOwner {
   pid: number;
   process_started_at: string;
-  socket_path?: string;
+  /**
+   * - string: bound 0.45+ socket path
+   * - null: 0.45+ daemon still starting/binding (not a legacy daemon)
+   * - omitted/undefined: legacy pre-0.45 daemon listening on legacySocket
+   */
+  socket_path?: string | null;
 }
 
 function validSocketPath(value: unknown): string | undefined {
@@ -1000,11 +1009,15 @@ export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" |
     const owner = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Partial<ServerOwner> | null;
     if (typeof owner?.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
         typeof owner.process_started_at === "string" && owner.process_started_at.trim()) {
+      const hasSocketField = Object.prototype.hasOwnProperty.call(owner, "socket_path");
+      if (!hasSocketField) {
+        return { pid: owner.pid, process_started_at: owner.process_started_at };
+      }
       const socketPath = validSocketPath(owner.socket_path);
       return {
         pid: owner.pid,
         process_started_at: owner.process_started_at,
-        ...(socketPath ? { socket_path: socketPath } : {})
+        socket_path: socketPath ?? null
       };
     }
     return "unknown";
@@ -1015,8 +1028,9 @@ export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" |
 
 /**
  * The single source of truth for a running daemon's live socket path:
- * - Proven live owner with socket_path -> that socket_path.
- * - Proven live owner without socket_path (0.44.1 daemon) -> legacySocket.
+ * - Proven live owner with string socket_path -> that socket_path.
+ * - Proven live owner with socket_path: null -> starting/binding 0.45+ daemon (null).
+ * - Proven live owner with omitted socket_path -> legacy 0.44.1 daemon (legacySocket).
  * - No live owner -> null.
  */
 export function resolveLiveServerSocket(
@@ -1026,6 +1040,7 @@ export function resolveLiveServerSocket(
   const owner = readServerOwnerLock(paths.lock);
   if (typeof owner === "string") return null;
   if (liveness(owner.pid, owner.process_started_at) !== "alive") return null;
+  if (owner.socket_path === null) return null;
   return owner.socket_path ?? paths.legacySocket;
 }
 
