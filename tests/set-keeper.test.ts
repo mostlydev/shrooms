@@ -470,19 +470,45 @@ describe("operator shell and views", () => {
       ] }
     };
     let html = "";
+    let csp = "";
+    let declinedHtml = "";
+    let check: Promise<void> | undefined;
     const outcome = await promptKeeperInBrowser(request, async (url) => {
-      html = await (await fetch(url)).text();
-      const token = /name="token" value="([a-f0-9]+)"/.exec(html)![1];
-      await fetch(url, { method: "POST", headers: { origin: new URL(url).origin }, body: new URLSearchParams({ token, decision: "decline" }) });
+      check = (async () => {
+        const page = await fetch(url);
+        csp = page.headers.get("Content-Security-Policy") ?? "";
+        html = await page.text();
+        const token = /name="token" value="([a-f0-9]+)"/.exec(html)![1];
+        const post = await fetch(url, { method: "POST", headers: { origin: new URL(url).origin }, body: new URLSearchParams({ token, decision: "decline" }) });
+        declinedHtml = await post.text();
+      })();
+      await check;
     }, { timeoutMs: 5_000 });
+    await check;
     expect(outcome).toBe("declined");
+    const nonce = /style-src 'nonce-([a-f0-9]+)'/.exec(csp)?.[1];
+    expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+    expect(html).toContain(`<style nonce="${nonce}">`);
     expect(html).toContain("<h1>Designate a keeper for set flux</h1>");
-    expect(html).toContain("<li>codex-0123456789ab · Codex · codex:alpha · PID 4242</li>");
-    expect(html).toContain("<li>Set flux · 3 folders · 1 new, 2 already approved</li>");
-    expect(html).toContain("<li>/work/api · room-api · already approved · gets this keeper</li>");
-    expect(html).toContain("<li>/work/&lt;web&gt; · room-web · already approved · keeps keeper beta (left unchanged)</li>");
-    expect(html).toContain("<li>/work/extra · no room yet · NEW · not open yet; gets this keeper when a set start opens it</li>");
+    expect(html).toContain("codex-0123456789ab");
+    expect(html).toContain("Codex");
+    expect(html).toContain("codex:alpha");
+    expect(html).toContain("PID 4242");
+    expect(html).toContain("Set flux · 3 folders · 1 new, 2 already approved");
+    expect(html).toContain("/work/api");
+    expect(html).toContain("room-api");
+    expect(html).toContain("already approved");
+    expect(html).toContain("gets this keeper");
+    expect(html).toContain("/work/&lt;web&gt;");
+    expect(html).toContain("room-web");
+    expect(html).toContain("keeps keeper beta (left unchanged)");
+    expect(html).toContain("/work/extra");
+    expect(html).toContain("no room yet");
+    expect(html).toContain(">NEW<");
+    expect(html).toContain("not open yet; gets this keeper when a set start opens it");
     expect(html).toContain("Adding a folder or moving one to a new path asks again.");
+    expect(html).not.toMatch(/https?:\/\/|<script|<link\b| style=/i);
+    expect(declinedHtml).toContain("Declined. You can close this page.");
   });
 });
 
