@@ -247,7 +247,8 @@ export async function handleUpCommand(
       }
       return plan;
     };
-    let targetRoomId = resolvedRoom?.room_id ?? null;
+    let targetRoomId = resolvedRoom?.room_id ??
+      (!preview ? pickDeepestRoom(runtime.commands.listRooms({ context_path: canonicalPath, read_only: true }).rooms)?.room_id ?? null : null);
     if (!preview && targetRoomId) {
       const current = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === targetRoomId);
       if (current?.lifecycle) runtime.commands.activateRoom(targetRoomId, actor, caller.process_metadata);
@@ -362,6 +363,7 @@ function roomWithMembers(runtime: Runtime, parsed: ParsedCommand, roomId: string
 }
 
 export function renderPlan(plan: WorkspaceLaunchPlan): string {
+  const blocked = plan.status === "blocked";
   const lines = [
     `Launch preview for ${plan.canonical_path} (${plan.topology}) — ${plan.status}`,
     "",
@@ -371,18 +373,23 @@ export function renderPlan(plan: WorkspaceLaunchPlan): string {
     const remedy = check.remedy ? ` (fix: ${check.remedy})` : "";
     lines.push(`  ${check.status.padEnd(9)} ${check.name}: ${check.detail}${remedy}`);
   }
-  lines.push("", `Chat console: ${plan.chat.action}${plan.topology === "here" && plan.chat.action === "launch" ? " in the caller pane after agent startup" : plan.chat.reason ? ` — ${plan.chat.reason}` : ""}`, "", "Agents:");
+  const chatSummary = blocked && plan.chat.action === "launch"
+    ? "blocked — nothing will launch until failed checks pass"
+    : `${plan.chat.action}${plan.topology === "here" && plan.chat.action === "launch" ? " in the caller pane after agent startup" : plan.chat.reason ? ` — ${plan.chat.reason}` : ""}`;
+  lines.push("", `Chat console: ${chatSummary}`, "", "Agents:");
   for (const agent of plan.agents) {
     const experimental = agent.experimental ? " [experimental]" : "";
     const outcome = agent.action === "launch"
-      ? `launch as ${agent.herdr_name} (prompt via ${agent.prompt_delivery.replace("_", " ")})`
+      ? blocked
+        ? "blocked — nothing will launch until failed checks pass"
+        : `launch as ${agent.herdr_name} (prompt via ${agent.prompt_delivery.replace("_", " ")})`
       : `${agent.action} — ${agent.reason}`;
     lines.push(`  ${agent.agent}${experimental}: ${outcome}`);
   }
   if (plan.status === "ready" && plan.steps.length === 0) {
     lines.push("", "Nothing to launch: every requested agent and the chat console are already in this room.");
   }
-  if (plan.steps.length > 0) {
+  if (!blocked && plan.steps.length > 0) {
     lines.push("", plan.backend === "tmux"
       ? "Steps (nothing has been run; tt performs each Herdr verb with tmux):"
       : "Steps (nothing has been run):");

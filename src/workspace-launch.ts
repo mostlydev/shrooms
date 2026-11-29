@@ -358,13 +358,14 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     chat = input.recover_stale_launches ? { action: "skip", reason: "No agents need launching." }
       : { action: "inspect", reason: "No agents need launching, so a new layout would contain only a console. Run tt chat in the existing agents' tab, or close the old agents and use --forget for a fresh layout." };
   }
-  const steps = input.herdr
+  const blocked = checks.some((check) => check.status === "failed");
+  const steps = input.herdr && !blocked
     ? planSteps(input.topology, input.herdr, canonicalPath, chat.action === "launch", agents,
         input.pin_room_id ?? input.room?.room_id ?? "<room-id>", input.agent_env)
     : [];
 
   return {
-    status: checks.some((check) => check.status === "failed") ? "blocked"
+    status: blocked ? "blocked"
       : chat.action === "inspect" || agents.some((agent) => agent.action === "inspect") ? "needs_confirmation" : "ready",
     canonical_path: canonicalPath,
     room_id: input.room?.room_id ?? null,

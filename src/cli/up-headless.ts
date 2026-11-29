@@ -8,7 +8,7 @@ import { DEFAULT_AGENT_PAIR, readLaunchDefaults, resolveAgentChoice } from "../l
 import { acquireLaunchLock } from "../launch-record.js";
 import type { RoomMember } from "../types.js";
 import { resolveContextPath } from "../path-resolution.js";
-import { findOccupiedSeat, roomResolver, seatRoster } from "../seat-census.js";
+import { findOccupiedSeat, readSeatSnapshot, roomResolver, seatRoster, workerBelongsToRoom } from "../seat-census.js";
 import { resolvePrimarySkillTargetPath } from "../skill-install.js";
 import { resolveOpenCodeV2Executable } from "../server/adapters/opencode-gate.js";
 import type { WorkerSpec } from "../server/adapter.js";
@@ -18,7 +18,6 @@ import { inspectServerState, prepareServerRoot, type ServerRoot } from "../serve
 import { serverPaths } from "../server/run.js";
 import {
   readServerDaemonStatus,
-  readServerSnapshot,
   readServerWorkers,
   type ServerDaemonStatus,
   type ServerWorkerStatus
@@ -381,14 +380,19 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     const conflicts: string[] = [];
     const planned = agents.flatMap((agent): HeadlessWorker[] => {
       const harness = agent;
-      const same = existing.find((worker) => worker.harness === harness && realDirectory(worker.cwd) === cwd);
+      const sameFolder = existing.find((worker) => worker.harness === harness && realDirectory(worker.cwd) === cwd);
       // This folder's own worker is reported below, not as another seat.
       const occupied = findOccupiedSeat({ harness, roomCanonicalPath: seatRoomPath, members,
-        workers: existing.filter((worker) => worker !== same), resolveRoom });
+        workers: existing.filter((worker) => worker !== sameFolder), resolveRoom });
       if (occupied) {
         notices.push(occupied.detail);
         return [];
       }
+      // Any remaining worker for this harness in the same room is stopped with an ended generation.
+      // Reuse or restart it rather than adding a duplicate worker record for another folder of the room.
+      const same = sameFolder ?? existing.find((worker) =>
+        worker.harness === harness && workerBelongsToRoom(worker.cwd, seatRoomPath, resolveRoom)
+      );
       if (same) {
         return [{ agent, worker: same.worker_id, action: same.stop_reason ? "restart" : "exists",
           unrestricted: same.unrestricted === true, desired: same.desired, hold_reason: same.hold_reason }];
@@ -423,7 +427,7 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
 
   const snapshotOptions = { env, liveness: options.liveness };
   if (preview) {
-    const snapshot = readServerSnapshot(dataDir, snapshotOptions);
+    const snapshot = readSeatSnapshot(dataDir, snapshotOptions);
     const roster = seatRoster(snapshot);
     if (roster.kind === "unknown") throw new Error(`${roster.detail} Nothing was added.`);
     const workers = plan(roster.workers, readMembers(room?.room_id), skipped);
@@ -444,9 +448,9 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
       const at = new Date().toISOString();
       // One transaction, so a conflict found late adds nothing at all.
       // Validate the current roster before opening or reactivating a room.
-      plan(readRoster(store), readMembers(room?.room_id), []);
-      const target = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms)
-        ?? runtime.commands.openRoom({ context_path: cwd });
+      const existingTarget = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms);
+      plan(readRoster(store), readMembers(existingTarget?.room_id), [], existingTarget?.canonical_path ?? roomPath);
+      const target = existingTarget ?? runtime.commands.openRoom({ context_path: cwd });
       targetRoomId = target.room_id;
       if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);

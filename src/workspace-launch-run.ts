@@ -88,13 +88,15 @@ export async function executeWorkspaceLaunch(
     pane_id: null,
     detail: agent.reason ?? ""
   }]));
-  const chat: WorkspaceLaunchResult["chat"] = {
-    state: plan.chat.action === "launch" ? plan.topology === "here" ? "ready" : "not_started"
-      : plan.chat.action === "skip" ? "skipped" : "inspect",
-    pane_id: plan.chat.action === "launch" && plan.topology === "here" ? plan.herdr?.pane_id ?? null : null,
-    detail: plan.chat.action === "launch" && plan.topology === "here"
-      ? "Chat will open in this pane after agent startup." : plan.chat.reason ?? ""
-  };
+  const chat: WorkspaceLaunchResult["chat"] = plan.status === "blocked"
+    ? { state: "not_started", pane_id: null, detail: "" }
+    : {
+        state: plan.chat.action === "launch" ? plan.topology === "here" ? "ready" : "not_started"
+          : plan.chat.action === "skip" ? "skipped" : "inspect",
+        pane_id: plan.chat.action === "launch" && plan.topology === "here" ? plan.herdr?.pane_id ?? null : null,
+        detail: plan.chat.action === "launch" && plan.topology === "here"
+          ? "Chat will open in this pane after agent startup." : plan.chat.reason ?? ""
+      };
   let destination: WorkspaceLaunchResult["destination"] = null;
   const focusFailed = () => Boolean(destination?.focus_error);
   const finish = (status: WorkspaceLaunchResult["status"]): WorkspaceLaunchResult => ({
