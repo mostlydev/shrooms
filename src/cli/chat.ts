@@ -35,7 +35,7 @@ import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-nav
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
 import { readSeatSnapshot } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
-import { renderSetPanel, setPanelKey, type SetPanel } from "./set-panel.js";
+import { refreshSetPanelView, renderSetPanel, setPanelKey, type SetPanel } from "./set-panel.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
@@ -774,8 +774,7 @@ export async function runChatSession(
   };
   const refreshSetPanel = () => {
     if (setPanel?.mode !== "view") return;
-    const view = readSetView(setPanel.view.set);
-    if (view) setPanel.view = view;
+    refreshSetPanelView(setPanel, readSetView(setPanel.view.set));
   };
   const closeSetPanel = () => { setPanel = null; editor?.setModal(null); };
   const onSetPanelKey = (key: ChatModalKey) => {

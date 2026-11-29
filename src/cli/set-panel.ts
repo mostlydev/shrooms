@@ -27,6 +27,16 @@ export function setRoomTarget(room: SetStatusRoom): SetPanelAction {
   return { kind: "go", path: room.canonical_path };
 }
 
+/** Swap in a fresh view, keeping the selection on a row that still exists. */
+export function refreshSetPanelView(panel: Extract<SetPanel, { mode: "view" }>, view: SetStatusView | null): void {
+  if (!view) {
+    panel.notice = `Saved set ${panel.view.set} no longer exists.`;
+    return;
+  }
+  panel.view = view;
+  panel.selected = Math.max(0, Math.min(panel.selected, view.rooms.length - 1));
+}
+
 export function setPanelKey(panel: SetPanel, key: ChatModalKey): SetPanelAction {
   const count = panel.mode === "pick" ? panel.sets.length : panel.view.rooms.length;
   panel.notice = null;
@@ -39,6 +49,7 @@ export function setPanelKey(panel: SetPanel, key: ChatModalKey): SetPanelAction 
   if (key !== "enter" || count === 0) return { kind: "none" };
   if (panel.mode === "pick") return { kind: "show", name: panel.sets[panel.selected].name };
   const room = panel.view.rooms[panel.selected];
+  if (!room) return { kind: "none" };
   const target = setRoomTarget(room);
   if (target.kind === "none") panel.notice = `${room.canonical_path} is missing on disk.`;
   return target;
@@ -58,7 +69,8 @@ function roomLines(room: SetStatusRoom, selected: boolean, width: number, contex
   const warn = (text: string) => paintStyle(context.color, themeStyle("warn", context.color_mode), text);
   const muted = (text: string) => paintStyle(context.color, themeStyle("muted", context.color_mode), text);
   const agent = (id: string) => paintStyle(context.color, agentStyle(id, context.color_mode), sanitizeChatText(id));
-  const live = room.members.filter((member) => member.live).length;
+  // Agents only, as in the summary line; an operator's own console is not an agent.
+  const live = room.members.filter((member) => member.live && member.kind === "agent").length;
   const held = room.workers?.filter((worker) => worker.hold_reason).length ?? 0;
   // What needs the operator comes first, so a narrow row keeps it.
   const parts = [

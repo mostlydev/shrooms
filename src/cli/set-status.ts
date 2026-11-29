@@ -216,7 +216,10 @@ export function roomStateLabel(room: SetStatusRoom): string {
 }
 
 export function stickLabel(room: SetStatusRoom): string {
-  if (room.stick.owner) return `${room.stick.owner}${room.stick.room_state === "stale_owner" ? " (stale)" : ""}`;
+  if (room.stick.owner) {
+    const note = room.stick.room_state === "stale_owner" ? " (stale)" : room.stick.room_state === "owner_gone" ? " (gone)" : "";
+    return `${room.stick.owner}${note}`;
+  }
   if (room.stick.reserved_for) return `nobody, reserved for ${room.stick.reserved_for}`;
   return "nobody";
 }

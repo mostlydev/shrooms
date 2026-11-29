@@ -13,8 +13,8 @@ import { parseCommand } from "../src/cli/parser.js";
 import { handleHealthCommand } from "../src/cli/room-commands.js";
 import { handleSetCommand, statusSetTarget } from "../src/cli/room-sets.js";
 import type { Runtime } from "../src/cli/runtime.js";
-import { readSetStatus, renderSetStatusText, setStatusReader, type SetStatusView } from "../src/cli/set-status.js";
-import { renderSetPanel, setPanelKey, setRoomTarget, type SetPanel } from "../src/cli/set-panel.js";
+import { readSetStatus, renderSetStatusText, setStatusReader, stickLabel, type SetStatusView } from "../src/cli/set-status.js";
+import { refreshSetPanelView, renderSetPanel, setPanelKey, setRoomTarget, type SetPanel } from "../src/cli/set-panel.js";
 import { themeStyle } from "../src/cli/theme.js";
 import { openSqlite } from "../src/sqlite.js";
 import { prepareServerRoot } from "../src/server/root.js";
@@ -393,13 +393,51 @@ describe("chat /set panel", () => {
   });
 
   test("narrow panels keep the held worker's fix on its own line and fit the height", async () => {
-    const { view } = await fluxView();
-    const panel: SetPanel = { mode: "view", view, selected: 1, notice: null, picked: false };
+    const f = createFixture();
+    await seedFlux(f);
+    seedOpsWorkers(f);
+    const { readSeatSnapshot } = await import("../src/seat-census.js");
+    const view = readSetStatus(setStatusReader(f.commands), f.commands.getRoomSet("flux")!, readSeatSnapshot(f.dataDir, { env: f.env }));
+    const panel: SetPanel = { mode: "view", view, selected: 0, notice: null, picked: false };
     const narrow = renderSetPanel(panel, 20, 54, plainContext);
-    expect(narrow[0]).toBe("Set flux · 2/3 open · 1 live · 0 held · 1 blocker");
-    const short = renderSetPanel(panel, 4, 54, plainContext);
+    expect(narrow[0]).toBe("Set flux · 2/3 open · 1 live · 1 held · 1 blocker");
+    const held = narrow.findIndex((line) => line.includes("ops-claude (claude) held: crash_loop"));
+    expect(held).toBeGreaterThan(0);
+    expect(narrow[held]).not.toContain("tt server resume");
+    expect(narrow[held + 1].trim()).toBe("→ tt server resume ops-claude");
+    const short = renderSetPanel({ ...panel, selected: 1 }, 4, 54, plainContext);
     expect(short).toHaveLength(4);
-    expect(short).toContain("› 2. ops · open · stick nobody · 0 live");
+  });
+
+  test("room rows count live agents like the summary, not the operator's console", async () => {
+    const { view } = await fluxView();
+    const api = view.rooms[0];
+    const withConsole = { ...view, rooms: [{ ...api, members: [...api.members,
+      { agent_id: "human:op:chat:1", kind: "console" as const, harness: null, live: true, status: "active" as const, process_liveness: "alive" as const }] },
+      ...view.rooms.slice(1)] };
+    const lines = renderSetPanel({ mode: "view", view: withConsole, selected: 1, notice: null, picked: false }, 20, 100, plainContext);
+    expect(lines[0]).toContain("1 agent live");
+    expect(lines[1]).toContain("· 1 live");
+  });
+
+  test("a refresh that shrinks the set keeps a valid selection, and a removed set leaves a notice", async () => {
+    const { view } = await fluxView();
+    const panel: Extract<SetPanel, { mode: "view" }> = { mode: "view", view, selected: 2, notice: null, picked: false };
+    refreshSetPanelView(panel, { ...view, rooms: view.rooms.slice(0, 1) });
+    expect(panel.selected).toBe(0);
+    expect(setPanelKey(panel, "enter").kind).not.toBe("none");
+    refreshSetPanelView(panel, { ...view, rooms: [] });
+    expect(panel.selected).toBe(0);
+    expect(setPanelKey(panel, "enter")).toEqual({ kind: "none" });
+    refreshSetPanelView(panel, null);
+    expect(panel.notice).toBe("Saved set flux no longer exists.");
+  });
+
+  test("a stick holder whose process is gone is marked", async () => {
+    const { view } = await fluxView();
+    const api = view.rooms[0];
+    expect(stickLabel({ ...api, stick: { ...api.stick, room_state: "owner_gone" } })).toBe(`${api.stick.owner} (gone)`);
+    expect(stickLabel({ ...api, stick: { ...api.stick, room_state: "stale_owner" } })).toBe(`${api.stick.owner} (stale)`);
   });
 
   test("selected and held rows use the selection and warn styles", async () => {
