@@ -23,7 +23,7 @@ import {
   type ParsedLaunchAgentPlist
 } from "../server/launchd.js";
 import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-mode.js";
-import { createFileLog, runServer, serverPaths, systemProcessLiveness } from "../server/run.js";
+import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { ServerStore, type GenerationRow } from "../server/state.js";
@@ -716,6 +716,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
         }
         const workerLines = status.workers.map((w) => `${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
           `${w.generation ? `#${w.generation.generation} ${w.generation.state}` : "never started"}${w.stop_reason ? ` · ${w.stop_reason}` : ""}` +
+          `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? `  ${w.queued_inputs} queued` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
@@ -763,16 +764,22 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "pause" || action === "resume" || action === "stop") {
+      const before = store.worker(workerArg(parsed));
+      // A stop or pause that lands on an unfinished restart keeps the next generation from starting.
+      const cancelled = action !== "resume" && before?.desired === "running" && Boolean(before.restart_next);
       const row = store.setDesired(workerArg(parsed), action === "pause" ? "paused" : action === "stop" ? "stopped" : "running",
         actor, now(), action === "resume");
-      printResult(parsed, { worker: row.worker_id, desired: row.desired, desired_version: row.desired_version },
-        () => `${row.worker_id} is now ${row.desired}.`);
+      printResult(parsed, { worker: row.worker_id, desired: row.desired, desired_version: row.desired_version,
+        ...(cancelled ? { cancelled_restart: true } : {}) },
+        () => `${row.worker_id} is now ${row.desired}.` +
+          (cancelled ? ` This cancels its pending restart: no new generation starts until tt server resume ${row.worker_id}.` : ""));
       return;
     }
     if (action === "restart") {
       const row = store.requestRestart(workerArg(parsed), hasOption(parsed, "fresh"), actor, now());
       printResult(parsed, { worker: row.worker_id, desired_version: row.desired_version, fresh: hasOption(parsed, "fresh") },
-        () => `${row.worker_id} restarts on the next tick${hasOption(parsed, "fresh") ? " in a new conversation" : ""}.`);
+        () => `${row.worker_id} restarts on the next tick${hasOption(parsed, "fresh") ? " in a new conversation" : ""}, ` +
+          `within ${Math.round(TICK_INTERVAL_MS / 1000)}s. tt server status shows "restart pending" until the new generation starts.`);
       return;
     }
     if (action === "remove") {

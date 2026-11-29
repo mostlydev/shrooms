@@ -21,6 +21,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- `tt server restart` no longer leaves a dead generation for a whole 30-second tick: the server starts the next generation as soon as the old process has exited. Until then `tt server status` and chat show the restart as pending, and a `tt server stop` or `pause` in that window says it cancels the pending restart (#308).
 - Keep the chat pane-invite result visible after long folder-trust and undo notices.
 - Sending a message to a live `tt chat` operator console (`human_chat`) now reports `delivery_status: "receiver"` instead of `"unreachable"`, reserving `"unreachable"` for dead, stale, or missing consoles.
 - Node-based CLI installs fall back to built-in SQLite when the installed native addon targets another Node version. When the fallback is unavailable, the CLI reports how to rebuild the addon.

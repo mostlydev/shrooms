@@ -161,9 +161,12 @@ describe("controls", () => {
     expect(await run(["pause", "w1"])).toMatchObject({ desired: "paused" });
     expect(await run(["resume", "w1"])).toMatchObject({ desired: "running" });
     expect(await run(["restart", "w1"], { fresh: true })).toMatchObject({ fresh: true });
-    expect(await run(["stop", "w1"])).toMatchObject({ desired: "stopped" });
+    expect((await run(["status"]) as { workers: unknown[] }).workers[0]).toMatchObject({ restart_pending: true });
+    // Stopping now cancels the generation the restart promised, and says so.
+    expect(await run(["stop", "w1"])).toMatchObject({ desired: "stopped", cancelled_restart: true });
+    expect(await run(["stop", "w1"])).not.toHaveProperty("cancelled_restart");
     const audit = store().auditRows("w1");
-    expect(audit.map((row) => row.action)).toEqual(["add", "pause", "resume", "restart_fresh", "stop"]);
+    expect(audit.map((row) => row.action)).toEqual(["add", "pause", "resume", "restart_fresh", "stop", "stop"]);
     expect(audit.every((row) => row.actor.startsWith("human:"))).toBe(true);
     expect(await run(["remove", "w1"])).toMatchObject({ status: "removed" });
     expect((await run(["status"])).workers).toEqual([]);
@@ -305,6 +308,32 @@ describe("controls", () => {
 });
 
 describe("the daemon", () => {
+  test("starts a restarted worker as soon as the old one is gone, without waiting out the tick interval", async () => {
+    const { dataDir, cwd, store } = setup();
+    const adapter = new FakeAdapter("claude");
+    const controller = new AbortController();
+    const opened = store();
+    opened.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
+    const interval = 2_000;
+    const running = runServer({ dataDir, adapters: { claude: adapter }, signal: controller.signal, tickIntervalMs: interval,
+      log: () => {}, processLiveness: () => "alive" });
+    cleanup.push(async () => { controller.abort(); await running.catch(() => {}); });
+    const until = async (done: () => boolean, ms: number) => {
+      const deadline = Date.now() + ms;
+      while (!done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    };
+    await until(() => adapter.handles.length === 1, 3_000);
+    expect(adapter.handles).toHaveLength(1);
+    opened.requestRestart("w1", true, "human:op", "t2");
+    // The server learns of the request on its next tick; that wait is not what this test is about.
+    await until(() => adapter.handles[0]!.stopped, interval + 2_000);
+    expect(adapter.handles[0]!.stopped).toBe(true);
+    const stoppedAt = Date.now();
+    await until(() => adapter.handles.length === 2, interval);
+    expect(adapter.handles).toHaveLength(2);
+    expect(Date.now() - stoppedAt).toBeLessThan(interval / 2);
+  });
+
   test("runs one owner with no control socket, denies a prompt at once, and stops its workers when it stops", async () => {
     const { dataDir, cwd, store } = setup();
     const adapter = new FakeAdapter("claude");

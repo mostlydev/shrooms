@@ -287,6 +287,76 @@ describe("starting and restarting workers", () => {
     expect(adapter.last.spec.resume_session_id).toBeUndefined();
   });
 
+  test("a restart asks for a tick as soon as the old generation is gone, and shows as pending until the new one starts", async () => {
+    const { store, adapter, spec } = setup();
+    let requested = 0;
+    const server = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone", requestTick: () => { requested++; } });
+    server.reconcileStartup();
+    store.addWorker(spec, "human:op", "t");
+    await server.tick();
+    expect(requested).toBe(0);
+    store.requestRestart("w1", true, "human:op", "t2");
+    expect(readServerWorkers(store.db)[0]).toMatchObject({ restart_pending: true });
+    await server.tick();
+    expect(adapter.handles[0]!.stopped).toBe(true);
+    expect(adapter.handles).toHaveLength(1);
+    expect(requested).toBe(1);
+    // The gap the operator used to see as a dead generation with no word about what comes next.
+    expect(readServerWorkers(store.db)[0]).toMatchObject({ restart_pending: true, generation: { generation: 1 } });
+    expect(readServerWorkers(store.db)[0]!.generation!.ended_at).not.toBeNull();
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(requested).toBe(1);
+    expect(readServerWorkers(store.db)[0]).not.toHaveProperty("restart_pending");
+  });
+
+  test("a stop that outlasts the tick still asks for the next tick when it finishes", async () => {
+    const { store, adapter, spec } = setup();
+    let requested = 0;
+    const server = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone", tickWaitMs: 10,
+      requestTick: () => { requested++; } });
+    server.reconcileStartup();
+    store.addWorker(spec, "human:op", "t");
+    await server.tick();
+    const handle = adapter.last;
+    const stop = handle.stop.bind(handle);
+    let release = () => {};
+    handle.stop = () => new Promise<void>((resolve) => { release = () => { void stop().then(resolve); }; });
+    store.requestRestart("w1", false, "human:op", "t2");
+    await server.tick();
+    expect(requested).toBe(0);
+    release();
+    await vi.waitFor(() => expect(requested).toBe(1));
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+  });
+
+  test("a stop during a pending restart keeps the next generation from starting", async () => {
+    const { store, adapter, server, spec } = setup();
+    store.addWorker(spec, "human:op", "t");
+    await server.tick();
+    store.requestRestart("w1", true, "human:op", "t2");
+    await server.tick();
+    store.setDesired("w1", "stopped", "human:op", "t3");
+    expect(readServerWorkers(store.db)[0]).not.toHaveProperty("restart_pending");
+    await server.tick();
+    expect(adapter.handles).toHaveLength(1);
+  });
+
+  test("a restart of a held worker with nothing running starts it on the next tick", async () => {
+    const { store, adapter, server, spec } = setup();
+    store.addWorker(spec, "human:op", "t");
+    await server.tick();
+    adapter.last.emit({ type: "exited", code: 1, signal: null });
+    store.hold("w1", "overflow", "t1");
+    await server.tick();
+    expect(adapter.handles).toHaveLength(1);
+    store.requestRestart("w1", false, "human:op", "t2");
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(store.worker("w1")).toMatchObject({ hold_reason: null, restart_next: 0 });
+  });
+
   test("a failed resume is held, not retried as a new conversation", async () => {
     const { store, adapter, server, spec } = setup();
     store.addWorker({ ...spec, resume_session_id: "native-9" }, "human:op", "t");
