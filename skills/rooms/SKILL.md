@@ -173,6 +173,10 @@ A `leave` event with reason `process_ended` means that member's harness exited a
 
 When the operator, a manager or a visitor gives you work, check that you know who will use the result, what it has to do, and how you can tell that it works. If the purpose, an earlier decision, or a way to check it in use is missing, ask the sender before you build the part that depends on it. Asking is expected. Following the listed steps is not the goal: the result has to work for its purpose. On turn handoff, record the purpose and what you verified, so the next member can carry on.
 
+When a join or take reports `(reconfirm)` after a room resumes or reopens, review the
+listed items. Keep a goal or blocker open with `tt goal confirm G1 G2` or
+`tt blocker confirm B1`, or close it with evidence when it is finished.
+
 ## Room blockers
 
 When progress needs a higher-level decision, use `tt blocker add --stdin` with the facts and one clear question. Check `tt blocker list` before raising one, on join, and on turn handoff. Link a blocker to its room goal with `--goal G<N>` when it belongs to one. An operator's approval to merge or release is such a decision: once the work is otherwise ready, reviewed and checked, raise a blocker for any approval not already given, rather than asking in chat. Raise one per independent decision. With a designated keeper, the blocker goes directly to its inbox. Scoped answers from that keeper carry the operator’s authority. Use `tt blocker withdraw ID <reason>` when an item no longer applies. If the decision changes, withdraw the old item and raise a new one.

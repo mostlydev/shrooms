@@ -259,3 +259,20 @@ test("chat preserves the lifecycle label at narrow widths", () => {
     now: new Date(), columns: 22, lifecycle: "Closing · 0/3 parked" }, { self_agent_id: OPERATOR, name_of: id => id, color: false, show_turn_events: false }))
     .toBe("Closing · 0/3 parked");
 });
+
+
+test("a reopen flags retained work once and the first join does not flag it again", () => {
+  const { project, room, service } = setup();
+  service.addGoal({ room_id: room, agent_id: OPERATOR, brief: "Check the build", completion_criterion: "Clean checkout builds" });
+  service.leaveRoom({ room_id: room, agent_id: WORKER });
+  const closing = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 });
+  service.prepareRoomDownStops(room, OPERATOR, closing.attempt_id, []);
+  expect(service.finishRoomDown(room, OPERATOR, closing.attempt_id).phase).toBe("down");
+  service.activateRoom(room, OPERATOR);
+  const pending = service.getRoomReconfirmation(room);
+  expect(pending.goals).toEqual(["G1"]);
+  service.joinPath({ room_id: room, context_path: project, agent_id: WORKER, resume_if_idle: true });
+  expect(service.getRoomReconfirmation(room)).toEqual(pending);
+  const restartEvents = service.getRecentRoomEvents({ room_id: room, limit: 10, event_types: ["room_reopened", "room_resumed"] });
+  expect(restartEvents.map(event => event.event_type)).toEqual(["room_reopened"]);
+});

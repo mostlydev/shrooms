@@ -455,6 +455,8 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "blocker_withdrawn",
   "goal_added",
   "goal_closed",
+  "goal_confirmed",
+  "blocker_confirmed",
   "session_superseded",
   "reservation_expired",
   "liaison_set",
@@ -469,6 +471,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "room_down_cancelled",
   "room_down",
   "room_reopened",
+  "room_resumed",
   "room_handoff_saved",
   "room_moved"
 ];
@@ -904,13 +907,24 @@ export class TalkingStickService {
         }
       }
       this.requireNoKeeperInbox(roomSelection.room.room_id, input.agent_id, joinMetadata);
+      const membersBeforeJoin = this.getMembers(roomSelection.room.room_id);
+      const trackResume = input.resume_if_idle && (!phase || phase === "down" && input.reopen_down);
+      // A reopen is itself the restart. Record its first arrival as a join even
+      // for the first member, so a later return after everyone leaves can resume.
+      const previousEntry = trackResume ? this.db.prepare<[string], { event_type: EventType }>(`
+        SELECT event_type FROM room_events WHERE room_id = ?
+          AND event_type IN ('room_reopened', 'room_resumed', 'join')
+        ORDER BY event_seq DESC LIMIT 1
+      `).get(roomSelection.room.room_id)?.event_type : undefined;
+      const firstAfterReopen = previousEntry === "room_reopened";
+      const resuming = trackResume && !firstAfterReopen &&
+        !membersBeforeJoin.some(member => this.isLiveMemberForResume(member, now)) &&
+        (this.hasOpenGoals(roomSelection.room.room_id) || this.hasOpenBlockers(roomSelection.room.room_id));
       const recovered = !existingMember && input.recover
         ? this.recoverLostMember(roomSelection.room.room_id, input.agent_id, joinMetadata,
           input.recovery_credentials?.[roomSelection.room.room_id])
         : null;
-      const hadOtherMembers = this.getMembers(
-        roomSelection.room.room_id
-      ).some((member) => member.agent_id !== input.agent_id);
+      const hadOtherMembers = membersBeforeJoin.some(member => member.agent_id !== input.agent_id);
       // An agent takes part in one conversation per repository: joining a
       // child or sibling room moves it out of the others. Consoles observe
       // many rooms and are never moved.
@@ -954,7 +968,8 @@ export class TalkingStickService {
           now
         );
       }
-      if (!existingMember && hadOtherMembers && !joiningObserver) {
+      if (resuming) this.recordRoomRestart(freshRoom, input.agent_id, "room_resumed", now);
+      if (firstAfterReopen || (!existingMember && hadOtherMembers && !joiningObserver)) {
         this.appendEvent({
           room_id: freshRoom.room_id,
           turn_id: freshRoom.turn_id,
@@ -3097,15 +3112,44 @@ export class TalkingStickService {
     })));
   }
 
+  /** Derives the open items that predate the last restart and have no later confirmation. */
+  getRoomReconfirmation(roomId: string): { restart_seq: number; goals: string[]; blockers: string[] } {
+    const restart = this.db.prepare<[string], { event_seq: number }>(`
+      SELECT event_seq FROM room_events WHERE room_id = ? AND event_type IN ('room_reopened', 'room_resumed')
+      ORDER BY event_seq DESC LIMIT 1
+    `).get(roomId);
+    if (!restart) return { restart_seq: 0, goals: [], blockers: [] };
+    const restart_seq = restart.event_seq;
+    const cleared = this.db.prepare<[string, number], { id: string }>(`
+      SELECT CASE WHEN event_type IN ('goal_added', 'goal_confirmed') THEN json_extract(payload_json, '$.goal_id')
+             ELSE json_extract(payload_json, '$.blocker_id') END AS id
+      FROM room_events WHERE room_id = ? AND event_seq > ?
+        AND event_type IN ('goal_added', 'goal_confirmed', 'blocker_added', 'blocker_confirmed')
+    `).all(roomId, restart_seq);
+    const excluded = new Set(cleared.map(row => row.id));
+    const ids = (table: "room_goals" | "room_blockers", prefix: "G" | "B", open: string) =>
+      this.db.prepare<[string], { id: string }>(`SELECT '${prefix}' || id AS id FROM ${table} WHERE room_id = ? AND ${open} ORDER BY id`)
+        .all(roomId).map(row => row.id).filter(id => !excluded.has(id));
+    return { restart_seq, goals: ids("room_goals", "G", "status = 'open'"),
+      blockers: ids("room_blockers", "B", "closed_at IS NULL") };
+  }
+
+  private isLiveMemberForResume(member: RoomMemberRow, now: Date): boolean {
+    const liveness = this.getMemberProcessLiveness(member);
+    return liveness === "alive" || liveness === "unknown" && this.hasRecentPresence(member, now);
+  }
+
   listGoals(input: { room_id: string; all?: boolean; limit?: number }): RoomGoal[] {
     this.requireRoom(input.room_id);
+    const pending = new Set(this.getRoomReconfirmation(input.room_id).goals);
     return this.db.prepare<[string, number, number], RoomGoal>(`
       SELECT 'G' || id AS goal_id, room_id,
         CASE WHEN set_goal_id IS NOT NULL THEN 'SG' || set_goal_id ELSE NULL END AS set_goal_id,
         brief, completion_criterion, created_by, created_at,
         status, evidence, closed_by, closed_at, closure_event_seq
       FROM room_goals WHERE room_id = ? AND (? OR status = 'open') ORDER BY id LIMIT ?
-    `).all(input.room_id, input.all ? 1 : 0, input.limit ?? -1);
+    `).all(input.room_id, input.all ? 1 : 0, input.limit ?? -1)
+      .map(goal => pending.has(goal.goal_id) ? { ...goal, needs_reconfirm: true } : goal);
   }
 
   getGoalCounts(): Array<{ room_id: string; count: number }> {
@@ -3128,7 +3172,8 @@ export class TalkingStickService {
       FROM room_goals WHERE room_id = ? AND id = ?
     `).get(input.room_id, id[1]);
     if (!goal) throw new ProtocolError("goal_not_found", `No goal ${input.goal_id} in this room.`);
-    return goal;
+    return goal.status === "open" && this.getRoomReconfirmation(input.room_id).goals.includes(goal.goal_id)
+      ? { ...goal, needs_reconfirm: true } : goal;
   }
 
   // An outside manager can send work to a room without becoming a member.
@@ -3213,6 +3258,49 @@ export class TalkingStickService {
     });
   }
 
+  confirmGoals(input: { room_id: string; agent_id: string; goal_ids: string[]; process_metadata?: ProcessMetadata }): string[] {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(room.room_id, input.agent_id)) {
+        throw new ProtocolError("unknown_member", "Only a room member, operator, or designated keeper can confirm room goals.");
+      }
+      const goals = new Map(this.listGoals({ room_id: room.room_id, all: true }).map(goal => [goal.goal_id, goal]));
+      const ids = [...new Set(input.goal_ids.map(id => id.trim().toUpperCase()))].filter(goalId => {
+        const goal = goals.get(goalId);
+        if (!goal) throw new ProtocolError("goal_not_found", `No goal ${goalId} in this room.`);
+        return goal.needs_reconfirm;
+      });
+      const now = this.now().toISOString();
+      for (const goal_id of ids) {
+        this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_confirmed",
+          from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null,
+          created_at: now, goal: { goal_id, status: "confirmed" }, keeper_alias: keeperAlias });
+      }
+      return ids;
+    });
+  }
+
+  confirmBlockers(input: { room_id: string; agent_id: string; blocker_ids: string[] }): string[] {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      if (!this.getMember(room.room_id, input.agent_id)) {
+        throw new ProtocolError("unknown_member", "Join the room before confirming a blocker.");
+      }
+      const pending = new Set(this.getRoomReconfirmation(room.room_id).blockers);
+      const blockers = [...new Set(input.blocker_ids.map(id => id.trim().toUpperCase()))]
+        .map(id => this.requireBlocker(room.room_id, id));
+      const now = this.now().toISOString();
+      const confirmed = blockers.filter(blocker => pending.has(blocker.blocker_id));
+      for (const blocker of confirmed) {
+        this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "blocker_confirmed",
+          from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: now,
+          blocker: { blocker_id: blocker.blocker_id, goal_id: blocker.goal_id ?? null, status: "confirmed" } });
+      }
+      return confirmed.map(blocker => blocker.blocker_id);
+    });
+  }
+
   private hydrateSetGoal(row: {
     id: number;
     set_name: string;
@@ -3259,6 +3347,17 @@ export class TalkingStickService {
         )
     `).all(row.id, row.id);
 
+    const pendingByRoom = new Map<string, Set<string>>();
+    let needsReconfirm = 0;
+    for (const child of rawChildren) {
+      if (child.status !== "open") continue;
+      let pending = pendingByRoom.get(child.room_id);
+      if (!pending) {
+        pending = new Set(this.getRoomReconfirmation(child.room_id).goals);
+        pendingByRoom.set(child.room_id, pending);
+      }
+      if (pending.has(`G${child.numeric_id}`)) needsReconfirm++;
+    }
     const indexed = rawChildren.map((child) => {
       const position = posByRoomId.get(child.room_id) ?? posByPath.get(child.canonical_path);
       const inSet = position !== undefined;
@@ -3301,6 +3400,7 @@ export class TalkingStickService {
       outside_set: children.filter((child) => !child.in_set).length,
       rooms_in_set: set?.members.length ?? 0,
       rooms_with_goals: roomsWithGoals,
+      ...(needsReconfirm ? { needs_reconfirm: needsReconfirm } : {}),
       children
     };
     return {
@@ -3442,11 +3542,13 @@ export class TalkingStickService {
 
   listBlockers(input: { room_id: string; all?: boolean }): RoomBlocker[] {
     this.requireRoom(input.room_id);
+    const pending = new Set(this.getRoomReconfirmation(input.room_id).blockers);
     return this.db.prepare<[string, number], RoomBlocker>(`
       SELECT 'B' || id AS blocker_id, room_id, author_agent_id, body, created_at,
              closed_at, closed_by_agent_id, withdrawal_reason, resolution_event_seq, 'G' || goal_id AS goal_id
       FROM room_blockers WHERE room_id = ? AND (? OR closed_at IS NULL) ORDER BY id
-    `).all(input.room_id, input.all ? 1 : 0);
+    `).all(input.room_id, input.all ? 1 : 0)
+      .map(blocker => pending.has(blocker.blocker_id) ? { ...blocker, needs_reconfirm: true } : blocker);
   }
 
   /**
@@ -4516,7 +4618,22 @@ export class TalkingStickService {
     const current = this.roomDown.progress(room.room_id)!;
     const now = this.now();
     this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
-    this.roomLifecycleEvent(room, actor, "room_reopened", now, null, source, keeperAlias);
+    this.recordRoomRestart(room, actor, "room_reopened", now, source, keeperAlias);
+  }
+
+  private recordRoomRestart(room: PathRoomRow, actor: string, event: "room_reopened" | "room_resumed",
+    now: Date, source?: "explicit_join", keeperAlias?: string): void {
+    const goals = this.listGoals({ room_id: room.room_id }).map(goal => goal.goal_id);
+    const blockers = this.listBlockers({ room_id: room.room_id }).map(blocker => blocker.blocker_id);
+    const ids = [...goals, ...blockers];
+    const count = ids.length;
+    const body = count
+      ? `Room ${event === "room_reopened" ? "reopened" : "resumed"}. Reconfirm or close open work: ${ids.slice(0, 8).join(", ")}${count > 8 ? ` and ${count - 8} more` : ""}.`
+      : undefined;
+    const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: event,
+      from_agent_id: actor, to_agent_id: null, handoff: null, reason: source ?? null, created_at: now.toISOString(),
+      keeper_alias: keeperAlias, ...(body ? { payload: { body, delivery_hint: "normal" } } : {}) });
+    if (count) this.queueKeeperEvent(room.room_id, seq, null);
   }
 
   private retainLifecycleRoom(room: PathRoomRow): boolean {
@@ -5630,7 +5747,7 @@ export class TalkingStickService {
   }
 
   /** Snapshot the explicitly designated recipient within the event transaction. */
-  private queueKeeperEvent(roomId: string, seq: number, actor: string): void {
+  private queueKeeperEvent(roomId: string, seq: number, actor: string | null): void {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox || inbox.agent_id === actor) return;
     this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
@@ -9815,9 +9932,9 @@ export class TalkingStickService {
       reason: row.reason,
       created_at: row.created_at,
       payload,
-      ...((row.event_type === "goal_added" || row.event_type === "goal_closed") && row.payload_json
+      ...((row.event_type === "goal_added" || row.event_type === "goal_closed" || row.event_type === "goal_confirmed") && row.payload_json
         ? { goal: JSON.parse(row.payload_json) as RoomGoalEvent } : {}),
-      ...((row.event_type === "blocker_added" || row.event_type === "blocker_withdrawn") && row.payload_json
+      ...((row.event_type === "blocker_added" || row.event_type === "blocker_withdrawn" || row.event_type === "blocker_confirmed") && row.payload_json
         ? { blocker: JSON.parse(row.payload_json) as RoomBlockerEvent } : {}),
       ...(row.event_type === "invite" && row.payload_json
         ? { invite: JSON.parse(row.payload_json) as RoomInviteEvent } : {})

@@ -1,3 +1,4 @@
+import { reconfirmLabel } from "./open-summary.js";
 import { isHumanAttentionMessage } from "../human-attention.js";
 import { renderAttention, resolveAttentionFrame, type HumanAttention, type AttentionHit } from "./chat-attention.js";
 import stringWidth from "string-width";
@@ -61,25 +62,28 @@ export function renderBlockersMenu(panel: BlockersPanel, height: number, width: 
   if (!panel.reading) {
     const capacity = page?.listRows ?? Math.max(1, height - 1);
     const start = Math.max(0, Math.min(panel.selected - capacity + 1, panel.rows.length - capacity));
-    menu.push(preview ? "Blockers · ↑↓ move · Enter resolve" : "Blockers · Enter read · Esc close");
+    const flagged = panel.rows[panel.selected]?.needs_reconfirm;
+    const read = preview ? "Enter resolve" : "Enter read";
+    const normal = preview ? "↑↓ move · Enter resolve" : "Enter read · Esc close";
+    menu.push(`Blockers · ${flagged && width < 55 ? `c confirm · ${read}` : normal + (flagged ? " · c confirm" : "")}`);
     panel.rows.slice(start, start + capacity).forEach((row, index) => {
       const selected = start + index === panel.selected;
       const body = sanitizeChatText(row.body).replace(/\s+/g, " ");
-      const label = `${selected ? "›" : " "} ${row.blocker_id}  ${body}`;
+      const label = `${selected ? "›" : " "} ${reconfirmLabel(row.blocker_id, row.needs_reconfirm)}  ${body}`;
       menu.push(selected ? paintStyle(context.color,
         `1;${themeStyle("selection", context.color_mode, true)};${themeStyle("selectionText", context.color_mode)}`, label) : label);
     });
   }
   if (page) {
     const blocker = panel.rows[panel.selected];
-    const id = paintStyle(context.color, themeStyle("mention", context.color_mode), blocker.blocker_id);
+    const id = paintStyle(context.color, themeStyle("mention", context.color_mode), reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm));
     const author = paintStyle(context.color, agentStyle(blocker.author_agent_id, context.color_mode),
       sanitizeChatText(context.name_of?.(blocker.author_agent_id) ?? blocker.author_agent_id));
     const raised = formatChatTime(blocker.created_at, context.now);
     const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
     if (preview) menu.push("");
     menu.push(`${id} · ${author} · ${raised}${range}`, ...page.lines);
-    menu.push(dim(context, panel.reading ? "↑↓ scroll · r resolve · Esc back"
+    menu.push(dim(context, panel.reading ? (blocker.needs_reconfirm ? "c confirm · r resolve · Esc back" : "↑↓ scroll · r resolve · Esc back")
       : page.total > page.pageSize ? "PgUp/PgDn scroll · Esc close" : "Esc close"));
   }
   return menu;
@@ -95,7 +99,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "quit", usage: "/quit", description: "leave the chat" },
   { name: "members", usage: "/members", description: "invite a harness or choose a member (right-click status with --fullscreen --mouse)" },
   { name: "invite", usage: "/invite [harness]", description: "invite one harness to this room; starts headless outside Herdr or tmux" },
-  { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "read and manage room blockers" },
+  { name: "blockers", usage: "/blockers [show ID | add <question> | confirm ID… | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
@@ -103,7 +107,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "up", usage: "/up", description: "reopen this room" },
   { name: "rooms", usage: "/rooms [room]", description: "browse host rooms or folders; / filter, Tab views (Ctrl+T)" },
   { name: "set", usage: "/set [name]", description: "live view of a saved set: set goals, stick, goals, blockers, held workers; Enter opens a room" },
-  { name: "goals", usage: "/goals [all]", description: "list this room’s goals and any linked set goal" },
+  { name: "goals", usage: "/goals [all | confirm ID…]", description: "list this room’s goals and any linked set goal" },
   { name: "go", usage: "/go <room|dir>", description: "choose an open room with ↑↓ Enter; a directory opens its room" },
   { name: "attach", usage: "/attach <file>", description: "add an image to the draft (Ctrl+V pastes the clipboard's image)" },
   { name: "older", usage: "/older", description: "load an earlier page of saved messages" },

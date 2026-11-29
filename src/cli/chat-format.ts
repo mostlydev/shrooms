@@ -396,8 +396,14 @@ function describeSystemEvent(
     case "room_down_cancelled":
       return "Room shutdown cancelled";
     case "room_reopened":
-      return event.payload?.body === "explicit_join"
+      return event.reason === "explicit_join" || event.payload?.body === "explicit_join"
         ? `Room reopened by ${sanitizeChatText(name(event.from_agent_id))}` : "Room reopened";
+    case "room_resumed":
+      return "Room resumed · check /goals and /blockers";
+    case "goal_confirmed":
+      return event.goal ? `${event.goal.goal_id} reconfirmed · /goals` : null;
+    case "blocker_confirmed":
+      return event.blocker ? `${event.blocker.blocker_id} reconfirmed · /blockers` : null;
     case "room_handoff_saved":
       return `${sanitizeChatText(name(event.from_agent_id))} saved a handoff story · /handoff`;
     case "room_moved":
@@ -534,6 +540,7 @@ export interface ChatStatusInput {
   lost_members?: readonly LostMember[];
   busy_members?: ReadonlyMap<AgentId, BusyMemberInfo>;
   lifecycle?: string | null;
+  reconfirm_count?: number;
   keeper?: string | null;
 }
 
@@ -558,8 +565,9 @@ export function formatChatStatus(
     .sort((left, right) => rankMember(left, input) - rankMember(right, input));
 
   const budget = Math.max(0, input.columns - 1);
+  const reconfirm = input.reconfirm_count ? `${input.reconfirm_count} to reconfirm` : "";
   if (input.lifecycle) {
-    const label = [input.lifecycle, input.keeper].filter(Boolean).join(" · ").slice(0, budget);
+    const label = [input.lifecycle, reconfirm, input.keeper].filter(Boolean).join(" · ").slice(0, budget);
     return paint(context, "2", label);
   }
   const safeContext = {
@@ -577,7 +585,7 @@ export function formatChatStatus(
       return { agent_id: lost.agent_id, plain: `${safeContext.name_of(lost.agent_id)} ${state}`,
         painted: paint(context, "2", `${safeContext.name_of(lost.agent_id)} ${state}`) };
     })];
-  const badge = input.keeper?.slice(0, budget) ?? "";
+  const badge = [reconfirm, input.keeper].filter(Boolean).join(" · ").slice(0, budget);
   let width = badge.length;
   let result = paint(context, "2", badge);
   for (const [index, segment] of segments.entries()) {

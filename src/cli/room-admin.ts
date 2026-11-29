@@ -1,4 +1,4 @@
-import { compactOpenItems } from "./open-summary.js";
+import { compactOpenItems, reconfirmLabel } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { ProtocolError } from "../errors.js";
 import { detectVisitorReturnAddress } from "../native-wake.js";
@@ -189,13 +189,14 @@ export const GOAL_USAGE = [
   "tt goal add <brief> --done-when CRITERION --set <set> [--stdin]",
   "tt goal list [--all] [--in ROOM | --set <set>]",
   "tt goal show <G<N> | SG<N>> [--in ROOM]",
+  "tt goal confirm <G<N>...> [--in ROOM]",
   "tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]",
   "tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]"
 ].join("\n");
 
 function formatGoal(goal: RoomGoal, detail: boolean): string {
   const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
-  const summary = `${goal.goal_id}${link} (${goal.status})  ${sanitizeChatText(detail ? goal.brief : excerpt(goal.brief))}`;
+  const summary = `${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${link} (${goal.status})  ${sanitizeChatText(detail ? goal.brief : excerpt(goal.brief))}`;
   if (!detail) return summary;
   return [summary, `Done when ${sanitizeChatText(goal.completion_criterion)}`,
     `Opened ${goal.created_at} by ${sanitizeChatText(goal.created_by)}`,
@@ -238,7 +239,7 @@ function formatSetGoal(goal: SetGoalWithRollup, detail: boolean, surfaceOpenChil
 
 export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
   const [action, ...args] = parsed.positionals;
-  if (!action || !["add", "list", "show", "close"].includes(action)) throw new Error(GOAL_USAGE);
+  if (!action || !["add", "list", "show", "close", "confirm"].includes(action)) throw new Error(GOAL_USAGE);
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
   if (hasOption(parsed, "set") && !getStringOption(parsed, "set")) throw new Error("--set needs a saved set name.");
   if (hasOption(parsed, "set-goal") && !getStringOption(parsed, "set-goal")) throw new Error("--set-goal needs a set goal id like SG1.");
@@ -276,6 +277,13 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
   }
 
   const identity = deriveCliIdentity(parsed);
+  if (action === "confirm") {
+    if (setName || !args.length) throw new Error("Use tt goal confirm G1 [G2 ...] [--in ROOM].");
+    const room_id = briefTarget(runtime, parsed, undefined).room_id;
+    const confirmed = runtime.commands.confirmGoals(identity, { room_id, goal_ids: args });
+    printResult(parsed, { room_id, confirmed }, () => formatReconfirmed(confirmed));
+    return;
+  }
   if (action === "add") {
     const criterion = getStringOption(parsed, "done-when");
     if (!criterion?.trim()) throw new Error('Use tt goal add "brief" --done-when "completion criterion".');
@@ -328,7 +336,7 @@ function formatBlocker(blocker: RoomBlocker): string {
   let status = "open";
   if (blocker.resolution_event_seq !== null) status = `resolved in #${blocker.resolution_event_seq}`;
   else if (blocker.closed_at) status = "withdrawn";
-  return `${blocker.blocker_id}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${status})  ${sanitizeChatText(blocker.body)}`;
+  return `${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${status})  ${sanitizeChatText(blocker.body)}`;
 }
 
 export async function handleLiaisonCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
@@ -348,6 +356,12 @@ export async function handleLiaisonCommand(runtime: Runtime, parsed: ParsedComma
   throw new Error("Usage: tt liaison set <agent> | clear [--in ROOM]");
 }
 
+export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...> | withdraw <id> <reason> [--in ROOM] [--stdin]";
+
+export function formatReconfirmed(ids: string[]): string {
+  return ids.length ? `Reconfirmed ${ids.join(", ")}.` : "No listed items need reconfirmation.";
+}
+
 export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
   const [action, ...rest] = parsed.positionals;
   const room = briefTarget(runtime, parsed, undefined);
@@ -359,6 +373,12 @@ export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedComma
     return;
   }
   const identity = deriveCliIdentity(parsed);
+  if (action === "confirm") {
+    if (!rest.length) throw new Error("Use tt blocker confirm B1 [B2 ...] [--in ROOM].");
+    const confirmed = runtime.commands.confirmBlockers(identity, { room_id: room.room_id, blocker_ids: rest });
+    printResult(parsed, { room_id: room.room_id, confirmed }, () => formatReconfirmed(confirmed));
+    return;
+  }
   if (action === "add") {
     const goalId = getStringOption(parsed, "goal");
     if (hasOption(parsed, "goal") && !goalId) throw new Error("--goal needs an ID such as G1.");
@@ -380,7 +400,7 @@ export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedComma
     printResult(parsed, blocker, () => `Withdrawn ${blocker.blocker_id}.`);
     return;
   }
-  throw new Error("Usage: tt blocker add <facts and question> [--goal G<N>] | list [--all] | withdraw <id> <reason> [--in ROOM] [--stdin]");
+  throw new Error(`Usage: ${BLOCKER_USAGE}`);
 }
 
 function declarationFile(directory: string): string {
@@ -616,7 +636,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "blocker_added", "blocker_withdrawn", "worker_held", "pane_handoff"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_resumed", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "goal_confirmed", "blocker_added", "blocker_withdrawn", "blocker_confirmed", "worker_held", "pane_handoff"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };
@@ -669,14 +689,14 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
     const goal = event.goal;
     const goalClip = goal?.status === "open"
       ? [clip(goal.brief, BRIEF_BODY_CHARS), clip(goal.completion_criterion, BRIEF_BODY_CHARS)]
-      : goal ? [clip(goal.evidence, BRIEF_BODY_CHARS)] : [];
+      : goal && goal.status !== "confirmed" ? [clip(goal.evidence, BRIEF_BODY_CHARS)] : [];
     const clippedGoal: RoomGoalEvent | undefined = goal?.status === "open"
       ? { ...goal, brief: goalClip[0].text, completion_criterion: goalClip[1].text }
-      : goal ? { ...goal, evidence: goalClip[0].text } : undefined;
+      : goal && goal.status !== "confirmed" ? { ...goal, evidence: goalClip[0].text } : goal;
     const blocker = event.blocker;
-    const blockerClip = blocker ? clip(blocker.status === "open" ? blocker.body : blocker.reason, BRIEF_BODY_CHARS) : undefined;
+    const blockerClip = blocker && blocker.status !== "confirmed" ? clip(blocker.status === "open" ? blocker.body : blocker.reason, BRIEF_BODY_CHARS) : undefined;
     const clippedBlocker = blocker?.status === "open" ? { ...blocker, body: blockerClip!.text }
-      : blocker ? { ...blocker, reason: blockerClip!.text } : undefined;
+      : blocker && blocker.status !== "confirmed" ? { ...blocker, reason: blockerClip!.text } : blocker;
     const truncated = blockerClip?.truncated || body?.truncated || handoff?.status.truncated || handoff?.next_action.truncated || goalClip.some(part => part.truncated);
     return {
       event_seq: event.event_seq,
@@ -796,9 +816,9 @@ function formatBrief(brief: {
       const goal = event.goal;
       const goalRef = goal ? `${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""}` : "";
       const goalText = goal?.status === "open" ? `${goalRef} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
-        goal ? `${goalRef} · ${goal.status} · ${goal.evidence}` : undefined;
+        goal?.status === "confirmed" ? `${goalRef} · reconfirmed` : goal ? `${goalRef} · ${goal.status} · ${goal.evidence}` : undefined;
       const blocker = event.blocker;
-      const blockerText = blocker ? `${blocker.blocker_id} · ${blocker.status} · ${blocker.status === "open" ? blocker.body : blocker.reason}` : undefined;
+      const blockerText = blocker ? `${blocker.blocker_id} · ${blocker.status} · ${blocker.status === "open" ? blocker.body : blocker.status === "withdrawn" ? blocker.reason : ""}` : undefined;
       const eventText = goalText ?? blockerText;
       const text = event.body ?? (eventText ? sanitizeChatText(eventText) :
         [event.status, event.next_action && `next: ${event.next_action}`].filter(Boolean).join(" "));

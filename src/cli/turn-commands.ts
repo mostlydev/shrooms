@@ -1,4 +1,4 @@
-import { openSummaryForCli } from "./open-summary.js";
+import { detectsIdleResume, openSummaryForCli } from "./open-summary.js";
 import { selectedRoom } from "./room-selector.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -394,7 +394,8 @@ export async function handleTakeCommand(
   const explicit = selectedRoom(runtime, parsed);
   const joined = runtime.commands.joinPath(identity, {
     context_path: contextPath,
-    room_id: explicit?.room_id
+    room_id: explicit?.room_id,
+    resume_if_idle: detectsIdleResume()
   });
   upsertSessionFromJoin(identity, joined);
 
@@ -478,9 +479,9 @@ function printTakeResult(
   result: Extract<WaitForTurnResult, { status: "your_turn" }> | ReturnType<Runtime["commands"]["takeoverStick"]>,
   guardianPid: number
 ): void {
-  const open_summary = openSummaryForCli(runtime, agentId, roomId);
-  printResult(parsed, { ...result, guardian_pid: guardianPid, open_summary }, () =>
-    [`Took the stick. Guardian ${guardianPid} is holding the lease.`, open_summary].filter(Boolean).join("\n"));
+  const reminders = openSummaryForCli(runtime, agentId, roomId);
+  printResult(parsed, { ...result, guardian_pid: guardianPid, ...reminders }, () =>
+    [`Took the stick. Guardian ${guardianPid} is holding the lease.`, reminders.open_summary, reminders.reconfirm_hint].filter(Boolean).join("\n"));
 }
 
 export async function handleReleaseCommand(

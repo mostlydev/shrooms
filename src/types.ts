@@ -159,12 +159,15 @@ export type EventType =
   | "room_down_cancelled"
   | "room_down"
   | "room_reopened"
+  | "room_resumed"
   | "room_handoff_saved"
   | "room_moved"
   | "blocker_added"
   | "blocker_withdrawn"
   | "goal_added"
   | "goal_closed"
+  | "goal_confirmed"
+  | "blocker_confirmed"
   | "session_superseded"
   | "reservation_expired"
   | "keeper_changed"
@@ -262,6 +265,8 @@ export interface JoinPathInput {
   recover?: boolean;
   /** Only set for an explicit join from an unmanaged session. */
   reopen_down?: boolean;
+  /** Check for a live room resuming when the caller explicitly enters it. */
+  resume_if_idle?: boolean;
   /** Credentials from earlier joins, by room id. */
   recovery_credentials?: Record<string, string>;
   /** Optional invite token passed from tt room invite; never trusted if unmatched. */
@@ -691,6 +696,7 @@ export interface RoomGoal {
   closed_by: AgentId | null;
   closed_at: string | null;
   closure_event_seq: number | null;
+  needs_reconfirm?: true;
 }
 
 export interface SetGoalChild {
@@ -716,6 +722,7 @@ export interface SetGoalRollup {
   rooms_in_set: number;
   rooms_with_goals: number;
   children: SetGoalChild[];
+  needs_reconfirm?: number;
 }
 
 export interface SetGoal {
@@ -739,11 +746,13 @@ export interface SetGoalWithRollup extends SetGoal {
 /** The durable facts published when a goal changes. */
 export type RoomGoalEvent =
   | { goal_id: string; set_goal_id?: string | null; status: "open"; brief: string; completion_criterion: string }
-  | { goal_id: string; set_goal_id?: string | null; status: GoalOutcome; evidence: string };
+  | { goal_id: string; set_goal_id?: string | null; status: GoalOutcome; evidence: string }
+  | { goal_id: string; set_goal_id?: string | null; status: "confirmed" };
 
 export type RoomBlockerEvent =
   | { blocker_id: string; goal_id: string | null; status: "open"; body: string }
-  | { blocker_id: string; goal_id: string | null; status: "withdrawn"; reason: string };
+  | { blocker_id: string; goal_id: string | null; status: "withdrawn"; reason: string }
+  | { blocker_id: string; goal_id: string | null; status: "confirmed" };
 
 export interface KeeperInboxSummary {
   alias: string;
@@ -857,6 +866,7 @@ export interface RoomBlocker {
   closed_by_agent_id: AgentId | null;
   withdrawal_reason: string | null;
   resolution_event_seq: number | null;
+  needs_reconfirm?: true;
 }
 
 export interface AskRoomInput {

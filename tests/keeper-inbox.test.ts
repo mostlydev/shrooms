@@ -502,3 +502,22 @@ test("migration 47 renames overseer tables, deliveries, and historical events wh
     check.close();
   }
 });
+
+test("resuming with open work queues one summary to the designated keeper", async () => {
+  const f = setup();
+  f.open("Is the builder still needed?");
+  f.service.addGoal({ room_id: f.roomId, agent_id: MEMBER, brief: "Build", completion_criterion: "Tests pass" });
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER });
+  const join = { context_path: f.workspace, agent_id: MEMBER, resume_if_idle: true };
+  f.service.joinPath({ ...join, resume_if_idle: false });
+  expect(f.service.getRoomReconfirmation(f.roomId).restart_seq).toBe(0);
+  f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER });
+  f.service.joinPath(join);
+  f.service.joinPath(join);
+  await f.service.flushWakes();
+  expect(f.requests).toHaveLength(1);
+  expect(f.requests[0].text).toContain("Room resumed. Reconfirm or close open work: G1, B1.");
+  expect(f.rows()).toMatchObject([{ event_seq: f.service.getRoomReconfirmation(f.roomId).restart_seq }]);
+});
