@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type { OverseerApprovalRequest } from "./types.js";
 
 const APPROVAL_TIMEOUT_MS = 90_000;
+const SLOW_BROWSER_OPEN_MS = 10_000;
 const execute = promisify(execFile);
 
 export type ApprovalDecision = "approved" | "declined" | "timed_out" | "unavailable";
@@ -16,6 +17,7 @@ interface ApprovalPromptOptions {
   onOpened?: () => void;
   onPageFetched?: (userAgent: string | undefined) => void;
   timeoutMs?: number;
+  slowOpenAfterMs?: number;
 }
 
 function unavailable(reason: string): ApprovalPromptOutcome {
@@ -61,9 +63,8 @@ function tokenMatches(actual: string | null, expected: string): boolean {
 /** Bind one form to one in-memory request. Tokens and targets never arrive via CLI flags. */
 export async function promptOverseerInBrowser(
   request: OverseerApprovalRequest,
-  open: (url: string) => Promise<void>,
-  timeoutMs = APPROVAL_TIMEOUT_MS,
-  onPageFetched?: ApprovalPromptOptions["onPageFetched"]
+  open: (url: string, signal: AbortSignal) => Promise<void>,
+  options: ApprovalPromptOptions = {}
 ): Promise<ApprovalPromptOutcome> {
   const route = `/approve/${randomBytes(24).toString("hex")}`;
   const token = randomBytes(24).toString("hex");
@@ -72,10 +73,14 @@ export async function promptOverseerInBrowser(
     let used = false;
     let pageFetched = false;
     let origin = "";
+    let slowOpenTimer: ReturnType<typeof setTimeout> | undefined;
+    const opener = new AbortController();
     const finish = (decision: ApprovalPromptOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(slowOpenTimer);
+      opener.abort();
       server.close();
       server.closeAllConnections();
       resolve(decision);
@@ -93,7 +98,7 @@ export async function promptOverseerInBrowser(
       if (req.method === "GET") {
         if (!pageFetched) {
           pageFetched = true;
-          res.once("finish", () => onPageFetched?.(req.headers["user-agent"]));
+          res.once("finish", () => options.onPageFetched?.(req.headers["user-agent"]));
         }
         const details = requestDetails(request).map(row => `<li>${escapeHtml(row)}</li>`).join("");
         res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Rooms approval</title>
@@ -135,7 +140,7 @@ export async function promptOverseerInBrowser(
         res.destroy();
       }
     });
-    const timer = setTimeout(() => finish("timed_out"), timeoutMs);
+    const timer = setTimeout(() => finish("timed_out"), options.timeoutMs ?? APPROVAL_TIMEOUT_MS);
     server.on("error", error => finish(unavailable(`Could not bind the loopback approval server. ${approvalErrorReason(error)}`)));
     server.listen(0, "127.0.0.1", () => {
       const address = server.address();
@@ -145,8 +150,13 @@ export async function promptOverseerInBrowser(
         return;
       }
       origin = `http://127.0.0.1:${address.port}`;
-      void Promise.resolve().then(() => open(origin + route))
-        .catch(error => finish(unavailable(`The browser opener failed. ${approvalErrorReason(error)}`)));
+      slowOpenTimer = setTimeout(() => {
+        if (!pageFetched) process.stderr.write("[tt overseer] The browser is slow to open. The approval request is still waiting.\n");
+      }, options.slowOpenAfterMs ?? SLOW_BROWSER_OPEN_MS);
+      void Promise.resolve().then(() => open(origin + route, opener.signal)).then(() => {
+        if (!settled) options.onOpened?.();
+      }).catch(error => finish(unavailable(`The browser opener failed. ${approvalErrorReason(error)}`)))
+        .finally(() => clearTimeout(slowOpenTimer));
     });
   });
 }
@@ -180,9 +190,12 @@ export async function requestOverseerApproval(
   } else {
     return unavailable(`Browser approval is unsupported on ${process.platform}.`);
   }
-  return promptOverseerInBrowser(request, async url => {
-    await execute(opener, [url], { env, timeout: 10_000 });
-    if (options.onOpened) options.onOpened();
-    else process.stderr.write(`[tt overseer] Waiting for browser approval for ${request.caller.alias}.\n`);
-  }, options.timeoutMs, options.onPageFetched);
+  return promptOverseerInBrowser(request, async (url, signal) => {
+    await execute(opener, [url], { env, signal });
+  }, {
+    ...options,
+    onOpened: options.onOpened ?? (() => {
+      process.stderr.write(`[tt overseer] Waiting for browser approval for ${request.caller.alias}.\n`);
+    })
+  });
 }

@@ -35,13 +35,52 @@ test("browser consent requires both tokens on the exact loopback origin and is s
     })();
     // Let test failures propagate without waiting for the approval timeout.
     await rehearsal;
-  }, 5_000);
+  }, { timeoutMs: 5_000 });
   await rehearsal;
   expect(result).toBe("approved");
 });
 
 test("no response times out", async () => {
-  expect(await promptOverseerInBrowser(request, async () => {}, 25)).toBe("timed_out");
+  let openerSignal: AbortSignal | undefined;
+  const outcome = await promptOverseerInBrowser(request, async (_url, signal) => {
+    openerSignal = signal;
+    await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  }, { timeoutMs: 50 });
+  expect(outcome).toBe("timed_out");
+  expect(openerSignal?.aborted).toBe(true);
+});
+
+test("a slow browser can fetch and approve after the opener warning", async () => {
+  const warning = "[tt overseer] The browser is slow to open. The approval request is still waiting.\n";
+  let warn!: () => void;
+  const warned = new Promise<void>(resolve => { warn = resolve; });
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(chunk => {
+    if (chunk === warning) warn();
+    return true;
+  });
+  let pageUrl = "";
+  let open!: () => void;
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  try {
+    const outcome = promptOverseerInBrowser(request, async url => {
+      await warned;
+      pageUrl = url;
+    }, { timeoutMs: 2_000, slowOpenAfterMs: 10, onOpened: open });
+    await opened;
+    const url = pageUrl;
+    const html = await (await fetch(url)).text();
+    const token = /name="token" value="([a-f0-9]+)"/.exec(html)?.[1];
+    expect(token).toBeDefined();
+    const response = await fetch(url, {
+      method: "POST", headers: { origin: new URL(url).origin },
+      body: new URLSearchParams({ token: token!, decision: "approve" })
+    });
+    expect(response.status).toBe(200);
+    expect(await outcome).toBe("approved");
+    expect(stderr.mock.calls.filter(([chunk]) => chunk === warning)).toHaveLength(1);
+  } finally {
+    stderr.mockRestore();
+  }
 });
 
 test("the default prompt switch also applies when a caller passes its own environment", async () => {
