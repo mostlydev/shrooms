@@ -31,6 +31,52 @@ const { getCurrentProcessStartedAt } = await import(dist + "process-utils.js");
 const { requestOverseerApproval } = await import(dist + "overseer-approval.js");
 const { fulfillOverseerApproval } = await import(dist + "cli/overseer-approval.js");
 const { hostname } = await import("node:os");
+const browserDecision = process.env.ROOMS_TRY_OVERSEER_HEADLESS;
+if (browserDecision && (!["approve", "decline"].includes(browserDecision) ||
+    process.env.ROOMS_TRY_OVERSEER_PROMPT === "1")) {
+  throw new Error("Use ROOMS_TRY_OVERSEER_HEADLESS=approve or decline without the desktop prompt flag.");
+}
+const { promptOverseerInBrowser } = await import(dist + "overseer-approval.js");
+const { execFile } = await import("node:child_process");
+const { writeFileSync } = await import("node:fs");
+const { basename } = await import("node:path");
+const { promisify } = await import("node:util");
+
+async function runHeadlessBrowser(request) {
+  const config = process.env.TRY_WORK + "/headless-browser.json";
+  writeFileSync(config, "{}");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AGENT_BROWSER_")));
+  const executable = process.env.ROOMS_TRY_CHROME ??
+    (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "");
+  const flags = ["--config", config, "--namespace", basename(process.env.TRY_WORK), "--session", "approval",
+    "--headed", "false", ...(executable ? ["--executable-path", executable] : [])];
+  const run = async (...args) => (await promisify(execFile)("agent-browser", [...flags, ...args], { env, timeout: 30_000 })).stdout.trim();
+  const label = browserDecision === "approve" ? "Approve" : "Decline";
+  const expected = browserDecision === "approve" ? "approved" : "declined";
+  let interaction;
+  try {
+    const outcome = await promptOverseerInBrowser(request, async url => {
+      interaction = (async () => {
+        await run("open", url);
+        await run("wait", "--text", "Move an overseer designation");
+        await run("wait", "--text", "Replacing codex:earlier");
+        await run("find", "role", "button", "click", "--name", label);
+        const response = browserDecision === "approve"
+          ? "You approved this request. Check the rooms command for the result."
+          : "Declined. You can close this page.";
+        await run("wait", "--text", response);
+        console.log(`Headless Chrome clicked ${label}. Page response: ${response}`);
+      })();
+      await interaction;
+    });
+    await interaction;
+    if (outcome !== expected) throw new Error(`Expected browser decision ${expected}.`);
+    return outcome;
+  } finally {
+    if (interaction) await run("close");
+  }
+}
+
 const service = new TalkingStickService({ dataDir: process.env.TALKING_STICK_DATA_DIR });
 try {
   const startedAt = getCurrentProcessStartedAt();
@@ -69,14 +115,19 @@ try {
     }
     console.log("Observation complete. The earlier designation is still in place.");
   } else {
-    const result = await fulfillOverseerApproval(pending, fallback, realPrompt ? requestOverseerApproval : async () => "approved");
+    const prompt = browserDecision ? runHeadlessBrowser : realPrompt ? requestOverseerApproval : async () => "approved";
+    const result = await fulfillOverseerApproval(pending, fallback, prompt);
     const expected = result.overseer_approval === "approved" ? restarted.agent_id : earlier.agent_id;
     if (service.getRoomOverseer(room.room_id)?.agent_id !== expected) throw new Error("Approval did not preserve the expected designation.");
-    if (realPrompt && result.overseer_approval !== "approved" && result.overseer_approval !== "declined") {
+    if (browserDecision && result.overseer_approval !== (browserDecision === "approve" ? "approved" : "declined")) {
+      console.error(result.overseer_message);
+      process.exitCode = 1;
+    } else if (realPrompt && result.overseer_approval !== "approved" && result.overseer_approval !== "declined") {
       console.error(result.overseer_message);
       process.exitCode = 1;
     } else {
       console.log(result.overseer_message);
+      if (browserDecision) console.log(`Scratch designation: ${expected}.`);
     }
   }
 } finally {

@@ -19,6 +19,7 @@ test("browser consent requires both tokens on the exact loopback origin and is s
       expect((await fetch(`${origin}/approve/unbound`)).status).toBe(404);
       const page = await fetch(url);
       expect(page.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'");
+      expect(page.headers.get("Referrer-Policy")).toBe("same-origin");
       const html = await page.text();
       expect(html).toContain("fixture-overseer · Codex · codex:new · PID 1234");
       expect(html).toContain("Replacing codex:previous (unverified)");
@@ -30,6 +31,7 @@ test("browser consent requires both tokens on the exact loopback origin and is s
       });
       expect((await post("")).status).toBe(403);
       expect((await post(formToken!, "https://example.invalid")).status).toBe(403);
+      expect((await post(formToken!, "null")).status).toBe(403);
       expect((await post(formToken!)).status).toBe(200);
       await expect(post(formToken!)).rejects.toThrow();
     })();

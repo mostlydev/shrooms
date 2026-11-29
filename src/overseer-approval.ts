@@ -90,7 +90,8 @@ export async function promptOverseerInBrowser(
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
       res.setHeader("Content-Type", "text/html; charset=utf-8");
-      res.setHeader("Referrer-Policy", "no-referrer");
+      // Chromium serializes the form's Origin as null under no-referrer.
+      res.setHeader("Referrer-Policy", "same-origin");
       res.setHeader("X-Content-Type-Options", "nosniff");
       if (settled || used || req.url !== route || `http://${req.headers.host ?? ""}` !== origin) {
         res.writeHead(404).end("This approval request is unavailable.");
