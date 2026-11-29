@@ -1,5 +1,7 @@
 # Release shrooms
 
+Maintainers in the shrooms room use the [project release skill](../.agents/skills/shrooms-release/SKILL.md) for the exact-head review, approvals, verification and shared deployment steps.
+
 1. Review `CHANGELOG.md` against the last release tag. Put upgrade steps and changed or removed
    commands under **Unreleased**. Write local links relative to the repository root and keep
    inline code on one line. Put multi-line examples in fenced blocks.
