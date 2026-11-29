@@ -377,11 +377,12 @@ function describeSystemEvent(
     case "room_stopping":
       return sanitizeChatText(event.payload?.body ?? "Room is stopping");
     case "room_down":
-      return "Room is down · /who for the stop summary";
+      return "Room is down · /up to reopen · /who for the stop summary";
     case "room_down_cancelled":
       return "Room shutdown cancelled";
     case "room_reopened":
-      return "Room reopened";
+      return event.payload?.body === "explicit_join"
+        ? `Room reopened by ${sanitizeChatText(name(event.from_agent_id))}` : "Room reopened";
     case "room_handoff_saved":
       return `${sanitizeChatText(name(event.from_agent_id))} saved a handoff story · /handoff`;
     case "room_moved":

@@ -16,7 +16,7 @@ import { prepareSupervisorRoot } from "../src/supervisor/root.js";
 import { supervisorPaths, systemProcessLiveness } from "../src/supervisor/run.js";
 import { SupervisorStore } from "../src/supervisor/state.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
-import { writeLaunchRecord } from "../src/launch-record.js";
+import { acquireLaunchLock, launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
 import { ROOM_DECLARATION_FILE } from "../src/path-resolution.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -233,6 +233,26 @@ test.skipIf(process.platform === "win32").each([false, true])(
   expect(store.latestGeneration(destinationWorker)?.generation).toBe(destinationGeneration);
   expect(store.worker(destinationWorker)?.desired_version).toBe(queued.desired_version);
 }, 20_000);
+
+test("move waits for a launch lock before reading the source roster", async () => {
+  const { source, destination, room, service, dataDir, cliAsync } = setup();
+  const release = acquireLaunchLock(dataDir, source);
+  const moving = cliAsync("move", destination, "--timeout", "0ms");
+  const result = expect(moving).rejects.toMatchObject({ stderr: expect.stringContaining("This room uses panes.") });
+  try {
+    await expect.poll(() => fs.existsSync(`${launchRecordPath(dataDir, `move:${source}`)}.lock`)).toBe(true);
+    const agent = "claude:late-launch";
+    service.joinPath({ context_path: source, agent_id: agent, process_metadata: { harness_name: "claude" } });
+    const at = new Date().toISOString();
+    writeLaunchRecord(dataDir, { canonical_path: source, chat_pane_id: null, updated_at: at,
+      agents: { claude: { herdr_name: "fixture", pane_id: "fixture-pane", state: "confirmed", member_id: agent, updated_at: at } } });
+  } finally {
+    release();
+  }
+  await result;
+  expect(service.getRoomMove(room.room_id)).toBeNull();
+  expect(service.getRoomDown(room.room_id)).toBeNull();
+});
 
 test("a worker ID belonging to another checkout still blocks a headless move before shutdown", () => {
   const { source, destination, dataDir, env, cli, room, service } = setup();

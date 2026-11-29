@@ -689,7 +689,7 @@ export class TalkingStickService {
     const room = this.requireRoom(roomId);
     const phase = this.roomDown.phase(roomId);
     if (phase === "down") {
-      throw new ProtocolError("room_down", "The room is down. Run rooms up to bring it back.", { room_id: roomId });
+      throw new ProtocolError("room_down", "The room is down. Wait for the operator or designated overseer to reopen it.", { room_id: roomId });
     }
     if (phase) {
       throw new ProtocolError("room_closing", "The room is closing.", { room_id: roomId });
@@ -852,7 +852,11 @@ export class TalkingStickService {
           "harness_pid", "harness_process_started_at"] as const).every(key =>
             joinMetadata[key] === null || (key === "harness_process_started_at"
               ? joinMetadata[key]?.trim() === existingMember[key]?.trim() : joinMetadata[key] === existingMember[key]));
-        if (phase !== "closing" || !sameMember) this.assertRoomAdmission(roomSelection.room.room_id);
+        if (phase === "down" && input.reopen_down) {
+          this.reopenRoomLocked(roomSelection.room, input.agent_id, "explicit_join");
+        } else if (phase !== "closing" || !sameMember) {
+          this.assertRoomAdmission(roomSelection.room.room_id);
+        }
       }
       this.requireNoOverseerInbox(input.agent_id, joinMetadata);
       const recovered = !existingMember && input.recover
@@ -4071,13 +4075,12 @@ export class TalkingStickService {
     this.writeTransaction(() => {
       const phase = this.roomDown.phase(roomId);
       if (!phase) return;
-      if (phase !== "down") this.assertRoomAdmission(roomId);
-      this.activateRoomLocked(this.requireRoom(roomId), actor);
+      this.requireRoomLifecycleOperator(roomId, actor);
+      this.reopenRoomLocked(this.requireRoom(roomId), actor);
     });
   }
 
-  private activateRoomLocked(room: PathRoomRow, actor: string): void {
-    this.requireRoomLifecycleOperator(room.room_id, actor);
+  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "explicit_join"): void {
     const move = this.roomMoves.source(room.room_id);
     if (move && !move.completed_at) {
       throw new ProtocolError("room_closing", `The room is moving to ${move.destination_path}. Resume that move before bringing the source back.`);
@@ -4085,7 +4088,7 @@ export class TalkingStickService {
     const current = this.roomDown.progress(room.room_id)!;
     const now = this.now();
     this.roomDown.finishPhase(current.attempt_id, "reopened", now.toISOString());
-    this.roomLifecycleEvent(room, actor, "room_reopened", now);
+    this.roomLifecycleEvent(room, actor, "room_reopened", now, null, source);
   }
 
   private retainLifecycleRoom(room: PathRoomRow): boolean {

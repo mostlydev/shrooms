@@ -37,7 +37,8 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
   const env: NodeJS.ProcessEnv = { PATH: bin, TALKING_STICK_DATA_DIR: dataDir,
     TT_SUPERVISOR_STATE_DIR: process.env.TT_SUPERVISOR_STATE_DIR };
   const runtime = { commands: {
-    listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1", state: "idle" }] })
+    listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1", state: "idle" }] }),
+    getRoomState: () => ({ members: [] })
   } } as unknown as Runtime;
 
   const launchctl: string[][] = [];

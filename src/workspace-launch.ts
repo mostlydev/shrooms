@@ -127,6 +127,8 @@ export interface PlanWorkspaceLaunchInput {
   inspector?: ProcessInspector;
   hostId?: string;
   record?: LaunchRecord | null;
+  /** An explicit up treats previous pane attempts as diagnostics. */
+  recover_stale_launches?: boolean;
   /** Skip opening a chat console (used by single-agent invite). */
   skip_chat?: boolean;
   /** Optional per-agent --model overrides for pane launches. */
@@ -240,12 +242,20 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
 
   const agents = input.agents.map((agent): LaunchAgentPlan => {
     const adapter = LAUNCH_ADAPTERS[agent];
+    const previous = input.record?.agents?.[agent];
+    const live = input.recover_stale_launches
+      ? input.room?.members.find(member => isLiveMember(member, agent) && member.process_liveness !== "gone")
+      : undefined;
+    if (input.recover_stale_launches && !live && previous?.pane_id && previous.state !== "failed" &&
+        paneExists(input.runner, previous.pane_id) !== false) {
+      checks.push({ name: "leftover pane", status: "uncertain",
+        detail: `Earlier ${agent} pane ${previous.pane_id} has no live room member.` });
+    }
     const skillPath = resolvePrimarySkillTargetPath(adapter.harness as HarnessId, { homeDir: input.homeDir });
     const skillFile = path.join(skillPath, "SKILL.md");
-    if (fs.existsSync(skillFile)) {
-      checks.push({ name: `${agent} skill`, status: "ok", detail: skillFile });
-    } else {
-      checks.push({ name: `${agent} skill`, status: "failed", detail: `${skillFile} is missing.`, remedy: `tt install ${adapter.harness}` });
+    if (!live) {
+      if (fs.existsSync(skillFile)) checks.push({ name: `${agent} skill`, status: "ok", detail: skillFile });
+      else checks.push({ name: `${agent} skill`, status: "failed", detail: `${skillFile} is missing.`, remedy: `tt install ${adapter.harness}` });
     }
     // Herdr launches inside an interactive pane shell whose PATH may differ
     // from ours, so local absence is uncertainty and agent start decides.
@@ -264,8 +274,15 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       checks.push({ name: "opencode launch mode", status: "ok", detail: "OpenCode V2 uses a private server and verifies the exact pane session." });
     }
 
-    const herdrName = herdrAgentName(agent, canonicalPath);
-    const decision = decideAgent(agent, adapter, herdrName, input, herdrAgents);
+    const baseName = herdrAgentName(agent, canonicalPath);
+    const clash = herdrAgents.find(candidate => candidate.name === baseName);
+    const herdrName = input.recover_stale_launches && clash
+      ? `${baseName.slice(0, -8)}${randomUUID().slice(0, 8)}`
+      : baseName;
+    let decision: Pick<LaunchAgentPlan, "action" | "reason">;
+    if (live) decision = { action: "skip", reason: `${live.agent_id} is already live in this room.` };
+    else if (input.recover_stale_launches) decision = { action: "launch" };
+    else decision = decideAgent(agent, adapter, herdrName, input, herdrAgents);
     const model = input.agent_models?.[agent];
     return {
       agent,
@@ -288,7 +305,8 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       // Older Herdr builds may not support this diagnostic.
     }
     for (const agent of input.agents) {
-      if (agents.find((plan) => plan.agent === agent)?.opencode_v2) continue;
+      const plan = agents.find(candidate => candidate.agent === agent);
+      if (plan?.opencode_v2 || input.recover_stale_launches && plan?.action === "skip") continue;
       const kind = agent === "antigravity" ? "antigravity-cli" : agent;
       const line = integrationStatus.split(/\r?\n/).find((value) => value.startsWith(`${kind}: `));
       const state = line?.slice(kind.length + 2) ?? "";
@@ -315,21 +333,23 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     : chatMember
     ? chatMember.process_liveness === "alive"
       ? { action: "skip", reason: `${chatMember.agent_id} is a live chat console in this room.` }
+      : input.recover_stale_launches ? { action: "launch" }
       : { action: "inspect", reason: `${chatMember.agent_id} has unconfirmed console liveness.` }
     : { action: "launch" };
   const oldAgentOnlyAnchor = input.topology !== "here" && input.record?.anchor?.state === "created" &&
     !input.record.chat_state && !input.record.chat_pane_id &&
-    Object.values(input.record.agents).some((agent) => agent.pane_id === input.record!.anchor!.pane_id);
-  if (!input.skip_chat && input.topology !== "here" && !chatMember && !oldAgentOnlyAnchor && input.record?.anchor && input.record.anchor.state !== "failed" &&
+    Object.values(input.record.agents ?? {}).some((agent) => agent.pane_id === input.record!.anchor!.pane_id);
+  if (!input.recover_stale_launches && !input.skip_chat && input.topology !== "here" && !chatMember && !oldAgentOnlyAnchor && input.record?.anchor && input.record.anchor.state !== "failed" &&
       (!input.record.anchor.pane_id || paneExists(input.runner, input.record.anchor.pane_id) !== false)) {
     chat = { action: "inspect", reason: `An earlier launch created or may have created an anchor${input.record.anchor.pane_id ? ` in pane ${input.record.anchor.pane_id}` : ""}; inspect it before opening another console. Use --forget only after checking the old panes.` };
   }
-  if (!input.skip_chat && input.topology !== "here" && !chatMember && input.record?.chat_state && input.record.chat_state !== "failed" &&
+  if (!input.recover_stale_launches && !input.skip_chat && input.topology !== "here" && !chatMember && input.record?.chat_state && input.record.chat_state !== "failed" &&
       (!input.record.chat_pane_id || paneExists(input.runner, input.record.chat_pane_id) !== false)) {
     chat = { action: "inspect", reason: `An earlier chat submission (${input.record.chat_state}) is still unconfirmed${input.record.chat_pane_id ? ` in pane ${input.record.chat_pane_id}` : ""}. Inspect it; use --forget only after checking the old panes.` };
   }
   if (!input.skip_chat && input.topology !== "here" && chat.action === "launch" && !agents.some((agent) => agent.action === "launch")) {
-    chat = { action: "inspect", reason: "No agents need launching, so a new layout would contain only a console. Run tt chat in the existing agents' tab, or close the old agents and use --forget for a fresh layout." };
+    chat = input.recover_stale_launches ? { action: "skip", reason: "No agents need launching." }
+      : { action: "inspect", reason: "No agents need launching, so a new layout would contain only a console. Run tt chat in the existing agents' tab, or close the old agents and use --forget for a fresh layout." };
   }
   const steps = input.herdr
     ? planSteps(input.topology, input.herdr, canonicalPath, chat.action === "launch", agents,

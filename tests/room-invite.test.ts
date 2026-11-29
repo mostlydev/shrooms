@@ -1,7 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { TalkingStickCommands } from "../src/commands.js";
@@ -428,6 +429,44 @@ describe("tt invite pane path (inside Herdr/tmux)", () => {
     await expect(t.runInvite(["codex", "--pane"], { runner: herdr.runner })).rejects.toThrow(
       /already has a headless worker shrooms-codex/
     );
+  });
+
+  test("down waits for an invite that already holds the launch lock", async () => {
+    const t = createTestEnv({ withHerdr: true });
+    const herdr = new FakeHerdr();
+    let entered!: () => void;
+    let submit!: () => void;
+    const submitted = new Promise<void>(resolve => { entered = resolve; });
+    const resume = new Promise<void>(resolve => { submit = resolve; });
+    const invite = t.runInvite(["claude", "--pane"], {
+      runner: herdr.runner,
+      startRunner: async (args, options) => {
+        if (args[0] === "agent" && args[1] === "start") {
+          entered();
+          await resume;
+        }
+        return herdr.runner(args, options);
+      },
+      joinTimeoutMs: 0
+    });
+    await Promise.race([submitted, invite.then(() => { throw new Error("The invite exited before reaching the launch."); })]);
+    const down = promisify(execFile)(process.execPath, [path.resolve("dist/cli.js"), "down", "--timeout", "0s",
+      "--agent", "human:fixture", "--json"], {
+      cwd: t.repo, env: { ...process.env, ...t.env, TT_ROOM: "", TALKING_STICK_DISABLE_SKILL_SYNC: "1" }
+    });
+    try {
+      const finishedEarly = await Promise.race([down.then(() => true), new Promise<false>(resolve => setTimeout(() => resolve(false), 350))]);
+      expect(finishedEarly).toBe(false);
+      expect(t.service.getRoomDown(t.room.room_id)).toBeNull();
+    } finally {
+      submit();
+      await invite;
+      await down;
+    }
+    const events = t.service.getRoomEvents({ room_id: t.room.room_id, include_all: true }).map(event => event.event_type);
+    expect(events.indexOf("invite")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("room_closing")).toBeGreaterThan(events.indexOf("invite"));
+    expect(t.service.getRoomDown(t.room.room_id)?.phase).toBe("down");
   });
 
   test("records model in LaunchRecordAgent (D3) when executing a pane invite", async () => {

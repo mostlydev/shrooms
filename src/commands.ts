@@ -60,6 +60,8 @@ export interface JoinPathCommandInput {
   room_id?: string;
   force_new?: boolean;
   recover?: boolean;
+  /** Only set for an explicit join from an unmanaged session. */
+  reopen_down?: boolean;
   recovery_credentials?: Record<string, string>;
   invite_id?: string;
 }
@@ -368,7 +370,8 @@ export class TalkingStickCommands {
       force_new: input.force_new,
       process_metadata: identity.process_metadata,
       ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {}),
-      ...(input.invite_id ? { invite_id: input.invite_id } : {})
+      ...(input.invite_id ? { invite_id: input.invite_id } : {}),
+      ...(input.reopen_down ? { reopen_down: true } : {})
     });
   }
 

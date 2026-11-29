@@ -723,6 +723,37 @@ describe("tt chat session", () => {
     ).toEqual(["codex:aa"]);
   });
 
+  test("the down-room console suggests /up and reopens in place", async () => {
+    const { root, service } = setupService({ observerLiveness: "alive" });
+    const roomId = service.openRoom({ context_path: root }).room_id;
+    const operator = "human:operator";
+    const attempt = service.startRoomDown({ room_id: roomId, agent_id: operator, timeout_ms: 0 });
+    service.prepareRoomDownStops(roomId, operator, attempt.attempt_id, []);
+    service.finishRoomDown(roomId, operator, attempt.attempt_id);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let transcript = "";
+    output.on("data", chunk => { transcript += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands: new TalkingStickCommands(service), close: () => {} },
+      identity: createChatIdentity(),
+      context_path: root,
+      input, output, terminal: false, color: false, history: 10, show_turn_events: false, poll_ms: 5
+    });
+    try {
+      await until(() => transcript.includes("/up to reopen"));
+      input.write("/rooms up\n");
+      await until(() => transcript.includes("Type /up to reopen this room."));
+      expect(service.getRoomDown(roomId)?.phase).toBe("down");
+      input.write("/up\n");
+      await until(() => transcript.includes("Room reopened"));
+      expect(service.getRoomDown(roomId)?.phase).toBe("reopened");
+    } finally {
+      input.write("/quit\n");
+      await session;
+    }
+  });
+
   test("a mention of a lost member is held for it and says so", async () => {
     const { root, service } = setupService({ observerLiveness: "alive" });
     const joined = service.joinPath({ agent_id: "codex:aa", context_path: root, process_metadata: {
