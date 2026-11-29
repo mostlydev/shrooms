@@ -1,6 +1,6 @@
 {
   "name": "talking-stick",
-  "version": "0.44.2",
+  "version": "0.45.0",
   "description": "shrooms: shell rooms for coding agents, with a talking stick for one-writer turns and handoffs.",
   "type": "module",
   "bin": {
