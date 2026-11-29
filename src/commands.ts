@@ -338,6 +338,7 @@ export class TalkingStickCommands {
   }
 
   getRoomMove(roomId: string) { return this.service.getRoomMove(roomId); }
+  recordPaneHandoff(input: Parameters<TalkingStickService["recordPaneHandoff"]>[0]) { return this.service.recordPaneHandoff(input); }
   beginRoomMove(input: Parameters<TalkingStickService["beginRoomMove"]>[0]) { return this.service.beginRoomMove(input); }
   moveSnapshot(...args: Parameters<TalkingStickService["moveSnapshot"]>) { return this.service.moveSnapshot(...args); }
   openMoveDestination(...args: Parameters<TalkingStickService["openMoveDestination"]>) { return this.service.openMoveDestination(...args); }

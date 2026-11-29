@@ -2,6 +2,7 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import type { WorkerPermissions, WorkerSpec } from "./adapter.js";
 import { readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
+import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { MEMBERSHIP_STOP_REASON_SQL, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
@@ -14,6 +15,7 @@ interface WorkerStatusRow {
   hold_reason: HoldReason | null;
   next_start_at: string | null;
   stop_reason: string | null;
+  pane_handoff_json: string | null;
   generation: number | null;
   generation_state: GenerationState | null;
   pid: number | null;
@@ -45,6 +47,7 @@ export function readServerWorkers(db: SqliteDatabase) {
            g.started_at, g.ended_at, g.last_model_activity_at,
            g.exit_json,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
+           CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
            COALESCE(q.count, 0) AS queued_inputs,
            COALESCE(i.count, 0) AS uncertain_inputs, COALESCE(a.count, 0) AS denied_requests
     FROM workers w
@@ -70,6 +73,9 @@ export function readServerWorkers(db: SqliteDatabase) {
     const executable = spec.harness === "antigravity" ? "agy" : spec.harness;
     const pinnedPath = executableEnv && spec.env?.some(ref =>
       ref.name === executableEnv || (ref.name === "PATH" && ref.from === "literal"));
+    // A handoff in flight for this worker's latest generation holds its seat.
+    const handoff = parsePaneHandoff(row.pane_handoff_json);
+    const paneHandoff = holdsSeat(handoff) && handoff!.generation === row.generation ? handoff! : null;
     return {
       worker_id: row.worker_id,
       harness: spec.harness,
@@ -79,6 +85,8 @@ export function readServerWorkers(db: SqliteDatabase) {
       desired_version: row.desired_version,
       hold_reason: row.stop_reason ? null : row.hold_reason,
       ...(row.stop_reason ? { stop_reason: row.stop_reason } : {}),
+      ...(paneHandoff ? { pane_handoff: { state: paneHandoff.state, room_id: paneHandoff.room_id,
+        pane_id: paneHandoff.pane_id ?? null, at: paneHandoff.at } } : {}),
       next_start_at: row.hold_reason ? null : row.next_start_at,
       generation: row.generation === null ? null : {
         generation: row.generation,

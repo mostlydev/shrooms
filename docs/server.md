@@ -38,6 +38,13 @@ tt up --headless --path ~/dev/ai/shrooms --agents claude,codex
 - When the caller's PATH has no `tt`, as in some desktop app shells, the workers and the user agent
   get `~/.local/bin` (or the running executable's folder) at the front of their PATH.
 
+To move the room's workers into terminal panes later, keeping each conversation, run
+`tt up --panes` from a Herdr or tmux pane (see the reference, "Move a headless room into
+panes"). Each worker is stopped with reason `pane_handoff`, which is not a room departure:
+`tt server resume <worker>` continues the same session if you want it headless again. While the
+move is in flight the stopped worker keeps its harness seat. Its steps are `pane_handoff` rows in
+the server database's audit table, one per step.
+
 A manager session with the `rooms-keeper` skill runs this command when you ask it to start a room,
 then reports on the room and sends it work without joining.
 

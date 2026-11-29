@@ -25,6 +25,8 @@ export class FakeHerdr {
   readonly panes = new Map<string, FakePane>();
   readonly startTimes = new Map<number, string>();
   readonly startBehavior: Record<string, FakeStartBehavior> = {};
+  /** The native session an agent kind reports once started, e.g. the one it resumed. */
+  readonly startSessions: Record<string, string> = {};
   failSplit = false;
   ambiguousSplitAt: number | null = null;
   ambiguousCreate = false;
@@ -156,7 +158,7 @@ export class FakeHerdr {
       if (behavior === "timeout") throw new Error("spawnSync herdr ETIMEDOUT");
       const agent = this.addAgent(option("--pane"), kind, {
         name: args[3],
-        session: behavior === "no_session" ? null : undefined
+        session: behavior === "no_session" ? null : this.startSessions[kind]
       });
       agent.joins = behavior !== "never_joins";
       return ok({ agent: { pane_id: option("--pane") } });

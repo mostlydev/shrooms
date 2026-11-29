@@ -31,6 +31,7 @@ import { finishRoomDown, roomDownStatusLine } from "./room-down.js";
 import type { Runtime } from "./runtime.js";
 import { handleUpCommand } from "./up.js";
 import { headlessPrefix } from "./up-headless.js";
+import { joinWindowLine } from "./up-panes.js";
 
 export const ROOM_MOVE_USAGE = "tt move <new-path> [--print] [--timeout D]";
 
@@ -302,11 +303,8 @@ async function openPanes(runtime: Runtime, move: RoomMove, actor: string, timeou
     ...(timeout === undefined ? [] : ["--timeout", `${timeout}ms`])]);
   await handleUpCommand(runtime, parsed, { env: paneLaunchEnv(), stdinIsTTY: false, recoverStaleLaunches: false, onResult: value => { result = value; } });
   if (!result || (result.status !== "launched" && result.status !== "nothing_to_do")) {
-    const joins = (result?.agents ?? []).flatMap(({ agent, join_timed_out, pane_id }) => {
-      if (!join_timed_out || !pane_id) return [];
-      const trust = agent === "opencode" ? "" : " A first-time folder trust prompt is a likely cause.";
-      return [`${agent} in pane ${sanitizeChatText(pane_id)} did not enroll within the join window.${trust}`];
-    });
+    const joins = (result?.agents ?? []).flatMap(({ agent, join_timed_out, pane_id }) =>
+      join_timed_out && pane_id ? [joinWindowLine(agent, pane_id)] : []);
     throw new Error(["The destination launch is incomplete.", ...joins, ...(result?.next_steps ?? []),
       "Run the same move again after resolving the launch."].join("\n"));
   }

@@ -55,6 +55,45 @@ const LAUNCH_ADAPTERS: Record<LaunchAgent, LaunchAdapter> = {
 
 export const LAUNCH_AGENTS = Object.keys(LAUNCH_ADAPTERS) as LaunchAgent[];
 
+/**
+ * How a pane reopens a headless worker's own conversation. `verified` means
+ * the interactive flag and the id the server adapter records were checked to
+ * be the same thing; an unverified harness gets a fresh pane and says why.
+ */
+export type PaneResumeSupport = { verified: true } | { verified: false; reason: string };
+
+const PANE_RESUME: Record<LaunchAgent, PaneResumeSupport> = {
+  // `claude --resume <session-id>`; the adapter starts with --session-id/--resume of that same id.
+  claude: { verified: true },
+  // `codex resume [SESSION_ID]` takes the thread id the app-server adapter opens with thread/start.
+  codex: { verified: true },
+  // `opencode --session <id>`; the adapter opens that same conversation over its own API.
+  opencode: { verified: true },
+  grok: { verified: false, reason: "grok --resume is not proven to accept the session id of a headless (ACP) worker" },
+  antigravity: { verified: false, reason: "agy --conversation is not proven to accept the session id of a headless (ACP) worker" }
+};
+
+export function paneResumeSupport(agent: LaunchAgent): PaneResumeSupport {
+  return PANE_RESUME[agent];
+}
+
+/**
+ * The agent arguments after Herdr's `--`, before the prompt. A resume names
+ * the exact session; Codex takes it through its `resume` subcommand.
+ */
+export function paneStartArgs(agent: LaunchAgent, options: { model?: string; resumeSessionId?: string } = {}): string[] {
+  const model = options.model ? ["--model", options.model] : [];
+  const resume = options.resumeSessionId;
+  if (!resume) return [...model, ...LAUNCH_ADAPTERS[agent].cli_args];
+  switch (agent) {
+    case "codex": return ["resume", "--no-daemon", ...model, resume];
+    case "antigravity": return [...model, "--conversation", resume, "--prompt-interactive"];
+    case "claude":
+    case "grok": return [...model, "--resume", resume];
+    case "opencode": return [...model, "--session", resume, "--prompt"];
+  }
+}
+
 export function launchAdapter(agent: LaunchAgent): LaunchAdapter {
   return LAUNCH_ADAPTERS[agent];
 }
@@ -78,6 +117,8 @@ export interface LaunchAgentPlan {
   prompt_delivery: "initial_argument" | "agent_prompt";
   prompt: string;
   model?: string;
+  /** The exact session this pane reopens. */
+  resume_session_id?: string;
   opencode_v2?: { executable: string; session_id: string };
 }
 
@@ -138,6 +179,8 @@ export interface PlanWorkspaceLaunchInput {
   skip_chat?: boolean;
   /** Optional per-agent --model overrides for pane launches. */
   agent_models?: Partial<Record<LaunchAgent, string>>;
+  /** Sessions to reopen instead of starting fresh: the pane resumes each exact id. */
+  agent_resume?: Partial<Record<LaunchAgent, string>>;
   /** Optional extra environment variables passed to each agent's pane split. */
   agent_env?: Partial<Record<LaunchAgent, Record<string, string>>>;
   env?: NodeJS.ProcessEnv;
@@ -184,6 +227,16 @@ export function launchUnavailableReason(agent: LaunchAgent, env: NodeJS.ProcessE
   if (findOnPath(adapter.executable, env, platform) === null) return "not installed";
   const skillPath = resolvePrimarySkillTargetPath(adapter.harness as HarnessId, { homeDir });
   return fs.existsSync(path.join(skillPath, "SKILL.md")) ? null : `skill missing · tt install ${adapter.harness}`;
+}
+
+/** The first message of a conversation reopened in a pane: rejoin, then carry on. */
+export function buildResumePrompt(skillPath: string, canonicalPath: string): string {
+  return [
+    "Your headless session was reopened in a terminal pane and its server worker has stopped.",
+    `Use the rooms skill (${path.join(skillPath, "SKILL.md")}).`,
+    `Rejoin the Talking Stick room for ${canonicalPath} with \`tt join --json\` and load \`tt instructions show --json\`.`,
+    "Then carry on where you left off. If you had no task, follow the skill's taskless path."
+  ].join(" ");
 }
 
 export function buildBootstrapPrompt(skillPath: string, canonicalPath: string): string {
@@ -269,10 +322,15 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
     checks.push(executable);
     const v2Executable = agent === "opencode" && (platform === "darwin" || platform === "linux") &&
       executable.status === "ok" ? path.resolve(executable.detail) : null;
+    const resume = input.agent_resume?.[agent];
     const opencodeV2 = v2Executable && usesOpencodeV2(v2Executable, env) ? {
-      executable: v2Executable, session_id: `ses_${randomUUID().replace(/-/g, "")}`
+      executable: v2Executable, session_id: resume ?? `ses_${randomUUID().replace(/-/g, "")}`
     } : null;
-    const prompt = buildBootstrapPrompt(skillPath, canonicalPath);
+    if (resume && agent === "opencode" && !opencodeV2) {
+      checks.push({ name: "opencode resume", status: "failed",
+        detail: "Reopening an OpenCode conversation in a pane needs OpenCode 2.4 or newer on this PATH." });
+    }
+    const prompt = resume ? buildResumePrompt(skillPath, canonicalPath) : buildBootstrapPrompt(skillPath, canonicalPath);
     if (opencodeV2 && /[\r\n]/.test(opencodeV2.executable + prompt)) {
       checks.push({ name: "opencode launch mode", status: "failed",
         detail: "OpenCode V2 pane startup cannot use an executable, skill or checkout path containing a line break." });
@@ -300,6 +358,7 @@ export function planWorkspaceLaunch(input: PlanWorkspaceLaunchInput): WorkspaceL
       prompt_delivery: adapter.initial_prompt ? "initial_argument" : "agent_prompt",
       prompt,
       ...(model ? { model } : {}),
+      ...(resume ? { resume_session_id: resume } : {}),
       ...(opencodeV2 ? { opencode_v2: opencodeV2 } : {})
     };
   });
@@ -485,17 +544,20 @@ function planSteps(
       "--pane", pane, "--timeout", String(AGENT_START_TIMEOUT_MS)
     ];
     const modelArgs = agent.model ? ["--model", agent.model] : [];
-    const cliArgs = [...modelArgs, ...LAUNCH_ADAPTERS[agent.agent].cli_args];
+    const cliArgs = paneStartArgs(agent.agent, { model: agent.model, resumeSessionId: agent.resume_session_id });
     if (agent.opencode_v2) {
       const v2 = agent.opencode_v2;
       const command = [v2.executable, "--standalone", "--session", v2.session_id, ...modelArgs, "--prompt", agent.prompt]
         .map(quotePosixArgument).join(" ");
       // Herdr agent start uses a canonical executable from the pane's PATH.
       // Submit the exact binary that passed preflight instead.
-      steps.push({ kind: "start", agent: agent.agent, description: "Start OpenCode V2 with a private server.",
+      steps.push({ kind: "start", agent: agent.agent, description: agent.resume_session_id
+        ? `Reopen OpenCode session ${v2.session_id} with a private server.` : "Start OpenCode V2 with a private server.",
         argv: ["herdr", "pane", "run", pane, command] });
     } else if (agent.prompt_delivery === "initial_argument") {
-      steps.push({ kind: "start", agent: agent.agent, description: `Start ${agent.agent} with the bootstrap prompt.`, argv: [...start, "--", ...cliArgs, agent.prompt] });
+      steps.push({ kind: "start", agent: agent.agent, description: agent.resume_session_id
+        ? `Reopen ${agent.agent} session ${agent.resume_session_id} with the rejoin prompt.`
+        : `Start ${agent.agent} with the bootstrap prompt.`, argv: [...start, "--", ...cliArgs, agent.prompt] });
     } else {
       steps.push({ kind: "start", agent: agent.agent, description: `Start ${agent.agent}.`, argv: cliArgs.length ? [...start, "--", ...cliArgs] : start });
       steps.push({

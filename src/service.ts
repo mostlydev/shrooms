@@ -457,6 +457,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "liaison_set",
   "keeper_changed",
   "worker_held",
+  "pane_handoff",
   "message_sent",
   "room_closing",
   "down_requested",
@@ -5541,6 +5542,16 @@ export class TalkingStickService {
     this.wakeRooms.add(roomId);
   }
 
+  /** One line in the room for each agent `rooms up --panes` moved, or failed to move, from a headless worker into a pane. */
+  recordPaneHandoff(input: { room_id: string; actor: string; body: string }): number {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      return this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "pane_handoff",
+        from_agent_id: input.actor, to_agent_id: null, handoff: null, reason: null, created_at: this.now().toISOString(),
+        payload: { body: input.body, delivery_hint: "normal" } });
+    });
+  }
+
   /**
    * Announces one hold of a server worker in the room its folder belongs to,
    * once per (worker, generation, reason). The reservation, the room event and
@@ -9671,7 +9682,8 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
-      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || row.event_type === "worker_held" ? stored
+      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || row.event_type === "worker_held" ||
+      row.event_type === "pane_handoff" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {

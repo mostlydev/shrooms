@@ -44,11 +44,13 @@ import { ProtocolError } from "../errors.js";
 import { LITERAL_GLOB_PATTERN } from "../room-sets.js";
 import { handleSetUp, resolveCliTargetOrSet } from "./room-sets.js";
 import { handleHeadlessUp, type HeadlessUpOptions } from "./up-headless.js";
+import { handlePanesUp, PANES_USAGE, type PanesUpOptions } from "./up-panes.js";
 
 export const UP_USAGE = [
   "tt up [--agents claude,codex,grok,agy,opencode [--save [--room]] | --choose] [--path DIR] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
   "tt up [DIR] [--agents ...] [--in ROOM] [--new-tab | --new-workspace] [--print] [--timeout 120s] [--json]",
   "tt up --headless [DIR] [--path DIR] [--agents claude,codex,grok,agy] [--prefix NAME] [--restricted] [--print] [--json]",
+  PANES_USAGE,
   "tt up <DIR...> --save <SET> [--agents ...] [--restricted] [--print] [--json]",
   "tt up <SET> | --set <SET> [--agents ...] [--restricted] [--print] [--json]"
 ].join("\n");
@@ -75,7 +77,11 @@ export interface UpCommandOptions {
   pickAgents?: AgentPickerPrompt;
   headless?: HeadlessUpOptions;
   approvalPrompter?: ApprovalPrompter;
+  /** rooms up --panes: liveness, pre-step hooks and the inspector for the handoff. */
+  panes?: Partial<PanesUpOptions>;
 }
+
+const SET_PANES_REFUSED = "rooms up --panes moves one room at a time; saved sets are not supported. Run it in each room with --path DIR.";
 
 const pickAgentsInTerminal: AgentPickerPrompt = (picker, roomName) =>
   runAgentPicker(picker, roomName, { input: process.stdin, output: process.stdout, env: process.env });
@@ -99,6 +105,12 @@ export async function handleUpCommand(
     approvalPrompter: options.approvalPrompter,
     ...options.headless
   };
+
+  const panesMode = hasOption(parsed, "pane");
+  if (panesMode && hasOption(parsed, "headless")) throw new Error("--panes and --headless are mutually exclusive.");
+  if (panesMode && (hasOption(parsed, "set") || hasOption(parsed, "save") || parsed.positionals.length > 1)) {
+    throw new ProtocolError("invalid_input", SET_PANES_REFUSED);
+  }
 
   // Explicit saved-set target: `rooms up --set <name>`.
   if (hasOption(parsed, "set")) {
@@ -135,7 +147,8 @@ export async function handleUpCommand(
       await handleSetUp(runtime, parsed, { rawDirs: parsed.positionals, saveSetName, cwd }, headlessOptions);
       return;
     }
-    const target = resolveCliTargetOrSet(runtime, parsed.positionals[0], { cwd, homeDir: options.homeDir });
+    const target = resolveCliTargetOrSet(runtime, parsed.positionals[0], { cwd, homeDir: options.homeDir, readOnly: panesMode });
+    if (target.kind === "set" && panesMode) throw new ProtocolError("invalid_input", SET_PANES_REFUSED);
     if (target.kind === "set") {
       await handleSetUp(runtime, parsed, { set: target.set, cwd }, headlessOptions);
       return;
@@ -149,6 +162,16 @@ export async function handleUpCommand(
       throw new ProtocolError("invalid_input", "Provide at least one directory before --save <name>, e.g. rooms up <dir1> <dir2> --save <name>.");
     }
     await handleSetUp(runtime, parsed, { rawDirs: [pathOption], saveSetName: saveRaw, cwd }, headlessOptions);
+    return;
+  }
+
+  // Headless workers of this room reopened in panes, each in its own session.
+  if (panesMode) {
+    await handlePanesUp(runtime, parsed, {
+      env, cwd, homeDir: options.homeDir, contextPath: resolvedDirArg, topology: parseTopology(parsed),
+      runner: options.runner, startRunner: options.startRunner, readStartTime: options.readStartTime,
+      sleep: options.sleep, now: options.now, ...options.panes
+    });
     return;
   }
 
