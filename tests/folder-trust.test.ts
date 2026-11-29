@@ -510,9 +510,33 @@ describe("folder trust configs", () => {
     expect(rootEmptyRes.status).toBe("failed");
     expect(fs.readFileSync(codexToml, "utf8")).toBe(rootInlineEmpty);
 
-    // 5. Independent validator rejects duplicate/conflicting table declarations directly.
+    // 5. Independent validator (smol-toml) rejects duplicate/conflicting tables and invalid TOML 1.0 scalars,
+    //    and accepts valid dotted-parent / child-header TOML without losing comments or formatting.
     expect(validateTomlDocument(`[projects]\n"${folder}" = {}\n\n[projects."${folder}"]\ntrust_level = "trusted"\n`)).not.toBeNull();
     expect(validateTomlDocument(`projects = {}\n\n[projects."${folder}"]\ntrust_level = "trusted"\n`)).not.toBeNull();
+    expect(validateTomlDocument("number = 01\n")).not.toBeNull();
+    expect(validateTomlDocument("number = +0x123\n")).not.toBeNull();
+
+    const dottedParentChild = [
+      "[fruit]",
+      'apple.color = "red"',
+      "[fruit.apple.texture]",
+      "smooth = true",
+      ""
+    ].join("\n");
+    fs.writeFileSync(codexToml, dottedParentChild, "utf8");
+    const dottedChildRes = ensureHarnessFolderTrust("codex", folder, { homeDir: home, env: { HOME: home, CODEX_HOME: codexHome } });
+    expect(dottedChildRes.status).toBe("marked");
+    const afterDottedChild = fs.readFileSync(codexToml, "utf8");
+    expect(afterDottedChild.startsWith(dottedParentChild)).toBe(true);
+    expect(afterDottedChild).toContain(`[projects."${folder}"]\ntrust_level = "trusted"\n`);
+    expect(validateTomlDocument(afterDottedChild)).toBeNull();
+
+    const invalidScalar = "number = 01\n";
+    fs.writeFileSync(codexToml, invalidScalar, "utf8");
+    const invalidScalarRes = ensureHarnessFolderTrust("codex", folder, { homeDir: home, env: { HOME: home, CODEX_HOME: codexHome } });
+    expect(invalidScalarRes.status).toBe("failed");
+    expect(fs.readFileSync(codexToml, "utf8")).toBe(invalidScalar);
   });
 
   test("refuses symlinked config files on preview, add, and remove while leaving symlink and target intact", () => {

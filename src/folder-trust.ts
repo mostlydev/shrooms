@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parse as parseToml } from "smol-toml";
 import { writeFileAtomic } from "./atomic-write.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "./process-utils.js";
 import { assertNotForbiddenTestHome } from "./test-home-guard.js";
@@ -537,343 +538,23 @@ function parseInlineTableKeyValue(rawValue: string, targetKey: string): string |
 }
 
 // ============================================================================
-// Independent TOML 1.0 structural validator
-// Validates full key-tree uniqueness, table/inline-table redeclaration rules,
-// and basic value syntax independently of the line-preserving rewriter.
+// Independent TOML 1.0 structural validator (smol-toml)
+// Used solely for independent validation and parsed read-back verification,
+// keeping the comment- and format-preserving line rewriter for edits.
 // ============================================================================
 
-interface TomlTableNode {
-  kind: "implicit_table" | "explicit_table" | "dotted_table" | "inline_table";
-  children: Map<string, TomlTreeNode>;
+export function validateTomlDocument(source: string): string | null {
+  try {
+    parseToml(source);
+    return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return message.split(/\r?\n/)[0] || message;
+  }
 }
 
-type TomlTreeNode =
-  | TomlTableNode
-  | { kind: "array_of_tables"; items: TomlTableNode[] }
-  | { kind: "value" };
-
-export function validateTomlDocument(source: string): string | null {
-  const len = source.length;
-  let pos = 0;
-
-  const root: TomlTableNode = {
-    kind: "explicit_table",
-    children: new Map()
-  };
-  let currentTable: TomlTableNode = root;
-
-  const isWs = (ch: string) => ch === " " || ch === "\t";
-  const skipInlineWs = () => { while (pos < len && isWs(source[pos])) pos++; };
-  const skipWsAndComments = () => {
-    while (pos < len) {
-      const ch = source[pos];
-      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") { pos++; continue; }
-      if (ch === "#") {
-        while (pos < len && source[pos] !== "\n") pos++;
-        continue;
-      }
-      break;
-    }
-  };
-  const skipLineEnd = (): string | null => {
-    skipInlineWs();
-    if (pos >= len) return null;
-    if (source[pos] === "#") {
-      while (pos < len && source[pos] !== "\n") pos++;
-    }
-    if (pos >= len) return null;
-    if (source[pos] === "\r" && source[pos + 1] === "\n") { pos += 2; return null; }
-    if (source[pos] === "\n") { pos += 1; return null; }
-    return `Unexpected trailing token at offset ${pos}.`;
-  };
-
-  const readBasicString = (multiline: boolean): { value: string } | { error: string } => {
-    const delim = multiline ? '"""' : '"';
-    pos += delim.length;
-    if (multiline && source[pos] === "\r" && source[pos + 1] === "\n") pos += 2;
-    else if (multiline && source[pos] === "\n") pos += 1;
-    let out = "";
-    while (pos < len) {
-      if (multiline && source.startsWith('"""', pos)) {
-        pos += 3;
-        while (pos < len && source[pos] === '"') { out += '"'; pos++; }
-        return { value: out };
-      }
-      const ch = source[pos];
-      if (!multiline && ch === '"') { pos++; return { value: out }; }
-      if (!multiline && (ch === "\n" || ch === "\r")) return { error: `Unclosed basic string at offset ${pos}.` };
-      if (ch === "\\") {
-        pos++;
-        if (pos >= len) return { error: `Incomplete escape at offset ${pos}.` };
-        const esc = source[pos];
-        if (multiline && (esc === " " || esc === "\t" || esc === "\r" || esc === "\n")) {
-          while (pos < len && (source[pos] === " " || source[pos] === "\t" || source[pos] === "\r" || source[pos] === "\n")) pos++;
-          continue;
-        }
-        if (esc === '"' || esc === "\\" || esc === "b" || esc === "t" || esc === "n" || esc === "f" || esc === "r") {
-          out += esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "r" ? "\r" : esc;
-          pos++;
-        } else if (esc === "u" && /^[0-9a-fA-F]{4}/.test(source.slice(pos + 1, pos + 5))) {
-          out += String.fromCharCode(parseInt(source.slice(pos + 1, pos + 5), 16));
-          pos += 5;
-        } else if (esc === "U" && /^[0-9a-fA-F]{8}/.test(source.slice(pos + 1, pos + 9))) {
-          out += String.fromCodePoint(parseInt(source.slice(pos + 1, pos + 9), 16));
-          pos += 9;
-        } else {
-          return { error: `Invalid escape \\${esc} at offset ${pos}.` };
-        }
-        continue;
-      }
-      out += ch;
-      pos++;
-    }
-    return { error: "Unclosed basic string at end of TOML document." };
-  };
-
-  const readLiteralString = (multiline: boolean): { value: string } | { error: string } => {
-    const delim = multiline ? "'''" : "'";
-    pos += delim.length;
-    if (multiline && source[pos] === "\r" && source[pos + 1] === "\n") pos += 2;
-    else if (multiline && source[pos] === "\n") pos += 1;
-    let out = "";
-    while (pos < len) {
-      if (multiline && source.startsWith("'''", pos)) {
-        pos += 3;
-        while (pos < len && source[pos] === "'") { out += "'"; pos++; }
-        return { value: out };
-      }
-      const ch = source[pos];
-      if (!multiline && ch === "'") { pos++; return { value: out }; }
-      if (!multiline && (ch === "\n" || ch === "\r")) return { error: `Unclosed literal string at offset ${pos}.` };
-      out += ch;
-      pos++;
-    }
-    return { error: "Unclosed literal string at end of TOML document." };
-  };
-
-  const readKeySegment = (): { value: string } | { error: string } => {
-    skipInlineWs();
-    if (pos >= len) return { error: `Expected key at offset ${pos}.` };
-    if (source[pos] === '"') return readBasicString(false);
-    if (source[pos] === "'") return readLiteralString(false);
-    const start = pos;
-    while (pos < len && /[A-Za-z0-9_-]/.test(source[pos])) pos++;
-    if (pos === start) return { error: `Invalid key character at offset ${pos}.` };
-    return { value: source.slice(start, pos) };
-  };
-
-  const readDottedKey = (): { segments: string[] } | { error: string } => {
-    const first = readKeySegment();
-    if ("error" in first) return first;
-    const segments = [first.value];
-    while (true) {
-      skipInlineWs();
-      if (source[pos] !== ".") break;
-      pos++;
-      const next = readKeySegment();
-      if ("error" in next) return next;
-      segments.push(next.value);
-    }
-    return { segments };
-  };
-
-  const definePathValue = (
-    base: { kind: "explicit_table" | "implicit_table" | "dotted_table" | "inline_table"; children: Map<string, TomlTreeNode> },
-    segments: string[],
-    valueNode: TomlTreeNode
-  ): string | null => {
-    let cursor = base;
-    for (let i = 0; i < segments.length - 1; i++) {
-      const seg = segments[i];
-      const existing = cursor.children.get(seg);
-      if (!existing) {
-        const next: { kind: "dotted_table"; children: Map<string, TomlTreeNode> } = { kind: "dotted_table", children: new Map() };
-        cursor.children.set(seg, next);
-        cursor = next;
-      } else if (existing.kind === "implicit_table" || existing.kind === "dotted_table" || existing.kind === "explicit_table") {
-        cursor = existing;
-      } else if (existing.kind === "inline_table") {
-        return `Cannot extend inline table "${seg}" via dotted key.`;
-      } else {
-        return `Key "${seg}" conflicts with existing non-table entry.`;
-      }
-    }
-    const leaf = segments[segments.length - 1];
-    if (cursor.children.has(leaf)) {
-      return `Duplicate key "${leaf}" in TOML document.`;
-    }
-    cursor.children.set(leaf, valueNode);
-    return null;
-  };
-
-  const readValue = (): { node: TomlTreeNode } | { error: string } => {
-    skipInlineWs();
-    if (pos >= len) return { error: `Expected value at offset ${pos}.` };
-    if (source.startsWith('"""', pos)) {
-      const s = readBasicString(true);
-      return "error" in s ? s : { node: { kind: "value" } };
-    }
-    if (source.startsWith("'''", pos)) {
-      const s = readLiteralString(true);
-      return "error" in s ? s : { node: { kind: "value" } };
-    }
-    if (source[pos] === '"') {
-      const s = readBasicString(false);
-      return "error" in s ? s : { node: { kind: "value" } };
-    }
-    if (source[pos] === "'") {
-      const s = readLiteralString(false);
-      return "error" in s ? s : { node: { kind: "value" } };
-    }
-    if (source[pos] === "[") {
-      pos++;
-      skipWsAndComments();
-      while (pos < len && source[pos] !== "]") {
-        const item = readValue();
-        if ("error" in item) return item;
-        skipWsAndComments();
-        if (source[pos] === ",") {
-          pos++;
-          skipWsAndComments();
-        } else if (source[pos] !== "]") {
-          return { error: `Expected ',' or ']' in array at offset ${pos}.` };
-        }
-      }
-      if (source[pos] !== "]") return { error: "Unclosed array in TOML document." };
-      pos++;
-      return { node: { kind: "value" } };
-    }
-    if (source[pos] === "{") {
-      pos++;
-      const table: { kind: "inline_table"; children: Map<string, TomlTreeNode> } = {
-        kind: "inline_table",
-        children: new Map()
-      };
-      skipInlineWs();
-      while (pos < len && source[pos] !== "}") {
-        const key = readDottedKey();
-        if ("error" in key) return key;
-        skipInlineWs();
-        if (source[pos] !== "=") return { error: `Expected '=' in inline table at offset ${pos}.` };
-        pos++;
-        const val = readValue();
-        if ("error" in val) return val;
-        const err = definePathValue(table, key.segments, val.node);
-        if (err) return { error: err };
-        skipInlineWs();
-        if (source[pos] === ",") {
-          pos++;
-          skipInlineWs();
-          if (source[pos] === "}") return { error: `Trailing comma in inline table at offset ${pos}.` };
-        } else if (source[pos] !== "}") {
-          return { error: `Expected ',' or '}' in inline table at offset ${pos}.` };
-        }
-      }
-      if (source[pos] !== "}") return { error: "Unclosed inline table in TOML document." };
-      pos++;
-      return { node: table };
-    }
-    // Bare scalar: boolean, integer, float, or datetime.
-    const start = pos;
-    while (pos < len && !/[\r\n#,\}\]]/.test(source[pos])) pos++;
-    const raw = source.slice(start, pos).trim();
-    if (!raw) return { error: `Empty value at offset ${start}.` };
-    if (
-      raw === "true" ||
-      raw === "false" ||
-      /^[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9][0-9_]*)?|inf|nan)$/.test(raw) ||
-      /^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$/.test(raw) ||
-      /^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
-    ) {
-      return { node: { kind: "value" } };
-    }
-    return { error: `Invalid TOML scalar value "${raw}" at offset ${start}.` };
-  };
-
-  const navigateTableHeader = (segments: string[], isArray: boolean): string | null => {
-    let cursor: TomlTableNode = root;
-    for (let i = 0; i < segments.length - 1; i++) {
-      const seg = segments[i];
-      const existing = cursor.children.get(seg);
-      if (!existing) {
-        const next: { kind: "implicit_table"; children: Map<string, TomlTreeNode> } = { kind: "implicit_table", children: new Map() };
-        cursor.children.set(seg, next);
-        cursor = next;
-      } else if (existing.kind === "implicit_table" || existing.kind === "explicit_table") {
-        cursor = existing;
-      } else if (existing.kind === "array_of_tables") {
-        cursor = existing.items[existing.items.length - 1];
-      } else {
-        return `Table header cannot traverse existing ${existing.kind} "${seg}".`;
-      }
-    }
-    const leaf = segments[segments.length - 1];
-    const existing = cursor.children.get(leaf);
-    if (isArray) {
-      if (!existing) {
-        const elem: { kind: "explicit_table"; children: Map<string, TomlTreeNode> } = { kind: "explicit_table", children: new Map() };
-        cursor.children.set(leaf, { kind: "array_of_tables", items: [elem] });
-        currentTable = elem;
-        return null;
-      }
-      if (existing.kind === "array_of_tables") {
-        const elem: { kind: "explicit_table"; children: Map<string, TomlTreeNode> } = { kind: "explicit_table", children: new Map() };
-        existing.items.push(elem);
-        currentTable = elem;
-        return null;
-      }
-      return `Cannot redefine "${leaf}" as array of tables.`;
-    }
-    if (!existing) {
-      const next: { kind: "explicit_table"; children: Map<string, TomlTreeNode> } = { kind: "explicit_table", children: new Map() };
-      cursor.children.set(leaf, next);
-      currentTable = next;
-      return null;
-    }
-    if (existing.kind === "implicit_table") {
-      existing.kind = "explicit_table";
-      currentTable = existing;
-      return null;
-    }
-    return `Duplicate or conflicting table header [${segments.join(".")}].`;
-  };
-
-  while (pos < len) {
-    skipWsAndComments();
-    if (pos >= len) break;
-    if (source[pos] === "[") {
-      const isArray = source[pos + 1] === "[";
-      pos += isArray ? 2 : 1;
-      const key = readDottedKey();
-      if ("error" in key) return key.error;
-      skipInlineWs();
-      if (isArray) {
-        if (source[pos] !== "]" || source[pos + 1] !== "]") return `Expected ']]' at offset ${pos}.`;
-        pos += 2;
-      } else {
-        if (source[pos] !== "]") return `Expected ']' at offset ${pos}.`;
-        pos += 1;
-      }
-      const lineErr = skipLineEnd();
-      if (lineErr) return lineErr;
-      const navErr = navigateTableHeader(key.segments, isArray);
-      if (navErr) return navErr;
-      continue;
-    }
-    const key = readDottedKey();
-    if ("error" in key) return key.error;
-    skipInlineWs();
-    if (source[pos] !== "=") return `Expected '=' after key at offset ${pos}.`;
-    pos++;
-    const val = readValue();
-    if ("error" in val) return val.error;
-    const defErr = definePathValue(currentTable, key.segments, val.node);
-    if (defErr) return defErr;
-    const lineErr = skipLineEnd();
-    if (lineErr) return lineErr;
-  }
-
-  return null;
+function parseTomlRecord(source: string): Record<string, unknown> {
+  return parseToml(source) as Record<string, unknown>;
 }
 
 type MultilineState = null | '"""' | "'''";
@@ -1417,8 +1098,9 @@ const codexAdapter: HarnessTrustAdapter<TomlSnapshot> = {
     const scanned = scanToml(afterRaw);
     const regressed = verifyTomlSnapshotPreserved(scanned, configPath, snapshot);
     if (regressed) return regressed;
-    const check = codexAdapter.inspectAdd(afterRaw, folder, configPath, 0);
-    if (check.state !== "already_trusted") {
+    const parsed = parseTomlRecord(afterRaw);
+    const projects = parsed.projects as Record<string, Record<string, unknown>> | undefined;
+    if (projects?.[folder]?.trust_level !== "trusted") {
       return `Expected [projects.${quoteTomlBasicString(folder)}] trust_level = "trusted" in ${configPath} after write.`;
     }
     return null;
@@ -1473,8 +1155,9 @@ const codexAdapter: HarnessTrustAdapter<TomlSnapshot> = {
     const targetRoot = JSON.stringify(["projects", folder, "trust_level"]);
     const regressed = verifyTomlSnapshotPreserved(scanned, configPath, snapshot, targetHeader, targetRoot);
     if (regressed) return regressed;
-    const check = codexAdapter.inspectAdd(afterRaw, folder, configPath, 0);
-    if (check.state === "already_trusted") {
+    const parsed = parseTomlRecord(afterRaw);
+    const projects = parsed.projects as Record<string, Record<string, unknown>> | undefined;
+    if (projects?.[folder]?.trust_level === "trusted") {
       return `Expected trust_level to be removed for ${folder} in ${configPath}.`;
     }
     return null;
@@ -1551,8 +1234,9 @@ const grokAdapter: HarnessTrustAdapter<TomlSnapshot> = {
     const scanned = scanToml(afterRaw);
     const regressed = verifyTomlSnapshotPreserved(scanned, configPath, snapshot);
     if (regressed) return regressed;
-    const check = grokAdapter.inspectAdd(afterRaw, folder, configPath, 0);
-    if (check.state !== "already_trusted") {
+    const parsed = parseTomlRecord(afterRaw);
+    const folders = parsed.folders as Record<string, Record<string, unknown>> | undefined;
+    if (folders?.[folder]?.trusted !== true) {
       return `Expected [folders.${quoteTomlBasicString(folder)}] trusted = true in ${configPath} after write.`;
     }
     return null;
@@ -1609,8 +1293,9 @@ const grokAdapter: HarnessTrustAdapter<TomlSnapshot> = {
     const targetRoot = JSON.stringify(["folders", folder, "trusted"]);
     const regressed = verifyTomlSnapshotPreserved(scanned, configPath, snapshot, targetHeader, targetRoot);
     if (regressed) return regressed;
-    const check = grokAdapter.inspectAdd(afterRaw, folder, configPath, 0);
-    if (check.state === "already_trusted") {
+    const parsed = parseTomlRecord(afterRaw);
+    const folders = parsed.folders as Record<string, Record<string, unknown>> | undefined;
+    if (folders?.[folder]?.trusted === true) {
       return `Expected trusted entry to be removed for ${folder} in ${configPath}.`;
     }
     return null;
