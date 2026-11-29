@@ -136,22 +136,38 @@ test.each(["closing", "stopping"])("up interrupts a shutdown in %s and fences it
   expect(service.joinPath({ agent_id: "codex:new", context_path: project }).room_id).toBe(room);
 });
 
-test("explicit pane join reopens a down room, but a managed join cannot", async () => {
+test.each(["plain terminal", "Herdr pane"])("explicit join from a %s reopens only a completed shutdown", async (terminal) => {
   const { project, room, service, env } = setup();
+  const joinEnv: NodeJS.ProcessEnv = { ...env };
+  for (const key of ["TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_SUPERVISOR_PROCESS_FILE",
+    "HERDR_ENV", "HERDR_PANE_ID", "TMUX", "TMUX_PANE"]) {
+    delete joinEnv[key];
+  }
+  if (terminal === "Herdr pane") {
+    joinEnv.HERDR_ENV = "1";
+    joinEnv.HERDR_PANE_ID = "w1:p42";
+  }
+  const agent = "claude:late";
+  const join = (markers: NodeJS.ProcessEnv = {}) => promisify(execFile)(process.execPath,
+    [path.join(process.cwd(), "dist/cli.js"), "join", "--agent", agent, "--json"],
+    { cwd: project, env: { ...joinEnv, ...markers } });
   const attempt = service.startRoomDown({ room_id: room, agent_id: OPERATOR, timeout_ms: 0 }).attempt_id;
-  const join = () => promisify(execFile)(process.execPath, [path.join(process.cwd(), "dist/cli.js"), "join",
-    "--agent", "claude:late", "--json"], { cwd: project, env: paneEnv });
-  const paneEnv = { ...env, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p42", TT_SUPERVISOR_ENDPOINT: "fixture" };
   await expect(join()).rejects.toMatchObject({ stderr: expect.stringContaining("room_closing") });
   service.prepareRoomDownStops(room, OPERATOR, attempt, []);
+  await expect(join()).rejects.toMatchObject({ stderr: expect.stringContaining("room_closing") });
   service.claimRoomDownStop(room, OPERATOR, attempt, WORKER, "fixture");
   service.recordRoomDownStop(room, OPERATOR, attempt, WORKER, "fixture", "manual", "fixture");
   service.finishRoomDown(room, OPERATOR, attempt);
-  await expect(join()).rejects.toMatchObject({ stderr: expect.stringContaining("room_down") });
-  paneEnv.TT_SUPERVISOR_ENDPOINT = "";
-  const joined = JSON.parse((await join()).stdout);
-  expect(joined.room_id).toBe(room);
+  for (const marker of ["TT_SUPERVISOR_ENDPOINT", "TT_SUPERVISOR_TOKEN", "TT_SUPERVISOR_PROCESS_FILE"]) {
+    await expect(join({ [marker]: "fixture" })).rejects.toMatchObject({
+      stderr: expect.stringContaining("The room is down. Wait for the operator or designated overseer to reopen it.")
+    });
+    expect(service.getRoomDown(room)?.phase).toBe("down");
+  }
+  expect(JSON.parse((await join()).stdout).room_id).toBe(room);
   expect(service.getRoomDown(room)?.phase).toBe("reopened");
+  expect(service.getRoomEvents({ room_id: room, include_all: true }).filter(event => event.event_type === "room_reopened"))
+    .toMatchObject([{ from_agent_id: agent }]);
 });
 
 test("top-level down reports unmatched generations and the alias returns the same shutdown", async () => {

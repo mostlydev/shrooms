@@ -381,7 +381,7 @@ function describeSystemEvent(
     case "room_down_cancelled":
       return "Room shutdown cancelled";
     case "room_reopened":
-      return event.payload?.body === "interactive_join"
+      return event.payload?.body === "explicit_join"
         ? `Room reopened by ${sanitizeChatText(name(event.from_agent_id))}` : "Room reopened";
     case "room_handoff_saved":
       return `${sanitizeChatText(name(event.from_agent_id))} saved a handoff story · /handoff`;

@@ -71,6 +71,8 @@ rooms down --timeout 0s --agent human:fixture --json >/dev/null
 
 cat <<'TEXT'
 The fixture recovered a down room with an unjoined pane using one rooms up.
+Both panes were for Claude. The notice names the earlier pane you would close.
+If that earlier agent joins before you close it, both agents can be room members.
 Look for “Room is down · /up to reopen · /who for the stop summary” and the Down footer.
 Enter /rooms up to see “Type /up to reopen this room.” Then enter /up.
 Look for “Room reopened” in the same transcript. The Down footer should clear.

@@ -60,7 +60,7 @@ export interface JoinPathCommandInput {
   room_id?: string;
   force_new?: boolean;
   recover?: boolean;
-  /** Only set for an explicit join from an interactive pane. */
+  /** Only set for an explicit join from an unmanaged session. */
   reopen_down?: boolean;
   recovery_credentials?: Record<string, string>;
   invite_id?: string;

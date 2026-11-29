@@ -293,9 +293,9 @@ never replaced by another.
   Already-live room members keep their seats. An unjoined pane from a previous launch
   is reported by pane ID and does not block a fresh launch. `--forget` is a deprecated no-op.
 - In a down room, `/up` in chat reopens the current room for joins. An explicit `tt join`
-  from an interactive Herdr or tmux pane can also reopen a down room. Managed workers and
-  normal wait calls cannot reopen a room. A pane that survives shutdown can bring the
-  room back by joining later.
+  from an unmanaged session can also reopen a down room, including from a plain
+  terminal. Managed workers and normal wait calls cannot reopen a room. An agent
+  that survives shutdown can bring the room back by joining later.
 - Codex starts with `--no-daemon` so its tools and hooks keep the new pane's process identity for
   join verification. Escape in chat interrupts an active Codex turn in that pane through Herdr after
   matching its session and process. Grok stays unconfirmed when Herdr omits its session identity.

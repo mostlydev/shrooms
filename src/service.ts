@@ -689,7 +689,7 @@ export class TalkingStickService {
     const room = this.requireRoom(roomId);
     const phase = this.roomDown.phase(roomId);
     if (phase === "down") {
-      throw new ProtocolError("room_down", "The room is down. Run rooms up to bring it back.", { room_id: roomId });
+      throw new ProtocolError("room_down", "The room is down. Wait for the operator or designated overseer to reopen it.", { room_id: roomId });
     }
     if (phase) {
       throw new ProtocolError("room_closing", "The room is closing.", { room_id: roomId });
@@ -853,7 +853,7 @@ export class TalkingStickService {
             joinMetadata[key] === null || (key === "harness_process_started_at"
               ? joinMetadata[key]?.trim() === existingMember[key]?.trim() : joinMetadata[key] === existingMember[key]));
         if (phase === "down" && input.reopen_down) {
-          this.reopenRoomLocked(roomSelection.room, input.agent_id, "interactive_join");
+          this.reopenRoomLocked(roomSelection.room, input.agent_id, "explicit_join");
         } else if (phase !== "closing" || !sameMember) {
           this.assertRoomAdmission(roomSelection.room.room_id);
         }
@@ -4080,7 +4080,7 @@ export class TalkingStickService {
     });
   }
 
-  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "interactive_join"): void {
+  private reopenRoomLocked(room: PathRoomRow, actor: string, source?: "explicit_join"): void {
     const move = this.roomMoves.source(room.room_id);
     if (move && !move.completed_at) {
       throw new ProtocolError("room_closing", `The room is moving to ${move.destination_path}. Resume that move before bringing the source back.`);
