@@ -214,7 +214,7 @@ if [ "$is_default_bin" = yes ]; then
   case "$shell_name" in
     zsh) path_cmd="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc && source ~/.zshrc" ;;
     bash) path_cmd="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $bash_rc && source $bash_rc" ;;
-    fish) path_cmd='fish_add_path "$HOME/.local/bin"' ;;
+    fish) path_cmd='fish_add_path --move "$HOME/.local/bin"' ;;
     *) path_cmd='export PATH="$HOME/.local/bin:$PATH"' ;;
   esac
 else
@@ -222,7 +222,7 @@ else
   case "$shell_name" in
     zsh) path_cmd="printf 'export PATH=\"%s:\$PATH\"\\n' '$escaped_bin' >> ~/.zshrc && source ~/.zshrc" ;;
     bash) path_cmd="printf 'export PATH=\"%s:\$PATH\"\\n' '$escaped_bin' >> $bash_rc && source $bash_rc" ;;
-    fish) path_cmd="fish_add_path '$escaped_bin'" ;;
+    fish) path_cmd="fish_add_path --move '$escaped_bin'" ;;
     *) path_cmd="export PATH='$escaped_bin':\"\$PATH\"" ;;
   esac
 fi

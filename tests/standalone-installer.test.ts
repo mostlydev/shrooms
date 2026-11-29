@@ -140,7 +140,7 @@ describe.skipIf(process.platform === "win32")("standalone installer", () => {
     const cases: Array<{ shell: string; expectedPathCmd: string }> = [
       { shell: "/bin/zsh", expectedPathCmd: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc` },
       { shell: "/bin/bash", expectedPathCmd: `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ${bashRc} && source ${bashRc}` },
-      { shell: "/opt/homebrew/bin/fish", expectedPathCmd: `fish_add_path "$HOME/.local/bin"` },
+      { shell: "/opt/homebrew/bin/fish", expectedPathCmd: `fish_add_path --move "$HOME/.local/bin"` },
       { shell: "/bin/sh", expectedPathCmd: `export PATH="$HOME/.local/bin:$PATH"` }
     ];
     for (const entry of cases) {
