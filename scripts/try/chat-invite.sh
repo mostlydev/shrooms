@@ -116,7 +116,7 @@ What to look for at 100x30 and 55x24:
     "Invited codex in a pane: confirmed (w1:p2)".
   - Enter /members. A blank terminal row separates the menu from the transcript.
     Press Up to select "Invite…" and Enter to open "Invite a harness".
-    Select claude and press Enter. Look for "you invited claude (pane)".
+    Select claude and press Enter. Look for "Invited claude in a pane: confirmed (w1:p3)".
   - Enter /who. Both members should say "(invited by you)".
   - Enter /invite codex again. Look for "codex is already live in this room".
   - Enter /quit to leave. This scenario uses a fake pane host and no real agents.
