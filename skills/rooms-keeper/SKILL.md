@@ -68,7 +68,7 @@ rooms up --headless --path <dir> --agents claude,codex --json
 - Add `--print` to preview the workers and service without changing anything.
 - After a minute, check `rooms server status --json` for startup and `rooms room list --all --json` for the joins. Report each worker by name, with anything that blocks it.
 
-For visible agents in Herdr or tmux panes instead, use `rooms up --path <dir> --agents <list>`. Starting rooms never joins one or changes your membership.
+For visible agents in Herdr or tmux panes instead, use `rooms up --path <dir> --agents <list>`. To move a room that already runs headless into panes, the operator runs `rooms up --panes` from a Herdr or tmux pane; add `--print` to preview it. Pane launches mark the folder trusted in each launched harness's own config and say so in their output. Starting rooms never joins one or changes your membership.
 
 To add one harness to an already open room (or every room in a saved set) without re-running `rooms up`, use:
 
@@ -108,9 +108,12 @@ rooms goal add "<brief>" --done-when "<criterion>" --set <set> [--stdin]        
 rooms goal list [--all] --in <room> --json                                                       # list open (or --all) goals for a room
 rooms goal list [--all] --set <set> --json                                                       # list open (or --all) set goals with rollup counts
 rooms goal show <G<N>|SG<N>> [--in <room>] --json                                                # read a goal's brief, criterion, rollup, and closure evidence
+rooms goal confirm <G<N>...> --in <room>                                                         # keep room goals that are marked (reconfirm) after a restart
 rooms goal close <G<N>> <done|failed|withdrawn> "<evidence>" --in <room> [--stdin]               # close a room goal with evidence
 rooms goal close <SG<N>> <done|failed|withdrawn> "<evidence>" [--force] [--stdin]                # close a set goal (--force allows open child goals)
 ```
+
+When a room is reopened, or joined again after everyone had left, its earlier open goals and blockers are marked `(reconfirm)` and the room's keeper is sent one summary. Ask the operator which still stand, then confirm those with `rooms goal confirm` and `rooms blocker confirm`, and close or withdraw the rest. A server restart does not set the mark.
 
 Goal closures are pushed to the room's designated keeper inbox. Set goals never auto-close when child room goals finish; close them explicitly with evidence.
 
@@ -162,6 +165,7 @@ rooms liaison clear --in <room>                  # operator or current liaison: 
 ```sh
 rooms blocker list [--all] --in <room> --json                                 # list open (or --all) blockers
 rooms blocker add "<facts and question>" [--goal G<N>] --in <room> [--stdin]  # raise a blocker linked to an optional goal
+rooms blocker confirm <B<N>...> --in <room>                                   # keep blockers that are marked (reconfirm) after a restart
 rooms blocker withdraw <id> "<reason>" --in <room> [--stdin]                  # withdraw a stale blocker
 rooms room send <room> --resolves <id> --stdin                                # deliver an operator's answer and close the blocker
 ```
