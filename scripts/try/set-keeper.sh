@@ -96,6 +96,8 @@ try {
     const { fulfillKeeperApproval, describeSetKeeperOutcome } = await import(dist + "cli/keeper-approval.js");
     const { execFile } = await import("node:child_process");
     const { promisify } = await import("node:util");
+    // extra is open and has no keeper, so approving must designate exactly that room.
+    const extra = service.openRoom({ context_path: work("extra") });
     save("prompt", ["api", "web", "docs", "extra"]);
     const keeper = caller("fixture-set-keeper");
     const prepared = service.prepareSetKeeperDesignation({ ...keeper, set_name: "prompt", automatic: false });
@@ -141,6 +143,10 @@ try {
     const approval = service.getSetKeeper("prompt");
     console.log(`Scratch state after ${label}: set approval ${approval?.keeper ? `held by ${approval.keeper.alias}` : "none"}; ` +
       `api keeper ${api?.agent_id ?? "none"}; web keeper ${kept?.agent_id ?? "none"}.`);
+    const gained = service.getRoomKeeper(extra.room_id);
+    console.log(`extra (open, no keeper before): keeper ${gained?.agent_id ?? "none"}.`);
+    if (headless === "approve" && gained?.agent_id !== "codex:fixture-set-keeper") throw new Error("The keeperless room was not designated.");
+    if (headless === "decline" && gained) throw new Error("A declined request designated a room.");
     if (kept?.agent_id !== "codex:try-other") throw new Error("Another keeper's room changed.");
     if (headless === "decline" && approval?.keeper) throw new Error("A declined request recorded an approval.");
     if (headless === "approve" && approval?.keeper?.alias !== "fixture-set-keeper") throw new Error("An approved request recorded nothing.");
