@@ -6053,7 +6053,7 @@ export class TalkingStickService {
       .get(requestId);
     if (!request || !this.getRoomRow(request.room_id)) {
       throw new ProtocolError("request_not_found",
-        "No such request; its room may have closed, which deletes its questions and answers.", { request_id: requestId });
+        "No such request; its room may have closed, or it was answered long enough ago to be removed (a room keeps its 100 newest answered requests).", { request_id: requestId });
     }
     return request;
   }

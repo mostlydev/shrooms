@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { CRASH_LIMIT, CRASH_WINDOW_MS, HISTORY_PRUNE_INTERVAL_MS, Server } from "../src/server/daemon.js";
-import { AUDIT_ROWS_KEPT, ENDED_GENERATIONS_KEPT, HISTORY_PRUNED_ACTION } from "../src/server/history.js";
+import { AUDIT_ROWS_KEPT, ENDED_GENERATIONS_KEPT, HISTORY_PRUNED_ACTION, HISTORY_RECORDS_KEPT } from "../src/server/history.js";
 import { latestPaneHandoff, restorePaneHandoff, type PaneHandoffRecord } from "../src/server/pane-handoff.js";
 import { readServerWorkers } from "../src/server/snapshot.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
@@ -172,8 +172,8 @@ test("each batch deletes at most its limit from each table and converges on the 
   for (;;) {
     const result = store.pruneHistory({ at: at(600 + batches), batch: 3 });
     batches++;
-    // The second audit trim makes room for this batch's own record.
-    for (const [table, count] of Object.entries(result.counts)) expect(count, table).toBeLessThanOrEqual(table === "audit" ? 6 : 3);
+    // Every table, audit with the trim of this pass's own records included, stays within the limit.
+    for (const [table, count] of Object.entries(result.counts)) expect(count, table).toBeLessThanOrEqual(3);
     if (!result.more) break;
     expect(batches).toBeLessThan(100);
   }
@@ -186,6 +186,37 @@ test("each batch deletes at most its limit from each table and converges on the 
   expect(kept(store)).toEqual(kept(reference));
   const history = `SELECT COUNT(*) AS count FROM audit WHERE action != '${HISTORY_PRUNED_ACTION}'`;
   expect(rows(store, history)).toEqual(rows(reference, history));
+});
+
+test("a batch never deletes more audit rows than its limit, even when it also trims its own records", () => {
+  const { store } = fixture();
+  // Enough earlier records that this pass's own record puts them over their cap.
+  const marker = store.db.prepare("INSERT INTO audit (at, actor, action, worker_id, detail) VALUES (?, 'server', ?, NULL, NULL)");
+  for (let row = 0; row < HISTORY_RECORDS_KEPT + 5; row++) marker.run(at(590), HISTORY_PRUNED_ACTION);
+  const audit = () => (store.db.prepare("SELECT COUNT(*) AS count FROM audit").get() as { count: number }).count;
+  for (let batch = 0; batch < 6; batch++) {
+    const before = audit();
+    const result = store.pruneHistory({ at: at(600 + batch), batch: 4 });
+    expect(result.counts.audit).toBeLessThanOrEqual(4);
+    // One record written; ordinary rows and the pass's own old records together never exceed the limit.
+    const gone = before + (result.deleted > 0 ? 1 : 0) - audit();
+    expect(gone).toBeLessThanOrEqual(4);
+    expect(gone).toBeGreaterThanOrEqual(result.counts.audit);
+  }
+});
+
+test.each(["constructor", "__proto__", "toString"])("a worker named %s is counted like any other, in a census and in a real pass", (name) => {
+  const { store, dataDir } = fixture();
+  store.addWorker(spec(name, dataDir), "human:op", at(0));
+  for (let crash = 0; crash < CRASH_LIMIT + 1; crash++) store.recordCrash(name, at(300 + crash));
+  const census = store.pruneHistory({ dryRun: true });
+  expect(Object.hasOwn(census.workers, name)).toBe(true);
+  expect(census.workers[name]!.crashes).toBe(1);
+  const done = store.pruneHistory({ at: at(600), maxBatches: 1_000 });
+  expect(Object.hasOwn(done.workers, name)).toBe(true);
+  expect(done.workers[name]!.crashes).toBe(1);
+  expect(done.counts).toEqual(census.counts);
+  expect(done.deleted).toBe(census.deleted);
 });
 
 test("the crash window holds and backs off exactly as before once old crashes are pruned", () => {

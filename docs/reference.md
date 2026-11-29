@@ -668,9 +668,12 @@ separate facts, none proof of the next. Continue with `--after <cursor_event_seq
 (up to 60 seconds, as `30`, `30s`, or `500ms`) waits for a first answer. An empty result with `timed_out: true` means no answer yet; a
 wait stopped by Ctrl-C reports `interrupted: true` and exits 130. `--request-key KEY` makes a
 retry return the original request instead of asking twice, even after its recipients leave, and
-a different question under the same key is refused. Questions and answers are kept as long as
-their room: when the room closes, they are deleted with it, and later reads report
-`request_not_found`.
+a different question under the same key is refused. An unanswered question is kept as long as
+its room. An answered one is kept while it is among the room's 100 newest answered questions;
+after that it is removed with its answers. Reads of a removed question report
+`request_not_found`, and a retry under its key asks the room again, so use a key for a prompt
+retry, not as a long-term record. When the room closes, all its questions and answers are
+deleted with it.
 
 #### Desktop sessions
 

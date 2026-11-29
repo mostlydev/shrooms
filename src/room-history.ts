@@ -23,7 +23,7 @@ export interface RoomHistoryPruneResult {
   /** Rows deleted, or in a dry run every row repeated passes would delete. */
   deleted: number;
   totals: RoomHistoryCounts;
-  /** The same counts per room id; rooms with nothing to delete are absent. */
+  /** The same counts per room id; rooms with nothing to delete are absent. A plain map with no prototype. */
   rooms: Record<string, RoomHistoryCounts>;
   /** A real pass hit its limit somewhere, so another may find more. Always false in a dry run. */
   more: boolean;
@@ -36,24 +36,29 @@ const RULES = {
   // Settled once none of its events waits unread for its member. One a wake
   // endpoint or an interrupt still names is never touched, and an
   // unacknowledged batch counts only when nothing fenced it for writing.
-  native_delivery_batches: `SELECT b.rowid AS id, b.room_id FROM (SELECT rowid, token, room_id, agent_id, event_seqs_json,
-      acknowledged_at, delivery_mode, ROW_NUMBER() OVER (PARTITION BY room_id, agent_id ORDER BY rowid DESC) AS newer
-      FROM native_delivery_batches) b
-    WHERE b.newer > ${NATIVE_BATCHES_KEPT} AND (b.acknowledged_at IS NOT NULL OR b.delivery_mode IS NULL)
-      AND NOT EXISTS (SELECT 1 FROM json_each(b.event_seqs_json) j JOIN native_event_receipts n
-        ON n.room_id = b.room_id AND n.agent_id = b.agent_id AND n.event_seq = j.value
-        WHERE n.consumed_at IS NULL)
-      AND NOT EXISTS (SELECT 1 FROM member_wake_endpoints w WHERE w.batch_id = b.token)
-      AND NOT EXISTS (SELECT 1 FROM interrupt_deliveries i WHERE i.delivery_token = b.token)`,
+  // Only settled batches are ranked, so batches still in flight never use up
+  // the places kept for settled ones.
+  native_delivery_batches: `SELECT id, room_id FROM (SELECT b.rowid AS id, b.room_id,
+      ROW_NUMBER() OVER (PARTITION BY b.room_id, b.agent_id ORDER BY b.rowid DESC) AS newer
+      FROM native_delivery_batches b
+      WHERE (b.acknowledged_at IS NOT NULL OR b.delivery_mode IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM json_each(b.event_seqs_json) j JOIN native_event_receipts n
+          ON n.room_id = b.room_id AND n.agent_id = b.agent_id AND n.event_seq = j.value
+          WHERE n.consumed_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM member_wake_endpoints w WHERE w.batch_id = b.token)
+        AND NOT EXISTS (SELECT 1 FROM interrupt_deliveries i WHERE i.delivery_token = b.token))
+    WHERE newer > ${NATIVE_BATCHES_KEPT}`,
   // Answered, with every push back to the visitor settled. An unanswered
-  // request stays: someone may still reply to it. Its replies and pushes go with it.
-  visitor_requests: `SELECT r.rowid AS id, r.room_id, r.request_id FROM (SELECT rowid, room_id, request_id,
-      ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY created_at DESC, rowid DESC) AS newer
-      FROM visitor_requests) r
-    WHERE r.newer > ${VISITOR_REQUESTS_KEPT}
-      AND EXISTS (SELECT 1 FROM visitor_replies p WHERE p.request_id = r.request_id)
-      AND NOT EXISTS (SELECT 1 FROM visitor_reply_deliveries d WHERE d.request_id = r.request_id
-        AND d.status IN ('pending', 'dispatching'))`,
+  // request stays: someone may still reply to it. Its replies and pushes go
+  // with it. Only answered requests are ranked, so newer unanswered ones
+  // never push an answer out.
+  visitor_requests: `SELECT id, room_id, request_id FROM (SELECT r.rowid AS id, r.room_id, r.request_id,
+      ROW_NUMBER() OVER (PARTITION BY r.room_id ORDER BY r.created_at DESC, r.rowid DESC) AS newer
+      FROM visitor_requests r
+      WHERE EXISTS (SELECT 1 FROM visitor_replies p WHERE p.request_id = r.request_id)
+        AND NOT EXISTS (SELECT 1 FROM visitor_reply_deliveries d WHERE d.request_id = r.request_id
+          AND d.status IN ('pending', 'dispatching')))
+    WHERE newer > ${VISITOR_REQUESTS_KEPT}`,
   // Only an unclaimed invite links a join or keeps its room; those stay.
   room_invites: `SELECT id, room_id FROM (SELECT rowid AS id, room_id,
       ROW_NUMBER() OVER (PARTITION BY room_id, harness ORDER BY created_at DESC, rowid DESC) AS newer
@@ -80,7 +85,7 @@ function addRoomCount(result: RoomHistoryPruneResult, table: RoomHistoryTable, r
 export function pruneRoomHistory(db: SqliteDatabase, options: { dryRun?: boolean; limit?: number } = {}): RoomHistoryPruneResult {
   const dryRun = options.dryRun ?? false;
   const limit = options.limit ?? ROOM_HISTORY_BATCH;
-  const result: RoomHistoryPruneResult = { dry_run: dryRun, deleted: 0, totals: emptyRoomHistoryCounts(), rooms: {}, more: false };
+  const result: RoomHistoryPruneResult = { dry_run: dryRun, deleted: 0, totals: emptyRoomHistoryCounts(), rooms: Object.create(null) as Record<string, RoomHistoryCounts>, more: false };
   if (dryRun) {
     for (const table of ["native_delivery_batches", "room_invites"] as const) {
       for (const row of db.prepare<[], { room_id: string; count: number }>(

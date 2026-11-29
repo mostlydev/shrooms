@@ -109,6 +109,54 @@ test("answered and settled visitor requests past the newest per room go with the
   expect(() => t.service.getRequestReplies({ request_id: "req-1" })).toThrow(/No such request/);
 });
 
+test("newer unanswered requests and in-flight batches never push out settled history", () => {
+  const t = fixture();
+  const request = t.db.prepare(`INSERT INTO visitor_requests (request_id, room_id, requester_agent_id, payload_digest,
+    event_seq, recipients_json, created_at) VALUES (?, ?, 'codex:visitor', 'digest', -1, '[]', ?)`);
+  request.run("answered", t.room, t.at(1));
+  t.db.prepare("INSERT INTO visitor_replies (request_id, event_seq) VALUES ('answered', -11)").run();
+  for (let index = 1; index <= VISITOR_REQUESTS_KEPT; index++) request.run(`waiting-${index}`, t.room, t.at(10 + index));
+
+  const { session, host } = seedBatches(t);
+  const insert = t.db.prepare(`INSERT INTO native_delivery_batches (token, room_id, agent_id, harness_session_id, host_id,
+    event_seqs_json, acknowledged_at, delivery_mode) VALUES (?, ?, ?, ?, ?, '[]', NULL, 'managed_writing')`);
+  // Newer than every settled batch, and all still fenced for a write.
+  for (let index = 1; index <= NATIVE_BATCHES_KEPT; index++) insert.run(`flight-${index}`, t.room, agent, session, host);
+
+  expect(pruneRoomHistory(t.db, { dryRun: true }).totals).toMatchObject({ visitor_requests: 0, visitor_replies: 0 });
+  t.maintain();
+  // The one answer is still readable, and nothing unanswered was touched.
+  expect(t.service.getRequestReplies({ request_id: "answered" }).request_id).toBe("answered");
+  expect(count(t.db, "visitor_requests")).toBe(VISITOR_REQUESTS_KEPT + 1);
+  // The 20 newest settled batches stay beside the 20 in flight.
+  const tokens = (t.db.prepare("SELECT token FROM native_delivery_batches ORDER BY rowid").all() as Array<{ token: string }>)
+    .map(row => row.token);
+  expect(tokens.filter(token => token.startsWith("flight-"))).toHaveLength(NATIVE_BATCHES_KEPT);
+  expect(tokens.filter(token => /^t\d+$/.test(token))).toEqual(["t2", "t3", "t4",
+    ...Array.from({ length: NATIVE_BATCHES_KEPT }, (_, index) => `t${11 + index}`)]);
+});
+
+test("a request key is remembered only while its request is kept: a retry after it is pruned asks again", async () => {
+  const t = fixture();
+  const ask = (key: string, body: string) => t.service.askRoom({ agent_id: "codex:visitor", room_id: t.room, to: [agent], body, request_key: key });
+  const first = await ask("old-key", "first question");
+  t.service.replyToRequest({ agent_id: agent, request_id: first.request_id, body: "answer" });
+  // While it is among the kept requests a retry returns the original.
+  expect((await ask("old-key", "first question")).request_id).toBe(first.request_id);
+  for (let index = 1; index <= VISITOR_REQUESTS_KEPT; index++) {
+    const later = await ask(`key-${index}`, `question ${index}`);
+    t.service.replyToRequest({ agent_id: agent, request_id: later.request_id, body: "answer" });
+  }
+  t.db.prepare("UPDATE visitor_reply_deliveries SET status = 'woken' WHERE status IN ('pending', 'dispatching')").run();
+  t.maintain();
+  expect(() => t.service.getRequestReplies({ request_id: first.request_id })).toThrow(/No such request/);
+  const again = await ask("old-key", "first question");
+  expect(again.request_id).not.toBe(first.request_id);
+  // The newest kept key still returns its original.
+  const kept = t.db.prepare("SELECT request_id FROM visitor_requests WHERE request_key = ?").get(`key-${VISITOR_REQUESTS_KEPT}`) as { request_id: string };
+  expect((await ask(`key-${VISITOR_REQUESTS_KEPT}`, `question ${VISITOR_REQUESTS_KEPT}`)).request_id).toBe(kept.request_id);
+});
+
 test("claimed invites past the latest per harness go; unclaimed ones stay", () => {
   const t = fixture();
   for (const [inviteId, harness] of [["c1", "codex"], ["c2", "codex"], ["c3", "codex"], ["c4", "codex"], ["k1", "claude"]]) {

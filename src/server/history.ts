@@ -25,10 +25,16 @@ export type ServerHistoryCounts = Record<ServerHistoryTable, number>;
 
 export interface ServerHistoryPruneResult {
   dry_run: boolean;
-  /** Rows deleted, or in a dry run every row repeated passes would delete. */
+  /**
+   * Rows deleted, or in a dry run every row repeated passes would delete.
+   * The pass's own `history_pruned` records are trimmed too but never counted.
+   */
   deleted: number;
   counts: ServerHistoryCounts;
-  /** The same counts per worker id; audit rows that name no worker are under "". */
+  /**
+   * The same counts per worker id; audit rows that name no worker are under "".
+   * A map with no prototype: a worker may be named `constructor`.
+   */
   workers: Record<string, ServerHistoryCounts>;
   /** A real batch hit its limit somewhere, so another may find more. Always false in a dry run. */
   more: boolean;
@@ -76,23 +82,33 @@ const RULES: Record<ServerHistoryTable, string> = {
   // Beyond the newest rows, each row a decision reads stays whatever its age:
   // a worker's latest pane handoff (`rooms up --panes` restores from it) and
   // the membership stop of its latest generation (a resume after a room
-  // departure must be fresh). This pass's own records have a cap of their own.
-  audit: `SELECT a.id, a.worker_id FROM audit a WHERE (a.action != '${HISTORY_PRUNED_ACTION}'
+  // departure must be fresh). This pass's own records are not history: they
+  // are trimmed apart, to a cap of their own, and never counted.
+  audit: `SELECT a.id, a.worker_id FROM audit a WHERE a.action != '${HISTORY_PRUNED_ACTION}'
       AND a.id < (SELECT id FROM audit WHERE action != '${HISTORY_PRUNED_ACTION}' ORDER BY id DESC LIMIT 1 OFFSET ${AUDIT_ROWS_KEPT - 1})
       AND a.id NOT IN (SELECT MAX(id) FROM audit WHERE action = '${PANE_HANDOFF_ACTION}' AND worker_id IS NOT NULL GROUP BY worker_id)
       AND a.id NOT IN (SELECT MAX(s.id) FROM audit s
         JOIN (SELECT worker_id, MAX(generation) AS generation FROM generations GROUP BY worker_id) lg ON lg.worker_id = s.worker_id
         WHERE s.action = 'membership_stop' AND json_extract(s.detail, '$.generation') = lg.generation
-        GROUP BY s.worker_id))
-    OR (a.action = '${HISTORY_PRUNED_ACTION}'
-      AND a.id < (SELECT id FROM audit WHERE action = '${HISTORY_PRUNED_ACTION}' ORDER BY id DESC LIMIT 1 OFFSET ${HISTORY_RECORDS_KEPT - 1}))`
+        GROUP BY s.worker_id)`
 };
+
+// The pass's own records beyond the newest few, oldest first.
+const OLD_RECORDS = `SELECT id FROM audit WHERE action = '${HISTORY_PRUNED_ACTION}'
+  AND id < (SELECT id FROM audit WHERE action = '${HISTORY_PRUNED_ACTION}' ORDER BY id DESC LIMIT 1 OFFSET ${HISTORY_RECORDS_KEPT - 1})
+  ORDER BY id LIMIT ?`;
 
 // Enrolments go before the inputs they name, so a batch never breaks that reference.
 const DELETE_ORDER: ServerHistoryTable[] = ["bootstrap_sessions", "inputs", "approvals", "generations", "crashes", "audit"];
 const KEY: Record<ServerHistoryTable, string> = {
   generations: "rowid", inputs: "rowid", approvals: "rowid", bootstrap_sessions: "rowid", crashes: "rowid", audit: "id"
 };
+
+/** An empty result. Its per-worker map has no prototype, so any worker name is an ordinary key. */
+export function emptyServerHistoryResult(dryRun: boolean): ServerHistoryPruneResult {
+  return { dry_run: dryRun, deleted: 0, counts: emptyServerHistoryCounts(),
+    workers: Object.create(null) as Record<string, ServerHistoryCounts>, more: false };
+}
 
 export function emptyServerHistoryCounts(): ServerHistoryCounts {
   return { generations: 0, inputs: 0, approvals: 0, bootstrap_sessions: 0, crashes: 0, audit: 0 };
@@ -108,7 +124,7 @@ export function addHistoryCount(result: ServerHistoryPruneResult, table: ServerH
 
 /** Every row repeated passes would delete now, per table and worker. Reads only. */
 export function censusServerHistory(db: SqliteDatabase): ServerHistoryPruneResult {
-  const result: ServerHistoryPruneResult = { dry_run: true, deleted: 0, counts: emptyServerHistoryCounts(), workers: {}, more: false };
+  const result = emptyServerHistoryResult(true);
   for (const table of DELETE_ORDER) {
     for (const row of db.prepare<[], { worker_id: string | null; count: number }>(
       `WITH ${KEPT} SELECT worker_id, COUNT(*) AS count FROM (${RULES[table]}) GROUP BY worker_id`).all()) {
@@ -124,7 +140,7 @@ export function censusServerHistory(db: SqliteDatabase): ServerHistoryPruneResul
  * `history_pruned` audit row with its counts.
  */
 export function pruneServerHistoryBatch(db: SqliteDatabase, at: string, limit = HISTORY_PRUNE_BATCH): ServerHistoryPruneResult {
-  const result: ServerHistoryPruneResult = { dry_run: false, deleted: 0, counts: emptyServerHistoryCounts(), workers: {}, more: false };
+  const result = emptyServerHistoryResult(false);
   const run = (table: ServerHistoryTable, extra = "") => {
     const rows = db.prepare<[number], { worker_id: string | null }>(`WITH ${KEPT}
       DELETE FROM ${table} WHERE ${KEY[table]} IN (SELECT id FROM (${RULES[table]}) x ${extra} ORDER BY id LIMIT ?)
@@ -139,8 +155,12 @@ export function pruneServerHistoryBatch(db: SqliteDatabase, at: string, limit = 
   if (result.deleted > 0) {
     const marker = db.prepare("INSERT INTO audit (at, actor, action, worker_id, detail) VALUES (?, 'server', ?, NULL, NULL)")
       .run(at, HISTORY_PRUNED_ACTION).lastInsertRowid;
-    // Only this pass's own records can be over their cap now.
-    run("audit");
+    // The record just written may put this pass's own records over their cap.
+    // They are trimmed within what is left of the audit limit, so a batch never
+    // deletes more audit rows than its limit, and are not counted as history:
+    // a dry run cannot foresee records a real run writes.
+    const room = limit - result.counts.audit;
+    if (room > 0) db.prepare(`DELETE FROM audit WHERE id IN (${OLD_RECORDS})`).run(room);
     db.prepare("UPDATE audit SET detail = ? WHERE id = ?").run(JSON.stringify(result.counts), marker);
   }
   return result;

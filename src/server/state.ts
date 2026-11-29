@@ -4,8 +4,7 @@ import { createHash } from "node:crypto";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
-import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN,
-  addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable } from "./history.js";
+import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
 import type { InputMode, InputOutcome, WorkerSpec } from "./adapter.js";
 
 // The server's durable desired and observed state, in its own database
@@ -675,7 +674,7 @@ export class ServerStore {
    */
   pruneHistory(options: { dryRun?: boolean; batch?: number; maxBatches?: number; at?: string } = {}): ServerHistoryPruneResult {
     if (options.dryRun) return censusServerHistory(this.db);
-    const total: ServerHistoryPruneResult = { dry_run: false, deleted: 0, counts: emptyServerHistoryCounts(), workers: {}, more: false };
+    const total = emptyServerHistoryResult(false);
     for (let batch = 0; batch < Math.max(1, options.maxBatches ?? 1); batch++) {
       const result = this.transaction(() => pruneServerHistoryBatch(this.db, options.at ?? new Date().toISOString(),
         options.batch ?? HISTORY_PRUNE_BATCH));
