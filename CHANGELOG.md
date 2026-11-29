@@ -24,6 +24,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- `rooms up` in a Herdr or tmux pane no longer holds the calling pane for 120 seconds when one agent's join cannot be proven (#367). An agent that joined and matches its pane by session and process, but recorded no process start time, is reported once as `joined_unverified` and stops holding the wait; it is not a failure, and the next `rooms up` keeps it instead of treating its pane as a leftover. When the calling pane becomes chat, the launcher waits at most 15 seconds, then opens chat; agents that have not joined yet are reported as still starting and appear in chat when they join. `--json`, non-terminal and agent shells, `--new-tab`, `--new-workspace`, `rooms invite --pane`, `rooms move` and an explicit `--timeout` keep the full wait. The unverified-join message only mentions Windows on Windows.
 - The chat blocker picker shows the selected blocker’s full text, with scrolling for longer bodies. In a short terminal, press Enter to open the reader.
 - `rooms up --headless` run from another folder of a room now reuses or restarts that room's stopped worker for the harness (keeping its recorded folder) instead of adding a second worker record.
 - A blocked `rooms up --print` preview no longer prints `launch` on the chat or agent rows or emits launch steps above failed preflight checks; it states that nothing will launch until the failed checks pass.

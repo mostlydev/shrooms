@@ -406,6 +406,12 @@ function decideAgent(
     }
     const proof = proveMemberInPane(member, herdrAgent, adapter.executable, deps);
     if (proof.confirmed) return { action: "skip", reason: proof.reason };
+    // The launch recorded this exact member joining this pane unverified; it
+    // is still there, so it is ours and not a leftover to inspect.
+    if (proof.unrecordedStart && previous?.state === "joined_unverified" &&
+        previous.member_id === member.agent_id && previous.pane_id === herdrAgent.pane_id) {
+      return { action: "skip", reason: proof.reason };
+    }
     unproven ??= proof.reason;
   }
   if (unproven) return { action: "inspect", reason: unproven };

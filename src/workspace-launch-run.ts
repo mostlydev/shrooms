@@ -31,6 +31,8 @@ import {
 } from "./workspace-launch.js";
 
 export const DEFAULT_JOIN_TIMEOUT_MS = 120_000;
+// When the calling pane becomes chat, joins after this show up in chat instead.
+export const CHAT_HANDOVER_MS = 15_000;
 const JOIN_POLL_MS = 2_000;
 // Herdr's own --timeout bounds the call; leave headroom before we give up on it.
 const CALL_HEADROOM_MS = 15_000;
@@ -47,6 +49,9 @@ export interface ExecuteLaunchDeps {
   dataDir: string;
   record: LaunchRecord | null;
   joinTimeoutMs?: number;
+  // Set only when chat takes over the calling terminal: stop waiting after
+  // this and report agents that have not joined as still starting.
+  handoverMs?: number;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   onProgress?: (message: string) => void;
@@ -61,6 +66,8 @@ export interface LaunchAgentOutcome {
   detail: string;
   member_id?: string;
   join_timed_out?: true;
+  // Handed over to chat before this agent joined; not a failure.
+  still_starting?: true;
 }
 
 export interface WorkspaceLaunchResult {
@@ -311,7 +318,8 @@ export async function executeWorkspaceLaunch(
   const launched = [...outcomes.values()].filter((outcome) =>
     plan.agents.find((agent) => agent.agent === outcome.agent)?.action === "launch"
   );
-  const complete = launched.every((outcome) => outcome.state === "confirmed") &&
+  const complete = launched.every((outcome) => outcome.state === "confirmed" ||
+    outcome.state === "joined_unverified" || outcome.still_starting) &&
     (chat.state === "ready" || chat.state === "opened" || chat.state === "skipped") &&
     plan.status === "ready" && !focusFailed();
   return finish(complete ? "launched" : "partial");
@@ -376,11 +384,15 @@ async function observeJoins(
   now: () => number
 ): Promise<void> {
   const pending = () => [...outcomes.values()].filter((outcome) => outcome.state === "started");
-  const deadline = now() + (deps.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS);
+  const fullMs = deps.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS;
+  const handover = deps.handoverMs !== undefined && deps.handoverMs < fullMs;
+  const windowMs = handover ? deps.handoverMs! : fullMs;
+  const deadline = now() + windowMs;
   const proofDeps = { runner: deps.runner, readStartTime: deps.readStartTime, inspector: deps.inspector, hostId: deps.hostId };
   const lastReason = new Map<LaunchAgent, string>();
-  const noticed = new Map<LaunchAgent, string>();
-  const seconds = Math.round((deps.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS) / 1000);
+  // Panes Herdr listed without an agent on the latest successful listing.
+  const gone = new Set<LaunchAgent>();
+  const seconds = Math.round(windowMs / 1000);
   let lastProgress = "";
   const report = () => {
     const summary = [
@@ -388,7 +400,7 @@ async function observeJoins(
       ...[...outcomes.values()].map((outcome) => `${outcome.agent} ${outcome.state}`)
     ].join(", ");
     if (summary !== lastProgress) {
-      deps.onProgress?.(`Waiting for joins (up to ${seconds}s): ${summary}.`);
+      deps.onProgress?.(`Waiting for joins (up to ${seconds}s${handover ? ", then chat opens" : ""}): ${summary}.`);
       lastProgress = summary;
     }
   };
@@ -397,8 +409,10 @@ async function observeJoins(
   while (pending().length > 0 || chat.state === "submitted") {
     if (deps.signal?.aborted) throw new Error("Launch interrupted; inspect the recorded panes before retrying.");
     let herdrAgents: ReturnType<typeof listHerdrAgents> = [];
+    let listed = false;
     try {
       herdrAgents = listHerdrAgents(deps.runner);
+      listed = true;
     } catch {
       // A transient listing failure only delays proof until the next poll.
     }
@@ -419,12 +433,15 @@ async function observeJoins(
       const herdrAgent = herdrAgents.find((candidate) => candidate.pane_id === outcome.pane_id);
       if (!herdrAgent && !v2) {
         lastReason.set(outcome.agent, `Herdr no longer reports an agent in pane ${outcome.pane_id}.`);
+        if (listed) gone.add(outcome.agent);
         continue;
       }
+      gone.delete(outcome.agent);
       const executable = launchAdapter(outcome.agent).executable;
       // Several rows can share one harness session, so every candidate is
       // tried; a matching row without a start time never ends the search.
-      let unrecorded: string | undefined;
+      let unrecorded: { member: RoomMember; reason: string } | undefined;
+      let confirmed = false;
       for (const member of members.filter((candidate) => isLiveMember(candidate, outcome.agent))) {
         const proof = v2 && outcome.pane_id
           ? proveOpencodeV2MemberInPane(member, outcome.pane_id, v2.session_id, proofDeps)
@@ -432,20 +449,18 @@ async function observeJoins(
         if (proof.confirmed) {
           outcome.member_id = member.agent_id;
           track(outcome.agent, "confirmed", proof.reason);
-          unrecorded = undefined;
+          confirmed = true;
           break;
         }
-        if (proof.unrecordedStart) unrecorded ??= proof.reason;
+        if (proof.unrecordedStart) unrecorded ??= { member, reason: proof.reason };
         else lastReason.set(outcome.agent, proof.reason);
       }
-      // Only when nothing proved the pane: explain the closest match once,
-      // and keep it as the reason so an unrelated member cannot replace it.
-      if (unrecorded) {
-        lastReason.set(outcome.agent, unrecorded);
-        if (noticed.get(outcome.agent) !== unrecorded) {
-          noticed.set(outcome.agent, unrecorded);
-          deps.onProgress?.(`${outcome.agent}: ${unrecorded} Still waiting up to ${seconds}s in case it records one.`);
-        }
+      // Only when nothing proved the pane: a member that matches by session
+      // and pid but recorded no start time has joined. It cannot be verified
+      // later either, so it stops holding the wait.
+      if (!confirmed && unrecorded) {
+        outcome.member_id = unrecorded.member.agent_id;
+        track(outcome.agent, "joined_unverified", unrecorded.reason);
       }
     }
     report();
@@ -455,8 +470,14 @@ async function observeJoins(
 
   if (chat.state === "submitted") chat.detail = `Chat command submitted in pane ${chat.pane_id}, but no verified live console within ${seconds}s.`;
   for (const outcome of pending()) {
-    outcome.join_timed_out = true;
     const why = lastReason.get(outcome.agent) ?? "no matching member joined";
+    if (handover && !gone.has(outcome.agent)) {
+      outcome.still_starting = true;
+      outcome.detail = `Started in pane ${outcome.pane_id}; not joined yet. It will appear in chat when it joins.`;
+      deps.onProgress?.(`${outcome.agent}: started in pane ${outcome.pane_id}; not joined yet. It will appear in chat when it joins.`);
+      continue;
+    }
+    outcome.join_timed_out = true;
     outcome.detail = `Started in pane ${outcome.pane_id} but no verified join within ${seconds}s: ${why}`;
   }
 }
@@ -486,7 +507,9 @@ function nextSteps(
         steps.push(`${outcome.agent}${where} may have started; inspect it before rerunning (tt up will not resend).`);
         break;
       case "started":
-        steps.push(`${outcome.agent}${where} is running but has not proven its join; check the pane for a startup dialog and answer it yourself. Do not resend the bootstrap prompt.`);
+        steps.push(outcome.still_starting
+          ? `${outcome.agent}${where} is still starting. If it does not appear in chat, check the pane for a startup dialog and answer it yourself. Do not resend the bootstrap prompt.`
+          : `${outcome.agent}${where} is running but has not proven its join; check the pane for a startup dialog and answer it yourself. Do not resend the bootstrap prompt.`);
         break;
       case "failed":
         steps.push(`${outcome.agent} failed: ${outcome.detail}`);

@@ -7,15 +7,23 @@ import { parseCommand } from "../src/cli/parser.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import { acquireLaunchLock, readLaunchRecord, launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
 import { deriveHarnessCliIdentity } from "../src/identity.js";
+import { proveMemberInPane } from "../src/launch-identity.js";
 import type { HerdrRunner } from "../src/herdr.js";
 import type { ProcessInspector } from "../src/process-utils.js";
 import type { RoomMember } from "../src/types.js";
 import {
   planWorkspaceLaunch,
+  type PlanWorkspaceLaunchInput,
   type LaunchAgent,
   type LaunchTopology
 } from "../src/workspace-launch.js";
-import { executeWorkspaceLaunch } from "../src/workspace-launch-run.js";
+import {
+  CHAT_HANDOVER_MS,
+  DEFAULT_JOIN_TIMEOUT_MS,
+  executeWorkspaceLaunch,
+  type ExecuteLaunchDeps,
+  type WorkspaceLaunchResult
+} from "../src/workspace-launch-run.js";
 import { FakeHerdr } from "./fixtures/fake-herdr.js";
 
 const tempRoots: string[] = [];
@@ -46,7 +54,7 @@ function setup() {
   let clock = 0;
   let readMembers: () => RoomMember[] | null = () => herdr.members();
 
-  const plan = (agents: LaunchAgent[], topology: LaunchTopology = "here") =>
+  const plan = (agents: LaunchAgent[], topology: LaunchTopology = "here", overrides: Partial<PlanWorkspaceLaunchInput> = {}) =>
     planWorkspaceLaunch({
       agents,
       context_path: repo,
@@ -57,9 +65,11 @@ function setup() {
       readStartTime,
       record: readLaunchRecord(dataDir, repo),
       env: { PATH: bin },
-      homeDir: home
+      homeDir: home,
+      ...overrides
     });
-  const run = (agents: LaunchAgent[], topology: LaunchTopology = "here", onProgress?: (message: string) => void) =>
+  const run = (agents: LaunchAgent[], topology: LaunchTopology = "here", onProgress?: (message: string) => void,
+    extra: Partial<ExecuteLaunchDeps> = {}) =>
     executeWorkspaceLaunch(plan(agents, topology), {
       runner: herdr.runner,
       readStartTime,
@@ -69,13 +79,14 @@ function setup() {
       joinTimeoutMs: 10_000,
       sleep: async (ms) => { clock += ms; },
       now: () => clock,
-      onProgress
+      onProgress,
+      ...extra
     });
   const mutations = () => herdr.calls.filter((call) =>
     ["split", "create", "run", "start", "prompt"].includes(call[1])
   );
   return {
-    herdr, repo, home, bin, dataDir, run, plan, mutations,
+    herdr, repo, home, bin, dataDir, run, plan, mutations, clock: () => clock,
     setMembers: (reader: () => RoomMember[] | null) => { readMembers = reader; }
   };
 }
@@ -143,24 +154,39 @@ describe("tt up execution", () => {
     expect(plan.checks.find((check: { name: string }) => check.name === "other launchers")?.detail).toContain("grok, opencode, antigravity");
   });
 
-  test("a matching member with no recorded start is explained once, stays unconfirmed, and a later start still confirms", async () => {
-    const { run, herdr, setMembers } = setup();
+  test("a matching member with no recorded start joins unverified at once, is reported once and is not a failure", async () => {
+    const { run, herdr, setMembers, clock, dataDir, repo } = setup();
     const withoutStart = () => herdr.members().map((member) =>
       member.harness_name ? { ...member, harness_process_started_at: null } : member);
-    // A second, unrelated Claude member alternates its own reason each poll.
+    // A second, unrelated Claude member comes first in the scan.
     const stranger = () => ({ ...herdr.members().find((member) => member.harness_name)!,
       agent_id: "claude:other", harness_session_id: "harness:someone-else" });
-    let polls = 0;
-    setMembers(() => (++polls < 6 ? (polls % 2 ? [...withoutStart(), stranger()] : [stranger(), ...withoutStart()]) : herdr.members()));
+    setMembers(() => [stranger(), ...withoutStart()]);
     const messages: string[] = [];
     const result = await run(["claude"], "here", (message) => messages.push(message));
     const notices = messages.filter((message) => message.includes("recorded no process start time"));
     expect(notices).toHaveLength(1);
-    expect(notices[0]).toMatch(/^claude: claude:\d+ matches the session and claude pid \d+ in pane w1:p2, but recorded no process start time/);
-    expect(notices[0]).toContain("One possible cause is a Windows account that cannot inspect processes");
-    expect(notices[0]).toContain("Still waiting up to 10s");
+    expect(notices[0]).toMatch(/^claude: joined_unverified \(w1:p2\) — claude:\d+ joined and matches the session and claude pid \d+ in pane w1:p2, but its join recorded no process start time, so it is not verified\.$/);
+    expect(messages.some((message) => message.includes("Still waiting"))).toBe(false);
+    expect(clock()).toBe(0);
     expect(result.status).toBe("launched");
-    expect(result.agents[0]).toMatchObject({ agent: "claude", state: "confirmed" });
+    expect(result.agents[0]).toMatchObject({ agent: "claude", state: "joined_unverified", member_id: expect.stringMatching(/^claude:\d+$/) });
+    expect(result.agents[0].join_timed_out).toBeUndefined();
+    expect(result.next_steps).toEqual([]);
+    expect(readLaunchRecord(dataDir, repo)?.agents.claude).toMatchObject({ state: "joined_unverified", pane_id: "w1:p2", member_id: result.agents[0].member_id });
+  });
+
+  test("the Windows hint appears only on win32", () => {
+    const herdr = new FakeHerdr();
+    const agent = herdr.addAgent("w1:p2", "codex", { session: "s1" });
+    const member = { agent_id: "codex:1", harness_name: "codex", status: "active", harness_session_id: "harness:s1",
+      harness_pid: agent.pid, harness_process_started_at: null } as unknown as RoomMember;
+    const herdrAgent = { pane_id: "w1:p2", session_id: "s1" } as Parameters<typeof proveMemberInPane>[1];
+    const prove = (platform: NodeJS.Platform) => proveMemberInPane(member, herdrAgent, "codex",
+      { runner: herdr.runner, readStartTime: () => null, platform });
+    expect(prove("win32")).toMatchObject({ confirmed: false, unrecordedStart: true, reason: expect.stringContaining("Windows account") });
+    expect(prove("darwin").reason).not.toContain("Windows");
+    expect(prove("linux").reason).toContain("recorded no process start time");
   });
 
   test("a row sharing the session without a start never hides a later row that proves the pane", async () => {
@@ -174,17 +200,30 @@ describe("tt up execution", () => {
     expect(messages.some((message) => message.includes("recorded no process start time"))).toBe(false);
   });
 
-  test("a member that never records a start stays unconfirmed with that reason after the full wait", async () => {
-    const { run, herdr, setMembers } = setup();
-    const stranger = () => ({ ...herdr.members().find((member) => member.harness_name)!,
-      agent_id: "claude:other", harness_session_id: "harness:someone-else" });
-    setMembers(() => [...herdr.members().map((member) =>
-      member.harness_name ? { ...member, harness_process_started_at: null } : member), stranger()]);
-    const result = await run(["claude"]);
+  test("a joined-unverified agent never holds the wait for others, and the next tt up keeps it", async () => {
+    const { run, plan, herdr, setMembers, clock } = setup();
+    herdr.startBehavior.codex = "never_joins";
+    setMembers(() => herdr.members().map((member) =>
+      member.harness_name === "antigravity" ? { ...member, harness_process_started_at: null } : member));
+    const result = await run(["antigravity", "codex"], "here");
+    expect(result.agents.map(({ agent, state }) => [agent, state])).toEqual([["antigravity", "joined_unverified"], ["codex", "started"]]);
+    // Without a handover the full window still applies to the agent that never joined.
+    expect(clock()).toBe(10_000);
+    expect(result.agents[1]).toMatchObject({ join_timed_out: true });
     expect(result.status).toBe("partial");
-    expect(result.agents[0].state).toBe("started");
-    // A stranger later in the scan does not replace the closer explanation.
-    expect(result.agents[0].detail).toMatch(/no verified join within 10s: .*recorded no process start time/);
+    // The next launch keeps the joined agent whether it plans with stale
+    // recovery (tt up) or with exact proof (invite, move), and never calls its
+    // pane a leftover while its member is live.
+    const live = herdr.members().map((member) =>
+      member.harness_name === "antigravity" ? { ...member, harness_process_started_at: null } : member);
+    for (const recover of [true, false]) {
+      const next = plan(["antigravity"], "here", { room: { room_id: "room-1", members: live }, recover_stale_launches: recover });
+      expect(next.agents[0]).toMatchObject({ action: "skip" });
+      expect(next.checks.some((check) => check.name === "leftover pane")).toBe(false);
+    }
+    // Without the launch record's joined_unverified entry, exact proof still asks for inspection.
+    const unrecorded = plan(["antigravity"], "here", { room: { room_id: "room-1", members: live }, record: null });
+    expect(unrecorded.agents[0]).toMatchObject({ action: "inspect", reason: expect.stringContaining("recorded no process start time") });
   });
 
   test.each(["opencode", "antigravity"] as const)("confirms a %s join in its pane", async (agent) => {
@@ -811,6 +850,138 @@ describe("tt up execution", () => {
       release();
     }
     acquireLaunchLock(dataDir, repo, { timeoutMs: 0 })();
+  });
+});
+
+describe("chat handover", () => {
+  // Runs tt up the way a person at a terminal would, with an injected clock.
+  async function up(args: string[], options: { tty?: boolean; markers?: NodeJS.ProcessEnv; never?: LaunchAgent[];
+    unverified?: LaunchAgent[]; members?: (herdr: FakeHerdr, clock: number) => RoomMember[]; onResult?: boolean } = {}) {
+    const { herdr, repo, home, bin, dataDir } = setup();
+    for (const agent of options.never ?? []) herdr.startBehavior[agent] = "never_joins";
+    let clock = 0;
+    const members = () => (options.members?.(herdr, clock) ?? herdr.members()).map((member) =>
+      member.harness_name && (options.unverified ?? []).includes(member.harness_name as LaunchAgent)
+        ? { ...member, harness_process_started_at: null } : member);
+    const runtime = { commands: {
+      listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1" }] }),
+      getRoomState: () => ({ members: members() })
+    } } as unknown as Runtime;
+    let chatStartedAt: number | null = null;
+    let result: WorkspaceLaunchResult | undefined;
+    const output: string[] = [];
+    const progress: string[] = [];
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output.push(String(chunk)); return true; });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => { progress.push(String(chunk)); return true; });
+    try {
+      await handleUpCommand(runtime, parseCommand(["up", "--path", repo, ...args]), {
+        // No harness marker unless a case adds one, whoever runs the suite.
+        env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_WORKSPACE_ID: "w1", ...options.markers },
+        homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
+        stdinIsTTY: options.tty ?? true, stdoutIsTTY: options.tty ?? true,
+        sleep: async (ms) => { clock += ms; }, now: () => clock,
+        startLocalChat: async () => { chatStartedAt = clock; },
+        ...(options.onResult ? { onResult: (value: WorkspaceLaunchResult) => { result = value; } } : {})
+      });
+    } finally { stdout.mockRestore(); stderr.mockRestore(); }
+    const exitCode = process.exitCode;
+    process.exitCode = undefined;
+    return { clock, chatStartedAt, exitCode, output: output.join(""), progress: progress.join(""), result,
+      json: () => JSON.parse(output.join("")) as WorkspaceLaunchResult, dataDir, repo };
+  }
+
+  test("an agent that has not joined is reported as still starting and chat opens after the short window", async () => {
+    const run = await up(["--agents", "claude,codex", "--text"], { never: ["codex"] });
+    expect(run.clock).toBe(CHAT_HANDOVER_MS);
+    expect(run.chatStartedAt).toBe(CHAT_HANDOVER_MS);
+    expect(run.exitCode).toBeUndefined();
+    expect(run.progress).toContain("[tt up] Waiting for joins (up to 15s, then chat opens): chat ready, claude started, codex started.");
+    expect(run.progress).toContain("[tt up] codex: started in pane w1:p3; not joined yet. It will appear in chat when it joins.");
+    expect(run.progress).not.toMatch(/no verified join/);
+    expect(run.output).toContain("— launched");
+    expect(run.output).toContain("codex: started (w1:p3) — Started in pane w1:p3; not joined yet. It will appear in chat when it joins.");
+    expect(run.output).toContain("codex in pane w1:p3 is still starting.");
+    // The record keeps the agent as started, so a later run can still find its pane.
+    expect(readLaunchRecord(run.dataDir, run.repo)?.agents.codex).toMatchObject({ state: "started", pane_id: "w1:p3" });
+  });
+
+  test("the reported case: agy joined unverified, others confirmed, chat opens at once", async () => {
+    const run = await up(["--agents", "antigravity,claude,codex", "--text"], { unverified: ["antigravity"] });
+    expect(run.clock).toBe(0);
+    expect(run.chatStartedAt).toBe(0);
+    expect(run.exitCode).toBeUndefined();
+    expect(run.progress.match(/recorded no process start time/g)).toHaveLength(1);
+    expect(run.progress).not.toContain("Windows");
+    expect(run.output).toMatch(/antigravity: joined_unverified \(w1:p2\) as antigravity:\d+ — /);
+  });
+
+  test("the handover ends as soon as every agent is confirmed or joined", async () => {
+    const run = await up(["--agents", "claude,codex", "--text"], {
+      unverified: ["codex"], members: (herdr, clock) => (clock < 4_000 ? [] : herdr.members())
+    });
+    expect(run.clock).toBe(4_000);
+    expect(run.chatStartedAt).toBe(4_000);
+    expect(run.exitCode).toBeUndefined();
+  });
+
+  test("an explicit --timeout is honoured even when chat takes over", async () => {
+    const run = await up(["--agents", "codex", "--timeout", "40s", "--text"], { never: ["codex"] });
+    expect(run.clock).toBe(40_000);
+    expect(run.chatStartedAt).toBe(40_000);
+    expect(run.output).toContain("no verified join within 40s");
+    expect(run.exitCode).toBe(1);
+  });
+
+  test("a pane Herdr no longer reports stays a failure at handover", async () => {
+    const run = await up(["--agents", "codex", "--text"], { never: ["codex"], members: (herdr) => {
+      for (const pane of herdr.panes.values()) if (pane.agent?.kind === "codex") pane.agent = null;
+      return herdr.members();
+    } });
+    expect(run.clock).toBe(CHAT_HANDOVER_MS);
+    expect(run.output).toContain("Herdr no longer reports an agent in pane w1:p2");
+    expect(run.output).not.toContain("still starting");
+    expect(run.exitCode).toBe(1);
+    // Chat still opens; the failure is reported, not hidden.
+    expect(run.chatStartedAt).toBe(CHAT_HANDOVER_MS);
+  });
+
+  test("a failed start stays a failure", async () => {
+    const { herdr, repo, home, bin, dataDir } = setup();
+    herdr.startBehavior.codex = "not_ready";
+    const runtime = { commands: {
+      listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1" }] }),
+      getRoomState: () => ({ members: herdr.members() })
+    } } as unknown as Runtime;
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await handleUpCommand(runtime, parseCommand(["up", "--path", repo, "--agents", "claude,codex", "--text"]), {
+        env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+        homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
+        stdinIsTTY: true, stdoutIsTTY: true, sleep: async () => {}, now: () => 0, startLocalChat: async () => {}
+      });
+    } finally { stdout.mockRestore(); stderr.mockRestore(); }
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
+  });
+
+  test.each([
+    ["--json", ["--json"], true, {}, false],
+    ["a pipe", ["--text"], false, {}, false],
+    ["a harness shell", ["--text"], true, { CLAUDECODE: "1" }, false],
+    ["--new-tab", ["--new-tab", "--text"], true, {}, false],
+    ["--new-workspace", ["--new-workspace", "--text"], true, {}, false],
+    ["a room move", ["--new-tab"], false, {}, true]
+  ] as const)("%s keeps the full wait and reports join_timed_out", async (_label, args, tty, markers, onResult) => {
+    const run = await up(["--agents", "claude,codex", ...args], { never: ["codex"], tty, markers, onResult });
+    expect(run.clock).toBe(DEFAULT_JOIN_TIMEOUT_MS);
+    expect(run.chatStartedAt).toBeNull();
+    const codex = (onResult ? run.result! : (args as readonly string[]).includes("--json") ? run.json() : null)?.agents
+      .find((agent) => agent.agent === "codex");
+    if (codex) expect(codex).toMatchObject({ state: "started", join_timed_out: true });
+    else expect(run.output).toContain("no verified join within 120s");
+    expect(run.output).not.toContain("still starting");
+    if (!onResult) expect(run.exitCode).toBe(1);
   });
 });
 
