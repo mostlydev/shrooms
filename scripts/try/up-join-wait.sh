@@ -60,9 +60,33 @@ cat > "$fixture/herdr.mjs" <<'HERDR'
 import fs from "node:fs";
 import { spawn } from "node:child_process";
 const [statePath, ...args] = process.argv.slice(2);
-const state = fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8"))
+// rooms up starts the agents at the same moment, so several copies of this
+// script run at once. Writes replace the file in one rename, and a change is
+// read, applied and written under a lock, so no copy sees or leaves a torn file.
+const load = () => fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8"))
   : { next: 2, panes: { "w1:p1": { env: {} } } };
-const save = () => fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
+let state = load();
+const save = () => {
+  const temp = `${statePath}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2));
+  fs.renameSync(temp, statePath);
+};
+const wait = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const change = (apply) => {
+  const lock = `${statePath}.lock`;
+  for (let attempt = 0; ; attempt++) {
+    try { fs.mkdirSync(lock); break; } catch (error) {
+      if (error.code !== "EEXIST" || attempt > 400) throw error;
+      wait(10);
+    }
+  }
+  try {
+    state = load();
+    const result = apply();
+    save();
+    return result;
+  } finally { fs.rmdirSync(lock); }
+};
 const ok = (result) => { process.stdout.write(JSON.stringify({ result })); process.exit(0); };
 const option = (name) => args[args.indexOf(name) + 1];
 const [group, command] = args;
@@ -85,11 +109,13 @@ if (group === "pane" && command === "process-info") {
   ok({ process_info: { foreground_processes: agent ? [{ pid: agent.pid, argv0: agent.kind }] : [] } });
 }
 if (group === "pane" && command === "split") {
-  const id = `w1:p${state.next++}`;
   const env = {};
   args.forEach((arg, index) => { if (arg === "--env") { const [key, ...value] = args[index + 1].split("="); env[key] = value.join("="); } });
-  state.panes[id] = { env, cwd: option("--cwd") };
-  save();
+  const id = change(() => {
+    const next = `w1:p${state.next++}`;
+    state.panes[next] = { env, cwd: option("--cwd") };
+    return next;
+  });
   ok({ pane: { pane_id: id } });
 }
 if (group === "agent" && command === "start") {
@@ -99,8 +125,7 @@ if (group === "agent" && command === "start") {
   const child = spawn("/bin/sh", [process.env.FIXTURE + "/agent.sh", kind, session], {
     cwd: pane.cwd, env: { ...process.env, ...pane.env }, detached: true, stdio: "ignore" });
   child.unref();
-  pane.agent = { kind, name: args[2], session, pid: child.pid };
-  save();
+  change(() => { state.panes[option("--pane")].agent = { kind, name: args[2], session, pid: child.pid }; });
   ok({ agent: { pane_id: option("--pane") } });
 }
 process.stderr.write(JSON.stringify({ error: { code: "method_not_found", message: `fixture herdr: ${args.join(" ")}` } }));
