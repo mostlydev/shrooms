@@ -36,7 +36,25 @@ export function renderBlockersMenu(panel: { rows: RoomBlocker[]; selected: numbe
     const label = `${selected ? "›" : " "} ${row.blocker_id}  ${body}`;
     return selected ? paintStyle(context.color, `1;${themeStyle("selection", context.color_mode, true)};${themeStyle("selectionText", context.color_mode)}`, label) : label;
   });
-  return ["Blockers · Enter resolve · Esc close", ...rows];
+  return ["Blockers · Enter read · Esc close", ...rows];
+}
+
+export function blockerPage(blocker: RoomBlocker, offset: number, height: number, width: number) {
+  const body = sanitizeChatText(blocker.body).split("\n").flatMap(line => wrapStyledLine(line, width));
+  const pageSize = Math.max(1, height - 2);
+  const start = Math.max(0, Math.min(offset, body.length - pageSize));
+  const end = Math.min(body.length, start + pageSize);
+  return { start, end, pageSize, total: body.length, lines: body.slice(start, end) };
+}
+
+export function renderBlockerDetail(blocker: RoomBlocker, offset: number, height: number, width: number,
+  context: ChatFormatContext): string[] {
+  const page = blockerPage(blocker, offset, height, width);
+  const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
+  const id = paintStyle(context.color, themeStyle("mention", context.color_mode), blocker.blocker_id);
+  const author = paintStyle(context.color, agentStyle(blocker.author_agent_id, context.color_mode),
+    sanitizeChatText(blocker.author_agent_id));
+  return [`${id}${range} · ${author}`, ...page.lines, dim(context, "↑↓ scroll · r resolve · Esc back")];
 }
 
 export interface ChatCommandInfo {
@@ -48,7 +66,7 @@ export interface ChatCommandInfo {
 export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "quit", usage: "/quit", description: "leave the chat" },
   { name: "members", usage: "/members", description: "choose a member to message, remove, or stop (right-click status with --fullscreen --mouse)" },
-  { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "manage room blockers" },
+  { name: "blockers", usage: "/blockers [show ID | add <question> | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },

@@ -58,6 +58,8 @@ import {
   chatWheelRegion,
   chatMemberAt,
   CHAT_COMMANDS,
+  blockerPage,
+  renderBlockerDetail,
   renderBlockersMenu,
   type ChatFrame
 } from "./chat-view.js";
@@ -675,7 +677,7 @@ export async function runChatSession(
       redraw();
     } catch (error) { print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`); }
   };
-  let blockersPanel: { rows: ReturnType<typeof runtime.commands.listBlockers>; selected: number } | null = null;
+  let blockersPanel: { rows: ReturnType<typeof runtime.commands.listBlockers>; selected: number; offset: number | null } | null = null;
   const openBlockers = (args: string) => {
     const add = /^add\s+([\s\S]+)$/.exec(args);
     const withdraw = /^withdraw\s+(B[1-9]\d*)\s+([\s\S]+)$/i.exec(args);
@@ -715,16 +717,30 @@ export async function runChatSession(
       return;
     }
     if (roomTree || memberMenu || rolesPanel) { print("Close the current menu first."); return; }
-    blockersPanel = { rows, selected: 0 };
+    blockersPanel = { rows, selected: 0, offset: null };
     editor.setModal(key => {
       if (!blockersPanel) return;
       const panel = blockersPanel;
-      if (key === "up") panel.selected = Math.max(0, panel.selected - 1);
-      if (key === "down") panel.selected = Math.min(panel.rows.length - 1, panel.selected + 1);
-      if (key === "escape" || key === "enter") {
+      const blocker = panel.rows[panel.selected];
+      if (panel.offset === null) {
+        if (key === "up") panel.selected = Math.max(0, panel.selected - 1);
+        if (key === "down") panel.selected = Math.min(panel.rows.length - 1, panel.selected + 1);
+        if (key === "enter") panel.offset = 0;
+        if (key === "escape") {
+          blockersPanel = null;
+          editor?.setModal(null);
+        }
+      } else if (key === "escape") {
+        panel.offset = null;
+      } else if (key === "reset") { // r opens the resolution draft from the reader.
         blockersPanel = null;
         editor?.setModal(null);
-        if (key === "enter") editor?.setDraft(`/resolve ${panel.rows[panel.selected].blocker_id} `);
+        editor?.setDraft(`/resolve ${blocker.blocker_id} `);
+      } else if (key === "up" || key === "down" || key === "page_up" || key === "page_down") {
+        const page = blockerPage(blocker, panel.offset, panelHeight(), Math.max(1, dimensions().columns - 1));
+        const step = key === "up" || key === "down" ? 1 : page.pageSize;
+        panel.offset = Math.max(0, Math.min(page.total - page.pageSize,
+          page.start + (key === "up" || key === "page_up" ? -step : step)));
       }
       redraw();
     });
@@ -740,7 +756,10 @@ export async function runChatSession(
   const panelHeight = () => Math.max(3, dimensions().rows - 7 - renderAttention(attention, dimensions().columns - 1, dimensions().rows, formatContext()).lines.length);
   const rolesPanelLines = () => roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
-    : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), formatContext())
+    : blockersPanel ? (blockersPanel.offset === null
+      ? renderBlockersMenu(blockersPanel, panelHeight(), formatContext())
+      : renderBlockerDetail(blockersPanel.rows[blockersPanel.selected], blockersPanel.offset, panelHeight(),
+        Math.max(1, dimensions().columns - 1), formatContext()))
     : undefined;
   const closeRolesPanel = () => {
     rolesPanel = null;

@@ -2319,7 +2319,10 @@ test.each([40, 80])("chat opens a blocker and sends the selected answer at %s co
   const { root, service } = setupService();
   const agent_id = "codex:worker";
   const { room_id } = service.joinPath({ agent_id, context_path: root });
-  const blocker = service.addBlocker({ room_id, agent_id, body: "The build passed. Ship it?" });
+  const body = ["The build passed. The signed result still needs an operator response.",
+    ...Array.from({ length: 29 }, (_, index) => `Evidence paragraph ${index + 1}.`),
+    "Decision: Ship it?"].join("\n");
+  const blocker = service.addBlocker({ room_id, agent_id, body });
   const input = new PassThrough();
   const output = Object.assign(new PassThrough(), { columns, rows: 24 });
   let bytes = "";
@@ -2334,6 +2337,19 @@ test.each([40, 80])("chat opens a blocker and sends the selected answer at %s co
     input.write("/blockers\r");
     await until(() => bytes.includes(`› ${blocker.blocker_id}  The build passed.`));
     input.write("\r");
+    await until(() => bytes.includes("↑↓ scroll · r resolve · Esc back"));
+    expect(bytes).not.toContain(`/resolve ${blocker.blocker_id}`);
+    expect(bytes).not.toContain("Decision: Ship it?");
+    input.write("\u001b[6~");
+    await until(() => bytes.includes("Evidence paragraph 18."));
+    input.write("\u001b[6~");
+    await until(() => bytes.includes("Decision: Ship it?"));
+    expect(service.listBlockers({ room_id })).toHaveLength(1);
+    const readerEnd = bytes.length;
+    input.write("\u001b");
+    await until(() => bytes.slice(readerEnd).includes("Blockers · Enter read"));
+    input.write("\r");
+    input.write("r");
     await until(() => bytes.includes(`/resolve ${blocker.blocker_id}`));
     input.write("Ship the reviewed build.\r");
     await until(() => service.listBlockers({ room_id }).length === 0);
