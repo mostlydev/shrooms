@@ -1995,6 +1995,27 @@ export async function runChatSession(
         openSet(args);
         return;
       }
+      case "goals": {
+        const arg = args.trim();
+        if (arg && arg !== "all" && arg !== "--all") {
+          print("Usage: /goals [all]");
+          return;
+        }
+        const all = arg === "all" || arg === "--all";
+        const goals = runtime.commands.listGoals({ room_id: roomId, all });
+        if (!goals.length) {
+          print(all ? "No goals in this room." : "No open goals in this room. Use /goals all to include closed goals.");
+          return;
+        }
+        const heading = all ? `Goals (${goals.length}):` : `Open goals (${goals.length}):`;
+        const lines = goals.map((goal) => {
+          const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
+          const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
+          return `  ${goal.goal_id}${link} (${goal.status}) · ${brief}`;
+        });
+        print([heading, ...lines].join("\n"));
+        return;
+      }
       case "resolve": {
         const resolution = /^(B[1-9]\d*)\s+([\s\S]+)$/i.exec(args);
         if (!resolution) { print("Use /resolve ID <answer>."); return; }

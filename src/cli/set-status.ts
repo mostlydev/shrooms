@@ -6,7 +6,7 @@ import { roomResolver, workerBelongsToRoom } from "../seat-census.js";
 import { holdRemedy } from "../server/hold-remedy.js";
 import { snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
 import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
-import { HUMAN_CHAT_SESSION_KIND, type PathRoom, type RoomBlocker, type RoomGoal, type RoomMember } from "../types.js";
+import { HUMAN_CHAT_SESSION_KIND, type PathRoom, type RoomBlocker, type RoomGoal, type RoomMember, type SetGoalRollup, type SetGoalWithRollup } from "../types.js";
 import { workerState } from "./chat-server.js";
 import { roomShortName } from "./room-selector.js";
 
@@ -61,6 +61,7 @@ export interface SetStatusRoom {
 export interface SetStatusView {
   kind: "set_status";
   set: string;
+  set_goals: SetGoalWithRollup[];
   rooms: SetStatusRoom[];
   /** Why workers could not be read, with the command to look at; null when they were read. */
   workers_problem: string | null;
@@ -70,6 +71,7 @@ export interface SetStatusView {
     agents_live: number;
     workers: number | null;
     workers_held: number | null;
+    open_set_goals: number;
     open_goals: number;
     open_blockers: number;
   };
@@ -80,6 +82,7 @@ export interface SetStatusReader {
   listRooms(): PathRoom[];
   roomState(roomId: string): { room: PathRoom; members: RoomMember[] };
   goals(roomId: string): RoomGoal[];
+  setGoals?(setName: string): SetGoalWithRollup[];
   blockers(roomId: string): RoomBlocker[];
   peekRoomPath(cwd: string): { room_path: string };
 }
@@ -89,6 +92,7 @@ export function setStatusReader(commands: TalkingStickCommands): SetStatusReader
     listRooms: () => commands.listRooms({ read_only: true }).rooms,
     roomState: (roomId) => commands.getRoomState({ room_id: roomId, read_only: true }),
     goals: (roomId) => commands.listGoals({ room_id: roomId }),
+    setGoals: (setName) => commands.listSetGoals({ set_name: setName }),
     blockers: (roomId) => commands.listBlockers({ room_id: roomId }),
     peekRoomPath: (cwd) => commands.peekRoomForPath({ context_path: cwd })
   };
@@ -172,10 +176,12 @@ export function readSetStatus(reader: SetStatusReader, set: RoomSet, snapshot: S
       workers: roomWorkers
     };
   });
+  const setGoals = reader.setGoals ? reader.setGoals(set.name) : [];
   const sum = (count: (room: SetStatusRoom) => number) => views.reduce((total, room) => total + count(room), 0);
   return {
     kind: "set_status",
     set: set.name,
+    set_goals: setGoals,
     rooms: views,
     workers_problem: workers === null ? `Headless workers could not be read. ${snapshotProblem(snapshot)}` : null,
     summary: {
@@ -184,6 +190,7 @@ export function readSetStatus(reader: SetStatusReader, set: RoomSet, snapshot: S
       agents_live: sum((room) => room.members.filter((member) => member.live && member.kind === "agent").length),
       workers: workers === null ? null : sum((room) => room.workers!.length),
       workers_held: workers === null ? null : sum((room) => room.workers!.filter((worker) => worker.hold_reason).length),
+      open_set_goals: setGoals.length,
       open_goals: sum((room) => room.goals.length),
       open_blockers: sum((room) => room.blockers.length)
     }
@@ -197,13 +204,28 @@ function oneLine(text: string, max = 72): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
+export function setGoalRollupLabel(rollup: SetGoalRollup, compact = false): string {
+  if (rollup.total === 0) return compact ? "0 linked" : "no room goals yet";
+  const parts = [`${rollup.done}/${rollup.total} done`];
+  if (!compact) {
+    if (rollup.open > 0) parts.push(`${rollup.open} open`);
+    if (rollup.failed > 0) parts.push(`${rollup.failed} failed`);
+    if (rollup.withdrawn > 0) parts.push(`${rollup.withdrawn} withdrawn`);
+  } else if (rollup.failed > 0) {
+    parts.push(`${rollup.failed} failed`);
+  }
+  if (rollup.outside_set > 0) parts.push(`${rollup.outside_set} outside set`);
+  return parts.join(", ");
+}
+
 export function setStatusSummaryLine(view: SetStatusView, compact = false): string {
   const s = view.summary;
+  const setGoalsSuffix = s.open_set_goals > 0 ? ` · ${plural(s.open_set_goals, "set goal")}` : "";
   if (compact) {
-    return `${s.rooms_open}/${s.rooms_total} open · ${s.agents_live} live · ${s.workers_held ?? "?"} held · ${plural(s.open_blockers, "blocker")}`;
+    return `${s.rooms_open}/${s.rooms_total} open · ${s.agents_live} live · ${s.workers_held ?? "?"} held · ${plural(s.open_blockers, "blocker")}${setGoalsSuffix}`;
   }
   const held = s.workers_held === null ? "workers unknown" : `${plural(s.workers_held, "worker")} held`;
-  return `${s.rooms_open}/${s.rooms_total} rooms open · ${plural(s.agents_live, "agent")} live · ${held} · ${plural(s.open_blockers, "open blocker")}`;
+  return `${s.rooms_open}/${s.rooms_total} rooms open · ${plural(s.agents_live, "agent")} live · ${held} · ${plural(s.open_blockers, "open blocker")}${setGoalsSuffix}`;
 }
 
 export function roomStateLabel(room: SetStatusRoom): string {
@@ -240,6 +262,16 @@ export function workerLabel(worker: SetStatusWorker): string {
 export function renderSetStatusText(view: SetStatusView): string {
   const lines = [`Set ${view.set} · ${setStatusSummaryLine(view)}`];
   if (view.workers_problem) lines.push(view.workers_problem);
+  if (view.set_goals.length) {
+    lines.push("", `Set goals: ${view.set_goals.length} open`);
+    for (const goal of view.set_goals) {
+      lines.push(`  ${goal.goal_id} · ${setGoalRollupLabel(goal.rollup)} · ${oneLine(goal.brief)}`);
+      for (const child of goal.rollup.children) {
+        const outside = child.in_set ? "" : ", room no longer in set";
+        lines.push(`    ${child.room_name} ${child.goal_id} (${child.status}${outside}) · ${oneLine(child.brief)}`);
+      }
+    }
+  }
   for (const room of view.rooms) {
     lines.push("", `${room.position + 1}. ${room.name}  ${room.canonical_path}`);
     lines.push(`   room: ${room.room_id ?? "none"} · ${roomStateLabel(room)}`);
@@ -248,7 +280,10 @@ export function renderSetStatusText(view: SetStatusView): string {
       lines.push(`   members: ${room.members.map(memberLabel).join(", ") || "none"}`);
     }
     if (room.goals.length) {
-      lines.push(`   goals: ${room.goals.length} open`, ...room.goals.map((goal) => `     ${goal.goal_id} · ${oneLine(goal.brief)}`));
+      lines.push(
+        `   goals: ${room.goals.length} open`,
+        ...room.goals.map((goal) => `     ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · ${oneLine(goal.brief)}`)
+      );
     }
     if (room.blockers.length) {
       lines.push(`   blockers: ${room.blockers.length} open`,

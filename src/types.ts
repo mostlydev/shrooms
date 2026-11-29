@@ -680,6 +680,7 @@ export type GoalOutcome = "done" | "failed" | "withdrawn";
 export interface RoomGoal {
   goal_id: string;
   room_id: string;
+  set_goal_id: string | null;
   brief: string;
   completion_criterion: string;
   created_by: AgentId;
@@ -691,10 +692,53 @@ export interface RoomGoal {
   closure_event_seq: number | null;
 }
 
+export interface SetGoalChild {
+  room_id: string;
+  room_name: string;
+  canonical_path: string;
+  in_set: boolean;
+  goal_id: string;
+  brief: string;
+  status: "open" | GoalOutcome;
+  evidence: string | null;
+  created_at: string;
+  closed_at: string | null;
+}
+
+export interface SetGoalRollup {
+  total: number;
+  open: number;
+  done: number;
+  failed: number;
+  withdrawn: number;
+  outside_set: number;
+  rooms_in_set: number;
+  rooms_with_goals: number;
+  children: SetGoalChild[];
+}
+
+export interface SetGoal {
+  goal_id: string;
+  set_name: string;
+  brief: string;
+  completion_criterion: string;
+  created_by: AgentId;
+  created_at: string;
+  status: "open" | GoalOutcome;
+  evidence: string | null;
+  closed_by: AgentId | null;
+  closed_at: string | null;
+  set_removed_at: string | null;
+}
+
+export interface SetGoalWithRollup extends SetGoal {
+  rollup: SetGoalRollup;
+}
+
 /** The durable facts published when a goal changes. */
 export type RoomGoalEvent =
-  | { goal_id: string; status: "open"; brief: string; completion_criterion: string }
-  | { goal_id: string; status: GoalOutcome; evidence: string };
+  | { goal_id: string; set_goal_id?: string | null; status: "open"; brief: string; completion_criterion: string }
+  | { goal_id: string; set_goal_id?: string | null; status: GoalOutcome; evidence: string };
 
 export type RoomBlockerEvent =
   | { blocker_id: string; goal_id: string | null; status: "open"; body: string }

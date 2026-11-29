@@ -7,8 +7,21 @@ import type { PathRoom } from "./types.js";
 import type { LaunchAgent } from "./workspace-launch.js";
 
 export const ROOM_SET_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const SET_GOAL_ID_PATTERN = /^SG([1-9]\d*)$/i;
 export const MAX_SET_ROOMS = 16;
 export const LITERAL_GLOB_PATTERN = /[*?[]/;
+
+export function isSetGoalId(value: string): boolean {
+  return SET_GOAL_ID_PATTERN.test(value.trim());
+}
+
+export function parseSetGoalId(value: string): number {
+  const match = SET_GOAL_ID_PATTERN.exec(value.trim());
+  if (!match) {
+    throw new ProtocolError("invalid_input", `Invalid set goal id ${JSON.stringify(value)}. Expected SG<number>, e.g. SG1.`);
+  }
+  return Number(match[1]);
+}
 
 export interface RoomSetMember {
   position: number;

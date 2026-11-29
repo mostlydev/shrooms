@@ -1,6 +1,6 @@
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
-import { roomStateLabel, setStatusSummaryLine, stickLabel, type SetStatusRoom, type SetStatusView } from "./set-status.js";
+import { roomStateLabel, setGoalRollupLabel, setStatusSummaryLine, stickLabel, type SetStatusRoom, type SetStatusView } from "./set-status.js";
 import { agentStyle, paintStyle, themeStyle } from "./theme.js";
 
 // Chat's `/set` panel: a saved-set picker, then one selectable row per room
@@ -88,7 +88,9 @@ function roomLines(room: SetStatusRoom, selected: boolean, width: number, contex
       lines.push(`     members: ${room.members.map((member) =>
         `${agent(member.agent_id)} (${member.kind === "console" ? "console" : sanitizeChatText(member.harness ?? "?")}, ${member.live ? "live" : member.process_liveness === "gone" ? "gone" : "inactive"})`).join(", ")}`);
     }
-    for (const goal of room.goals) lines.push(`     ${goal.goal_id} · ${sanitizeChatText(goal.brief).replace(/\s+/g, " ")}`);
+    for (const goal of room.goals) {
+      lines.push(`     ${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""} · ${sanitizeChatText(goal.brief).replace(/\s+/g, " ")}`);
+    }
     for (const blocker of room.blockers) lines.push(warn(`     ${blocker.blocker_id} · ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
   }
   for (const worker of room.workers ?? []) {
@@ -125,6 +127,12 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
   const view = panel.view;
   const header = accent(`Set ${sanitizeChatText(view.set)} · ${setStatusSummaryLine(view, width < NARROW_COLUMNS)}`);
   const problem = view.workers_problem ? [warn(sanitizeChatText(view.workers_problem))] : [];
+  const maxGoalLines = Math.max(0, height - 3 - problem.length);
+  const goalLines = view.set_goals.slice(0, maxGoalLines).map((goal) => {
+    const rollup = setGoalRollupLabel(goal.rollup, width < NARROW_COLUMNS);
+    const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
+    return `  ${accent(goal.goal_id)} · ${rollup} · ${brief}`;
+  });
   const body: string[] = [];
   let selectedStart = 0;
   let selectedEnd = 0;
@@ -133,7 +141,7 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
     if (index === panel.selected) { selectedStart = body.length; selectedEnd = body.length + lines.length - 1; }
     body.push(...lines);
   });
-  const capacity = Math.max(1, height - 2 - problem.length);
+  const capacity = Math.max(1, height - 2 - problem.length - goalLines.length);
   const start = Math.min(selectedStart, Math.max(0, selectedEnd - capacity + 1));
-  return [header, ...problem, ...body.slice(start, start + capacity), footer].slice(-height);
+  return [header, ...problem, ...goalLines, ...body.slice(start, start + capacity), footer].slice(-height);
 }

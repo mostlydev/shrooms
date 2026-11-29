@@ -220,6 +220,22 @@ export class TalkingStickCommands {
     return this.service.closeGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
+  listSetGoals(input?: Parameters<TalkingStickService["listSetGoals"]>[0]) {
+    return this.service.listSetGoals(input);
+  }
+
+  getSetGoal(input: Parameters<TalkingStickService["getSetGoal"]>[0]) {
+    return this.service.getSetGoal(input);
+  }
+
+  addSetGoal(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["addSetGoal"]>[0], "agent_id">) {
+    return this.service.addSetGoal({ ...input, agent_id: identity.agent_id });
+  }
+
+  closeSetGoal(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["closeSetGoal"]>[0], "agent_id">) {
+    return this.service.closeSetGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
   listBlockers(input: Parameters<TalkingStickService["listBlockers"]>[0]) {
     return this.service.listBlockers(input);
   }

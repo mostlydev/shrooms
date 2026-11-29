@@ -1,5 +1,5 @@
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
-import { RoomSetStore, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
+import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
 import type {
@@ -15,7 +15,10 @@ import type {
   RoomGoalEvent,
   RoomInvite,
   RoomInviteEvent,
-  RoomKeeperSummary
+  RoomKeeperSummary,
+  SetGoalChild,
+  SetGoalRollup,
+  SetGoalWithRollup
 } from "./types.js";
 import { PROFILE_NOTICES } from "./profile-notices.js";
 import { humanAttentionIdentity, humanAttentionWhere, isHumanDirected } from "./human-attention.js";
@@ -3056,7 +3059,9 @@ export class TalkingStickService {
   listGoals(input: { room_id: string; all?: boolean; limit?: number }): RoomGoal[] {
     this.requireRoom(input.room_id);
     return this.db.prepare<[string, number, number], RoomGoal>(`
-      SELECT 'G' || id AS goal_id, room_id, brief, completion_criterion, created_by, created_at,
+      SELECT 'G' || id AS goal_id, room_id,
+        CASE WHEN set_goal_id IS NOT NULL THEN 'SG' || set_goal_id ELSE NULL END AS set_goal_id,
+        brief, completion_criterion, created_by, created_at,
         status, evidence, closed_by, closed_at, closure_event_seq
       FROM room_goals WHERE room_id = ? AND (? OR status = 'open') ORDER BY id LIMIT ?
     `).all(input.room_id, input.all ? 1 : 0, input.limit ?? -1);
@@ -3075,7 +3080,9 @@ export class TalkingStickService {
     this.requireRoom(input.room_id);
     const id = /^G([1-9]\d*)$/i.exec(input.goal_id.trim());
     const goal = id && this.db.prepare<[string, string], RoomGoal>(`
-      SELECT 'G' || id AS goal_id, room_id, brief, completion_criterion, created_by, created_at,
+      SELECT 'G' || id AS goal_id, room_id,
+        CASE WHEN set_goal_id IS NOT NULL THEN 'SG' || set_goal_id ELSE NULL END AS set_goal_id,
+        brief, completion_criterion, created_by, created_at,
         status, evidence, closed_by, closed_at, closure_event_seq
       FROM room_goals WHERE room_id = ? AND id = ?
     `).get(input.room_id, id[1]);
@@ -3084,21 +3091,49 @@ export class TalkingStickService {
   }
 
   // An outside manager can send work to a room without becoming a member.
-  addGoal(input: { room_id: string; agent_id: string; brief: string; completion_criterion: string }): RoomGoal {
+  addGoal(input: { room_id: string; agent_id: string; brief: string; completion_criterion: string; set_goal_id?: string | null }): RoomGoal {
     assertNonEmpty(input.agent_id, "agent_id");
     const brief = goalText(input.brief, "Write a goal brief", 4_096);
     const criterion = goalText(input.completion_criterion, "State the completion criterion", 2_000);
+    const setGoalNumericId = input.set_goal_id ? parseSetGoalId(input.set_goal_id) : null;
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
       if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a goal to a closed room.");
+      if (setGoalNumericId !== null) {
+        const setGoal = this.db.prepare<[number], { id: number; set_name: string; status: string; set_removed_at: string | null }>(
+          "SELECT id, set_name, status, set_removed_at FROM set_goals WHERE id = ?"
+        ).get(setGoalNumericId);
+        if (!setGoal) throw new ProtocolError("goal_not_found", `No set goal SG${setGoalNumericId}.`);
+        if (setGoal.set_removed_at !== null) {
+          throw new ProtocolError("set_not_found", `Saved set "${setGoal.set_name}" for SG${setGoalNumericId} was removed.`);
+        }
+        if (setGoal.status !== "open") {
+          throw new ProtocolError("goal_closed", `SG${setGoalNumericId} is already ${setGoal.status}.`);
+        }
+        const member = this.db.prepare<[string, string, string], { present: number }>(
+          "SELECT 1 AS present FROM room_set_members WHERE set_name = ? AND (room_id = ? OR canonical_path = ?) LIMIT 1"
+        ).get(setGoal.set_name, room.room_id, room.canonical_path);
+        if (!member) {
+          throw new ProtocolError(
+            "invalid_input",
+            `Room ${room.canonical_path} is not in saved set "${setGoal.set_name}" (for SG${setGoalNumericId}).`
+          );
+        }
+      }
       const timestamp = this.now().toISOString();
       const { id } = this.db.prepare<[string], { id: number }>(
         "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM room_goals WHERE room_id = ?").get(room.room_id)!;
-      this.db.prepare(`INSERT INTO room_goals (room_id, id, brief, completion_criterion, created_by, created_at, status)
-        VALUES (?, ?, ?, ?, ?, ?, 'open')`).run(room.room_id, id, brief, criterion, input.agent_id, timestamp);
+      this.db.prepare(`INSERT INTO room_goals (room_id, id, set_goal_id, brief, completion_criterion, created_by, created_at, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'open')`).run(room.room_id, id, setGoalNumericId, brief, criterion, input.agent_id, timestamp);
       this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_added",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        goal: { goal_id: `G${id}`, status: "open", brief, completion_criterion: criterion } });
+        goal: {
+          goal_id: `G${id}`,
+          ...(setGoalNumericId !== null ? { set_goal_id: `SG${setGoalNumericId}` } : {}),
+          status: "open",
+          brief,
+          completion_criterion: criterion
+        } });
       return this.getGoal({ room_id: room.room_id, goal_id: `G${id}` });
     });
   }
@@ -3124,11 +3159,232 @@ export class TalkingStickService {
       const timestamp = this.now().toISOString();
       const eventSeq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_closed",
         from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-        goal: { goal_id: goal.goal_id, status: input.status, evidence }, keeper_alias: keeperAlias });
+        goal: {
+          goal_id: goal.goal_id,
+          ...(goal.set_goal_id ? { set_goal_id: goal.set_goal_id } : {}),
+          status: input.status,
+          evidence
+        }, keeper_alias: keeperAlias });
       this.queueKeeperEvent(room.room_id, eventSeq, input.agent_id);
       this.db.prepare(`UPDATE room_goals SET status = ?, evidence = ?, closed_by = ?, closed_at = ?, closure_event_seq = ?
         WHERE room_id = ? AND id = ?`).run(input.status, evidence, input.agent_id, timestamp, eventSeq, room.room_id, goal.goal_id.slice(1));
       return this.getGoal(input);
+    });
+  }
+
+  private hydrateSetGoal(row: {
+    id: number;
+    set_name: string;
+    brief: string;
+    completion_criterion: string;
+    created_by: string;
+    created_at: string;
+    status: "open" | GoalOutcome;
+    evidence: string | null;
+    closed_by: string | null;
+    closed_at: string | null;
+    set_removed_at: string | null;
+  }): SetGoalWithRollup {
+    const set = row.set_removed_at === null ? this.roomSets.get(row.set_name) : null;
+    const posByRoomId = new Map<string, number>();
+    const posByPath = new Map<string, number>();
+    for (const member of set?.members ?? []) {
+      if (member.room_id) posByRoomId.set(member.room_id, member.position);
+      posByPath.set(member.canonical_path, member.position);
+    }
+    const rawChildren = this.db.prepare<[number], {
+      room_id: string;
+      numeric_id: number;
+      brief: string;
+      status: "open" | GoalOutcome;
+      evidence: string | null;
+      created_at: string;
+      closed_at: string | null;
+      canonical_path: string;
+    }>(`
+      SELECT rg.room_id, rg.id AS numeric_id, rg.brief, rg.status, rg.evidence, rg.created_at, rg.closed_at,
+        pr.canonical_path
+      FROM room_goals rg
+      JOIN path_rooms pr ON pr.room_id = rg.room_id
+      WHERE rg.set_goal_id = ?
+      ORDER BY pr.canonical_path ASC, rg.id ASC
+    `).all(row.id);
+
+    const indexed = rawChildren.map((child) => {
+      const position = posByRoomId.get(child.room_id) ?? posByPath.get(child.canonical_path);
+      const inSet = position !== undefined;
+      return {
+        position: position ?? Number.MAX_SAFE_INTEGER,
+        numericId: child.numeric_id,
+        child: {
+          room_id: child.room_id,
+          room_name: path.basename(child.canonical_path) || child.canonical_path,
+          canonical_path: child.canonical_path,
+          in_set: inSet,
+          goal_id: `G${child.numeric_id}`,
+          brief: child.brief,
+          status: child.status,
+          evidence: child.evidence,
+          created_at: child.created_at,
+          closed_at: child.closed_at
+        } satisfies SetGoalChild
+      };
+    });
+    indexed.sort((a, b) => {
+      if (a.child.in_set !== b.child.in_set) return a.child.in_set ? -1 : 1;
+      if (a.position !== b.position) return a.position - b.position;
+      if (a.child.canonical_path !== b.child.canonical_path) {
+        return a.child.canonical_path.localeCompare(b.child.canonical_path);
+      }
+      return a.numericId - b.numericId;
+    });
+    const children = indexed.map((entry) => entry.child);
+    const roomsWithGoals = new Set(children.filter((child) => child.in_set).map((child) => child.room_id)).size;
+    const rollup: SetGoalRollup = {
+      total: children.length,
+      open: children.filter((child) => child.status === "open").length,
+      done: children.filter((child) => child.status === "done").length,
+      failed: children.filter((child) => child.status === "failed").length,
+      withdrawn: children.filter((child) => child.status === "withdrawn").length,
+      outside_set: children.filter((child) => !child.in_set).length,
+      rooms_in_set: set?.members.length ?? 0,
+      rooms_with_goals: roomsWithGoals,
+      children
+    };
+    return {
+      goal_id: `SG${row.id}`,
+      set_name: row.set_name,
+      brief: row.brief,
+      completion_criterion: row.completion_criterion,
+      created_by: row.created_by,
+      created_at: row.created_at,
+      status: row.status,
+      evidence: row.evidence,
+      closed_by: row.closed_by,
+      closed_at: row.closed_at,
+      set_removed_at: row.set_removed_at,
+      rollup
+    };
+  }
+
+  listSetGoals(input: { set_name?: string; all?: boolean; include_removed?: boolean } = {}): SetGoalWithRollup[] {
+    type SetGoalRow = Parameters<TalkingStickService["hydrateSetGoal"]>[0];
+    if (input.set_name !== undefined) {
+      const name = validateRoomSetName(input.set_name);
+      if (!input.include_removed && !this.roomSets.get(name)) {
+        throw new ProtocolError("set_not_found", `No saved set named "${name}". Run \`rooms set list\` to see saved sets.`);
+      }
+      const rows = this.db.prepare<[string, number, number], SetGoalRow>(`
+        SELECT id, set_name, brief, completion_criterion, created_by, created_at, status, evidence, closed_by, closed_at, set_removed_at
+        FROM set_goals
+        WHERE set_name = ? AND (? OR set_removed_at IS NULL) AND (? OR status = 'open')
+        ORDER BY id ASC
+      `).all(name, input.include_removed ? 1 : 0, input.all ? 1 : 0);
+      return rows.map((row) => this.hydrateSetGoal(row));
+    }
+    const rows = this.db.prepare<[number, number], SetGoalRow>(`
+      SELECT id, set_name, brief, completion_criterion, created_by, created_at, status, evidence, closed_by, closed_at, set_removed_at
+      FROM set_goals
+      WHERE (? OR set_removed_at IS NULL) AND (? OR status = 'open')
+      ORDER BY id ASC
+    `).all(input.include_removed ? 1 : 0, input.all ? 1 : 0);
+    return rows.map((row) => this.hydrateSetGoal(row));
+  }
+
+  getSetGoal(input: { goal_id: string; set_name?: string }): SetGoalWithRollup {
+    type SetGoalRow = Parameters<TalkingStickService["hydrateSetGoal"]>[0];
+    const id = parseSetGoalId(input.goal_id);
+    const row = this.db.prepare<[number], SetGoalRow>(`
+      SELECT id, set_name, brief, completion_criterion, created_by, created_at, status, evidence, closed_by, closed_at, set_removed_at
+      FROM set_goals WHERE id = ?
+    `).get(id);
+    if (!row) throw new ProtocolError("goal_not_found", `No set goal SG${id}.`);
+    if (input.set_name !== undefined) {
+      const name = validateRoomSetName(input.set_name);
+      if (row.set_name !== name || row.set_removed_at !== null) {
+        throw new ProtocolError("goal_not_found", `No set goal SG${id} in saved set "${name}".`);
+      }
+    }
+    return this.hydrateSetGoal(row);
+  }
+
+  addSetGoal(input: { set_name: string; agent_id: string; brief: string; completion_criterion: string }): SetGoalWithRollup {
+    assertNonEmpty(input.agent_id, "agent_id");
+    const name = validateRoomSetName(input.set_name);
+    const brief = goalText(input.brief, "Write a goal brief", 4_096);
+    const criterion = goalText(input.completion_criterion, "State the completion criterion", 2_000);
+    return this.writeTransaction(() => {
+      if (!this.roomSets.get(name)) {
+        throw new ProtocolError("set_not_found", `No saved set named "${name}". Run \`rooms set list\` to see saved sets.`);
+      }
+      const timestamp = this.now().toISOString();
+      const result = this.db.prepare(`
+        INSERT INTO set_goals (set_name, brief, completion_criterion, created_by, created_at, status)
+        VALUES (?, ?, ?, ?, ?, 'open')
+      `).run(name, brief, criterion, input.agent_id, timestamp);
+      const id = Number(result.lastInsertRowid);
+      return this.getSetGoal({ goal_id: `SG${id}` });
+    });
+  }
+
+  closeSetGoal(input: {
+    goal_id: string;
+    set_name?: string;
+    agent_id: string;
+    status: GoalOutcome;
+    evidence: string;
+    force?: boolean;
+    process_metadata?: ProcessMetadata;
+  }): SetGoalWithRollup {
+    assertNonEmpty(input.agent_id, "agent_id");
+    if (input.status !== "done" && input.status !== "failed" && input.status !== "withdrawn") {
+      throw new ProtocolError("invalid_input", "Choose done, failed or withdrawn.");
+    }
+    const evidence = goalText(input.evidence, "Give the result and its evidence, or a reason for withdrawal", 4_096);
+    return this.writeTransaction(() => {
+      const goal = this.getSetGoal({ goal_id: input.goal_id, set_name: input.set_name });
+      let authorized = input.agent_id.startsWith("human:") || goal.created_by === input.agent_id;
+      if (!authorized && goal.set_removed_at === null) {
+        const set = this.roomSets.get(goal.set_name);
+        if (set) {
+          for (const member of set.members) {
+            const room = member.room_id ? this.getRoomRow(member.room_id) : this.findRoomByCanonicalPath(member.canonical_path);
+            if (!room) continue;
+            if (this.getMember(room.room_id, input.agent_id) || this.verifiedKeeperAlias(room.room_id, input)) {
+              authorized = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!authorized) {
+        throw new ProtocolError(
+          "unknown_member",
+          "Only an operator, set-goal creator, room member, or designated keeper in this set can close this set goal."
+        );
+      }
+      if (goal.status !== "open") {
+        if (goal.status === input.status && goal.evidence === evidence) return goal;
+        throw new ProtocolError("goal_closed", `${goal.goal_id} is already ${goal.status}.`);
+      }
+      const openChildren = goal.rollup.children.filter((child) => child.status === "open");
+      if (openChildren.length > 0 && !input.force) {
+        const listing = openChildren.map((child) => {
+          const flat = child.brief.replace(/\s+/g, " ").trim();
+          const excerpt = flat.length > 72 ? `${flat.slice(0, 71)}…` : flat;
+          return `${child.room_name} ${child.goal_id}${child.in_set ? "" : " (room no longer in set)"}: ${excerpt}`;
+        }).join("; ");
+        throw new ProtocolError(
+          "target_active",
+          `Cannot close ${goal.goal_id} while ${openChildren.length} room ${openChildren.length === 1 ? "goal is" : "goals are"} still open: ${listing}. Close them first or pass --force.`,
+          { open_children: openChildren }
+        );
+      }
+      const timestamp = this.now().toISOString();
+      this.db.prepare(`
+        UPDATE set_goals SET status = ?, evidence = ?, closed_by = ?, closed_at = ? WHERE id = ?
+      `).run(input.status, evidence, input.agent_id, timestamp, parseSetGoalId(goal.goal_id));
+      return this.getSetGoal({ goal_id: goal.goal_id });
     });
   }
 
@@ -4209,7 +4465,25 @@ export class TalkingStickService {
   }
 
   removeRoomSet(name: string): boolean {
-    return this.writeTransaction(() => this.roomSets.remove(name));
+    return this.writeTransaction(() => {
+      const openGoals = this.db.prepare<[string], { id: number }>(
+        "SELECT id FROM set_goals WHERE set_name = ? AND set_removed_at IS NULL AND status = 'open' ORDER BY id ASC"
+      ).all(name);
+      if (openGoals.length > 0) {
+        const ids = openGoals.map((row) => `SG${row.id}`).join(", ");
+        throw new ProtocolError(
+          "target_active",
+          `Cannot remove saved set "${name}": open set ${openGoals.length === 1 ? "goal" : "goals"} ${ids}. Close ${openGoals.length === 1 ? "it" : "them"} first with \`rooms goal close <id> <done|failed|withdrawn> <evidence>\`.`
+        );
+      }
+      const removed = this.roomSets.remove(name);
+      if (removed) {
+        this.db.prepare(
+          "UPDATE set_goals SET set_removed_at = ? WHERE set_name = ? AND set_removed_at IS NULL"
+        ).run(this.now().toISOString(), name);
+      }
+      return removed;
+    });
   }
 
   checkRoomSetMoveCollision(sourcePath: string, destinationPath: string): string[] {
