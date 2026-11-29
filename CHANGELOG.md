@@ -18,7 +18,7 @@ Full notes: [`docs/releases/0.44.1.md`](docs/releases/0.44.1.md).
 ### Fixed
 
 - 0.44.0 was tagged but never published: its release build failed, so 0.44.1 is the first release with the keeper and server renames. Those breaking changes are described in the [0.44.0 notes](docs/releases/0.44.0.md).
-- Room commands failed with "The server state path … is too long for its sockets" when the home folder was deep enough to push the server's state path past the socket length limit (about 104 bytes), even with no headless workers. `tt join` and every other room command, chat `/who`, `rooms down`, `rooms move` and `tt kick --stop` now work there when no worker service is recorded. `rooms server` commands and `rooms up --headless` still refuse and name `TT_SERVER_STATE_DIR`, which you can set to a shorter absolute folder.
+- Room commands failed with "The server state path … is too long for its sockets" when the home folder was deep enough to push the server's state path past the socket length limit, even with no headless workers. The CLI can now start without resolving a server socket when it finds no worker-service state or earlier installed launchd job. This restores `tt join`, `tt room list`, chat `/who`, `rooms down`, `rooms move` and `tt kick --stop` for room-only use. `rooms server` commands, `rooms up --headless` and `rooms invite --headless` still refuse and name `TT_SERVER_STATE_DIR`, which you can set to a shorter absolute folder.
 
 ### Upgrading
 
