@@ -31,7 +31,7 @@ import { editTextInTerminal, ExternalEditorError } from "./external-editor.js";
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../path-resolution.js";
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
-import { RoomNavigator, type NavigatorRoom } from "./room-navigator.js";
+import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-navigator.js";
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
@@ -572,9 +572,15 @@ export async function runChatSession(
     // A headless worker's room that isn't open still gets a row; Enter opens it from the worker's directory.
     return [...entries, ...unopenedHeadlessRooms(new Set(rooms.map(room => room.canonical_path)), headless)];
   };
+  const treeSets = (): NavigatorSet[] =>
+    runtime.commands.listRoomSets().map(set => ({
+      name: set.name,
+      paths: set.members.map(member => member.canonical_path)
+    }));
   const refreshTree = () => {
     if (!roomTree) return;
     roomTree.rooms = treeRooms();
+    roomTree.sets = treeSets();
     roomTree.serverNotice = headless.notice;
   };
   const closeRoomTree = () => { roomTree = null; editor?.setModal(null); redraw(); };
@@ -613,7 +619,9 @@ export async function runChatSession(
     if (rolesPanel || memberMenu || blockersPanel) { print("Close the current editor before opening rooms."); return; }
     treeResolvedCache.clear();
     refreshHeadless(true);
-    roomTree = new RoomNavigator(consoleState.anchor, treeRooms(), joined.canonical_path);
+    const sets = treeSets();
+    roomTree = new RoomNavigator(consoleState.anchor, treeRooms(), joined.canonical_path, sets);
+    if (sets.length > 0) roomTree.view = "rooms";
     roomTree.serverNotice = headless.notice;
     editor.setModal(onRoomTreeKey, text => roomTree?.text(text) ?? false);
     redraw();
@@ -2007,7 +2015,14 @@ export async function runChatSession(
         if (editor) { openRoomTree(); return; }
         if (!consoleState) { print("This console shows one room."); return; }
         refreshHeadless(true);
-        print(["Active rooms on this host:", ...treeRooms().filter(room => room.active).map(room => {
+        const sets = treeSets();
+        const setLines = sets.length > 0
+          ? ["Saved sets:", ...sets.flatMap(set => [
+              `  set ${sanitizeChatText(set.name)} (${set.paths.length} ${set.paths.length === 1 ? "room" : "rooms"})`,
+              ...set.paths.map(memberPath => `    · ${sanitizeChatText(memberPath)}`)
+            ]), ""]
+          : [];
+        print([...setLines, "Active rooms on this host:", ...treeRooms().filter(room => room.active).map(room => {
           const headlessNote = room.headless ? ` · ${room.headless} headless${room.blocked ? ` · ${room.blocked} blocked` : ""}` : "";
           return room.open === false
             ? `  #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  not open${headlessNote} · /go ${sanitizeChatText(room.open_path ?? room.path)}`

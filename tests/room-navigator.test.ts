@@ -159,8 +159,8 @@ test("headless workers show in room rows, and a room that isn't open opens by pa
   const nav = new RoomNavigator(root, withWorkers, rooms[0].path);
   nav.key("tab");
   const lines = nav.render(12, "", false);
-  expect(lines.find(line => line.includes("one"))).toContain("1 agents · 0 consoles · 2 headless · 1 blocked · 2 for you");
-  expect(lines.find(line => line.includes("pkg"))).toMatch(/pkg · not open · 1 headless · 1 blocked$/);
+  expect(lines.find(line => line.includes("one"))).toContain("1 agent · 0 consoles · 2 headless · 1 blocked · 2 for you");
+  expect(lines.find(line => line.includes("· pkg"))).toMatch(/pkg · not open · 1 headless · 1 blocked$/);
   expect(nav.list().map(room => room.path)).toContain(pending);
   while (nav.selected !== pending) nav.key("down");
   expect(nav.key("enter")).toEqual({ kind: "go", path: pending });
@@ -183,4 +183,67 @@ test("a collapsed branch rolls up blocked headless workers below it", () => {
     { id: "b", path: "/r/a/b", name: "b", agents: 0, consoles: 0, unread: 0, active: true, last_activity_at: "", headless: 1, blocked: 1 }
   ], "name", new Set(), new Set(["/r/a"]), false);
   expect(rows.find(row => row.path === "/r/a")).toMatchObject({ expanded: false, blocked: 1 });
+});
+
+test("Rooms view renders saved sets as collapsible group headers and Enter opens open or unopened members", () => {
+  const { root, rooms } = fixture();
+  const unopened = path.join(root, "three");
+  fs.mkdirSync(unopened, { recursive: true });
+  const nav = new RoomNavigator(root, [
+    { ...rooms[0], headless: 1, blocked: 1 },
+    rooms[1]
+  ], rooms[0].path, [
+    { name: "flux", paths: [rooms[0].path, unopened] }
+  ]);
+  nav.view = "rooms";
+
+  const expanded = nav.render(12, "", false).join("\n");
+  expect(expanded).toContain("1 set");
+  expect(expanded).toContain("▾ set flux · 2 rooms");
+  expect(expanded).toContain("one * · 1 agent · 0 consoles · 1 headless · 1 blocked");
+  expect(expanded).toContain("three · not open");
+  // Ungrouped room `two` remains visible below the set.
+  expect(expanded).toContain("two");
+
+  // Move to set header and collapse with Enter; rolled-up counts appear on the header and members hide.
+  nav.key("up");
+  expect(nav.selected).toBe("set:flux");
+  expect(nav.key("enter")).toEqual({ kind: "none" });
+  const collapsed = nav.render(12, "", false).join("\n");
+  expect(collapsed).toContain("▸ set flux · 2 rooms · 1 agent · 0 consoles · 1 headless · 2 for you · 1 blocked");
+  expect(collapsed).not.toContain("three · not open");
+
+  // Expand with Right, move into unopened member `three`, and press Enter -> opens by path.
+  nav.key("right");
+  nav.key("down"); // one
+  nav.key("down"); // three
+  expect(nav.selected).toBe(unopened);
+  expect(nav.key("enter")).toEqual({ kind: "go", path: unopened });
+
+  // Move back up to open member `one` and press Enter -> opens by room id.
+  nav.key("up");
+  expect(nav.key("enter")).toEqual({ kind: "room", id: "a" });
+});
+
+test("ancestor set member with a nested child room outside the set is labeled '(in set ...)' and opens on Enter", () => {
+  const { root, rooms } = fixture();
+  const child = path.join(rooms[0].path, "api");
+  fs.mkdirSync(child, { recursive: true });
+  const nav = new RoomNavigator(root, [
+    rooms[0],
+    { ...rooms[1], id: "nested-api", path: child, name: "api", agents: 1, consoles: 1 }
+  ], rooms[0].path, [
+    { name: "flux", paths: [rooms[0].path] }
+  ]);
+  nav.view = "rooms";
+
+  const rendered = nav.render(12, "", false).join("\n");
+  expect(rendered).not.toContain("(room outside filter)");
+  expect(rendered).toContain("(in set flux)");
+  expect(rendered).toContain("1 agent · 1 console");
+
+  // Move down from `one *` (inside set flux) to the ancestor branch row for `one (in set flux)` and press Enter.
+  nav.key("down");
+  expect(nav.selected).toBe(rooms[0].path);
+  expect(nav.key("enter")).toEqual({ kind: "room", id: "a" });
 });

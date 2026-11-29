@@ -1,5 +1,6 @@
 import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch } from "./keeper-approval.js";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -102,6 +103,21 @@ function shellQuote(value: string): string {
 export function headlessPrefix(roomName: string): string {
   const slug = roomName.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 40).replace(/-+$/, "");
   return slug || "room";
+}
+
+function chooseHeadlessWorkerName(
+  prefix: string,
+  canonicalPath: string,
+  agent: LaunchAgent,
+  takenIds: ReadonlySet<string>
+): string | null {
+  const label = agentLabel(agent);
+  const base = `${prefix}-${label}`.slice(0, 48).replace(/-+$/, "");
+  if (!takenIds.has(base)) return base;
+  const hash = createHash("sha256").update(canonicalPath).digest("hex").slice(0, 6);
+  const maxPrefix = Math.max(1, 48 - label.length - hash.length - 2);
+  const disambiguated = `${prefix.slice(0, maxPrefix).replace(/-+$/, "") || "room"}-${label}-${hash}`;
+  return takenIds.has(disambiguated) ? null : disambiguated;
 }
 
 export function realDirectory(dir: string): string {
@@ -286,31 +302,44 @@ function serviceLockDir(homeDir: string | undefined): string {
   return path.join(homeDir ?? os.homedir(), "Library", "Application Support", "talking-stick");
 }
 
-export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, options: HeadlessUpOptions = {}): Promise<void> {
+export interface RunHeadlessRoomInput {
+  contextPath: string;
+  requested?: LaunchAgent[];
+  restricted: boolean;
+  prefixOption?: string;
+  preview: boolean;
+  /** Skip calling ensureService / planService per room when orchestrating a set. */
+  skipService?: boolean;
+  /** Suppress automatic per-room keeper approval prompts (used for set launches until S5). */
+  suppressKeeperApproval?: boolean;
+  /** Disambiguate colliding default worker names with a path hash (used for saved sets). */
+  disambiguateName?: boolean;
+  /** Worker IDs already planned for earlier rooms in the same batch (so previews avoid duplicate names). */
+  reservedWorkerNames?: Set<string>;
+}
+
+export interface RunHeadlessRoomOutcome {
+  result: HeadlessUpResult;
+  roomId?: string;
+  approval?: Awaited<ReturnType<typeof approveKeeperAfterLaunch>>;
+  searchPath?: string;
+  root?: ServerRoot;
+}
+
+export async function runHeadlessRoom(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  input: RunHeadlessRoomInput,
+  options: HeadlessUpOptions = {}
+): Promise<RunHeadlessRoomOutcome> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const launchctl = options.launchctl ?? systemLaunchctl;
-  for (const flag of PANE_ONLY_FLAGS) {
-    if (hasOption(parsed, flag)) throw new Error(`--${flag} is for panes; tt up --headless takes --path, --agents, --prefix, --restricted and --print.`);
-  }
-  // A bare --path must never launch in the caller's own directory, nor a bare --agents start the default roster.
-  for (const flag of ["path", "agents", "prefix"]) {
-    if (hasOption(parsed, flag) && getStringOption(parsed, flag) === undefined) throw new Error(`--${flag} needs a value.`);
-  }
+  const { contextPath, requested, restricted, prefixOption, preview } = input;
   if (platform === "win32") throw new Error("Headless workers run on macOS and Linux; the server has no Windows process control yet.");
-  const preview = hasOption(parsed, "print");
-  if (hasOption(parsed, "forget") && !hasOption(parsed, "json")) {
-    process.stderr.write("[tt up] --forget is deprecated; launch records no longer block rooms up.\n");
-  }
-  const restricted = hasOption(parsed, "restricted");
-  const requestedAgents = getStringOption(parsed, "agents");
-  const requested = requestedAgents === undefined ? undefined : parseLaunchAgents(requestedAgents);
-  const prefixOption = getStringOption(parsed, "prefix");
   if (prefixOption !== undefined && !PREFIX.test(prefixOption)) {
     throw new Error("--prefix is lowercase letters, digits, '.', '_' or '-', starting with a letter or digit, up to 40 characters.");
   }
-
-  const contextPath = getStringOption(parsed, "path") ?? process.cwd();
   if (!fs.statSync(contextPath, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`${contextPath} is not a directory. Create it first, then run tt up --headless again.`);
   }
@@ -398,8 +427,17 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
           unrestricted: same.unrestricted === true, desired: same.desired, hold_reason: same.hold_reason }];
       }
       const name = `${prefix}-${agentLabel(agent)}`;
+      const takenIds = new Set<string>([
+        ...existing.map((worker) => worker.worker_id),
+        ...(input.reservedWorkerNames ?? [])
+      ]);
+      if (input.disambiguateName && !prefixOption) {
+        const chosen = chooseHeadlessWorkerName(prefix, cwd, agent, takenIds);
+        if (chosen) return [{ agent, worker: chosen, action: "add", unrestricted: !restricted }];
+      }
       const taken = existing.find((worker) => worker.worker_id === name);
       if (taken) conflicts.push(`${name} already runs ${taken.harness} in ${taken.cwd}`);
+      else if (takenIds.has(name)) conflicts.push(`${name} is already planned for another room in this set`);
       return [{ agent, worker: name, action: "add", unrestricted: !restricted }];
     });
     if (conflicts.length > 0) {
@@ -431,11 +469,16 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     const roster = seatRoster(snapshot);
     if (roster.kind === "unknown") throw new Error(`${roster.detail} Nothing was added.`);
     const workers = plan(roster.workers, readMembers(room?.room_id), skipped);
+    if (input.reservedWorkerNames) {
+      for (const worker of workers) {
+        if (worker.action === "add") input.reservedWorkerNames.add(worker.worker);
+      }
+    }
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
-    const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
-    const result = buildResult("preview", workers, service);
-    printResult(parsed, result, () => renderHeadless(result));
-    return;
+    const service = input.skipService
+      ? { state: "running" as const }
+      : planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
+    return { result: buildResult("preview", workers, service), roomId: room?.room_id, searchPath };
   }
 
   const root = prepareServerRoot(dataDir, env);
@@ -487,12 +530,41 @@ export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, 
     release();
   }
 
-  const service = ensureService(dataDir, root, platform, options, launchctl, searchPath);
+  const service = input.skipService
+    ? { state: "running" as const }
+    : ensureService(dataDir, root, platform, options, launchctl, searchPath);
   const result = buildResult(workers.some((worker) => worker.action === "added" || worker.action === "restart_queued") ? "started" : "nothing_to_add", workers, service);
-  const approval = service.state === "not_started" ? undefined
+  const approval = input.suppressKeeperApproval || service.state === "not_started" ? undefined
     : await approveKeeperAfterLaunch(runtime, parsed, targetRoomId, env, options.approvalPrompter);
+  return { result, roomId: targetRoomId, approval, searchPath, root };
+}
+
+export async function handleHeadlessUp(runtime: Runtime, parsed: ParsedCommand, options: HeadlessUpOptions = {}): Promise<void> {
+  for (const flag of PANE_ONLY_FLAGS) {
+    if (hasOption(parsed, flag)) throw new Error(`--${flag} is for panes; tt up --headless takes --path, --agents, --prefix, --restricted and --print.`);
+  }
+  // A bare --path must never launch in the caller's own directory, nor a bare --agents start the default roster.
+  for (const flag of ["path", "agents", "prefix"]) {
+    if (hasOption(parsed, flag) && getStringOption(parsed, flag) === undefined) throw new Error(`--${flag} needs a value.`);
+  }
+  const preview = hasOption(parsed, "print");
+  if (hasOption(parsed, "forget") && !hasOption(parsed, "json")) {
+    process.stderr.write("[tt up] --forget is deprecated; launch records no longer block rooms up.\n");
+  }
+  const restricted = hasOption(parsed, "restricted");
+  const requestedAgents = getStringOption(parsed, "agents");
+  const requested = requestedAgents === undefined ? undefined : parseLaunchAgents(requestedAgents);
+  const prefixOption = getStringOption(parsed, "prefix");
+  const contextPath = getStringOption(parsed, "path") ?? parsed.positionals[0] ?? process.cwd();
+  const { result, approval } = await runHeadlessRoom(runtime, parsed, {
+    contextPath,
+    requested,
+    restricted,
+    prefixOption,
+    preview
+  }, options);
   printResult(parsed, { ...result, ...approval }, () => [renderHeadless(result), approval?.keeper_message].filter(Boolean).join("\n"));
-  if (service.state === "not_started") process.exitCode = 1;
+  if (result.service.state === "not_started") process.exitCode = 1;
 }
 
 /**

@@ -841,6 +841,24 @@ const migrations: Migration[] = [
       WHERE substr(last_error, 1, 11) = 'supervisor_';
     UPDATE room_members SET standby_last_error = 'server_' || substr(standby_last_error, 12)
       WHERE substr(standby_last_error, 1, 11) = 'supervisor_';`
+  }, {
+    id: 49,
+    name: "room_sets",
+    up: `CREATE TABLE room_sets (
+      name TEXT PRIMARY KEY,
+      default_agents_json TEXT,
+      restricted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE room_set_members (
+      set_name TEXT NOT NULL REFERENCES room_sets (name) ON DELETE CASCADE,
+      position INTEGER NOT NULL,
+      canonical_path TEXT NOT NULL,
+      room_id TEXT,
+      PRIMARY KEY (set_name, canonical_path)
+    );
+    CREATE INDEX room_set_members_order ON room_set_members (set_name, position);`
   }
 ];
 

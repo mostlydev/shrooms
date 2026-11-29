@@ -38,6 +38,7 @@ import {
   handleWhoAmICommand
 } from "./room-commands.js";
 import type { Runtime } from "./runtime.js";
+import { handleSetCommand, SET_USAGE } from "./room-sets.js";
 import { handleUpCommand, UP_USAGE } from "./up.js";
 import { handleServerCommand, SERVER_USAGE } from "./server-commands.js";
 import {
@@ -70,7 +71,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "room", "list", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "set", "room", "list", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -285,6 +286,15 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), {
       ...parsed, positionals: ["move", ...parsed.positionals]
     })
+  },
+  {
+    name: "set",
+    needsRuntime: true,
+    startupMaintenance: true,
+    internal: false,
+    usage: SET_USAGE,
+    description: "List, inspect, or remove saved room sets (remove deletes only the saved definition).",
+    handler: ({ runtime, parsed }) => handleSetCommand(requireRuntime(runtime), parsed)
   },
   {
     name: "room",

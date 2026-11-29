@@ -235,6 +235,20 @@ choose explicitly (`--pane` refuses outside a pane host). The command refuses
 when the room is closing, down, or closed, or when that harness already has a
 live member or an active/starting headless worker in the room.
 
+### Saved sets
+
+Save a named list of workspace directories (up to 16) with `rooms up <dir1> <dir2> --save <name> [--agents ...] [--restricted] [--print]`. Set names use lowercase letters, digits, `_`, and `-` (up to 48 characters, no `/`, `\`, `.`, or spaces). Each directory is resolved with `realpath` and deduplicated by room identity at save time; missing directories fail before anything is saved or started, and `--print` previews without writing to the database. Starting multiple directories or a glob without `--save <name>` or `--print` is refused.
+
+Once saved, the same verb family accepts a saved set name or `--set <name>`:
+
+- `rooms up <set>` (or `rooms up --set <set>`): starts every room in the set headlessly, prints the resolved directory list and per-room outcomes, continues across individual room failures (exiting non-zero on any failure), and suppresses automatic per-room keeper approval prompts. An unreadable or unmigrated server roster refuses the whole set upfront.
+- `rooms down <set>` (or `rooms down --set <set>`): shuts down every open room in the set, continues across individual failures, and skips already-down rooms on retry without creating a second shutdown attempt.
+- `rooms invite <harness> --in <set>` (or `--set <set>`): invites `<harness>` headlessly across the set, skipping rooms where that harness already occupies a seat.
+- `rooms set list | show <name> | remove <name>`: inspects or removes a saved set definition without touching directories, rooms, or running workers.
+- `rooms move <new-path>`: rejects a saved set name as destination, refuses in preflight if `<new-path>` collides with another member in the same set, and atomically updates `room_set_members` when the move finishes.
+
+When a bare argument matches both a saved set and a directory on disk (or an open room selector on `down` / `invite --in`), the command refuses with `ambiguous_target` and tells you to pass `./<arg>` (or `--in <room-id>`) for the room or `--set <arg>` for the set. In `tt chat`, `/rooms` renders saved sets as collapsible group headers (`Enter` toggles a set header or opens a member room).
+
 ### Herdr launch (`tt up`)
 
 A room has one seat per harness, whichever way the agent was started. `tt up`, `tt up --headless`

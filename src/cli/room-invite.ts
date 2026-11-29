@@ -47,6 +47,8 @@ import type { DerivedIdentity } from "../identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import { roomShortName } from "./room-selector.js";
+import { resolveCliTargetOrSet } from "./room-sets.js";
+import type { RoomSet } from "../room-sets.js";
 import type { Runtime } from "./runtime.js";
 import { defaultWorkerPermissions, RESTRICTED_WORKER_NOTE } from "./server-commands.js";
 import {
@@ -65,13 +67,21 @@ import {
 } from "./up-headless.js";
 
 export const ROOM_INVITE_USAGE =
-  "tt invite <harness> [--in ROOM] [--headless | --pane] [--model M] [--restricted] [--print] [--json]";
+  "tt invite <harness> [--in ROOM|SET | --set SET] [--headless | --pane] [--model M] [--restricted] [--print] [--json]";
 
 const ALLOWED_INVITE_OPTIONS = new Set([
-  "in", "headless", "pane", "model", "restricted", "print", "json", "text", "agent"
+  "in", "set", "headless", "pane", "model", "restricted", "print", "json", "text", "agent"
 ]);
 
+class SeatOccupiedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SeatOccupiedError";
+  }
+}
+
 export interface InviteCommandOptions {
+  cwd?: string;
   approvalPrompter?: ApprovalPrompter;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
@@ -152,17 +162,27 @@ function validateModelForInvite(harness: LaunchAgent, mode: InviteMode, model: s
   return trimmed;
 }
 
-function chooseWorkerName(roomName: string, canonicalPath: string, harness: LaunchAgent, existing: readonly ServerWorkerStatus[]): string {
+function chooseWorkerName(
+  roomName: string,
+  canonicalPath: string,
+  harness: LaunchAgent,
+  existing: readonly ServerWorkerStatus[],
+  reserved?: ReadonlySet<string>
+): string {
   const prefix = headlessPrefix(roomName);
   const label = agentLabel(harness);
   const base = `${prefix}-${label}`.slice(0, 48).replace(/-+$/, "");
   const conflict = existing.find((worker) => worker.worker_id === base);
-  if (!conflict) return base;
+  if (!conflict && !reserved?.has(base)) return base;
   const hash = createHash("sha256").update(canonicalPath).digest("hex").slice(0, 6);
   const maxPrefix = Math.max(1, 48 - label.length - hash.length - 2);
   const disambiguated = `${prefix.slice(0, maxPrefix).replace(/-+$/, "") || "room"}-${label}-${hash}`;
-  if (existing.some((worker) => worker.worker_id === disambiguated)) {
-    throw new Error(`Worker name ${base} is already used by ${conflict.harness} in ${conflict.cwd}.`);
+  if (existing.some((worker) => worker.worker_id === disambiguated) || reserved?.has(disambiguated)) {
+    throw new Error(
+      conflict
+        ? `Worker name ${base} is already used by ${conflict.harness} in ${conflict.cwd}.`
+        : `Worker name ${base} is already planned for another room in this set.`
+    );
   }
   return disambiguated;
 }
@@ -183,7 +203,13 @@ export async function handleInviteCommand(
     }
   }
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) {
-    throw new Error("--in needs a room.");
+    throw new Error("--in needs a room or saved set.");
+  }
+  if (hasOption(parsed, "set") && !getStringOption(parsed, "set")) {
+    throw new Error("--set needs a saved set name.");
+  }
+  if (hasOption(parsed, "in") && hasOption(parsed, "set")) {
+    throw new Error("Use either --in or --set, not both.");
   }
   if (hasOption(parsed, "model") && !getStringOption(parsed, "model")) {
     throw new Error("--model needs a value.");
@@ -204,8 +230,47 @@ export async function handleInviteCommand(
   const restricted = hasOption(parsed, "restricted");
   const identity = deriveCliIdentity(parsed);
 
-  // Target room resolved without joining; admission checked before any side effect.
-  const room = resolveRoom();
+  // Resolve --set or --in through the shared target/set resolver before single-room fallback.
+  const setOption = getStringOption(parsed, "set");
+  const inOption = getStringOption(parsed, "in");
+  let room: PathRoom;
+  if (setOption !== undefined) {
+    const resolved = resolveCliTargetOrSet(runtime, setOption, {
+      cwd: options.cwd,
+      homeDir: options.homeDir,
+      forceSet: true,
+      readOnly: preview
+    });
+    if (resolved.kind !== "set") throw new Error(`No saved set named "${setOption}".`);
+    await handleSetInvite(runtime, parsed, resolved.set, harness, identity, {
+      env, platform, preview, restricted, wantPane, options
+    });
+    return;
+  } else if (inOption !== undefined) {
+    const resolved = resolveCliTargetOrSet(runtime, inOption, {
+      cwd: options.cwd,
+      homeDir: options.homeDir,
+      includeRoomSelectors: true,
+      readOnly: preview
+    });
+    if (resolved.kind === "set") {
+      await handleSetInvite(runtime, parsed, resolved.set, harness, identity, {
+        env, platform, preview, restricted, wantPane, options
+      });
+      return;
+    }
+    if (resolved.kind === "room") {
+      room = resolved.room;
+    } else {
+      const covered = runtime.commands.listRooms({ context_path: resolved.path, read_only: preview }).rooms
+        .find((candidate) => candidate.state !== "closed");
+      if (!covered) throw new Error(`No open room covers ${resolved.path}. Run \`tt room list --all\` to see rooms.`);
+      room = covered;
+    }
+  } else {
+    // Target room resolved without joining; admission checked before any side effect.
+    room = resolveRoom();
+  }
   runtime.commands.assertRoomAdmission(room.room_id);
 
   // Detect pane host without mutating anything.
@@ -280,6 +345,9 @@ async function inviteHeadless(
     model: string | undefined;
     autoHeadless: boolean;
     dataDir: string;
+    skipService?: boolean;
+    openRoomOnCommit?: () => PathRoom;
+    reservedWorkerNames?: Set<string>;
     options: InviteCommandOptions;
   }
 ): Promise<InviteHeadlessResult> {
@@ -311,21 +379,24 @@ async function inviteHeadless(
   }
 
   const resolveRoom = inviteRoomResolver(runtime);
-  const planWorker = (workers: readonly ServerWorkerStatus[]): { workerId: string; action: "add" | "restart" } => {
+  const planWorker = (
+    workers: readonly ServerWorkerStatus[],
+    currentRoomId: string = room.room_id
+  ): { workerId: string; action: "add" | "restart" } => {
     const occupied = findOccupiedSeat({
       harness,
       roomCanonicalPath: room.canonical_path,
-      members: runtime.commands.getRoomState({ room_id: room.room_id }).members,
+      members: currentRoomId ? runtime.commands.getRoomState({ room_id: currentRoomId }).members : [],
       workers,
       resolveRoom
     });
-    if (occupied) throw new Error(occupied.detail);
+    if (occupied) throw new SeatOccupiedError(occupied.detail);
     const same = workers.find((worker) =>
       worker.harness === harness && workerBelongsToRoom(worker.cwd, room.canonical_path, resolveRoom)
     );
     // The census above leaves only a stopped worker with no live generation.
     if (same) return { workerId: same.worker_id, action: "restart" };
-    return { workerId: chooseWorkerName(roomName, cwd, harness, workers), action: "add" };
+    return { workerId: chooseWorkerName(roomName, cwd, harness, workers, context.reservedWorkerNames), action: "add" };
   };
 
   const buildNextSteps = (service: HeadlessService): string[] => {
@@ -339,8 +410,11 @@ async function inviteHeadless(
   if (preview) {
     const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
     const planned = planWorker(knownSeatWorkers(snapshot));
+    if (planned.action === "add") context.reservedWorkerNames?.add(planned.workerId);
     const daemon = snapshot.kind === "ready" ? snapshot.daemon : snapshot.kind === "none" ? "stopped" : "unknown";
-    const service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
+    const service = context.skipService
+      ? { state: "running" as const }
+      : planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
     const result: InviteHeadlessResult = {
       status: "preview",
       mode: "headless",
@@ -365,14 +439,25 @@ async function inviteHeadless(
   // The room lock pane up, headless up and pane invite share; planWorker re-reads the census under it.
   const release = acquireLaunchLock(dataDir, room.canonical_path);
   let applied: { workerId: string; action: "added" | "restarted"; previousRow: ReturnType<ServerStore["worker"]> };
+  let resolvedRoomId = room.room_id;
   let created: ReturnType<Runtime["commands"]["createRoomInvite"]>;
   try {
     const store = new ServerStore(serverPaths(root.dir).database);
     try {
       const at = new Date().toISOString();
       applied = store.transaction(() => {
-        runtime.commands.assertRoomAdmission(room.room_id);
-        const planned = planWorker(readServerWorkers(store.db));
+        if (!resolvedRoomId) {
+          const existingRoom = runtime.commands.listRooms({ read_only: true }).rooms
+            .find((candidate) => candidate.state !== "closed" && candidate.canonical_path === room.canonical_path);
+          if (existingRoom) resolvedRoomId = existingRoom.room_id;
+        }
+        if (resolvedRoomId) runtime.commands.assertRoomAdmission(resolvedRoomId);
+        const planned = planWorker(readServerWorkers(store.db), resolvedRoomId);
+        if (!resolvedRoomId && context.openRoomOnCommit) {
+          const opened = context.openRoomOnCommit();
+          resolvedRoomId = opened.room_id;
+          runtime.commands.assertRoomAdmission(resolvedRoomId);
+        }
         const pinPath = searchPath && !(servicePath && servicePathCoversAgent(harness, servicePath, env, options.homeDir, platform));
         const spec: WorkerSpec = {
           worker_id: planned.workerId,
@@ -410,7 +495,7 @@ async function inviteHeadless(
     try {
       created = runtime.commands.createRoomInvite(identity, {
         invite_id: inviteId,
-        room_id: room.room_id,
+        room_id: resolvedRoomId,
         harness,
         mode: "headless",
         worker_id: applied.workerId,
@@ -449,19 +534,21 @@ async function inviteHeadless(
   } finally {
     release();
   }
-  const service = ensureService(
-    dataDir,
-    root,
-    platform,
-    { env, homeDir: options.homeDir, platform, launchctl, liveness: options.liveness, installService: options.installService },
-    launchctl,
-    searchPath
-  );
+  const service = context.skipService
+    ? { state: "running" as const }
+    : ensureService(
+        dataDir,
+        root,
+        platform,
+        { env, homeDir: options.homeDir, platform, launchctl, liveness: options.liveness, installService: options.installService },
+        launchctl,
+        searchPath
+      );
   const result: InviteHeadlessResult = {
     status: "invited",
     mode: "headless",
     auto_headless: autoHeadless,
-    room_id: room.room_id,
+    room_id: resolvedRoomId,
     room: roomName,
     canonical_path: cwd,
     harness,
@@ -700,6 +787,231 @@ export function renderPaneInvite(result: InvitePaneResult): string {
   ];
   if (result.next_steps.length > 0) {
     lines.push("", "Next:", ...result.next_steps.map((step) => `  - ${step}`));
+  }
+  return lines.join("\n");
+}
+
+interface SetInviteRoomOutcome {
+  canonical_path: string;
+  room: string;
+  room_id: string | null;
+  status: "invited" | "preview" | "skipped" | "failed";
+  worker_id?: string;
+  worker_action?: InviteHeadlessResult["worker_action"];
+  invite?: RoomInvite;
+  detail?: string;
+  error?: string;
+}
+
+interface SetInviteResult {
+  status: "invited" | "nothing_to_invite" | "preview" | "partial" | "failed";
+  set: string;
+  mode: "headless";
+  harness: LaunchAgent;
+  model: string | null;
+  restricted: boolean;
+  rooms: SetInviteRoomOutcome[];
+  service: HeadlessService;
+}
+
+async function handleSetInvite(
+  runtime: Runtime,
+  parsed: ParsedCommand,
+  set: RoomSet,
+  harness: LaunchAgent,
+  identity: DerivedIdentity,
+  context: {
+    env: NodeJS.ProcessEnv;
+    platform: NodeJS.Platform;
+    preview: boolean;
+    restricted: boolean;
+    wantPane: boolean;
+    options: InviteCommandOptions;
+  }
+): Promise<void> {
+  const { env, platform, preview, restricted, wantPane, options } = context;
+  if (wantPane) {
+    throw new Error("Set invites run headlessly; omit --pane.");
+  }
+  if (platform === "win32") {
+    throw new Error("Headless workers run on macOS and Linux; the server has no Windows process control yet.");
+  }
+  const model = validateModelForInvite(harness, "headless", getStringOption(parsed, "model"));
+  const dataDir = resolveDataDir({ env });
+  const launchctl = options.launchctl ?? systemLaunchctl;
+
+  const state = inspectServerState(dataDir, env);
+  if (state.kind === "legacy" || state.kind === "migrating") {
+    throw new Error(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run tt server migrate.`);
+  }
+  // Refuse the whole set upfront if the worker roster cannot be read or needs migration.
+  const initialSnapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
+  knownSeatWorkers(initialSnapshot);
+
+  const callerPath = workerSearchPath(env, options.homeDir, platform);
+  const servicePath = matchingServiceSearchPath(dataDir, state.root, platform, options.homeDir);
+  const searchPath = servicePath ? mergeSearchPaths(servicePath, callerPath) : callerPath;
+  const workerEnv = { ...env, PATH: searchPath };
+  const availability = checkHeadlessAgentAvailability(harness, workerEnv, options.homeDir, platform);
+  if (!availability.ok) {
+    throw new Error(`Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`);
+  }
+
+  const openRooms = () => runtime.commands.listRooms({ read_only: preview }).rooms.filter((room) => room.state !== "closed");
+  const outcomes: SetInviteRoomOutcome[] = [];
+  const reservedWorkerNames = new Set<string>();
+
+  for (const member of set.members) {
+    if (!fs.statSync(member.canonical_path, { throwIfNoEntry: false })?.isDirectory()) {
+      outcomes.push({
+        canonical_path: member.canonical_path,
+        room: roomShortName({ canonical_path: member.canonical_path }),
+        room_id: member.room_id,
+        status: "failed",
+        error: `${member.canonical_path} is not a directory on disk; cannot start a headless worker there.`
+      });
+      continue;
+    }
+
+    const rooms = openRooms();
+    const existingRoom = (member.room_id ? rooms.find((room) => room.room_id === member.room_id) : undefined)
+      ?? rooms.find((room) => room.canonical_path === member.canonical_path);
+
+    let room: PathRoom;
+    try {
+      if (existingRoom) {
+        runtime.commands.assertRoomAdmission(existingRoom.room_id);
+        room = existingRoom;
+      } else {
+        room = {
+          room_id: "",
+          canonical_path: member.canonical_path,
+          sequence_index: 0,
+          state: "idle",
+          owner: null,
+          reserved_for: null,
+          turn_id: 0,
+          lease_id: null,
+          lease_expires_at: null,
+          claim_expires_at: null,
+          pending_handoff_event_seq: null,
+          updated_at: ""
+        };
+      }
+
+      const result = await inviteHeadless(runtime, room, harness, identity, {
+        env,
+        platform,
+        preview,
+        restricted,
+        model,
+        autoHeadless: false,
+        dataDir,
+        skipService: true,
+        reservedWorkerNames,
+        openRoomOnCommit: existingRoom
+          ? undefined
+          : () => {
+              const opened = runtime.commands.openRoom({ context_path: member.canonical_path });
+              runtime.commands.syncRoomSetMemberRoom(member.canonical_path, opened.room_id);
+              return opened;
+            },
+        options
+      });
+      outcomes.push({
+        canonical_path: member.canonical_path,
+        room: result.room,
+        room_id: result.room_id || null,
+        status: preview ? "preview" : "invited",
+        worker_id: result.worker_id,
+        worker_action: result.worker_action,
+        ...(result.invite ? { invite: result.invite } : {})
+      });
+    } catch (error) {
+      if (error instanceof SeatOccupiedError) {
+        outcomes.push({
+          canonical_path: member.canonical_path,
+          room: roomShortName({ canonical_path: member.canonical_path }),
+          room_id: existingRoom?.room_id ?? member.room_id,
+          status: "skipped",
+          detail: error.message
+        });
+      } else {
+        outcomes.push({
+          canonical_path: member.canonical_path,
+          room: roomShortName({ canonical_path: member.canonical_path }),
+          room_id: existingRoom?.room_id ?? member.room_id,
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+  }
+
+  let service: HeadlessService;
+  if (preview) {
+    const daemon = initialSnapshot.kind === "ready" ? initialSnapshot.daemon : initialSnapshot.kind === "none" ? "stopped" : "unknown";
+    service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
+  } else if (outcomes.some((outcome) => outcome.status === "invited")) {
+    const root = prepareServerRoot(dataDir, env);
+    service = ensureService(
+      dataDir,
+      root,
+      platform,
+      { env, homeDir: options.homeDir, platform, launchctl, liveness: options.liveness, installService: options.installService },
+      launchctl,
+      searchPath
+    );
+  } else {
+    const daemon = initialSnapshot.kind === "ready" ? initialSnapshot.daemon : initialSnapshot.kind === "none" ? "stopped" : "unknown";
+    service = planService(daemon, dataDir, state.root, platform, options.homeDir, launchctl);
+  }
+
+  const anyFailed = outcomes.some((outcome) => outcome.status === "failed");
+  const allFailed = outcomes.length > 0 && outcomes.every((outcome) => outcome.status === "failed");
+  const anyInvited = outcomes.some((outcome) => outcome.status === "invited");
+  const status: SetInviteResult["status"] = preview
+    ? allFailed ? "failed" : anyFailed ? "partial" : "preview"
+    : allFailed ? "failed" : anyFailed ? "partial" : anyInvited ? "invited" : "nothing_to_invite";
+
+  const result: SetInviteResult = {
+    status,
+    set: set.name,
+    mode: "headless",
+    harness,
+    model: model ?? null,
+    restricted,
+    rooms: outcomes,
+    service
+  };
+  printResult(parsed, result, () => renderSetInvite(result, preview));
+  if (anyFailed || (!preview && service.state === "not_started")) {
+    process.exitCode = 1;
+  }
+}
+
+function renderSetInvite(result: SetInviteResult, preview: boolean): string {
+  const label = seatHarnessLabel(result.harness);
+  const heading = preview
+    ? `Invite preview: ${label} across set "${result.set}"`
+    : `Invited ${label} across set "${result.set}" — ${result.status}`;
+  const lines = [heading, ""];
+  for (const room of result.rooms) {
+    if (room.status === "skipped") {
+      lines.push(`  ${room.room} (${room.canonical_path}): skipped — ${room.detail}`);
+    } else if (room.status === "failed") {
+      lines.push(`  ${room.room} (${room.canonical_path}): failed — ${room.error}`);
+    } else {
+      const verb = room.worker_action === "add" ? `would add ${room.worker_id}`
+        : room.worker_action === "added" ? `added ${room.worker_id}`
+        : room.worker_action === "restart" ? `would restart ${room.worker_id}`
+        : `restarted ${room.worker_id}`;
+      lines.push(`  ${room.room} (${room.canonical_path}): ${verb}`);
+    }
+  }
+  lines.push("", describeService(result.service));
+  if (result.service.state === "not_started" || result.service.state === "unknown") {
+    lines.push(`  Next: ${result.service.remedy}`);
   }
   return lines.join("\n");
 }

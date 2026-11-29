@@ -1,4 +1,5 @@
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
+import { RoomSetStore, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
 import type {
@@ -4186,6 +4187,36 @@ export class TalkingStickService {
     return new RoomMoveStore(this.db);
   }
 
+  private get roomSets(): RoomSetStore {
+    return new RoomSetStore(this.db);
+  }
+
+  listRoomSets(): RoomSet[] {
+    return this.roomSets.list();
+  }
+
+  getRoomSet(name: string): RoomSet | null {
+    return this.roomSets.get(name);
+  }
+
+  saveRoomSet(input: Omit<SaveRoomSetInput, "at">): RoomSet {
+    return this.writeTransaction(() => this.roomSets.save({ ...input, at: this.now().toISOString() }));
+  }
+
+  removeRoomSet(name: string): boolean {
+    return this.writeTransaction(() => this.roomSets.remove(name));
+  }
+
+  checkRoomSetMoveCollision(sourcePath: string, destinationPath: string): string[] {
+    return this.roomSets.checkMoveCollision(sourcePath, destinationPath);
+  }
+
+  syncRoomSetMemberRoom(canonicalPath: string, roomId: string): void {
+    this.writeTransaction(() => {
+      this.roomSets.syncMemberRoomId(canonicalPath, roomId);
+    });
+  }
+
   getRoomMove(roomId: string): RoomMove | null {
     return this.roomMoves.source(roomId);
   }
@@ -4206,6 +4237,13 @@ export class TalkingStickService {
       }
       if (this.roomMoves.destination(input.destination) || this.findRoomByCanonicalPath(input.destination)) {
         throw new ProtocolError("target_active", `The destination already has a room at ${input.destination}.`);
+      }
+      const collidingSets = this.roomSets.checkMoveCollision(room.canonical_path, input.destination);
+      if (collidingSets.length > 0) {
+        throw new ProtocolError(
+          "target_active",
+          `Moving ${room.canonical_path} to ${input.destination} collides with another member already in saved set ${collidingSets.join(", ")}. Remove or update the set first.`
+        );
       }
       this.roomMoves.begin(room.room_id, input.destination, input.plan, this.now().toISOString());
       return this.roomMoves.source(room.room_id)!;
@@ -4268,6 +4306,7 @@ export class TalkingStickService {
       const emptyRoster = move.plan.panes.length === 0 && move.plan.workers.length === 0 ? " · no agents to relaunch" : "";
       this.roomLifecycleEvent(destination, actor, "room_moved", now, null,
         `Room moved from ${source.canonical_path} · /handoff for the inherited logbook${emptyRoster}`, keeperAlias);
+      this.roomSets.relocateMember(source.canonical_path, destination.canonical_path, destination.room_id);
       this.roomMoves.complete(roomId, now.toISOString());
       return this.roomMoves.source(roomId)!;
     });

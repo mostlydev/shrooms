@@ -6,11 +6,13 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { resolveDataDir } from "../config.js";
+import { ProtocolError } from "../errors.js";
 import { acquireLaunchLock, readLaunchRecord } from "../launch-record.js";
 import { openPaneSession } from "../pane-backend.js";
 import { ROOM_DECLARATION_FILE, readDeclaration, resolveContextPath } from "../path-resolution.js";
 import type { RoomDownProgress } from "../room-down.js";
 import type { RoomMove, RoomMovePlan } from "../room-move.js";
+import { isPathOnlyArg, ROOM_SET_NAME_PATTERN } from "../room-sets.js";
 import { serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { STOP_GRACE_MS } from "../server/daemon.js";
 import { inspectServerState } from "../server/root.js";
@@ -347,6 +349,16 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
     if (["agent", "in", "timeout"].includes(option) && !getStringOption(parsed, option)) throw new Error(`--${option} needs a value.`);
   }
   const timeout = parseWaitTimeout(parsed);
+  if (!isPathOnlyArg(destinationArg) && ROOM_SET_NAME_PATTERN.test(destinationArg) && runtime.commands.getRoomSet(destinationArg)) {
+    const candidate = path.resolve(destinationArg);
+    if (fs.statSync(candidate, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new ProtocolError(
+        "ambiguous_target",
+        `"${destinationArg}" matches both saved set "${destinationArg}" and directory ${fs.realpathSync(candidate)}. Pass ./${destinationArg} to move to the directory.`
+      );
+    }
+    throw new ProtocolError("invalid_input", `"${destinationArg}" is a saved set, not a move destination. Pass a checkout directory path.`);
+  }
   const destination = fs.realpathSync(destinationArg);
   if (!fs.statSync(destination).isDirectory()) throw new Error("The destination must be a directory.");
   const source = resolveSource();
@@ -366,6 +378,15 @@ export async function handleRoomMove(runtime: Runtime, parsed: ParsedCommand, de
     checkDeclaration(source.canonical_path, destination);
     if (!prior?.destination_room_id && runtime.commands.listRooms({ read_only: true }).rooms.some(room => room.canonical_path === destination)) {
       throw new Error(`The destination already has a room at ${destination}.`);
+    }
+    if (!prior?.completed_at) {
+      const collidingSets = runtime.commands.checkRoomSetMoveCollision(source.canonical_path, destination);
+      if (collidingSets.length > 0) {
+        throw new ProtocolError(
+          "target_active",
+          `Moving ${source.canonical_path} to ${destination} collides with another member already in saved set ${collidingSets.join(", ")}. Remove or update the set first.`
+        );
+      }
     }
     const plan = prior?.plan ?? makePlan(runtime, source, destination, dataDir);
     if (!prior?.completed_at) {

@@ -59,7 +59,9 @@ export type ProtocolErrorCode =
   | "recipient_unreachable"
   | "invalid_wait_mode"
   | "holds_turn_elsewhere"
-  | "not_worker_session";
+  | "not_worker_session"
+  | "ambiguous_target"
+  | "set_not_found";
 
 export interface ProtocolErrorDetails {
   field?: string;
