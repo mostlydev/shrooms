@@ -370,6 +370,70 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
   });
 });
 
+describe("inviting from chat", () => {
+  async function chatInvite(
+    t: ReturnType<typeof createTestEnv>,
+    inviteOptions: InviteCommandOptions,
+    terminal: boolean,
+    check: (input: PassThrough, seen: (text: string) => boolean) => Promise<void>
+  ) {
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 55, rows: 24 });
+    let transcript = "";
+    output.on("data", (chunk) => { transcript += chunk.toString(); });
+    const chat = runChatSession({
+      runtime: t.runtime,
+      identity: deriveHumanCliIdentity({ username: "try-lead", sessionKind: "human_chat" }),
+      context_path: t.room.canonical_path, room_id: t.room.room_id, inviteOptions,
+      input, output, terminal, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    const seen = (text: string) => transcript.includes(text);
+    try {
+      await vi.waitFor(() => expect(seen("Talking Stick chat")).toBe(true));
+      await check(input, seen);
+    } finally {
+      if (terminal) input.write("\u0004");
+      else input.end("/quit\n");
+      await chat;
+    }
+  }
+
+  test("/invite uses headless outside a pane host and records the chat console as inviter", async () => {
+    const t = createTestEnv();
+    await chatInvite(t, t.inviteOptions, false, async (input, seen) => {
+      input.write("/invite codex\n");
+      await vi.waitFor(() => expect(seen("Not in a Herdr or tmux pane; starting headless.")).toBe(true));
+      expect(seen("added headless worker shrooms-codex")).toBe(true);
+      expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
+        { harness: "codex", mode: "headless", invited_by: "human:try-lead" }
+      ]);
+      input.write("/invite codex\n");
+      await vi.waitFor(() => expect(seen("already has a headless worker shrooms-codex")).toBe(true));
+      expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toHaveLength(1);
+    });
+  });
+
+  test("the member menu can invite into an empty room through the pane launch path", async () => {
+    const t = createTestEnv({ withHerdr: true });
+    const herdr = new FakeHerdr();
+    await chatInvite(t, {
+      ...t.inviteOptions, runner: herdr.runner, joinTimeoutMs: 0,
+      readStartTime: (pid) => herdr.startTimes.get(pid) ?? null
+    }, true, async (input, seen) => {
+      input.write("/members\r");
+      await vi.waitFor(() => expect(seen("Invite…")).toBe(true));
+      input.write("\r");
+      await vi.waitFor(() => expect(seen("Invite a harness")).toBe(true));
+      input.write("\r");
+      await vi.waitFor(() => expect(seen("Invited claude in a pane")).toBe(true));
+      expect(herdr.calls.filter(([group, action]) => group === "agent" && action === "start")).toHaveLength(1);
+      expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
+        { harness: "claude", mode: "pane", invited_by: "human:try-lead" }
+      ]);
+    });
+  });
+});
+
 describe("tt invite pane path (inside Herdr/tmux)", () => {
   test("defaults to pane inside Herdr, skips chat pane, puts --model before --prompt-interactive, and passes TT_INVITE_ID", async () => {
     const t = createTestEnv({ withHerdr: true });

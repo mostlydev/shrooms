@@ -95,6 +95,7 @@ export interface InviteCommandOptions {
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   joinTimeoutMs?: number;
+  onProgress?: (message: string) => void;
 }
 
 export interface InviteHeadlessResult {
@@ -271,7 +272,36 @@ export async function handleInviteCommand(
     // Target room resolved without joining; admission checked before any side effect.
     room = resolveRoom();
   }
-  runtime.commands.assertRoomAdmission(room.room_id);
+  const result = await inviteToRoom(runtime, room.room_id, harness, identity, {
+    ...options,
+    mode: wantHeadless ? "headless" : wantPane ? "pane" : undefined,
+    preview,
+    restricted,
+    model: getStringOption(parsed, "model"),
+    onProgress: (message) => { process.stderr.write(`[tt invite] ${message}\n`); }
+  });
+  const launched = result.mode === "headless"
+    ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
+  const approval = launched && !preview
+    ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
+  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
+  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
+  if (result.mode === "headless" ? result.service.state === "not_started"
+    : result.status !== "invited" && result.status !== "preview") process.exitCode = 1;
+}
+
+export async function inviteToRoom(
+  runtime: Runtime,
+  roomId: string,
+  harness: LaunchAgent,
+  identity: DerivedIdentity,
+  options: InviteCommandOptions & { mode?: InviteMode; preview?: boolean; restricted?: boolean; model?: string } = {}
+): Promise<InviteResult> {
+  const room = runtime.commands.assertRoomAdmission(roomId);
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const preview = options.preview ?? false;
+  const restricted = options.restricted ?? false;
 
   // Detect pane host without mutating anything.
   const readMembers = () => runtime.commands.getRoomState({ room_id: room.room_id }).members;
@@ -281,16 +311,16 @@ export async function handleInviteCommand(
     readMembers
   });
 
-  if (wantPane && !panes.context) {
+  if (options.mode === "pane" && !panes.context) {
     throw new Error("Cannot invite a pane outside Herdr or tmux; omit --pane to start headless, or run inside Herdr or tmux.");
   }
-  const mode: InviteMode = wantHeadless ? "headless" : wantPane ? "pane" : panes.context ? "pane" : "headless";
-  const autoHeadless = !wantHeadless && !wantPane && mode === "headless";
+  const mode = options.mode ?? (panes.context ? "pane" : "headless");
+  const autoHeadless = options.mode === undefined && mode === "headless";
 
   if (mode === "pane" && restricted) {
     throw new Error("--restricted applies to headless workers; add --headless. Pane launches use each harness's own permission defaults.");
   }
-  const model = validateModelForInvite(harness, mode, getStringOption(parsed, "model"));
+  const model = validateModelForInvite(harness, mode, options.model);
 
   const dataDir = resolveDataDir({ env });
   const members = readMembers();
@@ -306,19 +336,13 @@ export async function handleInviteCommand(
     throw new Error(occupied.detail);
   }
 
-  const result = mode === "headless"
-    ? await inviteHeadless(runtime, room, harness, identity, {
+  return mode === "headless"
+    ? inviteHeadless(runtime, room, harness, identity, {
         env, platform, preview, restricted, model, autoHeadless, dataDir, options
       })
-    : await invitePane(runtime, room, harness, identity, {
+    : invitePane(runtime, room, harness, identity, {
         env, platform, preview, model, dataDir, panes, readMembers, options
       });
-  const launched = result.mode === "headless"
-    ? result.status === "invited" && result.service.state !== "not_started" : Boolean(result.invite);
-  const approval = launched && !preview
-    ? await approveKeeperAfterLaunch(runtime, parsed, room.room_id, env, options.approvalPrompter) : undefined;
-  const rendered = result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result);
-  printResult(parsed, { ...result, ...approval }, () => [rendered, approval?.keeper_message].filter(Boolean).join("\n"));
 }
 
 /** Workers the census counts; a roster that cannot be read refuses the invite. */
@@ -562,7 +586,6 @@ async function inviteHeadless(
     service,
     next_steps: buildNextSteps(service)
   };
-  if (service.state === "not_started") process.exitCode = 1;
   return result;
 }
 
@@ -626,7 +649,6 @@ async function invitePane(
         plan,
         next_steps: []
       };
-      if (plan.status !== "ready") process.exitCode = 1;
       return result;
     }
 
@@ -655,7 +677,6 @@ async function invitePane(
         plan,
         next_steps: []
       };
-      process.exitCode = 1;
       return result;
     }
 
@@ -688,7 +709,7 @@ async function invitePane(
         joinTimeoutMs: options.joinTimeoutMs ?? DEFAULT_JOIN_TIMEOUT_MS,
         sleep: options.sleep,
         now: options.now,
-        onProgress: (message) => { process.stderr.write(`[tt invite] ${message}\n`); }
+        onProgress: options.onProgress
       });
     } catch (error) {
       runtime.commands.deleteUnjoinedRoomInvite(room.room_id, inviteId);
@@ -725,7 +746,6 @@ async function invitePane(
       launch,
       next_steps: launch.next_steps
     };
-    if (!ok) process.exitCode = 1;
     return result;
   } finally {
     release();

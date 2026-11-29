@@ -33,7 +33,7 @@ import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../p
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
 import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-navigator.js";
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
-import { readSeatSnapshot } from "../seat-census.js";
+import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
 import {
@@ -41,6 +41,8 @@ import {
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
 import { createDeclaredRoom } from "./room-admin.js";
+import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderPaneInvite, type InviteCommandOptions } from "./room-invite.js";
+import type { LaunchAgent } from "../workspace-launch.js";
 import { resolveChatKick } from "./chat-kick.js";
 import { kickAndStop, previewKickStop } from "./kick-stop.js";
 import {
@@ -156,6 +158,7 @@ export interface ChatConsoleState {
   /** Images attached in this console; their markers survive room switches. */
   images?: ChatImages;
   theme_source?: string;
+  inviteOptions?: InviteCommandOptions;
   /** Coordination root whose rooms the strip lists. */
   anchor: string;
   /** Rooms this console has joined; it stays a member until chat exits. */
@@ -203,6 +206,7 @@ export interface ChatSessionOptions {
   show_turn_events: boolean;
   poll_ms?: number;
   theme_source?: string;
+  inviteOptions?: InviteCommandOptions;
   mouse?: boolean;
   herdr?: { pane_id: string; runner: HerdrRunner; socket_path?: string };
   // Inline mode prints into the terminal's normal screen instead of taking it
@@ -632,6 +636,22 @@ export async function runChatSession(
     redraw();
   };
   let memberMenu: MemberMenu | null = null;
+  let pendingInvite: Promise<void> | undefined;
+  const invite = (harness: LaunchAgent) => {
+    if (pendingInvite) { print("An invite is already in progress."); return; }
+    print(`Inviting ${seatHarnessLabel(harness)}…`);
+    pendingInvite = inviteToRoom(runtime, roomId, harness, identity, options.inviteOptions).then((result) => {
+      if (closed) return;
+      // The transcript includes the durable invite event. Keep the launch
+      // result too, since it explains the mode and any service/startup issue.
+      print(sanitizeChatText(result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result)));
+      refreshMembers();
+      refreshHeadless(true);
+      redraw();
+    }).catch((error) => {
+      if (!closed) print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+    }).finally(() => { pendingInvite = undefined; });
+  };
   const closeMemberMenu = () => {
     memberMenu = null;
     editor?.setModal(null);
@@ -641,7 +661,10 @@ export async function runChatSession(
     if (!memberMenu) return;
     const action = memberMenuKey(memberMenu, key);
     const target = memberMenu.target;
-    if (action === "close") closeMemberMenu();
+    if (typeof action === "object") {
+      closeMemberMenu();
+      invite(action.invite);
+    } else if (action === "close") closeMemberMenu();
     else if (action === "message" && target) {
       closeMemberMenu();
       editor?.setDraft(`@${target} ${editor.draft.line}`);
@@ -661,18 +684,21 @@ export async function runChatSession(
     }
     redraw();
   };
-  const openMemberMenu = (target?: string) => {
+  const openMemberMenu = (target?: string, pickInvite = false) => {
     if (roomTree) { print("Close /rooms before opening member actions."); return; }
     if (rolesPanel || blockersPanel || setPanel) { print("Close the current menu before opening member actions."); return; }
-    if (!editor) { print("Use /who to list members and /kick <agent> to remove one."); return; }
+    if (!editor) {
+      print(pickInvite ? "Usage: /invite <harness>" : "Use /who to list members, /kick <agent> to remove one, or /invite <harness> to add one.");
+      return;
+    }
     refreshMembers();
     // Lost members stay reachable: a message waits for them, and a kick ends the membership.
     const agents = [...members.filter(member => member.agent_id !== selfId && member.session_kind !== HUMAN_CHAT_SESSION_KIND)
       .map(member => member.agent_id), ...lostMembers.map(member => member.agent_id)];
     if (target && !agents.includes(target)) { print("That member has left the room."); return; }
-    if (!agents.length) { print("No agents in this room."); return; }
     rolesPanel = null;
     memberMenu = createMemberMenu(agents, target);
+    if (pickInvite) memberMenu.phase = "invite";
     editor?.setModal(onMemberMenuKey);
     redraw();
   };
@@ -2182,6 +2208,13 @@ export async function runChatSession(
         }
         return;
       }
+      case "invite": {
+        const harness = args.trim();
+        if (!harness) openMemberMenu(undefined, true);
+        else if (/\s/.test(harness)) print("Usage: /invite <harness>");
+        else invite(parseInviteHarness(harness));
+        return;
+      }
       case "members": {
         openMemberMenu();
         return;
@@ -2789,6 +2822,7 @@ export async function runChatSession(
     process.off("exit", restore);
     process.off("uncaughtExceptionMonitor", restore);
     stop();
+    await pendingInvite;
     if (fullscreen && exitReason) output.write(`${exitReason}\n`);
     else if (inline && exitReason) output.write(`\r\u001b[2K${exitReason}\n`);
     try {
