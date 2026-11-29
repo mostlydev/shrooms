@@ -112,13 +112,15 @@ chmod +x "$TRY_WORK/bin/tt"
 
 cat <<'TEXT'
 What to look for at 100x30 and 55x24:
-  - Enter /invite codex. Look for "you invited codex (pane)".
+  - Enter /invite codex. After the folder-trust and undo notice, look for
+    "Invited codex in a pane: confirmed (w1:p2)".
   - Enter /members. A blank terminal row separates the menu from the transcript.
     Press Up to select "Invite…" and Enter to open "Invite a harness".
-    Select claude and press Enter. Look for "you invited claude (pane)".
+    Select claude and press Enter. Look for "Invited claude in a pane: confirmed (w1:p3)".
   - Enter /who. Both members should say "(invited by you)".
   - Enter /invite codex again. Look for "codex is already live in this room".
   - Enter /quit to leave. This scenario uses a fake pane host and no real agents.
 Fail if either launch needs confirmation, the menu touches the transcript,
-the invite goes to a different room, or the duplicate invite adds another agent.
+the trust notice scrolls the invite result away, the invite goes to a different
+room, or the duplicate invite adds another agent.
 TEXT
