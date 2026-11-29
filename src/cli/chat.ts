@@ -21,6 +21,7 @@ import { interruptCodexHerdr } from "./codex-herdr-interrupt.js";
 import { ChatImages } from "./chat-images.js";
 import { chatThemeName, paintStyle, setChatTheme, terminalColorMode, themeStyle } from "./theme.js";
 import { ChatInputController, type ChatModalKey } from "./chat-input.js";
+import { ChatReadTracker, type ChatReadTrackerOptions } from "./chat-read-tracker.js";
 import { createRolesEditor, renderRolesEditor, rolesEditorKey, rolesEditorDraft, rolesEditorDirty, refreshRolesEditor, type RolesEditorState } from "./roles-editor.js";
 import { applyRoleChanges, liveAgents, parseRoleList, parseRoleSubject, roomRoleBlock } from "./role-commands.js";
 import { readUserRoleDefaults, harnessOf } from "../roles.js";
@@ -41,7 +42,7 @@ import {
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
 import { createDeclaredRoom } from "./room-admin.js";
-import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderPaneInvite, type InviteCommandOptions } from "./room-invite.js";
+import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
 import type { LaunchAgent } from "../workspace-launch.js";
 import { resolveChatKick } from "./chat-kick.js";
 import { kickAndStop, previewKickStop } from "./kick-stop.js";
@@ -213,6 +214,8 @@ export interface ChatSessionOptions {
   // over, so the terminal (or multiplexer) keeps scrollback, selection, and
   // copy. The pinned full-screen layout stays available behind --fullscreen.
   inline?: boolean;
+  /** Timing and clock overrides for visible-while-active message reading. */
+  read_presence?: ChatReadTrackerOptions;
 }
 
 // Native terminal scrollback owns wheel scrolling and selection. --fullscreen
@@ -376,6 +379,8 @@ export async function runChatSession(
     messages: attention.messages.filter(event => unreadReview!.includes(event.event_seq))
   };
   let visibleAttention = new Set<number>();
+  const readTracker = new ChatReadTracker(options.read_presence);
+  let acknowledgingVisible = false;
   let mouseActive = false;
   let releaseStatus: ReleaseNotice | undefined;
   const noticeEnabled = terminal && selfId.startsWith("human:") && isStandalone() && process.env.TT_NO_AUTO_UPDATE !== "1";
@@ -648,7 +653,10 @@ export async function runChatSession(
       if (closed) return;
       // The transcript includes the durable invite event. Keep the launch
       // result too, since it explains the mode and any service/startup issue.
-      print(sanitizeChatText(result.mode === "headless" ? renderHeadlessInvite(result) : renderPaneInvite(result)));
+      const notices = result.mode === "headless"
+        ? [renderHeadlessInvite(result)]
+        : renderChatPaneInvite(result, options.inviteOptions);
+      for (const notice of notices) print(sanitizeChatText(notice));
       refreshMembers();
       refreshHeadless(true);
       redraw();
@@ -882,6 +890,8 @@ export async function runChatSession(
   const deferredInline: string[] = [];
   const roleOptions = { contextPath: joined.canonical_path };
   const panelHeight = () => Math.max(3, dimensions().rows - 7 - renderAttention(attention, dimensions().columns - 1, dimensions().rows, formatContext()).lines.length);
+  const modalActive = () =>
+    roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null;
   const rolesPanelLines = () => roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
     : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
@@ -936,14 +946,15 @@ export async function runChatSession(
           externalEditorActive = true;
           if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
           if (inline) eraseComposer();
-          output.write("\u001b[?2026l\u001b[?2004l\u001b[?1000l\u001b[?1006l\u001b[?25h" + ENHANCED_KEYS_OFF + (fullscreen ? "\u001b[?1049l" : ""));
+          output.write("\u001b[?2026l\u001b[?2004l\u001b[?1004l\u001b[?1000l\u001b[?1006l\u001b[?25h" + ENHANCED_KEYS_OFF + (fullscreen ? "\u001b[?1049l" : ""));
+          readTracker.resetVisible();
           mouseActive = false;
           editor?.suspend();
         },
         resume: () => {
           externalEditorActive = false;
           if (closed) return;
-          output.write((fullscreen ? "\u001b[?1049h" : "") + "\u001b[?2004h" + ENHANCED_KEYS_ON + (fullscreen && options.mouse ? "\u001b[?1000h\u001b[?1006h" : ""));
+          output.write((fullscreen ? "\u001b[?1049h" : "") + "\u001b[?2004h\u001b[?1004h" + ENHANCED_KEYS_ON + (fullscreen && options.mouse ? "\u001b[?1000h\u001b[?1006h" : ""));
           previousFrame = null;
           syncMouse();
           editor?.resume();
@@ -1203,7 +1214,7 @@ export async function runChatSession(
     const history = evicted.map(entry => entry.text);
     nativeScrollLedger.commit(evicted.map(entry => transcript.eventSeqForRow(entry.row)));
     // An unchanged frame is already on screen, so a visit it shows is complete.
-    if (!history.length && inlineFrame?.inline_top && JSON.stringify(frame) === JSON.stringify(inlineFrame)) { completeUnreadVisit(frame); return; }
+    if (!history.length && inlineFrame?.inline_top && JSON.stringify(frame) === JSON.stringify(inlineFrame)) { completeUnreadVisit(frame); syncVisibleRead(); return; }
     output.write("\u001b[?2026h" + appendNativeHistory(history, size.rows) + "\u001b[H\u001b[J" + frame.lines.join("\r\n") +
       `\u001b[${frame.cursor.row + 1};${frame.cursor.col + 1}H\u001b[?2026l`);
     inlineFrame = frame;
@@ -1214,6 +1225,7 @@ export async function runChatSession(
     visibleAttention = new Set([...(frame.attention ?? []), ...(frame.human_messages ?? [])].map(hit => hit.event_seq));
     syncMouse();
     completeUnreadVisit(frame);
+    syncVisibleRead();
   };
   const freezeInlineHistory = () => {
     transcript.setOutputBuffered(true);
@@ -1305,6 +1317,7 @@ export async function runChatSession(
     const up = frame.lines.length - 1 - frame.cursor.row;
     output.write(`\r${up > 0 ? `\u001b[${up}A` : ""}${frame.cursor.col > 0 ? `\u001b[${frame.cursor.col}C` : ""}\u001b[?2026l`);
     syncMouse();
+    syncVisibleRead();
   };
   // Inline output must not land on top of the composer: erase it, print the
   // line, then redraw the draft underneath.
@@ -1355,6 +1368,7 @@ export async function runChatSession(
         output.write(diffChatFrame(previousFrame, frame));
         previousFrame = frame;
         completeUnreadVisit(frame);
+        syncVisibleRead();
       } catch (error) {
         failure = error;
         stop();
@@ -1429,7 +1443,6 @@ export async function runChatSession(
     if (!fullscreen) print("The room has closed.");
   };
   const restore = () => {
-    options.input.off("data", resumeNativeScrollOnInput);
     chatLinks?.close();
     chatLinks = undefined;
     nativeScroll?.close();
@@ -1437,13 +1450,13 @@ export async function runChatSession(
     editor?.close();
     if (inlineActive) {
       eraseComposer();
-      output.write("\u001b[?2026l\u001b[?2004l\u001b[?1000l\u001b[?1006l" + ENHANCED_KEYS_OFF);
+      output.write("\u001b[?2026l\u001b[?2004l\u001b[?1004l\u001b[?1000l\u001b[?1006l" + ENHANCED_KEYS_OFF);
       inlineActive = false;
     }
     if (!screenActive) return;
     screenActive = false;
     output.write(
-      "\u001b[?2026l\u001b[?1000l\u001b[?1006l\u001b[?2004l" + ENHANCED_KEYS_OFF + "\u001b[?1049l\u001b[?25h"
+      "\u001b[?2026l\u001b[?1000l\u001b[?1006l\u001b[?1004l\u001b[?2004l" + ENHANCED_KEYS_OFF + "\u001b[?1049l\u001b[?25h"
     );
   };
   const stop = () => {
@@ -1597,6 +1610,7 @@ export async function runChatSession(
     const { columns, rows } = dimensions();
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     const height = unreadReview !== null ? reviewTranscriptHeight()
+      : inline ? inlineTopTranscriptHeight(topViewportInput())
       : chatTranscriptHeight({ draft, columns, rows, room_path: joined.canonical_path });
     if (!height) return;
     if (transcript.following && transcript.oldestEventSeq !== undefined) {
@@ -1850,6 +1864,44 @@ export async function runChatSession(
       acknowledge(String(event.event_seq));
     }
   };
+  const liveVisibleHumanMessages = (): number[] => {
+    if (!terminal || closed || !selfId.startsWith("human:") || unreadReview !== null ||
+        modalActive() || nativeAway || externalEditorActive) {
+      return [];
+    }
+    const raw = inline
+      ? inlineFrame?.inline_top
+        ? (inlineFrame.human_messages ?? []).map(hit => hit.event_seq)
+        : [...new Set(inlineHumanRows.values())]
+      : (previousFrame?.human_messages ?? []).map(hit => hit.event_seq);
+    return raw.filter(seq => !humanAcknowledged.has(seq));
+  };
+  const acknowledgeVisibleRead = (seqs: number[]) => {
+    if (acknowledgingVisible || !seqs.length || closed || !selfId.startsWith("human:")) return;
+    const targets = seqs.filter(seq => attention.messages.some(event => event.event_seq === seq));
+    if (!targets.length) return;
+    acknowledgingVisible = true;
+    try {
+      for (const seq of targets) runtime.commands.acknowledgeHumanMessage(identity, { room_id: roomId, event_seq: seq });
+      refreshAttention();
+    } catch { /* Room closed or already acknowledged; ignore. */ } finally {
+      acknowledgingVisible = false;
+    }
+  };
+  const syncVisibleRead = () => {
+    if (acknowledgingVisible) return;
+    acknowledgeVisibleRead(readTracker.syncVisible(liveVisibleHumanMessages()));
+  };
+  const onOperatorActivity = () => {
+    if (closed || unreadReview !== null) return;
+    acknowledgeVisibleRead(readTracker.recordActivity());
+    syncVisibleRead();
+  };
+  const onFocusChange = (focused: boolean) => {
+    if (closed) return;
+    acknowledgeVisibleRead(readTracker.setFocused(focused));
+    if (focused) syncVisibleRead();
+  };
   const completeUnreadVisit = (frame: ChatFrame) => {
     const seq = pendingVisit;
     if (seq === undefined || !frame.human_messages?.some(hit => hit.event_seq === seq)) return;
@@ -1877,6 +1929,7 @@ export async function runChatSession(
     if (rolesPanel || roomTree || memberMenu || closed || externalEditorActive) return false;
     const opening = unreadReview === null;
     if (opening) {
+      readTracker.resetVisible();
       const frame = inline ? inlineFrame : previousFrame;
       const visible = new Set(includeVisible ? [] : frame?.human_messages?.map(hit => hit.event_seq));
       unreadReview = attention.messages.filter(event => !visible.has(event.event_seq) &&
@@ -1962,6 +2015,7 @@ export async function runChatSession(
         // Persist first: a failed write must leave the current view intact.
         clearedThrough = runtime.commands.clearHumanChat(identity, { room_id: roomId }).event_seq;
         transcript.clear();
+        readTracker.resetVisible();
         inlinePinHistory.reset();
         nativeScrollLedger.reset();
         inlineHistoryInitialized = false;
@@ -2533,8 +2587,9 @@ export async function runChatSession(
         if (closed) return;
         const away = scroll.offset_from_bottom > 0;
         const awayChanged = away !== nativeAway;
-        if (away && awayChanged) { freezeInlineHistory(); paintBrowsingFrame(); }
+        if (away && awayChanged) { readTracker.resetVisible(); freezeInlineHistory(); paintBrowsingFrame(); }
         nativeAway = away;
+        if (awayChanged || scroll.offset_from_bottom > 0) readTracker.recordActivity();
         const seqs = unreadReview === null ? nativeScrollLedger.observe(scroll) : [];
         transcript.markHumanMessagesTraversed(seqs);
         acknowledgeTraversed();
@@ -2546,12 +2601,15 @@ export async function runChatSession(
     if (fullscreen) {
       screenActive = true;
       output.write(
-        "\u001b[?1049h\u001b[?2004h" + ENHANCED_KEYS_ON +
+        "\u001b[?1049h\u001b[?2004h\u001b[?1004h" + ENHANCED_KEYS_ON +
           (options.mouse === true ? "\u001b[?1000h\u001b[?1006h" : "")
       );
       editor = new ChatInputController({
         input: options.input,
         columns: dimensions().columns - 1,
+        onOperatorInput: nativeScroll ? resumeNativeScrollOnInput : undefined,
+        onActivity: onOperatorActivity,
+        onFocusChange,
         onChange: () => {
           if (editor?.draft.line && editor.draft.line !== hintDraft) { hint = null; interruptHint = null; hintDraft = undefined; }
           redraw();
@@ -2613,10 +2671,13 @@ export async function runChatSession(
       const row = await queryCursorRow(options.input, output);
       const rows = dimensions().rows;
       if (row !== null && row < rows) output.write("\n".repeat(rows - row));
-      output.write("\u001b[?2004h" + ENHANCED_KEYS_ON);
+      output.write("\u001b[?2004h\u001b[?1004h" + ENHANCED_KEYS_ON);
       editor = new ChatInputController({
         input: options.input,
         columns: dimensions().columns - 1,
+        onOperatorInput: nativeScroll ? resumeNativeScrollOnInput : undefined,
+        onActivity: onOperatorActivity,
+        onFocusChange,
         onChange: () => {
           if (editor?.draft.line) interruptHint = null;
           drawComposer();
@@ -2638,20 +2699,25 @@ export async function runChatSession(
         transformPaste: (text) => images.fromPastedText(text),
         onClick,
         onQuit: stop,
-        // Scrollback belongs to the terminal in this mode.
-        onBottom: () => {},
-        onScroll: () => {},
+        // Scrollback belongs to the terminal in append mode; when the inline
+        // top viewport owns the screen, keyboard scrolling traverses it live.
+        onBottom: () => {
+          if (!inlineTopMode()) return;
+          transcript.scrollToBottom();
+          redraw();
+        },
+        onScroll: (kind, amount) => {
+          if (!inlineTopMode()) return;
+          const height = inlineTopTranscriptHeight(topViewportInput());
+          if (!height) return;
+          scrollHistory(amount * (kind === "pages" ? Math.max(1, height - 1) : 1));
+        },
         completionCount: (draft) => completionsFor(draft).length,
         complete: (draft, index) => {
           const matches = completionsFor(draft);
           return matches[Math.min(index, matches.length - 1)]?.draft ?? null;
         }
       });
-      // A data listener starts input flowing. On Windows, a cooked read can
-      // discard the pending resize from `tt up` before raw mode is enabled.
-      // Attach only after the editor owns raw mode, preserving its restoration
-      // on exit. Still resume the viewport before the editor handles each key.
-      if (nativeScroll) options.input.prependListener("data", resumeNativeScrollOnInput);
       drawComposer();
     } else {
       rl = readline.createInterface({ input: options.input, terminal: false });
@@ -2788,6 +2854,7 @@ export async function runChatSession(
         if (!closed) {
           checkReceipts();
           if (result.events.some(event => event.event_type === "message_sent") || statusStale) refreshAttention();
+          syncVisibleRead();
         }
         const interruptChanged = (interruptIndicators.size > 0 || interruptHint !== null) &&
           interruptSignature() !== lastInterruptSignature;

@@ -20,6 +20,13 @@ changes will be called out under **Breaking changes**.
 
 - Restyled the loopback browser keeper and set approval pages (along with their launch-test and confirmation views) with a self-contained modern sans-serif layout, inline mushroom mark, and warm light/dark theme (`prefers-color-scheme`) under a per-request CSP style nonce while keeping session identity, PID, replacement warnings, full folder paths, and separated Approve/Decline buttons clear.
 
+### Fixed
+
+- Keep the chat pane-invite result visible after long folder-trust and undo notices.
+- Sending a message to a live `tt chat` operator console (`human_chat`) now reports `delivery_status: "receiver"` instead of `"unreachable"`, reserving `"unreachable"` for dead, stale, or missing consoles.
+- Node-based CLI installs fall back to built-in SQLite when the installed native addon targets another Node version. When the fallback is unavailable, the CLI reports how to rebuild the addon.
+- `tt chat` now marks human-directed messages as read once they stay visible in the live viewport while the terminal is focused (`CSI ?1004h` where supported) and the operator is active (with presence timeout and idle/background/unfocused protection), and enables keyboard live-scroll acknowledgement in inline top-viewport mode while keeping Ctrl-G unread reviews acknowledging only the selected target.
+
 ## [0.45.0] — 2026-11-29
 
 Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).

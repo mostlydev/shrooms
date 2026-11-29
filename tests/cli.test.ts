@@ -3887,6 +3887,49 @@ describe("tt room", () => {
     for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  test("tt msg send to a live vs gone human_chat console reports receiver vs unreachable", async () => {
+    const registry: string[] = [];
+    const { project } = setupIsolatedCli(registry);
+    const liveConsole = deriveHumanCliIdentity({ agentId: "human:op:chat:live", sessionKind: "human_chat" });
+    const deadPid = spawnSync("true").pid;
+    const service = new TalkingStickService();
+    try {
+      service.joinPath({ agent_id: liveConsole.agent_id, context_path: project, process_metadata: liveConsole.process_metadata });
+      service.joinPath({
+        agent_id: "human:op:chat:gone",
+        context_path: project,
+        process_metadata: { ...liveConsole.process_metadata, pid: deadPid, display_name: "op" }
+      });
+    } finally {
+      service.close();
+    }
+
+    process.env.TT_HARNESS_AGENT_ID = "claude:sender";
+    await captureStdout(["join", project, "--json"]);
+
+    const liveJson = JSON.parse(await captureStdout(["msg", "send", "human:op:chat:live", "reply to live console", "--path", project, "--json"]));
+    expect(liveJson).toMatchObject({
+      delivery_status: "receiver",
+      delivery_target: "human:op:chat:live",
+      deliveries: [{ agent_id: "human:op:chat:live", status: "receiver" }]
+    });
+
+    const liveText = await captureStdout(["msg", "send", "human:op:chat:live", "text reply", "--path", project, "--text"]);
+    expect(liveText).toContain("Delivery to human:op:chat:live: receiver.");
+
+    const goneJson = JSON.parse(await captureStdout(["msg", "send", "human:op:chat:gone", "reply to gone console", "--path", project, "--json"]));
+    expect(goneJson).toMatchObject({
+      delivery_status: "unreachable",
+      delivery_target: "human:op:chat:gone",
+      deliveries: [{ agent_id: "human:op:chat:gone", status: "unreachable" }]
+    });
+
+    const goneText = await captureStdout(["msg", "send", "human:op:chat:gone", "text reply to gone", "--path", project, "--text"]);
+    expect(goneText).toContain("Delivery to human:op:chat:gone: unreachable.");
+
+    for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   test("list --all keeps live members by liveness, not recency, and orders rooms newest first", async () => {
     const registry: string[] = [];
     const { project } = setupIsolatedCli(registry);

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { PassThrough } from "node:stream";
+import { Terminal } from "@xterm/headless";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { TalkingStickCommands } from "../src/commands.js";
 import { openDatabase } from "../src/db.js";
@@ -389,26 +390,39 @@ describe("inviting from chat", () => {
     t: ReturnType<typeof createTestEnv>,
     inviteOptions: InviteCommandOptions,
     terminal: boolean,
-    check: (input: PassThrough, seen: (text: string) => boolean) => Promise<void>
+    check: (input: PassThrough, seen: (text: string) => boolean, screen: () => Promise<string>) => Promise<void>
   ) {
     const input = new PassThrough();
     const output = Object.assign(new PassThrough(), { columns: 55, rows: 24 });
+    const vt = terminal ? new Terminal({ cols: 55, rows: 24, allowProposedApi: true }) : undefined;
     let transcript = "";
-    output.on("data", (chunk) => { transcript += chunk.toString(); });
+    output.on("data", (chunk) => {
+      const text = chunk.toString();
+      transcript += text;
+      vt?.write(text);
+    });
+    const screen = async () => {
+      if (!vt) return transcript;
+      await new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
+      const buffer = vt.buffer.active;
+      return Array.from({ length: vt.rows }, (_, row) =>
+        buffer.getLine(buffer.viewportY + row)?.translateToString(true) ?? "").join("\n");
+    };
     const chat = runChatSession({
       runtime: t.runtime,
       identity: deriveHumanCliIdentity({ username: "try-lead", sessionKind: "human_chat" }),
       context_path: t.room.canonical_path, room_id: t.room.room_id, inviteOptions,
-      input, output, terminal, color: false, history: 0, show_turn_events: false, poll_ms: 5
+      input, output, terminal, inline: terminal, color: false, history: 0, show_turn_events: false, poll_ms: 5
     });
     const seen = (text: string) => transcript.includes(text);
     try {
       await vi.waitFor(() => expect(seen("Talking Stick chat")).toBe(true));
-      await check(input, seen);
+      await check(input, seen, screen);
     } finally {
       if (terminal) input.write("\u0004");
       else input.end("/quit\n");
       await chat;
+      vt?.dispose();
     }
   }
 
@@ -467,14 +481,18 @@ describe("inviting from chat", () => {
     await chatInvite(t, {
       ...t.inviteOptions, runner: herdr.runner, joinTimeoutMs: 0,
       readStartTime: (pid) => herdr.startTimes.get(pid) ?? null
-    }, true, async (input, seen) => {
+    }, true, async (input, seen, screen) => {
       input.write("/members\r");
       await vi.waitFor(() => expect(seen("Invite…")).toBe(true));
       input.write("\r");
       await vi.waitFor(() => expect(seen("Invite a harness")).toBe(true));
       input.write("\r");
-      // A long trust and undo notice can push the earlier summary off-screen.
-      await vi.waitFor(() => expect(seen("you invited claude (pane)")).toBe(true));
+      await vi.waitFor(async () => {
+        const visible = await screen();
+        expect(visible).toContain("you invited claude (pane)");
+        expect(visible).toContain("Invited claude in a pane");
+        expect(visible).toContain("~/.claude.json");
+      });
       expect(herdr.calls.filter(([group, action]) => group === "agent" && action === "start")).toHaveLength(1);
       expect(t.commands.listRoomInvites({ room_id: t.room.room_id })).toMatchObject([
         { harness: "claude", mode: "pane", invited_by: "human:try-lead" }
