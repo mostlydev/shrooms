@@ -16,6 +16,10 @@ changes will be called out under **Breaking changes**.
 - `rooms up --panes` (alias `--pane`, also accepted on `rooms invite`) moves a headless room into Herdr or tmux panes: each worker is stopped and its own session reopened in a pane, one seat per harness throughout. Pane host and launches are checked before anything stops, the exact worker process must be gone before its pane opens, every step is recorded first so a rerun finishes or reports an interrupted move, and a pane that definitely failed to open puts the same worker back. Claude, Codex and OpenCode resume their session; Grok, Antigravity and workers without a session open fresh and say why. `--print` previews it, `tt chat` shows a line per agent, and saved sets are refused.
 - Invite a harness from chat with `/invite <harness>` or **Invite…** in `/members`. Chat opens a pane in Herdr or tmux and starts a headless worker elsewhere.
 
+### Changed
+
+- Restyled the loopback browser keeper and set approval pages (along with their launch-test and confirmation views) with a self-contained modern sans-serif layout, inline mushroom mark, and warm light/dark theme (`prefers-color-scheme`) under a per-request CSP style nonce while keeping session identity, PID, replacement warnings, full folder paths, and separated Approve/Decline buttons clear.
+
 ## [0.45.0] — 2026-11-29
 
 Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).
@@ -33,6 +37,7 @@ Full notes: [`docs/releases/0.45.0.md`](docs/releases/0.45.0.md).
 
 ### Fixed
 
+- `rooms up` in a Herdr or tmux pane no longer holds the calling pane for 120 seconds when one agent's join cannot be proven (#367). An agent that joined and matches its pane by session and process, but recorded no process start time, is reported once as `joined_unverified` and stops holding the wait; it is not a failure, and the next `rooms up` keeps it instead of treating its pane as a leftover. When the calling pane becomes chat, the launcher waits at most 15 seconds, then opens chat; agents that have not joined yet are reported as still starting and appear in chat when they join. `--json`, non-terminal and agent shells, `--new-tab`, `--new-workspace`, `rooms invite --pane`, `rooms move` and an explicit `--timeout` keep the full wait. The unverified-join message only mentions Windows on Windows.
 - The chat blocker picker shows the selected blocker’s full text, with scrolling for longer bodies. In a short terminal, press Enter to open the reader.
 - `rooms up --headless` run from another folder of a room now reuses or restarts that room's stopped worker for the harness (keeping its recorded folder) instead of adding a second worker record.
 - A blocked `rooms up --print` preview no longer prints `launch` on the chat or agent rows or emits launch steps above failed preflight checks; it states that nothing will launch until the failed checks pass.

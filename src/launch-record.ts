@@ -12,6 +12,9 @@ export type LaunchAgentState =
   | "starting"
   | "started"
   | "confirmed"
+  // Joined and matches the pane by session and pid, but recorded no process
+  // start time, so the process incarnation is not verified.
+  | "joined_unverified"
   | "blocked"
   | "ambiguous"
   | "failed";

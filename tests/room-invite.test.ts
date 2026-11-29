@@ -24,6 +24,7 @@ import { prepareServerRoot } from "../src/server/root.js";
 import { serverPaths } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import type { Runtime } from "../src/cli/runtime.js";
+import { DEFAULT_JOIN_TIMEOUT_MS } from "../src/workspace-launch-run.js";
 import { FakeHerdr } from "./fixtures/fake-herdr.js";
 
 const cleanup: Array<() => void> = [];
@@ -598,6 +599,28 @@ describe("tt invite pane path (inside Herdr/tmux)", () => {
     const record = readLaunchRecord(t.dataDir, t.room.canonical_path);
     expect(record?.agents.claude?.model).toBe("claude-opus-4-6");
   });
+});
+
+test("a pane invite keeps the full join wait and reports join_timed_out", async () => {
+  const t = createTestEnv({ withHerdr: true });
+  const herdr = new FakeHerdr();
+  herdr.startBehavior.codex = "never_joins";
+  let clock = 0;
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  let result;
+  try {
+    result = await t.runInvite(["codex", "--pane"], {
+      runner: herdr.runner,
+      readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
+      sleep: async (ms) => { clock += ms; },
+      now: () => clock
+    });
+  } finally { stderr.mockRestore(); }
+  expect(clock).toBe(DEFAULT_JOIN_TIMEOUT_MS);
+  expect(result.status).toBe("partial");
+  expect(result.agent).toMatchObject({ state: "started", join_timed_out: true });
+  expect(result.agent.still_starting).toBeUndefined();
+  expect(process.exitCode).toBe(1);
 });
 
 describe("findOccupiedSeat", () => {

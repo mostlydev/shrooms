@@ -71,7 +71,10 @@ export function proveMemberInPane(
   // read its own process start still cannot be told from a reused pid.
   const recordedStart = member.harness_process_started_at?.trim();
   if (!recordedStart) {
-    return { confirmed: false, unrecordedStart: true, reason: `${member.agent_id} matches the session and ${executable} pid ${pid} in pane ${herdrAgent.pane_id}, but recorded no process start time, so its join cannot be proven. One possible cause is a Windows account that cannot inspect processes, such as Codex's sandbox; see the README note on Windows join confirmation.` };
+    const windows = (deps.platform ?? process.platform) === "win32"
+      ? " One possible cause is a Windows account that cannot inspect processes, such as Codex's sandbox; see the README note on Windows join confirmation."
+      : "";
+    return { confirmed: false, unrecordedStart: true, reason: `${member.agent_id} joined and matches the session and ${executable} pid ${pid} in pane ${herdrAgent.pane_id}, but its join recorded no process start time, so it is not verified.${windows}` };
   }
   if (deps.readStartTime(pid)?.trim() !== recordedStart) {
     return { confirmed: false, reason: `${executable} pid ${pid} is a different process incarnation.` };
