@@ -306,6 +306,9 @@ In Herdr, install its session integrations for the agents you will launch, for e
 each pane's session ID. `tt up --print` reports missing or unverified integrations. tmux needs
 no Herdr integration. On Windows, join confirmation also needs access to process details through
 PowerShell/CIM. If the shell cannot read a process's creation time, that join stays unconfirmed.
+An agent that joins and matches its pane by session and process, but recorded no process start
+time on any platform, is reported once as `joined_unverified`. It counts as joined, never holds
+the wait and is not a failure.
 
 On macOS and Linux, `tt up --agents opencode` uses a private server for OpenCode 2.4 and later
 2.x releases. It runs the exact executable on the launcher's `PATH`, so put the V2 executable
@@ -338,6 +341,11 @@ never replaced by another.
   tmux already submits startup commands without waiting for readiness. Cancelling startup kills
   its outstanding Herdr CLI children; inspect recorded panes before retrying an uncertain start.
   `--timeout 120s` bounds that join observation in addition to each startup timeout.
+  When the invoking pane becomes chat, `tt up` waits at most 15 seconds for joins, then opens
+  chat. An agent that has not joined by then is reported as still starting, not as a failure, and
+  appears in the chat transcript when it joins. `--json`, a redirected terminal, an agent's shell,
+  `--new-tab`, `--new-workspace`, `tt invite --pane`, `tt move` and an explicit `--timeout` keep
+  the full wait (120 seconds by default) and report agents that never joined as timed out.
 - Panes start in the directory you launch from and are pinned to one room (`TT_ROOM`, and
   `tt chat --in` for the console): the room an ordinary `tt join` there selects, or the one named
   with `--in`. A room that does not exist yet is created only after preflight passes.
