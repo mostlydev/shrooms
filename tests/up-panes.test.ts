@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,7 +45,7 @@ function permissions(harness: Harness) {
 }
 
 // Every identity and path is pinned: the suite runs inside agent sessions with harness markers set.
-function setup(options: { herdr?: boolean } = {}) {
+function setup(options: { herdr?: boolean; ticking?: boolean } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-panes-")));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home");
@@ -83,7 +84,8 @@ function setup(options: { herdr?: boolean } = {}) {
   const live = new Map<number, "alive" | "gone" | "unknown">();
   const liveness = vi.fn((pid: number) => live.get(pid) ?? "gone");
   let clock = Date.parse("2026-11-29T10:00:00.000Z");
-  const now = () => clock;
+  // A ticking clock moves on every read, as real time does between a launch and the row written after it.
+  const now = () => options.ticking ? clock++ : clock;
   // The stand-in server: a stopped worker's process exits on the next poll unless the test holds it.
   const holding = new Set<string>();
   const serverTick = () => {
@@ -458,6 +460,63 @@ describe("rooms up --panes", () => {
     expect(again.agents).toMatchObject([{ agent: "codex", state: "restored" }]);
     expect(t.store.worker("shrooms-codex")!.desired).toBe("running");
     expect(t.herdrWrites()).toHaveLength(writes);
+  });
+
+  test("under an advancing clock, closing an unconfirmed pane still restores the worker", async () => {
+    const t = setup({ ticking: true });
+    t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
+    t.herdr.startBehavior.codex = "timeout";
+    const [codex] = (await t.up(["--json"])).agents;
+    expect(codex).toMatchObject({ state: "uncertain", pane_id: expect.any(String) });
+    // The row written after the launch is later than the launch record, and says the agent never proved it ran.
+    expect(t.handoff("shrooms-codex")).toMatchObject({ state: "pane_opened", pane_ran: false, opening_at: expect.any(String) });
+    t.advance(60_000);
+    t.herdr.panes.delete(codex.pane_id);
+    const again = await t.up(["--json"]);
+    expect(again.agents).toMatchObject([{ agent: "codex", state: "restored" }]);
+    expect(t.store.worker("shrooms-codex")!.desired).toBe("running");
+  });
+
+  test("a held worker is not moved and its repair command is named", async () => {
+    const t = setup();
+    t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
+    t.store.hold("shrooms-codex", "prior_generation_alive", new Date(t.now()).toISOString());
+    const before = t.audit("shrooms-codex").length;
+    const result = await t.up(["--json"]);
+    expect(result.agents).toMatchObject([{ agent: "codex", worker_id: "shrooms-codex", state: "skipped",
+      detail: "Headless worker shrooms-codex is held (prior_generation_alive); it was not moved." }]);
+    expect(result.agents[0].next).toContain("then run rooms up --panes again");
+    expect(t.store.worker("shrooms-codex")!.desired).toBe("running");
+    expect(t.audit("shrooms-codex")).toHaveLength(before);
+    expect(t.herdrWrites()).toHaveLength(0);
+  });
+
+  test("a session that is live in another room is not reopened here", async () => {
+    const t = setup();
+    t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
+    const elsewhere = path.join(t.root, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    execFileSync("git", ["init", "-q", elsewhere]);
+    const other = t.runtime.commands.openRoom({ context_path: elsewhere });
+    const readState = t.runtime.commands.getRoomState.bind(t.runtime.commands);
+    t.runtime.commands.getRoomState = ((input: Parameters<typeof readState>[0]) => {
+      const state = readState(input);
+      return input.room_id !== other.room_id ? state : { ...state, members: [...state.members,
+        { agent_id: "codex:elsewhere", harness_name: "codex", status: "active", session_kind: "harness_cli",
+          process_liveness: "alive", harness_session_id: `harness:${CODEX_SESSION}` } as RoomMember] };
+    }) as typeof t.runtime.commands.getRoomState;
+    const result = await t.up(["--json"]);
+    expect(result.agents).toMatchObject([{ agent: "codex", state: "skipped",
+      detail: expect.stringContaining("is live in another room") }]);
+    expect(t.store.worker("shrooms-codex")!.desired).toBe("running");
+    expect(t.herdrWrites()).toHaveLength(0);
+  });
+
+  test("a marked folder trust is shown with its undo in the text output", async () => {
+    const t = setup();
+    t.addWorker("shrooms-codex", "codex", { session: CODEX_SESSION });
+    const text = (await t.up(["--text"])) as string;
+    expect(text).toMatch(/folder trust: marked — .*Undo: /);
   });
 
   test("a resumed pane that does not join is reported with the move's join-window line", async () => {

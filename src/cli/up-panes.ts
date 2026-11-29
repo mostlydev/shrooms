@@ -9,6 +9,7 @@ import { resolveContextPath } from "../path-resolution.js";
 import { preTrustFolder, type PreTrustResult } from "../pre-trust.js";
 import type { ProcessInspector } from "../process-utils.js";
 import { realDirectoryPath, roomResolver, seatHarnessLabel, workerBelongsToRoom } from "../seat-census.js";
+import { holdRemedy } from "../server/hold-remedy.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { STOP_GRACE_MS, type ProcessLivenessReader } from "../server/daemon.js";
 import {
@@ -286,7 +287,9 @@ export async function handlePanesUp(runtime: Runtime, parsed: ParsedCommand, opt
         continue;
       }
       entry.pre_trust = preTrustFolder(entry.agent, entry.cwd, { preview: false, env, homeDir: options.homeDir, now });
-      entry.record = appendPaneHandoff(writer, entry.worker.worker_id, { ...entry.record!, state: "pane_opening", at: at() }, actor);
+      const openingAt = at();
+      entry.record = appendPaneHandoff(writer, entry.worker.worker_id,
+        { ...entry.record!, state: "pane_opening", opening_at: openingAt, at: openingAt }, actor);
       entry.phase = "pane_opening";
       step(`${entry.agent}: opening a pane (${entry.mode === "resume" ? `resume ${entry.session_id}` : "fresh"})`);
     }
@@ -318,6 +321,18 @@ export async function handlePanesUp(runtime: Runtime, parsed: ParsedCommand, opt
 }
 
 /** One entry per harness that has a headless worker in the room; the rest are reported as skipped. */
+/** The path of another open room where a live member uses this harness session, if any. */
+function sessionInAnotherRoom(runtime: Runtime, roomId: string, session: string): string | null {
+  for (const other of runtime.commands.listRooms({ read_only: true }).rooms) {
+    if (other.room_id === roomId || other.state === "closed") continue;
+    const members = runtime.commands.getRoomState({ room_id: other.room_id, read_only: true }).members;
+    if (members.some((member) => member.process_liveness !== "gone" && member.harness_session_id === `harness:${session}`)) {
+      return other.canonical_path;
+    }
+  }
+  return null;
+}
+
 function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members: RoomMember[], skipped: PaneHandoffAgent[],
   trust: { env?: NodeJS.ProcessEnv; homeDir?: string }): Entry[] {
   let workers: ServerWorkerStatus[];
@@ -363,6 +378,13 @@ function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members
     }
     const { worker, record } = chosen;
     const inflight = inFlight.includes(chosen);
+    // A held worker is not moved: its hold (an earlier process still alive, a failed
+    // resume) has to be cleared first, or a pane would open over an unresolved state.
+    if (!inflight && worker.hold_reason) {
+      skip(worker, `Headless worker ${worker.worker_id} is held (${worker.hold_reason}); it was not moved.`,
+        `${holdRemedy(worker.worker_id, worker.hold_reason)}, then run rooms up --panes again.`);
+      continue;
+    }
     if (inflight && record!.room_id !== room.room_id) {
       skip(worker, `Headless worker ${worker.worker_id} is moving to a pane of another room (${record!.room_path}); nothing was touched.`);
       continue;
@@ -379,6 +401,13 @@ function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members
       continue;
     }
     const session = inflight ? record!.session_id : latestSession;
+    // A session that a live member of another room is using is not this room's to reopen.
+    const elsewhere = !inflight && session ? sessionInAnotherRoom(runtime, room.room_id, session) : null;
+    if (elsewhere) {
+      skip(worker, `Session ${session} of headless worker ${worker.worker_id} is live in another room (${elsewhere}); nothing was touched.`,
+        `Check tt server status ${worker.worker_id}.`);
+      continue;
+    }
     const chosenMode = inflight ? { mode: record!.mode, fresh_reason: record!.fresh_reason } : chooseMode(agent, session);
     const spec = readSpec(db, worker.worker_id);
     const cwd = realDirectoryPath(spec.cwd);
@@ -425,9 +454,12 @@ interface Inspection {
 function inspectEarlierPane(entry: Entry, record: LaunchRecord | null, runner: HerdrRunner, members: RoomMember[]): Inspection {
   const handoff = entry.record!;
   const launch = record?.agents[entry.agent];
-  const ours = launch && launch.updated_at >= handoff.at ? launch : undefined;
+  // The launch record entry is ours when it was written at or after the pane_opening
+  // step. Later handoff rows carry a later time, so that step's own time is the mark.
+  const ours = launch && launch.updated_at >= (handoff.opening_at ?? handoff.at) ? launch : undefined;
   const paneId = handoff.pane_id ?? ours?.pane_id ?? null;
-  const ran = ours ? ["started", "confirmed", "blocked"].includes(ours.state) : Boolean(handoff.pane_id);
+  // What the launch itself recorded wins; older rows fall back to the launch record.
+  const ran = handoff.pane_ran ?? (ours ? ["started", "confirmed", "blocked"].includes(ours.state) : Boolean(handoff.pane_id));
   const joined = members.find((member) => isLiveMember(member, entry.agent) && member.process_liveness !== "gone" &&
     !isWorkerMember(member, entry.worker) &&
     (member.agent_id === ours?.member_id || (entry.mode === "resume" && member.harness_session_id === `harness:${entry.session_id}`)));
@@ -614,7 +646,7 @@ function settleLaunch(entry: Entry, launched: LaunchAgentOutcome | undefined, co
     return;
   }
   if (launched?.state === "started" || launched?.state === "blocked") {
-    save("pane_opened");
+    save("pane_opened", { pane_ran: true });
     const why = launched.state === "blocked" ? `${entry.agent} in pane ${paneId} is waiting on a dialog.` : joinWindowLine(entry.agent, paneId!);
     entry.result = outcome(entry, "opened", paneId, why, "Answer any prompt in that pane; run rooms up --panes again to check its join.");
     return;
@@ -625,7 +657,7 @@ function settleLaunch(entry: Entry, launched: LaunchAgentOutcome | undefined, co
     restore(entry, context, paneId, launched.detail || "The pane could not be opened.");
     return;
   }
-  save("pane_opened", { detail: launched?.detail });
+  save("pane_opened", { detail: launched?.detail, pane_ran: false });
   entry.result = outcome(entry, "uncertain", paneId,
     `The pane launch for ${entry.agent} is unconfirmed${paneId ? ` in pane ${paneId}` : ""}: ${launched?.detail ?? "no outcome"}. Headless worker ${entry.worker.worker_id} stays stopped.`,
     paneId ? `Check pane ${paneId}: if ${entry.agent} is not running there, close it and run rooms up --panes again to restore ${entry.worker.worker_id}.`
@@ -679,6 +711,11 @@ export function renderPanes(result: PaneHandoffResult): string {
       const mode = agent.mode === "fresh" && agent.state !== "planned" && agent.state !== "skipped"
         ? ` — fresh: ${agent.fresh_reason}` : "";
       lines.push(`  ${agent.agent}${from}: ${agent.state}${agent.pane_id ? ` (${agent.pane_id})` : ""} — ${agent.detail}${mode}`);
+      // A trust mark written for this pane, or one that failed: say which config and how to undo it.
+      const trust = agent.pre_trust;
+      if (trust && (trust.status === "marked" || trust.status === "failed")) {
+        lines.push(`    folder trust: ${trust.status} — ${trust.detail}${trust.undo ? ` Undo: ${trust.undo}` : ""}`);
+      }
     }
   }
   if (result.steps.length > 0) {

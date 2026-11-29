@@ -45,6 +45,10 @@ export interface PaneHandoffRecord {
   session_id: string | null;
   /** "resume" reopens session_id; "fresh" starts a new conversation for fresh_reason. */
   mode: "resume" | "fresh";
+  /** When the pane_opening step was written; a launch record entry at or after it belongs to this handoff. */
+  opening_at?: string;
+  /** Whether the launch proved the agent ran in its pane. False for an unconfirmed start. */
+  pane_ran?: boolean;
   fresh_reason?: string;
   /** The worker's desired_version once the handoff stopped it; a restore checks it. */
   desired_version?: number;
