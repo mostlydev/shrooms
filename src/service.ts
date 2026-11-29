@@ -52,8 +52,14 @@ import {
 } from "./db.js";
 import { ProtocolError } from "./errors.js";
 import { describeLossCause } from "./lost-member.js";
-import { recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
-import { validateAttachments } from "./attachments.js";
+import { pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
+import {
+  extractReferencedAttachmentNames,
+  reverifyValidatedAttachments,
+  scanAgedAttachments,
+  unlinkAgedUnreferencedAttachments,
+  validateAttachments
+} from "./attachments.js";
 import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
 import type { WakeTransport } from "./wake.js";
 import {
@@ -3673,13 +3679,15 @@ export class TalkingStickService {
 
     const now = this.now();
     const timestamp = now.toISOString();
-    this.purgeExpiredIdleRooms(now);
-
     if (input.resolves !== undefined && (!body.trim() || input.to_agent_id || input.to_agent_ids?.length || deliveryHint !== "normal")) {
       throw new ProtocolError("invalid_input", "A resolution needs text and must be sent to the whole room.");
     }
-    const attachments = validateAttachments(input.attachments, this.dataDir);
+    // Validate and refresh attachment mtimes before maintenance so this send's
+    // own aged draft files are protected, then re-check inside the write lock.
+    const attachments = validateAttachments(input.attachments, this.dataDir, now);
+    this.purgeExpiredIdleRooms(now);
     const result = this.writeTransaction(() => {
+      reverifyValidatedAttachments(attachments, this.dataDir, now);
       if (input.resolves === undefined) return this.sendMessageLocked({ ...input, attachments }, body, deliveryHint, timestamp);
       const keeperAlias = this.verifiedKeeperAlias(input.room_id, input);
       const outsideVisitor = !input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(input.room_id, input.agent_id);
@@ -4701,6 +4709,7 @@ export class TalkingStickService {
         this.db.prepare(
           "UPDATE set_goals SET set_removed_at = ? WHERE set_name = ? AND set_removed_at IS NULL"
         ).run(this.now().toISOString(), name);
+        this.pruneOrphanedRemovedSetGoals();
       }
       return removed;
     });
@@ -5287,8 +5296,14 @@ export class TalkingStickService {
   }
 
   private deleteKeeperInbox(inbox: KeeperInboxRow, actor: string): void {
-    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_unregistered'
-      WHERE inbox_id = ? AND status = 'pending'`).run(inbox.inbox_id);
+    // Delete every delivery row for the unregistered inbox, including any
+    // in-flight `dispatching` row (dispatchKeeperEvent only ever runs UPDATE
+    // and fails closed on missing designation, so it can never resurrect rows).
+    this.db.prepare("DELETE FROM keeper_deliveries WHERE inbox_id = ?").run(inbox.inbox_id);
+    this.db.prepare(`DELETE FROM keeper_automatic_approval_requests WHERE host_id = ? AND harness_session_id = ?`)
+      .run(inbox.host_id, inbox.harness_session_id);
+    this.db.prepare(`DELETE FROM set_keeper_automatic_requests WHERE host_id = ? AND harness_session_id = ?`)
+      .run(inbox.host_id, inbox.harness_session_id);
     const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
       JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
     for (const room of rooms) {
@@ -9191,6 +9206,7 @@ export class TalkingStickService {
           ended.harness_name, ended.session_id, ended.host_id, ended.pid, ended.process_started_at, ended.ended_at);
     }
     this.purgeEndedLostMembers(now);
+    this.pruneOrphanedRecords(now);
     const expireRooms = this.policy.idleRoomTtlMs > 0;
     const cutoffMs = now.getTime() - this.policy.idleRoomTtlMs;
     const cutoff = new Date(cutoffMs).toISOString();
@@ -9392,6 +9408,82 @@ export class TalkingStickService {
     recordManagedDeparture(this.db, roomId, agentId, departure, at);
   }
 
+  private referencedAttachmentNames(): Set<string> {
+    const rows = this.db.prepare<[], { payload_json: string }>(
+      `SELECT payload_json FROM room_events WHERE payload_json LIKE '%"attachments"%'`
+    ).all();
+    return extractReferencedAttachmentNames(rows.map((row) => row.payload_json));
+  }
+
+  /**
+   * Deletes closed set goals (and their child archives) whose saved set was
+   * removed and that no longer have any live linked room goals.
+   */
+  private pruneOrphanedRemovedSetGoals(limit = 50): number {
+    const ids = this.db.prepare<[number], { id: number }>(`
+      SELECT sg.id FROM set_goals sg
+      WHERE sg.set_removed_at IS NOT NULL
+        AND sg.status != 'open'
+        AND NOT EXISTS (SELECT 1 FROM room_goals rg WHERE rg.set_goal_id = sg.id)
+      ORDER BY sg.id ASC
+      LIMIT ?
+    `).all(limit).map((row) => row.id);
+    if (!ids.length) return 0;
+    const deleteArchive = this.db.prepare("DELETE FROM set_goal_child_archive WHERE set_goal_id = ?");
+    const deleteGoal = this.db.prepare("DELETE FROM set_goals WHERE id = ?");
+    let deleted = 0;
+    for (const id of ids) {
+      deleteArchive.run(id);
+      deleted += deleteGoal.run(id).changes;
+    }
+    return deleted;
+  }
+
+  private pruneOrphanedKeeperDeliveries(limit = 50): number {
+    return this.db.prepare(`
+      DELETE FROM keeper_deliveries WHERE event_seq IN (
+        SELECT event_seq FROM keeper_deliveries
+        WHERE inbox_id NOT IN (SELECT inbox_id FROM keeper_inboxes)
+        ORDER BY event_seq ASC
+        LIMIT ?
+      )
+    `).run(limit).changes;
+  }
+
+  private pruneOrphanedRecords(now: Date): void {
+    // Callers like role-draft notifications can read room state inside an open
+    // write transaction; defer orphan sweeps to the next top-level pass.
+    if (this.db.inTransaction) return;
+    const batch = 50;
+    const agedAttachments = scanAgedAttachments(this.dataDir, { nowMs: now.getTime() });
+    this.writeTransaction(() => {
+      new RoomHandoffStore(this.db).pruneRetiredSnapshots(batch);
+      this.pruneOrphanedKeeperDeliveries(batch);
+      this.pruneOrphanedRemovedSetGoals(batch);
+      if (agedAttachments.length > 0) {
+        // Check references, mtime grace, and unlink under the write lock so
+        // concurrent message sends cannot race between validation and commit.
+        unlinkAgedUnreferencedAttachments(this.dataDir, agedAttachments, this.referencedAttachmentNames(), {
+          nowMs: now.getTime(),
+          limit: batch
+        });
+      }
+    });
+    pruneOrphanedManagedRecords(
+      this.db,
+      (target) => this.processLivenessChecker({
+        host_id: target.host_id,
+        pid: target.pid,
+        process_started_at: target.process_started_at,
+        harness_host_id: target.host_id,
+        harness_pid: target.pid,
+        harness_process_started_at: target.process_started_at
+      }) === "gone",
+      (fn) => this.writeTransaction(fn),
+      batch
+    );
+  }
+
   private deleteRoom(roomId: string): void {
     this.markManagedDeparture(roomId, null, "room_removed", this.now().toISOString());
     this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE room_id = ?").run(roomId);
@@ -9405,6 +9497,8 @@ export class TalkingStickService {
     this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
     this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);
+    new RoomHandoffStore(this.db).pruneRetiredForRoom(roomId);
+    this.pruneOrphanedRemovedSetGoals();
   }
 
   private expiresAt(now: Date, ttlMs: number): string {
