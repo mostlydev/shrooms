@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { readServerSnapshot } from "../src/server/snapshot.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -211,7 +212,7 @@ describe("room commands under a home too deep for the server's sockets", () => {
       const result = spawnSync(process.execPath, [CLI, ...args], { cwd: roomDir, encoding: "utf8", env });
       return { status: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
     };
-    return { dataDir, run };
+    return { dataDir, roomDir, env, run };
   }
 
   test("join works when no worker service is recorded, and server commands still refuse", () => {
@@ -226,11 +227,27 @@ describe("room commands under a home too deep for the server's sockets", () => {
     expect(server.stderr).toContain("is too long for its sockets");
   });
 
+  test("the roster reads as no service, so a down preview finds nothing to wait for", () => {
+    const { dataDir, roomDir, env, run } = longHomeFixture();
+    expect(run(["join", "--json"]).status).toBe(0);
+    expect(readServerSnapshot(dataDir, { env: { HOME: env.HOME } })).toEqual({ kind: "none" });
+
+    const preview = spawnSync(process.execPath, [CLI, "down", "--print", "--json"], {
+      cwd: roomDir, encoding: "utf8", env: { ...env, TT_HARNESS_AGENT_ID: "human:long-home" }
+    });
+    expect(preview.stderr).toBe("");
+    expect(preview.status).toBe(0);
+    // An unreadable roster would list a census entry here and hold the room up.
+    expect(JSON.parse(preview.stdout)).toMatchObject({ unmatched_workers: [] });
+  });
+
   test("a recorded earlier worker service still stops room commands", () => {
     const { dataDir, run } = longHomeFixture();
     fs.writeFileSync(path.join(dataDir, "supervisor.root.json"), "{}");
     const joined = run(["join", "--json"]);
     expect(joined.status).not.toBe(0);
     expect(joined.stderr).toContain("is too long for its sockets");
+    const env = { HOME: path.join(path.dirname(dataDir), "h".repeat(60), "o".repeat(60)) };
+    expect(readServerSnapshot(dataDir, { env })).toEqual({ kind: "unavailable", reason: "state" });
   });
 });

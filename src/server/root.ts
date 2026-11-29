@@ -202,6 +202,21 @@ export function inspectServerState(dataDir: string, env: NodeJS.ProcessEnv = pro
 }
 
 /**
+ * The state for a command that works without a worker service. A home too deep for
+ * the root's sockets reads as no service when the data directory records none;
+ * with recorded state, and for every other fault, it refuses like inspectServerState.
+ */
+export function inspectOptionalServerState(dataDir: string, env: NodeJS.ProcessEnv = process.env):
+  { root: ServerRoot; kind: ServerStateKind } | { root: null; kind: "none" } {
+  try {
+    return inspectServerState(dataDir, env);
+  } catch (error) {
+    if (error instanceof ServerPathTooLongError && !hasServerEvidence(dataDir)) return { root: null, kind: "none" };
+    throw error;
+  }
+}
+
+/**
  * The root for a command that may write: initializes it when there is no
  * state at all, and refuses while older state waits to be migrated.
  */

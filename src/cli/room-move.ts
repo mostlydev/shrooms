@@ -13,7 +13,7 @@ import type { RoomDownProgress } from "../room-down.js";
 import type { RoomMove, RoomMovePlan } from "../room-move.js";
 import { serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { STOP_GRACE_MS } from "../server/daemon.js";
-import { inspectServerState } from "../server/root.js";
+import { inspectOptionalServerState, inspectServerState } from "../server/root.js";
 import { readServerSnapshot } from "../server/snapshot.js";
 import { ServerStore, type WorkerRow } from "../server/state.js";
 import type { WorkerSpec } from "../server/adapter.js";
@@ -104,11 +104,11 @@ function workerSpecHash(spec: string): string {
 }
 
 function readHeadlessRecords(dataDir: string): Map<string, WorkerRecord> {
-  const state = inspectServerState(dataDir);
+  const state = inspectOptionalServerState(dataDir);
   if (state.kind === "legacy" || state.kind === "migrating") {
     throw new Error("Move the existing server state with tt server migrate before moving the room.");
   }
-  if (state.kind !== "ready") return new Map();
+  if (!state.root || state.kind !== "ready") return new Map();
   const db = openSqlite(serverPaths(state.root.dir).database, { readonly: true, timeout: 1000 });
   try {
     return new Map(db.prepare<[], WorkerRecord>("SELECT worker_id, spec_json, created_at FROM workers")
