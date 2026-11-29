@@ -48,6 +48,8 @@ export interface ServerOptions {
   newId?: () => string;
   /** How long one worker may hold up a tick; TICK_WAIT_MS by default. */
   tickWaitMs?: number;
+  /** Asks the owner of the tick loop for a tick now, without waiting out the interval. */
+  requestTick?: () => void;
   /** The room side and the intake socket; without them workers get no server endpoint. */
   bridge?: RoomBridge;
   socketPath?: string;
@@ -107,6 +109,7 @@ export class Server {
   private reconciled = false;
   private priorWorkers = new Map<string, PriorGenerationHold>();
   private readonly tickWaitMs: number;
+  private readonly requestTick: (() => void) | null;
   private readonly bridge: RoomBridge | null;
   private readonly socketPath: string | null;
   private readonly priorSocketPaths: string[];
@@ -140,6 +143,7 @@ export class Server {
     this.now = options.now ?? (() => new Date());
     this.newId = options.newId ?? randomUUID;
     this.tickWaitMs = options.tickWaitMs ?? TICK_WAIT_MS;
+    this.requestTick = options.requestTick ?? null;
     this.bridge = options.bridge ?? null;
     this.socketPath = options.socketPath ?? null;
     this.priorSocketPaths = [...new Set((options.priorSocketPaths ?? []).filter((sock) => Boolean(sock) && sock !== this.socketPath))];
@@ -396,9 +400,14 @@ export class Server {
       return;
     }
     if (handle) {
-      // A requested restart stops this generation; the next tick starts the next one.
+      // A requested restart stops this generation. The start goes through a tick of
+      // its own, so it keeps its place in the start stagger; that tick is asked for
+      // as soon as the old process is gone, even when the stop outlasted this one.
       if (worker.restart_next) {
-        if (!this.stopping.has(worker.worker_id)) await this.stopHandle(worker.worker_id, handle);
+        if (!this.stopping.has(worker.worker_id)) {
+          await this.stopHandle(worker.worker_id, handle);
+          if (!this.handles.has(worker.worker_id) && !this.shuttingDown) this.requestTick?.();
+        }
         return;
       }
       const liveness = await bounded(handle.probe(), PROBE_TIMEOUT_MS).catch(() => "unknown" as const) ?? "unknown";
@@ -426,9 +435,11 @@ export class Server {
     const current = this.store.worker(worker.worker_id);
     if (!current || current.desired !== "running" || current.hold_reason || this.starting.has(worker.worker_id) ||
         this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id)) return;
-    if (worker.restart_next) this.store.clearRestart(worker.worker_id);
     if (worker.next_start_at && Date.parse(worker.next_start_at) > this.now().getTime()) return;
     if (this.shuttingDown) return;
+    // The restart is pending until its replacement is actually started, so a start the
+    // stagger put off still shows as a restart and not as a worker that just died.
+    if (current.restart_next) this.store.clearRestart(worker.worker_id);
     const controller = new AbortController();
     const done = this.start(worker, controller.signal).finally(() => this.pendingStarts.delete(worker.worker_id));
     this.pendingStarts.set(worker.worker_id, { controller, done });

@@ -14,6 +14,7 @@ interface WorkerStatusRow {
   desired_version: number;
   hold_reason: HoldReason | null;
   next_start_at: string | null;
+  restart_next: number;
   stop_reason: string | null;
   pane_handoff_json: string | null;
   generation: number | null;
@@ -42,7 +43,7 @@ export function readServerWorkers(db: SqliteDatabase) {
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
-    SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason, w.next_start_at,
+    SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
            g.started_at, g.ended_at, g.last_model_activity_at,
            g.exit_json,
@@ -88,6 +89,9 @@ export function readServerWorkers(db: SqliteDatabase) {
       ...(paneHandoff ? { pane_handoff: { state: paneHandoff.state, room_id: paneHandoff.room_id,
         pane_id: paneHandoff.pane_id ?? null, at: paneHandoff.at } } : {}),
       next_start_at: row.hold_reason ? null : row.next_start_at,
+      // An operator's restart the server has not finished: the old generation is
+      // stopping or gone, and the next one has not started.
+      ...(row.desired === "running" && row.restart_next ? { restart_pending: true as const } : {}),
       generation: row.generation === null ? null : {
         generation: row.generation,
         state: row.generation_state!,

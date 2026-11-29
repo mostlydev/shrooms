@@ -313,14 +313,26 @@ export class ServerStore {
   }
 
   /** A control change: bumps the version so any in-flight action on the old one loses. */
-  setDesired(workerId: string, desired: DesiredState, actor: string, at: string, clearHold = false): WorkerRow {
+  /**
+   * A stop or pause that lands on an unfinished restart cancels it in the same
+   * transaction, so a later resume does not carry out a restart the operator took back.
+   * While the old process still runs, the request for a new conversation goes too.
+   * Once it is gone, that request stays: the old conversation was already ended for it.
+   */
+  setDesired(workerId: string, desired: DesiredState, actor: string, at: string, clearHold = false):
+    WorkerRow & { cancelled_restart?: true } {
     return this.transaction(() => {
       if (desired === "running") this.requireFreshAfterDeparture(workerId);
+      const before = this.worker(workerId);
+      const cancelled = desired !== "running" && before?.desired === "running" && Boolean(before.restart_next);
+      const live = cancelled && this.latestGeneration(workerId)?.ended_at === null;
       const changed = this.db.prepare(`UPDATE workers SET desired = ?, desired_version = desired_version + 1
-        ${clearHold ? ", hold_reason = NULL, next_start_at = NULL" : ""} WHERE worker_id = ?`).run(desired, workerId);
+        ${clearHold ? ", hold_reason = NULL, next_start_at = NULL" : ""}
+        ${cancelled ? ", restart_next = 0" : ""}${live ? ", fresh_next = 0" : ""} WHERE worker_id = ?`).run(desired, workerId);
       if (changed.changes !== 1) throw new Error(`No worker named ${workerId}.`);
-      this.audit(at, actor, desired === "running" ? "resume" : desired === "paused" ? "pause" : "stop", workerId);
-      return this.worker(workerId)!;
+      this.audit(at, actor, desired === "running" ? "resume" : desired === "paused" ? "pause" : "stop", workerId,
+        cancelled ? { cancelled_restart: true } : undefined);
+      return { ...this.worker(workerId)!, ...(cancelled ? { cancelled_restart: true as const } : {}) };
     });
   }
 

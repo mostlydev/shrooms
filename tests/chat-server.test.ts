@@ -26,6 +26,13 @@ function lookups(overrides: Partial<HeadlessLookups> = {}): HeadlessLookups {
 }
 
 describe("headless worker state", () => {
+  test("a restart the server has not finished shows as restarting, before and after the old generation ends", () => {
+    expect(workerState(worker({ restart_pending: true }), "running").state).toBe("restarting");
+    const ended = { generation: 2, state: "idle" as const, pid: 10, session_id: "s1", started_at: "t", ended_at: "t2", last_model_activity_at: null };
+    expect(workerState(worker({ restart_pending: true, generation: ended }), "running").state).toBe("restarting");
+    expect(workerState(worker({ generation: ended }), "running").state).toBe("exited");
+  });
+
   test("every hold names the server table's remedy", () => {
     const remedies: Record<HoldReason, string> = {
       auth_required: "tt server resume w1",

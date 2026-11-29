@@ -130,6 +130,7 @@ export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStat
   if (daemon === "unknown") return { state: "server state unknown", held: null, blocked: false, remedy: "tt server status" };
   const generation = worker.generation;
   if (!generation) return { state: "starting", held: null, blocked: false, remedy: null };
+  if (worker.restart_pending) return { state: "restarting", held: null, blocked: false, remedy: null };
   if (generation.ended_at !== null) {
     return { state: worker.next_start_at ? "restarting" : "exited", held: null, blocked: false, remedy: null };
   }
