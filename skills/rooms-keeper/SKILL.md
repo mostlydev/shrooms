@@ -151,6 +151,10 @@ When a headless worker enters a held state (`bootstrap_failed`, `wrong_auth_mode
 
 The operator or a joined room member can start or import a handoff or clear it with `rooms handoff clear --in <room>`. Before a folder rename or shift change, ask the operator to run `rooms handoff --in <room>` or ask the room via `rooms room ask` to start one. `rooms handoff export <new-directory> --in <room>` writes `CONTEXT.md` and separate per-member Markdown files for transfer to another checkout.
 
+## Profile cleanup
+
+`rooms gc --dry-run --json` reports what could be removed from the operator's whole profile: old records by owner (room, keeper, worker, set), unreferenced attachments, stale session records and legacy migration backups, with each database's size. It reads only. Report the counts and the backup paths to the operator. That dry run is the only form you can run: inside a harness session `rooms gc` without `--dry-run`, with or without `--vacuum`, is refused. Applying the cleanup deletes the legacy backups, which are the operator's only way back to an older state, so it is theirs to run: `rooms gc` or `rooms gc --vacuum` from their own shell, or `/gc apply` or `/gc vacuum` in a chat console they opened from their shell. Give them the command; do not look for a way around the refusal. Routine cleanup of unusable records happens by itself and needs no command.
+
 ## Liaison and blockers
 
 Room-wide questions sent with `--to room` wake only the room's **liaison** (the pinned member, else a live architect, else the last live stick holder, else the lowest-ordinal live agent). Changing the liaison requires the operator or the current liaison (falling back to the stick holder when no liaison is live) — a designated keeper has no implicit liaison-write permission:

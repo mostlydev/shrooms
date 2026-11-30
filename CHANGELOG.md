@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.47.0] — 2026-11-30
+
+Full notes: [`docs/releases/0.47.0.md`](docs/releases/0.47.0.md).
+
 ### Added
 
 - `rooms gc --dry-run` and chat `/gc` show reclaimable profile records by owner and list legacy backups. Explicit cleanup removes stale session records and legacy backups, and can compact the databases.
@@ -21,7 +25,17 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- Reopened rooms and completed room moves no longer pin idle room data: a room that was taken down and reopened, or that a completed `rooms move` moved into, is removed by the normal idle cleanup like any other room, where before it was kept forever. Removing a room clears its room ID from a saved set and keeps the folder in the set. Superseded shutdown attempts and completed moves whose destination is gone are cleared. A room is still kept while it has an unfinished move, is down awaiting reopening, or has lost members, open goals or blockers, or undelivered keeper items.
 - Orphaned records in `rooms.sqlite`, `server.sqlite`, and `attachments/` are now garbage-collected by owner: unregistering a keeper clears its deliveries and automatic approval rows; removing a worker clears its crashes, inputs, approvals, and audit rows; retired handoff snapshots, dead-process managed memberships and guards, orphaned removed-set goals and child archives, and unreferenced image attachments are swept cleanly.
+
+### Upgrading
+
+- For an installed release, run `rooms update`. For a source checkout, check out the `v0.47.0` tag, then run `npm install` and `npm run build`. The room database gains one small table, applied on the first command, with no manual step.
+- This release deletes old records by itself, in two ways. First, in rooms that stay, it prunes history nothing can use any more: settled delivery batches past the newest 20 per member, answered visitor questions past the newest 100 per room, records of workers and keepers that were removed, and image attachments no message refers to. It also removes closed goals of saved sets that were themselves removed, once none of their rooms is left. That pruning removes no message, note, or open goal or blocker from a room that stays, and it applies to every room, including recently active ones. Second, rooms that earlier releases kept forever by mistake (reopened rooms and the destinations of completed moves) now follow the normal idle rules; when such a room expires, its messages, notes, and closed goals and blockers go with it, as for any idle room. Automatic cleanup never removes a room that is active or within idle retention, is down awaiting reopening, is being moved, or has lost members, open goals or blockers, or undelivered keeper items. Room maintenance runs as `rooms` commands use the profile, starting with the first one after the upgrade. History pruning runs in bounded batches, so a large backlog clears over several commands, and the restarted server prunes its own history. Run `rooms gc --dry-run` at any time to see what is still reclaimable.
+- Legacy backups from earlier migrations (in the data directory: `backups/`, `rooms.before-keeper-server.sqlite`, `talking-stick.db` with its `-wal` and `-shm` files, and old `server-legacy-*` and `supervisor-legacy-*` folders) are never removed automatically. `rooms gc` from an operator shell removes them; `rooms gc --dry-run` lists them first. Deleting rows does not shrink the database files; `rooms gc --vacuum` compacts them and needs free disk space.
+- If you run headless workers, restart the rooms server afterwards (with the macOS launchd service, `rooms server install`; with a server you started yourself, stop it and run `rooms server run` again). Workers restart once and keep their sessions. The server then keeps each worker's 20 newest ended generations and, across all workers, its 5,000 newest audit rows, so `rooms server status` counts of uncertain inputs and denied requests can fall.
+- `rooms room ask --request-key` remembers an answered question only while it is among its room's 100 newest answered questions. A retry of an older one asks the room again, and `rooms room replies` on it reports that it was not found. Unanswered questions are kept.
+- Reopen running `rooms chat` consoles to get `/gc`.
 
 ## [0.46.0] — 2026-11-29
 
@@ -43,7 +57,6 @@ Full notes: [`docs/releases/0.46.0.md`](docs/releases/0.46.0.md).
 
 ### Fixed
 
-- Reopened rooms and completed room moves no longer pin idle room data. Removing a room clears the saved-set room ID while retaining the folder in the set.
 - Panes opened by `rooms up`, `rooms up --panes`, `rooms invite --pane` and chat `/invite` now use the same data directory and server as the command that opened them. A launcher run with `TALKING_STICK_DATA_DIR`, `TT_SERVER_STATE_DIR` or `TT_SERVER_SOCKET_DIR` set passes them to each pane; before, a pane fell back to the defaults and could not join the room it was opened for (#382).
 - `tt server restart` no longer leaves a dead generation for a whole 30-second tick: the server starts the next generation as soon as the old process has exited. Until then `tt server status` and chat show the restart as pending, and a `tt server stop` or `pause` in that window says it cancels the pending restart (#308).
 - Keep the chat pane-invite result visible after long folder-trust and undo notices.
@@ -1494,6 +1507,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.47.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.47.0
 [0.46.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.46.0
 [0.45.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.45.0
 [0.44.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.44.2
