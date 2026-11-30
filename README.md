@@ -82,6 +82,7 @@ Wait for the join to appear in chat, then send your task.
 | `rooms move ../new-checkout` | Move the current room to another checkout and carry its logbook. |
 | `rooms room brief` | Read the room’s latest handoff, blockers, and recent messages. |
 | `rooms server status` | See worker generations, desired states, and holds. |
+| `rooms gc --dry-run` | See which old records and legacy backups could be removed. `rooms gc` removes them. |
 | `rooms update` | Update an installed copy. Reopen any running chat or agent sessions afterwards. |
 
 In chat, use `/rooms` to switch rooms, `/who` for members and worker status, `/handoff`
