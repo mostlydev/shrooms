@@ -153,7 +153,7 @@ The operator or a joined room member can start or import a handoff or clear it w
 
 ## Profile cleanup
 
-`rooms gc --dry-run --json` reports what could be removed from the operator's whole profile: old records by owner (room, keeper, worker, set), unreferenced attachments, stale session records and legacy migration backups, with each database's size. It reads only. Report the counts and the backup paths to the operator. Do not run `rooms gc` without `--dry-run`, or `--vacuum`, unless the operator asks for it in so many words: it deletes the legacy backups, which are their only way back to an older state. Routine cleanup of unusable records happens by itself and needs no command.
+`rooms gc --dry-run --json` reports what could be removed from the operator's whole profile: old records by owner (room, keeper, worker, set), unreferenced attachments, stale session records and legacy migration backups, with each database's size. It reads only. Report the counts and the backup paths to the operator. That dry run is the only form you can run: inside a harness session `rooms gc` without `--dry-run`, with or without `--vacuum`, is refused. Applying the cleanup deletes the legacy backups, which are the operator's only way back to an older state, so it is theirs to run: `rooms gc` or `rooms gc --vacuum` from their own shell, or `/gc apply` or `/gc vacuum` in a chat console they opened from their shell. Give them the command; do not look for a way around the refusal. Routine cleanup of unusable records happens by itself and needs no command.
 
 ## Liaison and blockers
 
