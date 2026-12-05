@@ -293,6 +293,8 @@
     // The "To" choice of each view ("room:<id>" or "keeper:<alias>"), and the draft key shown in the compose box.
     targets: new Map(),
     composeShown: null,
+    // The box changed recipient under the operator's hands and has not been touched since.
+    composeMoved: false,
     // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
     intents: new Map(),
     notes: new Map(),
@@ -1817,7 +1819,8 @@
     composeSend.title = sendable ? "" : SEND_LATER;
     if (sendable) showIntent(composeSend, planned.name, planned.args, "Send");
     else composeSend.textContent = "Send";
-    composeReason.textContent = sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
+    composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT :
+      sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
   }
 
   function renderCompose(room, alias) {
@@ -1848,9 +1851,10 @@
       if (moved && typeof composeBody.blur === "function") composeBody.blur();
       composeBody.value = ui.drafts.get(draftKey) || "";
       ui.composeShown = draftKey;
+      // Said until the operator types, picks a recipient or sends; later redraws do not wipe it.
+      ui.composeMoved = moved;
     }
     showComposeSend();
-    if (moved) composeReason.textContent = COMPOSE_MOVED_TEXT;
   }
 
   function renderSheet() {
@@ -1903,6 +1907,7 @@
   backBtn.addEventListener("click", closeAll);
   sheetClose.addEventListener("click", closeAll);
   composeBody.addEventListener("input", function () {
+    ui.composeMoved = false;
     if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
     // A line about the last send is done with once the operator writes the next words.
     var view = composeView();
@@ -1918,6 +1923,7 @@
     if (ui.roomId) ui.memberId = value.indexOf("member:") === 0 ? value.slice(7) : null;
     // The operator chose this recipient: the box follows without giving up the focus.
     ui.composeShown = null;
+    ui.composeMoved = false;
     render();
   });
   composeForm.addEventListener("submit", function (event) {
@@ -1929,6 +1935,7 @@
     var text = str(composeBody.value).trim();
     var planned = composeAction(ui.targets.get(view), text);
     if (!text || !canSend(planned)) return;
+    ui.composeMoved = false;
     // The message shows when it arrives on the stream. Only this target's draft is cleared,
     // and only if it still holds exactly what was sent.
     requestAction(planned.name, planned.args, function (sent) {

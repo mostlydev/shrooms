@@ -936,6 +936,13 @@ test("the compose box gives up the focus when its recipient changes under the op
   expect(t.dom.byId.get("compose-reason")!._text).toContain("The recipient changed while you were typing");
   await t.submit();
   expect(t.calls).toHaveLength(0);
+  // The sentence outlives later updates and goes when the operator types again.
+  await t.pushFrame("room", { ...(t.roomFrame() as Record<string, unknown>), keeper: null });
+  await t.resize();
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("The recipient changed while you were typing");
+  t.type("now for the room");
+  expect(t.dom.byId.get("compose-reason")!._text).not.toContain("The recipient changed");
+  t.type("");
 
   // In a keeper view, another inbox taking the alias is another recipient too.
   await t.click(t.byKey("orbit:keeper-two")!);
