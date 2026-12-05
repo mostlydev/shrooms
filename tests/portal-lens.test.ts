@@ -25,9 +25,10 @@ test("lens is a built-in text theme and serves only its own assets", () => {
     title: "Lens",
     api: 1,
     entry: "index.html",
-    uses: { data: ["needs", "rooms", "keepers", "messages"], actions: [] }
+    uses: { data: ["needs", "rooms", "keepers", "messages"], actions: [] },
+    optional: { data: ["keeper_messages"] }
   });
-  expect(discoverBuiltinThemes().map(item => item.manifest.name)).toEqual(["basic", "lens"]);
+  expect(discoverBuiltinThemes().map(item => item.manifest.name)).toEqual(["basic", "lens", "orrery"]);
   for (const asset of ["index.html", "style.css", "app.js", "labels.js"]) {
     const resolved = resolveThemeAsset(theme, `/${asset}`);
     expect(resolved.ok).toBe(true);
@@ -331,6 +332,15 @@ test("lens renders one label per room and keeps actions disabled until the share
     options: {}
   });
   choose("keeper:keeper-a");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  expect(buttons().find(button => button.textContent === "Send")?.title).toBe("This keeper has no inbox.");
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls).toHaveLength(2);
+  const gated = (context.lensConnection as { state: { keepers: Map<string, { inbox?: string }> } }).state.keepers.get("keeper-a");
+  if (!gated) throw new Error("keeper missing");
+  gated.inbox = "inbox-a";
+  choose("keeper:keeper-a");
   await typeAndSend("note for the keeper");
   expect(calls[2]).toEqual({
     name: "keeper.message",
@@ -390,8 +400,11 @@ test("lens renders one label per room and keeps actions disabled until the share
   link.closeKeeperMessages = (alias: string) => { closed.push(alias); };
   choose("keeper:keeper-a");
   expect(closed).toEqual([]);
-  (ids.stand.listeners as { click: () => void }).click();
+  link.state.keepers.set("keeper-b", { alias: "keeper-b", inbox: "inbox-b" });
+  choose("keeper:keeper-b");
   expect(closed).toEqual(["keeper-a"]);
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(closed).toEqual(["keeper-a", "keeper-b"]);
   (ids.stand.listeners as { click: () => void }).click();
   const keeperView = String(ids.page.textContent);
   expect(keeperView).toContain("#2 reply · operator");
@@ -575,5 +588,30 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(controls("select")[0]?.value).toBe("room");
   expect(String(controls("select")[0]?.textContent)).not.toContain("keeper-a");
   expect(draftBox().value).toBe("after the keeper left");
+
+  choose("room");
+  let finishQueued: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishQueued = resolve; });
+  };
+  const queuedDraft = draftBox();
+  queuedDraft.value = "queued once";
+  (queuedDraft.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  const duringQueue = draftBox();
+  duringQueue.value = "queued once more";
+  (duringQueue.listeners as { input: () => void }).input();
+  finishQueued({ ok: true, result: { delivery_status: "queued", event_seq: 9 }, request_id: "req-queued-edit" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("queued once more");
+  const restored = draftBox();
+  restored.value = "queued once";
+  (restored.listeners as { input: () => void }).input();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  const beforeRestore = calls.length;
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.length).toBe(beforeRestore);
   link.stop();
 });

@@ -313,6 +313,11 @@
     return "";
   }
 
+  function keeperReady(target) {
+    if (!target || !target.startsWith("keeper:")) return true;
+    return keeperInbox(target.slice("keeper:".length)) !== "";
+  }
+
   function composeKey(room, target) {
     const chosen = target || "room";
     if (chosen.startsWith("keeper:")) {
@@ -384,13 +389,16 @@
     button.type = "button";
     button.textContent = "Send";
     const sameQueued = () => state.accepted[key] === (state.drafts[key] || "");
-    button.disabled = !entry || Boolean(state.flights[key]) || sameQueued();
+    const ready = keeperReady(target);
+    button.disabled = !entry || !ready || Boolean(state.flights[key]) || sameQueued();
     if (!entry) button.title = `${actionName} is not in this portal's action catalogue.`;
+    else if (!ready) button.title = "This keeper has no inbox.";
     else if (sameQueued()) button.title = "This text is already queued.";
     draft.addEventListener("input", () => {
       state.drafts[key] = draft.value;
-      button.disabled = !entry || Boolean(state.flights[key]) || state.accepted[key] === draft.value;
-      if (entry && state.accepted[key] === draft.value) button.title = "This text is already queued.";
+      button.disabled = !entry || !ready || Boolean(state.flights[key]) || state.accepted[key] === draft.value;
+      if (!ready) button.title = "This keeper has no inbox.";
+      else if (entry && state.accepted[key] === draft.value) button.title = "This text is already queued.";
       else if (entry) button.title = "";
     });
     button.addEventListener("click", () => { void sendCompose(room); });
@@ -425,7 +433,7 @@
     if (alias && typeof connection.closeKeeperMessages === "function") connection.closeKeeperMessages(alias);
   }
 
-  function ensureThread(room) {
+  function followThread(room) {
     const target = selectedTarget(room);
     const mark = target.startsWith("keeper:") ? target : `room:${room.id}`;
     if (shownThread === mark) return;
@@ -462,7 +470,7 @@
     const name = composeAction(target);
     const entry = enabled(name);
     const portal = portalApi();
-    if (!entry || !portal || state.flights[key]) return;
+    if (!entry || !portal || !keeperReady(target) || state.flights[key]) return;
     const body = state.drafts[key] || "";
     if (state.accepted[key] === body) return;
     const args = labels.actionArgs(name, composeArgs(target, room, body));
@@ -489,10 +497,9 @@
     if (posted) {
       delete state.retries[key];
       state.statuses[key] = postedStatus(target, delivery);
-      if (unchanged) {
-        delete state.drafts[key];
-        if (state.accepted[key] === body) delete state.accepted[key];
-      }
+      if (delivery === "queued") state.accepted[key] = body;
+      else if (state.accepted[key] === body) delete state.accepted[key];
+      if (unchanged) delete state.drafts[key];
     } else if (answer && answer.ok) {
       delete state.retries[key];
       if (name === "keeper.message" && delivery === "refused") state.statuses[key] = "Refused — it did not go out";
@@ -500,7 +507,7 @@
         state.statuses[key] = "Held — unconfirmed. Check the conversation before sending again.";
       } else if (delivery === "held" || delivery === "refused") state.statuses[key] = `${delivery} — not sent`;
       else state.statuses[key] = delivery || "sent";
-      if (unchanged && delivery === "queued") state.accepted[key] = body;
+      if (delivery === "queued") state.accepted[key] = body;
       if (unchanged && delivery === "delivered") {
         delete state.drafts[key];
         if (state.accepted[key] === body) delete state.accepted[key];
@@ -566,8 +573,8 @@
       pageEl.appendChild(renderStand());
       return;
     }
+    followThread(room);
     pageEl.appendChild(renderRoom(room));
-    ensureThread(room);
     const outside = state.needs.filter(need => need.room_id !== room.id);
     if (outside.length > 0) {
       const aside = document.createElement("section");

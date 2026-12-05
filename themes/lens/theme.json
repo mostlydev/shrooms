@@ -8,7 +8,7 @@
     "actions": []
   },
   "optional": {
-    "data": [],
+    "data": ["keeper_messages"],
     "actions": [
       "blocker.answer",
       "room.message",
