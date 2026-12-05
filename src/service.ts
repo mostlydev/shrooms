@@ -70,6 +70,7 @@ import {
   formatKeeperDigestText,
   formatNativeEventText,
   newDeliveryToken,
+  NATIVE_EVENT_MAX_COUNT,
   NATIVE_EVENT_TEXT_MAX_BYTES,
   type NativeWakeReason,
   type NativeWakeResult,
@@ -6634,7 +6635,8 @@ export class TalkingStickService {
         return null;
       }
       const token = this.newDeliveryToken();
-      const nativeText = this.prepareNativeEnvelope(row.room_id, row.agent_id, [row.event_seq], token);
+      const nativeText = this.prepareNativeEnvelope(row.room_id, row.agent_id, [row.event_seq], token,
+        endpoints.some((endpoint) => endpoint.transport === "server"));
       this.db.prepare("UPDATE interrupt_deliveries SET delivery_token = ? WHERE room_id = ? AND agent_id = ? AND event_seq = ?")
         .run(token, ...key);
       return { endpoints, text: nativeText ?? text, token };
@@ -6718,7 +6720,8 @@ export class TalkingStickService {
       const text = formatNativeWakeText({ reason: reason?.wake_reason ?? "room_update",
         sender: reason?.wake_from_agent_id ? this.describeWakeSender(roomId, reason.wake_from_agent_id) : null,
         path: this.requireRoom(roomId).canonical_path });
-      const nativeText = this.prepareNativeEnvelope(roomId, agentId, undefined, batchId);
+      const managed = endpoints.some((endpoint) => endpoint.transport === "server");
+      const nativeText = this.prepareNativeEnvelope(roomId, agentId, undefined, batchId, managed);
       return { endpoints, batchId, text: nativeText ?? text, wakeReason, steer, standbyGeneration: member.standby_generation, failureKey };
     });
     if (!reservation) return;
@@ -7138,7 +7141,8 @@ export class TalkingStickService {
     return token;
   }
 
-  private prepareNativeEnvelope(roomId: string, agentId: string, exactSeqs?: number[], token = this.newDeliveryToken()): string | null {
+  private prepareNativeEnvelope(roomId: string, agentId: string, exactSeqs?: number[],
+    token = this.newDeliveryToken(), managed = false): string | null {
     const member = this.getMember(roomId, agentId);
     if (!member) return null;
     // Every wake path, hooks and interrupts included, leaves out messages
@@ -7156,16 +7160,46 @@ export class TalkingStickService {
               WHERE b.room_id = n.room_id AND b.agent_id = n.agent_id AND j.value = n.event_seq
                 AND b.source = 'codex_hook' AND b.acknowledged_at IS NULL AND b.created_at > ?)
             AND ${UNFENCED_WAKE_RECEIPT}
-          ORDER BY e.event_seq LIMIT 33`).all(roomId, agentId, new Date(this.now().getTime() - 5 * 60_000).toISOString());
+          ORDER BY e.event_seq LIMIT ${NATIVE_EVENT_MAX_COUNT + (managed ? 0 : 1)}`)
+          .all(roomId, agentId, new Date(this.now().getTime() - 5 * 60_000).toISOString());
     if (exactSeqs && !rows.length) return null;
-    const text = formatNativeEventText({ token, room_id: roomId, path: this.requireRoom(roomId).canonical_path,
-      recipient: agentId, events: rows.map(row => this.mapEvent(row)) });
-    for (const row of rows) this.db.prepare(`INSERT OR IGNORE INTO native_event_receipts
-      (room_id, agent_id, event_seq) VALUES (?, ?, ?)`).run(roomId, agentId, row.event_seq);
+    const path = this.requireRoom(roomId).canonical_path;
+    const events = rows.map(row => this.mapEvent(row));
+    const format = (count: number) => formatNativeEventText({ token, room_id: roomId, path, recipient: agentId,
+      events: events.slice(0, count) });
+    let included = events.length;
+    let text = format(included);
+    if (managed && !text) {
+      // Managed writes fence what they put on the wire. Use the largest FIFO
+      // prefix that fits, rather than fencing unread events under a body-free
+      // prompt with no ack token. Each added event can only grow the envelope.
+      included = 0;
+      let low = 1;
+      let high = events.length - 1;
+      while (low <= high) {
+        const count = Math.floor((low + high) / 2);
+        const candidate = format(count);
+        if (candidate) {
+          included = count;
+          text = candidate;
+          low = count + 1;
+        } else high = count - 1;
+      }
+    }
+    const seqs = rows.slice(0, included).map(row => row.event_seq);
+    for (const seq of seqs) this.db.prepare(`INSERT OR IGNORE INTO native_event_receipts
+      (room_id, agent_id, event_seq) VALUES (?, ?, ?)`).run(roomId, agentId, seq);
     this.db.prepare(`INSERT INTO native_delivery_batches
       (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(token, roomId, agentId, member.harness_session_id ?? `member:${agentId}`,
-        member.harness_host_id ?? member.host_id ?? this.hostId, JSON.stringify(rows.map(row => row.event_seq)));
+        member.harness_host_id ?? member.host_id ?? this.hostId, JSON.stringify(seqs));
+    if (managed && !exactSeqs) {
+      // The latest queued event may not have fit this batch. A pull-only wake
+      // reserves no event, but still has a token for the managed input journal.
+      this.db.prepare(`UPDATE member_wake_endpoints SET dispatch_event_seq = ?
+        WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND batch_id = ?`)
+        .run(seqs.at(-1) ?? null, roomId, agentId, token);
+    }
     return text;
   }
 
