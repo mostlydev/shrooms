@@ -52,7 +52,19 @@
   var HELD_TEXT = "Held: the recipient cannot take it right now";
   var REFUSED_TEXT = "Refused: the recipient could not be reached";
   var RETRY_EXPIRED_TEXT = "Not sent again. Check the conversation before sending it once more.";
+  // What an accepted message did. A room message is posted to the room whatever its delivery says.
+  var POSTED_TEXT = { queued: "Posted · waiting for delivery", held: "Posted · delivery held" };
+  var POSTED_UNWOKEN_TEXT = "Posted · recipient not woken";
+  var POSTED_NOBODY_WOKEN_TEXT = "Posted · no recipient was woken";
+  // A private keeper message went out only when it was queued or delivered.
+  var KEEPER_SENT_TEXT = { queued: "Sent · waiting for delivery" };
+  var KEEPER_REFUSED_TEXT = "Not sent: the keeper could not be reached";
+  var KEEPER_HELD_TEXT = "Not confirmed: check the conversation before sending again";
+  var DELIVERY_WORDS = { queued: true, delivered: true, held: true, refused: true };
   var KEEPER_TALK_LATER = "The conversation with this keeper appears here once the portal supports it.";
+  var KEEPER_TALK_LOADING = "Reading the conversation…";
+  var KEEPER_TALK_FAILED = "The conversation could not be read.";
+  var KEEPER_TALK_EMPTY = "No messages with this keeper yet.";
   var UNASSIGNED = "unassigned";
 
   // Room orbs and fleet spacing at full size.
@@ -282,6 +294,12 @@
     // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
     intents: new Map(),
     notes: new Map(),
+    // Notes that only report what a finished send did; typing or sending again clears them.
+    passing: new Set(),
+    // The keeper conversation the sheet has open, and how reading it went ("loading", "loaded", "failed").
+    keeperThread: null,
+    keeperThreadState: null,
+    keeperThreadTicket: 0,
     renderDeferred: false,
     keeperChoice: null,
     actionError: "",
@@ -555,7 +573,47 @@
 
   function setNote(key, text) {
     if (text) ui.notes.set(key, text); else ui.notes.delete(key);
+    ui.passing.delete(key);
     ui.actionError = text || "";
+  }
+
+  /** A short line about what a finished send did. It is not a warning, so the dock does not repeat it. */
+  function setPassingNote(key, text) {
+    setNote(key, "");
+    if (!text) return;
+    ui.notes.set(key, text);
+    ui.passing.add(key);
+  }
+
+  /** Clears a passing line for this action and subject, if that is what its note is. */
+  function clearPassingNote(name, args) {
+    var key = args ? intentKey(name, args) : null;
+    if (!key || !ui.passing.has(key)) return;
+    ui.passing.delete(key);
+    ui.notes.delete(key);
+  }
+
+  /**
+   * What an accepted answer means. A room message was posted to the room for
+   * every delivery status; the status only says whether anyone was woken. A
+   * private keeper message went out only when queued or delivered: refused
+   * did not go out, and held is unconfirmed. Neither of those is offered
+   * again under its old id. sent says whether the draft may be cleared.
+   */
+  function acceptedOutcome(name, args, delivery) {
+    if (name === "room.message") {
+      var posted = delivery === "refused" ? (args && args.to_agent_id ? POSTED_UNWOKEN_TEXT : POSTED_NOBODY_WOKEN_TEXT) :
+        POSTED_TEXT[delivery] || "Posted";
+      return { sent: true, note: posted, passing: true };
+    }
+    if (name === "keeper.message") {
+      if (delivery === "refused") return { sent: false, note: KEEPER_REFUSED_TEXT, passing: false };
+      if (delivery === "held") return { sent: false, note: KEEPER_HELD_TEXT, passing: false };
+      return { sent: true, note: KEEPER_SENT_TEXT[delivery] || "Sent", passing: true };
+    }
+    if (delivery === "held") return { sent: false, note: HELD_TEXT, passing: false };
+    if (delivery === "refused") return { sent: false, note: REFUSED_TEXT, passing: false };
+    return { sent: true, note: "", passing: false };
   }
 
   function shortLabel(name) { return actionLabel(name).replace(/…$/, ""); }
@@ -596,11 +654,12 @@
         answer = answer || {};
         var why = str(answer.message) || str(answer.code) || "no answer";
         if (answer.ok === true) {
+          // A definite answer ends the intent: nothing about it is offered again.
           ui.intents.delete(key);
-          var delivery = answer.result && answer.result.delivery_status;
-          if (delivery === "held") setNote(key, HELD_TEXT);
-          else if (delivery === "refused") setNote(key, REFUSED_TEXT);
-          else if (onSent) onSent(sendArgs);
+          var outcome = acceptedOutcome(name, sendArgs, answer.result && answer.result.delivery_status);
+          if (outcome.passing) setPassingNote(key, outcome.note);
+          else setNote(key, outcome.note);
+          if (outcome.sent && onSent) onSent(sendArgs);
           return;
         }
         var requestId = str(answer.request_id) || intent.requestId;
@@ -793,6 +852,7 @@
     ui.area = freeArea();
     renderStage(ui.area);
     renderFocus(ui.area);
+    syncKeeperThread();
     renderSheet();
     if (previous && previous !== activeKey()) focusKey(previous);
   }
@@ -1608,6 +1668,78 @@
     return section;
   }
 
+  // Keeper conversation. An older shared client has no keeper threads; the view then keeps a quiet placeholder.
+  function keeperThreadsReady() {
+    return Boolean(portal) && typeof portal.loadKeeperMessages === "function" && typeof portal.keeperMessages === "function";
+  }
+
+  /**
+   * Opens the conversation of the keeper the sheet shows, once on entering
+   * that view, and closes the one it stops showing: on closing the sheet,
+   * opening a room or opening another keeper. Re-renders of the same keeper
+   * view neither read it again nor close it.
+   */
+  function syncKeeperThread() {
+    var wanted = !ui.roomId && ui.keeperAlias ? ui.keeperAlias : null;
+    if (wanted === ui.keeperThread) return;
+    var left = ui.keeperThread;
+    ui.keeperThread = wanted;
+    ui.keeperThreadState = null;
+    var ticket = ++ui.keeperThreadTicket;
+    if (left !== null && portal && typeof portal.closeKeeperMessages === "function") {
+      try { portal.closeKeeperMessages(left); } catch (error) { /* nothing more to let go of */ }
+    }
+    if (wanted === null || !keeperThreadsReady()) return;
+    ui.keeperThreadState = "loading";
+    var reading;
+    try { reading = Promise.resolve(portal.loadKeeperMessages(wanted)); } catch (error) { reading = Promise.reject(error); }
+    var settle = function (state) {
+      // A read for a view already left says nothing about the one shown now.
+      if (ui.keeperThreadTicket !== ticket) return;
+      ui.keeperThreadState = state;
+      scheduleRender();
+    };
+    reading.then(function () { settle("loaded"); }, function () { settle("failed"); });
+  }
+
+  function bySeq(left, right) {
+    var a = typeof left.seq === "number" ? left.seq : 0;
+    var b = typeof right.seq === "number" ? right.seq : 0;
+    return a - b;
+  }
+
+  /** The keeper's private conversation with the operator, oldest first. */
+  function keeperTalkBlock(alias) {
+    var section = block("Conversation");
+    if (!keeperThreadsReady()) {
+      section.appendChild(emptyNote(KEEPER_TALK_LATER));
+      return section;
+    }
+    var messages = list(portal.keeperMessages(alias)).filter(Boolean).slice().sort(bySeq);
+    var failed = ui.keeperThread === alias && ui.keeperThreadState === "failed";
+    if (failed) section.appendChild(el("p", "reason keeper-talk-error", KEEPER_TALK_FAILED));
+    if (!messages.length) {
+      if (!failed) section.appendChild(emptyNote(ui.keeperThreadState === "loading" ? KEEPER_TALK_LOADING : KEEPER_TALK_EMPTY));
+      return section;
+    }
+    messages.forEach(function (message) {
+      var mine = message.direction === "question";
+      var bubble = el("div", "msg keeper-msg" + (mine ? " is-human" : ""));
+      var meta = el("div", "msg-meta");
+      meta.appendChild(el("span", "msg-from", mine ? "you" : alias));
+      var when = el("span", "msg-when");
+      when.appendChild(el("span", "msg-time", clock(message.at)));
+      // How far the operator's own question got. No word yet is not a failure.
+      var delivery = mine ? str(message.delivery) : "";
+      if (delivery) when.appendChild(el("span", "msg-delivery" + (DELIVERY_WORDS[delivery] ? " is-" + delivery : ""), delivery));
+      meta.appendChild(when);
+      bubble.appendChild(meta);
+      bubble.appendChild(el("p", "msg-body", str(message.body)));
+      section.appendChild(bubble);
+    });
+    return section;
+  }
+
   function composeOptions(room, alias) {
     var options = [];
     if (room) {
@@ -1720,9 +1852,7 @@
         reach === "not registered" ? "Not registered on this machine" : "Unknown"));
       sheetBody.appendChild(reachBlock);
       sheetBody.appendChild(keeperRoomsBlock(alias));
-      var talk = block("Conversation");
-      talk.appendChild(el("p", "s-empty", KEEPER_TALK_LATER));
-      sheetBody.appendChild(talk);
+      sheetBody.appendChild(keeperTalkBlock(alias));
       var sets = keeper ? list(keeper.sets).filter(function (name) { return typeof name === "string"; }) : [];
       if (sets.length) {
         var setsBlock = block("Saved sets");
@@ -1738,6 +1868,10 @@
   sheetClose.addEventListener("click", closeAll);
   composeBody.addEventListener("input", function () {
     if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
+    // A line about the last send is done with once the operator writes the next words.
+    var view = composeView();
+    var planned = view ? composeAction(ui.targets.get(view), "") : null;
+    if (planned) clearPassingNote(planned.name, planned.args);
     showComposeSend();
   });
   composeTarget.addEventListener("change", function () {

@@ -156,26 +156,45 @@ What to look for:
   - Fleet: a dotted ring "desk" (codex · 1 room) with the room "room" on it; a dotted amber ring "spare"
     (unreachable · codex · 0 rooms); a dashed "No keeper" ring with beta and gamma. Rooms are domed caps with
     one arc per member. "room" has a red outline, a red "1" badge and an amber "1" badge; beta has an amber badge.
+    Rooms can be dragged onto another keeper's ring (do not drop one unless you mean to reassign it).
   - Needs dock (always visible): "N things need you", in this order: the blocker "Choose which sample runs first",
     "grok · beta is missing its folder", "codex · room is held: auth_required", then "claude · gamma is lost" as
-    information. Every action button is disabled and the dock says "Actions arrive with the next portal update."
+    information. Each action the portal offers is an enabled button (Answer, Resume, Remove…); one the portal
+    does not offer stays disabled. Restart, pause, stop and remove ask before they run.
   - Click "room" (or Tab to it and press Enter): members around a core, a spoke from the core to "claude 1a2b3"
     (the stick holder), "claude 1a2b9", and "codex" with an amber ring, a dotted outer ring and
-    "stale: held across 2 restarts". The sheet shows the keeper "desk", a disabled "Change keeper" list
-    (desk, spare, none), the blocker raised by "codex", the members, the goal and two messages labelled
-    "claude 1a2b3" and "claude 1a2b9". The compose "To" list holds the room, each member and "Keeper · desk";
-    Send is disabled with "Sending arrives with the next portal update."
+    "stale: held across 2 restarts". The sheet shows the keeper "desk", an enabled "Change keeper" list
+    (desk, spare, none) with Assign, the blocker raised by "codex" with Answer, the members, the goal and two
+    messages labelled "claude 1a2b3" and "claude 1a2b9". The compose "To" list holds the room, each member and
+    "Keeper · desk"; Send is enabled.
   - Escape, "All rooms" or a click on the dimmed backdrop returns to the fleet with focus back on the room.
   - beta: "grok" has a broken red ring and "folder missing"; its detail says the folder is gone.
-  - Click "desk" or "spare" on its ring (or the keeper name in the sheet): the keeper view lists its rooms
-    and reachability, says the conversation appears once the portal supports it, and compose targets only that
-    keeper (disabled).
+  - Click "desk" or "spare" on its ring (or the keeper name in the sheet): the keeper view lists its rooms,
+    its reachability and a "Conversation" section ("No messages with this keeper yet." at first), and compose
+    targets only that keeper.
   - Below 900px wide: a plain list of keepers and rooms; opening a room shows the sheet full width.
+
+Steps to try by hand:
+  1. Open "room", keep "To" on "Room · room", type a short message and press Send. Send reads "Sending…" and
+     cannot be clicked twice. The box empties, a line under Send starts with "Posted" (for example
+     "Posted · no recipient was woken" or "Posted · waiting for delivery"), and the message then appears under
+     "Recent messages" from the stream as yours. Typing in the box again clears the "Posted…" line.
+  2. Still in "room", choose "To: claude 1a2b9" (a scratch member with no real harness behind it, so nothing
+     can wake it), type a message and Send. The box empties and the line reads "Posted · recipient not woken".
+     Send says "Send", not "Try again", and the message appears in the room from the stream. If the line
+     reads another "Posted…" status instead, note which; the box must still be empty. Sending to "codex"
+     (the held worker) may read "Posted · delivery held", also with an empty box.
+  3. Close the room, click "spare" (the unreachable keeper), type a private message and Send. The line reads
+     "Not sent: the keeper could not be reached", the words stay in the box, and Send says "Send". If the
+     conversation shows your question, its delivery word is "refused".
 Fail if:
   - Any main label shows a full id such as claude:1a2b3c4d (tooltips may), a member has an invented name,
-    an action or Send button is enabled or does something, a held or folder-missing worker or the blocker
-    is easy to miss, anything animates with reduced motion on, the browser console reports a blocked script,
-    style or connection, or anything from outside this scratch directory appears.
+    a control for an action the portal does not offer is enabled, an action marked to ask first runs without
+    asking, a sent message is shown before it arrives from the stream or is shown twice, a "Posted…" message
+    leaves its words in the box or offers "Try again", the unreachable keeper's message clears the box or says
+    "Sent", a held or folder-missing worker or the blocker is easy to miss, anything animates with reduced
+    motion on, the browser console reports a blocked script, style or connection, or anything from outside this
+    scratch directory appears.
 TEXT
 
 # Ctrl+C (or a TERM) from the operator is the normal way to finish: clean up and exit 0.
