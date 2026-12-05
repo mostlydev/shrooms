@@ -378,9 +378,14 @@ export class PortalStream {
     const messages: KeeperConversationMessage[] = readPortalProfile(this.options.dataDir, service =>
       service?.listKeeperConversation({ after: cursor, limit: this.maxBuffer + 1 }) ?? []);
     if (messages.length > this.maxBuffer) return true;
+    // Aliases can be reassigned between polls. Publish the keeper's new
+    // identity first so the client can fence and reopen its conversation.
+    const isCurrent = (message: KeeperConversationMessage) => this.lastSnapshot?.keepers.some(keeper =>
+      keeper.alias === message.alias && keeper.inbox === message.inbox);
+    if (messages.some(message => !isCurrent(message))) this.diffModel();
     for (const message of messages) {
       this.keeperMessageCursor = message.seq;
-      this.pushEvent("keeper_message", { alias: message.alias, message });
+      if (isCurrent(message)) this.pushEvent("keeper_message", { alias: message.alias, message });
     }
     return false;
   }

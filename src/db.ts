@@ -1011,6 +1011,7 @@ const migrations: Migration[] = [
       inbox_id TEXT NOT NULL REFERENCES keeper_inboxes(inbox_id) ON DELETE CASCADE,
       keeper_agent_id TEXT NOT NULL,
       keeper_session_id TEXT NOT NULL,
+      keeper_host_id TEXT NOT NULL,
       request_id TEXT NOT NULL,
       direction TEXT NOT NULL CHECK (direction IN ('question', 'reply')),
       from_agent_id TEXT NOT NULL,

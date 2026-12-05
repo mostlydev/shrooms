@@ -254,8 +254,8 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     generated_at: now.toISOString(),
     operator: { id: operatorId },
     needs: buildNeeds(rooms, routed),
-    keepers: (service?.listKeepers() ?? []).map(keeper => ({
-      alias: keeper.alias, harness: keeper.harness, reachable: keeper.reachable,
+    keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => ({
+      alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
       rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets
     })),
     rooms,

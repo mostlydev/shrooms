@@ -438,8 +438,8 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           sendJson(res, 400, { ok: false, code: "invalid_input", message: `limit must be between 1 and ${MAX_MESSAGE_LIMIT}.` });
           return;
         }
-        const messages = readPortalProfile(options.dataDir, service => service?.listKeeperConversation({ alias, limit }) ?? []);
-        sendJson(res, 200, { api: PORTAL_API, alias, messages: messages.reverse() });
+        const conversation = readPortalProfile(options.dataDir, service => service?.readKeeperConversation(alias, limit) ?? { inbox: null, messages: [] });
+        sendJson(res, 200, { api: PORTAL_API, alias, ...conversation });
         return;
       }
 

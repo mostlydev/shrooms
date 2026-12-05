@@ -154,7 +154,7 @@ A theme keeps its objects by id and replaces them. It never applies a partial ch
 - A reconnecting theme sends the last `rev` it saw. If the portal still has everything after it, it sends just those. If it does not, or the `launch` id differs because the portal was restarted, it sends `reset` and the theme loads the snapshot again.
 - That is the whole recovery rule. It is always correct, because the snapshot is the truth and events only keep it fresh.
 - Room messages have their own durable sequence numbers. After a reset, reload the open conversations and merge messages by sequence.
-- Declare `keeper_messages` to receive `keeper_message` with payload `{alias, message}` and read `GET /api/v1/keepers/<alias>/messages?limit=N`. The history response is `{api, alias, messages}`, ordered oldest first within the bounded page. Each message has `seq, alias, request_id, direction, from, body, at, delivery`. Its sequence is separate from room history. Reload keeper history after a reset too.
+- Declare `keeper_messages` to receive `keeper_message` with payload `{alias, message}` and read `GET /api/v1/keepers/<alias>/messages?limit=N`. The history response is `{api, alias, inbox, messages}` with the latest N messages ordered oldest first. Each message has `seq, alias, inbox, request_id, direction, from, body, at, delivery`. The sequence is separate from room history. The keeper model, history and stream share an opaque `inbox` token. It stays the same across a same-session reattach but changes on alias takeover or re-registration. Clear any cache scoped to the old token and ignore its late messages. An unregistered alias has `inbox: null` and empty history. Reload keeper history after a reset too.
 
 ## 3. Actions and authorization
 

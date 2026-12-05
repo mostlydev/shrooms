@@ -575,8 +575,10 @@ test("streams private keeper questions and replies and reads them on reload, out
   const { dataDir, root, makeRoomDir } = makeFixture();
   const nativeWakes: string[] = [];
   let alive = true;
+  const deadPids = new Set<number>();
   const service = new TalkingStickService({
-    dataDir, hostId: HOST, processLivenessChecker: () => alive ? "alive" : "gone",
+    dataDir, hostId: HOST, keeperSessionProof: () => true,
+    processLivenessChecker: (proc) => alive && !deadPids.has(proc.harness_pid ?? proc.pid ?? -1) ? "alive" : "gone",
     nativeWakeTransport: { deliver: request => {
       if (!request.can_send?.()) return { outcome: "failed" };
       nativeWakes.push(request.text);
@@ -589,6 +591,8 @@ test("streams private keeper questions and replies and reads them on reload, out
   service.registerKeeper({ alias: "desk", agent_id: keeperId, endpoint: {
     ...metadata, transport: "claude_inbox", address: path.join(root, "fixture.sock"), secret: "fixture-only"
   } });
+  const originalInbox = service.readKeeperConversation("desk", 10).inbox;
+  expect(originalInbox).toMatch(/^[a-f0-9]{64}$/);
   const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "codex:fixture" });
   const cursor = service.getHostEventCursor();
   const basic = resolveBuiltinThemeByName("basic");
@@ -622,8 +626,8 @@ test("streams private keeper questions and replies and reads them on reload, out
   const historyPath = "/api/v1/keepers/desk/messages";
   const history = await rawRequest(portal.port, { path: historyPath,
     headers: { Host: portal.host, "X-Portal-Token": portal.token } });
-  expect(JSON.parse(history.body)).toMatchObject({ alias: "desk", messages: [
-    { body: "Private question", delivery: "queued" }, { body: "Private answer" }
+  expect(JSON.parse(history.body)).toMatchObject({ alias: "desk", inbox: originalInbox, messages: [
+    { body: "Private question", delivery: "queued", inbox: originalInbox }, { body: "Private answer", inbox: originalInbox }
   ] });
   const undeclared = await startServer(dataDir);
   const absent = await rawRequest(undeclared.port, { path: historyPath,
@@ -639,6 +643,38 @@ test("streams private keeper questions and replies and reads them on reload, out
   expect(refusal.status).toBe(200);
   expect(JSON.parse(refusal.body)).toMatchObject({ ok: true, result: { delivery_status: "refused" } });
   expect(service.getHostEventCursor()).toBe(cursor);
+
+  alive = true;
+  deadPids.add(metadata.pid);
+  const reattached = service.registerKeeper({ alias: "desk", agent_id: keeperId, endpoint: {
+    ...metadata, pid: 5020, transport: "claude_inbox", address: path.join(root, "reattached.sock"), secret: "new-fixture-secret"
+  } });
+  expect(reattached.reattached).toBe(true);
+  expect(service.readKeeperConversation("desk", 10)).toMatchObject({
+    inbox: originalInbox, messages: expect.arrayContaining([{ ...reply }])
+  });
+
+  // The approved takeover keeps the DB inbox row but changes its conversation.
+  service.prepareKeeperTakeover({ alias: "desk", agent_id: "codex:replacement", endpoint: {
+    ...metadata, pid: 5030, harness_session_id: "harness:replacement",
+    transport: "codex_queue", address: "replacement", secret: null
+  } }).commit();
+  const replacement = service.readKeeperConversation("desk", 10);
+  expect(replacement.inbox).toMatch(/^[a-f0-9]{64}$/);
+  expect(replacement.inbox).not.toBe(originalInbox);
+  expect(replacement.messages).toEqual([]);
+  const empty = await rawRequest(portal.port, { path: historyPath,
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  expect(JSON.parse(empty.body)).toMatchObject({ alias: "desk", inbox: replacement.inbox, messages: [] });
+  await service.messageKeeper({ alias: "desk", agent_id: "human:operator", body: "For the new keeper" });
+  const afterTakeover = await stream.waitFor(events => events.some(event => event.kind === "keeper_message" &&
+    (event.payload as { message: { inbox: string | null } }).message.inbox === replacement.inbox));
+  const keeperUpdate = afterTakeover.findIndex(event => event.kind === "keeper" &&
+    (event.payload as { inbox?: string }).inbox === replacement.inbox);
+  const newMessage = afterTakeover.findIndex(event => event.kind === "keeper_message" &&
+    (event.payload as { message: { inbox: string | null } }).message.inbox === replacement.inbox);
+  expect(keeperUpdate).toBeGreaterThanOrEqual(0);
+  expect(newMessage).toBeGreaterThan(keeperUpdate);
 });
 
 test("paginates room messages and leaves SQLite databases byte-identical", async () => {

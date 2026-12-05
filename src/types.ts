@@ -847,6 +847,8 @@ export interface KeeperListEntry extends KeeperInboxSummary {
    * behind it. It changes when the alias is registered again or transferred.
    */
   incarnation: string;
+  /** Portal-only opaque conversation identity, stable across same-session reattach. */
+  conversation_inbox?: string;
   /** The harness half of the agent id, e.g. `codex`. */
   harness: string;
   /** When the inbox last acknowledged a delivery; null when it never has. Inboxes record no other activity. */
@@ -1192,6 +1194,7 @@ export interface HiddenRowsSummary {
 export interface KeeperConversationMessage {
   seq: number;
   alias: string;
+  inbox: string;
   request_id: string;
   direction: "question" | "reply";
   from: string;
