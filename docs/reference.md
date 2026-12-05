@@ -1078,6 +1078,9 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `@agent <message>` or `/to agent <message>` | Send to every matching ID or display-name prefix, ignoring case. Mention several agents anywhere in the text: `@claude @codex, review this`. `@everyone` (or `@all`) addresses every agent in the room. Leading mentions are stripped from the message; an unknown `@name` blocks the whole send; email addresses and `` `code` `` spans are not mentions |
 | `/interrupt [@agent] <message>`, `!@agent <message>`, or `!@ <message>` | Steer an agent now. A busy Claude Code session gets the prompt at its next tool step and changes course without stopping; Codex steers its active daemon-backed turn, or queues when steering is definitely unavailable. `!@` works anywhere a mention does, and any `!@` makes the whole message an interrupt |
 | `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
+| `/snapshot` | Show a host-wide summary of rooms and what needs attention |
+| `/worker interrupt <worker> [--or-restart] [reason]` | Interrupt the headless worker's current turn while preserving its process and session on confirmation. Only the operator or verified designated keeper may request it |
+| `/keeper message <alias> <text>`, `/keeper messages <alias>` | Send or read a private keeper conversation, separate from room messages |
 | `/handoff [clear]` | Read or clear the active room handoff |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
 | `/keeper [list\|set [alias]\|clear]` | Show this room's keeper. `list` prints every registered inbox. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
@@ -1699,9 +1702,9 @@ the panel stays open. Outside an interactive terminal, `/rooms` lists active hos
 
 The server is a preview. Use `tt server status`, `approvals` (recent permission
 requests), and `logs` to inspect managed workers. Joined workers appear in rooms like other agents.
-`tt chat` shows worker states and holds read-only: `/who` lists the room's workers with the command
+`tt chat` shows worker states and holds: `/who` lists the room's workers with the command
 that unblocks each, `/rooms` counts headless and blocked workers per room, and the header marks a
-blocked worker in the current room. A terminal or a harness with the needed OS access runs `add`,
+blocked worker in the current room. Use `/worker interrupt` to cancel a running turn when authorized. A terminal or a harness with the needed OS access runs `add`,
 `pause`, `resume`, `stop`, `restart [--fresh]` and `remove`, audited under its identity;
 `run` starts the daemon, and `install`/`uninstall` manage its macOS user agent.
 `tt up --headless --path DIR --agents claude,codex` adds a worker per agent in one step and
