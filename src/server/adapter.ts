@@ -148,10 +148,16 @@ export type InputMode = "start_turn" | "steer";
  */
 export type InputOutcome = "written" | "accepted" | "queued" | "rejected" | "uncertain";
 
+export type TurnPhase = "model" | "tool" | "permission";
+export type TurnActivity = "text" | "thought" | "plan" | "tool_started" | "tool_output" | "tool_ended"
+  | "permission_requested" | "permission_resolved";
+
 export type WorkerEvent =
   | { type: "session"; session_id: string }
   | { type: "input"; input_id: string; outcome: InputOutcome; native_turn_id?: string }
   | { type: "turn_started"; native_turn_id: string; input_id?: string }
+  /** Observation only. Native ids correlate events in memory, never on disk. */
+  | { type: "activity"; native_turn_id: string; kind: TurnActivity; activity_id?: string }
   | { type: "turn_completed"; native_turn_id: string; outcome: "success" | "error" | "interrupted" }
   /** The summary is one short line; detail is the whole native request, as a human reviews it. */
   | { type: "approval_requested"; native_request_id: string; tool: string; summary: string; detail: string }

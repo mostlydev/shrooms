@@ -5,7 +5,7 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
 import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
-import type { InputMode, InputOutcome, WorkerSpec } from "./adapter.js";
+import type { InputMode, InputOutcome, TurnPhase, WorkerSpec } from "./adapter.js";
 
 // The server's durable desired and observed state, in its own database
 // beside the room database, so room migrations never depend on it.
@@ -69,6 +69,8 @@ export interface GenerationRow {
   ended_at: string | null;
   exit_json: string | null;
   last_model_activity_at: string | null;
+  turn_started_at: string | null;
+  turn_phase: TurnPhase | null;
   delivery_token_hash: string | null;
 }
 
@@ -225,6 +227,11 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   CREATE TRIGGER workers_hold_cleared AFTER UPDATE OF hold_reason ON workers
     WHEN NEW.hold_reason IS NULL AND NEW.hold_boot_count != 0
     BEGIN UPDATE workers SET hold_boot_count = 0 WHERE worker_id = NEW.worker_id; END;`
+}, {
+  // Migration 6 belongs to the stale-worker counters.
+  id: 7,
+  up: `ALTER TABLE generations ADD COLUMN turn_started_at TEXT;
+  ALTER TABLE generations ADD COLUMN turn_phase TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -514,7 +521,7 @@ export class ServerStore {
     return (this.latestGeneration(workerId)?.generation ?? 0) + 1;
   }
 
-  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "delivery_token_hash">
+  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "delivery_token_hash">
     & { delivery_token_hash?: string | null }): void {
     this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
       delivery_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.worker_id, row.generation, row.pid, row.process_started_at,
@@ -522,7 +529,7 @@ export class ServerStore {
   }
 
   updateGeneration(workerId: string, generation: number, fields: Partial<Pick<GenerationRow,
-    "session_id" | "state" | "last_model_activity_at" | "pid" | "process_started_at" | "pgid">>): void {
+    "session_id" | "state" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "pid" | "process_started_at" | "pgid">>): void {
     const entries = Object.entries(fields);
     if (!entries.length) return;
     this.db.prepare(`UPDATE generations SET ${entries.map(([key]) => `${key} = ?`).join(", ")}
@@ -536,7 +543,7 @@ export class ServerStore {
    */
   endGeneration(workerId: string, generation: number, at: string, exit: unknown): { uncertain: number } {
     return this.transaction(() => {
-      this.db.prepare(`UPDATE generations SET ended_at = ?, state = 'dead', exit_json = ?
+      this.db.prepare(`UPDATE generations SET ended_at = ?, state = 'dead', exit_json = ?, turn_started_at = NULL, turn_phase = NULL
         WHERE worker_id = ? AND generation = ? AND ended_at IS NULL`).run(at, JSON.stringify(exit), workerId, generation);
       // Anything that may have reached the process is uncertain; only input
       // never dispatched is rejected.

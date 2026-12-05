@@ -122,6 +122,14 @@ const server = http.createServer((request, response) => {
         emit("session.inbox.delivered", { sessionID, inboxID: id });
         emit("session.execution.started", { sessionID });
         running = sessionID;
+        if (text === "activity") {
+          const item = { sessionID, id: "tool-1", assistantMessageID: "msg_1" };
+          emit("session.reasoning.delta", { sessionID: "ses_other", delta: "private-foreign" });
+          emit("session.text.delta", { sessionID, assistantMessageID: "msg_1", delta: "private-text" });
+          emit("session.tool.called", { ...item, input: { command: "private-tool" } });
+          emit("session.tool.progress", { ...item, metadata: { output: "private-output" } });
+          emit("session.tool.success", { ...item, content: ["private-result"] });
+        }
         if (text.includes("child-ask")) {
           sessions.set("ses_grandchild", { id: "ses_grandchild", parentID: "ses_child" });
           sessions.set("ses_child", { id: "ses_child", parentID: sessionID });

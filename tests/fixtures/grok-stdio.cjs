@@ -70,6 +70,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     const sessionId = message.params.sessionId;
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
       update: { sessionUpdate: "agent_message_chunk" } } });
+    if (message.params.prompt[0].text === "activity") {
+      const update = (value, room = sessionId) => out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: room, update: value } });
+      update({ sessionUpdate: "agent_thought_chunk", content: "private-foreign" }, "foreign");
+      update({ sessionUpdate: "tool_call", toolCallId: "tool-1", status: "pending", title: "private-tool" });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "in_progress", content: ["private-output"] });
+      update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed", rawOutput: "private-result" });
+    }
     if (mode === "permission") {
       out({ jsonrpc: "2.0", id: 901, method: "session/request_permission", params: { sessionId, toolCall: { title: "Run rm -rf build" } } });
     } else if (mode === "oversized-permission") {

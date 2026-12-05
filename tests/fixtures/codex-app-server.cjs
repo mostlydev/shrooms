@@ -55,7 +55,15 @@ input.on("line", line => {
     notify("turn/started", { turn: { id, status: "inProgress" } });
     if (text === "fast") complete("completed");
     reply(m.id, { turn: { id, status: "inProgress" } });
-    if (text === "two-approvals") {
+    if (text === "activity") {
+      notify("item/agentMessage/delta", { turnId: "foreign", delta: "private-foreign" });
+      notify("item/agentMessage/delta", { turnId: id, delta: "private-text" });
+      const item = { type: "commandExecution", id: "tool-1", command: "private-tool" };
+      notify("item/started", { turnId: id, item });
+      notify("item/commandExecution/outputDelta", { turnId: id, itemId: item.id, delta: "private-output" });
+      notify("item/completed", { turnId: id, item });
+      complete("completed");
+    } else if (text === "two-approvals") {
       for (const id of [1, 2]) {
         pendingPair.add(id);
         output({ id, method: "item/commandExecution/requestApproval", params: { threadId: thread,

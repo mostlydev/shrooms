@@ -114,3 +114,19 @@ posix("requires an account login and passes bypass only when chosen", async () =
   expect(JSON.parse(fs.readFileSync(f.trace, "utf8").split("\n")[0]).argv)
     .toEqual(["acp", "--stdio", "--dangerously-skip-permissions"]);
 });
+
+posix("observes this turn without forwarding frame content", async () => {
+  const f = fixture();
+  const handle = await f.start();
+  const { events } = f;
+  await handle.submit({ input_id: "i-observe", text: "activity", mode: "start_turn" });
+  await expect.poll(() => events.some(event => event.type === "turn_completed")).toBe(true);
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["text", "i-observe", undefined],
+    ["tool_started", "i-observe", "tool-1"],
+    ["tool_output", "i-observe", "tool-1"],
+    ["tool_ended", "i-observe", "tool-1"]
+  ]);
+  expect(JSON.stringify(activity)).not.toContain("private-");
+});
