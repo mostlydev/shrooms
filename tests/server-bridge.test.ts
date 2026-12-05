@@ -13,6 +13,7 @@ import {
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { BOOT_STAGGER_MS, Server } from "../src/server/daemon.js";
 import type { ProcessInspection } from "../src/process-utils.js";
+import { NATIVE_EVENT_TEXT_MAX_BYTES } from "../src/native-wake.js";
 import { startIntakeServer } from "../src/server/intake.js";
 import { MEMBERSHIP_RECOVERY_MS, recordManagedGuard, listReleasedManagedGuards } from "../src/server/membership-gc.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
@@ -132,6 +133,58 @@ describe("tt to a supervised worker", () => {
     expect(service.acknowledgeNativeDelivery({ agent_id: "claude:wk", token, harness_session_id: "harness:native-1", host_id: HOST }).status)
       .toBe("acknowledged");
     handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+  });
+
+  test.each([
+    { label: "count", count: 33, body: (index: number) => `backlog item ${index}`, prefix: 32 },
+    { label: "bytes", count: 8, body: (index: number) => `backlog item ${index}: ${"x".repeat(3800)}`, prefix: 6 }
+  ])("a supervised backlog over the envelope $label limit stays deliverable on the same generation", async ({ count, body, prefix }) => {
+    const { service, store, roomId, workerJoins, startWorker, batches } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    const seqs = Array.from({ length: count }, (_, index) => service.sendMessage({ agent_id: OP,
+      room_id: roomId, to_agent_id: "claude:wk", body: body(index) }).event_seq);
+
+    await service.flushWakes();
+    await until(() => handle.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    expect(handle.submitted[0].text).toMatch(/· ack: tt ack [a-z0-9]+/);
+    expect(Buffer.byteLength(handle.submitted[0].text)).toBeLessThanOrEqual(NATIVE_EVENT_TEXT_MAX_BYTES);
+    expect(JSON.parse(batches()[0].event_seqs_json)).toEqual(seqs.slice(0, prefix));
+    expect(handle.submitted[0].text).toContain(`#${seqs[prefix - 1]} `);
+    expect(handle.submitted[0].text).not.toContain(`#${seqs[prefix]} `);
+    expect(service.acknowledgeNativeDelivery({ agent_id: "claude:wk", token: batches()[0].token,
+      harness_session_id: "harness:native-1", host_id: HOST }).event_seqs).toEqual(seqs.slice(0, prefix));
+
+    handle.emit({ type: "state", state: "idle" });
+    await service.flushWakes();
+    await until(() => handle.submitted.length === 2 && batches()[1]?.delivery_mode === "managed_written");
+    expect(handle.generation).toBe(1);
+    expect(JSON.parse(batches()[1].event_seqs_json)).toEqual(seqs.slice(prefix));
+    expect(handle.submitted[1].text).toContain(`#${seqs.at(-1)} `);
+    expect(handle.submitted[1].text).not.toContain(`#${seqs[0]} `);
+    expect(store.waitingWorkerInputs("w1", 1).count).toBe(0);
+  });
+
+  test("a supervised pull-only wake does not fence the event it could not include", async () => {
+    const { service, roomId, workerJoins, startWorker, batches, identity } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    const { event_seq: seq } = service.sendMessage({
+      agent_id: OP, room_id: roomId, to_agent_id: "claude:wk", body: "large event"
+    });
+    // Synthesize a stored event that cannot fit even on its own.
+    service.db.prepare("UPDATE room_events SET payload_json = json_set(payload_json, '$.body', ?) WHERE event_seq = ?")
+      .run("x".repeat(NATIVE_EVENT_TEXT_MAX_BYTES), seq);
+
+    await service.flushWakes();
+    await until(() => handle.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    expect(handle.submitted[0].text).toContain("tt wait --json");
+    expect(handle.submitted[0].text).not.toContain("tt ack");
+    expect(JSON.parse(batches()[0].event_seqs_json)).toEqual([]);
+    const pulled = await service.waitForEvents({
+      ...identity(handle), room_id: roomId, after_event_seq: seq - 1, max_wait_ms: 0
+    });
+    expect(pulled.events.map(event => event.event_seq)).toContain(seq);
   });
 
   test("peer room messages never reach the worker", async () => {

@@ -872,8 +872,11 @@ and Antigravity wake only through cmux.
   socket path are stored owner-only and never appear in state, health, events, or errors.
 - Native wakes carry complete attributed events in a bounded plain-text envelope. The agent acts on
   the supplied content and records exact-event receipt with `tt ack <delivery-token>`, without
-  fetching again or acquiring ownership. Oversized payloads and cmux retain the fixed body-free
-  `tt wait` notification.
+  fetching again or acquiring ownership. For supervised workers, each wake includes as many complete
+  events in receipt order as fit. Only those events are recorded as sent, and acknowledging them
+  lets the remaining events wake the worker again. An event that cannot fit on its own keeps the
+  body-free `tt wait` notification and is not recorded as sent. Other transports keep their existing
+  fallback for oversized payloads, and cmux uses a body-free notification.
 - Claude Code wraps inbox prompts in its own "another Claude session" preamble and permission
   guidance, even when an operator sent the room message. Talking Stick sends only the envelope
   itself; the documented inbox protocol offers no way to suppress that wrapper. The sender returned
