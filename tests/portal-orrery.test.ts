@@ -735,6 +735,16 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   assertNoFullIdsInText(roots().filter(node => node.id !== "compose-body"));
 });
 
+test("an age under a minute is shown in seconds, not as 0m", async () => {
+  const snapshot = fixtureSnapshot();
+  const waiting = snapshot.rooms[0]!.agents[2] as { queued?: { count: number; oldest_at: string } };
+  waiting.queued = { count: 1, oldest_at: new Date(Date.now() - 20_000).toISOString() };
+  const { dom, click, byKey } = await loadTheme({ snapshot });
+  await click(byKey("room:room-a")!);
+  const badge = findAll([dom.byId.get("focus-layer")!], hasClass("queued-badge"))[0]!;
+  expect(badge.title).toMatch(/^1 waiting · oldest [2-5]\ds$/);
+});
+
 test("orrery keeps every action disabled when the portal has act but no catalogue", async () => {
   const { dom, roots, click, byKey } = await loadTheme({ act: () => Promise.resolve({ ok: true }) });
   for (const button of findAll(roots(), node => node.attributes.has("data-action"))) expect(button.disabled).toBe(true);
