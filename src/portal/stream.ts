@@ -1,0 +1,460 @@
+import { randomUUID } from "node:crypto";
+import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
+import type { RoomEvent } from "../types.js";
+import type { PortalDataSection } from "./theme.js";
+
+export type PortalSnapshot = ReturnType<typeof readPortalSnapshot>;
+
+export interface PortalMessage {
+  seq: number;
+  room_id: string;
+  from: string | null;
+  to: string | null;
+  recipients: string[] | null;
+  at: string;
+  body: string;
+  keeper_alias: string | null;
+  resolves: string | null;
+}
+
+export type PortalRemovedKind = "room" | "keeper" | "worker" | "set" | "shared_goal";
+
+export type PortalStreamEventKind =
+  | "room"
+  | "keeper"
+  | "worker"
+  | "set"
+  | "shared_goal"
+  | "needs"
+  | "message"
+  | "removed"
+  | "reset";
+
+export interface PortalStreamEnvelope {
+  api: typeof PORTAL_API;
+  launch: string;
+  rev: number;
+  kind: PortalStreamEventKind;
+  payload: unknown;
+}
+
+export interface PortalStreamOptions {
+  dataDir: string;
+  eventPollMs?: number;
+  modelPollMs?: number;
+  maxBuffer?: number;
+  launchId?: string;
+  readSnapshot?: () => PortalSnapshot;
+  readRoomEvents?: (afterEventSeq: number, limit: number) => RoomEvent[];
+  readEventCursor?: () => number;
+}
+
+export interface PortalSubscribeOptions {
+  after?: number;
+  launch?: string;
+  allowedData: ReadonlySet<PortalDataSection>;
+  onEvent: (event: PortalStreamEnvelope) => void;
+}
+
+interface Subscriber {
+  allowedData: ReadonlySet<PortalDataSection>;
+  onEvent: (event: PortalStreamEnvelope) => void;
+}
+
+const DEFAULT_EVENT_POLL_MS = 250;
+const DEFAULT_MODEL_POLL_MS = 2000;
+const DEFAULT_MAX_BUFFER = 1000;
+const EVENT_BATCH_SIZE = 500;
+
+export function eventToPortalMessage(event: RoomEvent): PortalMessage {
+  return {
+    seq: event.event_seq,
+    room_id: event.room_id,
+    from: event.from_agent_id,
+    to: event.to_agent_id,
+    recipients: event.payload?.recipients ?? null,
+    at: event.created_at,
+    body: event.payload?.body ?? "",
+    keeper_alias: event.payload?.keeper_alias ?? null,
+    resolves: event.payload?.resolves ?? null
+  };
+}
+
+export function filterPortalSnapshot(
+  snapshot: PortalSnapshot,
+  allowedData: ReadonlySet<PortalDataSection>,
+  launch: string,
+  rev: number
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    api: PORTAL_API,
+    launch,
+    rev,
+    generated_at: snapshot.generated_at,
+    operator: snapshot.operator
+  };
+  if (allowedData.has("needs")) out.needs = snapshot.needs;
+  if (allowedData.has("keepers")) out.keepers = snapshot.keepers;
+  if (allowedData.has("rooms")) out.rooms = snapshot.rooms;
+  if (allowedData.has("sets")) out.sets = snapshot.sets;
+  if (allowedData.has("shared_goals")) out.shared_goals = snapshot.shared_goals;
+  if (allowedData.has("workers")) {
+    out.workers = snapshot.workers;
+    out.workers_problem = snapshot.workers_problem;
+  }
+  return out;
+}
+
+function sectionForRemovedKind(kind: PortalRemovedKind): PortalDataSection {
+  switch (kind) {
+    case "room": return "rooms";
+    case "keeper": return "keepers";
+    case "worker": return "workers";
+    case "set": return "sets";
+    case "shared_goal": return "shared_goals";
+  }
+}
+
+export function eventMatchesAllowedData(
+  event: PortalStreamEnvelope,
+  allowedData: ReadonlySet<PortalDataSection>
+): boolean {
+  switch (event.kind) {
+    case "reset": return true;
+    case "room": return allowedData.has("rooms");
+    case "keeper": return allowedData.has("keepers");
+    case "worker": return allowedData.has("workers");
+    case "set": return allowedData.has("sets");
+    case "shared_goal": return allowedData.has("shared_goals");
+    case "needs": return allowedData.has("needs");
+    case "message": return allowedData.has("messages");
+    case "removed": {
+      const payload = event.payload as { kind?: PortalRemovedKind } | null;
+      return payload?.kind ? allowedData.has(sectionForRemovedKind(payload.kind)) : false;
+    }
+  }
+}
+
+export class PortalStream {
+  readonly launch: string;
+  private readonly eventPollMs: number;
+  private readonly modelPollMs: number;
+  private readonly maxBuffer: number;
+  private readonly readSnapshotFn: () => PortalSnapshot;
+  private readonly readRoomEventsFn: (afterEventSeq: number, limit: number) => RoomEvent[];
+  private readonly readEventCursorFn: () => number;
+
+  private rev = 0;
+  private evictedUpToRev = 0;
+  private readonly ring: PortalStreamEnvelope[] = [];
+  private lastSnapshot: PortalSnapshot | null = null;
+  private lastEventCursor: number | null = null;
+  private readonly subscribers = new Set<Subscriber>();
+  private eventTimer: NodeJS.Timeout | null = null;
+  private modelTimer: NodeJS.Timeout | null = null;
+  private backgroundPolls = 0;
+  private closed = false;
+
+  constructor(options: PortalStreamOptions) {
+    this.launch = options.launchId ?? randomUUID();
+    this.eventPollMs = options.eventPollMs ?? DEFAULT_EVENT_POLL_MS;
+    this.modelPollMs = options.modelPollMs ?? DEFAULT_MODEL_POLL_MS;
+    this.maxBuffer = Math.max(1, options.maxBuffer ?? DEFAULT_MAX_BUFFER);
+    this.readSnapshotFn = options.readSnapshot ?? (() => readPortalSnapshot(options.dataDir));
+    this.readRoomEventsFn = options.readRoomEvents ?? ((afterEventSeq, limit) =>
+      readPortalProfile(options.dataDir, service => service?.getHostEvents({ after_event_seq: afterEventSeq, limit }) ?? []));
+    this.readEventCursorFn = options.readEventCursor ?? (() =>
+      readPortalProfile(options.dataDir, service => service?.getHostEventCursor() ?? 0));
+  }
+
+  get subscriberCount(): number {
+    return this.subscribers.size;
+  }
+
+  get pollCount(): number {
+    return this.backgroundPolls;
+  }
+
+  get currentRev(): number {
+    return this.rev;
+  }
+
+  isPolling(): boolean {
+    return this.eventTimer !== null || this.modelTimer !== null;
+  }
+
+  getSnapshot(allowedData: ReadonlySet<PortalDataSection>): Record<string, unknown> {
+    if (this.lastSnapshot === null) {
+      this.initializeBaseline();
+    } else {
+      this.syncModelAndEvents();
+    }
+    return filterPortalSnapshot(this.lastSnapshot!, allowedData, this.launch, this.rev);
+  }
+
+  subscribe(options: PortalSubscribeOptions): () => void {
+    if (this.closed) {
+      return () => {};
+    }
+
+    const launchMismatch = options.launch !== undefined && options.launch !== this.launch;
+    if (this.lastSnapshot === null) {
+      this.initializeBaseline();
+    } else {
+      this.syncModelAndEvents();
+    }
+
+    const subscriber: Subscriber = {
+      allowedData: options.allowedData,
+      onEvent: options.onEvent
+    };
+
+    if (launchMismatch) {
+      this.deliverToSubscriber(subscriber, this.makeResetEnvelope());
+    } else if (options.after !== undefined) {
+      if (options.after > this.rev || options.after < this.evictedUpToRev) {
+        this.deliverToSubscriber(subscriber, this.makeResetEnvelope());
+      } else {
+        for (const buffered of this.ring) {
+          if (buffered.rev > options.after) {
+            this.deliverToSubscriber(subscriber, buffered);
+          }
+        }
+      }
+    }
+
+    this.subscribers.add(subscriber);
+    if (this.subscribers.size === 1) {
+      this.startPolling();
+    }
+
+    let unsubscribed = false;
+    return () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      this.subscribers.delete(subscriber);
+      if (this.subscribers.size === 0) {
+        this.stopPolling();
+      }
+    };
+  }
+
+  /** Trigger a synchronous poll step (mainly for deterministic testing). */
+  syncNow(): void {
+    if (this.closed) return;
+    if (this.lastSnapshot === null) {
+      this.initializeBaseline();
+      return;
+    }
+    this.syncModelAndEvents();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.stopPolling();
+    this.subscribers.clear();
+  }
+
+  private initializeBaseline(): void {
+    const snapshot = this.readSnapshotFn();
+    this.lastSnapshot = snapshot;
+    this.lastEventCursor = snapshot.rev;
+  }
+
+  private startPolling(): void {
+    if (this.closed) return;
+    if (this.eventTimer === null) {
+      this.eventTimer = setInterval(() => {
+        if (this.subscribers.size === 0 || this.closed) return;
+        this.backgroundPolls += 1;
+        try {
+          this.pollRoomEvents();
+        } catch {
+          // Transient read errors (for example SQLITE_BUSY) must not crash the portal.
+        }
+      }, this.eventPollMs);
+      this.eventTimer.unref();
+    }
+    if (this.modelTimer === null) {
+      this.modelTimer = setInterval(() => {
+        if (this.subscribers.size === 0 || this.closed) return;
+        this.backgroundPolls += 1;
+        try {
+          this.syncModelAndEvents();
+        } catch {
+          // Transient read errors must not crash the portal.
+        }
+      }, this.modelPollMs);
+      this.modelTimer.unref();
+    }
+  }
+
+  private stopPolling(): void {
+    if (this.eventTimer !== null) {
+      clearInterval(this.eventTimer);
+      this.eventTimer = null;
+    }
+    if (this.modelTimer !== null) {
+      clearInterval(this.modelTimer);
+      this.modelTimer = null;
+    }
+  }
+
+  private pollRoomEvents(): void {
+    if (this.lastSnapshot === null) {
+      this.initializeBaseline();
+      return;
+    }
+    const { sawEvents, overflowed } = this.drainRoomEvents();
+    if (overflowed) {
+      this.handleOverflow();
+      return;
+    }
+    if (sawEvents) {
+      this.diffModel();
+    }
+  }
+
+  private syncModelAndEvents(): void {
+    const { overflowed } = this.drainRoomEvents();
+    if (overflowed) {
+      this.handleOverflow();
+      return;
+    }
+    this.diffModel();
+  }
+
+  private drainRoomEvents(): { sawEvents: boolean; overflowed: boolean } {
+    if (this.lastEventCursor === null) {
+      this.lastEventCursor = this.readEventCursorFn();
+      return { sawEvents: false, overflowed: false };
+    }
+
+    let sawEvents = false;
+    let totalFetched = 0;
+    const cap = this.maxBuffer + 1;
+
+    while (true) {
+      const remainingBudget = Math.min(EVENT_BATCH_SIZE, cap - totalFetched);
+      if (remainingBudget <= 0) {
+        return { sawEvents, overflowed: true };
+      }
+      const batch = this.readRoomEventsFn(this.lastEventCursor, remainingBudget);
+      if (batch.length === 0) break;
+      sawEvents = true;
+      totalFetched += batch.length;
+      if (totalFetched >= cap) {
+        return { sawEvents: true, overflowed: true };
+      }
+      for (const event of batch) {
+        this.lastEventCursor = event.event_seq;
+        if (event.event_type === "message_sent") {
+          this.pushEvent("message", {
+            room_id: event.room_id,
+            message: eventToPortalMessage(event)
+          });
+        }
+      }
+      if (batch.length < remainingBudget) break;
+    }
+
+    return { sawEvents, overflowed: false };
+  }
+
+  private handleOverflow(): void {
+    const snapshot = this.readSnapshotFn();
+    this.lastSnapshot = snapshot;
+    this.lastEventCursor = snapshot.rev;
+    this.rev += 1;
+    this.evictedUpToRev = this.rev;
+    this.ring.length = 0;
+    const resetEnvelope = this.makeResetEnvelope();
+    for (const subscriber of this.subscribers) {
+      this.deliverToSubscriber(subscriber, resetEnvelope);
+    }
+  }
+
+  private diffModel(): void {
+    const prev = this.lastSnapshot;
+    const next = this.readSnapshotFn();
+    this.lastSnapshot = next;
+    if (this.lastEventCursor === null) {
+      this.lastEventCursor = next.rev;
+    }
+    if (!prev) return;
+
+    this.diffCollection("room", prev.rooms, next.rooms, item => item.id);
+    this.diffCollection("keeper", prev.keepers, next.keepers, item => item.alias);
+    this.diffCollection("worker", prev.workers, next.workers, item => item.id);
+    this.diffCollection("set", prev.sets, next.sets, item => item.name);
+    this.diffCollection("shared_goal", prev.shared_goals, next.shared_goals, item => item.id);
+
+    if (JSON.stringify(prev.needs) !== JSON.stringify(next.needs)) {
+      this.pushEvent("needs", next.needs);
+    }
+  }
+
+  private diffCollection<T>(
+    kind: PortalRemovedKind,
+    prevItems: T[],
+    nextItems: T[],
+    keyOf: (item: T) => string
+  ): void {
+    const prevMap = new Map<string, string>();
+    for (const item of prevItems) {
+      prevMap.set(keyOf(item), JSON.stringify(item));
+    }
+    const nextKeys = new Set<string>();
+    for (const item of nextItems) {
+      const key = keyOf(item);
+      nextKeys.add(key);
+      const serialized = JSON.stringify(item);
+      if (prevMap.get(key) !== serialized) {
+        this.pushEvent(kind, item);
+      }
+    }
+    for (const oldKey of prevMap.keys()) {
+      if (!nextKeys.has(oldKey)) {
+        this.pushEvent("removed", { kind, id: oldKey });
+      }
+    }
+  }
+
+  private pushEvent(kind: Exclude<PortalStreamEventKind, "reset">, payload: unknown): void {
+    this.rev += 1;
+    const envelope: PortalStreamEnvelope = {
+      api: PORTAL_API,
+      launch: this.launch,
+      rev: this.rev,
+      kind,
+      payload
+    };
+    this.ring.push(envelope);
+    if (this.ring.length > this.maxBuffer) {
+      const dropped = this.ring.shift()!;
+      this.evictedUpToRev = dropped.rev;
+    }
+    for (const subscriber of this.subscribers) {
+      this.deliverToSubscriber(subscriber, envelope);
+    }
+  }
+
+  private makeResetEnvelope(): PortalStreamEnvelope {
+    return {
+      api: PORTAL_API,
+      launch: this.launch,
+      rev: this.rev,
+      kind: "reset",
+      payload: null
+    };
+  }
+
+  private deliverToSubscriber(subscriber: Subscriber, event: PortalStreamEnvelope): void {
+    if (!eventMatchesAllowedData(event, subscriber.allowedData)) return;
+    try {
+      subscriber.onEvent(event);
+    } catch {
+      // A broken consumer callback must not disrupt other subscribers or polling.
+    }
+  }
+}

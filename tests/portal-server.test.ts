@@ -1,0 +1,690 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, test, vi } from "vitest";
+import { runCli } from "../src/cli.js";
+import { resolveDatabasePath } from "../src/db.js";
+import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
+import type { PortalStreamEnvelope } from "../src/portal/stream.js";
+import { loadPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
+import { TalkingStickService } from "../src/service.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { ServerStore } from "../src/server/state.js";
+
+const AT = "2026-12-05T10:00:00.000Z";
+const HOST = "fixture-host";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const fn of cleanups.splice(0).reverse()) {
+    await fn();
+  }
+});
+
+function makeFixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-portal-server-test-")));
+  const dataDir = path.join(root, "data");
+  const serverDir = path.join(root, "server");
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
+  vi.stubEnv("TT_SERVER_STATE_DIR", serverDir);
+  vi.stubEnv("HOME", homeDir);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", "");
+  vi.stubEnv("CODEX_HOME", "");
+  vi.stubEnv("GROK_HOME", "");
+
+  const service = new TalkingStickService({ dataDir, hostId: HOST, now: () => new Date(AT) });
+  cleanups.push(() => service.close());
+
+  const makeRoomDir = (name: string) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), "{}");
+    return dir;
+  };
+
+  return { root, dataDir, serverDir, homeDir, service, makeRoomDir };
+}
+
+function rawRequest(
+  port: number,
+  options: {
+    method?: string;
+    path: string;
+    headers?: Record<string, string>;
+    body?: string;
+  }
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: options.method ?? "GET",
+        path: options.path,
+        headers: options.headers
+      },
+      res => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks).toString("utf8")
+          });
+        });
+      }
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+interface SseClient {
+  events: PortalStreamEnvelope[];
+  waitFor(predicate: (events: PortalStreamEnvelope[]) => boolean, timeoutMs?: number): Promise<PortalStreamEnvelope[]>;
+  close(): Promise<void>;
+}
+
+function connectSse(
+  port: number,
+  token: string,
+  query = ""
+): Promise<SseClient> {
+  return new Promise((resolve, reject) => {
+    const events: PortalStreamEnvelope[] = [];
+    const waiters: Array<() => void> = [];
+    const notify = () => {
+      for (const fn of waiters.splice(0)) fn();
+    };
+
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: "GET",
+        path: `/api/v1/events${query}`,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          "X-Portal-Token": token
+        }
+      },
+      res => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`Expected 200 for SSE, got ${res.statusCode}`));
+          res.resume();
+          return;
+        }
+        let buffer = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          buffer += chunk;
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() ?? "";
+          for (const frame of frames) {
+            const dataLines = frame
+              .split("\n")
+              .filter(line => line.startsWith("data:"))
+              .map(line => line.slice(5).trim());
+            if (dataLines.length === 0) continue;
+            events.push(JSON.parse(dataLines.join("\n")) as PortalStreamEnvelope);
+            notify();
+          }
+        });
+
+        const client: SseClient = {
+          events,
+          async waitFor(predicate, timeoutMs = 2000) {
+            if (predicate(events)) return [...events];
+            return await new Promise<PortalStreamEnvelope[]>((resWait, rejWait) => {
+              const timer = setTimeout(() => {
+                rejWait(new Error(`Timed out waiting for SSE condition. Saw: ${JSON.stringify(events)}`));
+              }, timeoutMs);
+              const check = () => {
+                if (predicate(events)) {
+                  clearTimeout(timer);
+                  resWait([...events]);
+                } else {
+                  waiters.push(check);
+                }
+              };
+              waiters.push(check);
+            });
+          },
+          async close() {
+            await new Promise<void>(done => {
+              if (res.destroyed || req.destroyed) {
+                done();
+                return;
+              }
+              res.once("close", () => done());
+              req.destroy();
+            });
+          }
+        };
+        resolve(client);
+      }
+    );
+    req.on("error", err => {
+      // Ignore expected ECONNRESET after client.close().
+      if ((err as NodeJS.ErrnoException).code !== "ECONNRESET") {
+        reject(err);
+      }
+    });
+    req.end();
+  });
+}
+
+function captureStdout(): () => string {
+  const chunks: string[] = [];
+  vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+    chunks.push(String(chunk));
+    return true;
+  });
+  return () => chunks.join("");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function startServer(
+  dataDir: string,
+  options: Partial<Parameters<typeof createPortalServer>[0]> = {}
+): Promise<PortalServerHandle> {
+  const handle = await createPortalServer({
+    dataDir,
+    theme: options.theme ?? resolveBuiltinThemeByName("basic"),
+    ...options
+  });
+  cleanups.push(() => handle.close());
+  return handle;
+}
+
+test("refuses missing/wrong/query token, wrong Host, foreign Origin, and sets strict CSP with no cookies", async () => {
+  const { dataDir } = makeFixture();
+  const portal = await startServer(dataDir);
+
+  // Missing token -> 401
+  for (const endpoint of ["/api/v1/snapshot", "/api/v1/meta", "/api/v1/events", "/api/v1/rooms/r1/messages"]) {
+    const res = await rawRequest(portal.port, {
+      path: endpoint,
+      headers: { Host: portal.host }
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers["set-cookie"]).toBeUndefined();
+    expect(res.headers["cache-control"]).toBe("no-store");
+  }
+
+  // Wrong token -> 401
+  const wrongToken = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": "0".repeat(64) }
+  });
+  expect(wrongToken.status).toBe(401);
+
+  // Valid token in query string only -> 401
+  const queryToken = await rawRequest(portal.port, {
+    path: `/api/v1/snapshot?token=${portal.token}`,
+    headers: { Host: portal.host }
+  });
+  expect(queryToken.status).toBe(401);
+
+  // Valid token via X-Portal-Token and Authorization: Bearer -> 200
+  const okDirect = await rawRequest(portal.port, {
+    path: "/api/v1/meta",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(okDirect.status).toBe(200);
+  expect(JSON.parse(okDirect.body)).toMatchObject({
+    api: 1,
+    api_versions: [1],
+    launch: portal.launch,
+    theme: { name: "basic", title: "Basic" },
+    catalogue: { actions: [] }
+  });
+
+  const okBearer = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, Authorization: `Bearer ${portal.token}`, Origin: portal.url }
+  });
+  expect(okBearer.status).toBe(200);
+  expect(okBearer.headers["set-cookie"]).toBeUndefined();
+
+  // Wrong Host header -> 403
+  for (const badHost of ["evil.example", `localhost:${portal.port}`, "127.0.0.1:1"]) {
+    const badHostApi = await rawRequest(portal.port, {
+      path: "/api/v1/snapshot",
+      headers: { Host: badHost, "X-Portal-Token": portal.token }
+    });
+    expect(badHostApi.status).toBe(403);
+
+    const badHostStatic = await rawRequest(portal.port, {
+      path: "/",
+      headers: { Host: badHost }
+    });
+    expect(badHostStatic.status).toBe(403);
+  }
+
+  // Foreign Origin (including "null" on non-launch routes) -> 403
+  for (const badOrigin of ["https://evil.example", "http://127.0.0.1:9999", "null"]) {
+    const badOriginApi = await rawRequest(portal.port, {
+      path: "/api/v1/snapshot",
+      headers: { Host: portal.host, Origin: badOrigin, "X-Portal-Token": portal.token }
+    });
+    expect(badOriginApi.status).toBe(403);
+
+    const badOriginStatic = await rawRequest(portal.port, {
+      path: "/",
+      headers: { Host: portal.host, Origin: badOrigin }
+    });
+    expect(badOriginStatic.status).toBe(403);
+  }
+
+  // Cross-site Fetch Metadata -> 403
+  const crossSite = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "Sec-Fetch-Site": "cross-site", "X-Portal-Token": portal.token }
+  });
+  expect(crossSite.status).toBe(403);
+
+  // Strict CSP and security headers on static theme index
+  const indexRes = await rawRequest(portal.port, {
+    path: "/",
+    headers: { Host: portal.host }
+  });
+  expect(indexRes.status).toBe(200);
+  expect(indexRes.headers["content-type"]).toBe("text/html; charset=utf-8");
+  expect(indexRes.headers["set-cookie"]).toBeUndefined();
+  expect(indexRes.headers["cache-control"]).toBe("no-store");
+  expect(indexRes.headers["x-content-type-options"]).toBe("nosniff");
+  expect(indexRes.headers["referrer-policy"]).toBe("no-referrer");
+  expect(indexRes.headers["x-frame-options"]).toBe("DENY");
+  const csp = String(indexRes.headers["content-security-policy"]);
+  expect(csp).toContain("default-src 'none'");
+  expect(csp).toContain("script-src 'self'");
+  expect(csp).toContain("connect-src 'self'");
+  expect(csp).toContain("frame-ancestors 'none'");
+  expect(csp).not.toContain("unsafe-inline");
+});
+
+test("private launch page is owner-only, single-use, rejects web origins, and expires automatically", async () => {
+  const { dataDir } = makeFixture();
+  const portal = await startServer(dataDir);
+
+  const launchDir = path.dirname(portal.launchFilePath);
+  expect(fs.statSync(launchDir).mode & 0o777).toBe(0o700);
+  expect(fs.statSync(portal.launchFilePath).mode & 0o777).toBe(0o600);
+
+  const launchHtml = fs.readFileSync(portal.launchFilePath, "utf8");
+  expect(launchHtml).not.toContain(portal.token);
+  const codeMatch = /name="code" value="([a-f0-9]+)"/.exec(launchHtml);
+  expect(codeMatch).not.toBeNull();
+  const code = codeMatch![1]!;
+
+  // Foreign web origin refused; file stays unconsumed
+  const badOrigin = await rawRequest(portal.port, {
+    method: "POST",
+    path: "/launch",
+    headers: {
+      Host: portal.host,
+      Origin: "https://evil.example",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: `code=${code}`
+  });
+  expect(badOrigin.status).toBe(403);
+  expect(fs.existsSync(portal.launchFilePath)).toBe(true);
+
+  // Wrong code refused
+  const wrongCode = await rawRequest(portal.port, {
+    method: "POST",
+    path: "/launch",
+    headers: {
+      Host: portal.host,
+      Origin: "null",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: `code=${"f".repeat(64)}`
+  });
+  expect(wrongCode.status).toBe(403);
+  expect(fs.existsSync(portal.launchFilePath)).toBe(true);
+
+  // Valid exchange from file:// (Origin: null) succeeds once and deletes file
+  const ok = await rawRequest(portal.port, {
+    method: "POST",
+    path: "/launch",
+    headers: {
+      Host: portal.host,
+      Origin: "null",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: `code=${code}`
+  });
+  expect(ok.status).toBe(200);
+  expect(ok.headers["set-cookie"]).toBeUndefined();
+  expect(String(ok.headers["content-security-policy"])).toMatch(/script-src 'nonce-[A-Za-z0-9+/=]+'/);
+  expect(ok.body).toContain(`sessionStorage.setItem("rooms.portal.token", "${portal.token}")`);
+  expect(fs.existsSync(portal.launchFilePath)).toBe(false);
+
+  // Replay of the same code fails -> 403
+  const replay = await rawRequest(portal.port, {
+    method: "POST",
+    path: "/launch",
+    headers: {
+      Host: portal.host,
+      Origin: "null",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: `code=${code}`
+  });
+  expect(replay.status).toBe(403);
+
+  // Short TTL deletes unused launch file and invalidates code
+  const expiring = await startServer(dataDir, { launchTtlMs: 40 });
+  const expCode = /name="code" value="([a-f0-9]+)"/.exec(fs.readFileSync(expiring.launchFilePath, "utf8"))![1]!;
+  await sleep(80);
+  expect(fs.existsSync(expiring.launchFilePath)).toBe(false);
+  const expiredRes = await rawRequest(expiring.port, {
+    method: "POST",
+    path: "/launch",
+    headers: {
+      Host: expiring.host,
+      Origin: "null",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: `code=${expCode}`
+  });
+  expect(expiredRes.status).toBe(403);
+});
+
+test("enforces theme folder containment, symlink jails, asset allowlist, and API version checks", async () => {
+  const { root, dataDir } = makeFixture();
+  const outsideSecret = path.join(root, "outside-secret.js");
+  fs.writeFileSync(outsideSecret, "console.log('secret');\n");
+
+  // Bad API version theme is refused with a plain message
+  const v2Dir = path.join(root, "theme-v2");
+  fs.mkdirSync(v2Dir);
+  fs.writeFileSync(path.join(v2Dir, "index.html"), "<!doctype html><title>v2</title>");
+  fs.writeFileSync(path.join(v2Dir, "theme.json"), JSON.stringify({
+    name: "future", title: "Future", api: 2, entry: "index.html",
+    uses: { data: ["rooms"], actions: [] }
+  }));
+  expect(() => loadPortalTheme(v2Dir)).toThrow(/requires portal API v2, but this build serves v1/);
+
+  // Custom theme with limited uses.data, a symlink escaping the folder, and a disallowed .sh file
+  const customDir = path.join(root, "theme-custom");
+  fs.mkdirSync(path.join(customDir, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(customDir, "index.html"), "<!doctype html><title>custom</title>");
+  fs.writeFileSync(path.join(customDir, "sub", "ok.js"), "console.log('ok');\n");
+  fs.writeFileSync(path.join(customDir, "script.sh"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(customDir, ".env"), "SECRET=1\n");
+  fs.symlinkSync(outsideSecret, path.join(customDir, "escape.js"));
+  fs.writeFileSync(path.join(customDir, "theme.json"), JSON.stringify({
+    name: "minimal", title: "Minimal", api: 1, entry: "index.html",
+    uses: { data: ["rooms"], actions: [] }
+  }));
+
+  const theme = loadPortalTheme(customDir);
+  const portal = await startServer(dataDir, { theme });
+
+  // Allowed asset inside folder works
+  const okAsset = await rawRequest(portal.port, {
+    path: "/sub/ok.js",
+    headers: { Host: portal.host }
+  });
+  expect(okAsset.status).toBe(200);
+  expect(okAsset.body).toContain("console.log('ok')");
+
+  // Traversal, encoded traversal, symlink escape, theme.json, dotfile, disallowed ext -> 403
+  for (const badPath of [
+    "/../outside-secret.js",
+    "/%2e%2e/outside-secret.js",
+    "/sub/../../outside-secret.js",
+    "/escape.js",
+    "/theme.json",
+    "/.env",
+    "/script.sh"
+  ]) {
+    const res = await rawRequest(portal.port, {
+      path: badPath,
+      headers: { Host: portal.host }
+    });
+    expect(res.status, `expected 403 for ${badPath}`).toBe(403);
+  }
+
+  // Missing allowed asset -> 404
+  const missing = await rawRequest(portal.port, {
+    path: "/missing.js",
+    headers: { Host: portal.host }
+  });
+  expect(missing.status).toBe(404);
+
+  // Declared-data enforcement: snapshot only includes "rooms", and messages endpoint refuses with 403
+  const snapRes = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(snapRes.status).toBe(200);
+  const snap = JSON.parse(snapRes.body);
+  expect(snap.rooms).toEqual([]);
+  expect(snap.needs).toBeUndefined();
+  expect(snap.keepers).toBeUndefined();
+  expect(snap.workers).toBeUndefined();
+
+  const msgRes = await rawRequest(portal.port, {
+    path: "/api/v1/rooms/any-room/messages",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(msgRes.status).toBe(403);
+  expect(JSON.parse(msgRes.body).code).toBe("undeclared_data");
+});
+
+test("paginates room messages and leaves SQLite databases byte-identical", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const alpha = makeRoomDir("alpha");
+  const roomId = service.joinPath({ context_path: alpha, agent_id: "claude:a" }).room_id;
+  service.sendMessage({ room_id: roomId, agent_id: "claude:a", body: "one" });
+  service.sendMessage({ room_id: roomId, agent_id: "claude:a", body: "two" });
+  service.sendMessage({ room_id: roomId, agent_id: "claude:a", body: "three" });
+
+  const roomDbPath = resolveDatabasePath({ dataDir });
+  const serverDbPath = serverPaths(prepareServerRoot(dataDir).dir).database;
+  service.close();
+  new ServerStore(serverDbPath).close();
+
+  const before = [fs.readFileSync(roomDbPath), fs.readFileSync(serverDbPath)];
+  const portal = await startServer(dataDir);
+
+  const page1 = await rawRequest(portal.port, {
+    path: `/api/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=2`,
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(page1.status).toBe(200);
+  const body1 = JSON.parse(page1.body);
+  expect(body1.messages.map((m: { body: string }) => m.body)).toEqual(["two", "three"]);
+  expect(body1.has_more).toBe(true);
+  expect(body1.next_before).toBe(body1.messages[0].seq);
+
+  const page2 = await rawRequest(portal.port, {
+    path: `/api/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=2&before=${body1.next_before}`,
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(page2.status).toBe(200);
+  const body2 = JSON.parse(page2.body);
+  expect(body2.messages.map((m: { body: string }) => m.body)).toEqual(["one"]);
+  expect(body2.has_more).toBe(false);
+  expect(body2.next_before).toBeNull();
+
+  // Unknown room -> 404
+  const unknownRoom = await rawRequest(portal.port, {
+    path: "/api/v1/rooms/nonexistent/messages",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(unknownRoom.status).toBe(404);
+
+  // Snapshot and meta also do not touch SQLite
+  await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  await rawRequest(portal.port, {
+    path: "/api/v1/meta",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+
+  expect([fs.readFileSync(roomDbPath), fs.readFileSync(serverDbPath)]).toEqual(before);
+});
+
+test("streams live updates, pauses polling when idle, replays exact missed events, and resets on overflow or restart", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const alpha = makeRoomDir("alpha");
+  const roomId = service.joinPath({ context_path: alpha, agent_id: "claude:a" }).room_id;
+
+  const portal = await startServer(dataDir, {
+    streamOptions: { eventPollMs: 25, modelPollMs: 60, maxBuffer: 6 },
+    keepaliveMs: 0
+  });
+
+  // 1. Zero polling while nobody is connected (even after /snapshot)
+  const snapRes = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  const snap = JSON.parse(snapRes.body);
+  expect(snap.launch).toBe(portal.launch);
+  expect(snap.rev).toBe(0);
+  expect(portal.stream.isPolling()).toBe(false);
+  await sleep(110);
+  expect(portal.stream.pollCount).toBe(0);
+  expect(portal.stream.isPolling()).toBe(false);
+
+  // 2. Connect SSE client -> live events arrive for message + blocker + room removal
+  const client1 = await connectSse(portal.port, portal.token, `?after=${snap.rev}&launch=${portal.launch}`);
+  expect(portal.stream.isPolling()).toBe(true);
+
+  const beta = makeRoomDir("beta");
+  const betaRoomId = service.openRoom({ context_path: beta }).room_id;
+  service.sendMessage({ room_id: roomId, agent_id: "claude:a", body: "live hello" });
+  service.addBlocker({ room_id: roomId, agent_id: "claude:a", body: "Need decision" });
+
+  await client1.waitFor(events =>
+    events.some(e => e.kind === "message" && (e.payload as { message: { body: string } }).message.body === "live hello") &&
+    events.some(e => e.kind === "room" && (e.payload as { id: string }).id === betaRoomId) &&
+    events.some(e => e.kind === "needs")
+  );
+
+  service.retireUnoccupiedRoom({ room_id: betaRoomId });
+  await client1.waitFor(events =>
+    events.some(e => e.kind === "removed" &&
+      (e.payload as { kind: string; id: string }).kind === "room" &&
+      (e.payload as { kind: string; id: string }).id === betaRoomId)
+  );
+  const lastSeenRev = client1.events.at(-1)!.rev;
+  expect(lastSeenRev).toBeGreaterThan(0);
+
+  // 3. Disconnect -> polling stops immediately (zero ticks while idle!)
+  await client1.close();
+  await sleep(30);
+  expect(portal.stream.subscriberCount).toBe(0);
+  expect(portal.stream.isPolling()).toBe(false);
+  const pollsAtDisconnect = portal.stream.pollCount;
+  await sleep(120);
+  expect(portal.stream.pollCount).toBe(pollsAtDisconnect);
+
+  // 4. Changes happen while nobody is connected; reconnecting with after+launch gets EXACT missed events
+  service.sendMessage({ room_id: roomId, agent_id: "claude:a", body: "missed while away" });
+  const client2 = await connectSse(portal.port, portal.token, `?after=${lastSeenRev}&launch=${portal.launch}`);
+  const replayed = await client2.waitFor(events =>
+    events.some(e => e.kind === "message" && (e.payload as { message: { body: string } }).message.body === "missed while away")
+  );
+  expect(replayed.every(e => e.kind !== "reset")).toBe(true);
+  expect(replayed.every(e => e.rev > lastSeenRev)).toBe(true);
+  const beforeOverflowRev = replayed.at(-1)!.rev;
+  await client2.close();
+  await sleep(30);
+
+  // 5. Overflow past maxBuffer (6) -> client returning too late gets reset
+  for (let i = 1; i <= 8; i++) {
+    service.sendMessage({ room_id: roomId, agent_id: "claude:a", body: `burst-${i}` });
+  }
+  const clientLate = await connectSse(portal.port, portal.token, `?after=${beforeOverflowRev}&launch=${portal.launch}`);
+  const lateEvents = await clientLate.waitFor(events => events.length >= 1);
+  expect(lateEvents[0]).toMatchObject({ api: 1, launch: portal.launch, kind: "reset", payload: null });
+  await clientLate.close();
+
+  // 6. Portal restart (new launch id) -> client with old launch id gets reset
+  const restarted = await startServer(dataDir, {
+    streamOptions: { eventPollMs: 25, modelPollMs: 60 },
+    keepaliveMs: 0
+  });
+  expect(restarted.launch).not.toBe(portal.launch);
+  const clientAfterRestart = await connectSse(restarted.port, restarted.token, `?after=0&launch=${portal.launch}`);
+  const restartEvents = await clientAfterRestart.waitFor(events => events.length >= 1);
+  expect(restartEvents[0]).toMatchObject({ api: 1, launch: restarted.launch, kind: "reset", payload: null });
+  await clientAfterRestart.close();
+});
+
+test("CLI supports --themes, --print, and refuses to start rooms portal inside an agent session", async () => {
+  const { root } = makeFixture();
+  const absentDir = path.join(root, "absent-data");
+  vi.stubEnv("TALKING_STICK_DATA_DIR", absentDir);
+  const output = captureStdout();
+
+  await runCli(["portal", "--themes", "--json"]);
+  const listed = JSON.parse(output());
+  expect(listed.themes.map((t: { name: string }) => t.name)).toContain("basic");
+  expect(fs.existsSync(absentDir)).toBe(false);
+
+  const beforePrint = output().length;
+  await runCli(["portal", "--theme", "basic", "--print"]);
+  const summary = output().slice(beforePrint);
+  expect(summary).toContain("Theme: basic (Basic)");
+  expect(summary).toContain("API: v1");
+  expect(summary).toContain("Data: needs, rooms, keepers, sets, shared_goals, workers, messages");
+  expect(fs.existsSync(absentDir)).toBe(false);
+
+  // Rejects unknown or traversal theme names
+  await expect(runCli(["portal", "--theme", "nonexistent", "--print"])).rejects.toThrow(/Unknown built-in theme/);
+  await expect(runCli(["portal", "--theme", "../escape", "--print"])).rejects.toThrow(/Unknown built-in theme/);
+
+  // Refuses to start inside an agent session (Claude and Antigravity env markers)
+  vi.stubEnv("CLAUDECODE", "1");
+  await expect(runCli(["portal", "--no-open"])).rejects.toThrow(/operator shell, not inside an agent session/);
+
+  vi.stubEnv("CLAUDECODE", "");
+  vi.stubEnv("ANTIGRAVITY_AGENT", "1");
+  await expect(runCli(["portal", "--no-open"])).rejects.toThrow(/operator shell, not inside an agent session/);
+});
+
+test("built-in basic theme serves all static assets with strict CSP and no external URLs", async () => {
+  const { dataDir } = makeFixture();
+  const portal = await startServer(dataDir);
+
+  for (const [assetPath, expectedType] of [
+    ["/", "text/html; charset=utf-8"],
+    ["/style.css", "text/css; charset=utf-8"],
+    ["/app.js", "text/javascript; charset=utf-8"]
+  ] as const) {
+    const res = await rawRequest(portal.port, {
+      path: assetPath,
+      headers: { Host: portal.host }
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toBe(expectedType);
+    expect(res.body).not.toMatch(/https?:\/\//i);
+  }
+});

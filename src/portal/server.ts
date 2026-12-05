@@ -1,0 +1,641 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import fs from "node:fs";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import { isProtocolError } from "../errors.js";
+import { PORTAL_API, readPortalProfile } from "../portal-model.js";
+import {
+  eventToPortalMessage,
+  PortalStream,
+  type PortalStreamEnvelope,
+  type PortalStreamOptions
+} from "./stream.js";
+import {
+  PORTAL_DATA_SECTIONS,
+  resolvePackageRoot,
+  resolveThemeAsset,
+  type LoadedPortalTheme
+} from "./theme.js";
+
+const DEFAULT_LAUNCH_TTL_MS = 60_000;
+const DEFAULT_KEEPALIVE_MS = 15_000;
+const MAX_LAUNCH_BODY_BYTES = 4096;
+const DEFAULT_MESSAGE_LIMIT = 50;
+const MAX_MESSAGE_LIMIT = 200;
+
+const THEME_CSP = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'none'"
+].join("; ");
+
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+
+export interface PortalServerOptions {
+  dataDir: string;
+  theme: LoadedPortalTheme;
+  port?: number;
+  version?: string;
+  launchTtlMs?: number;
+  keepaliveMs?: number;
+  streamOptions?: Partial<Omit<PortalStreamOptions, "dataDir">>;
+}
+
+export interface PortalServerHandle {
+  readonly port: number;
+  readonly host: string;
+  readonly url: string;
+  readonly launch: string;
+  readonly launchFilePath: string;
+  readonly token: string;
+  readonly stream: PortalStream;
+  close(): Promise<void>;
+}
+
+function safeEqual(left: string, right: string): boolean {
+  const leftBuf = Buffer.from(left, "utf8");
+  const rightBuf = Buffer.from(right, "utf8");
+  if (leftBuf.length !== rightBuf.length) return false;
+  return timingSafeEqual(leftBuf, rightBuf);
+}
+
+function commonSecurityHeaders(csp: string): Record<string, string> {
+  return {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": csp,
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY"
+  };
+}
+
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {}
+): void {
+  const payload = Buffer.from(JSON.stringify(body), "utf8");
+  res.writeHead(status, {
+    ...commonSecurityHeaders(API_CSP),
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(payload.length),
+    ...extraHeaders
+  });
+  res.end(payload);
+}
+
+function sendText(
+  res: ServerResponse,
+  status: number,
+  body: string,
+  extraHeaders: Record<string, string> = {}
+): void {
+  const payload = Buffer.from(body, "utf8");
+  res.writeHead(status, {
+    ...commonSecurityHeaders(API_CSP),
+    "Content-Type": "text/plain; charset=utf-8",
+    "Content-Length": String(payload.length),
+    ...extraHeaders
+  });
+  res.end(payload);
+}
+
+function extractRequestToken(req: IncomingMessage): string | null {
+  const direct = req.headers["x-portal-token"];
+  if (typeof direct === "string" && direct.length > 0) {
+    return direct;
+  }
+  const auth = req.headers.authorization;
+  if (typeof auth === "string") {
+    const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+    if (match) return match[1]!;
+  }
+  return null;
+}
+
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.join(resolvePackageRoot(), "package.json");
+    const version = (JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown }).version;
+    return typeof version === "string" ? version : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function createPrivateLaunchFile(dataDir: string, launchUrl: string, launchCode: string): string {
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const launchDir = path.join(dataDir, "portal-launch");
+  const existing = fs.lstatSync(launchDir, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new Error(`Refusing to write portal launch page: ${launchDir} is not a private directory.`);
+    }
+    fs.chmodSync(launchDir, 0o700);
+  } else {
+    fs.mkdirSync(launchDir, { mode: 0o700 });
+  }
+
+  const fileId = randomBytes(12).toString("hex");
+  const filePath = path.join(launchDir, `launch-${fileId}.html`);
+  const html = [
+    "<!doctype html>",
+    '<html lang="en">',
+    "<head>",
+    '  <meta charset="utf-8">',
+    '  <meta name="referrer" content="no-referrer">',
+    "  <title>Opening shrooms portal</title>",
+    "</head>",
+    "<body>",
+    `  <form id="launch" method="POST" action="${launchUrl}">`,
+    `    <input type="hidden" name="code" value="${launchCode}">`,
+    '    <noscript><button type="submit">Open shrooms portal</button></noscript>',
+    "  </form>",
+    '  <script>document.getElementById("launch").submit();</script>',
+    "</body>",
+    "</html>",
+    ""
+  ].join("\n");
+
+  const fd = fs.openSync(
+    filePath,
+    fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+    0o600
+  );
+  try {
+    fs.writeFileSync(fd, html, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  return filePath;
+}
+
+function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let exceeded = false;
+    req.on("data", (chunk: Buffer) => {
+      if (exceeded) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        exceeded = true;
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (!exceeded) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", reject);
+  });
+}
+
+function parseStrictNonNegativeInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function formatSseFrame(envelope: PortalStreamEnvelope): string {
+  return `id: ${envelope.rev}\nevent: ${envelope.kind}\ndata: ${JSON.stringify(envelope)}\n\n`;
+}
+
+export async function createPortalServer(options: PortalServerOptions): Promise<PortalServerHandle> {
+  const requestedPort = options.port ?? 0;
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+    throw new Error(`Invalid port: ${requestedPort}. Use a port from 1 to 65535.`);
+  }
+
+  const version = options.version ?? readPackageVersion();
+  const launchTtlMs = options.launchTtlMs ?? DEFAULT_LAUNCH_TTL_MS;
+  const keepaliveMs = options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
+
+  const token = randomBytes(32).toString("hex");
+  const launchCode = randomBytes(32).toString("hex");
+  const stream = new PortalStream({
+    dataDir: options.dataDir,
+    ...options.streamOptions
+  });
+
+  const openStreams = new Set<ServerResponse>();
+  let expectedHost = "";
+  let expectedOrigin = "";
+  let launchFilePath = "";
+  let launchConsumed = false;
+  let launchExpiresAt = Date.now() + launchTtlMs;
+  let launchTimer: NodeJS.Timeout | null = null;
+  let closed = false;
+
+  const removeLaunchFile = (): void => {
+    if (!launchFilePath) return;
+    try {
+      fs.rmSync(launchFilePath, { force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+  };
+
+  const expireLaunch = (): void => {
+    launchConsumed = true;
+    if (launchTimer !== null) {
+      clearTimeout(launchTimer);
+      launchTimer = null;
+    }
+    removeLaunchFile();
+  };
+
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const rawHost = req.headers.host;
+    if (typeof rawHost !== "string" || rawHost !== expectedHost) {
+      sendText(res, 403, "Forbidden: invalid Host header.");
+      return;
+    }
+
+    const rawUrl = req.url ?? "/";
+    const queryIndex = rawUrl.indexOf("?");
+    const rawPathname = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, expectedOrigin);
+    } catch {
+      sendText(res, 400, "Malformed request URL.");
+      return;
+    }
+
+    const method = (req.method ?? "GET").toUpperCase();
+    const origin = req.headers.origin;
+
+    // One-time browser bootstrap from the private owner-only launch file.
+    if (rawPathname === "/launch") {
+      if (method !== "POST") {
+        sendText(res, 405, "Method not allowed.", { Allow: "POST" });
+        return;
+      }
+      if (origin !== undefined && origin !== "null") {
+        sendText(res, 403, "Forbidden: invalid Origin for launch.");
+        return;
+      }
+      const body = await readBoundedBody(req, MAX_LAUNCH_BODY_BYTES);
+      if (body === null) {
+        sendText(res, 413, "Launch payload too large.");
+        return;
+      }
+      const params = new URLSearchParams(body);
+      const submittedCode = params.get("code") ?? "";
+      if (launchConsumed || Date.now() > launchExpiresAt || !submittedCode || !safeEqual(submittedCode, launchCode)) {
+        sendText(res, 403, "Forbidden: launch code is invalid or expired.");
+        return;
+      }
+      expireLaunch();
+
+      const nonce = randomBytes(16).toString("base64");
+      const launchCsp = `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`;
+      const html = Buffer.from(
+        [
+          "<!doctype html>",
+          '<html lang="en">',
+          '<head><meta charset="utf-8"><title>shrooms portal</title></head>',
+          "<body>",
+          `<script nonce="${nonce}">`,
+          `sessionStorage.setItem("rooms.portal.token", ${JSON.stringify(token)});`,
+          'window.location.replace("/");',
+          "</script>",
+          "</body>",
+          "</html>",
+          ""
+        ].join("\n"),
+        "utf8"
+      );
+      res.writeHead(200, {
+        ...commonSecurityHeaders(launchCsp),
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(html.length)
+      });
+      res.end(html);
+      return;
+    }
+
+    // Every other route rejects any foreign Origin (including "null").
+    if (origin !== undefined && origin !== expectedOrigin) {
+      sendText(res, 403, "Forbidden: cross-origin request refused.");
+      return;
+    }
+
+    if (rawPathname.startsWith("/api/")) {
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (fetchSite === "cross-site") {
+        sendJson(res, 403, { ok: false, code: "forbidden_origin", message: "Cross-site API request refused." });
+        return;
+      }
+
+      const providedToken = extractRequestToken(req);
+      if (!providedToken || !safeEqual(providedToken, token)) {
+        sendJson(res, 401, { ok: false, code: "unauthorized", message: "Missing or invalid portal token." });
+        return;
+      }
+
+      if (method !== "GET") {
+        sendJson(res, 405, { ok: false, code: "method_not_allowed", message: "Only GET is supported." }, { Allow: "GET" });
+        return;
+      }
+
+      if (rawPathname === "/api/v1/meta") {
+        sendJson(res, 200, {
+          api: PORTAL_API,
+          api_versions: [PORTAL_API],
+          version,
+          launch: stream.launch,
+          theme: {
+            name: options.theme.manifest.name,
+            title: options.theme.manifest.title,
+            uses: options.theme.manifest.uses,
+            optional: options.theme.manifest.optional
+          },
+          catalogue: {
+            data: [...PORTAL_DATA_SECTIONS],
+            actions: []
+          }
+        });
+        return;
+      }
+
+      if (rawPathname === "/api/v1/snapshot") {
+        const snapshot = stream.getSnapshot(options.theme.allowedData);
+        sendJson(res, 200, snapshot);
+        return;
+      }
+
+      const messagesMatch = /^\/api\/v1\/rooms\/([^/]+)\/messages$/.exec(rawPathname);
+      if (messagesMatch) {
+        if (!options.theme.allowedData.has("messages")) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "undeclared_data",
+            message: "Theme does not declare access to messages."
+          });
+          return;
+        }
+        let roomId: string;
+        try {
+          roomId = decodeURIComponent(messagesMatch[1]!);
+        } catch {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: "Malformed room id." });
+          return;
+        }
+
+        const beforeRaw = parsedUrl.searchParams.get("before");
+        let before: number | undefined;
+        if (beforeRaw !== null) {
+          const parsedBefore = parseStrictNonNegativeInt(beforeRaw);
+          if (parsedBefore === null || parsedBefore < 1) {
+            sendJson(res, 400, { ok: false, code: "invalid_input", message: "before must be a positive integer." });
+            return;
+          }
+          before = parsedBefore;
+        }
+
+        const limitRaw = parsedUrl.searchParams.get("limit");
+        let limit = DEFAULT_MESSAGE_LIMIT;
+        if (limitRaw !== null) {
+          const parsedLimit = parseStrictNonNegativeInt(limitRaw);
+          if (parsedLimit === null || parsedLimit < 1 || parsedLimit > MAX_MESSAGE_LIMIT) {
+            sendJson(res, 400, {
+              ok: false,
+              code: "invalid_input",
+              message: `limit must be between 1 and ${MAX_MESSAGE_LIMIT}.`
+            });
+            return;
+          }
+          limit = parsedLimit;
+        }
+
+        try {
+          const rows = readPortalProfile(options.dataDir, service => {
+            if (!service) return null;
+            return service.getRecentRoomEvents({
+              room_id: roomId,
+              limit: limit + 1,
+              event_types: ["message_sent"],
+              before_event_seq: before
+            });
+          });
+          if (rows === null) {
+            sendJson(res, 404, { ok: false, code: "room_not_found", message: "Room not found." });
+            return;
+          }
+          const hasMore = rows.length > limit;
+          const sliced = hasMore ? rows.slice(rows.length - limit) : rows;
+          const messages = sliced.map(eventToPortalMessage);
+          sendJson(res, 200, {
+            api: PORTAL_API,
+            room_id: roomId,
+            messages,
+            has_more: hasMore,
+            next_before: hasMore ? (messages[0]?.seq ?? null) : null
+          });
+        } catch (error) {
+          if (isProtocolError(error) && error.code === "room_not_found") {
+            sendJson(res, 404, { ok: false, code: "room_not_found", message: error.message });
+            return;
+          }
+          throw error;
+        }
+        return;
+      }
+
+      if (rawPathname === "/api/v1/events") {
+        const afterParam = parsedUrl.searchParams.get("after");
+        const lastEventHeader = req.headers["last-event-id"];
+        const afterRaw = afterParam ?? (typeof lastEventHeader === "string" ? lastEventHeader : null);
+        let after: number | undefined;
+        if (afterRaw !== null && afterRaw.length > 0) {
+          const parsedAfter = parseStrictNonNegativeInt(afterRaw);
+          if (parsedAfter === null) {
+            sendJson(res, 400, { ok: false, code: "invalid_input", message: "after must be a non-negative integer." });
+            return;
+          }
+          after = parsedAfter;
+        }
+
+        const launchParam = parsedUrl.searchParams.get("launch") ?? undefined;
+
+        res.writeHead(200, {
+          ...commonSecurityHeaders(API_CSP),
+          "Content-Type": "text/event-stream; charset=utf-8",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no"
+        });
+        res.flushHeaders();
+        // Initial comment flushes stream headers immediately for fetch() readers.
+        res.write(": connected\n\n");
+
+        openStreams.add(res);
+        let keepaliveTimer: NodeJS.Timeout | null = null;
+        let unsubscribe = () => {};
+        let cleanedUp = false;
+
+        const cleanup = (): void => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          if (keepaliveTimer !== null) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
+          openStreams.delete(res);
+          unsubscribe();
+        };
+
+        req.once("close", cleanup);
+        res.once("close", cleanup);
+
+        unsubscribe = stream.subscribe({
+          after,
+          launch: launchParam,
+          allowedData: options.theme.allowedData,
+          onEvent: envelope => {
+            if (cleanedUp || res.destroyed || res.writableEnded) {
+              cleanup();
+              return;
+            }
+            res.write(formatSseFrame(envelope));
+          }
+        });
+
+        if (keepaliveMs > 0 && !cleanedUp) {
+          keepaliveTimer = setInterval(() => {
+            if (cleanedUp || res.destroyed || res.writableEnded) {
+              cleanup();
+              return;
+            }
+            res.write(": keepalive\n\n");
+          }, keepaliveMs);
+          keepaliveTimer.unref();
+        }
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, code: "not_found", message: "Unknown portal endpoint." });
+      return;
+    }
+
+    // Static files from the validated theme folder only.
+    if (method !== "GET" && method !== "HEAD") {
+      sendText(res, 405, "Method not allowed.", { Allow: "GET, HEAD" });
+      return;
+    }
+
+    const resolved = resolveThemeAsset(options.theme, rawPathname);
+    if (!resolved.ok) {
+      sendText(res, resolved.status, resolved.message);
+      return;
+    }
+
+    let content: Buffer;
+    try {
+      content = fs.readFileSync(resolved.filePath);
+    } catch {
+      sendText(res, 404, "Asset not found.");
+      return;
+    }
+
+    res.writeHead(200, {
+      ...commonSecurityHeaders(THEME_CSP),
+      "Content-Type": resolved.contentType,
+      "Content-Length": String(content.length)
+    });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(content);
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res).catch(error => {
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          ok: false,
+          code: "internal_error",
+          message: error instanceof Error ? error.message : String(error)
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
+      resolve();
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(requestedPort, "127.0.0.1");
+  });
+
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    server.close();
+    throw new Error("Portal server failed to bind a TCP port on 127.0.0.1.");
+  }
+
+  const boundPort = address.port;
+  expectedHost = `127.0.0.1:${boundPort}`;
+  expectedOrigin = `http://${expectedHost}`;
+
+  try {
+    launchFilePath = createPrivateLaunchFile(options.dataDir, `${expectedOrigin}/launch`, launchCode);
+  } catch (error) {
+    stream.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    throw error;
+  }
+
+  launchExpiresAt = Date.now() + launchTtlMs;
+  launchTimer = setTimeout(() => {
+    expireLaunch();
+  }, launchTtlMs);
+  launchTimer.unref();
+
+  return {
+    port: boundPort,
+    host: expectedHost,
+    url: expectedOrigin,
+    launch: stream.launch,
+    launchFilePath,
+    token,
+    stream,
+    async close(): Promise<void> {
+      if (closed) return;
+      closed = true;
+      expireLaunch();
+      for (const res of [...openStreams]) {
+        try {
+          res.end();
+        } catch {
+          // Ignore already-closed responses.
+        }
+      }
+      openStreams.clear();
+      stream.close();
+      await new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    }
+  };
+}

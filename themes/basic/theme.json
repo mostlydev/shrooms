@@ -1,0 +1,10 @@
+{
+  "name": "basic",
+  "title": "Basic",
+  "api": 1,
+  "entry": "index.html",
+  "uses": {
+    "data": ["needs", "rooms", "keepers", "sets", "shared_goals", "workers", "messages"],
+    "actions": []
+  }
+}
