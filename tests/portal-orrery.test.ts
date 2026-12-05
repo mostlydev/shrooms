@@ -287,8 +287,8 @@ function fixtureSnapshot() {
     generated_at: minutesAgo(0),
     operator: { id: "human:operator" },
     keepers: [
-      { alias: "keeper-one", harness: "claude", reachable: true, rooms: ["room-a"], sets: [] },
-      { alias: "keeper-two", harness: "codex", reachable: false, rooms: [], sets: [] }
+      { alias: "keeper-one", inbox: "inbox-one", harness: "claude", reachable: true, rooms: ["room-a"], sets: [] },
+      { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: false, rooms: [], sets: [] }
     ],
     rooms: [
       {
@@ -789,20 +789,73 @@ test("Try again reuses the same request id until the portal says the retry expir
   await t.click(t.needButton("worker.resume"));
   expect(t.calls[3]!.options).toEqual({ confirmed: false });
 
-  // A message retry sends the same words even if the operator edited the box meanwhile.
+  // A message is offered again only while the box holds exactly the words that were sent.
   await t.answer({ ok: true, result: {}, request_id: "req-9" });
   await t.click(t.byKey("room:room-a")!);
+  const send = t.dom.byId.get("compose-send")!;
   t.type("First words");
   await t.submit();
   await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "req-2", retry: true });
-  expect(t.dom.byId.get("compose-send")!._text).toBe("Try again");
-  expect(t.dom.byId.get("compose-reason")!._text).toContain("Try again sends the same request");
+  expect(send._text).toBe("Try again");
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("It is not known whether this went through");
+  expect(t.dom.byId.get("compose-reason")!._text).not.toContain("did not go through");
   t.type("First words, edited");
+  expect(send._text).toBe("Send");
+  t.type("First words");
+  expect(send._text).toBe("Try again");
   await t.submit();
   expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "First words" }, options: { confirmed: false, requestId: "req-2" } });
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "req-2" });
-  // The edited text is newer than what was sent, so it stays.
-  expect(t.body.value).toBe("First words, edited");
+  await t.answer({ ok: false, code: "uncertain", message: "Unknown.", request_id: "req-2", retry: true });
+
+  // Changed words are a new request: they are what is sent, without the old id.
+  t.type("Other words");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "Other words" }, options: { confirmed: false } });
+  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "req-3" });
+  expect(t.body.value).toBe("");
+  expect(send._text).toBe("Send");
+});
+
+test("an assignment is offered again only for the keeper that was asked for", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  const choose = (alias: string) => { const select = t.byKey("keeper-choice")!; select.value = alias; t.fire(select, "change"); };
+  choose("keeper-two");
+  await t.click(t.byKey("keeper-assign")!);
+  expect(t.calls[0]).toEqual({ name: "keeper.assign", args: { room_id: "room-a", alias: "keeper-two" }, options: { confirmed: false } });
+  await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "k-1", retry: true });
+  expect(t.byKey("keeper-assign")!._text).toBe("Try again");
+  choose("");
+  expect(t.byKey("keeper-assign")!._text).toBe("Assign");
+  await t.click(t.byKey("keeper-assign")!);
+  // "none" was chosen, so "none" is what is asked for, as a new request.
+  expect(t.calls[1]).toEqual({ name: "keeper.assign", args: { room_id: "room-a", alias: null }, options: { confirmed: false } });
+});
+
+test("a private message needs a keeper whose inbox the portal identifies, and a draft does not follow a reused alias", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("orbit:keeper-one")!);
+  const send = t.dom.byId.get("compose-send")!;
+  expect(send.disabled).toBe(false);
+  t.type("For the first keeper");
+  await t.submit();
+  expect(t.calls[0]).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "For the first keeper" }, options: { confirmed: false } });
+  await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "p-1", retry: true });
+  expect(send._text).toBe("Try again");
+
+  // Another inbox takes the alias: neither the words nor the request to repeat carry over.
+  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
+  await t.pushFrame("keeper", { ...keepers[0], inbox: "inbox-other" });
+  expect(t.body.value).toBe("");
+  expect(send._text).toBe("Send");
+  t.type("For the first keeper");
+  expect(send._text).toBe("Send");
+
+  // No mark at all: the theme cannot tell whose inbox it is, so nothing can be sent.
+  await t.pushFrame("keeper", { ...keepers[0], inbox: null });
+  expect(send.disabled).toBe(true);
+  await t.submit();
+  expect(t.calls).toHaveLength(1);
 });
 
 test("a held or refused message keeps its text and is not treated as sent", async () => {

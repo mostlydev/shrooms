@@ -508,11 +508,39 @@
 
   function intentKey(name, args) {
     var fields = INTENT_FIELDS[name] || (name.indexOf("worker.") === 0 ? ["worker_id"] : Object.keys(args || {}).sort());
-    return name + "|" + fields.map(function (field) {
+    var key = name + "|" + fields.map(function (field) {
       var value = args ? args[field] : null;
       return value === null || value === undefined ? "" : String(value);
     }).join("|");
+    // A keeper is the inbox behind its alias: another inbox under the same alias is another subject.
+    return name === "keeper.message" ? key + "|" + keeperInbox(args && args.alias) : key;
   }
+
+  /** The portal's opaque mark for the inbox now registered under an alias, or "" when it gives none. */
+  function keeperInbox(alias) {
+    var keeper = alias ? data.keepers.get(alias) : null;
+    return keeper && typeof keeper.inbox === "string" ? keeper.inbox : "";
+  }
+
+  /** A private message can be sent only to a keeper whose inbox the portal identifies. */
+  function canSend(planned) {
+    if (!planned || !actionAvailable(planned.name)) return false;
+    return planned.name !== "keeper.message" || keeperInbox(planned.args.alias) !== "";
+  }
+
+  function sameArgs(a, b) {
+    var keys = Object.keys(a || {}).sort();
+    if (keys.join("|") !== Object.keys(b || {}).sort().join("|")) return false;
+    return keys.every(function (key) { return a[key] === b[key]; });
+  }
+
+  /** The stored request that "Try again" would repeat: only one for exactly these arguments. */
+  function retryFor(name, args) {
+    var intent = intentOf(name, args);
+    return intent && !intent.pending && intent.requestId && sameArgs(intent.args, args) ? intent : null;
+  }
+
+  var UNKNOWN_OUTCOME = "Try again repeats exactly that request. A changed one is sent as new.";
 
   /** The intent in flight, or waiting to be tried again, for this action and subject. */
   function intentOf(name, args) { return args ? ui.intents.get(intentKey(name, args)) || null : null; }
@@ -529,7 +557,8 @@
   /**
    * Runs an action once per intent. While it is in flight every control for
    * the same intent renders disabled. An answer that may be retried keeps its
-   * request id, and "Try again" sends the same name, arguments and id. A sent
+   * request id, and "Try again" repeats it only while the arguments on screen
+   * are exactly the ones that were sent; anything else is a new request. A sent
    * message is never echoed here: it arrives on the stream. onSent runs only
    * when the action took effect, with the arguments that were sent.
    */
@@ -538,8 +567,8 @@
     var key = intentKey(name, args);
     var stored = ui.intents.get(key) || null;
     if (stored && stored.pending) return;
-    var retrying = Boolean(stored && stored.requestId);
-    var sendArgs = retrying ? stored.args : args;
+    var retrying = Boolean(retryFor(name, args));
+    var sendArgs = args;
     var confirmed = retrying ? stored.confirmed : false;
     if (!retrying && actionNeedsConfirm(name)) {
       if (typeof root.confirm !== "function" || !root.confirm(shortLabel(name) + "?")) return;
@@ -570,7 +599,7 @@
         }
         var requestId = str(answer.request_id) || intent.requestId;
         if (answer.retry === true && requestId) {
-          keepForRetry(requestId, shortLabel(name) + " did not go through (" + why + "). Try again sends the same request.");
+          keepForRetry(requestId, "It is not known whether this went through (" + why + "). " + UNKNOWN_OUTCOME);
           return;
         }
         ui.intents.delete(key);
@@ -579,7 +608,7 @@
       .catch(function (error) {
         var why = str(error && error.message) || "unknown error";
         // Whether it was sent is unknown; a known request id may still be tried again.
-        if (intent.requestId) keepForRetry(intent.requestId, shortLabel(name) + " did not go through (" + why + "). Try again sends the same request.");
+        if (intent.requestId) keepForRetry(intent.requestId, "It is not known whether this went through (" + why + "). " + UNKNOWN_OUTCOME);
         else {
           ui.intents.delete(key);
           setNote(key, shortLabel(name) + " failed: " + why);
@@ -597,7 +626,7 @@
       button.disabled = true;
       button.textContent = "Sending…";
       button.setAttribute("aria-busy", "true");
-    } else if (intent && intent.requestId) {
+    } else if (retryFor(name, args)) {
       button.disabled = false;
       button.textContent = "Try again";
     }
@@ -1244,18 +1273,22 @@
     none.value = "";
     select.appendChild(none);
     select.value = ui.keeperChoice !== null ? ui.keeperChoice : current;
-    select.addEventListener("change", function () { ui.keeperChoice = select.value; });
+    var chosenArgs = function () { return keeperAssignArgs(room.id, select.value || null); };
     var allowed = actionAvailable("keeper.assign");
     var assign = el("button", "pill-btn", "Assign");
     assign.type = "button";
     keep(assign, "keeper-assign");
     if (allowed) {
-      showIntent(assign, "keeper.assign", keeperAssignArgs(room.id, null), "Assign");
+      showIntent(assign, "keeper.assign", chosenArgs(), "Assign");
+      select.addEventListener("change", function () {
+        ui.keeperChoice = select.value;
+        // "Try again" is offered only for the keeper that was asked for.
+        showIntent(assign, "keeper.assign", chosenArgs(), "Assign");
+      });
       assign.addEventListener("click", function () {
-        var choice = select.value || null;
-        var waiting = intentOf("keeper.assign", keeperAssignArgs(room.id, null));
-        if (choice === (room.keeper || null) && !(waiting && waiting.requestId)) return;
-        requestAction("keeper.assign", keeperAssignArgs(room.id, choice), function () { ui.keeperChoice = null; });
+        var args = chosenArgs();
+        if (args.alias === (room.keeper || null) && !retryFor("keeper.assign", args)) return;
+        requestAction("keeper.assign", args, function () { ui.keeperChoice = null; });
       });
       var assignNote = noteFor("keeper.assign", keeperAssignArgs(room.id, null));
       if (assignNote) section.appendChild(el("p", "reason", assignNote));
@@ -1302,7 +1335,11 @@
     area.placeholder = placeholder;
     area.setAttribute("aria-label", label);
     area.value = ui.drafts.get(draftKey) || "";
-    area.addEventListener("input", function () { ui.drafts.set(draftKey, area.value); });
+    var typed = function () { return plan.args(str(area.value).trim()); };
+    area.addEventListener("input", function () {
+      ui.drafts.set(draftKey, area.value);
+      showIntent(send, plan.name, typed(), "Send");
+    });
     keep(area, "field:" + fieldKey);
     form.appendChild(area);
     var row = el("div", "alert-actions");
@@ -1310,12 +1347,11 @@
     send.type = "button";
     keep(send, "field-send:" + fieldKey);
     var probe = plan.args("");
-    showIntent(send, plan.name, probe, "Send");
+    showIntent(send, plan.name, typed(), "Send");
     send.addEventListener("click", function () {
       ui.drafts.set(draftKey, area.value);
       var text = str(area.value).trim();
-      var waiting = intentOf(plan.name, probe);
-      if (!text && !(waiting && waiting.requestId)) { if (typeof area.focus === "function") area.focus(); return; }
+      if (!text) { if (typeof area.focus === "function") area.focus(); return; }
       requestAction(plan.name, plan.args(text), function (sent) {
         var sentText = str(sent.body || sent.evidence);
         if (clearDraftIfSent(draftKey, sentText)) {
@@ -1592,10 +1628,30 @@
 
   /** The view the compose panel belongs to: an open room or a keeper. */
   function composeView() {
-    return ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "keeper:" + ui.keeperAlias : null;
+    if (ui.roomId) return "room:" + ui.roomId;
+    // A keeper view is the inbox behind the alias, so drafts do not follow a reused alias.
+    return ui.keeperAlias ? "keeper:" + ui.keeperAlias + "|" + keeperInbox(ui.keeperAlias) : null;
   }
 
-  function composeDraftKey(view, target) { return "compose|" + view + "|" + target; }
+  /** The draft of one target in one view. A keeper target is scoped to its inbox as well. */
+  function composeDraftKey(view, target) {
+    var value = str(target);
+    var scope = value.indexOf("keeper:") === 0 ? "|" + keeperInbox(value.slice(7)) : "";
+    return "compose|" + view + "|" + value + scope;
+  }
+
+  /** Shows on Send what a click would do with the words now in the box. */
+  function showComposeSend() {
+    var view = composeView();
+    var planned = view ? composeAction(ui.targets.get(view), str(composeBody.value).trim()) : null;
+    var sendable = canSend(planned);
+    composeBody.disabled = !sendable;
+    composeSend.disabled = !sendable;
+    composeSend.title = sendable ? "" : SEND_LATER;
+    if (sendable) showIntent(composeSend, planned.name, planned.args, "Send");
+    else composeSend.textContent = "Send";
+    composeReason.textContent = sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
+  }
 
   function renderCompose(room, alias) {
     var view = composeView();
@@ -1620,14 +1676,7 @@
       composeBody.value = ui.drafts.get(draftKey) || "";
       ui.composeShown = draftKey;
     }
-    var planned = composeAction(target, "");
-    var sendable = Boolean(planned && actionAvailable(planned.name));
-    composeBody.disabled = !sendable;
-    composeSend.disabled = !sendable;
-    composeSend.title = sendable ? "" : SEND_LATER;
-    if (sendable) showIntent(composeSend, planned.name, planned.args, "Send");
-    else composeSend.textContent = "Send";
-    composeReason.textContent = sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
+    showComposeSend();
   }
 
   function renderSheet() {
@@ -1683,6 +1732,7 @@
   sheetClose.addEventListener("click", closeAll);
   composeBody.addEventListener("input", function () {
     if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
+    showComposeSend();
   });
   composeTarget.addEventListener("change", function () {
     var view = composeView();
@@ -1700,9 +1750,7 @@
     ui.drafts.set(draftKey, composeBody.value);
     var text = str(composeBody.value).trim();
     var planned = composeAction(ui.targets.get(view), text);
-    if (!planned || !actionAvailable(planned.name)) return;
-    var waiting = intentOf(planned.name, planned.args);
-    if (!text && !(waiting && waiting.requestId)) return;
+    if (!text || !canSend(planned)) return;
     // The message shows when it arrives on the stream. Only this target's draft is cleared,
     // and only if it still holds exactly what was sent.
     requestAction(planned.name, planned.args, function (sent) {
