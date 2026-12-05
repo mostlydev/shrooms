@@ -3,6 +3,7 @@ import type { InputOutcome, WorkerEvent, WorkerHandle } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AcpError, AcpRpc, acpObject, type AcpObject } from "./acp-rpc.js";
 import type { ManagedProcess } from "./process.js";
+import { turnDetail } from "./turn-content.js";
 
 interface Turn {
   id: string;
@@ -105,7 +106,13 @@ export class AcpWorkerHandle implements WorkerHandle {
         kind === "plan" ? "plan" : update.status === "completed" || update.status === "failed" ? "tool_ended" :
           kind === "tool_call" ? "tool_started" : "tool_output";
       if (id || activity === "text" || activity === "thought" || activity === "plan") {
-        this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id });
+        const content = Array.isArray(update.content) ? update.content.map(value => {
+          const item = acpObject(value);
+          return item.type === "content" ? item.content : item;
+        }) : acpObject(update.content).text ?? update.content;
+        const detail = turnDetail(update.title,
+          content ?? (activity === "tool_started" ? acpObject(update.rawInput).command : update.rawOutput));
+        this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id, detail });
       }
       return;
     }

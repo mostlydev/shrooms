@@ -173,8 +173,35 @@ During a headless turn, `tt server status` and `/who` show the current phase
 since the last observed activity. A quiet tool can still be running. A quiet
 model phase does not prove the model has stalled. Status JSON includes
 `generation.turn` with `phase`, `started_at`, and `last_event_at` only for an
-observed active turn. Activity tracking stores only its times and phase, not
-model text, tool names, arguments, or output.
+observed active turn. The server database stores only the activity times and
+phase. That metadata is also what `/who` shows.
+
+To inspect an individual worker:
+
+```sh
+tt server turn my-worker
+tt server watch my-worker
+tt server watch my-worker --since 42 --json
+```
+
+`turn` shows the phase and clocks, the last tool recorded for the latest turn,
+the queued count, and a process/CPU sample when available. `watch` reads the
+private file directly and follows new events until Ctrl+C. `--since N` skips
+events through sequence N. JSON watch output is one event per line. Only the
+operator or the verified designated keeper of that worker's room can use
+these commands. The rest of the room cannot. If a worker moves rooms, the
+destination keeper cannot read the source room's turn content. A worker whose
+turn cannot be bound to one room has an operator-only log.
+
+The daemon writes one `0600` file per worker in the server state directory.
+It keeps the current and previous turn, replaces the file at the next turn,
+and removes it with the worker. Events are limited to 16 KiB each, and the
+file to 2,000 events and 2 MiB. The oldest events are dropped first and
+`watch` shows a dropped-events marker. The file can contain model text,
+tool names, commands and output. The turn log does not copy that content
+into the server database, room database, server log or chat. The file mode
+is not a wall between same-user processes. Any process running as this OS
+user can read the file directly, just as it can read native harness logs.
 
 ## Upgrade workers from 0.33
 

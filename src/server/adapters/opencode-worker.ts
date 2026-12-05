@@ -3,6 +3,7 @@ import { createSystemProcessInspector } from "../../process-utils.js";
 import { AuthModeError, type InputOutcome, type SpawnedProcess, type WorkerEvent, type WorkerHandle } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { spawnManagedProcess, type ManagedProcess } from "./process.js";
+import { turnDetail } from "./turn-content.js";
 
 // The transport for an OpenCode 2.4+ worker: a private `opencode serve --stdio`
 // in the server's own process group. It announces one loopback URL on
@@ -314,6 +315,8 @@ export class OpencodeWorkerHandle implements WorkerHandle {
     }
   }
 
+  private readonly toolNames = new Map<string, string>();
+
   private apply(event: Json, data: Json): void {
     const turn = this.turn;
     switch (event.type) {
@@ -321,6 +324,7 @@ export class OpencodeWorkerHandle implements WorkerHandle {
         if (turn && !turn.running && turn.inboxId !== null && data.inboxID === turn.inboxId) {
           clearTimeout(this.ackTimer);
           turn.running = true;
+          this.toolNames.clear();
           this.emit({ type: "turn_started", native_turn_id: turn.inboxId, input_id: turn.inputId });
         }
         return;
@@ -349,6 +353,11 @@ export class OpencodeWorkerHandle implements WorkerHandle {
           this.emit({ type: "approval_resolved", native_request_id: data.requestID });
         }
         return;
+      case "session.tool.input.started": {
+        if (!turn?.running || !turn.inboxId || data.sessionID !== this.session || typeof data.id !== "string") return;
+        if (this.toolNames.size < 256 && typeof data.name === "string") this.toolNames.set(data.id, data.name);
+        return;
+      }
       case "session.text.started":
       case "session.text.delta":
       case "session.text.ended":
@@ -363,7 +372,12 @@ export class OpencodeWorkerHandle implements WorkerHandle {
         const kind = event.type.startsWith("session.text.") ? "text" : event.type.startsWith("session.reasoning.") ? "thought" :
           event.type === "session.tool.called" ? "tool_started" : event.type === "session.tool.progress" ? "tool_output" : "tool_ended";
         if (kind.startsWith("tool_") && typeof data.id !== "string") return;
-        this.emit({ type: "activity", native_turn_id: turn.inboxId, kind, activity_id: typeof data.id === "string" ? data.id : undefined });
+        const tool = typeof data.id === "string" ? this.toolNames.get(data.id) ?? data.name : undefined;
+        if (kind === "tool_ended" && typeof data.id === "string") this.toolNames.delete(data.id);
+        const text = data.delta ?? (event.type === "session.tool.called" ? object(data.input).command :
+          event.type === "session.tool.progress" ? object(data.metadata).output : data.content);
+        this.emit({ type: "activity", native_turn_id: turn.inboxId, kind, activity_id: typeof data.id === "string" ? data.id : undefined,
+          detail: turnDetail(tool, text) });
         return;
       }
       case "session.deleted":
