@@ -196,3 +196,153 @@ test("a need of a kind this client does not know still names a room member's wor
   expect(client.needText(need("w-other", "w-other has run a tool for 48m"), all)).toBe("w-other has run a tool for 48m");
   expect(client.needText(need("w-codex", "A tool has run for 48m"), all)).toBe("A tool has run for 48m");
 });
+
+// ── Actions and keeper conversations ─────────────────────────────────────
+
+interface ActAnswer { ok: boolean; code?: string; message?: string; result?: unknown; request_id: string; retry?: boolean }
+interface ActionClient {
+  connect(handlers: { onChange?: (state: unknown) => void; onStatus?: (status: { phase: string }) => void }): {
+    stop(): void; loadKeeperMessages(alias: string, limit?: number): Promise<unknown[]>; keeperMessages(alias: string): unknown[];
+  };
+  actions(): Array<{ name: string; confirm: boolean }>;
+  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string }): Promise<ActAnswer>;
+  readOffer(meta: unknown): Array<{ name: string; confirm: boolean }>;
+  emptyState(): { rev: number; launch: string | null; keeper_messages: Map<string, Array<{ seq: number }>> };
+  applySnapshot(state: unknown, snapshot: unknown): void;
+  applyEvent(state: unknown, envelope: unknown): string;
+}
+
+const META = {
+  api: 1,
+  theme: { name: "fixture", uses: { data: [], actions: ["room.message"] }, optional: { data: [], actions: ["worker.restart", "worker.remove"] } },
+  catalogue: { data: [], actions: [
+    { name: "room.message", confirm: false }, { name: "keeper.message", confirm: false }, { name: "worker.restart", confirm: true }
+  ] }
+};
+
+function connected(options: { token?: string | null; meta?: unknown; onPost?: (url: string, init: { headers: Record<string, string>; body: string }) => unknown } = {}) {
+  const posts: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const gets: string[] = [];
+  const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const sandbox: Record<string, unknown> = {
+    sessionStorage: { getItem: () => options.token === undefined ? "fixture-token" : options.token },
+    crypto: { getRandomValues: (bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i++) bytes[i] = (posts.length * 16 + i) % 256; return bytes; } },
+    setTimeout: () => 0, URLSearchParams, TextDecoder, encodeURIComponent,
+    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+      if (init.method === "POST") {
+        posts.push({ url, headers: init.headers, body: JSON.parse(init.body!) });
+        const answer = options.onPost?.(url, { headers: init.headers, body: init.body! });
+        if (answer instanceof Error) throw answer;
+        return answer ?? json(200, { ok: true, result: { delivery_status: "queued" } });
+      }
+      gets.push(url);
+      if (url === "/api/v1/snapshot") return json(200, { api: 1, launch: "launch-1", rev: 3, rooms: [], keepers: [], needs: [] });
+      if (url === "/api/v1/meta") return options.meta === null ? json(404, {}) : json(200, options.meta ?? META);
+      if (url.startsWith("/api/v1/keepers/")) {
+        return json(200, { api: 1, alias: "desk", messages: [
+          { seq: 1, alias: "desk", direction: "question", body: "first" }, { seq: 2, alias: "desk", direction: "reply", body: "second" }
+        ] });
+      }
+      // The stream stays open and silent.
+      return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), sandbox);
+  const portalClient = sandbox.RoomsPortal as ActionClient;
+  const changes: unknown[] = [];
+  const portal = portalClient.connect({ onChange: next => changes.push(next) });
+  return { client: portalClient, portal, posts, gets, json, settle: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+test("offers only actions that the portal lists and the theme declared, with their confirm flag", async () => {
+  const f = connected();
+  expect(f.client.actions()).toEqual([]);
+  await f.settle();
+  expect(f.client.actions()).toEqual([{ name: "room.message", confirm: false }, { name: "worker.restart", confirm: true }]);
+  // Declared but not listed (worker.remove) and listed but not declared (keeper.message) are both left out.
+  expect(f.client.readOffer({ catalogue: { actions: [] }, theme: META.theme })).toEqual([]);
+  expect(f.client.readOffer({})).toEqual([]);
+  f.portal.stop();
+});
+
+test("an older portal with no description of itself offers no actions and still connects", async () => {
+  const f = connected({ meta: null });
+  await f.settle();
+  expect(f.client.actions()).toEqual([]);
+  expect(await f.client.act("room.message", { room_id: "r", body: "hello" })).toMatchObject({ ok: false, code: "not_offered" });
+  expect(f.posts).toEqual([]);
+  f.portal.stop();
+});
+
+test("sends an action in the pinned envelope and returns the portal's answer with the request id", async () => {
+  const f = connected();
+  await f.settle();
+  const answer = await f.client.act("room.message", { room_id: "room-1", body: "hello" });
+  expect(answer).toMatchObject({ ok: true, result: { delivery_status: "queued" } });
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0]).toMatchObject({
+    url: "/api/v1/actions/room.message",
+    headers: { "X-Portal-Token": "fixture-token", "Content-Type": "application/json" },
+    body: { request_id: answer.request_id, args: { room_id: "room-1", body: "hello" } }
+  });
+  expect(f.posts[0]!.body).not.toHaveProperty("confirmed");
+  expect(answer.request_id).toMatch(/^[0-9a-f]{32}$/);
+  // A new intent gets a new id.
+  expect((await f.client.act("room.message", { room_id: "room-1", body: "again" })).request_id).not.toBe(answer.request_id);
+  f.portal.stop();
+});
+
+test("never sends an action that is not offered, that needs confirmation, or without a token", async () => {
+  const f = connected();
+  await f.settle();
+  expect(await f.client.act("keeper.message", { alias: "desk", body: "hi" })).toMatchObject({ ok: false, code: "not_offered" });
+  expect(await f.client.act("worker.restart", { worker_id: "w1" })).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect(f.posts).toEqual([]);
+  expect(await f.client.act("worker.restart", { worker_id: "w1" }, { confirmed: true })).toMatchObject({ ok: true });
+  expect(f.posts[0]!.body).toMatchObject({ args: { worker_id: "w1" }, confirmed: true });
+  f.portal.stop();
+
+  const signedOut = connected({ token: null });
+  await signedOut.settle();
+  expect(await signedOut.client.act("room.message", { room_id: "r", body: "x" })).toMatchObject({ ok: false, code: "no_token" });
+  expect(signedOut.posts).toEqual([]);
+});
+
+test("a refusal is returned, not thrown, and a failed connection can be retried under the same request id", async () => {
+  let attempt = 0;
+  const f = connected({ onPost: () => {
+    attempt += 1;
+    if (attempt === 1) return new Error("connection lost");
+    if (attempt === 2) return { ok: false, status: 409, json: async () => ({ ok: false, code: "room_closed", message: "The room is closed." }) };
+    return { ok: false, status: 502, json: async () => { throw new Error("not json"); } };
+  } });
+  await f.settle();
+  const lost = await f.client.act("room.message", { room_id: "room-1", body: "hello" });
+  expect(lost).toMatchObject({ ok: false, code: "unreachable", retry: true });
+  const refused = await f.client.act("room.message", { room_id: "room-1", body: "hello" }, { requestId: lost.request_id });
+  expect(refused).toMatchObject({ ok: false, code: "room_closed", message: "The room is closed.", request_id: lost.request_id });
+  expect(refused).not.toHaveProperty("retry");
+  expect(f.posts.map(post => post.body.request_id)).toEqual([lost.request_id, lost.request_id]);
+  expect(await f.client.act("room.message", { room_id: "room-1", body: "hello" })).toMatchObject({ ok: false, code: "bad_answer" });
+  f.portal.stop();
+});
+
+test("a keeper's conversation is read by alias, follows the stream by sequence, and holds no duplicates", async () => {
+  const f = connected();
+  await f.settle();
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  expect((await f.portal.loadKeeperMessages("desk", 20)).map(message => (message as { seq: number }).seq)).toEqual([1, 2]);
+  expect(f.gets).toContain("/api/v1/keepers/desk/messages?limit=20");
+
+  const live = f.client.emptyState();
+  f.client.applySnapshot(live, { launch: "launch-1", rev: 3 });
+  const event = (rev: number, seq: number, alias = "desk") =>
+    ({ launch: "launch-1", rev, kind: "keeper_message", payload: { alias, message: { seq, alias, direction: "reply", body: "text " + seq } } });
+  expect(f.client.applyEvent(live, event(4, 2))).toBe("applied");
+  expect(f.client.applyEvent(live, event(5, 1))).toBe("applied");
+  expect(f.client.applyEvent(live, event(6, 2))).toBe("applied");
+  expect(f.client.applyEvent(live, event(7, 9, "other"))).toBe("applied");
+  expect(live.keeper_messages.get("desk")!.map(message => message.seq)).toEqual([1, 2]);
+  expect(live.keeper_messages.get("other")!.map(message => message.seq)).toEqual([9]);
+  f.portal.stop();
+});

@@ -209,7 +209,7 @@
   function emptyState() {
     return {
       launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), keepers: new Map(), workers: new Map(),
-      sets: [], shared_goals: [], workers_problem: null, messages: new Map()
+      sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map()
     };
   }
 
@@ -278,6 +278,11 @@
           state.messages.set(payload.room_id, mergeMessages(state.messages.get(payload.room_id), [payload.message]));
         }
         break;
+      case "keeper_message":
+        if (payload && payload.alias && payload.message) {
+          state.keeper_messages.set(payload.alias, mergeMessages(state.keeper_messages.get(payload.alias), [payload.message]));
+        }
+        break;
       case "removed":
         if (payload && payload.kind === "room") state.rooms.delete(payload.id);
         if (payload && payload.kind === "keeper") state.keepers.delete(payload.id);
@@ -289,6 +294,107 @@
         break;
     }
     return "applied";
+  }
+
+  // ── Actions ───────────────────────────────────────────────────────────
+  // One page has one connection. It supplies the token and the list of
+  // actions the portal offers this theme; until then nothing can be sent.
+  var session = { token: null, offered: [] };
+
+  /**
+   * The actions this theme may call now: those the portal's catalogue lists
+   * that the theme's manifest also declares. Each is { name, confirm }. It
+   * is empty until the connection has read the portal's description, and a
+   * theme keeps a control disabled for any action that is not in it.
+   */
+  function actions() {
+    return session.offered.slice();
+  }
+
+  function offeredAction(name) {
+    for (var index = 0; index < session.offered.length; index++) {
+      if (session.offered[index].name === name) return session.offered[index];
+    }
+    return null;
+  }
+
+  /** Works out the offered actions from the portal's description of itself. */
+  function readOffer(meta) {
+    var catalogue = meta && meta.catalogue && Array.isArray(meta.catalogue.actions) ? meta.catalogue.actions : [];
+    var theme = meta && meta.theme ? meta.theme : {};
+    var declared = {};
+    var lists = [theme.uses && theme.uses.actions, theme.optional && theme.optional.actions];
+    for (var list = 0; list < lists.length; list++) {
+      var names = Array.isArray(lists[list]) ? lists[list] : [];
+      for (var index = 0; index < names.length; index++) declared[names[index]] = true;
+    }
+    var offered = [];
+    for (var entry = 0; entry < catalogue.length; entry++) {
+      var item = catalogue[entry];
+      if (item && typeof item.name === "string" && declared[item.name] === true) {
+        offered.push({ name: item.name, confirm: item.confirm === true });
+      }
+    }
+    return offered;
+  }
+
+  /** A fresh id for one thing the operator meant to do. A retry of the same intent reuses it. */
+  function newRequestId() {
+    var bytes = new Uint8Array(16);
+    root.crypto.getRandomValues(bytes);
+    var out = "";
+    for (var index = 0; index < bytes.length; index++) out += (bytes[index] + 256).toString(16).slice(1);
+    return out;
+  }
+
+  /**
+   * Calls one action.
+   *
+   *   RoomsPortal.act("room.message", { room_id: id, body: text })
+   *   RoomsPortal.act("worker.restart", { worker_id: id }, { confirmed: true })
+   *
+   * Resolves to the portal's answer: { ok: true, result } or
+   * { ok: false, code, message }, with request_id added. It never throws for
+   * a refusal. When the request may not have arrived (the network failed),
+   * the answer is { ok: false, code: "unreachable", message, request_id,
+   * retry: true }; pass that request_id back as options.requestId to try the
+   * same intent again, within a minute, so that it cannot be carried out
+   * twice. An action marked confirm is refused here unless options.confirmed
+   * is true; the theme asks the operator first.
+   *
+   * Nothing is echoed locally: a sent message shows when it arrives on the stream.
+   */
+  async function act(name, args, options) {
+    var requestId = options && typeof options.requestId === "string" && options.requestId ? options.requestId : newRequestId();
+    var confirmed = Boolean(options && options.confirmed === true);
+    function refused(code, message, extra) {
+      var answer = { ok: false, code: code, message: message, request_id: requestId };
+      if (extra) answer.retry = true;
+      return answer;
+    }
+    var offered = offeredAction(name);
+    if (!session.token) return refused("no_token", "The portal is not connected in this tab.");
+    if (!offered) return refused("not_offered", "The portal does not offer this action to this theme.");
+    if (offered.confirm && !confirmed) return refused("confirmation_required", "Confirm this action before running it.");
+    var body = { request_id: requestId, args: args || {} };
+    if (confirmed) body.confirmed = true;
+    var response;
+    try {
+      response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), {
+        method: "POST",
+        headers: { "X-Portal-Token": session.token, "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+    } catch (error) {
+      return refused("unreachable", "The portal did not answer. " + text(error && error.message), true);
+    }
+    var answer = null;
+    try { answer = await response.json(); } catch (error) { answer = null; }
+    if (!answer || typeof answer !== "object" || typeof answer.ok !== "boolean") {
+      return refused("bad_answer", "The portal answered with HTTP " + response.status + ".");
+    }
+    answer.request_id = requestId;
+    return answer;
   }
 
   /**
@@ -309,6 +415,8 @@
     var stopped = false;
     var token = null;
     try { token = root.sessionStorage.getItem(TOKEN_KEY); } catch (error) { token = null; }
+    session.token = token;
+    session.offered = [];
 
     function status(phase, detail) { onStatus({ phase: phase, detail: detail || "" }); }
 
@@ -330,13 +438,31 @@
       return state.messages.get(roomId);
     }
 
-    /** After a reset the stream may have skipped messages, so rooms already opened are read again. */
+    /** A keeper's private conversation with the operator, oldest first. Needs the keeper_messages section. */
+    async function loadKeeperMessages(alias, limit) {
+      var data = await get("/api/v1/keepers/" + encodeURIComponent(alias) + "/messages?limit=" + (limit || 50));
+      state.keeper_messages.set(alias, mergeMessages(state.keeper_messages.get(alias), data.messages || []));
+      onChange(state);
+      return state.keeper_messages.get(alias);
+    }
+
+    /** What the portal offers this theme. An older portal offers no actions, and that is not an error. */
+    async function loadOffer() {
+      try { session.offered = readOffer(await get("/api/v1/meta")); } catch (error) { session.offered = []; }
+      onChange(state);
+    }
+
+    /** After a reset the stream may have skipped messages, so conversations already opened are read again. */
     async function reload() {
       await loadSnapshot();
       var opened = Array.from(state.messages.keys());
       for (var index = 0; index < opened.length; index++) {
         if (state.rooms.has(opened[index])) await loadMessages(opened[index]);
         else state.messages.delete(opened[index]);
+      }
+      var keepers = Array.from(state.keeper_messages.keys());
+      for (var keeper = 0; keeper < keepers.length; keeper++) {
+        try { await loadKeeperMessages(keepers[keeper]); } catch (error) { state.keeper_messages.delete(keepers[keeper]); }
       }
     }
 
@@ -378,6 +504,8 @@
       state: state,
       loadMessages: loadMessages,
       messages: function (roomId) { return state.messages.get(roomId) || []; },
+      loadKeeperMessages: loadKeeperMessages,
+      keeperMessages: function (alias) { return state.keeper_messages.get(alias) || []; },
       stop: function () { stopped = true; }
     };
 
@@ -386,12 +514,15 @@
       return portal;
     }
     status("connecting");
-    loadSnapshot().then(follow).catch(function (error) { status("failed", error && error.message); });
+    loadSnapshot().then(loadOffer).then(follow).catch(function (error) { status("failed", error && error.message); });
     return portal;
   }
 
   root.RoomsPortal = {
     connect: connect,
+    actions: actions,
+    act: act,
+    newRequestId: newRequestId,
     memberLabel: memberLabel,
     memberLabelAcrossRooms: memberLabelAcrossRooms,
     memberDetail: memberDetail,
@@ -401,6 +532,7 @@
     mergeMessages: mergeMessages,
     applySnapshot: applySnapshot,
     applyEvent: applyEvent,
-    emptyState: emptyState
+    emptyState: emptyState,
+    readOffer: readOffer
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);
