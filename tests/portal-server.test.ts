@@ -702,7 +702,8 @@ test("built-in basic theme serves all static assets with strict CSP and no exter
   for (const [assetPath, expectedType] of [
     ["/", "text/html; charset=utf-8"],
     ["/style.css", "text/css; charset=utf-8"],
-    ["/app.js", "text/javascript; charset=utf-8"]
+    ["/app.js", "text/javascript; charset=utf-8"],
+    ["/portal.js", "text/javascript; charset=utf-8"]
   ] as const) {
     const res = await rawRequest(portal.port, {
       path: assetPath,
@@ -833,7 +834,10 @@ test("basic theme merges in-flight room messages by seq without dropping live SS
     setTimeout: () => 0,
     encodeURIComponent
   };
-  vm.runInNewContext(appSource, sandbox);
+  // The theme loads the shared client first, as its page does.
+  const context = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
+  vm.runInContext(appSource, context);
 
   // Wait for snapshot render so the room button exists
   await sleep(20);
@@ -877,9 +881,9 @@ test("basic theme merges in-flight room messages by seq without dropping live SS
   // All 3 messages must remain rendered in seq order
   const rendered = elements.get("messages-list")!.children.map(li => li.textContent);
   expect(rendered).toEqual([
-    "#1 claude:a older-1",
-    "#2 claude:a older-2",
-    "#3 claude:a live during fetch"
+    "#1 claude older-1",
+    "#2 claude older-2",
+    "#3 claude live during fetch"
   ]);
   pushSseChunk!(null);
 });
