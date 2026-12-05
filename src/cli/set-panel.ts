@@ -188,7 +188,10 @@ export function renderSetPanel(panel: SetPanel, height: number, width: number, c
   const footer = panel.notice ? warn(sanitizeChatText(panel.notice))
     : muted(`↑↓ select · Enter open room${goalsHint} · Esc ${panel.picked ? "back" : "close"}`);
   const header = accent(`Set ${sanitizeChatText(view.set)} · ${setStatusSummaryLine(view, width < NARROW_COLUMNS)}`);
-  const keeper = view.keeper ? [(view.keeper.status === "needs_renewal" ? warn : muted)(
+  const keeperNeedsAttention = view.keeper
+    ? view.keeper.status === "needs_renewal" || Boolean(view.keeper.keeper && !view.keeper.keeper.reachable)
+    : false;
+  const keeper = view.keeper ? [(keeperNeedsAttention ? warn : muted)(
     sanitizeChatText(setKeeperLabel(view.keeper, (iso) => formatRelativeTime(iso), width < NARROW_COLUMNS)))] : [];
   const problem = [...keeper, ...(view.workers_problem ? [warn(sanitizeChatText(view.workers_problem))] : [])];
   const available = Math.max(0, height - 2 - problem.length);

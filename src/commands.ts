@@ -173,10 +173,15 @@ export interface WaitForEventsCommandInput extends WaitForEventsInput {}
 export class TalkingStickCommands {
   constructor(private readonly service = new TalkingStickService()) {}
 
-  registerKeeper(identity: DerivedIdentity, alias: string) {
+  registerKeeper(identity: DerivedIdentity, alias: string, options?: { allow_reattach?: boolean }) {
     const endpoint = detectVisitorReturnAddress(process.env, identity);
     if (!endpoint) throw new ProtocolError("invalid_input", "This session has no native inbox. Read room brief for updates.");
-    return this.service.registerKeeper({ alias, agent_id: identity.agent_id, endpoint });
+    return this.service.registerKeeper({
+      alias,
+      agent_id: identity.agent_id,
+      endpoint,
+      ...(options?.allow_reattach !== undefined ? { allow_reattach: options.allow_reattach } : {})
+    });
   }
 
   prepareKeeperDesignation(input: Parameters<TalkingStickService["prepareKeeperDesignation"]>[0]) {
@@ -744,8 +749,8 @@ export class TalkingStickCommands {
     return this.service.getMessageReceipts(input);
   }
 
-  flushWakes(roomId?: string): Promise<void> {
-    return this.service.flushWakes(roomId);
+  flushWakes(roomId?: string, agentId?: string): Promise<void> {
+    return this.service.flushWakes(roomId, agentId);
   }
 
   sendMessageAndWake(

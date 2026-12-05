@@ -564,12 +564,20 @@ function normalizeEnvValue(value: string | undefined): string | null {
   return nonBlank ? nonBlank.toLowerCase() : null;
 }
 
-function deriveCommandLabel(command: string | null): string {
+export function deriveCommandLabel(command: string | null): string {
   if (!command) {
     return "harness";
   }
 
-  const token = process.platform === "win32" ? commandExecutable(command) : command.trim().split(/\s+/)[0] ?? "";
+  const trimmed = command.trim();
+  // macOS Claude Desktop runs its bundled Claude Code binary under "Library/Application Support/Claude/.../claude.app/Contents/MacOS/claude".
+  if (
+    /^(?:\/[^\s/]+)*\/Library\/Application Support\/Claude\/[^\s]+\/claude\.app\/Contents\/MacOS\/claude(?:\s|$)/i.test(trimmed) ||
+    /^\/[^\s]+\/claude\.app\/Contents\/MacOS\/claude(?:\s|$)/i.test(trimmed)
+  ) {
+    return "claude";
+  }
+  const token = process.platform === "win32" ? commandExecutable(command) : trimmed.split(/\s+/)[0] ?? "";
   // The native installer's claude symlink resolves to a version-named binary.
   // Process inspection sees that path when the server runs it directly.
   if (/^\/[^\s]+\/claude\/versions\/\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(token)) return "claude";

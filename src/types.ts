@@ -759,6 +759,7 @@ export interface KeeperInboxSummary {
   agent_id: AgentId;
   transport: VisitorReturnTransportName;
   reachable: boolean;
+  reattached?: boolean;
 }
 
 export interface KeeperApprovalRequest {

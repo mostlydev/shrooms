@@ -18,6 +18,11 @@ changes will be called out under **Breaking changes**.
   - Added bounded startup retries with exponential backoff and jitter inside the same generation (avoiding generation churn past the retained history cap) after confirming any spawned child process is definitively gone. Exhausted retries hold as `auth_check_failed` or `start_timeout` (`hold_kind: "transient"`) with `tt server resume <worker>` keeping the saved session.
   - Serialized boot launches (`BOOT_START_CAP = 1`) so workers start one at a time with staggered spacing instead of stampeding on reboot.
   - Preserved sanitized `(method, code, phase)` RPC failure metadata (without raw error payloads) in startup audit logs, server status, `tt chat /who`, and held-worker notices, including a context-loss note when a resume rejection requires `--fresh`.
+- Resumed Claude keepers (`claude_inbox`) now reattach their existing inbox in place on `tt keeper register <alias>` after a harness or machine restart:
+  - In-place reattach requires matching host, agent, session, and transport, definitive `"gone"` liveness for the prior process, no `--agent` override, and service-side verification of the local Claude session file (`${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<pid>.json`) and live OS Claude process. Transports without service-side PID-to-session proof (including `codex_queue`) fail closed into the existing operator-approval flow.
+  - Reattach preserves `inbox_id`, room and saved-set designations, and pending deliveries, immediately re-arming and flushing only definitely-unsent deliveries (`pending`, `keeper_process_unverified`, `native_wake_unavailable`, and pre-connect `connect:*` failures) without replaying uncertain or sent deliveries.
+  - Fixed `deriveCommandLabel` to recognize macOS Claude Desktop's bundled Claude Code binary path (`.../Library/Application Support/Claude/.../claude.app/Contents/MacOS/claude`).
+  - Surfaced unreachable keepers and reattach guidance in `tt keeper list`, `tt keeper show`, `tt status`, `tt chat /keeper`, and `tt chat /set`.
 
 ## [0.47.0] — 2026-11-30
 

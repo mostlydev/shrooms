@@ -75,6 +75,10 @@ import {
   type NativeWakeTransportName
 } from "./native-wake.js";
 import {
+  createDefaultKeeperSessionProofVerifier,
+  type KeeperSessionProofVerifier
+} from "./keeper-session-proof.js";
+import {
   createSystemProcessInspector,
   refreshWindowsProcessSnapshot,
   type ProcessInspector
@@ -530,6 +534,7 @@ export interface TalkingStickServiceOptions extends OpenDatabaseOptions {
   hostId?: string;
   wakeTransport?: WakeTransport;
   nativeWakeTransport?: NativeWakeTransport;
+  keeperSessionProof?: KeeperSessionProofVerifier;
 }
 
 interface NativeAwareDelivery {
@@ -614,6 +619,7 @@ export class TalkingStickService {
   private readonly dataDir: string;
   private readonly wakeTransport: WakeTransport | null;
   private readonly nativeWakeTransport: NativeWakeTransport | null;
+  private readonly keeperSessionProof: KeeperSessionProofVerifier;
 
   constructor(options: TalkingStickServiceOptions = {}) {
     this.db = options.db ?? openDatabase(options);
@@ -631,6 +637,11 @@ export class TalkingStickService {
       createExactProcessLivenessChecker(this.hostId, undefined, () => !this.db.inTransaction);
     this.wakeTransport = options.wakeTransport ?? null;
     this.nativeWakeTransport = options.nativeWakeTransport ?? null;
+    this.keeperSessionProof =
+      options.keeperSessionProof ??
+      createDefaultKeeperSessionProofVerifier({
+        canRefresh: () => !this.db.inTransaction
+      });
   }
 
   // Liveness reads only a cached Windows snapshot under the write lock, so
@@ -5241,17 +5252,84 @@ export class TalkingStickService {
       .digest("hex");
   }
 
-  registerKeeper(input: { alias: string; agent_id: string; endpoint: VisitorReturnAddressInput }): KeeperInboxSummary {
+  registerKeeper(input: {
+    alias: string;
+    agent_id: string;
+    endpoint: VisitorReturnAddressInput;
+    allow_reattach?: boolean;
+  }): KeeperInboxSummary {
     const inbox = this.verifiedKeeperInbox(input);
     return this.writeTransaction(() => {
       const existing = this.keeperInbox(inbox.alias);
       if (existing) {
         if (this.sameKeeperIncarnation(inbox, existing)) return this.publicKeeper(existing);
+        if (this.canReattachKeeper(existing, inbox, input.allow_reattach !== false)) {
+          return this.reattachKeeperInbox(existing, inbox);
+        }
         throw new ProtocolError("keeper_alias_in_use", "That alias is already registered to another session.");
       }
       this.insertKeeperInbox(inbox);
       return this.publicKeeper(inbox);
     });
+  }
+
+  private canReattachKeeper(existing: KeeperInboxRow, candidate: KeeperInboxRow, allowReattach: boolean): boolean {
+    if (!allowReattach) return false;
+    if (
+      existing.host_id !== candidate.host_id ||
+      existing.agent_id !== candidate.agent_id ||
+      existing.harness_session_id !== candidate.harness_session_id ||
+      existing.transport !== candidate.transport
+    ) {
+      return false;
+    }
+    // Fail closed when the prior process is still live or its liveness is unknown.
+    if (this.keeperLiveness(existing) !== "gone") return false;
+    return this.keeperSessionProof({
+      transport: candidate.transport,
+      harness_session_id: candidate.harness_session_id,
+      host_id: candidate.host_id,
+      pid: candidate.pid,
+      process_started_at: candidate.process_started_at,
+      address: candidate.address
+    });
+  }
+
+  private reattachKeeperInbox(existing: KeeperInboxRow, candidate: KeeperInboxRow): KeeperInboxSummary {
+    this.db.prepare(`UPDATE keeper_inboxes
+      SET pid = ?, process_started_at = ?, address = ?, secret = ?
+      WHERE inbox_id = ?`).run(
+      candidate.pid,
+      candidate.process_started_at,
+      candidate.address,
+      candidate.secret,
+      existing.inbox_id
+    );
+    // Re-arm only deliveries that definitely never reached the old process; never replay
+    // dispatching, queued, woken, ambiguous, acknowledged, or post-write failures.
+    this.db.prepare(`UPDATE keeper_deliveries AS d
+      SET status = 'pending', error = NULL, error_detail = NULL
+      WHERE d.inbox_id = ?
+        AND d.status = 'failed'
+        AND d.acknowledged_at IS NULL
+        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
+      .run(existing.inbox_id);
+    const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
+      FROM keeper_deliveries d
+      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
+      WHERE d.inbox_id = ? AND d.status = 'pending'`).all(existing.inbox_id);
+    for (const row of pendingRooms) {
+      this.wakeRooms.add(row.room_id);
+    }
+    const updated: KeeperInboxRow = {
+      ...existing,
+      pid: candidate.pid,
+      process_started_at: candidate.process_started_at,
+      address: candidate.address,
+      secret: candidate.secret
+    };
+    return { ...this.publicKeeper(updated), reattached: true };
   }
 
   private insertKeeperInbox(inbox: KeeperInboxRow): void {

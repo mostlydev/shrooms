@@ -106,8 +106,13 @@ export async function handleKeeperCommand(
     if (hasOption(parsed, "in")) throw new Error("Register the inbox outside the room. Use keeper set to designate it for a room.");
     if (hasOption(parsed, "set")) throw new Error("Register the inbox on its own. Use keeper set <alias> --set <set> to designate it for a saved set.");
     try {
-      const inbox = runtime.commands.registerKeeper(identity, alias);
-      printResult(parsed, inbox, () => `Registered keeper inbox ${inbox.alias} via ${inbox.transport}.`);
+      const inbox = runtime.commands.registerKeeper(identity, alias, { allow_reattach: !hasOption(parsed, "agent") });
+      if (inbox.reattached) {
+        await runtime.commands.flushWakes(undefined, inbox.agent_id).catch(() => { /* pending wakes stay durable */ });
+      }
+      printResult(parsed, inbox, () => inbox.reattached
+        ? `Reattached keeper inbox ${inbox.alias} via ${inbox.transport}.`
+        : `Registered keeper inbox ${inbox.alias} via ${inbox.transport}.`);
     } catch (error) {
       if (!(error instanceof ProtocolError) || error.code !== "keeper_alias_in_use") throw error;
       const endpoint = detectVisitorReturnAddress(process.env, identity);
@@ -142,7 +147,14 @@ export async function handleKeeperCommand(
   }
   const inbox = action === "show" ? runtime.commands.getRoomKeeper(room.room_id)
     : runtime.commands.setRoomKeeper(identity, { room_id: room.room_id, alias: action === "clear" ? null : alias });
-  printResult(parsed, { room_id: room.room_id, keeper: inbox }, () => formatKeeper(inbox));
+  printResult(parsed, { room_id: room.room_id, keeper: inbox }, () => {
+    const line = formatKeeper(inbox);
+    if (action !== "show" || !inbox || inbox.reachable) return line;
+    const hint = inbox.transport === "claude_inbox"
+      ? `  reattach: resume the session and run rooms keeper register ${inbox.alias} (or remove with rooms keeper unregister ${inbox.alias})`
+      : `  stale: remove with rooms keeper unregister ${inbox.alias}, or run rooms keeper register ${inbox.alias} from the new session`;
+    return `${line}\n${hint}`;
+  });
 }
 
 /** `keeper set|show|clear --set NAME`: one designation and approval for every room of a saved set. */
