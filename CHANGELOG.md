@@ -13,6 +13,7 @@ changes will be called out under **Breaking changes**.
 
 ### Added
 
+- The Orrery keeps the focus and the caret in an inline answer or evidence field when a live update redraws the sheet while the operator is typing.
 - Show the age of an active worker tool and its oldest waiting input in status and chat. The designated keeper and portal flag overdue tools and input without stopping the worker.
 
 - `rooms snapshot --json` exports the host’s rooms, keepers, goals, blockers and workers without changing the profile. `rooms events --all --follow --json` follows the durable host event log, and `/snapshot` in chat summarizes what needs attention.

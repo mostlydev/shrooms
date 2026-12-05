@@ -54,6 +54,7 @@
   var RETRY_EXPIRED_TEXT = "Not sent again. Check the conversation before sending it once more.";
   // What an accepted message did. A room message is posted to the room whatever its delivery says.
   var POSTED_TEXT = { queued: "Posted · waiting for delivery", held: "Posted · delivery held" };
+  var COMPOSE_MOVED_TEXT = "The recipient changed while you were typing. Check \"To\" before you go on.";
   var POSTED_UNWOKEN_TEXT = "Posted · recipient not woken";
   var POSTED_UNKNOWN_TEXT = "Not confirmed: check the room before sending again";
   var POSTED_NOBODY_WOKEN_TEXT = "Posted · no recipient was woken";
@@ -292,6 +293,8 @@
     // The "To" choice of each view ("room:<id>" or "keeper:<alias>"), and the draft key shown in the compose box.
     targets: new Map(),
     composeShown: null,
+    // The box changed recipient under the operator's hands and has not been touched since.
+    composeMoved: false,
     // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
     intents: new Map(),
     notes: new Map(),
@@ -800,6 +803,23 @@
     return active && typeof active.getAttribute === "function" ? active.getAttribute("data-key") : null;
   }
 
+  /** Where the operator is typing in the focused field, so a redraw that rebuilds the field does not move it. */
+  function activeCaret() {
+    var active = doc.activeElement;
+    if (!active || typeof active.selectionStart !== "number" || typeof active.selectionEnd !== "number") return null;
+    return { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection || "none", scroll: active.scrollTop || 0 };
+  }
+
+  /** Puts the caret back in the rebuilt field, if it still holds the same words. */
+  function restoreCaret(key, caret) {
+    var node = key ? keyed.get(key) : null;
+    if (!caret || !node || typeof node.setSelectionRange !== "function") return;
+    var length = String(node.value || "").length;
+    if (caret.end > length) return;
+    try { node.setSelectionRange(caret.start, caret.end, caret.direction); } catch (error) { return; }
+    node.scrollTop = caret.scroll;
+  }
+
   function focusKey(key) {
     var node = key ? keyed.get(key) : null;
     if (node && typeof node.focus === "function") node.focus();
@@ -839,6 +859,7 @@
       return;
     }
     var previous = activeKey();
+    var caret = activeCaret();
     keyed = new Map();
     if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; }
     if (ui.memberId) {
@@ -860,7 +881,11 @@
     renderFocus(ui.area);
     syncKeeperThread();
     renderSheet();
-    if (previous && previous !== activeKey()) focusKey(previous);
+    // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
+    if (previous && keyed.get(previous) !== doc.activeElement) {
+      focusKey(previous);
+      restoreCaret(previous, caret);
+    }
   }
 
   // Needs dock
@@ -1794,7 +1819,8 @@
     composeSend.title = sendable ? "" : SEND_LATER;
     if (sendable) showIntent(composeSend, planned.name, planned.args, "Send");
     else composeSend.textContent = "Send";
-    composeReason.textContent = sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
+    composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT :
+      sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
   }
 
   function renderCompose(room, alias) {
@@ -1816,9 +1842,17 @@
     composeTarget.value = target;
     // Each view and target keeps its own words; switching shows that target's draft.
     var draftKey = composeDraftKey(view, target);
+    var moved = false;
     if (ui.composeShown !== draftKey) {
+      // The box now belongs to another recipient. If the operator was typing in it, that was
+      // not their doing (they would be on the "To" list or elsewhere): a recipient went away
+      // or its inbox was replaced. The next keystroke must not land in the new draft unasked.
+      moved = ui.composeShown !== null && doc.activeElement === composeBody;
+      if (moved && typeof composeBody.blur === "function") composeBody.blur();
       composeBody.value = ui.drafts.get(draftKey) || "";
       ui.composeShown = draftKey;
+      // Said until the operator types, picks a recipient or sends; later redraws do not wipe it.
+      ui.composeMoved = moved;
     }
     showComposeSend();
   }
@@ -1873,6 +1907,7 @@
   backBtn.addEventListener("click", closeAll);
   sheetClose.addEventListener("click", closeAll);
   composeBody.addEventListener("input", function () {
+    ui.composeMoved = false;
     if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
     // A line about the last send is done with once the operator writes the next words.
     var view = composeView();
@@ -1886,6 +1921,9 @@
     var value = str(composeTarget.value);
     ui.targets.set(view, value);
     if (ui.roomId) ui.memberId = value.indexOf("member:") === 0 ? value.slice(7) : null;
+    // The operator chose this recipient: the box follows without giving up the focus.
+    ui.composeShown = null;
+    ui.composeMoved = false;
     render();
   });
   composeForm.addEventListener("submit", function (event) {
@@ -1897,6 +1935,7 @@
     var text = str(composeBody.value).trim();
     var planned = composeAction(ui.targets.get(view), text);
     if (!text || !canSend(planned)) return;
+    ui.composeMoved = false;
     // The message shows when it arrives on the stream. Only this target's draft is cleared,
     // and only if it still holds exactly what was sent.
     requestAction(planned.name, planned.args, function (sent) {
