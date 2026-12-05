@@ -12,7 +12,9 @@ import { createFileLog, rotateLog, runServer, serverPaths, systemProcessLiveness
 import { BOOT_STAGGER_MS, readServerOwnerLock } from "../src/server/daemon.js";
 import { resolveBindSocketPath } from "../src/server/socket-path.js";
 import { FakeAdapter } from "./fixtures/server-fake.js";
-import { prepareServerRoot, serverRootFor } from "../src/server/root.js";
+import { prepareServerRoot, serverRootFor, workerStateDirectory } from "../src/server/root.js";
+
+import { readTurnLog, workerTurnLogPath } from "../src/server/turn-log.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 
@@ -964,4 +966,38 @@ test("review: plaintext approval headers cannot execute controls from the native
       options: new Map([["text", true]]) });
     expect(text).not.toContain("\u001b"); expect(text).not.toContain("\u202e");
   } finally { spy.mockRestore(); }
+});
+
+test.skipIf(process.platform === "win32")("the server writes observed output only to the private worker turn file", async () => {
+  const { cwd, dataDir, store, root } = setup();
+  const room = new TalkingStickService({ dataDir });
+  cleanup.push(() => room.close());
+  const { room_id } = room.joinPath({ agent_id: "codex:fixture", context_path: cwd });
+  const state = store();
+  state.addWorker({ worker_id: "fixture", harness: "claude", cwd, env: [],
+    permissions: { harness: "claude", mode: "default" } }, "human:operator", new Date().toISOString());
+  const adapter = new FakeAdapter();
+  const stopper = new AbortController();
+  const lines: string[] = [];
+  const log = createFileLog(serverPaths(prepareServerRoot(dataDir).dir).log);
+  const running = runServer({ dataDir, service: room, adapters: { claude: adapter }, signal: stopper.signal,
+    processLiveness: () => "gone", tmpRoot: root, tickIntervalMs: 20,
+    log: line => { lines.push(line); log(line); } });
+  const marker = "fixture private output 1765382";
+  try {
+    await expect.poll(() => state.latestGeneration("fixture")?.state).toBe("idle");
+    adapter.last.emit({ type: "turn_started", native_turn_id: "fixture-native-turn" });
+    adapter.last.emit({ type: "activity", native_turn_id: "fixture-native-turn", kind: "tool_output", activity_id: "fixture-tool",
+      detail: { tool: "shell", text: marker } });
+    const file = workerTurnLogPath(workerStateDirectory(prepareServerRoot(dataDir)), "fixture");
+    expect(readTurnLog(file)?.events.at(-1)?.text).toBe(marker);
+    expect(JSON.stringify(room.getRecentRoomEvents({ room_id, limit: 40 }))).not.toContain(marker);
+    expect(JSON.stringify(state.db.prepare("SELECT * FROM generations").all())).not.toContain(marker);
+    expect(JSON.stringify(state.db.prepare("SELECT * FROM audit").all())).not.toContain(marker);
+    expect(lines.join("\n")).not.toContain(marker);
+    expect(fs.readFileSync(serverPaths(prepareServerRoot(dataDir).dir).log, "utf8")).not.toContain(marker);
+  } finally {
+    stopper.abort();
+    await running;
+  }
 });
