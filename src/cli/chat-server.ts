@@ -15,6 +15,8 @@ export { holdRemedy };
 // its state, and the command that unblocks it. Read-only: chat never starts,
 // resumes or restarts a worker.
 
+import { waitingLabel } from "../server/worker-attention.js";
+
 const GENERATION_LABELS: Record<GenerationState, string> = {
   starting: "starting",
   retrying: "retrying",
@@ -60,6 +62,9 @@ export interface HeadlessWorker {
   busy_since: string | null;
   turn?: WorkerTurnStatus;
   queued_inputs: number;
+  oldest_queued_at?: string | null;
+  long_tool_at?: string;
+  overdue_queue_at?: string;
   denied_requests: number;
   uncertain_inputs: number;
 }
@@ -211,6 +216,9 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
         ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,
       ...(busy && worker.generation?.turn ? { turn: worker.generation.turn } : {}),
       queued_inputs: worker.queued_inputs,
+      oldest_queued_at: worker.oldest_queued_at ?? null,
+      ...(busy && worker.long_tool_at ? { long_tool_at: worker.long_tool_at } : {}),
+      ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
       denied_requests: worker.denied_requests,
       uncertain_inputs: worker.uncertain_inputs
     };
@@ -262,24 +270,28 @@ export function headlessBusyMembers(workers: readonly HeadlessWorker[]): Map<str
   const result = new Map<string, BusyMemberInfo>();
   for (const worker of workers) {
     if (!worker.agent_id) continue;
-    const label = worker.state === "working" || worker.state === "denying a prompt" ? worker.state : null;
+    const toolSince = worker.turn?.phase === "tool" ? worker.turn.tool_started_at : undefined;
+    const label = toolSince ? "tool" : worker.state === "working" || worker.state === "denying a prompt" ? worker.state : null;
     if (!label && worker.queued_inputs === 0) continue;
     const existing = result.get(worker.agent_id);
     if (!existing) {
-      result.set(worker.agent_id, { label, since: label ? worker.busy_since : null, queued: worker.queued_inputs });
+      result.set(worker.agent_id, { label, since: label ? toolSince ?? worker.busy_since : null, queued: worker.queued_inputs, oldest_at: worker.oldest_queued_at });
       continue;
     }
     const nextLabel = existing.label === "denying a prompt" || label === "denying a prompt"
       ? "denying a prompt"
       : (existing.label ?? label);
-    const candidateSince = label ? worker.busy_since : null;
+    const candidateSince = label ? toolSince ?? worker.busy_since : null;
     const nextSince = existing.since && candidateSince
       ? (existing.since < candidateSince ? existing.since : candidateSince)
       : (existing.since ?? candidateSince);
     result.set(worker.agent_id, {
       label: nextLabel,
       since: nextLabel ? nextSince : null,
-      queued: existing.queued + worker.queued_inputs
+      queued: existing.queued + worker.queued_inputs,
+      oldest_at: existing.oldest_at && worker.oldest_queued_at
+        ? (existing.oldest_at < worker.oldest_queued_at ? existing.oldest_at : worker.oldest_queued_at)
+        : existing.oldest_at ?? worker.oldest_queued_at
     });
   }
   return result;
@@ -302,7 +314,7 @@ export function headlessWhoLines(
       worker.stale_reason ? `stale: ${staleLabel(worker.stale_reason, worker.hold_boot_count)}` : "",
       worker.unrestricted ? "unrestricted" : "",
       worker.start_error ?? "",
-      worker.queued_inputs ? `${worker.queued_inputs} queued` : "",
+      waitingLabel(worker.queued_inputs, worker.oldest_queued_at, now),
       worker.denied_requests ? `${worker.denied_requests} denied (tt server approvals)` : "",
       worker.uncertain_inputs ? `${worker.uncertain_inputs} uncertain` : ""
     ].filter(Boolean);

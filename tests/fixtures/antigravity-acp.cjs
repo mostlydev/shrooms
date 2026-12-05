@@ -34,6 +34,12 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
         update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed", rawOutput: "private-result" });
       }
       switch (message.params.prompt[0].text) {
+        case "long-tool":
+          send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call",
+            toolCallId: "fixture-long", title: "fixture-private-title", status: "in_progress",
+            rawInput: { command: "do not record raw command" } } } });
+          send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "plan", entries: [] } } });
+          break;
         case "wait":
           break;
         case "permission":

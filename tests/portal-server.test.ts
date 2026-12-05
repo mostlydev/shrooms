@@ -863,6 +863,21 @@ test("CLI supports --themes, --print, and refuses to start rooms portal inside a
   expect(printedJson.theme).toMatchObject({ name: "basic", title: "Basic", api: 1 });
   expect(fs.existsSync(absentDir)).toBe(false);
 
+  // With no theme chosen or remembered the default is orrery; a remembered theme still wins.
+  expect(listed.themes.map((t: { name: string }) => t.name)).toContain("orrery");
+  const beforeDefault = output().length;
+  await runCli(["portal", "--print", "--text"]);
+  expect(output().slice(beforeDefault)).toContain("Theme: orrery (Orrery)");
+  const rememberedDir = path.join(root, "remembered-data");
+  fs.mkdirSync(rememberedDir, { recursive: true });
+  fs.writeFileSync(path.join(rememberedDir, "portal-state.json"), JSON.stringify({ theme: "basic" }));
+  vi.stubEnv("TALKING_STICK_DATA_DIR", rememberedDir);
+  const beforeRemembered = output().length;
+  await runCli(["portal", "--print", "--text"]);
+  expect(output().slice(beforeRemembered)).toContain("Theme: basic (Basic)");
+  vi.stubEnv("TALKING_STICK_DATA_DIR", absentDir);
+  expect(fs.existsSync(absentDir)).toBe(false);
+
   // Rejects unknown or traversal theme names
   await expect(runCli(["portal", "--theme", "nonexistent", "--print"])).rejects.toThrow(/Unknown built-in theme/);
   await expect(runCli(["portal", "--theme", "../escape", "--print"])).rejects.toThrow(/Unknown built-in theme/);

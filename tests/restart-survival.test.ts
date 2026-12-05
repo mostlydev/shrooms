@@ -1098,14 +1098,15 @@ test("G11 S1 distinguishes quiet tools and quiet model time, and starts observat
   emit("tool_ended", "content-marker-one");
   emit("text", undefined, "old-turn");
   handle.emit({ type: "turn_completed", native_turn_id: "old-turn", outcome: "success" });
-  expect(current()).toEqual({ phase: "tool", started_at: started, last_event_at: h.now().toISOString() });
+  expect(current()).toEqual({ phase: "tool", started_at: started, tool_started_at: new Date(Date.parse(started) + 2000).toISOString(),
+    last_event_at: h.now().toISOString() });
   emit("tool_output", "content-marker-two");
   h.advance(9_000);
   const view = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: readServerWorkers(h.store.db) }, {
     membersForSession: () => [], memberAlive: () => false,
     roomForPath: (room_path) => ({ room_path, room_id: null })
   });
-  expect(headlessWhoLines(view.workers, String, h.now())[0]).toContain("tool · turn 17s · last event 9s ago");
+  expect(headlessWhoLines(view.workers, String, h.now())[0]).toContain("tool 15s · turn 17s · last event 9s ago");
   expect(JSON.stringify(h.store.latestGeneration(id))).not.toContain("content-marker");
   expect(JSON.stringify(h.store.db.prepare("SELECT * FROM audit").all())).not.toContain("content-marker");
   emit("tool_ended", "content-marker-two");

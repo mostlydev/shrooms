@@ -196,3 +196,498 @@ test("a need of a kind this client does not know still names a room member's wor
   expect(client.needText(need("w-other", "w-other has run a tool for 48m"), all)).toBe("w-other has run a tool for 48m");
   expect(client.needText(need("w-codex", "A tool has run for 48m"), all)).toBe("A tool has run for 48m");
 });
+
+// ── Actions and keeper conversations ─────────────────────────────────────
+
+interface ActAnswer { ok: boolean; code?: string; message?: string; result?: unknown; request_id: string; retry?: boolean }
+interface ActionClient {
+  connect(handlers: { onChange?: (state: unknown) => void; onStatus?: (status: { phase: string }) => void }): {
+    stop(): void; loadKeeperMessages(alias: string, limit?: number): Promise<unknown[]>; keeperMessages(alias: string): unknown[];
+    closeKeeperMessages(alias: string): void;
+    state: unknown;
+  };
+  actions(): Array<{ name: string; confirm: boolean }>;
+  act(name: string, args: unknown, options?: { confirmed?: boolean; requestId?: string }): Promise<ActAnswer>;
+  readOffer(meta: unknown): Array<{ name: string; confirm: boolean }>;
+  emptyState(): { rev: number; launch: string | null; keeper_messages: Map<string, Array<{ seq: number }>> };
+  applySnapshot(state: unknown, snapshot: unknown): void;
+  applyEvent(state: unknown, envelope: unknown): string;
+}
+
+const META = {
+  api: 1,
+  theme: { name: "fixture", uses: { data: [], actions: ["room.message"] }, optional: { data: [], actions: ["worker.restart", "worker.remove"] } },
+  catalogue: { data: [], actions: [
+    { name: "room.message", confirm: false }, { name: "keeper.message", confirm: false }, { name: "worker.restart", confirm: true }
+  ] }
+};
+
+interface ConnectedOptions {
+  token?: string | null;
+  meta?: unknown;
+  onPost?: (url: string, init: { headers: Record<string, string>; body: string }) => unknown;
+  /** Answers each snapshot read; the default has no rooms or keepers. */
+  snapshot?: () => unknown;
+  /** Answers each read of a keeper's history, at once or later. */
+  history?: (url: string) => unknown;
+}
+
+const DESK = { alias: "desk", harness: "claude" };
+const HISTORY = { api: 1, alias: "desk", messages: [
+  { seq: 1, alias: "desk", direction: "question", body: "first" }, { seq: 2, alias: "desk", direction: "reply", body: "second" }
+] };
+
+function connected(options: ConnectedOptions = {}) {
+  const clock = { now: 1_000_000 };
+  const waiting: Array<(chunk: { done: boolean; value?: Uint8Array }) => void> = [];
+  const frames: Uint8Array[] = [];
+  const posts: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+  const gets: string[] = [];
+  const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const sandbox: Record<string, unknown> = {
+    sessionStorage: { getItem: () => options.token === undefined ? "fixture-token" : options.token },
+    crypto: { getRandomValues: (bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i++) bytes[i] = (posts.length * 16 + i) % 256; return bytes; } },
+    setTimeout: () => 0, URLSearchParams, TextDecoder, encodeURIComponent,
+    Date: { now: () => clock.now },
+    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+      if (init.method === "POST") {
+        posts.push({ url, headers: init.headers, body: JSON.parse(init.body!) });
+        const answer = options.onPost?.(url, { headers: init.headers, body: init.body! });
+        if (answer instanceof Error) throw answer;
+        return answer ?? json(200, { ok: true, result: { delivery_status: "queued" } });
+      }
+      gets.push(url);
+      if (url === "/api/v1/snapshot") return json(200, options.snapshot?.() ?? { api: 1, launch: "launch-1", rev: 3, rooms: [], keepers: [], needs: [] });
+      if (url === "/api/v1/meta") return options.meta === null ? json(404, {}) : json(200, options.meta ?? META);
+      if (url.startsWith("/api/v1/keepers/")) return json(200, await (options.history?.(url) ?? HISTORY));
+      // The stream stays open, and says only what the test feeds it.
+      return { ok: true, status: 200, body: { getReader: () => ({
+        read: () => new Promise(resolve => {
+          const frame = frames.shift();
+          if (frame) resolve({ done: false, value: frame });
+          else waiting.push(resolve);
+        })
+      }) } };
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), sandbox);
+  const portalClient = sandbox.RoomsPortal as ActionClient;
+  const changes: unknown[] = [];
+  const portal = portalClient.connect({ onChange: next => changes.push(next) });
+  const feed = (envelope: unknown) => {
+    const frame = new TextEncoder().encode("data: " + JSON.stringify(envelope) + "\n\n");
+    const reader = waiting.shift();
+    if (reader) reader({ done: false, value: frame });
+    else frames.push(frame);
+  };
+  return { client: portalClient, portal, posts, gets, json, clock, feed, settle: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+test("offers only actions that the portal lists and the theme declared, with their confirm flag", async () => {
+  const f = connected();
+  expect(f.client.actions()).toEqual([]);
+  await f.settle();
+  expect(f.client.actions()).toEqual([{ name: "room.message", confirm: false }, { name: "worker.restart", confirm: true }]);
+  // Declared but not listed (worker.remove) and listed but not declared (keeper.message) are both left out.
+  expect(f.client.readOffer({ catalogue: { actions: [] }, theme: META.theme })).toEqual([]);
+  expect(f.client.readOffer({})).toEqual([]);
+  f.portal.stop();
+});
+
+test("an older portal with no description of itself offers no actions and still connects", async () => {
+  const f = connected({ meta: null });
+  await f.settle();
+  expect(f.client.actions()).toEqual([]);
+  expect(await f.client.act("room.message", { room_id: "r", body: "hello" })).toMatchObject({ ok: false, code: "not_offered" });
+  expect(f.posts).toEqual([]);
+  f.portal.stop();
+});
+
+test("sends an action in the pinned envelope and returns the portal's answer with the request id", async () => {
+  const f = connected();
+  await f.settle();
+  const answer = await f.client.act("room.message", { room_id: "room-1", body: "hello" });
+  expect(answer).toMatchObject({ ok: true, result: { delivery_status: "queued" } });
+  expect(f.posts).toHaveLength(1);
+  expect(f.posts[0]).toMatchObject({
+    url: "/api/v1/actions/room.message",
+    headers: { "X-Portal-Token": "fixture-token", "Content-Type": "application/json" },
+    body: { request_id: answer.request_id, args: { room_id: "room-1", body: "hello" } }
+  });
+  expect(f.posts[0]!.body).not.toHaveProperty("confirmed");
+  expect(answer.request_id).toMatch(/^[0-9a-f]{32}$/);
+  // A new intent gets a new id.
+  expect((await f.client.act("room.message", { room_id: "room-1", body: "again" })).request_id).not.toBe(answer.request_id);
+  f.portal.stop();
+});
+
+test("never sends an action that is not offered, that needs confirmation, or without a token", async () => {
+  const f = connected();
+  await f.settle();
+  expect(await f.client.act("keeper.message", { alias: "desk", body: "hi" })).toMatchObject({ ok: false, code: "not_offered" });
+  expect(await f.client.act("worker.restart", { worker_id: "w1" })).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect(f.posts).toEqual([]);
+  expect(await f.client.act("worker.restart", { worker_id: "w1" }, { confirmed: true })).toMatchObject({ ok: true });
+  expect(f.posts[0]!.body).toMatchObject({ args: { worker_id: "w1" }, confirmed: true });
+  f.portal.stop();
+
+  const signedOut = connected({ token: null });
+  await signedOut.settle();
+  expect(await signedOut.client.act("room.message", { room_id: "r", body: "x" })).toMatchObject({ ok: false, code: "no_token" });
+  expect(signedOut.posts).toEqual([]);
+});
+
+test("a refusal is returned, not thrown, and a failed connection can be retried under the same request id", async () => {
+  let attempt = 0;
+  const f = connected({ onPost: () => {
+    attempt += 1;
+    if (attempt === 1) return new Error("connection lost");
+    if (attempt === 2) return { ok: false, status: 409, json: async () => ({ ok: false, code: "room_closed", message: "The room is closed." }) };
+    return { ok: false, status: 502, json: async () => { throw new Error("not json"); } };
+  } });
+  await f.settle();
+  const lost = await f.client.act("room.message", { room_id: "room-1", body: "hello" });
+  expect(lost).toMatchObject({ ok: false, code: "unreachable", retry: true });
+  const refused = await f.client.act("room.message", { room_id: "room-1", body: "hello" }, { requestId: lost.request_id });
+  expect(refused).toMatchObject({ ok: false, code: "room_closed", message: "The room is closed.", request_id: lost.request_id });
+  expect(refused).not.toHaveProperty("retry");
+  expect(f.posts.map(post => post.body.request_id)).toEqual([lost.request_id, lost.request_id]);
+  f.portal.stop();
+});
+
+const HELLO = { room_id: "room-1", body: "hello" };
+const lostOnce = () => {
+  let attempt = 0;
+  return () => { attempt += 1; return attempt === 1 ? new Error("connection lost") : undefined; };
+};
+
+test("a retry that comes too late is refused without a second request", async () => {
+  const f = connected({ onPost: lostOnce() });
+  await f.settle();
+  const lost = await f.client.act("room.message", HELLO);
+  expect(lost).toMatchObject({ code: "unreachable", retry: true });
+  f.clock.now += 46_000;
+  const late = await f.client.act("room.message", HELLO, { requestId: lost.request_id });
+  expect(late).toMatchObject({ ok: false, code: "retry_expired", request_id: lost.request_id });
+  expect(late).not.toHaveProperty("retry");
+  expect(f.posts).toHaveLength(1);
+  f.portal.stop();
+});
+
+test("a retry inside the window is sent once more, and the window runs from the first attempt", async () => {
+  const f = connected({ onPost: () => new Error("connection lost") });
+  await f.settle();
+  const lost = await f.client.act("room.message", HELLO);
+  f.clock.now += 30_000;
+  expect(await f.client.act("room.message", HELLO, { requestId: lost.request_id })).toMatchObject({ code: "unreachable", retry: true });
+  f.clock.now += 30_000;
+  expect(await f.client.act("room.message", HELLO, { requestId: lost.request_id })).toMatchObject({ code: "retry_expired" });
+  expect(f.posts).toHaveLength(2);
+  f.portal.stop();
+});
+
+test("a retry is refused for an id this connection did not issue, or for another action or other arguments", async () => {
+  const f = connected({ onPost: () => new Error("connection lost") });
+  await f.settle();
+  const lost = await f.client.act("room.message", HELLO);
+  expect(await f.client.act("room.message", HELLO, { requestId: "0123456789abcdef0123456789abcdef" })).toMatchObject({ code: "retry_expired" });
+  expect(await f.client.act("room.message", { room_id: "room-2", body: "hello" }, { requestId: lost.request_id })).toMatchObject({ code: "retry_expired" });
+  expect(await f.client.act("worker.restart", HELLO, { requestId: lost.request_id, confirmed: true })).toMatchObject({ code: "retry_expired" });
+  expect(f.posts).toHaveLength(1);
+  f.portal.stop();
+});
+
+test("a retry does not survive a new connection or another launch of the portal", async () => {
+  const f = connected({ onPost: () => new Error("connection lost") });
+  await f.settle();
+  const before = await f.client.act("room.message", HELLO);
+  f.portal.stop();
+  const again = f.client.connect({});
+  await f.settle();
+  expect(await f.client.act("room.message", HELLO, { requestId: before.request_id })).toMatchObject({ code: "retry_expired" });
+  again.stop();
+
+  let launch = "launch-1";
+  const g = connected({
+    onPost: () => new Error("connection lost"),
+    snapshot: () => ({ api: 1, launch, rev: 3, rooms: [], keepers: [], needs: [] })
+  });
+  await g.settle();
+  const lost = await g.client.act("room.message", HELLO);
+  launch = "launch-2";
+  g.feed({ api: 1, launch: "launch-2", rev: 1, kind: "needs", payload: [] });
+  await g.settle();
+  await g.settle();
+  expect(await g.client.act("room.message", HELLO, { requestId: lost.request_id })).toMatchObject({ code: "retry_expired" });
+  expect(g.posts).toHaveLength(1);
+  g.portal.stop();
+});
+
+test("an answer that cannot be read is uncertain, not a refusal, whatever its status", async () => {
+  const unreadable = (status: number) => ({ ok: status < 300, status, json: async () => { throw new Error("not json"); } });
+  let attempt = 0;
+  const f = connected({ onPost: () => {
+    attempt += 1;
+    if (attempt === 1) return unreadable(200);
+    if (attempt === 2) return unreadable(502);
+    if (attempt === 3) return { ok: true, status: 200, json: async () => ({ result: {} }) };
+    return undefined;
+  } });
+  await f.settle();
+  const first = await f.client.act("room.message", HELLO);
+  expect(first).toMatchObject({ ok: false, code: "uncertain", retry: true });
+  const retry = { requestId: first.request_id };
+  expect(await f.client.act("room.message", HELLO, retry)).toMatchObject({ ok: false, code: "uncertain", retry: true });
+  expect(await f.client.act("room.message", HELLO, retry)).toMatchObject({ ok: false, code: "uncertain", retry: true });
+  expect(await f.client.act("room.message", HELLO, retry)).toMatchObject({ ok: true, request_id: first.request_id });
+  expect(f.posts.map(post => post.body.request_id)).toEqual(Array(4).fill(first.request_id));
+  // The intent is settled, so its id is spent.
+  expect(await f.client.act("room.message", HELLO, retry)).toMatchObject({ code: "retry_expired" });
+  expect(f.posts).toHaveLength(4);
+  f.portal.stop();
+});
+
+test("a keeper's conversation is read by alias, follows the stream by sequence, and holds no duplicates", async () => {
+  const f = connected();
+  await f.settle();
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  expect((await f.portal.loadKeeperMessages("desk", 20)).map(message => (message as { seq: number }).seq)).toEqual([1, 2]);
+  expect(f.gets).toContain("/api/v1/keepers/desk/messages?limit=20");
+
+  const live = f.client.emptyState();
+  f.client.applySnapshot(live, { launch: "launch-1", rev: 3 });
+  const event = (rev: number, seq: number, alias = "desk") =>
+    ({ launch: "launch-1", rev, kind: "keeper_message", payload: { alias, message: { seq, alias, direction: "reply", body: "text " + seq } } });
+  expect(f.client.applyEvent(live, event(4, 2))).toBe("applied");
+  expect(f.client.applyEvent(live, event(5, 1))).toBe("applied");
+  expect(f.client.applyEvent(live, event(6, 2))).toBe("applied");
+  expect(f.client.applyEvent(live, event(7, 9, "other"))).toBe("applied");
+  expect(live.keeper_messages.get("desk")!.map(message => message.seq)).toEqual([1, 2]);
+  expect(live.keeper_messages.get("other")!.map(message => message.seq)).toEqual([9]);
+  f.portal.stop();
+});
+
+const seqs = (messages: unknown[]) => messages.map(message => (message as { seq: number }).seq);
+const withDesk = (launch = "launch-1", keeper: unknown = DESK) => ({ api: 1, launch, rev: 3, rooms: [], keepers: [keeper], needs: [] });
+const said = (rev: number, seq: number, extra: Record<string, unknown> = {}) =>
+  ({ launch: "launch-1", rev, kind: "keeper_message", payload: { alias: "desk", message: { seq, alias: "desk", direction: "reply", body: "text " + seq, ...extra } } });
+
+test("a removed keeper's conversation is not handed to the next keeper under that alias", async () => {
+  let history: unknown = HISTORY;
+  const f = connected({ snapshot: () => withDesk(), history: () => history });
+  await f.settle();
+  expect(seqs(await f.portal.loadKeeperMessages("desk"))).toEqual([1, 2]);
+
+  f.client.applyEvent(f.portal.state, { launch: "launch-1", rev: 4, kind: "removed", payload: { kind: "keeper", id: "desk" } });
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  f.client.applyEvent(f.portal.state, { launch: "launch-1", rev: 5, kind: "keeper", payload: DESK });
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  history = { api: 1, alias: "desk", messages: [] };
+  expect(await f.portal.loadKeeperMessages("desk")).toEqual([]);
+  f.portal.stop();
+});
+
+test("after a reset an empty history replaces the conversation that was held", async () => {
+  let launch = "launch-1";
+  let history: unknown = HISTORY;
+  const f = connected({ snapshot: () => withDesk(launch), history: () => history });
+  await f.settle();
+  await f.portal.loadKeeperMessages("desk");
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1, 2]);
+
+  launch = "launch-2";
+  history = { api: 1, alias: "desk", messages: [] };
+  f.feed({ api: 1, launch: "launch-2", rev: 1, kind: "needs", payload: [] });
+  await f.settle();
+  await f.settle();
+  expect(f.gets.filter(url => url.startsWith("/api/v1/keepers/desk/"))).toHaveLength(2);
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  f.portal.stop();
+});
+
+test("a history read replaces what was held and keeps only what arrived while it was under way", async () => {
+  let answer: (body: unknown) => void = () => {};
+  let deferred = false;
+  const f = connected({
+    snapshot: () => withDesk(),
+    history: () => deferred ? new Promise(resolve => { answer = resolve; }) : HISTORY
+  });
+  await f.settle();
+  f.client.applyEvent(f.portal.state, said(4, 7));
+  await f.portal.loadKeeperMessages("desk");
+  // Held before the read began and absent from the history: gone.
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1, 2]);
+
+  deferred = true;
+  const reading = f.portal.loadKeeperMessages("desk");
+  expect(f.portal.loadKeeperMessages("desk")).toBe(reading);
+  await f.settle();
+  f.client.applyEvent(f.portal.state, said(5, 4));
+  answer({ api: 1, alias: "desk", messages: [{ seq: 2, alias: "desk", body: "second" }, { seq: 3, alias: "desk", body: "third" }] });
+  expect(seqs(await reading)).toEqual([2, 3, 4]);
+  f.portal.stop();
+});
+
+test("a history read that the keeper's removal overtook comes to nothing", async () => {
+  let answer: (body: unknown) => void = () => {};
+  const f = connected({ snapshot: () => withDesk(), history: () => new Promise(resolve => { answer = resolve; }) });
+  await f.settle();
+  const reading = f.portal.loadKeeperMessages("desk");
+  await f.settle();
+  f.client.applyEvent(f.portal.state, { launch: "launch-1", rev: 4, kind: "removed", payload: { kind: "keeper", id: "desk" } });
+  f.client.applyEvent(f.portal.state, { launch: "launch-1", rev: 5, kind: "keeper", payload: DESK });
+  answer(HISTORY);
+  expect(await reading).toEqual([]);
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  f.portal.stop();
+});
+
+test("when the portal marks inboxes, a change of inbox under one alias starts a new conversation", async () => {
+  const f = connected({
+    snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }),
+    history: () => ({ api: 1, alias: "desk", inbox: "inbox-b", messages: [
+      { seq: 1, alias: "desk", inbox: "inbox-a", body: "old" }, { seq: 2, alias: "desk", inbox: "inbox-b", body: "new" }
+    ] })
+  });
+  await f.settle();
+  f.client.applyEvent(f.portal.state, said(4, 1, { inbox: "inbox-a" }));
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1]);
+
+  // The same inbox reported again keeps the conversation; another inbox drops it.
+  f.client.applyEvent(f.portal.state, { launch: "launch-1", rev: 5, kind: "keeper", payload: { ...DESK, inbox: "inbox-a" } });
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1]);
+  f.client.applyEvent(f.portal.state, { launch: "launch-1", rev: 6, kind: "keeper", payload: { ...DESK, inbox: "inbox-b" } });
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+
+  // A late message for the old inbox is not shown under the new one.
+  f.client.applyEvent(f.portal.state, said(7, 5, { inbox: "inbox-a" }));
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  expect(seqs(await f.portal.loadKeeperMessages("desk"))).toEqual([2]);
+  f.portal.stop();
+});
+
+const inbox = (token: string | null, seq: number) =>
+  ({ api: 1, alias: "desk", inbox: token, messages: token ? [{ seq, alias: "desk", inbox: token, body: "from " + token }] : [] });
+const keeperFrame = (rev: number, token: string | null) =>
+  ({ api: 1, launch: "launch-1", rev, kind: "keeper", payload: { ...DESK, inbox: token } });
+const historyReads = (gets: string[]) => gets.filter(url => url.startsWith("/api/v1/keepers/desk/")).length;
+
+test("a history that ran ahead of the stream is not shown under the old inbox, and is read again when the stream catches up", async () => {
+  const f = connected({ snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }), history: () => inbox("inbox-b", 2) });
+  await f.settle();
+  // The portal already answers for inbox B while this client still knows inbox A.
+  expect(await f.portal.loadKeeperMessages("desk")).toEqual([]);
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+
+  f.feed(keeperFrame(4, "inbox-b"));
+  await f.settle();
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2]);
+  f.portal.stop();
+});
+
+test("a history for the old inbox that the stream overtook is discarded and the open thread is read for the new inbox", async () => {
+  const answers: Array<(body: unknown) => void> = [];
+  const f = connected({
+    snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }),
+    history: () => new Promise(resolve => { answers.push(resolve); })
+  });
+  await f.settle();
+  const reading = f.portal.loadKeeperMessages("desk");
+  await f.settle();
+  f.feed(keeperFrame(4, "inbox-b"));
+  f.feed(said(5, 3, { inbox: "inbox-b" }));
+  f.feed(said(6, 9, { inbox: "inbox-a" }));
+  await f.settle();
+  expect(answers).toHaveLength(2);
+  answers[0](inbox("inbox-a", 1));
+  // The overtaken read hands back what is held now, which is only B's arrival.
+  expect(seqs(await reading)).toEqual([3]);
+  answers[1](inbox("inbox-b", 2));
+  await f.settle();
+  // B's history and B's arrival; nothing of A's, neither its history nor its late message.
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2, 3]);
+  f.portal.stop();
+});
+
+test("a portal that marks nothing is taken as it comes, and a keeper marked null is an unmarked keeper", async () => {
+  const f = connected({ snapshot: () => withDesk("launch-1", { ...DESK, inbox: null }), history: () => HISTORY });
+  await f.settle();
+  expect(seqs(await f.portal.loadKeeperMessages("desk"))).toEqual([1, 2]);
+  f.feed(keeperFrame(4, null));
+  f.feed(said(5, 3));
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(1);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1, 2, 3]);
+  f.portal.stop();
+});
+
+test("a history marked null means no keeper holds the alias: nothing is shown, arrivals included", async () => {
+  let answer: (body: unknown) => void = () => {};
+  const f = connected({
+    snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }),
+    history: () => new Promise(resolve => { answer = resolve; })
+  });
+  await f.settle();
+  const reading = f.portal.loadKeeperMessages("desk");
+  await f.settle();
+  f.client.applyEvent(f.portal.state, said(4, 5, { inbox: "inbox-a" }));
+  answer({ api: 1, alias: "desk", inbox: null, messages: [{ seq: 1, alias: "desk", body: "stray" }] });
+  expect(await reading).toEqual([]);
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  f.portal.stop();
+});
+
+test("a marked history or message is not shown while no keeper is registered under the alias", async () => {
+  const f = connected({ history: () => inbox("inbox-b", 2) });
+  await f.settle();
+  // Removed, and the new registration has not arrived on the stream yet.
+  expect(await f.portal.loadKeeperMessages("desk")).toEqual([]);
+  f.feed(said(4, 3, { inbox: "inbox-b" }));
+  await f.settle();
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+
+  f.feed(keeperFrame(5, "inbox-b"));
+  await f.settle();
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2]);
+  // An unmarked message under a marked keeper is not taken either.
+  f.feed(said(6, 4));
+  f.feed(said(7, 5, { inbox: "inbox-b" }));
+  await f.settle();
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2, 5]);
+  f.portal.stop();
+});
+
+test("an open thread is read again after its keeper is replaced or the stream resets, and a closed one is not", async () => {
+  let launch = "launch-1";
+  let history: unknown = HISTORY;
+  const f = connected({ snapshot: () => withDesk(launch), history: () => history });
+  await f.settle();
+  await f.portal.loadKeeperMessages("desk");
+
+  // Removed and registered again: nothing is held, and the thread is still open.
+  history = { api: 1, alias: "desk", messages: [{ seq: 1, alias: "desk", body: "a new keeper" }] };
+  f.feed({ api: 1, launch: "launch-1", rev: 4, kind: "removed", payload: { kind: "keeper", id: "desk" } });
+  await f.settle();
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  expect(historyReads(f.gets)).toBe(1);
+  f.feed({ api: 1, launch: "launch-1", rev: 5, kind: "keeper", payload: DESK });
+  await f.settle();
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  expect(f.portal.keeperMessages("desk")).toEqual([{ seq: 1, alias: "desk", body: "a new keeper" }]);
+
+  f.portal.closeKeeperMessages("desk");
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  launch = "launch-2";
+  f.feed({ api: 1, launch: "launch-2", rev: 1, kind: "needs", payload: [] });
+  await f.settle();
+  await f.settle();
+  f.feed({ api: 1, launch: "launch-2", rev: 4, kind: "keeper_message", payload: { alias: "desk", message: { seq: 2, alias: "desk", body: "later" } } });
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  f.portal.stop();
+});

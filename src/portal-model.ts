@@ -9,6 +9,7 @@ import { readServerSnapshot, snapshotProblem, type ServerSnapshot } from "./serv
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
 import type { GetRoomStateResult, RoomBlocker, RoomGoal, RoomMember } from "./types.js";
+import { ageMs, durationLabel } from "./server/worker-attention.js";
 
 export const PORTAL_API = 1 as const;
 
@@ -31,11 +32,12 @@ interface PortalAgent {
   worker_id: string | null;
   doing: string | null;
   since: string | null;
+  queued?: { count: number; oldest_at: string | null };
 }
 
 interface PortalNeed {
   id: string;
-  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent";
+  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "queued_input";
   room_id: string | null;
   subject_id: string;
   summary: string;
@@ -112,7 +114,8 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
     hold: holdView(worker),
     worker_id: worker?.worker_id ?? null,
     doing: state === "held" || state === "working" ? worker?.state ?? null : null,
-    since: state === "working" ? worker?.busy_since ?? null : null
+    since: state === "working" ? worker?.busy_since ?? null : null,
+    ...(worker ? { queued: { count: worker.queued_inputs, oldest_at: worker.oldest_queued_at ?? null } } : {})
   };
 }
 
@@ -188,9 +191,10 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
 
 type PortalRoom = ReturnType<typeof buildRoomData>["rooms"][number];
 
-function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[]): PortalNeed[] {
+function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): PortalNeed[] {
   const blockers: PortalNeed[] = [];
   const holds: PortalNeed[] = [];
+  const attention: PortalNeed[] = [];
   const reconfirm: PortalNeed[] = [];
   const lost: PortalNeed[] = [];
   for (const room of rooms) {
@@ -219,6 +223,15 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[]): PortalNeed[] 
     }
   }
   for (const worker of workers) {
+    for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", worker.overdue_queue_at]] as const) {
+      if (!at) continue;
+      const age = durationLabel(ageMs(at, now.getTime()));
+      const summary = kind === "long_tool" ? `${worker.worker_id} has run a tool for ${age}` :
+        `${worker.worker_id} has ${worker.queued_inputs} waiting · oldest ${age}`;
+      attention.push({ id: `${kind}:${worker.worker_id}`, kind, room_id: worker.room_id, subject_id: worker.worker_id,
+        summary: `${summary}. If stuck, run tt server restart ${worker.worker_id} (same session).`,
+        actions: ["worker.restart"], informational: false });
+    }
     const hold = holdView(worker);
     if (!hold || !cannotRun(worker)) continue;
     const action = worker.held ? holdAction(worker.held) : null;
@@ -233,7 +246,7 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[]): PortalNeed[] 
   // Most pressing first: folder missing, other stale, plain holds. The sort is stable within each.
   const urgency = (need: PortalNeed) => need.hold?.folder_missing ? 0 : need.hold?.stale ? 1 : 2;
   holds.sort((left, right) => urgency(left) - urgency(right));
-  return [...blockers, ...holds, ...reconfirm, ...lost];
+  return [...blockers, ...holds, ...attention, ...reconfirm, ...lost];
 }
 
 /** The CLI cursor is the durable room-event sequence, not a future portal launch revision. */
@@ -253,7 +266,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     rev: service?.getHostEventCursor() ?? 0,
     generated_at: now.toISOString(),
     operator: { id: operatorId },
-    needs: buildNeeds(rooms, routed),
+    needs: buildNeeds(rooms, routed, now),
     keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => ({
       alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
       rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets

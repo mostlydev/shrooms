@@ -223,8 +223,8 @@ export const NATIVE_EVENT_TEXT_MAX_BYTES = 24 * 1024;
  * its writer well under the envelope limit; past it, this keeps whole lines
  * only, so a summary is never refused for its size.
  */
-export function formatKeeperDigestText(input: { token: string; body: string }): string {
-  const head = `[talking-stick] held workers across your rooms · server summary · ack: tt ack ${input.token}`;
+export function formatKeeperDigestText(input: { token: string; body: string; label?: "worker attention" }): string {
+  const head = `[talking-stick] ${input.label ?? "held workers across your rooms · server summary"} · ack: tt ack ${input.token}`;
   const tail = "[/talking-stick]";
   const lines = [head];
   let bytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8") + 2;

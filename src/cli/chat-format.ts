@@ -11,6 +11,7 @@ import {
 import { describeLossCauseShort, isDormant, LOST_MEMBER_RECOVERY } from "../lost-member.js";
 import { highlightChatBody } from "./chat-highlight.js";
 import { agentColorIndex, agentStyle, themeStyle, type ChatColorMode } from "./theme.js";
+import { ageMs, durationLabel, waitingLabel } from "../server/worker-attention.js";
 
 export type ChatInput =
   | { kind: "empty" }
@@ -408,6 +409,7 @@ function describeSystemEvent(
       return `${sanitizeChatText(name(event.from_agent_id))} saved a handoff story · /handoff`;
     case "room_moved":
       return `${sanitizeChatText(event.payload?.body ?? "Room moved")} · /rooms`;
+    case "worker_attention":
     case "worker_held":
       return `${sanitizeChatText(event.payload?.body ?? "A server worker is held")} · /who`;
     case "pane_handoff":
@@ -526,6 +528,7 @@ export interface BusyMemberInfo {
   label: string | null;
   since: string | null;
   queued: number;
+  oldest_at?: string | null;
 }
 
 export interface ChatStatusInput {
@@ -630,7 +633,8 @@ export function describeMemberState(
   const interruptStatus = input.interrupt_statuses?.get(member.agent_id);
   if (interruptStatus) return interruptStatus;
   const busy = input.busy_members?.get(member.agent_id);
-  const queuedSuffix = busy && busy.queued > 0 ? ` (${busy.queued} queued)` : "";
+  const queue = busy && waitingLabel(busy.queued, busy.oldest_at, input.now);
+  const queuedSuffix = queue ? ` (${queue})` : "";
   if (member.agent_id === input.owner) {
     const base = input.owner_since
       ? `holding ${formatDuration(input.now, input.owner_since)}`
@@ -642,7 +646,7 @@ export function describeMemberState(
   }
   if (busy?.label) {
     const base = busy.since
-      ? `${busy.label} ${formatDuration(input.now, busy.since)}`
+      ? `${busy.label} ${busy.label === "tool" ? durationLabel(ageMs(busy.since, input.now.getTime())) : formatDuration(input.now, busy.since)}`
       : busy.label;
     return `${base}${queuedSuffix}`;
   }
@@ -654,8 +658,8 @@ export function describeMemberState(
   }
   const idleMs = input.now.getTime() - Date.parse(member.last_seen_at);
   return idleMs < 60_000
-    ? "active"
-    : `idle ${formatDuration(input.now, member.last_seen_at)}`;
+    ? `active${queuedSuffix}`
+    : `idle ${formatDuration(input.now, member.last_seen_at)}${queuedSuffix}`;
 }
 
 export function formatDuration(now: Date, sinceIso: string): string {

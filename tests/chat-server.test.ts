@@ -11,7 +11,7 @@ function worker(overrides: Partial<ServerWorkerStatus> = {}): ServerWorkerStatus
     worker_id: "w1", harness: "claude", cwd: "/repo/pkg", desired: "running", desired_version: 1, hold_reason: null,
     next_start_at: null,
     generation: { generation: 2, state: "idle", pid: 10, session_id: "s1", started_at: "t", ended_at: null, last_model_activity_at: null },
-    generation_process_started_at: "start-10", queued_inputs: 0, uncertain_inputs: 0, denied_requests: 0,
+    generation_process_started_at: "start-10", queued_inputs: 0, oldest_queued_at: null, uncertain_inputs: 0, denied_requests: 0,
     folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
     ...overrides
   };
@@ -155,7 +155,7 @@ describe("routing headless workers to rooms", () => {
 describe("what chat shows", () => {
   const view = (overrides: Partial<HeadlessWorker>): HeadlessWorker => ({
     worker_id: "w1", harness: "claude", room_path: "/repo", open_path: "/repo", room_id: "root", agent_id: null, state: "ready", held: null,
-    blocked: false, remedy: null, busy_since: null, queued_inputs: 0, denied_requests: 0, uncertain_inputs: 0, ...overrides
+    blocked: false, remedy: null, busy_since: null, queued_inputs: 0, oldest_queued_at: null, denied_requests: 0, uncertain_inputs: 0, ...overrides
   });
 
   test("/who lines carry the state, membership, counts and remedy", () => {
@@ -166,7 +166,7 @@ describe("what chat shows", () => {
     ], (id) => `name(${id})`, new Date("2026-04-01T10:04:00.000Z"))).toEqual([
       "w1 (claude) · held: auth_required · not joined · 2 denied (tt server approvals) → tt server resume w1",
       "w2 (codex) · ready · joined as name(codex:abc) · 1 uncertain",
-      "w3 (antigravity) · working 4m · joined as name(antigravity:xyz) · 2 queued"
+      "w3 (antigravity) · working 4m · joined as name(antigravity:xyz) · 2 waiting"
     ]);
     expect(headlessCounts([view({ blocked: true }), view({})])).toEqual({ headless: 2, blocked: 1, held: 0, stale: 0, missing: 0 });
   });
@@ -185,13 +185,13 @@ describe("what chat shows", () => {
         : []
     }));
     const busy = headlessBusyMembers(routed.workers);
-    expect(busy.get("antigravity:live")).toEqual({ label: "working", since: "2026-04-01T10:00:00.000Z", queued: 1 });
+    expect(busy.get("antigravity:live")).toEqual({ label: "working", since: "2026-04-01T10:00:00.000Z", queued: 1, oldest_at: null });
     expect(busy.size).toBe(1);
     const denying = headlessBusyMembers([view({
       worker_id: "w-deny", agent_id: "claude:deny", state: "denying a prompt",
       busy_since: "2026-04-01T10:02:00.000Z", queued_inputs: 1
     })]);
-    expect(denying.get("claude:deny")).toEqual({ label: "denying a prompt", since: "2026-04-01T10:02:00.000Z", queued: 1 });
+    expect(denying.get("claude:deny")).toEqual({ label: "denying a prompt", since: "2026-04-01T10:02:00.000Z", queued: 1, oldest_at: null });
   });
 
   test("the header marker stays short and names where to look", () => {

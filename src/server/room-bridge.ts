@@ -7,11 +7,15 @@ import type { DesiredState, GenerationRow, HoldReason } from "./state.js";
 import { holdRemedy, removeRemedy, staleLabel, staleReason, type StaleReason } from "./hold-remedy.js";
 import { sanitizeRpcFailure, type Harness, type SanitizedRpcFailure } from "./adapter.js";
 
+import { displayText } from "./approval-detail.js";
+import { durationLabel, type WorkerAttentionNotice } from "./worker-attention.js";
+
 // What the server asks of the room. It never writes presence or model
 // activity; the only membership it touches is an authorized recovery join for
 // a worker it owns.
 
 export interface RoomBridge {
+  noticeAttention?(input: WorkerAttentionNotice): void;
   /** Room scope for new turn content. Null means operator-only. */
   workerTurnRoom?(input: { cwd: string; harness: Harness; session_id: string | null; pid: number; process_started_at: string }): string | null;
   /** fenceManagedDelivery for one batch, proven by this generation's endpoint and token. */
@@ -274,6 +278,21 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     },
     withUnenrolled(input, stop) {
       return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
+    },
+    noticeAttention(input) {
+      const duration = durationLabel(input.age_ms);
+      const description = input.kind === "long_tool" ? `has been running a tool for ${duration}`
+        : `is busy with ${input.count} waiting · oldest ${duration}`;
+      const remedy = `If stuck, run tt server restart ${input.worker_id} (resumes the same session).`;
+      const body = `Worker ${input.worker_id} ${description}. ${remedy}`;
+      const title = input.title && displayText(input.title, 160);
+      const dedupe = { worker_id: input.worker_id, generation: input.generation,
+        hold_reason: `attention:${input.kind}:${input.key}` };
+      if (!service.recordWorkerHold({ ...dedupe, cwd: input.cwd, body,
+        keeper_attention: title ? `${body} Tool reported by the harness: ${title}` : body,
+        attention_worker: input })) {
+        service.rearmWorkerHoldDelivery(dedupe);
+      }
     },
     noticeHold(input) {
       if (service.recordWorkerHold({ ...input, body: heldWorkerNoticeText(input) }) !== null) return true;

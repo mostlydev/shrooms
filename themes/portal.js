@@ -209,9 +209,36 @@
   function emptyState() {
     return {
       launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), keepers: new Map(), workers: new Map(),
-      sets: [], shared_goals: [], workers_problem: null, messages: new Map()
+      sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(),
+      keeper_arrivals: new Map(), keeper_dropped: new Set()
     };
   }
+
+  /**
+   * Whether two keeper entries are the same inbox. An alias can be given up
+   * and registered again, or taken over, and the new inbox must not inherit
+   * the old one's conversation. The portal may mark an inbox with an opaque
+   * value; without one, the alias still being present is all there is to go on.
+   */
+  function sameInbox(before, after) {
+    if (!before || !after) return false;
+    if (before.inbox && after.inbox) return before.inbox === after.inbox;
+    return true;
+  }
+
+  /**
+   * Forgets a keeper's conversation, and makes any read of it still under way
+   * come to nothing. The alias is noted so a connection that has the thread
+   * open can read it again for whoever holds the alias now.
+   */
+  function dropKeeperConversation(state, alias) {
+    state.keeper_messages.delete(alias);
+    state.keeper_arrivals.delete(alias);
+    state.keeper_dropped.add(alias);
+  }
+
+  /** The opaque mark of a keeper's inbox, or null when the portal gives none. */
+  function inboxOf(holder) { return holder && holder.inbox ? holder.inbox : null; }
 
   function applySnapshot(state, snapshot) {
     state.launch = snapshot.launch || null;
@@ -219,7 +246,11 @@
     state.operator = snapshot.operator || null;
     state.needs = snapshot.needs || [];
     state.rooms = new Map((snapshot.rooms || []).map(function (room) { return [room.id, room]; }));
-    state.keepers = new Map((snapshot.keepers || []).map(function (keeper) { return [keeper.alias, keeper]; }));
+    var keepers = new Map((snapshot.keepers || []).map(function (keeper) { return [keeper.alias, keeper]; }));
+    Array.from(state.keeper_messages.keys()).concat(Array.from(state.keeper_arrivals.keys())).forEach(function (alias) {
+      if (!sameInbox(state.keepers.get(alias), keepers.get(alias))) dropKeeperConversation(state, alias);
+    });
+    state.keepers = keepers;
     state.workers = new Map((snapshot.workers || []).map(function (worker) { return [worker.id, worker]; }));
     state.sets = snapshot.sets || [];
     state.shared_goals = snapshot.shared_goals || [];
@@ -259,7 +290,11 @@
         if (payload && payload.id) state.rooms.set(payload.id, payload);
         break;
       case "keeper":
-        if (payload && payload.alias) state.keepers.set(payload.alias, payload);
+        if (payload && payload.alias) {
+          // A keeper that is new under its alias, or a different inbox, starts with no conversation.
+          if (!sameInbox(state.keepers.get(payload.alias), payload)) dropKeeperConversation(state, payload.alias);
+          state.keepers.set(payload.alias, payload);
+        }
         break;
       case "worker":
         if (payload && payload.id) state.workers.set(payload.id, payload);
@@ -278,9 +313,21 @@
           state.messages.set(payload.room_id, mergeMessages(state.messages.get(payload.room_id), [payload.message]));
         }
         break;
+      case "keeper_message":
+        if (payload && payload.alias && payload.message) {
+          // A marked message belongs to the registered keeper with that same mark, and to
+          // nobody else; an unmarked one is taken only when the keeper is unmarked too.
+          if (inboxOf(payload.message) !== inboxOf(state.keepers.get(payload.alias))) break;
+          state.keeper_messages.set(payload.alias, mergeMessages(state.keeper_messages.get(payload.alias), [payload.message]));
+          if (state.keeper_arrivals.has(payload.alias)) state.keeper_arrivals.get(payload.alias).push(payload.message);
+        }
+        break;
       case "removed":
         if (payload && payload.kind === "room") state.rooms.delete(payload.id);
-        if (payload && payload.kind === "keeper") state.keepers.delete(payload.id);
+        if (payload && payload.kind === "keeper") {
+          state.keepers.delete(payload.id);
+          dropKeeperConversation(state, payload.id);
+        }
         if (payload && payload.kind === "worker") state.workers.delete(payload.id);
         if (payload && payload.kind === "set") state.sets = without(state.sets, "name", payload.id);
         if (payload && payload.kind === "shared_goal") state.shared_goals = without(state.shared_goals, "id", payload.id);
@@ -289,6 +336,139 @@
         break;
     }
     return "applied";
+  }
+
+  // ── Actions ───────────────────────────────────────────────────────────
+  // One page has one connection. It supplies the token and the list of
+  // actions the portal offers this theme; until then nothing can be sent.
+  var session = { token: null, offered: [], issued: new Map() };
+
+  /**
+   * How long after its first attempt a request may be sent again under the
+   * same id. The portal remembers a request for a minute after it finishes,
+   * so inside this window a repeat cannot be carried out twice.
+   */
+  var RETRY_WINDOW_MS = 45000;
+
+  /**
+   * The actions this theme may call now: those the portal's catalogue lists
+   * that the theme's manifest also declares. Each is { name, confirm }. It
+   * is empty until the connection has read the portal's description, and a
+   * theme keeps a control disabled for any action that is not in it.
+   */
+  function actions() {
+    return session.offered.slice();
+  }
+
+  function offeredAction(name) {
+    for (var index = 0; index < session.offered.length; index++) {
+      if (session.offered[index].name === name) return session.offered[index];
+    }
+    return null;
+  }
+
+  /** Works out the offered actions from the portal's description of itself. */
+  function readOffer(meta) {
+    var catalogue = meta && meta.catalogue && Array.isArray(meta.catalogue.actions) ? meta.catalogue.actions : [];
+    var theme = meta && meta.theme ? meta.theme : {};
+    var declared = {};
+    var lists = [theme.uses && theme.uses.actions, theme.optional && theme.optional.actions];
+    for (var list = 0; list < lists.length; list++) {
+      var names = Array.isArray(lists[list]) ? lists[list] : [];
+      for (var index = 0; index < names.length; index++) declared[names[index]] = true;
+    }
+    var offered = [];
+    for (var entry = 0; entry < catalogue.length; entry++) {
+      var item = catalogue[entry];
+      if (item && typeof item.name === "string" && declared[item.name] === true) {
+        offered.push({ name: item.name, confirm: item.confirm === true });
+      }
+    }
+    return offered;
+  }
+
+  /** A fresh id for one thing the operator meant to do. A retry of the same intent reuses it. */
+  function newRequestId() {
+    var bytes = new Uint8Array(16);
+    root.crypto.getRandomValues(bytes);
+    var out = "";
+    for (var index = 0; index < bytes.length; index++) out += (bytes[index] + 256).toString(16).slice(1);
+    return out;
+  }
+
+  /**
+   * Calls one action.
+   *
+   *   RoomsPortal.act("room.message", { room_id: id, body: text })
+   *   RoomsPortal.act("worker.restart", { worker_id: id }, { confirmed: true })
+   *
+   * Resolves to the portal's answer: { ok: true, result } or
+   * { ok: false, code, message }, with request_id added. It never throws for
+   * a refusal. An action marked confirm is refused here unless
+   * options.confirmed is true; the theme asks the operator first.
+   *
+   * When it is not known whether the request was carried out (the portal
+   * could not be reached, or its answer could not be read), the answer is
+   * { ok: false, code: "unreachable" | "uncertain", retry: true }. The theme
+   * may then pass that request_id back as options.requestId to try the same
+   * intent again. A repeat is sent only for an id this connection issued,
+   * with the same action and arguments, within RETRY_WINDOW_MS of the first
+   * attempt. Anything else is refused with code "retry_expired" and nothing
+   * is sent, because the portal may no longer remember the first attempt:
+   * the operator should look at the stream before sending it again.
+   *
+   * Nothing is echoed locally: a sent message shows when it arrives on the stream.
+   */
+  async function act(name, args, options) {
+    var retrying = Boolean(options && typeof options.requestId === "string" && options.requestId);
+    var requestId = retrying ? options.requestId : newRequestId();
+    var confirmed = Boolean(options && options.confirmed === true);
+    function refused(code, message, retry) {
+      var answer = { ok: false, code: code, message: message, request_id: requestId };
+      if (retry) answer.retry = true;
+      return answer;
+    }
+    var offered = offeredAction(name);
+    if (!session.token) return refused("no_token", "The portal is not connected in this tab.");
+    if (!offered) return refused("not_offered", "The portal does not offer this action to this theme.");
+    if (offered.confirm && !confirmed) return refused("confirmation_required", "Confirm this action before running it.");
+
+    var now = root.Date.now();
+    session.issued.forEach(function (entry, id) {
+      if (now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
+    });
+    var fingerprint = name + "\n" + JSON.stringify(args || {});
+    if (retrying) {
+      var issued = session.issued.get(requestId);
+      if (!issued || issued.fingerprint !== fingerprint) {
+        return refused("retry_expired", "This request can no longer be repeated safely. Check whether it went through before sending it again.");
+      }
+    } else {
+      session.issued.set(requestId, { fingerprint: fingerprint, first: now });
+    }
+
+    var body = { request_id: requestId, args: args || {} };
+    if (confirmed) body.confirmed = true;
+    var response;
+    try {
+      response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), {
+        method: "POST",
+        headers: { "X-Portal-Token": session.token, "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+    } catch (error) {
+      return refused("unreachable", "The portal did not answer. " + text(error && error.message), true);
+    }
+    var answer = null;
+    try { answer = await response.json(); } catch (error) { answer = null; }
+    if (!answer || typeof answer !== "object" || typeof answer.ok !== "boolean") {
+      // An answer that cannot be read proves nothing either way.
+      return refused("uncertain", "The portal's answer (HTTP " + response.status + ") could not be read, so it is not known whether this went through.", true);
+    }
+    // A definite answer ends the intent: its id is not repeated.
+    session.issued.delete(requestId);
+    answer.request_id = requestId;
+    return answer;
   }
 
   /**
@@ -309,6 +489,10 @@
     var stopped = false;
     var token = null;
     try { token = root.sessionStorage.getItem(TOKEN_KEY); } catch (error) { token = null; }
+    session.token = token;
+    session.offered = [];
+    // Ids issued by an earlier connection are never repeated by this one.
+    session.issued.clear();
 
     function status(phase, detail) { onStatus({ phase: phase, detail: detail || "" }); }
 
@@ -319,8 +503,24 @@
     }
 
     async function loadSnapshot() {
+      var launch = state.launch;
       applySnapshot(state, await get("/api/v1/snapshot"));
+      // Another launch of the portal remembers none of this one's requests.
+      if (launch && state.launch !== launch) session.issued.clear();
       onChange(state);
+    }
+
+    // Threads the theme opened. Kept apart from the messages held, so a
+    // conversation can be dropped and still be read again for the new holder.
+    var openKeepers = new Set();
+
+    /** Reads again each open thread whose conversation was just dropped, if a keeper holds the alias. */
+    function refetchDropped() {
+      var dropped = Array.from(state.keeper_dropped);
+      state.keeper_dropped.clear();
+      dropped.forEach(function (alias) {
+        if (openKeepers.has(alias) && state.keepers.has(alias)) loadKeeperMessages(alias).catch(function () {});
+      });
     }
 
     async function loadMessages(roomId, limit) {
@@ -330,7 +530,70 @@
       return state.messages.get(roomId);
     }
 
-    /** After a reset the stream may have skipped messages, so rooms already opened are read again. */
+    var keeperLoads = new Map();
+
+    /**
+     * Opens a keeper's private conversation with the operator and reads it,
+     * oldest first. Needs the keeper_messages section. The thread stays open
+     * until closeKeeperMessages: it follows the stream, and is read again
+     * after a reset or when another inbox takes the alias.
+     *
+     * What the portal returns replaces what was held, so a conversation that
+     * no longer exists goes away; only messages that arrived on the stream
+     * while the read was under way are kept beside it. A read that the
+     * keeper's removal or replacement overtook is discarded. So is a history
+     * for another inbox than the one the alias names here: the read ran ahead
+     * of the stream, and the thread is read again when the stream catches up.
+     */
+    function loadKeeperMessages(alias, limit) {
+      openKeepers.add(alias);
+      var running = keeperLoads.get(alias);
+      if (running && state.keeper_arrivals.get(alias) === running.arrivals) return running.promise;
+      var arrivals = [];
+      state.keeper_arrivals.set(alias, arrivals);
+      var entry = { arrivals: arrivals, promise: null };
+      entry.promise = get("/api/v1/keepers/" + encodeURIComponent(alias) + "/messages?limit=" + (limit || 50))
+        .then(function (data) {
+          if (state.keeper_arrivals.get(alias) !== arrivals || !openKeepers.has(alias)) return state.keeper_messages.get(alias) || [];
+          var current = inboxOf(state.keepers.get(alias));
+          var answered = inboxOf(data);
+          // A marked history is shown only under a registered keeper with that
+          // same mark. A history marked null says no keeper holds the alias.
+          // Only a portal that marks nothing at all is taken as it comes.
+          var unmarked = data.inbox === undefined && !current;
+          if (!unmarked && (!answered || answered !== current)) {
+            state.keeper_messages.delete(alias);
+            onChange(state);
+            return [];
+          }
+          var mine = function (message) { return message && inboxOf(message) === answered; };
+          var history = Array.isArray(data.messages) ? data.messages : [];
+          state.keeper_messages.set(alias, mergeMessages(history.filter(mine), arrivals.filter(mine)));
+          onChange(state);
+          return state.keeper_messages.get(alias);
+        })
+        .finally(function () {
+          if (state.keeper_arrivals.get(alias) === arrivals) state.keeper_arrivals.delete(alias);
+          if (keeperLoads.get(alias) === entry) keeperLoads.delete(alias);
+        });
+      keeperLoads.set(alias, entry);
+      return entry.promise;
+    }
+
+    /** Closes a keeper thread: it is no longer followed or read again, and its messages are let go. */
+    function closeKeeperMessages(alias) {
+      openKeepers.delete(alias);
+      state.keeper_messages.delete(alias);
+      state.keeper_arrivals.delete(alias);
+    }
+
+    /** What the portal offers this theme. An older portal offers no actions, and that is not an error. */
+    async function loadOffer() {
+      try { session.offered = readOffer(await get("/api/v1/meta")); } catch (error) { session.offered = []; }
+      onChange(state);
+    }
+
+    /** After a reset the stream may have skipped messages, so conversations already opened are read again. */
     async function reload() {
       await loadSnapshot();
       var opened = Array.from(state.messages.keys());
@@ -338,6 +601,14 @@
         if (state.rooms.has(opened[index])) await loadMessages(opened[index]);
         else state.messages.delete(opened[index]);
       }
+      // Every open thread is read again, whether or not anything was held for it.
+      state.keeper_dropped.clear();
+      var keepers = Array.from(openKeepers);
+      for (var keeper = 0; keeper < keepers.length; keeper++) {
+        if (!state.keepers.has(keepers[keeper])) { state.keeper_messages.delete(keepers[keeper]); continue; }
+        try { await loadKeeperMessages(keepers[keeper]); } catch (error) { state.keeper_messages.delete(keepers[keeper]); }
+      }
+      state.keeper_dropped.clear();
     }
 
     async function follow() {
@@ -364,7 +635,10 @@
               if (lines.length === 0) continue;
               var outcome = applyEvent(state, JSON.parse(lines.join("\n")));
               if (outcome === "reset") await reload();
-              else if (outcome === "applied") onChange(state);
+              else if (outcome === "applied") {
+                onChange(state);
+                refetchDropped();
+              }
             }
           }
         } catch (error) {
@@ -378,6 +652,9 @@
       state: state,
       loadMessages: loadMessages,
       messages: function (roomId) { return state.messages.get(roomId) || []; },
+      loadKeeperMessages: loadKeeperMessages,
+      closeKeeperMessages: closeKeeperMessages,
+      keeperMessages: function (alias) { return state.keeper_messages.get(alias) || []; },
       stop: function () { stopped = true; }
     };
 
@@ -386,12 +663,15 @@
       return portal;
     }
     status("connecting");
-    loadSnapshot().then(follow).catch(function (error) { status("failed", error && error.message); });
+    loadSnapshot().then(loadOffer).then(follow).catch(function (error) { status("failed", error && error.message); });
     return portal;
   }
 
   root.RoomsPortal = {
     connect: connect,
+    actions: actions,
+    act: act,
+    newRequestId: newRequestId,
     memberLabel: memberLabel,
     memberLabelAcrossRooms: memberLabelAcrossRooms,
     memberDetail: memberDetail,
@@ -401,6 +681,7 @@
     mergeMessages: mergeMessages,
     applySnapshot: applySnapshot,
     applyEvent: applyEvent,
-    emptyState: emptyState
+    emptyState: emptyState,
+    readOffer: readOffer
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -232,8 +232,11 @@ else if (args === "uninstall -g talking-stick") {
     expect(plan).toContain(fs.realpathSync(install));
     expect(plan).toContain(fs.realpathSync(bin));
     const themes = run(["portal", "--themes"], root);
-    expect(themes.themes.map((theme: { name: string }) => theme.name)).toContain("basic");
+    expect(themes.themes.map((theme: { name: string }) => theme.name)).toEqual(expect.arrayContaining(["basic", "orrery"]));
     const printed = execFileSync(tt, ["portal", "--theme", "basic", "--print", "--text"], { env: env(), encoding: "utf8" });
     expect(printed).toContain("Theme: basic (Basic)");
+    // With no theme chosen or remembered, the portal picks orrery.
+    const defaulted = execFileSync(tt, ["portal", "--print", "--text"], { env: env(), encoding: "utf8" });
+    expect(defaulted).toContain("Theme: orrery (Orrery)");
   });
 });

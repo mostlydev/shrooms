@@ -15,6 +15,8 @@ import { resolveBindSocketPath } from "./socket-path.js";
 // The server daemon: one per data directory, in the foreground. launchd
 // keeps it running when installed; tt server run starts it by hand.
 
+import { DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, noticeThreshold } from "./worker-attention.js";
+
 export const TICK_INTERVAL_MS = 30_000;
 
 export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
@@ -143,7 +145,10 @@ export async function runServer(options: RunServerOptions): Promise<void> {
       clearTimeout(timer);
       timer = setTimeout(() => { void runTick(); }, 0);
     };
+    const env = options.env ?? process.env;
     const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, requestTick,
+      toolNoticeMs: noticeThreshold(env.TT_SERVER_LONG_TOOL_MS, DEFAULT_TOOL_NOTICE_MS),
+      queueNoticeMs: noticeThreshold(env.TT_SERVER_QUEUED_INPUT_MS, DEFAULT_QUEUE_NOTICE_MS),
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
       priorSocketPaths, dataDir: options.dataDir, bootstrap: true, bootDigest: true,
       stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });
@@ -189,6 +194,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
           if (announced) log(`announced ${announced} held worker${announced === 1 ? "" : "s"} to their rooms`);
         } catch (error) {
           log(`held-worker notice failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        try {
+          await server.noticeWorkerAttention();
+        } catch {
+          log("worker attention notice could not be checked");
         }
       }
       if (intakeHealthy && !stopping) {
