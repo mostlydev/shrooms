@@ -75,7 +75,9 @@ import {
   type NativeWakeTransportName
 } from "./native-wake.js";
 import {
+  createDefaultKeeperProofRootCapturer,
   createDefaultKeeperSessionProofVerifier,
+  type KeeperProofRootCapturer,
   type KeeperSessionProofVerifier
 } from "./keeper-session-proof.js";
 import {
@@ -300,6 +302,7 @@ interface KeeperInboxRow {
   transport: VisitorReturnTransportName;
   address: string;
   secret: string | null;
+  proof_root?: string | null;
 }
 
 interface KeeperDeliveryRow {
@@ -535,6 +538,7 @@ export interface TalkingStickServiceOptions extends OpenDatabaseOptions {
   wakeTransport?: WakeTransport;
   nativeWakeTransport?: NativeWakeTransport;
   keeperSessionProof?: KeeperSessionProofVerifier;
+  keeperProofRootCapturer?: KeeperProofRootCapturer;
 }
 
 interface NativeAwareDelivery {
@@ -620,6 +624,7 @@ export class TalkingStickService {
   private readonly wakeTransport: WakeTransport | null;
   private readonly nativeWakeTransport: NativeWakeTransport | null;
   private readonly keeperSessionProof: KeeperSessionProofVerifier;
+  private readonly keeperProofRootCapturer: KeeperProofRootCapturer;
 
   constructor(options: TalkingStickServiceOptions = {}) {
     this.db = options.db ?? openDatabase(options);
@@ -640,6 +645,11 @@ export class TalkingStickService {
     this.keeperSessionProof =
       options.keeperSessionProof ??
       createDefaultKeeperSessionProofVerifier({
+        canRefresh: () => !this.db.inTransaction
+      });
+    this.keeperProofRootCapturer =
+      options.keeperProofRootCapturer ??
+      createDefaultKeeperProofRootCapturer({
         canRefresh: () => !this.db.inTransaction
       });
   }
@@ -5291,7 +5301,8 @@ export class TalkingStickService {
       host_id: candidate.host_id,
       pid: candidate.pid,
       process_started_at: candidate.process_started_at,
-      address: candidate.address
+      address: candidate.address,
+      expected_proof_root: existing.proof_root ?? null
     });
   }
 
@@ -5332,15 +5343,27 @@ export class TalkingStickService {
     return { ...this.publicKeeper(updated), reattached: true };
   }
 
+  private captureKeeperProofRoot(inbox: KeeperInboxRow): string | null {
+    return this.keeperProofRootCapturer({
+      transport: inbox.transport,
+      harness_session_id: inbox.harness_session_id,
+      host_id: inbox.host_id,
+      pid: inbox.pid,
+      process_started_at: inbox.process_started_at,
+      address: inbox.address
+    });
+  }
+
   private insertKeeperInbox(inbox: KeeperInboxRow): void {
     if (this.db.prepare("SELECT 1 FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?")
       .get(inbox.host_id, inbox.harness_session_id)) {
       throw new ProtocolError("keeper_registered", "This session already has an inbox.");
     }
+    const proofRoot = this.captureKeeperProofRoot(inbox);
     this.db.prepare(`INSERT INTO keeper_inboxes
-      (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id,
-        inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret);
+      (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret, proof_root)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id,
+        inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret, proofRoot);
   }
 
   unregisterKeeper(input: { alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null }): boolean {
@@ -5564,10 +5587,11 @@ export class TalkingStickService {
         if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("keeper_registered", "The requesting session already has another inbox.");
         this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_changed'
           WHERE inbox_id = ? AND status IN ('pending', 'dispatching')`).run(inbox.inbox_id);
+        const proofRoot = this.captureKeeperProofRoot(caller);
         this.db.prepare(`UPDATE keeper_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
-          process_started_at = ?, transport = ?, address = ?, secret = ? WHERE inbox_id = ?`)
+          process_started_at = ?, transport = ?, address = ?, secret = ?, proof_root = ? WHERE inbox_id = ?`)
           .run(caller.agent_id, caller.harness_session_id, caller.host_id, caller.pid, caller.process_started_at,
-            caller.transport, caller.address, caller.secret, inbox.inbox_id);
+            caller.transport, caller.address, caller.secret, proofRoot, inbox.inbox_id);
         const now = this.now();
         for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "keeper_changed", now, null,
           `Keeper ${caller.alias} moved to ${caller.agent_id}`);
@@ -5949,12 +5973,34 @@ export class TalkingStickService {
     return this.findDeepestRoom([...new Set([path.resolve(cwd), ...candidates])]);
   }
 
+  private isReattachedSameInbox(current: KeeperInboxRow | undefined, claimedInbox: KeeperInboxRow): boolean {
+    return Boolean(
+      current &&
+      current.inbox_id === claimedInbox.inbox_id &&
+      current.agent_id === claimedInbox.agent_id &&
+      current.harness_session_id === claimedInbox.harness_session_id &&
+      current.host_id === claimedInbox.host_id &&
+      current.transport === claimedInbox.transport &&
+      !this.sameKeeperIncarnation(current, claimedInbox)
+    );
+  }
+
   private async dispatchKeeperEvent(row: KeeperDeliveryRow): Promise<void> {
     const finish = (result: NativeWakeResult) => {
       const status = result.outcome === "steered" ? "woken" : result.outcome;
       this.db.prepare(`UPDATE keeper_deliveries SET status = ?, error = ?, error_detail = ?, attempted_at = ?
         WHERE event_seq = ? AND status = 'dispatching'`).run(status, result.error ?? null, safeWakeDetail(result.detail) ?? null,
           this.now().toISOString(), row.event_seq);
+    };
+    const rearmIfReattached = (claimedInbox: KeeperInboxRow): boolean => {
+      const current = this.designatedKeeper(row.room_id);
+      if (!this.isReattachedSameInbox(current, claimedInbox)) return false;
+      const rearmed = this.db.prepare(`UPDATE keeper_deliveries
+        SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
+        WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+        .run(this.now().toISOString(), row.event_seq);
+      if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
+      return rearmed.changes > 0;
     };
     const claimed = this.writeTransaction(() => {
       const updated = this.db.prepare("UPDATE keeper_deliveries SET status = 'dispatching' WHERE event_seq = ? AND status = 'pending'")
@@ -5982,21 +6028,44 @@ export class TalkingStickService {
     });
     if (!claimed) return;
     const { transport, address, secret } = claimed.inbox;
+    let settledInCanSend = false;
     const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, () =>
       Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
         WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND EXISTS (
           SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
         .run(row.event_seq, row.room_id, row.inbox_id).changes), () => {
       try {
-        const current = this.designatedKeeper(row.room_id);
-        if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
-        finish({ outcome: "failed", error: "keeper_changed" });
+        return this.writeTransaction(() => {
+          const current = this.designatedKeeper(row.room_id);
+          if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
+          // Checked before any byte is written: if the same inbox reattached in place,
+          // re-arm for the new incarnation instead of stranding or fencing it.
+          if (rearmIfReattached(claimed.inbox)) {
+            settledInCanSend = true;
+            return false;
+          }
+          finish({ outcome: "failed", error: "keeper_changed" });
+          settledInCanSend = true;
+          return false;
+        });
       } catch {
         // An asynchronous transport callback must fail closed if the DB is unavailable.
       }
       return false;
     });
-    finish(result);
+    if (settledInCanSend) return;
+    this.writeTransaction(() => {
+      const detail = safeWakeDetail(result.detail) ?? null;
+      const definitelyUnsent =
+        result.outcome === "failed" &&
+        (result.error === "keeper_process_unverified" ||
+          result.error === "native_wake_unavailable" ||
+          Boolean(detail?.startsWith("connect:")));
+      // If a pre-write failure settles after reattach's one-time rearm pass, re-arm it
+      // for the new incarnation; unknown and post-write outcomes stay fenced.
+      if (definitelyUnsent && rearmIfReattached(claimed.inbox)) return;
+      finish(result);
+    });
   }
 
   private async deliverOutsideWake(

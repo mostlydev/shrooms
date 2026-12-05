@@ -10,7 +10,10 @@ import {
   type VisitorReturnAddressInput
 } from "../src/index.js";
 import { deriveCommandLabel } from "../src/identity.js";
-import { createDefaultKeeperSessionProofVerifier } from "../src/keeper-session-proof.js";
+import {
+  createDefaultKeeperProofRootCapturer,
+  createDefaultKeeperSessionProofVerifier
+} from "../src/keeper-session-proof.js";
 import type { ProcessInspection, ProcessInspector } from "../src/process-utils.js";
 import { parseCommand } from "../src/cli/parser.js";
 import { handleKeeperCommand } from "../src/cli/room-admin.js";
@@ -187,7 +190,8 @@ describe("Gate (c) service-side native session ownership proof", () => {
     });
 
     const verifier = createDefaultKeeperSessionProofVerifier({
-      env: { CLAUDE_CONFIG_DIR: claudeDir },
+      claudeConfigDir: claudeDir,
+      env: {},
       inspector: fakeInspector(new Map([
         [pid, {
           pid,
@@ -229,7 +233,8 @@ describe("Gate (c) service-side native session ownership proof", () => {
 
     const makeVerifier = (overrides: Parameters<typeof createDefaultKeeperSessionProofVerifier>[0] = {}) =>
       createDefaultKeeperSessionProofVerifier({
-        env: { CLAUDE_CONFIG_DIR: claudeDir },
+        claudeConfigDir: claudeDir,
+        env: {},
         inspector: fakeInspector(claudeInspect),
         ...overrides
       });
@@ -305,6 +310,107 @@ describe("Gate (c) service-side native session ownership proof", () => {
     fs.symlinkSync(targetFile, filePath);
     expect(makeVerifier()(baseInput)).toBe(false);
   });
+
+  test("anchors proof lookup to registered proof_root or OS passwd home and rejects caller CLAUDE_CONFIG_DIR and HOME spoofing", () => {
+    const dir = makeTempDir("tt-proof-anchor-");
+    const passwdHome = path.join(dir, "real-home");
+    const realDefaultClaude = path.join(passwdHome, ".claude");
+    const customProfile = path.join(dir, "custom-profile");
+    const spoofDir = path.join(dir, "spoof-claude");
+    const spoofHome = path.join(dir, "spoof-home");
+    const spoofHomeClaude = path.join(spoofHome, ".claude");
+    fs.mkdirSync(realDefaultClaude, { recursive: true });
+    fs.mkdirSync(customProfile, { recursive: true });
+    fs.mkdirSync(spoofDir, { recursive: true });
+    fs.mkdirSync(spoofHomeClaude, { recursive: true });
+
+    const pid1 = 4501;
+    const pid2 = 4502;
+    const start1 = "2026-12-05T05:50:00.000Z";
+    const start2 = "2026-12-05T05:55:00.000Z";
+    const sock1 = path.join(dir, "4501.sock");
+    const sock2 = path.join(dir, "4502.sock");
+    const sessionId = "anchored-session-1";
+    const inspections = new Map<number, ProcessInspection>([
+      [pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" }],
+      [pid2, { pid: pid2, ppid: 1, startTime: start2, command: "claude" }]
+    ]);
+    const inspector = fakeInspector(inspections);
+
+    // Put valid forged session file in BOTH spoofDir and spoofHome/.claude.
+    writeClaudeSessionFile(spoofDir, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) });
+    writeClaudeSessionFile(spoofHomeClaude, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) });
+
+    const reattachInput = {
+      transport: "claude_inbox" as const,
+      harness_session_id: `harness:${sessionId}`,
+      host_id: HOST,
+      pid: pid2,
+      process_started_at: start2,
+      address: sock2
+    };
+
+    // Legacy row (expected_proof_root: null): caller-supplied CLAUDE_CONFIG_DIR fails closed!
+    expect(createDefaultKeeperSessionProofVerifier({
+      env: { CLAUDE_CONFIG_DIR: spoofDir, HOME: passwdHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({ ...reattachInput, expected_proof_root: null })).toBe(false);
+
+    // Legacy row (expected_proof_root: null): caller-supplied spoofed HOME fails closed!
+    expect(createDefaultKeeperSessionProofVerifier({
+      env: { HOME: spoofHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({ ...reattachInput, expected_proof_root: null })).toBe(false);
+
+    // Legacy row (expected_proof_root: null): OS passwd home/.claude with matching HOME passes once real file exists!
+    writeClaudeSessionFile(realDefaultClaude, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) });
+    expect(createDefaultKeeperSessionProofVerifier({
+      env: { HOME: passwdHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({ ...reattachInput, expected_proof_root: null })).toBe(true);
+
+    // Registered custom profile: captureProofRoot records customProfile, then reattach rejects spoofDir
+    // and succeeds only when anchored proof matches customProfile.
+    writeClaudeSessionFile(customProfile, pid1, { pid: pid1, sessionId, messagingSocketPath: sock1, startedAt: Date.parse(start1) });
+    const capturedRoot = createDefaultKeeperProofRootCapturer({
+      env: { CLAUDE_CONFIG_DIR: customProfile, HOME: passwdHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({
+      transport: "claude_inbox",
+      harness_session_id: `harness:${sessionId}`,
+      host_id: HOST,
+      pid: pid1,
+      process_started_at: start1,
+      address: sock1
+    });
+    expect(capturedRoot).toBe(customProfile);
+
+    // Caller tries to reattach pointing CLAUDE_CONFIG_DIR at spoofDir -> rejected!
+    expect(createDefaultKeeperSessionProofVerifier({
+      env: { CLAUDE_CONFIG_DIR: spoofDir, HOME: passwdHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({ ...reattachInput, expected_proof_root: capturedRoot })).toBe(false);
+
+    // Caller unsets CLAUDE_CONFIG_DIR: verifier still looks ONLY in capturedRoot (not realDefaultClaude) -> rejected until file is in customProfile!
+    expect(createDefaultKeeperSessionProofVerifier({
+      env: { HOME: passwdHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({ ...reattachInput, expected_proof_root: capturedRoot })).toBe(false);
+
+    // Once resumed Claude writes pid2.json into the anchored customProfile -> passes!
+    writeClaudeSessionFile(customProfile, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) });
+    expect(createDefaultKeeperSessionProofVerifier({
+      env: { CLAUDE_CONFIG_DIR: customProfile, HOME: passwdHome },
+      passwdHomeDir: passwdHome,
+      inspector
+    })({ ...reattachInput, expected_proof_root: capturedRoot })).toBe(true);
+  });
 });
 
 describe("Keeper in-place reattach on restart", () => {
@@ -340,7 +446,13 @@ describe("Keeper in-place reattach on restart", () => {
         return live && live.startTime === started ? "alive" : "gone";
       },
       keeperSessionProof: createDefaultKeeperSessionProofVerifier({
-        env: { CLAUDE_CONFIG_DIR: claudeDir },
+        claudeConfigDir: claudeDir,
+        env: {},
+        inspector: fakeInspector(livePids)
+      }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({
+        claudeConfigDir: claudeDir,
+        env: {},
         inspector: fakeInspector(livePids)
       }),
       nativeWakeTransport: {
@@ -356,7 +468,13 @@ describe("Keeper in-place reattach on restart", () => {
     const roomId = service.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
     service.saveRoomSet({ name: "ops", members: [{ canonical_path: workspace, room_id: roomId }] });
 
-    // Register initial Claude keeper and designate both room and saved set.
+    // Register initial Claude keeper (with session file so proof_root is anchored) and designate both room and saved set.
+    writeClaudeSessionFile(claudeDir, pid1, {
+      pid: pid1,
+      sessionId,
+      messagingSocketPath: sock1,
+      startedAt: Date.parse(start1) + 500
+    });
     const initial = service.registerKeeper({
       alias: "flux-keeper",
       agent_id: agentId,
@@ -464,11 +582,11 @@ describe("Keeper in-place reattach on restart", () => {
       reattached: true
     });
 
-    // Preserves inbox_id, room designation, and saved-set approval.
-    const inboxRow = service.db.prepare<[string], { inbox_id: string; pid: number; address: string; secret: string }>(
-      "SELECT inbox_id, pid, address, secret FROM keeper_inboxes WHERE alias = ?"
+    // Preserves inbox_id, proof_root, room designation, and saved-set approval.
+    const inboxRow = service.db.prepare<[string], { inbox_id: string; pid: number; address: string; secret: string; proof_root: string | null }>(
+      "SELECT inbox_id, pid, address, secret, proof_root FROM keeper_inboxes WHERE alias = ?"
     ).get("flux-keeper")!;
-    expect(inboxRow).toEqual({ inbox_id: inboxIdBefore, pid: pid2, address: sock2, secret: "tok-2" });
+    expect(inboxRow).toEqual({ inbox_id: inboxIdBefore, pid: pid2, address: sock2, secret: "tok-2", proof_root: claudeDir });
     expect(service.getRoomKeeper(roomId)).toMatchObject({ alias: "flux-keeper", reachable: true });
     expect(service.getSetKeeper("ops")).toMatchObject({ status: "approved", keeper: { alias: "flux-keeper", reachable: true } });
 
@@ -538,7 +656,13 @@ describe("Keeper in-place reattach on restart", () => {
         return live && live.startTime === started ? "alive" : "gone";
       },
       keeperSessionProof: createDefaultKeeperSessionProofVerifier({
-        env: { CLAUDE_CONFIG_DIR: claudeDir },
+        claudeConfigDir: claudeDir,
+        env: {},
+        inspector: fakeInspector(livePids)
+      }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({
+        claudeConfigDir: claudeDir,
+        env: {},
         inspector: fakeInspector(livePids)
       }),
       nativeWakeTransport: {
@@ -779,7 +903,7 @@ describe("Keeper in-place reattach on restart", () => {
     };
 
     const runtime = { commands } as unknown as Runtime;
-    await handleKeeperCommand(runtime, parseCommand(["keeper", "register", "cli-keeper"]), async () => {
+    await handleKeeperCommand(runtime, parseCommand(["keeper", "register", "cli-keeper", "--text"]), async () => {
       promptCalled = true;
       return "approved";
     });
@@ -819,6 +943,183 @@ describe("Keeper in-place reattach on restart", () => {
 
     expect(seenAllowReattach).toBe(false);
     expect(promptCalled).toBe(false);
+  });
+
+  test("late-settling pre-connect failure and can_send refusal after reattach are re-armed and delivered once; post-write/ambiguous/woken stay fenced", async () => {
+    const dir = makeTempDir("tt-reattach-late-settle-");
+    const dataDir = path.join(dir, "data");
+    const workspace = path.join(dir, "repo");
+    const claudeDir = path.join(dir, "claude-config");
+    fs.mkdirSync(workspace, { recursive: true });
+
+    const pid1 = 8101;
+    const pid2 = 8102;
+    const start1 = "2026-12-05T09:00:00.000Z";
+    const start2 = "2026-12-05T09:05:00.000Z";
+    const sock1 = path.join(dir, "8101.sock");
+    const sock2 = path.join(dir, "8102.sock");
+    const sessionId = "late-settle-sess";
+    const agentId = "claude:late01";
+
+    const livePids = new Map<number, ProcessInspection>([
+      [pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" }]
+    ]);
+    writeClaudeSessionFile(claudeDir, pid1, {
+      pid: pid1,
+      sessionId,
+      messagingSocketPath: sock1,
+      startedAt: Date.parse(start1)
+    });
+
+    type Deferred = { request: NativeWakeRequest; resolve: (result: NativeWakeResult) => void };
+    const inFlight: Deferred[] = [];
+    const deliveredToNew: NativeWakeRequest[] = [];
+
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        const live = pid ? livePids.get(pid) : undefined;
+        return live && live.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier({
+        claudeConfigDir: claudeDir,
+        env: {},
+        inspector: fakeInspector(livePids)
+      }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({
+        claudeConfigDir: claudeDir,
+        env: {},
+        inspector: fakeInspector(livePids)
+      }),
+      nativeWakeTransport: {
+        deliver: (request) => {
+          if (request.address === sock2) {
+            if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
+            deliveredToNew.push(request);
+            return { outcome: "queued" };
+          }
+          return new Promise<NativeWakeResult>((resolve) => {
+            inFlight.push({ request, resolve });
+          });
+        }
+      }
+    });
+    cleanup.push(() => service.close());
+
+    const roomId = service.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
+    service.registerKeeper({
+      alias: "late-keeper",
+      agent_id: agentId,
+      endpoint: {
+        transport: "claude_inbox",
+        address: sock1,
+        secret: "tok-1",
+        harness_session_id: `harness:${sessionId}`,
+        host_id: HOST,
+        pid: pid1,
+        process_started_at: start1
+      }
+    });
+    service.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "late-keeper" });
+
+    // Queue 4 concurrent in-flight dispatches on the old incarnation:
+    //   1. late connect:ENOENT (definitely unsent -> must be re-armed & delivered once)
+    //   2. late can_send() check after reattach (definitely unsent -> must be re-armed & delivered once)
+    //   3. late ambiguous write:EPIPE (post-write -> must stay fenced, never replayed)
+    //   4. late woken / steered (sent -> must stay fenced, never replayed)
+    const b1 = service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Late connect failure" });
+    const b2 = service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "Late can_send refusal" });
+    service.withdrawBlocker({ room_id: roomId, agent_id: MEMBER, blocker_id: b1.blocker_id, reason: "Late ambiguous write" });
+    service.withdrawBlocker({ room_id: roomId, agent_id: MEMBER, blocker_id: b2.blocker_id, reason: "Late woken outcome" });
+
+    const firstFlush = service.flushWakes();
+    expect(inFlight).toHaveLength(4);
+
+    // While all 4 rows are sitting in 'dispatching' in process 1, old keeper dies and resumes
+    // in process 2 (a separate CLI process opening the same SQLite database).
+    livePids.delete(pid1);
+    livePids.set(pid2, { pid: pid2, ppid: 1, startTime: start2, command: "claude" });
+    writeClaudeSessionFile(claudeDir, pid2, {
+      pid: pid2,
+      sessionId,
+      messagingSocketPath: sock2,
+      startedAt: Date.parse(start2)
+    });
+
+    const cliService = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        const live = pid ? livePids.get(pid) : undefined;
+        return live && live.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier({
+        claudeConfigDir: claudeDir,
+        env: {},
+        inspector: fakeInspector(livePids)
+      }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({
+        claudeConfigDir: claudeDir,
+        env: {},
+        inspector: fakeInspector(livePids)
+      }),
+      nativeWakeTransport: {
+        deliver: (request) => {
+          if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
+          deliveredToNew.push(request);
+          return { outcome: "queued" };
+        }
+      }
+    });
+    cleanup.push(() => cliService.close());
+
+    const reattached = cliService.registerKeeper({
+      alias: "late-keeper",
+      agent_id: agentId,
+      endpoint: {
+        transport: "claude_inbox",
+        address: sock2,
+        secret: "tok-2",
+        harness_session_id: `harness:${sessionId}`,
+        host_id: HOST,
+        pid: pid2,
+        process_started_at: start2
+      }
+    });
+    expect(reattached.reattached).toBe(true);
+
+    // One-time rearm pass + flush in process 2 leaves all 4 in-flight 'dispatching' rows alone.
+    await cliService.flushWakes(undefined, agentId);
+    expect(deliveredToNew).toHaveLength(0);
+
+    // Now the 4 old-incarnation dispatches in process 1 settle AFTER reattach!
+    const findFlight = (needle: string) => inFlight.find((d) => d.request.text.includes(needle))!;
+    findFlight("Late connect failure").resolve({ outcome: "failed", error: "claude_inbox_unreachable", detail: "connect:ENOENT" });
+    const canSendFlight = findFlight("Late can_send refusal");
+    expect(canSendFlight.request.can_send?.()).toBe(false);
+    canSendFlight.resolve({ outcome: "failed", error: "native_wake_unavailable", local: true });
+    findFlight("Late ambiguous write").resolve({ outcome: "ambiguous", error: "claude_inbox_write_failed", detail: "write:EPIPE" });
+    findFlight("Late woken outcome").resolve({ outcome: "steered" });
+    await firstFlush;
+
+    // Next normal flush delivers ONLY the two definitely-unsent rows to sock2/tok-2, once each.
+    await cliService.flushWakes();
+    expect(deliveredToNew).toHaveLength(2);
+    for (const req of deliveredToNew) expect(req).toMatchObject({ address: sock2, secret: "tok-2" });
+    const deliveredText = deliveredToNew.map((r) => r.text).join("\n");
+    expect(deliveredText).toContain("Late connect failure");
+    expect(deliveredText).toContain("Late can_send refusal");
+    expect(deliveredText).not.toContain("Late ambiguous write");
+    expect(deliveredText).not.toContain("Late woken outcome");
+
+    // Repeated flush does not replay anything.
+    await cliService.flushWakes();
+    expect(deliveredToNew).toHaveLength(2);
   });
 });
 
@@ -932,7 +1233,7 @@ describe("Unreachable keeper visibility in CLI and chat UI", () => {
     const readOut = captureStdout();
 
     const runtime = { commands: new TalkingStickCommands(service) } as unknown as Runtime;
-    await handleKeeperCommand(runtime, parseCommand(["keeper", "show", "--in", roomId]));
+    await handleKeeperCommand(runtime, parseCommand(["keeper", "show", "--in", roomId, "--text"]));
     expect(readOut()).toContain("process unverified");
     expect(readOut()).toContain("reattach: resume the session and run rooms keeper register c-keeper");
   });
