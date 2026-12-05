@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Real, disposable server for the G13 portal rehearsal. No seeded server rows.
+set -euo pipefail
+: "${TRY_WORK:?Run with scripts/try-pr.}"
+: "${TRY_ROOM:?Run with scripts/try-pr.}"
+: "${TRY_CLONE:?Run with scripts/try-pr.}"
+
+scratch=$(cd "$TRY_WORK" && pwd -P)
+case "$scratch" in /tmp/shrooms-try-*|/private/tmp/shrooms-try-*) ;; *)
+  echo "Expected a fresh scripts/try-pr scratch directory." >&2; exit 1 ;;
+esac
+if [ "$TRY_ROOM" != "$TRY_WORK/room" ] || [ "$(pwd -P)" != "$scratch/room" ] ||
+   [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
+   [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ]; then
+  echo "Expected the isolated home, rooms and server paths from scripts/try-pr." >&2
+  exit 1
+fi
+for directory in data server room; do
+  [ ! -L "$scratch/$directory" ] && [ "$(cd "$scratch/$directory" && pwd -P)" = "$scratch/$directory" ] ||
+    { echo "Unsafe scratch path." >&2; exit 1; }
+done
+theme=${PORTAL_E2E_THEME:-orrery}
+case "$theme" in orrery|lens) ;; *) echo "Choose orrery or lens." >&2; exit 1 ;; esac
+mkdir -m 700 "$scratch/home" "$scratch/peer"
+git -C "$scratch/peer" init --quiet
+export TRY_WORK="$scratch" TRY_ROOM="$scratch/room" HOME="$scratch/home"
+export TALKING_STICK_DATA_DIR="$scratch/data" TT_SERVER_STATE_DIR="$scratch/server"
+export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_DISABLE_KEEPER_PROMPTS=1 TT_NO_AUTO_UPDATE=1
+export TT_SERVER_LONG_TOOL_MS=2000 TT_SERVER_QUEUED_INPUT_MS=2000
+export TT_SERVER_SOCKET_DIR="$scratch/sockets"
+unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME BASH_ENV
+rooms_cli="$scratch/bin/rooms"
+node_bin=$(command -v node)
+fake="$scratch/bin/agy"
+case "$node_bin" in /*) ;; *) echo "Could not resolve absolute Node path." >&2; exit 1;; esac
+{
+  printf '#!/bin/sh\nset -eu\nexport PORTAL_E2E_ROOT="%s" PORTAL_E2E_CLI="%s/dist/cli.js"\n' "$scratch" "$TRY_CLONE"
+  cat <<'FAKE'
+case "$(pwd -P)" in
+  "$PORTAL_E2E_ROOT/room") PORTAL_E2E_WORKER=alpha ;;
+  "$PORTAL_E2E_ROOT/peer") PORTAL_E2E_WORKER=beta ;;
+  *) echo "Fake ACP must run from a scratch room." >&2; exit 1 ;;
+esac
+export TT_SERVER_STATE_DIR="$PORTAL_E2E_ROOT/server"
+export PORTAL_E2E_WORKER FIXTURE_TRACE="$PORTAL_E2E_ROOT/$PORTAL_E2E_WORKER-acp.log"
+export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1
+FAKE
+  printf 'exec "%s" "%s/tests/fixtures/antigravity-acp.cjs" "$@"\n' "$node_bin" "$TRY_CLONE"
+} > "$fake"
+chmod +x "$fake"
+# Even if the worker's explicit executable were dropped, its only agy on
+# PATH must be the fixture. Never inherit paths to installed harnesses.
+export PATH="$scratch/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+[ "$(command -v agy)" = "$fake" ] || { echo "Fake ACP executable not selected." >&2; exit 1; }
+
+server_pid=""
+keeper_pid=""
+portal_pid=""
+cleanup() {
+  local child
+  for child in "$portal_pid" "$keeper_pid" "$server_pid"; do
+    if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null || true; fi
+  done
+  for child in "$portal_pid" "$keeper_pid" "$server_pid"; do
+    if [ -n "$child" ]; then wait "$child" 2>/dev/null || true; fi
+  done
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+"$rooms_cli" room create "$scratch/room" --name alpha --json >/dev/null
+"$rooms_cli" room create "$scratch/peer" --name beta --json >/dev/null
+for checkout in "$scratch/room" "$scratch/peer"; do
+  git -C "$checkout" add -- .talking-stick
+  git -C "$checkout" -c user.name="Portal fixture" -c user.email=fixture@example.invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --quiet -m "Declare scratch room"
+done
+for worker in alpha beta; do
+  cwd="$scratch/room"
+  if [ "$worker" = beta ]; then cwd="$scratch/peer"; fi
+  "$rooms_cli" server add "fixture-$worker" --harness agy --cwd "$cwd" --restricted \
+    --env "AGY_EXECUTABLE=literal:$fake" --json >/dev/null
+done
+"$rooms_cli" server run >"$scratch/daemon-stdout.log" 2>&1 &
+server_pid=$!
+"$node_bin" "$TRY_CLONE/scripts/try/portal-e2e-keeper.mjs" >"$scratch/keeper.log" 2>&1 &
+keeper_pid=$!
+
+ready=0
+for ((attempt=0; attempt<100; attempt++)); do
+  if ! kill -0 "$server_pid" "$keeper_pid" 2>/dev/null; then
+    echo "Scratch daemon or keeper exited. See $scratch/{daemon-stdout,keeper}.log." >&2; exit 1
+  fi
+  if [ -s "$scratch/alpha-acp.log" ] && [ -s "$scratch/beta-acp.log" ] && [ -f "$scratch/keeper.ready" ] && "$rooms_cli" snapshot --json | "$node_bin" -e '
+    let view = ""; process.stdin.on("data", data => view += data);
+    process.stdin.on("end", () => {
+      const rooms = JSON.parse(view).rooms;
+      process.exit(["fixture-alpha", "fixture-beta"].every(id => rooms.some(room =>
+        room.agents.some(agent => agent.worker_id === id && agent.state === "idle"))) ? 0 : 1);
+    });'; then ready=1; break; fi
+  sleep 0.25
+done
+if [ "$ready" != 1 ]; then
+  echo "Both fake ACP workers did not join and become idle. See scratch logs at $scratch." >&2; exit 1
+fi
+
+control="$scratch/portal-control"
+cat >"$control" <<'SH'
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
+case "$root" in /tmp/shrooms-try-*|/private/tmp/shrooms-try-*) ;; *) exit 1 ;; esac
+rooms() {
+  env -i PATH="$root/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$root/home" \
+    TALKING_STICK_DATA_DIR="$root/data" TT_SERVER_STATE_DIR="$root/server" \
+    TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_DISABLE_KEEPER_PROMPTS=1 TT_NO_AUTO_UPDATE=1 \
+    "$root/bin/rooms" "$@"
+}
+case "${1:-}" in
+  down) cd "$root/peer"; rooms down --timeout 70s --agent human:fixture-operator --text ;;
+  up)
+    # Do not call up --headless: if a daemon stopped that can install a user agent.
+    (cd "$root/peer"; rooms join --agent human:fixture-operator --json >/dev/null)
+    rooms server restart fixture-beta --fresh --text ;;
+  restart) rooms server restart fixture-alpha --text ;;
+  status) rooms server status --text ;;
+  *) echo "Usage: $0 down|up|restart|status" >&2; exit 2 ;;
+esac
+SH
+chmod +x "$control"
+
+cat <<TEXT
+REAL scratch daemon, two fake ACP agents, one local fake keeper. No model or login.
+Open the portal launch file printed below in your browser within 60 seconds.
+
+1. In alpha, send "fixture room hello" to Room. Next send "fixture member hello"
+   to alpha's agy. Expect two posted rows and the separate "alpha echo: ..." replies
+   on the stream. Neither echo is drawn locally.
+2. Open fixture-keeper, send "fixture keeper hello", and expect the question and
+   "keeper echo: fixture keeper hello" in its private conversation, not in alpha.
+3. In alpha, send "fixture lock" to its agy. This deliberately leaves a tool open.
+   Send "fixture waiting" to the same agy. Look for one waiting input with an older
+   age, the running tool, and both needs. The tool/queue thresholds are 2 seconds,
+   but the real daemon checks on its normal tick; allow up to 45 seconds.
+   Use the portal's Restart remedy and confirm, or run:
+     $control restart
+   Verify the worker returns to idle, waiting drops to zero, and both needs clear.
+   No --fresh is used for the lock recovery.
+4. While the portal stays open, run from another terminal:
+     $control down
+     $control up
+   Wait for beta to leave the open-room state (down is retained as a room
+   record), then return to open with its agy after up. Do not reload the page.
+5. Optionally inspect the isolated worker states with:
+     $control status
+
+Fail if any reply is missing or duplicated, the keeper exchange enters room chat,
+the waiting count/needs fail to clear on recovery, or beta's lifecycle is stale.
+Ctrl+C here stops the scratch portal, server and keeper. Never use live paths.
+TEXT
+
+status=0
+"$rooms_cli" portal --theme "$theme" --no-open &
+portal_pid=$!
+wait "$portal_pid" || status=$?
+portal_pid=""
+case "$status" in 130|143) exit 0 ;; *) exit "$status" ;; esac

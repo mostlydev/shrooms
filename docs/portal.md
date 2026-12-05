@@ -319,6 +319,22 @@ Notes on the stages:
 - Each stage is its own pull request with the usual gates. P4 and P5 change what the operator sees, so they need a check in a real browser and the operator's acceptance on real data.
 - The design was approved before any stage started.
 
+### Release rehearsal
+
+Run `scripts/try-pr <PR>@<full-SHA> portal-e2e --no-chat` in a terminal. It starts
+a real daemon with two disposable fake ACP workers and a local keeper inbox
+under a separate scratch home, state directory and sockets. Open the printed
+private launch file within 60 seconds. The scenario prints the messages and
+lifecycle steps and what must change on screen. The fake ACP executable is
+pinned, and the worker search path excludes installed harnesses. No model
+account is required.
+
+Use `PORTAL_E2E_THEME=lens` before the same command to rehearse with Lens when
+that theme is included in the pinned build. Stop the scenario with Ctrl+C; it
+stops the scratch portal, daemon and keeper. Do not point the rehearsal at a
+live profile. The keeper's real browser acceptance and the operator's
+release approval are still separate steps.
+
 ## 8. Decisions made
 
 - The portal is a command the operator starts (`rooms portal`), not part of the server daemon.
