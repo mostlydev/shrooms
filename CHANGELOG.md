@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- `rooms snapshot --json` exports the host’s rooms, keepers, goals, blockers and workers without changing the profile. `rooms events --all --follow --json` follows the durable host event log, and `/snapshot` in chat summarizes what needs attention.
+
 ### Fixed
 
 - Headless workers now survive high-load machine restarts without permanently holding on transient boot timeouts:

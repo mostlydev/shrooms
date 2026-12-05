@@ -1,0 +1,234 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, expect, test, vi } from "vitest";
+import { runCli } from "../src/cli.js";
+import { resolveDatabasePath } from "../src/db.js";
+import { buildPortalSnapshot } from "../src/portal-model.js";
+import { TalkingStickService } from "../src/service.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
+import { readServerWorkers } from "../src/server/snapshot.js";
+import { ServerStore } from "../src/server/state.js";
+
+const AT = "2026-12-05T08:00:00.000Z";
+const OPERATOR = "human:operator";
+const HOST = "fixture-host";
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const fn of cleanup.splice(0).reverse()) fn();
+});
+
+function fixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-portal-test-")));
+  const dataDir = path.join(root, "data");
+  const serverDir = path.join(root, "server");
+  const homeDir = path.join(root, "home");
+  fs.mkdirSync(homeDir);
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
+  vi.stubEnv("TT_SERVER_STATE_DIR", serverDir);
+  vi.stubEnv("HOME", homeDir);
+  const service = new TalkingStickService({
+    dataDir, hostId: HOST, now: () => new Date(AT),
+    processLivenessChecker: metadata => metadata.harness_pid === 401 ? "gone" : "alive"
+  });
+  cleanup.push(() => service.close());
+  const makeRoomFolder = (name: string) => {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "package.json"), "{}");
+    return dir;
+  };
+  return { service, dataDir, homeDir, makeRoomFolder };
+}
+
+function member(agent: string, pid: number) {
+  return {
+    session_kind: "harness_cli", harness_name: "claude", harness_session_id: "harness:" + agent,
+    harness_pid: pid, harness_process_started_at: AT, host_id: HOST, harness_host_id: HOST
+  };
+}
+
+function capture() {
+  const chunks: string[] = [];
+  vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+    chunks.push(String(chunk));
+    return true;
+  });
+  return () => chunks.join("");
+}
+
+test("projects room, worker and keeper facts and ranks each kind of attention", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const alpha = makeRoomFolder("alpha");
+  const movingPath = makeRoomFolder("moving");
+  const movingRoom = service.openRoom({ context_path: movingPath }).room_id;
+  service.beginRoomMove({ room_id: movingRoom, actor: OPERATOR, destination: makeRoomFolder("destination"),
+    plan: { panes: [], workers: [] } });
+  const beta = makeRoomFolder("beta");
+  const pendingRoom = service.joinPath({ context_path: beta, agent_id: "grok:beta" }).room_id;
+  const reconfirmGoal = service.addGoal({ room_id: pendingRoom, agent_id: "grok:beta", brief: "Keep work?", completion_criterion: "Decision" });
+  service.leaveRoom({ room_id: pendingRoom, agent_id: "grok:beta" });
+  service.joinPath({ context_path: beta, agent_id: "grok:beta", resume_if_idle: true });
+
+  const room = service.joinPath({ context_path: alpha, agent_id: "claude:owner", process_metadata: member("owner", 100) }).room_id;
+  for (const [id, pid] of [["busy", 200], ["held", 300], ["lost", 401], ["idle", 500]] as const) {
+    service.joinPath({ context_path: alpha, agent_id: "claude:" + id, process_metadata: member(id, pid) });
+  }
+  service.joinPath({ context_path: alpha, agent_id: OPERATOR, process_metadata: { session_kind: "human_chat" } });
+  await service.waitForTurn({ room_id: room, agent_id: "claude:owner", max_wait_ms: 0, auto_claim: true, allow_solo_claim: true });
+
+  service.registerKeeper({ alias: "desk", agent_id: "codex:keeper", endpoint: {
+    transport: "codex_queue", address: "fixture-keeper-session", secret: null,
+    harness_session_id: "harness:fixture-keeper-session", host_id: HOST, pid: 777, process_started_at: AT
+  } });
+  service.setRoomKeeper({ room_id: room, agent_id: OPERATOR, alias: "desk" });
+  service.saveRoomSet({ name: "sample", members: [{ canonical_path: alpha, room_id: room }, { canonical_path: beta, room_id: pendingRoom }] });
+  service.setSetKeeper({ set_name: "sample", agent_id: OPERATOR, alias: "desk" });
+  const shared = service.addSetGoal({ set_name: "sample", agent_id: OPERATOR, brief: "Ship both", completion_criterion: "Both green" });
+  const goal = service.addGoal({ room_id: room, agent_id: OPERATOR, brief: "Ship alpha", completion_criterion: "Checks green", set_goal_id: shared.goal_id });
+  const blocker = service.addBlocker({ room_id: room, agent_id: "claude:owner", body: "Choose a label\nMore detail" });
+  service.sendMessage({ room_id: room, agent_id: "claude:owner", body: "Ready for review\nFull text stays in history" });
+
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  for (const [id, pid, state] of [["busy", 200, "busy"], ["held", 300, "idle"], ["future", 600, "future-state"]] as const) {
+    store.addWorker({ worker_id: id, harness: "claude", cwd: alpha, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({ worker_id: id, generation: 1, pid, process_started_at: AT, pgid: pid, session_id: id,
+      state: state === "future-state" ? "idle" : state, started_at: AT });
+    if (state === "future-state") store.db.prepare("UPDATE generations SET state = ? WHERE worker_id = ?").run(state, id);
+  }
+  store.hold("held", "crash_loop", AT);
+  const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+
+  expect(snapshot).toMatchObject({
+    api: 1, launch: null, rev: service.getHostEventCursor(), generated_at: AT, operator: { id: OPERATOR },
+    keepers: [{ alias: "desk", harness: "codex", reachable: true, rooms: [room,pendingRoom], sets: ["sample"] }],
+    sets: [{ name: "sample", members: [{ path: alpha, room_id: room }, {path: beta, room_id: pendingRoom}],
+      keeper_approval: { alias: "desk", status: "approved" } }],
+    shared_goals: [{ id: shared.goal_id, title: "Ship both", done_when: "Both green", rooms: [room], closed_goals: 0, total_goals: 1 }],
+    workers: [
+      { id: "busy", agent_id: "claude:busy", room_id: room, desired: "running", generation_state: "busy", queued_inputs: 0 },
+      { id: "future", agent_id: null, room_id: room, generation_state: "future-state" },
+      { id: "held", agent_id: "claude:held", room_id: room, hold_reason: "crash_loop", remedy: "tt server resume held" }
+    ],
+    workers_problem: null
+  });
+  expect(snapshot.rooms.find(entry => entry.id === movingRoom)?.state).toBe("moving");
+  const modelRoom = snapshot.rooms.find(entry => entry.id === room)!;
+  expect(modelRoom).toMatchObject({
+    name: "alpha", path: alpha, state: "open", keeper: "desk", stick_holder: "claude:owner",
+    counts: { agents: 5, working: 2, held: 1, lost: 1, open_goals: 1, open_blockers: 1 },
+    goals: [{ id: goal.goal_id, title: "Ship alpha", done_when: "Checks green", status: "open", needs_reconfirm: false, shared_goal_id: shared.goal_id }],
+    blockers: [{ id: blocker.blocker_id, title: "Choose a label", body: "Choose a label\nMore detail", author_id: "claude:owner", created_at: AT }],
+    last_message: { first_line: "Ready for review", from: "claude:owner", at: AT }, last_activity_at: AT
+  });
+  expect(Object.fromEntries(modelRoom.agents.map(agent => [agent.id, agent.state]))).toEqual({
+    "claude:owner": "stick", "claude:idle": "idle", "claude:busy": "working", "claude:held": "held", "claude:lost": "lost"
+  });
+  expect(snapshot.needs.map(({ kind, subject_id, actions, informational }) => ({ kind, subject_id, actions, informational }))).toEqual([
+    { kind: "blocker", subject_id: blocker.blocker_id, actions: ["blocker.answer"], informational: false },
+    { kind: "held_worker", subject_id: "held", actions: ["worker.resume"], informational: false },
+    { kind: "reconfirm", subject_id: reconfirmGoal.goal_id, actions: ["goal.confirm"], informational: false },
+    { kind: "lost_agent", subject_id: "claude:lost", actions: [], informational: true }
+  ]);
+  expect(JSON.stringify(snapshot)).not.toContain("Full text stays in history");
+});
+
+test("routes live Antigravity workers using the native harness name and exact local process", () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const local = makeRoomFolder("local");
+  const remote = makeRoomFolder("remote");
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+
+  for (const [id, pid, cwd, host] of [
+    ["busy", 101, local, HOST],
+    ["held", 102, local, HOST],
+    ["remote", 103, remote, "other-host"]
+  ] as const) {
+    service.joinPath({ context_path: cwd, agent_id: "agy:" + id, process_metadata: {
+      ...member(id, pid), harness_name: "antigravity", harness_host_id: host
+    } });
+    store.addWorker({ worker_id: id, harness: "antigravity", cwd: local,
+      permissions: { harness: "antigravity", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({ worker_id: id, generation: 1, pid, process_started_at: AT, pgid: pid,
+      session_id: id, state: "busy", started_at: AT });
+  }
+  store.hold("held", "crash_loop", AT);
+  const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const localRoom = snapshot.rooms.find(room => room.path === local)!;
+  expect(localRoom.agents).toMatchObject([
+    { id: "agy:busy", harness: "antigravity", state: "working", worker_id: "busy" },
+    { id: "agy:held", harness: "antigravity", state: "held", worker_id: "held" }
+  ]);
+  expect(snapshot.workers).toMatchObject([
+    { id: "busy", room_id: localRoom.id, agent_id: "agy:busy" },
+    { id: "held", room_id: localRoom.id, agent_id: "agy:held" },
+    { id: "remote", room_id: localRoom.id, agent_id: null }
+  ]);
+  expect(snapshot.rooms.find(room => room.path === remote)?.agents).toMatchObject([
+    { id: "agy:remote", state: "idle", worker_id: null }
+  ]);
+});
+
+test("snapshot and host follower leave the room and server databases byte-identical", async () => {
+  const { service, dataDir, homeDir, makeRoomFolder } = fixture();
+  const a = service.joinPath({ context_path: makeRoomFolder("a"), agent_id: "claude:a" }).room_id;
+  const b = service.joinPath({ context_path: makeRoomFolder("b"), agent_id: "codex:b" }).room_id;
+  service.sendMessage({ room_id: a, agent_id: "claude:a", body: "first" });
+  service.sendMessage({ room_id: b, agent_id: "codex:b", body: "second" });
+  service.db.prepare("UPDATE room_events SET event_type = 'future_type' WHERE room_id = ?").run(b);
+  service.sendMessage({ room_id: a, agent_id: "claude:a", body: "third" });
+  const pathRoom = resolveDatabasePath({ dataDir });
+  const pathServer = serverPaths(prepareServerRoot(dataDir).dir).database;
+  service.close();
+  new ServerStore(pathServer).close();
+
+  const readFiles = () => [fs.readFileSync(pathRoom), fs.readFileSync(pathServer)];
+  const before = readFiles();
+  const output = capture();
+  await runCli(["snapshot","--json"]);
+  const snapshot = JSON.parse(output());
+  expect(snapshot.rooms.map((room: { id: string }) => room.id)).toEqual([a,b]);
+  const priorText = output().length;
+  await runCli(["events","--all","--follow","--json","--after","0","--limit","1","--timeout","0ms"]);
+  const lines = output().slice(priorText).trim().split("\n").map(line => JSON.parse(line));
+  expect(lines.map(line => line.event.room_id)).toEqual([a,b,a]);
+  expect(lines[1].event.event_type).toBe("future_type");
+  expect(lines.map(line => line.rev)).toEqual(lines.map(line => line.event.event_seq));
+  expect(lines.at(-1).rev).toBe(snapshot.rev);
+  expect(readFiles()).toEqual(before);
+  expect(fs.readdirSync(homeDir)).toEqual([]);
+});
+
+test("a host follower tails past its initial cursor and observes a new event in a different room", async () => {
+  const { service, makeRoomFolder } = fixture();
+  service.joinPath({ context_path: makeRoomFolder("first"), agent_id: "claude:first" });
+  const second = makeRoomFolder("second");
+  const output = capture();
+  const follow = runCli(["events","--all","--follow","--json","--timeout","120ms"]);
+  const room = service.joinPath({ context_path: second, agent_id: "codex:second" });
+  service.sendMessage({ room_id: room.room_id, agent_id: "codex:second", body: "new event" });
+  await follow;
+  const lines = output().trim().split("\n").map(line => JSON.parse(line));
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toMatchObject({ api: 1, event: { room_id: room.room_id, event_type: "message_sent" } });
+});
+
+test("snapshot covers a profile of hundreds of rooms and an absent profile stays absent", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  for (let i = 0; i < 240; i++) service.openRoom({ context_path: makeRoomFolder("repo-" + i) });
+  const output = capture();
+  await runCli(["snapshot","--json"]);
+  expect(JSON.parse(output()).rooms).toHaveLength(240);
+  const empty = path.join(dataDir, "absent");
+  vi.stubEnv("TALKING_STICK_DATA_DIR", empty);
+  const start = output().length;
+  await runCli(["snapshot","--json"]);
+  expect(JSON.parse(output().slice(start))).toMatchObject({ rooms: [], workers: [], rev: 0 });
+  expect(fs.existsSync(empty)).toBe(false);
+});

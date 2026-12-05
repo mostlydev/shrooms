@@ -1,3 +1,4 @@
+import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
 import { formatProfileGc } from "./gc.js";
 import { reconfirmLabel } from "./open-summary.js";
@@ -2316,6 +2317,27 @@ export async function runChatSession(
         runtime.commands.activateRoom(roomId, selfId, identity.process_metadata);
         refreshMembers();
         redraw();
+        return;
+      }
+      case "snapshot": {
+        if (args.trim()) { print("Usage: /snapshot"); return; }
+        try {
+          const snapshot = readPortalSnapshot();
+          const attention = snapshot.needs.filter(need => !need.informational);
+          const rooms = new Map(snapshot.rooms.map(room => [room.id, room]));
+          print([
+            `${snapshot.rooms.length} rooms · ${snapshot.keepers.length} keepers · ${snapshot.workers.length} headless workers`,
+            ...attention.slice(0, 12).map(need => {
+              const room = need.room_id ? rooms.get(need.room_id) : undefined;
+              return `  ${room ? "#" + sanitizeChatText(room.name) + " · " : ""}${sanitizeChatText(need.summary)}`;
+            }),
+            ...(attention.length > 12 ? [`  ${attention.length - 12} more need attention`] : []),
+            ...(snapshot.workers_problem ? [sanitizeChatText(snapshot.workers_problem)] : []),
+            "Browse with /rooms. Export with tt snapshot --json."
+          ].join("\n"));
+        } catch (error) {
+          print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+        }
         return;
       }
       case "rooms": {

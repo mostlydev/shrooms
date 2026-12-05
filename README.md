@@ -113,6 +113,7 @@ the same time. Roles assign responsibilities such as implementer or reviewer. Us
 - [Install, update, or uninstall](docs/install.md)
 - [Room commands, operator chat, and troubleshooting](docs/reference.md)
 - [Headless rooms and the server](docs/server.md)
+- [Host snapshots, cross-room events, and the portal design](docs/portal.md)
 - [Configure pane permission and folder-trust prompts](docs/skip-permission-prompts.md)
 - [Changes and release notes](CHANGELOG.md)
 

@@ -1,0 +1,253 @@
+import fs from "node:fs";
+import { resolveDataDir } from "./config.js";
+import { resolveDatabasePath } from "./db.js";
+import { deriveHumanCliIdentity } from "./identity.js";
+import { TalkingStickService } from "./service.js";
+import { openSqlite } from "./sqlite.js";
+import { holdAction } from "./server/hold-remedy.js";
+import { readServerSnapshot, snapshotProblem, type ServerSnapshot } from "./server/snapshot.js";
+import { routeHeadlessWorkers } from "./cli/chat-server.js";
+import { roomShortName } from "./cli/room-selector.js";
+import type { GetRoomStateResult, RoomBlocker, RoomGoal, RoomMember } from "./types.js";
+
+export const PORTAL_API = 1 as const;
+
+export type PortalAgentState = "working" | "idle" | "stick" | "held" | "lost";
+
+interface PortalAgent {
+  id: string;
+  harness: string;
+  state: PortalAgentState;
+  worker_id: string | null;
+  doing: string | null;
+  since: string | null;
+}
+
+interface PortalNeed {
+  id: string;
+  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent";
+  room_id: string | null;
+  subject_id: string;
+  summary: string;
+  actions: string[];
+  informational: boolean;
+}
+
+/** Explicitly read-only: no schema migration, profile setup, presence or wake dispatch. */
+export function readPortalProfile<T>(dataDir: string, read: (service: TalkingStickService | null) => T): T {
+  const dbPath = resolveDatabasePath({ dataDir });
+  if (!fs.statSync(dbPath, { throwIfNoEntry: false })) return read(null);
+  const db = openSqlite(dbPath, { readonly: true, timeout: 500 });
+  try {
+    db.exec("BEGIN");
+    return read(new TalkingStickService({ db, dataDir }));
+  } finally {
+    db.close();
+  }
+}
+
+function firstLine(text: string): string {
+  return text.match(/[^\r\n]*/)?.[0].trim().slice(0, 240) ?? "";
+}
+
+function goalView(goal: RoomGoal) {
+  return {
+    id: goal.goal_id, title: goal.brief, done_when: goal.completion_criterion, status: goal.status,
+    needs_reconfirm: goal.needs_reconfirm === true, shared_goal_id: goal.set_goal_id
+  };
+}
+
+function blockerView(blocker: RoomBlocker) {
+  return {
+    id: blocker.blocker_id, title: firstLine(blocker.body), body: blocker.body,
+    author_id: blocker.author_agent_id, created_at: blocker.created_at, goal_id: blocker.goal_id ?? null,
+    needs_reconfirm: blocker.needs_reconfirm === true
+  };
+}
+
+function human(member: RoomMember): boolean {
+  return member.agent_id.startsWith("human:") || member.session_kind.startsWith("human_");
+}
+
+function live(member: RoomMember): boolean {
+  return member.process_liveness !== "gone" && (member.status === "active" || member.process_liveness === "alive");
+}
+
+type RoutedWorker = ReturnType<typeof routeHeadlessWorkers>["workers"][number];
+
+function agentView(member: RoomMember, owner: string | null, worker: RoutedWorker | undefined): PortalAgent {
+  const work = worker?.state === "working" || worker?.state === "denying a prompt";
+  const state: PortalAgentState = !live(member) ? "lost" : worker?.held ? "held" :
+    owner === member.agent_id ? "stick" : work ? "working" : "idle";
+  return {
+    id: member.agent_id,
+    harness: member.harness_name ?? member.agent_id.split(":", 1)[0],
+    state,
+    worker_id: worker?.worker_id ?? null,
+    doing: state === "held" || state === "working" ? worker?.state ?? null : null,
+    since: state === "working" ? worker?.busy_since ?? null : null
+  };
+}
+
+function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string, RoutedWorker>): PortalAgent[] {
+  const agents = new Map<string, PortalAgent>();
+  for (const member of read.members) {
+    if (!human(member)) agents.set(member.agent_id, agentView(member, read.room.owner, workerByAgent.get(member.agent_id)));
+  }
+  for (const member of read.lost_members ?? []) {
+    if (member.agent_id.startsWith("human:") || agents.has(member.agent_id)) continue;
+    agents.set(member.agent_id, {
+      id: member.agent_id, harness: member.harness_name, state: "lost", worker_id: null, doing: null, since: member.lost_at
+    });
+  }
+  return [...agents.values()].sort((left, right) => left.id.localeCompare(right.id));
+}
+
+function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
+  const roster = service.listRooms({ read_only: true }).rooms.map(room => ({
+    ...service.getRoomState({ room_id: room.room_id, read_only: true }),
+    move: room.move
+  }));
+  const aliveByRoom = new Map(roster.map(({ room, members }) => [
+    room.room_id, new Set(members.filter(member => !human(member) && member.process_liveness === "alive")
+      .map(member => member.agent_id))
+  ]));
+  const routed = routeHeadlessWorkers(server, {
+    membersForSession: (harness, session) => service.findMembersForSession({
+      harness_name: harness, harness_session_id: session
+    }),
+    memberAlive: (room, agent) => aliveByRoom.get(room)?.has(agent) ?? false,
+    roomForPath: cwd => {
+      const match = service.peekRoomForPath({ context_path: cwd });
+      return { room_path: match.room_path, room_id: match.room?.room_id ?? null };
+    }
+  }).workers;
+  const workersByRoom = new Map<string, Map<string, RoutedWorker>>();
+  for (const worker of routed) {
+    if (!worker.room_id || !worker.agent_id) continue;
+    const group = workersByRoom.get(worker.room_id) ?? new Map<string, RoutedWorker>();
+    group.set(worker.agent_id, worker);
+    workersByRoom.set(worker.room_id, group);
+  }
+  const rooms = roster.map(read => {
+    const room = read.room;
+    const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
+    const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
+    const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
+    const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
+    const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
+    const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
+    return {
+      id: room.room_id, name: roomShortName(room), path: room.canonical_path, state, room_state: room.state,
+      keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents, goals, blockers,
+      counts: {
+        agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
+        held: agents.filter(agent => agent.state === "held").length,
+        lost: agents.filter(agent => agent.state === "lost").length,
+        open_goals: goals.filter(goal => goal.status === "open").length, open_blockers: blockers.length
+      },
+      last_message: message ? {
+        seq: message.event_seq, from: message.from_agent_id, at: message.created_at, first_line: firstLine(message.payload?.body ?? "")
+      } : null,
+      last_activity_at: activity?.created_at ?? null
+    };
+  });
+  return { rooms, routed };
+}
+
+type PortalRoom = ReturnType<typeof buildRoomData>["rooms"][number];
+
+function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[]): PortalNeed[] {
+  const blockers: PortalNeed[] = [];
+  const holds: PortalNeed[] = [];
+  const reconfirm: PortalNeed[] = [];
+  const lost: PortalNeed[] = [];
+  for (const room of rooms) {
+    if (room.state === "down") continue;
+    for (const blocker of room.blockers) {
+      blockers.push({
+        id: `blocker:${room.id}:${blocker.id}`, kind: "blocker", room_id: room.id, subject_id: blocker.id,
+        summary: blocker.title, actions: ["blocker.answer"], informational: false
+      });
+      if (blocker.needs_reconfirm) reconfirm.push({
+        id: `reconfirm:blocker:${room.id}:${blocker.id}`, kind: "reconfirm", room_id: room.id, subject_id: blocker.id,
+        summary: `Reconfirm ${blocker.id}: ${blocker.title}`, actions: ["blocker.confirm"], informational: false
+      });
+    }
+    for (const goal of room.goals) {
+      if (goal.needs_reconfirm) reconfirm.push({
+        id: `reconfirm:goal:${room.id}:${goal.id}`, kind: "reconfirm", room_id: room.id, subject_id: goal.id,
+        summary: `Reconfirm ${goal.id}: ${firstLine(goal.title)}`, actions: ["goal.confirm"], informational: false
+      });
+    }
+    for (const agent of room.agents) {
+      if (agent.state === "lost") lost.push({
+        id: `lost_agent:${room.id}:${agent.id}`, kind: "lost_agent", room_id: room.id, subject_id: agent.id,
+        summary: `${agent.id} is lost`, actions: [], informational: true
+      });
+    }
+  }
+  for (const worker of workers) {
+    if (!worker.held) continue;
+    const action = holdAction(worker.held);
+    holds.push({
+      id: `held_worker:${worker.worker_id}`, kind: "held_worker", room_id: worker.room_id, subject_id: worker.worker_id,
+      summary: `${worker.worker_id} is held: ${worker.held}`,
+      actions: action ? [action] : [], informational: false
+    });
+  }
+  return [...blockers, ...holds, ...reconfirm, ...lost];
+}
+
+/** The CLI cursor is the durable room-event sequence, not a future portal launch revision. */
+export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date) {
+  const { rooms, routed } = service ? buildRoomData(service, server) : {
+    rooms: [],
+    routed: routeHeadlessWorkers(server, {
+      membersForSession: () => [],
+      memberAlive: () => false,
+      roomForPath: cwd => ({ room_path: cwd, room_id: null })
+    }).workers
+  };
+  const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
+  return {
+    api: PORTAL_API,
+    launch: null,
+    rev: service?.getHostEventCursor() ?? 0,
+    generated_at: now.toISOString(),
+    operator: { id: operatorId },
+    needs: buildNeeds(rooms, routed),
+    keepers: (service?.listKeepers() ?? []).map(keeper => ({
+      alias: keeper.alias, harness: keeper.harness, reachable: keeper.reachable,
+      rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets
+    })),
+    rooms,
+    sets: service?.listRoomSets().map(set => {
+      const approval = service.getSetKeeper(set.name);
+      return {
+        name: set.name, members: set.members.map(member => ({ path: member.canonical_path, room_id: member.room_id })),
+        keeper_approval: approval ? { status: approval.status, alias: approval.keeper?.alias ?? null } : null
+      };
+    }) ?? [],
+    shared_goals: (service?.listSetGoals({ all: true }) ?? []).map(goal => ({
+      id: goal.goal_id, set: goal.set_name, title: goal.brief, done_when: goal.completion_criterion,
+      status: goal.status, rooms: [...new Set(goal.rollup.children.map(child => child.room_id))],
+      closed_goals: goal.rollup.total - goal.rollup.open, total_goals: goal.rollup.total
+    })),
+    workers: (server.kind === "ready" ? server.workers : []).map(worker => {
+      const routedWorker = routedById.get(worker.worker_id);
+      return {
+        id: worker.worker_id, harness: worker.harness, room_id: routedWorker?.room_id ?? null,
+        agent_id: routedWorker?.agent_id ?? null, desired: worker.desired, hold_reason: worker.hold_reason,
+        remedy: routedWorker?.remedy ?? worker.start_remedy ?? null,
+        generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs
+      };
+    }),
+    workers_problem: snapshotProblem(server)
+  };
+}
+
+export function readPortalSnapshot(dataDir = resolveDataDir()) {
+  const server = readServerSnapshot(dataDir);
+  return readPortalProfile(dataDir, service => buildPortalSnapshot(service, server, deriveHumanCliIdentity().agent_id, new Date()));
+}
