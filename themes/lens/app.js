@@ -91,6 +91,18 @@
     return labels.catalogueEntry(name, Array.isArray(listed) ? listed : []);
   }
 
+  function effectLabel(name, need) {
+    const verb = {
+      "worker.restart": "Restart",
+      "worker.resume": "Resume",
+      "worker.pause": "Pause",
+      "worker.stop": "Stop"
+    }[name];
+    if (!verb) return name;
+    const worker = need && need.subject_id ? String(need.subject_id) : "";
+    return worker ? `${verb} ${worker}` : verb;
+  }
+
   function inputFor(need, name) {
     if (name === "blocker.answer") return { room_id: need.room_id, blocker_id: need.subject_id };
     if (name === "goal.confirm" || name === "goal.close") return { room_id: need.room_id, goal_id: need.subject_id };
@@ -159,16 +171,18 @@
       const entry = enabled(name);
       const known = inputFor(need, name);
       const flightKey = actionFlightKey(name, { ...known, room_id: need.room_id });
+      const label = effectLabel(name, need);
       if (!entry || !known) {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = name;
+        button.textContent = label;
         button.disabled = true;
         button.title = "Not in this portal's action catalogue.";
         row.appendChild(button);
         continue;
       }
       const subject = namedSubject(need);
+      const confirmText = label === name ? `${name} for ${subject}?` : `${label}?`;
       if (name === "blocker.answer") {
         const body = field("textarea", "composer", "Answer");
         const button = document.createElement("button");
@@ -176,7 +190,7 @@
         button.textContent = name;
         button.disabled = Boolean(state.flights[flightKey]);
         button.addEventListener("click", () => {
-          void postAction(name, { ...known, body: body.value }, `${name} for ${subject}?`);
+          void postAction(name, { ...known, body: body.value }, confirmText);
         });
         row.appendChild(body);
         row.appendChild(button);
@@ -188,10 +202,10 @@
         const evidence = field("input", "composer", "Evidence");
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = name;
+        button.textContent = label;
         button.disabled = Boolean(state.flights[flightKey]);
         button.addEventListener("click", () => {
-          void postAction(name, { ...known, status: status.value, evidence: evidence.value }, `${name} for ${subject}?`);
+          void postAction(name, { ...known, status: status.value, evidence: evidence.value }, confirmText);
         });
         row.appendChild(status);
         row.appendChild(evidence);
@@ -200,10 +214,10 @@
       }
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = name;
+      button.textContent = label;
       button.disabled = Boolean(state.flights[flightKey]);
       button.addEventListener("click", () => {
-        void postAction(name, known, `${name} for ${subject}?`);
+        void postAction(name, known, confirmText);
       });
       row.appendChild(button);
     }
@@ -406,6 +420,7 @@
     });
     button.addEventListener("click", () => { void sendCompose(room); });
     section.appendChild(button);
+    settleWaiting(room, target, key);
     if (state.statuses[key]) section.appendChild(text("p", "muted", state.statuses[key]));
 
     const list = document.createElement("ul");
@@ -459,6 +474,28 @@
     }
   }
 
+  function settleWaiting(room, target, key) {
+    const waiting = state.statuses[key];
+    const posted = waiting === "Posted · waiting for delivery";
+    const sent = waiting === "Sent · waiting for delivery";
+    if (!posted && !sent) return;
+    const mark = state.awaiting[key];
+    if (!mark || typeof mark.seq !== "number") return;
+    const items = threadFor(target, room);
+    let echoed = false;
+    for (const item of items) {
+      if (item && typeof item.seq === "number" && item.seq > mark.seq) {
+        echoed = true;
+        break;
+      }
+    }
+    if (!echoed) return;
+    const next = posted ? "Posted" : "Sent";
+    state.statuses[key] = next;
+    delete state.awaiting[key];
+    if (statusEl.textContent === waiting) statusEl.textContent = next;
+  }
+
   function postedStatus(target, delivery) {
     if (delivery === "queued") return "Posted · waiting for delivery";
     if (delivery === "held") return "Posted · delivery held";
@@ -476,6 +513,12 @@
     const portal = portalApi();
     if (!entry || !portal || !keeperReady(target) || state.flights[key]) return;
     const body = state.drafts[key] || "";
+    if (!body.trim()) {
+      state.statuses[key] = "Write a message before sending.";
+      statusEl.textContent = state.statuses[key];
+      render();
+      return;
+    }
     if (state.accepted[key] === body) return;
     const args = labels.actionArgs(name, composeArgs(target, room, body));
     if (!args) {
@@ -504,8 +547,10 @@
         state.statuses[key] = "Not confirmed: check the room before sending again";
       } else {
         state.statuses[key] = postedStatus(target, delivery);
-        if (delivery === "queued") state.accepted[key] = body;
-        else if (state.accepted[key] === body) delete state.accepted[key];
+        if (delivery === "queued") {
+          state.accepted[key] = body;
+          if (typeof eventSeq === "number") state.awaiting[key] = { seq: eventSeq };
+        } else if (state.accepted[key] === body) delete state.accepted[key];
         if (unchanged) delete state.drafts[key];
       }
     } else if (answer && answer.ok && name === "keeper.message") {
@@ -514,8 +559,10 @@
       else if (delivery === "held") state.statuses[key] = "Not confirmed: check the conversation before sending again";
       else {
         state.statuses[key] = delivery === "queued" ? "Sent · waiting for delivery" : "Sent";
-        if (delivery === "queued") state.accepted[key] = body;
-        else if (state.accepted[key] === body) delete state.accepted[key];
+        if (delivery === "queued") {
+          state.accepted[key] = body;
+          if (typeof eventSeq === "number") state.awaiting[key] = { seq: eventSeq };
+        } else if (state.accepted[key] === body) delete state.accepted[key];
         if (unchanged) delete state.drafts[key];
       }
     } else if (answer && answer.ok) {
@@ -679,6 +726,7 @@
   state.composeTarget = "room";
   state.drafts = {};
   state.statuses = {};
+  state.awaiting = {};
   state.flights = {};
   state.retries = {};
   state.accepted = {};

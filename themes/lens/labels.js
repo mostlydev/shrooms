@@ -5,8 +5,17 @@
     if (typeof queued.count !== "number" || queued.count <= 0) return null;
     const oldest = Date.parse(queued.oldest_at);
     if (Number.isNaN(oldest)) return `${queued.count} waiting`;
-    const minutes = Math.max(0, Math.floor(((now || Date.now()) - oldest) / 60000));
-    return `${queued.count} waiting · oldest ${minutes}m`;
+    const seconds = Math.max(0, Math.floor(((now || Date.now()) - oldest) / 1000));
+    // Under a minute the age is in seconds, so a new wait does not read "0m".
+    let age;
+    if (seconds < 60) age = `${seconds}s`;
+    else {
+      const minutes = Math.floor(seconds / 60);
+      if (minutes < 60) age = `${minutes}m`;
+      else if (minutes < 60 * 24) age = `${Math.floor(minutes / 60)}h`;
+      else age = `${Math.floor(minutes / (60 * 24))}d`;
+    }
+    return `${queued.count} waiting · oldest ${age}`;
   }
 
   function roomsInNeed(needs) {
