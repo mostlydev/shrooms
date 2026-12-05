@@ -37,7 +37,8 @@ test("lens is a built-in text theme and serves only its own assets", () => {
   const script = fs.readFileSync(path.join(themeDir, "app.js"), "utf8");
   const style = fs.readFileSync(path.join(themeDir, "style.css"), "utf8");
   expect(page).toContain('src="/portal.js"');
-  expect(script).not.toMatch(/function memberLabel|function needLine|hexTail/);
+  expect(script).toContain("RoomsPortal.connect");
+  expect(script).not.toMatch(/function memberLabel|function needLine|hexTail|followStream|applyEnvelope|state\.rev = envelope/);
   expect(page).not.toMatch(/https?:\/\//);
   expect(script).not.toMatch(/https?:\/\//);
   expect(style).toContain("prefers-reduced-motion");
@@ -155,7 +156,6 @@ test("lens renders one label per room and keeps actions disabled until the share
   const updatedP = new Promise<void>(resolve => { updated = resolve; });
   const context = vm.createContext({
     URLSearchParams, TextDecoder, console, setTimeout,
-    lensSingleStream: true,
     sessionStorage: { getItem: () => "token" },
     document: {
       getElementById: (id: string) => ids[id] ?? null,
@@ -231,4 +231,5 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(after).not.toMatch(/codex [0-9a-f]/);
   expect(after).toContain("codex · beta is lost");
   expect(after).not.toContain("try-watch");
+  (context.lensConnection as { stop: () => void }).stop();
 });

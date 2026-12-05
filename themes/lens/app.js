@@ -1,6 +1,5 @@
 (() => {
   const labels = globalThis.lensLabels;
-  const TOKEN_KEY = "rooms.portal.token";
   const KNOWN_AGENT_STATES = new Set(["working", "idle", "stick", "held", "lost"]);
   const KNOWN_ROOM_STATES = new Set(["open", "down", "moving"]);
 
@@ -10,24 +9,10 @@
   const standEl = document.getElementById("stand");
   const pageEl = document.getElementById("page");
 
-  const token = sessionStorage.getItem(TOKEN_KEY);
-  if (!token) {
-    standingEl.textContent = "No portal token in this tab. Open the portal from the private launch page.";
-    stepEl.hidden = true;
-    standEl.hidden = true;
+  if (!globalThis.RoomsPortal || typeof globalThis.RoomsPortal.connect !== "function") {
+    standingEl.textContent = "unknown";
     return;
   }
-
-  const state = {
-    launch: null,
-    rev: 0,
-    needs: [],
-    rooms: new Map(),
-    keepers: new Map(),
-    roomId: null,
-    standing: false,
-    posting: false
-  };
 
   function text(tag, className, value) {
     const el = document.createElement(tag);
@@ -38,22 +23,6 @@
 
   function safeEnum(value, known) {
     return typeof value === "string" && known.has(value) ? value : "unknown";
-  }
-
-  async function api(method, path, body) {
-    const res = await fetch(path, {
-      method,
-      headers: {
-        "X-Portal-Token": token,
-        ...(body ? { "Content-Type": "application/json" } : {})
-      },
-      body: body ? JSON.stringify(body) : undefined
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.ok === false) {
-      throw new Error(data.message || `HTTP ${res.status}`);
-    }
-    return data;
   }
 
   function agentsIn(room) {
@@ -100,7 +69,7 @@
 
   function memberName(agent, room) {
     const portal = portalNames();
-    return portal ? portal.memberLabel(agent, room) : (agent && agent.id) || "unknown";
+    return portal ? portal.memberLabel(agent, room) : "unknown";
   }
 
   function namedSubject(need) {
@@ -111,7 +80,7 @@
 
   function needSentence(need) {
     const portal = portalNames();
-    if (!portal) return (need && (need.summary || need.id)) || "unknown";
+    if (!portal) return "unknown";
     return portal.needText(need, { rooms: state.rooms });
   }
 
@@ -260,7 +229,7 @@
     for (const agent of members) {
       const item = document.createElement("li");
       const label = text("span", "", memberName(agent, room));
-      label.title = portalNames() ? portalNames().memberDetail(agent) : agent.id;
+      label.title = portalNames() ? portalNames().memberDetail(agent) : "";
       const agentState = safeEnum(agent.state, KNOWN_AGENT_STATES);
       const mark = text("span", agentState === "unknown" ? "unknown" : "muted", ` · ${agentState}`);
       item.appendChild(label);
@@ -387,82 +356,33 @@
     render();
   });
 
-  async function loadSnapshot() {
-    const snap = await api("GET", "/api/v1/snapshot");
-    state.launch = snap.launch;
-    state.rev = snap.rev || 0;
-    state.needs = snap.needs || [];
-    state.rooms = new Map((snap.rooms || []).map(room => [room.id, room]));
-    state.keepers = new Map((snap.keepers || []).map(keeper => [keeper.alias, keeper]));
-    render();
-  }
-
-  async function applyEnvelope(envelope) {
-    if (envelope.kind === "reset") {
-      await loadSnapshot();
+  function showStatus(report) {
+    if (!report) return;
+    if (report.phase === "no_token") {
+      standingEl.textContent = report.detail || "No portal token in this tab. Open the portal from the private launch page.";
+      stepEl.hidden = true;
+      standEl.hidden = true;
       return;
     }
-    if (typeof envelope.rev === "number") state.rev = envelope.rev;
-    const payload = envelope.payload;
-    switch (envelope.kind) {
-      case "room":
-        state.rooms.set(payload.id, payload);
-        break;
-      case "keeper":
-        state.keepers.set(payload.alias, payload);
-        break;
-      case "needs":
-        state.needs = Array.isArray(payload) ? payload : [];
-        break;
-      case "removed":
-        if (payload && payload.kind === "room") {
-          state.rooms.delete(payload.id);
-          if (state.roomId === payload.id) state.roomId = null;
-        }
-        if (payload && payload.kind === "keeper") state.keepers.delete(payload.id);
-        break;
-      default:
-        break;
+    if (report.phase === "failed") {
+      standingEl.textContent = `Could not connect: ${report.detail || "unknown"}`;
+      return;
     }
-    render();
+    if (report.phase === "live") statusEl.textContent = "Live";
+    else if (report.phase === "reconnecting") statusEl.textContent = `Reconnecting… (${report.detail || "unknown"})`;
+    else if (report.phase === "connecting") statusEl.textContent = "Connecting…";
   }
 
-  async function followStream() {
-    while (true) {
-      try {
-        const params = new URLSearchParams({ after: String(state.rev) });
-        if (state.launch) params.set("launch", state.launch);
-        const res = await fetch(`/api/v1/events?${params.toString()}`, {
-          headers: { "X-Portal-Token": token }
-        });
-        if (!res.ok || !res.body) throw new Error(`Stream HTTP ${res.status}`);
-        statusEl.textContent = "Live";
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split("\n\n");
-          buffer = frames.pop() || "";
-          for (const frame of frames) {
-            const dataLines = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim());
-            if (dataLines.length === 0) continue;
-            await applyEnvelope(JSON.parse(dataLines.join("\n")));
-          }
-        }
-      } catch (error) {
-        statusEl.textContent = `Reconnecting… (${error.message})`;
-      }
-      if (globalThis.lensSingleStream === true) return;
-      await new Promise(resolve => setTimeout(resolve, 1000));
-    }
-  }
-
-  loadSnapshot()
-    .then(() => followStream())
-    .catch(error => {
-      standingEl.textContent = `Could not connect: ${error.message}`;
-    });
+  const connection = globalThis.RoomsPortal.connect({
+    onChange(next) {
+      if (state.roomId && next && next.rooms && !next.rooms.has(state.roomId)) state.roomId = null;
+      render();
+    },
+    onStatus: showStatus
+  });
+  const state = connection.state;
+  state.roomId = null;
+  state.standing = false;
+  state.posting = false;
+  globalThis.lensConnection = connection;
 })();
