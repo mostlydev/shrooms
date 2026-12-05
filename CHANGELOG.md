@@ -25,6 +25,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- Lens names a worker restart, resume, pause or stop by what it does and which worker it is, for example "Restart fixture-alpha", and a wait under a minute is counted in seconds. A queued room post says "Posted · queued at send" and becomes "Posted" only when that same event is in the thread, which acknowledges the post. A queued keeper send stays "Sent · waiting for delivery" until a reply with that question's request id is in the current inbox. The global status line follows only the compose target that last wrote it. Sending an empty message asks for one first.
 - An unwritten room input is sent to a resumed headless worker after a same-session restart without waiting for another room message. Inputs that might already have reached the old process are not replayed.
 
 - Headless workers now survive high-load machine restarts without permanently holding on transient boot timeouts:

@@ -53,6 +53,10 @@ test("lens keeps queue text and action args, and leaves naming to the shared cli
   expect(labels.queueLine({}, at)).toBeNull();
   expect(labels.queueLine({ queued: { count: 0, oldest_at: "2026-12-05T11:00:00.000Z" } }, at)).toBeNull();
   expect(labels.queueLine({ queued: { count: 2, oldest_at: "2026-12-05T11:55:00.000Z" } }, at)).toBe("2 waiting · oldest 5m");
+  expect(labels.queueLine({ queued: { count: 1, oldest_at: "2026-12-05T11:59:40.000Z" } }, at)).toBe("1 waiting · oldest 20s");
+  expect(labels.queueLine({ queued: { count: 1, oldest_at: "2026-12-05T12:00:00.000Z" } }, at)).toBe("1 waiting · oldest 0s");
+  expect(labels.queueLine({ queued: { count: 1, oldest_at: "2026-12-05T10:30:00.000Z" } }, at)).toBe("1 waiting · oldest 1h");
+  expect(labels.queueLine({ queued: { count: 1, oldest_at: "2026-12-03T12:00:00.000Z" } }, at)).toBe("1 waiting · oldest 2d");
 
   expect(labels.roomsInNeed([
     { room_id: "b" },
@@ -150,7 +154,8 @@ test("lens renders one label per room and keeps actions disabled until the share
         id: "n3", kind: "held_worker", room_id: "r1", subject_id: "try-watch", summary: "try-watch is held",
         hold: { reason: "auth_required" }, actions: []
       },
-      { id: "n2", kind: "lost_agent", room_id: "r2", subject_id: "codex:bbbb2222", summary: "unused", actions: [] }
+      { id: "n2", kind: "lost_agent", room_id: "r2", subject_id: "codex:bbbb2222", summary: "unused", actions: [] },
+      { id: "n4", kind: "held_worker", room_id: "r1", subject_id: "fixture-alpha", summary: "unused", actions: ["worker.restart"] }
     ],
     rooms: [
       { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null, agents: [
@@ -296,8 +301,11 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(before).not.toContain("codex:bbbb2222");
   const answer = () => buttons().find(button => button.textContent === "blocker.answer");
   const remove = () => buttons().find(button => button.textContent === "worker.remove");
+  const restart = () => buttons().find(button => button.textContent === "Restart fixture-alpha");
   expect(answer()?.disabled).toBe(true);
   expect(remove()?.disabled).toBe(true);
+  expect(restart()?.disabled).toBe(true);
+  expect(String(ids.page.textContent)).not.toContain("worker.restart");
   const controls = (tag: string) => {
     const found: Array<Record<string, unknown>> = [];
     const walk = (node: Record<string, unknown>) => {
@@ -318,13 +326,21 @@ test("lens renders one label per room and keeps actions disabled until the share
   portal.actions = () => [
     { name: "blocker.answer", confirm: false },
     { name: "room.message", confirm: false },
-    { name: "keeper.message", confirm: false }
+    { name: "keeper.message", confirm: false },
+    { name: "worker.restart", confirm: true }
   ];
   portal.act = async () => ({ ok: true });
   releaseStream();
   await updatedP;
   expect(answer()?.disabled).toBe(false);
   expect(remove()?.disabled).toBe(true);
+  expect(restart()?.disabled).toBe(false);
+  const prompts: string[] = [];
+  (context as { window?: { confirm: (text: string) => boolean } }).window = {
+    confirm: (text: string) => { prompts.push(text); return false; }
+  };
+  (restart()?.listeners as { click: () => void }).click();
+  expect(prompts).toEqual(["Restart fixture-alpha?"]);
   const after = String(ids.page.textContent);
   expect(after).not.toMatch(/codex [0-9a-f]/);
   expect(after).toContain("codex · beta is lost");
@@ -370,6 +386,14 @@ test("lens renders one label per room and keeps actions disabled until the share
     (send?.listeners as { click: () => void }).click();
     await new Promise(resolve => setTimeout(resolve, 0));
   };
+  const blank = draftBox();
+  blank.value = "   ";
+  (blank.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls).toEqual([]);
+  expect(String(ids.page.textContent)).toContain("Write a message before sending.");
+  expect(draftBox().value).toBe("   ");
   await typeAndSend("note for the room");
   expect(calls).toEqual([{
     name: "room.message",
@@ -497,12 +521,16 @@ test("lens renders one label per room and keeps actions disabled until the share
     closeKeeperMessages?: (alias: string) => void;
     stop: () => void;
   };
-  link.messages = () => [{ seq: 8, from: "human:operator:chat:1234abcd", body: "room reply" }];
-  link.keeperMessages = () => [
+  const roomThread: Array<Record<string, unknown>> = [
+    { seq: 8, from: "human:operator:chat:1234abcd", body: "room reply" }
+  ];
+  const keeperThread: Array<Record<string, unknown>> = [
     { seq: 5, direction: "question", from: "human:operator:chat:1234abcd", body: "open question", delivery: null },
     { seq: 4, direction: "question", from: "human:operator:chat:1234abcd", body: "settled question", delivery: "refused" },
     { seq: 2, alias: "keeper-a", direction: "reply", from: "human:operator:chat:1234abcd", body: "keeper reply", delivery: "delivered" }
   ];
+  link.messages = () => roomThread;
+  link.keeperMessages = () => keeperThread;
   choose("room");
   (ids.stand.listeners as { click: () => void }).click();
   (ids.stand.listeners as { click: () => void }).click();
@@ -711,6 +739,43 @@ test("lens renders one label per room and keeps actions disabled until the share
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(draftBox().value).toBe("keeper pending edited");
   expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "queued", request_id: "kp-echo" }, request_id: "req-outer" };
+  };
+  await typeAndSend("echo me");
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+  expect(draftBox().value).toBe("");
+  const showKeeper = () => {
+    (ids.stand.listeners as { click: () => void }).click();
+    (ids.stand.listeners as { click: () => void }).click();
+  };
+  keeperThread.push({
+    seq: 12, direction: "reply", request_id: "kp-other", inbox: "inbox-b",
+    from: "claude:keeper", body: "other reply", delivery: null
+  });
+  showKeeper();
+  expect(String(ids.page.textContent)).toContain("other reply");
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  keeperThread.push({
+    seq: 13, direction: "reply", request_id: "kp-echo", inbox: "inbox-other",
+    from: "claude:keeper", body: "old inbox reply", delivery: null
+  });
+  showKeeper();
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+  keeperThread.push({
+    seq: 14, direction: "reply", request_id: "kp-echo", inbox: "inbox-b",
+    from: "claude:keeper", body: "keeper echo", delivery: null
+  });
+  showKeeper();
+  expect(String(ids.page.textContent)).toContain("keeper echo");
+  expect(String(ids.page.textContent)).not.toContain("waiting for delivery");
+  expect(ids.status.textContent).toBe("Sent");
+  const echoedKeeper = draftBox();
+  echoedKeeper.value = "echo me";
+  (echoedKeeper.listeners as { input: () => void }).input();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
 
   view.composeTarget = "keeper:gone";
   view.keepers.delete("keeper-a");
@@ -746,5 +811,61 @@ test("lens renders one label per room and keeps actions disabled until the share
   (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(calls.length).toBe(beforeRestore);
+  expect(String(ids.page.textContent)).toContain("Posted · queued at send");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  roomThread.push({ seq: 10, from: "codex:nothextwo", body: "later room row" });
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(String(ids.page.textContent)).toContain("later room row");
+  expect(String(ids.page.textContent)).toContain("Posted · queued at send");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  roomThread.push({ seq: 9, from: "human:operator:chat:1234abcd", body: "the posted event" });
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(String(ids.page.textContent)).toContain("the posted event");
+  expect(String(ids.page.textContent)).not.toContain("queued at send");
+  expect(ids.status.textContent).toBe("Posted");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+
+  choose("member:codex:nothextwo");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", event_seq: 40 } });
+  await typeAndSend("member post");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  choose("room");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", event_seq: 41 } });
+  await typeAndSend("room post");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  roomThread.push({ seq: 40, from: "codex:nothextwo", body: "member event" });
+  choose("member:codex:nothextwo");
+  expect(String(ids.page.textContent)).toContain("member event");
+  expect(mutedLines()).toContain("Posted");
+  expect(mutedLines()).not.toContain("Posted · queued at send");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  choose("room");
+  expect(mutedLines()).toContain("Posted · queued at send");
+
+  view.keepers.set("keeper-a", { alias: "keeper-a", inbox: "inbox-a" });
+  view.keepers.set("keeper-b", { alias: "keeper-b", inbox: "inbox-b" });
+  view.composeTarget = "keeper:keeper-a";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", request_id: "kp-a" } });
+  await typeAndSend("question a");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  choose("keeper:keeper-b");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", request_id: "kp-b" } });
+  await typeAndSend("question b");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  keeperThread.push({
+    seq: 30, direction: "reply", request_id: "kp-a", inbox: "inbox-a",
+    from: "claude:keeper", body: "reply a", delivery: null
+  });
+  choose("keeper:keeper-a");
+  expect(String(ids.page.textContent)).toContain("reply a");
+  expect(mutedLines()).toContain("Sent");
+  expect(mutedLines()).not.toContain("Sent · waiting for delivery");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  choose("keeper:keeper-b");
+  expect(mutedLines()).toContain("Sent · waiting for delivery");
   link.stop();
 });

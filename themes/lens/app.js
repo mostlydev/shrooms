@@ -91,6 +91,18 @@
     return labels.catalogueEntry(name, Array.isArray(listed) ? listed : []);
   }
 
+  function effectLabel(name, need) {
+    const verb = {
+      "worker.restart": "Restart",
+      "worker.resume": "Resume",
+      "worker.pause": "Pause",
+      "worker.stop": "Stop"
+    }[name];
+    if (!verb) return name;
+    const worker = need && need.subject_id ? String(need.subject_id) : "";
+    return worker ? `${verb} ${worker}` : verb;
+  }
+
   function inputFor(need, name) {
     if (name === "blocker.answer") return { room_id: need.room_id, blocker_id: need.subject_id };
     if (name === "goal.confirm" || name === "goal.close") return { room_id: need.room_id, goal_id: need.subject_id };
@@ -112,7 +124,7 @@
     if (!entry || state.flights[key]) return;
     const args = labels.actionArgs(name, input);
     if (!args) {
-      statusEl.textContent = "That action is missing a field.";
+      releaseStatus("That action is missing a field.");
       return;
     }
     const portal = portalApi();
@@ -123,17 +135,17 @@
     if (entry.confirm) options.confirmed = true;
     if (retry && retry.args === JSON.stringify(args)) options.requestId = retry.requestId;
     state.flights[key] = true;
-    statusEl.textContent = "Sending…";
+    releaseStatus("Sending…");
     render();
     try {
       const answer = await portal.act(name, args, options);
       if (answer && answer.retry && answer.request_id) state.retries[key] = { args: JSON.stringify(args), requestId: answer.request_id };
       else delete state.retries[key];
-      statusEl.textContent = answer && answer.ok
+      releaseStatus(answer && answer.ok
         ? ((answer.result && answer.result.delivery_status) || "Live")
-        : ((answer && (answer.message || answer.code)) || "unknown");
+        : ((answer && (answer.message || answer.code)) || "unknown"));
     } catch (error) {
-      statusEl.textContent = error.message;
+      releaseStatus(error.message);
     } finally {
       delete state.flights[key];
       render();
@@ -159,16 +171,18 @@
       const entry = enabled(name);
       const known = inputFor(need, name);
       const flightKey = actionFlightKey(name, { ...known, room_id: need.room_id });
+      const label = effectLabel(name, need);
       if (!entry || !known) {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = name;
+        button.textContent = label;
         button.disabled = true;
         button.title = "Not in this portal's action catalogue.";
         row.appendChild(button);
         continue;
       }
       const subject = namedSubject(need);
+      const confirmText = label === name ? `${name} for ${subject}?` : `${label}?`;
       if (name === "blocker.answer") {
         const body = field("textarea", "composer", "Answer");
         const button = document.createElement("button");
@@ -176,7 +190,7 @@
         button.textContent = name;
         button.disabled = Boolean(state.flights[flightKey]);
         button.addEventListener("click", () => {
-          void postAction(name, { ...known, body: body.value }, `${name} for ${subject}?`);
+          void postAction(name, { ...known, body: body.value }, confirmText);
         });
         row.appendChild(body);
         row.appendChild(button);
@@ -188,10 +202,10 @@
         const evidence = field("input", "composer", "Evidence");
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = name;
+        button.textContent = label;
         button.disabled = Boolean(state.flights[flightKey]);
         button.addEventListener("click", () => {
-          void postAction(name, { ...known, status: status.value, evidence: evidence.value }, `${name} for ${subject}?`);
+          void postAction(name, { ...known, status: status.value, evidence: evidence.value }, confirmText);
         });
         row.appendChild(status);
         row.appendChild(evidence);
@@ -200,10 +214,10 @@
       }
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = name;
+      button.textContent = label;
       button.disabled = Boolean(state.flights[flightKey]);
       button.addEventListener("click", () => {
-        void postAction(name, known, `${name} for ${subject}?`);
+        void postAction(name, known, confirmText);
       });
       row.appendChild(button);
     }
@@ -406,6 +420,7 @@
     });
     button.addEventListener("click", () => { void sendCompose(room); });
     section.appendChild(button);
+    settleWaiting(room, target, key);
     if (state.statuses[key]) section.appendChild(text("p", "muted", state.statuses[key]));
 
     const list = document.createElement("ul");
@@ -455,12 +470,58 @@
       }
       if (typeof connection.loadMessages === "function") await connection.loadMessages(roomId, 50);
     } catch (error) {
-      statusEl.textContent = error.message;
+      releaseStatus(error.message);
     }
   }
 
+  function settleWaiting(room, target, key) {
+    const mark = state.awaiting[key];
+    if (!mark) return;
+    const items = threadFor(target, room);
+    if (mark.kind === "room") {
+      // The row with this event_seq acknowledges the post. A newer room row is not delivery.
+      if (state.statuses[key] !== "Posted · queued at send") return;
+      let seen = false;
+      for (const item of items) {
+        if (item && item.seq === mark.seq) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) return;
+      state.statuses[key] = "Posted";
+      delete state.awaiting[key];
+      if (state.statusKey === key) statusEl.textContent = "Posted";
+      return;
+    }
+    if (mark.kind !== "keeper" || state.statuses[key] !== "Sent · waiting for delivery") return;
+    const inbox = keeperInbox(mark.alias);
+    if (!inbox) return;
+    let replied = false;
+    for (const item of items) {
+      if (item && item.direction === "reply" && item.request_id === mark.requestId && item.inbox === inbox) {
+        replied = true;
+        break;
+      }
+    }
+    if (!replied) return;
+    state.statuses[key] = "Sent";
+    delete state.awaiting[key];
+    if (state.statusKey === key) statusEl.textContent = "Sent";
+  }
+
+  function claimStatus(key) {
+    statusState.statusKey = key;
+    statusEl.textContent = statusState.statuses[key];
+  }
+
+  function releaseStatus(text) {
+    if (statusState) statusState.statusKey = null;
+    statusEl.textContent = text;
+  }
+
   function postedStatus(target, delivery) {
-    if (delivery === "queued") return "Posted · waiting for delivery";
+    if (delivery === "queued") return "Posted · queued at send";
     if (delivery === "held") return "Posted · delivery held";
     if (delivery === "refused") {
       return target === "room" ? "Posted · no recipient was woken" : "Posted · recipient not woken";
@@ -476,10 +537,17 @@
     const portal = portalApi();
     if (!entry || !portal || !keeperReady(target) || state.flights[key]) return;
     const body = state.drafts[key] || "";
+    if (!body.trim()) {
+      state.statuses[key] = "Write a message before sending.";
+      claimStatus(key);
+      render();
+      return;
+    }
     if (state.accepted[key] === body) return;
     const args = labels.actionArgs(name, composeArgs(target, room, body));
     if (!args) {
-      statusEl.textContent = "That action is missing a field.";
+      state.statuses[key] = "That action is missing a field.";
+      claimStatus(key);
       return;
     }
     const subject = target.startsWith("keeper:")
@@ -491,21 +559,25 @@
     if (entry.confirm) options.confirmed = true;
     if (retry && retry.body === body) options.requestId = retry.requestId;
     state.flights[key] = true;
-    statusEl.textContent = "Sending…";
+    releaseStatus("Sending…");
     render();
     const answer = await portal.act(name, args, options);
     delete state.flights[key];
     const unchanged = (state.drafts[key] || "") === body;
     const delivery = answer && answer.result && answer.result.delivery_status;
     const eventSeq = answer && answer.result ? answer.result.event_seq : undefined;
+    const keeperRequest = answer && answer.result ? answer.result.request_id : undefined;
     if (answer && answer.ok && name === "room.message") {
       delete state.retries[key];
       if (typeof eventSeq !== "number") {
         state.statuses[key] = "Not confirmed: check the room before sending again";
       } else {
         state.statuses[key] = postedStatus(target, delivery);
-        if (delivery === "queued") state.accepted[key] = body;
-        else if (state.accepted[key] === body) delete state.accepted[key];
+        if (delivery === "queued") {
+          state.accepted[key] = body;
+          if (typeof eventSeq === "number") state.awaiting[key] = { kind: "room", seq: eventSeq };
+          else delete state.awaiting[key];
+        } else if (state.accepted[key] === body) delete state.accepted[key];
         if (unchanged) delete state.drafts[key];
       }
     } else if (answer && answer.ok && name === "keeper.message") {
@@ -514,8 +586,13 @@
       else if (delivery === "held") state.statuses[key] = "Not confirmed: check the conversation before sending again";
       else {
         state.statuses[key] = delivery === "queued" ? "Sent · waiting for delivery" : "Sent";
-        if (delivery === "queued") state.accepted[key] = body;
-        else if (state.accepted[key] === body) delete state.accepted[key];
+        if (delivery === "queued") {
+          state.accepted[key] = body;
+          const alias = target.slice("keeper:".length);
+          if (typeof keeperRequest === "string" && keeperRequest) {
+            state.awaiting[key] = { kind: "keeper", requestId: keeperRequest, alias };
+          } else delete state.awaiting[key];
+        } else if (state.accepted[key] === body) delete state.accepted[key];
         if (unchanged) delete state.drafts[key];
       }
     } else if (answer && answer.ok) {
@@ -538,7 +615,7 @@
       if (answer && answer.retry && answer.request_id) state.retries[key] = { body, requestId: answer.request_id };
       else delete state.retries[key];
     }
-    statusEl.textContent = state.statuses[key];
+    claimStatus(key);
     render();
   }
 
@@ -661,11 +738,12 @@
       standingEl.textContent = `Could not connect: ${report.detail || "unknown"}`;
       return;
     }
-    if (report.phase === "live") statusEl.textContent = "Live";
-    else if (report.phase === "reconnecting") statusEl.textContent = `Reconnecting… (${report.detail || "unknown"})`;
-    else if (report.phase === "connecting") statusEl.textContent = "Connecting…";
+    if (report.phase === "live") releaseStatus("Live");
+    else if (report.phase === "reconnecting") releaseStatus(`Reconnecting… (${report.detail || "unknown"})`);
+    else if (report.phase === "connecting") releaseStatus("Connecting…");
   }
 
+  let statusState = null;
   const connection = globalThis.RoomsPortal.connect({
     onChange(next) {
       if (state.roomId && next && next.rooms && !next.rooms.has(state.roomId)) state.roomId = null;
@@ -674,11 +752,14 @@
     onStatus: showStatus
   });
   const state = connection.state;
+  statusState = state;
   state.roomId = null;
   state.standing = false;
   state.composeTarget = "room";
   state.drafts = {};
   state.statuses = {};
+  state.awaiting = {};
+  state.statusKey = null;
   state.flights = {};
   state.retries = {};
   state.accepted = {};
