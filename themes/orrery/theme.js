@@ -365,7 +365,10 @@
   function ago(iso, now) {
     var at = Date.parse(str(iso));
     if (!isFinite(at)) return "";
-    var minutes = Math.max(0, Math.floor(((now || Date.now()) - at) / 60000));
+    var seconds = Math.max(0, Math.floor(((now || Date.now()) - at) / 1000));
+    // Under a minute the age is in seconds, so a new wait does not read "0m".
+    if (seconds < 60) return seconds + "s";
+    var minutes = Math.floor(seconds / 60);
     if (minutes < 60) return minutes + "m";
     if (minutes < 60 * 24) return Math.floor(minutes / 60) + "h";
     return Math.floor(minutes / (60 * 24)) + "d";
