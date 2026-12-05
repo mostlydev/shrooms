@@ -3,8 +3,8 @@ import type { TalkingStickService } from "../service.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
-import type { GenerationRow, HoldReason } from "./state.js";
-import { holdRemedy } from "./hold-remedy.js";
+import type { DesiredState, GenerationRow, HoldReason } from "./state.js";
+import { holdRemedy, removeRemedy, staleLabel, staleReason, type StaleReason } from "./hold-remedy.js";
 import { sanitizeRpcFailure, type Harness, type SanitizedRpcFailure } from "./adapter.js";
 
 // What the server asks of the room. It never writes presence or model
@@ -55,8 +55,30 @@ export interface RoomBridge {
    * keeper, once per (worker, generation, reason). True when this call announced it.
    */
   noticeHold?(input: HeldWorkerNotice): boolean;
+  /**
+   * Once per server startup (`bootId`): each designated keeper gets one summary
+   * of every held worker in its rooms, including holds announced before the
+   * restart, and each hold not yet announced is reserved.
+   * Workers in a room without a keeper, or in no room, are left to noticeHold.
+   * Returns how many workers the digests covered.
+   */
+  noticeHoldDigest?(input: HeldWorkerDigestEntry[], bootId: string): number;
+  /** Re-arms that startup's summaries that definitely never reached their keeper. */
+  rearmHoldDigest?(bootId: string): number;
+  /** Releases this startup's unsent summaries that can no longer be sent, so their new holds reach each room's current keeper. */
+  invalidateHoldDigests?(): number;
+  /** Records the server's new startup before any notice; earlier summaries become unsendable at once. */
+  beginHoldDigestStartup?(bootId: string): number;
   /** Dispatches held-worker notices still waiting for their keeper. */
   flushHoldNotices?(): Promise<void>;
+}
+
+export interface HeldWorkerDigestEntry extends HeldWorkerNotice {
+  /** The folder is gone; the hold above is kept. */
+  folder_missing: boolean;
+  /** Server startups it has stayed held across. */
+  hold_boot_count: number;
+  desired: DesiredState;
 }
 
 export interface HeldWorkerNotice {
@@ -83,6 +105,61 @@ export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
     : "";
   return `Server worker ${input.worker_id} is held (${reasonLabel}, ${when}) in ${input.cwd}. ` +
     `Next: ${remedy}${contextNote}`;
+}
+
+/** The operator's choices for one held worker, each a command or step, removal always last. */
+export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id" | "hold_reason" | "folder_missing" | "desired">): string[] {
+  const choices: string[] = [];
+  const next = entry.hold_reason === "folder_missing" ? `tt server resume ${entry.worker_id}` : holdRemedy(entry.worker_id, entry.hold_reason);
+  choices.push(entry.folder_missing ? `restore the folder, then ${next}` : next);
+  choices.push(`or remove it: ${removeRemedy(entry.worker_id, entry.desired)}`);
+  return choices;
+}
+
+/** A summary's body stays under this many UTF-8 bytes, well inside the 24 KiB native envelope. */
+export const HELD_WORKER_DIGEST_MAX_BYTES = 16 * 1024;
+
+/** Most actionable first: a missing folder, then any other stale worker, then plain holds; then by room and worker. */
+function digestRank(entry: HeldWorkerDigestEntry & { room_open: boolean }): number {
+  const stale = staleReason(entry, entry.room_open);
+  return stale === "folder_missing" ? 0 : stale ? 1 : 2;
+}
+
+/**
+ * The one summary a keeper gets after a server restart: every held worker in
+ * its rooms, its room, its hold, whether its folder is gone or it looks stale,
+ * and the operator's choices. Whole entries are listed up to `maxBytes`; the
+ * rest are counted in a last line pointing at the full list. A keeper relays
+ * these; it removes nothing itself.
+ */
+export function heldWorkerDigestText(entries: ReadonlyArray<HeldWorkerDigestEntry & { room_path: string; room_open: boolean }>,
+  maxBytes = HELD_WORKER_DIGEST_MAX_BYTES): string {
+  const count = entries.length;
+  const ordered = [...entries].sort((a, b) => digestRank(a) - digestRank(b) ||
+    a.room_path.localeCompare(b.room_path) || a.worker_id.localeCompare(b.worker_id));
+  const lines = [`The server restarted with ${count} held worker${count === 1 ? "" : "s"} in your rooms. ` +
+    "Each needs the operator; none starts until one of these is run."];
+  const size = (text: string) => Buffer.byteLength(text, "utf8") + 1;
+  const more = (left: number) => `... and ${left} more held worker${left === 1 ? "" : "s"}. Run tt server status for the full list.`;
+  let used = size(lines[0]);
+  for (const [index, entry] of ordered.entries()) {
+    const stale: StaleReason | null = staleReason(entry, entry.room_open);
+    const state = [`held: ${entry.hold_reason}`, ...(entry.folder_missing ? ["folder missing"] : []),
+      ...(stale && stale !== "folder_missing" ? [`stale: ${staleLabel(stale, entry.hold_boot_count)}`]
+        : stale ? ["stale"] : [])].join(" · ");
+    const block = [`- ${entry.worker_id} in ${entry.room_path} · ${state}`,
+      ...heldWorkerChoices(entry).map((choice) => `    ${choice}`)];
+    const blockBytes = block.reduce((total, line) => total + size(line), 0);
+    const left = ordered.length - index - 1;
+    // Room is kept for the closing count whenever anything might still follow.
+    if (used + blockBytes + (left ? size(more(left)) : 0) > maxBytes) {
+      lines.push(more(ordered.length - index));
+      return lines.join("\n");
+    }
+    lines.push(...block);
+    used += blockBytes;
+  }
+  return lines.join("\n");
 }
 
 export function createRoomBridge(service: TalkingStickService, options: { dataDir?: string; hostId?: string } = {}): RoomBridge {
@@ -201,6 +278,13 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
       service.rearmWorkerHoldDelivery(input);
       return false;
     },
+    noticeHoldDigest(entries, bootId) {
+      return service.recordWorkerHoldDigests(entries.map((entry) => ({ ...entry, body: heldWorkerNoticeText(entry) })), bootId,
+        (group) => heldWorkerDigestText(group));
+    },
+    rearmHoldDigest(bootId) { return service.rearmHoldDigests(bootId); },
+    invalidateHoldDigests() { return service.invalidateHoldDigests(); },
+    beginHoldDigestStartup(bootId) { return service.beginHoldDigestStartup(bootId); },
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
     }

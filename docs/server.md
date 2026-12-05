@@ -143,8 +143,9 @@ Each worker gets the rooms skill bootstrap for the room resolved from its worksp
   when envelopes are waiting behind the active turn), instead of `standby`.
 - `/who` lists the current room's workers, joined or not, with its state, turn duration, queued count,
   unrestricted permission mode when set, and the action that unblocks it.
-- `/rooms` counts headless and blocked workers in each room. A worker whose room isn't open yet
-  gets a row of its own, and Enter opens that room.
+- `/rooms` counts running headless workers in each room, and held, stale, folder-missing and
+  blocked ones apart from them. A worker whose room isn't open yet gets a row of its own, and
+  Enter opens that room.
 - The header shows a short marker while a worker in the room is blocked.
 
 `tt server status` shows the same states with process detail. When a worker is waiting or
@@ -161,6 +162,35 @@ held:
 | `crash_loop` | Check `tt server logs`, fix the cause, then resume the worker. |
 | `resume_failed` | The harness rejected resuming the recorded conversation (or a live reconnect failed). Starting fresh drops saved conversation context: use `tt server restart <worker> --fresh` when you want a new conversation. |
 | `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. |
+| `folder_missing` | The worker's folder is gone; the record is kept. Restore the folder and the server starts it again, or stop and remove the worker. |
+
+### Running, held and stale workers
+
+Running totals in `tt server status` (`Workers: … running`, and `summary` in `--json`),
+`tt status <set>`, chat `/set` and chat `/rooms` count only workers that should run and can.
+Held, paused and stopped workers, and workers whose folder is gone, are counted on their own
+as held, stale and folder missing.
+
+Every worker reports `folder_missing` (its `cwd` is gone), whatever hold it already had: a
+worker held for `auth_required` whose folder then disappears keeps `hold_reason:
+"auth_required"` and also shows `folder_missing: true`. The server never replaces an existing
+hold with `folder_missing`.
+
+A worker is **stale** (`stale: true`, with one `stale_reason`) when it looks abandoned. The
+first rule that applies wins:
+
+1. `folder_missing`: its folder does not exist.
+2. `room_missing`: it is held, and no open room matches its folder (the room `tt join` there
+   would use). Readers that have no room database leave this unknown rather than guess.
+3. `held_across_restarts`: it has stayed held across at least `STALE_HOLD_BOOT_COUNT` (2)
+   server startups. `workers.hold_boot_count` counts those startups and returns to 0
+   whenever the hold clears: on resume, restart, an automatic release such as a restored
+   folder, or any other writer.
+
+Nothing removes a stale worker automatically. Its status line shows the choices: restore the
+folder, then `tt server resume <worker>` (or the hold's own command, such as
+`tt server restart <worker> --fresh`), or remove it with `tt server stop <worker>`, then
+`tt server remove <worker>`.
 
 At startup the daemon serializes worker launches one at a time (including auth checks) and spaces subsequent due workers apart so a machine reboot does not stampede harnesses. Transient startup timeouts and uncompleted auth probes retry boundedly with backoff and jitter inside the same generation after confirming any spawned child has exited; definite auth failures (`auth_required`, parsed `wrong_auth_mode`) and explicit protocol resume rejections are never retried automatically.
 
@@ -534,7 +564,8 @@ another base finds either the old state or the marker, never an empty data direc
 `<state>/server.sqlite` (mode 0600) has its own migrations:
 
 - `workers`: the spec, desired state (`running`, `paused`, `stopped`), `desired_version`, a hold
-  reason, the next allowed start, and a one-shot fresh-start flag.
+  reason, the next allowed start, a one-shot fresh-start flag, and `hold_boot_count`, the server
+  startups the worker has stayed held across (migration 6; a trigger resets it when the hold clears).
 - `generations`: one row per started process, with its exact pid, start time, process group,
   native session id and observed state. The states are:
   - `starting`, `idle`, `busy`;
@@ -646,6 +677,57 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   restart and clears by itself once the old process exits. A room with no keeper still gets the event in its history and `tt chat`. A folder
   that no room covers yet is announced once a room exists for it. On the first tick after an
   upgrade, workers that were already held are each announced once.
+- **Post-boot summary.** After a server start, held-worker notices wait until boot has settled:
+  the first tick has checked every folder, and each worker that should run is running or held
+  (boot starts are paced one at a time, so a worker still waiting its turn is not yet a hold).
+  The summary goes after at most five minutes even if starts are still pending. Then each
+  designated keeper gets one summary per server startup of every held worker in its rooms,
+  including holds already announced one by one before the restart: the room, the hold, whether
+  the folder is gone or the worker is stale, and the operator's choices. Missing folders and
+  other stale workers are listed first, then by room and worker. Whole entries are listed up to
+  16 KiB of UTF-8 (the native envelope allows 24 KiB); the rest are counted in a closing line,
+  `... and N more held workers. Run tt server status for the full list.`
+  - Nothing of the summary is written to a room's history. A hold not announced before gets
+    only its own `worker_held` event in its own room, and is reserved in
+    `keeper_worker_notices` with `digest_seq` pointing at the summary, so later ticks do not
+    announce it again one by one. Earlier per-worker deliveries are left as they were.
+  - A keeper with exactly one hold, new at this startup, gets that hold's ordinary notice.
+    Otherwise the summary is a keeper delivery of its own: a negative `event_seq` that no room
+    event has, its text in `digest_body`, and `digest_boot` naming the startup. A unique index on
+    `(inbox_id, digest_boot)` allows one per keeper per startup, so a retry or a later tick adds
+    nothing and the next startup sends a new one. The envelope header reads
+    `[talking-stick] held workers across your rooms · server summary · ack: tt ack <token>`;
+    each listed worker names its own room. The row is kept against the first of the keeper's
+    covered rooms.
+  - It is a keeper delivery like any other: when the keeper is unreachable it is recorded as
+    definitely unsent, tried again after five minutes during the same startup, delivered once
+    when the keeper reattaches in place, and acknowledged with `tt ack` once.
+  - One rule decides whether a summary may be sent, checked when a delivery is claimed, again
+    just before it is written, and in every retry and re-arm: (1) it belongs to the current
+    server startup, recorded in the room database (`keeper_digest_epoch`) by the server before
+    it sends any notice, and (2) every room in its coverage record (`keeper_digest_rooms`,
+    written with the summary and never changed) still exists and still names its keeper. A
+    summary with no coverage record is never sent. Nothing else about the row can make it
+    sendable, so a summary from an earlier startup, even one still being sent when the server
+    restarts, never reaches the keeper; the new startup's summary covers the same holds.
+    Earlier unsent summaries are also marked `superseded` for anyone reading the table. Sent
+    and acknowledged summaries, and their tokens, are left alone.
+  - If a room that an unsent summary covers is reassigned, loses its keeper, or is deleted,
+    the summary is marked `digest_invalid`. The holds it was first to announce then get an
+    ordinary notice, on their existing room event, for each room's current keeper; nothing
+    new is written to a room, and holds announced before the restart are not announced again.
+    Holds are released only when that same step moves a summary of the current startup that
+    definitely never left (pending, or failed before any write) to `digest_invalid`; a summary
+    that was sent, may have been sent, is being sent, or belongs to an earlier startup releases
+    nothing, so no hold is announced twice. Deleting a room removes the coverage record of every
+    summary that covers it, in the same transaction, so none of them can be sent again and no
+    record names a deleted room. A summary being sent at that moment is stopped by the pre-write
+    check; if it settles as not written, the next notice pass voids it and releases its holds.
+    A keeper never hears about a room it no longer keeps.
+  - If the keeper is unregistered, its summaries and their coverage go with it; the holds stay
+    recorded in their rooms and are not announced again.
+  - Holds in a room without a keeper, or in no room, take the per-worker path above. A hold
+    that happens later gets its own notice as before.
 - **When a generation ends**, its written inputs become `uncertain`, any request still pending
   expires, and nothing carries over to the next generation. A new generation never inherits a writer
   lease: tt's own lease and guardian rules apply to each worker like any member.

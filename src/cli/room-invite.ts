@@ -547,7 +547,8 @@ async function inviteHeadless(
           } else if (applied.previousRow) {
             rollback.db.prepare(
               `UPDATE workers
-               SET spec_json = ?, desired = ?, desired_version = ?, fresh_next = ?, restart_next = ?, hold_reason = ?, next_start_at = ?
+               SET spec_json = ?, desired = ?, desired_version = ?, fresh_next = ?, restart_next = ?, hold_reason = ?, next_start_at = ?,
+                 hold_boot_count = ?
                WHERE worker_id = ?`
             ).run(
               applied.previousRow.spec_json,
@@ -557,6 +558,7 @@ async function inviteHeadless(
               applied.previousRow.restart_next,
               applied.previousRow.hold_reason,
               applied.previousRow.next_start_at,
+              applied.previousRow.hold_boot_count ?? 0,
               applied.workerId
             );
           }

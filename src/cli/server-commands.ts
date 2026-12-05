@@ -31,7 +31,9 @@ import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from 
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
-import { hasUnrestrictedPermissions, readServerDaemonStatus, readServerWorkers } from "../server/snapshot.js";
+import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
+  workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
+import { staleLabel, staleRemedy } from "../server/hold-remedy.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
@@ -178,13 +180,29 @@ export function parseEnvReference(raw: string): EnvReference {
   fail(`--env ${name} takes literal:VALUE (only for values that are not secret).`);
 }
 
-function describeStatus(store: ServerStore) {
+function describeStatus(store: ServerStore, dataDir: string) {
+  const rooms = readRoomPresence(dataDir);
+  let workers: Array<Omit<ServerWorkerStatus, "generation_process_started_at">>;
+  try {
+    workers = withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen)
+      .map(({ generation_process_started_at: _startedAt, ...worker }) => worker);
+  } finally {
+    rooms.close();
+  }
   return {
-    workers: readServerWorkers(store.db).map(({ generation_process_started_at: _startedAt, ...worker }) => worker),
+    summary: workerTotals(workers),
+    workers,
     recent_requests: store.recentApprovals().map((approval) => ({ approval_id: approval.approval_id, worker_id: approval.worker_id,
       generation: approval.generation, tool: approval.tool, summary: approval.summary, status: approval.status,
       requested_at: approval.requested_at }))
   };
+}
+
+/** Running never includes held, paused, stopped or folder-missing workers; those are counted on their own. */
+export function workerTotalsLine(totals: WorkerTotals): string {
+  return [`Workers: ${totals.running} running`, `${totals.held} held`, `${totals.stale} stale`,
+    `${totals.folder_missing} folder missing`, ...(totals.paused ? [`${totals.paused} paused`] : []),
+    ...(totals.stopped ? [`${totals.stopped} stopped`] : [])].join(" · ");
 }
 
 function cliEntry(): string {
@@ -221,18 +239,25 @@ interface DaemonSummary {
   state_dir: string | null;
 }
 
+/**
+ * Workers a server restart stops and starts again: a live process, or one that
+ * should run and can. A held worker, or one whose folder is gone, does not start.
+ */
 function countActiveWorkersInDb(databasePath: string): number {
   if (!fs.existsSync(databasePath)) return 0;
   try {
     const db = openSqlite(databasePath, { readonly: true, timeout: 1_000 });
     try {
-      const row = db.prepare<[], { n: number }>(`
-        SELECT COUNT(DISTINCT w.worker_id) AS n
+      const rows = db.prepare<[], { spec_json: string; desired: string; hold_reason: string | null; live: number }>(`
+        SELECT w.spec_json, w.desired, w.hold_reason,
+          EXISTS (SELECT 1 FROM generations g WHERE g.worker_id = w.worker_id AND g.ended_at IS NULL) AS live
         FROM workers w
-        LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.ended_at IS NULL
-        WHERE w.desired = 'running' OR g.generation IS NOT NULL
-      `).get();
-      return row?.n ?? 0;
+      `).all();
+      return rows.filter((row) => {
+        if (row.live) return true;
+        if (row.desired !== "running" || row.hold_reason) return false;
+        try { return !folderMissing((JSON.parse(row.spec_json) as WorkerSpec).cwd); } catch { return false; }
+      }).length;
     } finally {
       db.close();
     }
@@ -686,7 +711,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   if (state.kind === "none" && readOnly) {
     // No server state yet: an empty answer, without creating any.
     if (action === "approvals" && parsed.positionals[1] === "show") fail("No such request.");
-    const empty = { daemon: "stopped", socket_path: null, workers: [], recent_requests: [] };
+    const empty = { daemon: "stopped", socket_path: null, summary: workerTotals([]), workers: [], recent_requests: [] };
     printResult(parsed, action === "approvals" ? { recent_requests: [] } : empty,
       () => action === "approvals" ? "No permission requests." : "No workers.");
     return;
@@ -705,7 +730,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "status" || action === "approvals") {
-      const status = describeStatus(store);
+      const status = describeStatus(store, dataDir);
       const liveness = options.liveness ?? systemProcessLiveness();
       const socketPath = resolveLiveServerSocket(paths, liveness);
       const daemon = readServerDaemonStatus(paths.lock, liveness);
@@ -722,16 +747,21 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
             .join("\n") || "No permission requests.";
         }
         const now = new Date();
-        const workerLines = workers.map((w) => `${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
+        const workerLines = workers.flatMap((w) => [`${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
           `${w.generation ? `#${w.generation.generation} ${w.generation.state}` : "never started"}${w.stop_reason ? ` · ${w.stop_reason}` : ""}` +
+          `${w.folder_missing ? " · folder missing" : ""}` +
+          `${w.stale_reason && w.stale_reason !== "folder_missing" ? ` · stale: ${staleLabel(w.stale_reason, w.hold_boot_count)}` : w.stale ? " · stale" : ""}` +
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? `  ${w.queued_inputs} queued` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
-          `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`);
+          `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
+          // A stale worker's choices, removal included.
+          ...(w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired)}`] : [])]);
         const lines = [
           ...(socketPath ? [`Socket: ${socketPath}`] : []),
+          ...(status.workers.length ? [workerTotalsLine(status.summary)] : []),
           ...(workerLines.length ? workerLines : ["No workers."])
         ];
         return lines.join("\n");

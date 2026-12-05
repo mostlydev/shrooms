@@ -969,6 +969,38 @@ const migrations: Migration[] = [
     id: 55,
     name: "keeper_proof_root",
     up: `ALTER TABLE keeper_inboxes ADD COLUMN proof_root TEXT;`
+  }, {
+    id: 56,
+    name: "keeper_worker_notice_digest",
+    // The post-boot summary. Each held worker keeps only its own room event;
+    // the summary is one keeper delivery whose text lives on the row
+    // (digest_body), never in a room's history. Its event_seq is negative, so
+    // it never clashes with a room event's per-worker delivery, and
+    // digest_boot makes it one per keeper inbox per server startup.
+    // keeper_digest_epoch holds the current startup, written by the server
+    // before it sends any notice; keeper_digest_rooms is the exact, unchanging
+    // set of rooms a summary covers. A summary is sendable only while it is of
+    // the current startup and every covered room exists and is still kept by
+    // its keeper (keeperDigestSendable in service.ts). A hold first announced
+    // by a summary points at it through digest_seq.
+    up: `ALTER TABLE keeper_worker_notices ADD COLUMN digest_seq INTEGER;
+    ALTER TABLE keeper_deliveries ADD COLUMN digest_body TEXT;
+    ALTER TABLE keeper_deliveries ADD COLUMN digest_boot TEXT;
+    CREATE UNIQUE INDEX keeper_deliveries_digest_boot ON keeper_deliveries (inbox_id, digest_boot)
+      WHERE digest_boot IS NOT NULL;
+    CREATE TABLE keeper_digest_rooms (
+      event_seq INTEGER NOT NULL,
+      room_id TEXT NOT NULL,
+      PRIMARY KEY (event_seq, room_id)
+    );
+    CREATE INDEX keeper_digest_rooms_room ON keeper_digest_rooms (room_id);
+    CREATE TABLE keeper_digest_epoch (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      boot TEXT NOT NULL
+    );
+    CREATE TRIGGER keeper_digest_deleted AFTER DELETE ON keeper_deliveries
+      WHEN OLD.digest_body IS NOT NULL
+      BEGIN DELETE FROM keeper_digest_rooms WHERE event_seq = OLD.event_seq; END;`
   }
 ];
 

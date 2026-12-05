@@ -31,3 +31,49 @@ export function holdRemedy(workerId: string, reason: HoldReason): string {
   if (FRESH_HOLDS.has(reason)) return `tt server restart ${workerId} --fresh`;
   return "tt server status";
 }
+
+/** A held worker counts as stale once it has stayed held across this many server startups. */
+export const STALE_HOLD_BOOT_COUNT = 2;
+
+/**
+ * Why a worker looks abandoned, most concrete first: its folder is gone, then
+ * it is held with no open room for its folder, then it has stayed held across
+ * STALE_HOLD_BOOT_COUNT startups. Nothing here removes a worker.
+ */
+export type StaleReason = "folder_missing" | "room_missing" | "held_across_restarts";
+
+/**
+ * The one stale reason that applies, in that precedence. `roomOpen` is null
+ * when the room database was not consulted, so room_missing is never guessed.
+ */
+export function staleReason(worker: { hold_reason: HoldReason | null; folder_missing: boolean; hold_boot_count: number },
+  roomOpen: boolean | null = null): StaleReason | null {
+  if (worker.folder_missing) return "folder_missing";
+  if (!worker.hold_reason) return null;
+  if (roomOpen === false) return "room_missing";
+  return worker.hold_boot_count >= STALE_HOLD_BOOT_COUNT ? "held_across_restarts" : null;
+}
+
+/** A short label for a stale reason, as status lines show it. */
+export function staleLabel(reason: StaleReason, holdBootCount = STALE_HOLD_BOOT_COUNT): string {
+  if (reason === "folder_missing") return "folder missing";
+  if (reason === "room_missing") return "no open room";
+  return `held across ${holdBootCount} restarts`;
+}
+
+/** Removing a worker is never the only choice offered, and a running one is stopped first. */
+export function removeRemedy(workerId: string, desired: "running" | "paused" | "stopped"): string {
+  return desired === "stopped" ? `tt server remove ${workerId}`
+    : `tt server stop ${workerId}, then tt server remove ${workerId}`;
+}
+
+/**
+ * What clears a stale worker, with removal as the alternative. `next`, when
+ * given, is a more specific fix for its hold (for example a start remedy).
+ */
+export function staleRemedy(workerId: string, reason: StaleReason, hold: HoldReason | null,
+  desired: "running" | "paused" | "stopped", next?: string): string {
+  const remove = `or remove it: ${removeRemedy(workerId, desired)}`;
+  const fix = next ?? (hold && hold !== "folder_missing" ? holdRemedy(workerId, hold) : `tt server resume ${workerId}`);
+  return reason === "folder_missing" ? `restore the folder, then ${fix}; ${remove}` : `${fix}; ${remove}`;
+}

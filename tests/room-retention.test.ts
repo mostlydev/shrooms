@@ -171,6 +171,8 @@ test("room deletion clears every room-owned table discovered through sqlite_mast
     event_seq, recipients_json, created_at) VALUES ('request', ?, ?, 'fixture', -1, '[]', ?)`)
     .run(room, operator, now().toISOString());
   db.prepare("INSERT INTO visitor_replies (request_id, event_seq) VALUES ('request', -2)").run();
+  // A keeper summary's coverage of this room; room deletion voids the summary and removes it.
+  db.prepare("INSERT INTO keeper_digest_rooms (event_seq, room_id) VALUES (-1, ?)").run(room);
 
   // These ids are provenance owned by a different entity. The tests for
   // those owners define how long the records themselves can survive.
@@ -183,7 +185,10 @@ test("room deletion clears every room-owned table discovered through sqlite_mast
   // Older schema entries use explicit deletes or nullable references.
   const manual = new Set([
     "path_rooms.room_id", "room_members.room_id", "room_events.room_id",
-    "visitor_requests.room_id", "room_set_members.room_id", "room_moves.destination_room_id"
+    "visitor_requests.room_id", "room_set_members.room_id", "room_moves.destination_room_id",
+    // No cascade on purpose: a summary's coverage never narrows silently. Deleting a room voids
+    // every summary covering it and removes their coverage in the same transaction.
+    "keeper_digest_rooms.room_id"
   ]);
 
   expect(service.leaveRoom({ room_id: room, agent_id: operator }).status).toBe("room_deleted");

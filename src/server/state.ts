@@ -43,6 +43,8 @@ export interface WorkerRow {
   fresh_next: number;
   /** Set by an operator's restart: the running generation is stopped and started again. */
   restart_next: number;
+  /** Server startups this worker has stayed held across; 0 whenever it is not held. */
+  hold_boot_count: number;
 }
 
 /** A sibling generation the room already found eligible to stop, fenced by identity and desired version. */
@@ -217,6 +219,14 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 5,
   up: `UPDATE audit SET actor = 'server' WHERE actor = 'supervisor';
   UPDATE approvals SET decided_by = 'server' WHERE decided_by = 'supervisor';`
+}, {
+  id: 6,
+  // How many server startups a worker has stayed held across. The trigger
+  // resets it wherever a hold clears, including writers that predate it.
+  up: `ALTER TABLE workers ADD COLUMN hold_boot_count INTEGER NOT NULL DEFAULT 0;
+  CREATE TRIGGER workers_hold_cleared AFTER UPDATE OF hold_reason ON workers
+    WHEN NEW.hold_reason IS NULL AND NEW.hold_boot_count != 0
+    BEGIN UPDATE workers SET hold_boot_count = 0 WHERE worker_id = NEW.worker_id; END;`
 }, {
   // Migration 6 belongs to the stale-worker counters.
   id: 7,
@@ -470,6 +480,11 @@ export class ServerStore {
     if (changed.changes !== 1) return false;
     this.audit(at, "server", "hold_released", workerId, { reason });
     return true;
+  }
+
+  /** One more server startup for every worker still held from before it. */
+  countHeldStartup(): number {
+    return this.db.prepare("UPDATE workers SET hold_boot_count = hold_boot_count + 1 WHERE hold_reason IS NOT NULL").run().changes;
   }
 
   setNextStart(workerId: string, at: string | null): void {

@@ -2,6 +2,7 @@ import { reconfirmLabel } from "./open-summary.js";
 import type { ChatModalKey } from "./chat-input.js";
 import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
 import { formatRelativeTime } from "./output.js";
+import { staleLabel } from "../server/hold-remedy.js";
 import { roomStateLabel, setGoalRollupLabel, setKeeperLabel, setStatusSummaryLine, stickLabel, type SetStatusRoom, type SetStatusView } from "./set-status.js";
 import { agentStyle, paintStyle, themeStyle } from "./theme.js";
 
@@ -105,10 +106,14 @@ function roomLines(room: SetStatusRoom, selected: boolean, width: number, contex
   // Agents only, as in the summary line; an operator's own console is not an agent.
   const live = room.members.filter((member) => member.live && member.kind === "agent").length;
   const held = room.workers?.filter((worker) => worker.hold_reason).length ?? 0;
+  const stale = room.workers?.filter((worker) => worker.stale).length ?? 0;
+  const missing = room.workers?.filter((worker) => worker.folder_missing).length ?? 0;
   // What needs the operator comes first, so a narrow row keeps it.
   const parts = [
     roomStateLabel(room),
     ...(held ? [`${held} held`] : []),
+    ...(stale ? [`${stale} stale`] : []),
+    ...(missing ? [`${missing} folder missing`] : []),
     ...(room.blockers.length ? [count(room.blockers.length, "blocker")] : []),
     ...(room.goals.length ? [count(room.goals.length, "goal")] : []),
     ...(room.state === "open" ? [`stick ${sanitizeChatText(stickLabel(room))}`, `${live} live`] : []),
@@ -127,11 +132,15 @@ function roomLines(room: SetStatusRoom, selected: boolean, width: number, contex
     for (const blocker of room.blockers) lines.push(warn(`     ${reconfirmLabel(blocker.blocker_id, blocker.needs_reconfirm)} · ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
   }
   for (const worker of room.workers ?? []) {
-    if (!worker.hold_reason) {
+    if (!worker.hold_reason && !worker.stale) {
       if (selected) lines.push(`     ${sanitizeChatText(worker.worker_id)} (${worker.harness}) · ${sanitizeChatText(worker.state)}`);
       continue;
     }
-    const heldLine = `     ! ${sanitizeChatText(worker.worker_id)} (${worker.harness}) held: ${worker.hold_reason}`;
+    // The original hold stays visible beside a missing folder or a stale state.
+    const extras = [...(worker.folder_missing ? ["folder missing"] : []),
+      ...(worker.stale_reason && worker.stale_reason !== "folder_missing" ? [`stale: ${staleLabel(worker.stale_reason, worker.hold_boot_count)}`] : [])];
+    const heldLine = `     ! ${sanitizeChatText(worker.worker_id)} (${worker.harness}) ${worker.hold_reason ? `held: ${worker.hold_reason}` : sanitizeChatText(worker.state)}` +
+      extras.map((extra) => ` · ${extra}`).join("");
     const fix = `→ ${sanitizeChatText(worker.remedy ?? "tt server status")}`;
     if (width < NARROW_COLUMNS) lines.push(warn(heldLine), warn(`       ${fix}`));
     else lines.push(warn(`${heldLine} ${fix}`));
