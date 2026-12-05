@@ -1,0 +1,276 @@
+# The portal: one data, event and action layer, with pluggable themes
+
+Status: P1 implemented. The snapshot model, read-only CLI export, cross-room event follower and chat overview are available. The HTTP portal and themes are planned. Each stage in the plan below lands as its own pull request and updates this page to say what is built.
+
+## What it is for
+
+The operator wanted the binary to expose room data as JSON with a subscription to changes, and front ends ("themes") that share a common set of information and actions and each decide what to show. So there is one shared layer that says what is true and what can be done, and any number of themes that decide how to show it.
+
+## The design in one page
+
+- **One model.** A single versioned JSON snapshot describes everything a front end might show: keepers, rooms, agents and their state, goals, shared goals, blockers, workers, and a ready-made list of what needs the operator. The same model is available three ways: `rooms snapshot --json` for scripts, an HTTP endpoint for themes, and a stream of changes for both.
+- **One command hosts it.** `rooms portal` is a foreground command the operator starts, like `rooms chat`. It is not part of the server daemon. It reads the room database and the server's status exactly as every other `rooms` command does.
+- **Changes are pushed, the snapshot is the truth.** The stream sends whole replaced objects ("this room is now this"), not diffs a theme has to apply. If a theme falls behind or reconnects after too long, it is told to load the snapshot again. A theme can never end up subtly wrong.
+- **Actions are a fixed catalogue.** Each one calls the same code path as the matching `rooms` command, as the operator. A theme can never do more than the command line can, and it can only call the actions it declared.
+- **A theme is a folder of static files with a manifest.** No inline code, no network access except the local portal, no shell.
+- **Live worker control is the same layer, not a second one.** A worker's turn phase and ages are fields of the worker in the model. Interrupt and steer are actions in the catalogue that call the worker-control code.
+
+## What already exists, and what does not
+
+Read from the deployed 0.47.0 source.
+
+Exists and is reused:
+- Every read the model needs is already a method that anyone may call without joining a room: rooms, room state, goals and set goals with rollups, blockers, keepers, saved sets and their status, room events, and the server's worker status.
+- Room events have one sequence number across all rooms, so one cursor can cover everything. P1 adds the host-wide read query.
+- The loopback approval pages already show the right habits for a local web page: bind to 127.0.0.1, check the Host header exactly, check Origin on writes, strict response headers.
+- Skills ship as a folder next to the binary in each release. Themes can ship the same way.
+
+Does not exist and has to be built:
+- No general local web server, router or JSON API. The approval page server serves one request and exits.
+- No HTTP push. P1 follows the global database cursor from the CLI. P2 adds the live model stream.
+- Many changes produce no event at all: an agent going quiet or lost, a keeper becoming unreachable, a worker's state in the server database, saved-set changes. The portal has to notice these itself.
+- "Operator" today means "the caller's id starts with `human:`", which any process run from a plain shell gets. The web layer therefore has to carry its own protection.
+- Sending an ordinary message, or raising a blocker, requires being a member of the room. The chat console solves this by joining as an observer.
+
+## 1. Data model and versioning
+
+### The snapshot
+
+```
+GET /api/v1/snapshot          rooms snapshot --json
+{
+  "api": 1,
+  "launch": "…",              // identifies this run of the portal
+  "rev": 412,                 // position in the change stream at the moment of the snapshot
+  "generated_at": "…",
+  "operator": { "id": "human:…" },
+  "needs":   [ … ],           // what needs the operator, in order
+  "keepers": [ … ],
+  "rooms":   [ … ],
+  "sets":    [ … ],
+  "shared_goals": [ … ],
+  "workers": [ … ]
+}
+```
+
+- **room**: id, name, path, state (open, down, moving), keeper alias or null, the stick holder, `agents`, `goals`, `blockers`, counts, the last message (who, when, first line), last activity time.
+- **agent** (a room member): id, harness, `state`, a short "doing" line when known, since when. `state` is one of `working`, `idle`, `stick`, `held`, `lost`. This is the single place where raw membership, liveness and worker status are folded into the five states every mockup used, so themes do not each invent the rule.
+- **goal**: id, title, done-when, open or closed, needs-reconfirm, the shared goal it belongs to if any.
+- **shared_goal**: id, title, done-when, the rooms it spans, how many of their goals are closed.
+- **blocker**: id, title, body, who raised it, when, needs-reconfirm.
+- **keeper**: alias, harness, reachable, the rooms and sets it keeps.
+- **set**: name, member folders, keeper approval.
+- **worker**: id, harness, room id, desired state, hold reason and its remedy text, generation state, queued inputs. With live worker control: turn phase, turn start, last event time.
+- **needs**: one entry per thing that needs the operator: an open blocker, a held worker, an item waiting to be reconfirmed. Each has a kind, the room, one sentence, and the names of the actions that deal with it. Lost agents are listed last and marked as informational. Every theme gets the same list in the same order.
+
+Messages are not in the snapshot. A room's messages are fetched when a theme opens that room:
+
+```
+GET /api/v1/rooms/<room-id>/messages?before=<seq>&limit=50
+```
+
+### Versioning rules
+
+- The version is in the path (`/api/v1/`) and in every response (`"api": 1`).
+- Within a version, fields and list entries may be added, never removed or changed in meaning. Themes must ignore fields they do not know.
+- Enumerations may grow. A theme must show an unknown `state` or `kind` as "unknown" rather than break. The contract says so and the theme test checks it.
+- A breaking change becomes `/api/v2/`. The previous version keeps working for at least one release, and `rooms portal` refuses to start a theme whose manifest asks for a version it does not serve, with a plain message.
+- `GET /api/v1/meta` reports the binary version, the API versions served, and the catalogue of data sections and actions this build has. A theme uses it to hide what is absent, for example interrupt before live worker control lands.
+
+### P1 CLI behavior
+
+Run `rooms snapshot --json` for a consistent view of the room database. Worker status comes from a separate read-only server snapshot. Check `workers_problem` before interpreting a missing worker roster. This command does not initialize or migrate a profile. In chat, `/snapshot` summarizes operator attention and `/rooms` navigates to the rooms.
+
+For P1 CLI output, `launch` is null and `rev` is the room database's durable event sequence at the snapshot. Long-running streams and HTTP launch IDs are separate in P2.
+
+The agent state rule is ordered: a known lost or inactive member is lost, an exactly matched held worker is held, the room owner has the stick, a matched worker doing a turn is working, and other live members are idle. A pane without a stick or a trusted activity signal is idle. A headless worker without a matching live room member appears only under workers and may still contribute a held-worker need. The raw room state, goal status and worker generation state are retained as separate fields. The compact room state reflects room lifecycle. A host snapshot excludes human consoles from the agent list.
+
+Needs are ranked as open blockers, held workers, reconfirmations, then informational lost agents. Existing room and worker order is preserved within a rank. Action names describe the corresponding catalogue entries even before the portal can execute them. If an item needs a manual remedy, its action list is empty.
+
+## 2. Events: delivery and resume
+
+### P1 CLI follower
+
+`rooms events --all --follow --json` tails the host-wide room event log as newline-delimited JSON. With `--after N` it replays retained events strictly after N and then follows writes. Save `rev` from each line as the next cursor. Use an explicit room or target filter to keep the existing room-scoped follower.
+
+```json
+{"api":1,"rev":413,"event":{"event_seq":413,"room_id":"…","event_type":"message_sent"}}
+```
+
+This is the durable room log. The stream of model object changes, reconnect resets and driver-generated revisions below are P2.
+
+### What is sent
+
+One long-lived stream:
+
+```
+GET /api/v1/events?after=<rev>          rooms events --all --follow --json
+```
+
+Each event has a `rev` (a counter that only goes up within one run of the portal) and one of these kinds:
+
+| kind | payload | when |
+|---|---|---|
+| `room` | the whole room object | anything about that room changed |
+| `keeper` | the whole keeper object | reachability or what it keeps changed |
+| `worker` | the whole worker object | desired state, hold, generation, turn phase |
+| `set`, `shared_goal` | the whole object | changed |
+| `needs` | the whole list | the list changed |
+| `message` | room id and one message | a new message in any room |
+| `removed` | kind and id | a room, keeper, worker or set went away |
+| `reset` | nothing | load the snapshot again |
+
+A theme keeps its objects by id and replaces them. It never applies a partial change.
+
+### How the portal notices changes
+
+- Room events: one query for "events after N in any room", every 250 ms. This query is new and small; the sequence number is already global.
+- Everything that produces no event (agent liveness, keeper reachability, worker state, sets): the portal rebuilds the affected parts of the model every 2 seconds and sends only the objects that differ from what it last sent.
+- It does none of this while no theme is connected. An idle portal costs nothing.
+
+### Resume after a disconnect
+
+- The portal keeps the last 1,000 events in memory.
+- A reconnecting theme sends the last `rev` it saw. If the portal still has everything after it, it sends just those. If it does not, or the `launch` id differs because the portal was restarted, it sends `reset` and the theme loads the snapshot again.
+- That is the whole recovery rule. It is always correct, because the snapshot is the truth and events only keep it fresh.
+- Messages are the one durable thing in the stream: they have the room database's own sequence number, so after a reset a theme refetches the open room's messages by number and misses none.
+
+## 3. Actions and authorization
+
+### The catalogue
+
+```
+POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { "ok": false, "code": "…", "message": "…" }
+```
+
+| action | does | same as | level |
+|---|---|---|---|
+| `blocker.answer` | answers a blocker and closes it | `rooms room send --resolves` | normal |
+| `room.message` | sends a message to a room or one agent | `rooms msg send` | normal |
+| `keeper.assign` | sets or clears a room's keeper | `rooms keeper set` / `clear` | normal |
+| `goal.confirm`, `blocker.confirm` | keeps an item after a restart | `rooms goal confirm`, `rooms blocker confirm` | normal |
+| `goal.add`, `goal.close` | opens a goal, closes one with evidence | `rooms goal add`, `close` | normal |
+| `worker.resume` | resumes a held or paused worker | `rooms server resume` | normal |
+| `worker.restart`, `worker.pause`, `worker.stop` | as named | `rooms server …` | confirm |
+| `worker.interrupt`, `worker.steer` | live worker control | `rooms server interrupt`, `steer` | confirm for interrupt |
+
+- **One code path.** Each action calls the same commands-layer method the command line calls. No action has logic of its own. The acceptance test for every action is: the database and the room events afterwards are identical to running the command.
+- **Levels.** "confirm" means the request must carry `"confirmed": true`, and the catalogue tells themes which actions need it, so every theme asks before the same things.
+- **Double sends.** A theme sends a request id with each action; a repeat of the same id within a minute returns the first answer and does nothing again.
+- **Errors** use the existing error codes and messages, so a theme can show the same words the command line prints.
+
+### What can never be done through the portal
+
+Answering a worker's permission prompt, changing a worker's permission mode, registering or unregistering a keeper inbox, `rooms gc` cleanup, `rooms update`, installing anything, running a shell command, or reading a file. These are not in the catalogue and there is no generic "run a command" action.
+
+### Who the portal is
+
+- `rooms portal` refuses to start inside an agent's session, the same way `rooms gc` refuses to apply. It runs only from the operator's shell.
+- It acts as the operator, `human:<user>`, which is what the existing checks expect.
+- To send an ordinary message, the portal joins that room as an observer the first time it is asked to, exactly as the chat console does, and leaves when the portal stops or after ten idle minutes. Its messages appear in the room as the operator's.
+- The portal adds no authority of its own. If a command would refuse, the action refuses with the same error.
+
+## 4. Themes
+
+### What a theme is
+
+A folder:
+
+```
+themes/orrery/
+  theme.json
+  index.html
+  theme.css
+  theme.js
+  (images, fonts)
+```
+
+```
+theme.json
+{
+  "name": "orrery",
+  "title": "Orbital",
+  "api": 1,
+  "entry": "index.html",
+  "uses": {
+    "data":    ["needs", "rooms", "keepers", "shared_goals", "messages"],
+    "actions": ["blocker.answer", "room.message", "keeper.assign", "worker.resume"]
+  },
+  "optional": { "actions": ["worker.interrupt"] }
+}
+```
+
+- **Declared use is enforced.** The portal refuses any action the running theme did not declare, and does not send data sections it did not ask for. `rooms portal --theme <name> --print` shows what a theme can see and do before it runs.
+- **Static files only.** The portal serves files from inside the theme's folder and nothing else, with a fixed list of file types.
+- **No inline code and no outside network.** Every page is served with a content policy that allows scripts, styles, images and fonts from the portal itself and connections to the portal itself, and nothing else. A theme cannot load a script from the internet or send data anywhere. The current single-file mockups each split mechanically into one HTML, one CSS and one script file.
+- **A shared client.** The portal serves a small script, `/portal.js`, that does the transport: load the snapshot, follow the stream with resume, call an action. A theme that uses it contains only presentation. Using it is optional; the HTTP contract is the real interface.
+- **Where themes live.** Built-in themes ship in each release, in a `themes/` folder next to `skills/`. Whether an operator may also point the portal at a theme folder of their own is a question for the operator below.
+- **Choosing one.** `rooms portal --theme <name>`; the last choice is remembered. One theme per run. `rooms portal --themes` lists them.
+
+### What every theme must do
+
+So that themes differ in look and not in what they hide:
+- show the `needs` list, in order, and offer each entry's actions;
+- show a held worker and an open blocker so that they cannot be missed;
+- show a room's keeper and let it be changed without dragging;
+- show an unknown state as unknown;
+- ask before every action marked "confirm";
+- work without animation when the browser asks for reduced motion.
+
+A theme may leave out anything else: goals, sets, workers, messages.
+
+## 5. Security on a shared machine
+
+- **Local only.** The portal listens on 127.0.0.1, on a port the system picks unless one is given. It is not reachable from another machine.
+- **A token for each run.** A random 256-bit token is made at start and lives only in the portal's memory. Every data and action request must carry it in a header. Without it the answer is 401.
+- **Getting the token to the browser without showing it.** The portal writes a small page to a private folder (owner only), containing the address and the token, opens that file in the browser, and deletes it after the first load or after a minute. The token is never on a command line, where other users on the machine could see it in the process list, and never in a web address the browser sends to a server. The theme keeps it in the page's own session storage, which is separate for each port.
+- **No cookies.** Cookies on 127.0.0.1 are shared by every port, so a cookie would be handed to any other local web server the operator happens to open, for example a development server. A header token is not.
+- **Requests from other pages are refused.** The Host header must be exactly the portal's address, which defeats a web page that tricks the browser into treating a hostile name as local. Writes must come from the portal's own origin and must carry the token header, which another site cannot add.
+- **Nothing sensitive in the default feed.** The model carries titles, states and messages that are already in the room. It does not carry file contents, credentials, permission prompts or a worker's turn output.
+- **What this does not protect against.** Any process running as the operator's own user can already read the room database and run `rooms` commands. The portal's protections stop other users on the machine, other web pages, and agents inside a room from using it by accident or through the browser. They are not a wall against hostile software already running as the operator. Live worker control has the same limit.
+- **Remote use.** Over SSH the portal does not open a browser. Reaching it through a forwarded port works in principle; whether to support it is recorded under the decisions below.
+
+## 6. How live worker control fits
+
+- Its first slice gives each worker a turn phase (model, tool, permission), a turn start and a last-event time. Those are fields of `worker` in this model, and of the agent's `state` where the worker is in a room. A theme shows "busy for nine minutes on the model" from the same data `rooms server status` uses.
+- Later slices give `rooms server interrupt` and `steer`. The actions `worker.interrupt` and `worker.steer` call that code. They appear in the catalogue when the binary has them, and a theme lists them as optional.
+- Its stall notice becomes an entry in `needs`.
+- A worker's raw turn output (`rooms server watch`) is not in the snapshot or the stream. If it is ever shown in the portal, it is a separate, explicitly declared data section, fetched only when the operator asks for one worker's turn. Whether to allow that at all is recorded under the decisions below.
+- Neither goal waits for the other. The first three stages here need nothing from it.
+
+## 7. Staged plan
+
+Each stage is designed, implemented, reviewed and tested by different agents, as `AGENTS.md` requires.
+
+| Stage | What | Acceptance |
+|---|---|---|
+| P1 Model | The snapshot builder, the five-state rule, the `needs` list, the cross-room event query, `rooms snapshot --json`, `rooms events --all --follow --json` | Snapshot matches a fixture profile field by field. Building it writes nothing: the databases are byte-identical before and after. Each of the five states and each kind of need is produced by a test. Unknown enum values pass through. |
+| P2 Portal and stream | `rooms portal`, the token and the private launch page, Host and Origin checks, the content policy, `/snapshot`, `/meta`, `/events` with resume and reset, serving a theme folder | Refused: no token, wrong token, wrong Host, a request from another origin, a path outside the theme folder. A client that disconnects and returns gets exactly the missed events; one that returns too late, or after a portal restart, gets `reset`. No polling while nobody is connected. Refuses to start inside an agent session. |
+| P3 Actions | The catalogue, the action endpoint, the observer membership, declared-action enforcement, request ids | For every action, the database and room events equal those left by the matching command. An undeclared action is refused. A "confirm" action without confirmation is refused. A repeated request id acts once. Nothing outside the catalogue is reachable. |
+| P4 Default theme | The shared `/portal.js`, the theme contract documented, the theme the operator picks as default built on real data, themes packaged in the release | Every item in "What every theme must do". Works with the stream stopped and restarted. Loads nothing from outside the portal. |
+| P5 Second theme | A second theme with a different layout, on the same contract with no change to P1 to P3 | The same list. If it needs a change to the model or the catalogue, that change is reviewed as a contract change, not slipped in. |
+| P6 Worker controls | `worker.interrupt`, `worker.steer`, turn phase in the model, the stall notice in `needs` | As for P3, once live worker control is merged. |
+
+Notes on the stages:
+- P1 is useful by itself: a keeper session or a script can read the whole picture in one call, which today takes six commands.
+- P4 and P5 are where the design mockups become themes.
+- Each stage is its own pull request with the usual gates. P4 and P5 change what the operator sees, so they need a check in a real browser and the operator's acceptance on real data.
+- The design was approved before any stage started.
+
+## 8. Decisions made
+
+- The portal is a command the operator starts (`rooms portal`), not part of the server daemon.
+- Built-in themes only at first. An operator's own theme folder comes after the contract has settled.
+- Actions in the first version: answer a blocker, send a message, assign a keeper, confirm or close a goal, resume a worker; restart, pause and stop behind a confirmation. Taking a room down, kicking a member and saved-set changes stay on the command line.
+- The portal joins a room as an observer the first time the operator writes to it, and shows as one more console there.
+- A worker's raw turn output is not in the first version.
+- Local browser only. No use through a forwarded port in the first version.
+- Not decided yet: which theme is the default and which is the second.
+
+## 9. Open questions
+
+- **Polling cost with many rooms.** Rebuilding parts of the model every two seconds is cheap for tens of rooms. It has not been measured for hundreds. P1's test should include a profile of that size.
+- **The five-state rule.** Folding membership, liveness and worker status into five states will have edge cases, for example an agent that is both idle and holding the stick, or a pane agent with no worker. The P1 rule above documents how these cases map to the five values.
+- **Browser behaviour of the private launch page.** Opening a local file that then loads a 127.0.0.1 address should work in current browsers, but it has not been tried. If a browser blocks it, the fallback is a one-time address that is exchanged for the token on first load.
+- **The observer membership.** It makes the portal visible in each room it writes to. If that is unwanted, the alternative is a new non-member way for the operator to send a message, which is a change to the room rules and bigger than it sounds.
+- **Whether themes will really share one contract.** The mockups were drawn against invented data. P4 and P5 are the proof; if the second theme forces changes to the model, the contract was drawn too narrowly and should be widened then, before a third theme exists.

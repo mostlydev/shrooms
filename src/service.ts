@@ -2897,6 +2897,25 @@ export class TalkingStickService {
       .map((row) => this.mapEvent(row));
   }
 
+  /** The host-wide cursor survives removal of retained room history. */
+  getHostEventCursor(): number {
+    return this.db.prepare<[], { seq: number }>(
+      "SELECT seq FROM sqlite_sequence WHERE name = 'room_events'"
+    ).get()?.seq ?? 0;
+  }
+
+  /** Read one global page without refreshing a member or registering a receiver. */
+  getHostEvents(input: { after_event_seq: number; limit?: number }): RoomEvent[] {
+    assertEventCursor(input.after_event_seq);
+    const limit = input.limit ?? 100;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+      throw new ProtocolError("invalid_input", "The event batch limit must be between 1 and 500.");
+    }
+    return this.db.prepare<[number, number], RoomEventRow>(
+      "SELECT * FROM room_events WHERE event_seq > ? ORDER BY event_seq LIMIT ?"
+    ).all(input.after_event_seq, limit).map(row => this.mapEvent(row));
+  }
+
   // Newest-first tail of a room's events (returned oldest-first), for views
   // that start at "now" and want recent context rather than cursor replay.
   getRecentRoomEvents(input: {

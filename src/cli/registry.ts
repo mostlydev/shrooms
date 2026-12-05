@@ -27,6 +27,7 @@ import {
 import { handleInstructionsCommand } from "./instructions-commands.js";
 import { handleMsgCommand } from "./msg-commands.js";
 import { handleNotesCommand } from "./notes-commands.js";
+import { handlePortalSnapshot } from "./portal-commands.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import {
   handleEventsCommand,
@@ -72,7 +73,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "set", "room", "list", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "set", "room", "list", "snapshot", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -367,11 +368,18 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     handler: ({ runtime, parsed }) => handleHealthCommand(requireRuntime(runtime), parsed)
   },
   {
+    name: "snapshot", needsRuntime: false, startupMaintenance: false, internal: false,
+    usage: "tt snapshot --json",
+    description: "Read the host-wide room, keeper and worker model without changing the profile.",
+    handler: ({ parsed }) => handlePortalSnapshot(parsed)
+  },
+  {
     name: "events",
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]",
+    usage: "tt events [path] [--all] [--after N] [--limit N] [--wait|--follow] [--event TYPE[,TYPE]] [--target self|any|agent]\n" +
+      "tt events --all --follow --json [--after N] [--limit N] [--timeout DURATION]",
     description: "Show or follow room events for audit/debug and legacy receive loops.",
     handler: ({ runtime, parsed }) => handleEventsCommand(requireRuntime(runtime), parsed)
   },
