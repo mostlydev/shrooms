@@ -1001,6 +1001,26 @@ const migrations: Migration[] = [
     CREATE TRIGGER keeper_digest_deleted AFTER DELETE ON keeper_deliveries
       WHEN OLD.digest_body IS NOT NULL
       BEGIN DELETE FROM keeper_digest_rooms WHERE event_seq = OLD.event_seq; END;`
+  }, {
+    id: 57,
+    name: "keeper_conversations",
+    // Stable inbox identity survives a reattach, but a different session taking
+    // over the alias cannot read or answer a previous inbox's conversation.
+    up: `CREATE TABLE keeper_conversation_messages (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      inbox_id TEXT NOT NULL REFERENCES keeper_inboxes(inbox_id) ON DELETE CASCADE,
+      keeper_agent_id TEXT NOT NULL,
+      keeper_session_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      direction TEXT NOT NULL CHECK (direction IN ('question', 'reply')),
+      from_agent_id TEXT NOT NULL,
+      body TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      delivery TEXT CHECK (delivery IN ('queued', 'delivered', 'held', 'refused'))
+    );
+    CREATE INDEX keeper_conversations_inbox ON keeper_conversation_messages (inbox_id, seq);
+    CREATE UNIQUE INDEX keeper_conversations_question ON keeper_conversation_messages (request_id)
+      WHERE direction = 'question';`
   }
 ];
 

@@ -12,7 +12,6 @@ import { NativeScrollLedger, subscribePaneScroll, type PaneScrollSubscription } 
 import { isHumanAttentionMessage } from "../human-attention.js";
 import { formatChatNotice, type ChatNoticeKind } from "./chat-notice.js";
 import { resolveAttentionFrame, renderAttention, type HumanAttention } from "./chat-attention.js";
-import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { checkRelease, readReleaseCache, releaseNotice, type ReleaseNotice } from "../release-status.js";
 import { isStandalone, isManagedRelease, standaloneRoot, standaloneInstallDir } from "../standalone-mode.js";
@@ -81,7 +80,7 @@ import type { Readable, Writable } from "node:stream";
 import { resolveDataDir } from "../config.js";
 import { ProtocolError, isSqliteBusy } from "../errors.js";
 import { hasHookInterrupt, requestHookInterrupt } from "../interrupt-flags.js";
-import { deriveHumanCliIdentity, runningInsideHarness, type DerivedIdentity } from "../identity.js";
+import { createChatIdentity, runningInsideHarness, type DerivedIdentity } from "../identity.js";
 import { describeCodexWakeError, shouldUseJson } from "./output.js";
 import {
   HUMAN_CHAT_SESSION_KIND,
@@ -340,17 +339,7 @@ export async function runChatConsole(options: Omit<ChatSessionOptions, "console"
   }
 }
 
-export function createChatIdentity(agentId?: string): DerivedIdentity {
-  const identity = deriveHumanCliIdentity({
-    agentId,
-    displayName: agentId?.replace(/^[^:]+:/, ""),
-    sessionKind: HUMAN_CHAT_SESSION_KIND
-  });
-  return {
-    ...identity,
-    agent_id: `${identity.agent_id}:chat:${randomUUID().slice(0, 8)}`
-  };
-}
+export { createChatIdentity } from "../identity.js";
 
 // An operator console for a room: joins as a `human_chat` observer (never
 // part of turn scheduling), prints recent conversation, then streams every

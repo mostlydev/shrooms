@@ -1188,3 +1188,14 @@ export interface HiddenRowsSummary {
   latest_activity_at: string | null;
   horizon_start_at: string | null;
 }
+
+export interface KeeperConversationMessage {
+  seq: number;
+  alias: string;
+  request_id: string;
+  direction: "question" | "reply";
+  from: string;
+  body: string;
+  at: string;
+  delivery: "queued" | "delivered" | "held" | "refused" | null;
+}

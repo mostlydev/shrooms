@@ -1,0 +1,276 @@
+import { createHash } from "node:crypto";
+import { TalkingStickCommands } from "../commands.js";
+import { isProtocolError, isSqliteBusy, ProtocolError } from "../errors.js";
+import { createChatIdentity, deriveHumanCliIdentity } from "../identity.js";
+import { createSystemNativeWakeTransport } from "../native-wake.js";
+import { prepareServerRoot } from "../server/root.js";
+import { ServerStore, serverDatabasePath } from "../server/state.js";
+import { requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
+import { TalkingStickService } from "../service.js";
+import { createSystemWakeTransport } from "../wake.js";
+
+const actionInfo = {
+  "blocker.answer": false,
+  "room.message": false,
+  "keeper.message": false,
+  "keeper.assign": false,
+  "goal.confirm": false,
+  "goal.close": false,
+  "worker.resume": false,
+  "worker.restart": true,
+  "worker.pause": true,
+  "worker.stop": true
+} as const;
+type ActionName = keyof typeof actionInfo;
+
+export const PORTAL_ACTIONS = Object.entries(actionInfo).map(([name, confirm]) => ({ name, confirm }));
+
+export type PortalActionReply = { status: number; body:
+  { ok: true; result: unknown } | { ok: false; code: string; message: string } };
+
+export function actionFailure(status: number, code: string, message: string): PortalActionReply {
+  return { status, body: { ok: false, code, message } };
+}
+
+type Args = Record<string, unknown>;
+type Request = { requestId: string; confirmed: boolean; input: ActionInput };
+type ActionInput =
+  | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
+  | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string } }
+  | { name: "keeper.message"; args: { alias: string; body: string } }
+  | { name: "keeper.assign"; args: { room_id: string; alias: string | null } }
+  | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
+  | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
+  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string } };
+
+function object(value: unknown, allowed: string[]): Args {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some(key => !allowed.includes(key))) {
+    throw new ProtocolError("invalid_input", "Unexpected or missing action object fields.");
+  }
+  return value as Args;
+}
+
+function string(args: Args, key: string, max = 256): string {
+  const value = args[key];
+  if (typeof value !== "string" || !value.length || value.length > max || value.includes("\0")) {
+    throw new ProtocolError("invalid_input", `${key} must be a non-empty string of at most ${max} characters.`);
+  }
+  return value;
+}
+
+function parseRequest(name: ActionName, value: unknown): Request {
+  const root = object(value, ["request_id", "args", "confirmed"]);
+  const requestId = string(root, "request_id", 128);
+  if (!/^[A-Za-z0-9._-]+$/.test(requestId)) throw new ProtocolError("invalid_input", "Invalid request_id.");
+  if (root.confirmed !== undefined && root.confirmed !== true) {
+    throw new ProtocolError("invalid_input", "When present, confirmed must be true.");
+  }
+  const confirmed = root.confirmed === true;
+  const scope = (args: Args) => string(args, "room_id");
+  let input: ActionInput;
+  switch (name) {
+    case "blocker.answer": {
+      const args = object(root.args, ["room_id", "blocker_id", "body"]);
+      input = { name, args: { room_id: scope(args), blocker_id: string(args, "blocker_id"), body: string(args, "body", 4096) } };
+      break;
+    }
+    case "room.message": {
+      const args = object(root.args, ["room_id", "body", "to_agent_id"]);
+      input = { name, args: { room_id: scope(args), body: string(args, "body", 4096),
+        ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }) } };
+      break;
+    }
+    case "keeper.message": {
+      const args = object(root.args, ["alias", "body"]);
+      input = { name, args: { alias: string(args, "alias", 80), body: string(args, "body", 4096) } };
+      break;
+    }
+    case "keeper.assign": {
+      const args = object(root.args, ["room_id", "alias"]);
+      input = { name, args: { room_id: scope(args), alias: args.alias === null ? null : string(args, "alias") } };
+      break;
+    }
+    case "goal.confirm": {
+      const args = object(root.args, ["room_id", "goal_id"]);
+      input = { name, args: { room_id: scope(args), goal_id: string(args, "goal_id") } };
+      break;
+    }
+    case "goal.close": {
+      const args = object(root.args, ["room_id", "goal_id", "status", "evidence"]);
+      if (args.status !== "done" && args.status !== "failed" && args.status !== "withdrawn") {
+        throw new ProtocolError("invalid_input", "Choose done, failed or withdrawn.");
+      }
+      input = { name, args: { room_id: scope(args), goal_id: string(args, "goal_id"), status: args.status, evidence: string(args, "evidence", 4096) } };
+      break;
+    }
+    default: {
+      const args = object(root.args, ["worker_id"]);
+      const id = string(args, "worker_id", 48);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
+      input = { name, args: { worker_id: id } };
+    }
+  }
+  return { requestId, confirmed, input };
+}
+
+function errorReply(error: unknown): PortalActionReply {
+  if (isProtocolError(error)) {
+    const status = error.code.endsWith("_not_found") ? 404 :
+      error.code === "operator_only" || error.code === "unknown_member" ? 403 :
+        error.code === "invalid_input" || error.code === "invalid_body" || error.code === "message_too_large" ? 400 : 409;
+    return actionFailure(status, error.code, error.message);
+  }
+  if (isSqliteBusy(error)) return actionFailure(503, "state_busy", "Room or worker state is busy. Check status before retrying.");
+  return actionFailure(500, "internal_error", "The action could not finish. Check its status before retrying.");
+}
+
+const REQUEST_TTL_MS = 60_000;
+const MAX_REQUESTS = 1024;
+const OBSERVER_IDLE_MS = 10 * 60_000;
+
+export class PortalActions {
+  private readonly operator = deriveHumanCliIdentity();
+  private readonly observer = createChatIdentity();
+  private readonly requests = new Map<string, { fingerprint: string; result: Promise<PortalActionReply>; expires: number }>();
+  private readonly rooms = new Map<string, number>();
+  private timer: NodeJS.Timeout | undefined;
+  private service: TalkingStickService | undefined;
+  private commands: TalkingStickCommands | undefined;
+  private closed = false;
+
+  constructor(private readonly dataDir: string, private readonly declared: ReadonlySet<string>,
+    private readonly now: () => number = Date.now, private readonly idleMs = OBSERVER_IDLE_MS) {}
+
+  async run(name: string, value: unknown): Promise<PortalActionReply> {
+    if (this.closed) return actionFailure(503, "portal_closed", "Portal is shutting down.");
+    if (!Object.hasOwn(actionInfo, name)) return actionFailure(404, "action_not_found", "Unknown portal action.");
+    if (!this.declared.has(name)) return actionFailure(403, "undeclared_action", "This theme did not declare the action.");
+    const action = name as ActionName;
+    let request: Request;
+    try { request = parseRequest(action, value); } catch (error) { return errorReply(error); }
+    if (actionInfo[action] && !request.confirmed) {
+      return actionFailure(409, "confirmation_required", "Confirm this action before running it.");
+    }
+
+    const now = this.now();
+    for (const [key, entry] of this.requests) if (entry.expires <= now) this.requests.delete(key);
+    const fingerprint = createHash("sha256").update(JSON.stringify(request.input)).digest("hex");
+    const previous = this.requests.get(request.requestId);
+    if (previous) {
+      return previous.fingerprint === fingerprint ? previous.result
+        : actionFailure(409, "request_id_conflict", "This request_id was used for a different action or arguments.");
+    }
+    if (this.requests.size >= MAX_REQUESTS) {
+      return actionFailure(429, "too_many_actions", "Too many recent actions. Try again in a minute.");
+    }
+    // Reserve before invoking any command, including across asynchronous wakes.
+    // Keep failures too: a send may commit before a transport reports an error.
+    const result = Promise.resolve().then(() => this.execute(request.input)).then(
+      (value): PortalActionReply => ({ status: 200, body: { ok: true, result: value } }),
+      errorReply
+    ).finally(() => { entry.expires = this.now() + REQUEST_TTL_MS; });
+    const entry = { fingerprint, result, expires: Infinity };
+    this.requests.set(request.requestId, entry);
+    return result;
+  }
+
+  private roomCommands(): TalkingStickCommands {
+    if (!this.commands) {
+      this.service = new TalkingStickService({ dataDir: this.dataDir, wakeTransport: createSystemWakeTransport(),
+        nativeWakeTransport: createSystemNativeWakeTransport() });
+      this.commands = new TalkingStickCommands(this.service);
+    }
+    return this.commands;
+  }
+
+  private observeRoom(roomId: string, commands: TalkingStickCommands): void {
+    const { room, members } = commands.getRoomState({ room_id: roomId, read_only: true });
+    // Reapply the shared observer join if an operator removed the membership.
+    if (!this.rooms.has(roomId) || !members.some(member => member.agent_id === this.observer.agent_id)) {
+      commands.joinPath(this.observer, { context_path: room.canonical_path, room_id: roomId });
+    }
+    this.rooms.set(roomId, this.now() + this.idleMs);
+    this.scheduleObserverExpiry();
+  }
+
+  private scheduleObserverExpiry(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.closed || this.rooms.size === 0) return;
+    const earliest = Math.min(...this.rooms.values());
+    this.timer = setTimeout(() => {
+      const now = this.now();
+      for (const [roomId, expires] of this.rooms) if (expires <= now) this.leaveRoom(roomId);
+      this.scheduleObserverExpiry();
+    }, Math.max(1, earliest - this.now()));
+    this.timer.unref();
+  }
+
+  private leaveRoom(roomId: string): void {
+    try {
+      this.commands?.leaveRoom(this.observer, { room_id: roomId });
+    } catch (error) {
+      if (!this.closed && isSqliteBusy(error)) {
+        this.rooms.set(roomId, this.now() + 1000);
+        return;
+      }
+    }
+    this.rooms.delete(roomId);
+  }
+
+  private async execute(input: ActionInput): Promise<unknown> {
+    if ("worker_id" in input.args) {
+      const store = new ServerStore(serverDatabasePath(prepareServerRoot(this.dataDir).dir));
+      try {
+        const { worker_id } = input.args;
+        if (!store.worker(worker_id)) throw new ProtocolError("invalid_input", `No worker named ${worker_id}.`);
+        const action = input.name === "worker.resume" ? "resume" : input.name === "worker.restart" ? "restart" :
+          input.name === "worker.pause" ? "pause" : "stop";
+        const worker = requestWorkerControl(store, action, worker_id, this.operator.agent_id, new Date(this.now()).toISOString());
+        return { worker_id, desired: worker.desired, desired_version: worker.desired_version, restart_pending: Boolean(worker.restart_next) };
+      } finally { store.close(); }
+    }
+    const commands = this.roomCommands();
+    switch (input.name) {
+      case "room.message": {
+        this.observeRoom(input.args.room_id, commands);
+        const sent = await commands.sendMessageAndWake(this.observer, input.args);
+        const outcomes = sent.deliveries ?? [];
+        const states = outcomes.map(delivery => delivery.state);
+        const delivery_status = sent.held?.length || states.includes("ambiguous") ? "held" :
+          states.includes("queued") || outcomes.some(delivery => delivery.status === "pending") ? "queued" :
+          outcomes.length > 0 && outcomes.every(delivery => delivery.status === "unreachable" || delivery.state === "failed") ? "refused" : "delivered";
+        return { event_seq: sent.event_seq, event_id: sent.event_id, delivery_status };
+      }
+      case "blocker.answer": {
+        const { room_id, blocker_id, body } = input.args;
+        const sent = await commands.sendMessageAndWake(this.operator, { room_id, resolves: blocker_id, body });
+        return { event_seq: sent.event_seq, event_id: sent.event_id, resolves: sent.resolves, deduplicated: sent.deduplicated };
+      }
+      case "keeper.message":
+        return commands.messageKeeper(this.operator, input.args);
+      case "keeper.assign": {
+        const keeper = commands.setRoomKeeper(this.operator, input.args);
+        return { room_id: input.args.room_id, alias: keeper?.alias ?? null };
+      }
+      case "goal.confirm":
+        return { confirmed: commands.confirmGoals(this.operator, { room_id: input.args.room_id, goal_ids: [input.args.goal_id] }) };
+      case "goal.close": {
+        const goal = commands.closeGoal(this.operator, input.args);
+        // Like the CLI, wake the keeper for the command's queued room event.
+        await commands.flushWakes(input.args.room_id);
+        return goal;
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    if (this.timer) clearTimeout(this.timer);
+    await Promise.all([...this.requests.values()].map(entry => entry.result));
+    for (const roomId of this.rooms.keys()) this.leaveRoom(roomId);
+    this.service?.close();
+    this.requests.clear();
+  }
+}

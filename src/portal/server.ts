@@ -3,6 +3,7 @@ import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { isProtocolError } from "../errors.js";
+import { PORTAL_ACTIONS, PortalActions, actionFailure, type PortalActionReply } from "./actions.js";
 import { PORTAL_API, readPortalProfile } from "../portal-model.js";
 import {
   eventToPortalMessage,
@@ -20,6 +21,7 @@ import {
 const DEFAULT_LAUNCH_TTL_MS = 60_000;
 const DEFAULT_KEEPALIVE_MS = 15_000;
 const MAX_LAUNCH_BODY_BYTES = 4096;
+const MAX_ACTION_BODY_BYTES = 32 * 1024;
 const DEFAULT_MESSAGE_LIMIT = 50;
 const MAX_MESSAGE_LIMIT = 200;
 
@@ -223,9 +225,13 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   const launchCode = randomBytes(32).toString("hex");
   const stream = new PortalStream({
     dataDir: options.dataDir,
-    ...options.streamOptions
+    ...options.streamOptions,
+    keeperMessages: options.theme.allowedData.has("keeper_messages")
   });
 
+  const actions = new PortalActions(options.dataDir, new Set([
+    ...options.theme.manifest.uses.actions, ...options.theme.manifest.optional.actions
+  ]));
   const openStreams = new Set<ServerResponse>();
   let expectedHost = "";
   let expectedOrigin = "";
@@ -273,6 +279,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
 
     const method = (req.method ?? "GET").toUpperCase();
     const origin = req.headers.origin;
+    const actionName = /^\/api\/v1\/actions\/([a-z][a-z0-9._-]{0,63})$/.exec(rawPathname)?.[1];
 
     // One-time browser bootstrap from the private owner-only launch file.
     if (rawPathname === "/launch") {
@@ -324,6 +331,12 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       return;
     }
 
+    // Action requests require the exact origin. The opaque launch-file exception
+    // applies only to /launch and always requires the short-lived launch code.
+    if (actionName && origin !== expectedOrigin) {
+      sendJson(res, 403, actionFailure(403, "forbidden_origin", "An action requires the portal's exact Origin.").body);
+      return;
+    }
     // Every other route rejects any foreign Origin (including "null").
     if (origin !== undefined && origin !== expectedOrigin) {
       sendText(res, 403, "Forbidden: cross-origin request refused.");
@@ -340,6 +353,31 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       const providedToken = extractRequestToken(req);
       if (!providedToken || !safeEqual(providedToken, token)) {
         sendJson(res, 401, { ok: false, code: "unauthorized", message: "Missing or invalid portal token." });
+        return;
+      }
+
+      if (actionName) {
+        const respond = (reply: PortalActionReply) => sendJson(res, reply.status, reply.body);
+        if (method !== "POST") {
+          sendJson(res, 405, actionFailure(405, "method_not_allowed", "Actions require POST.").body, { Allow: "POST" });
+          return;
+        }
+        if (typeof req.headers["content-type"] !== "string" ||
+            req.headers["content-type"].split(";")[0]?.trim().toLowerCase() !== "application/json") {
+          respond(actionFailure(415, "unsupported_media_type", "An action body must be application/json."));
+          return;
+        }
+        const body = await readBoundedBody(req, MAX_ACTION_BODY_BYTES);
+        if (body === null) {
+          respond(actionFailure(413, "body_too_large", "Action payload is too large."));
+          return;
+        }
+        let parsed: unknown;
+        try { parsed = JSON.parse(body); } catch {
+          respond(actionFailure(400, "invalid_input", "Invalid JSON action body."));
+          return;
+        }
+        respond(await actions.run(actionName, parsed));
         return;
       }
 
@@ -362,7 +400,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           },
           catalogue: {
             data: [...PORTAL_DATA_SECTIONS],
-            actions: []
+            actions: PORTAL_ACTIONS
           }
         });
         return;
@@ -371,6 +409,28 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       if (rawPathname === "/api/v1/snapshot") {
         const snapshot = stream.getSnapshot(options.theme.allowedData);
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      const keeperMessages = /^\/api\/v1\/keepers\/([^/]+)\/messages$/.exec(rawPathname);
+      if (keeperMessages) {
+        if (!options.theme.allowedData.has("keeper_messages")) {
+          sendJson(res, 403, { ok: false, code: "undeclared_data", message: "Theme does not declare keeper_messages." });
+          return;
+        }
+        let alias: string;
+        try { alias = decodeURIComponent(keeperMessages[1]!); } catch {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: "Malformed keeper alias." });
+          return;
+        }
+        const rawLimit = parsedUrl.searchParams.get("limit");
+        const limit = rawLimit === null ? DEFAULT_MESSAGE_LIMIT : parseStrictNonNegativeInt(rawLimit);
+        if (limit === null || limit < 1 || limit > MAX_MESSAGE_LIMIT) {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: `limit must be between 1 and ${MAX_MESSAGE_LIMIT}.` });
+          return;
+        }
+        const messages = readPortalProfile(options.dataDir, service => service?.listKeeperConversation({ alias, limit }) ?? []);
+        sendJson(res, 200, { api: PORTAL_API, alias, messages: messages.reverse() });
         return;
       }
 
@@ -636,6 +696,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
         server.close(() => resolve());
         server.closeAllConnections?.();
       });
+      await actions.close();
     }
   };
 }

@@ -26,6 +26,7 @@ import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-
 import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
+import { requestWorkerControl } from "../server/worker-control.js";
 import { ServerStore, type GenerationRow } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
@@ -803,8 +804,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "pause" || action === "resume" || action === "stop") {
-      const row = store.setDesired(workerArg(parsed), action === "pause" ? "paused" : action === "stop" ? "stopped" : "running",
-        actor, now(), action === "resume");
+      const row = requestWorkerControl(store, action, workerArg(parsed), actor, now());
       printResult(parsed, { worker: row.worker_id, desired: row.desired, desired_version: row.desired_version,
         ...(row.cancelled_restart ? { cancelled_restart: true } : {}) },
         () => `${row.worker_id} is now ${row.desired}.` +
@@ -812,7 +812,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "restart") {
-      const row = store.requestRestart(workerArg(parsed), hasOption(parsed, "fresh"), actor, now());
+      const row = requestWorkerControl(store, action, workerArg(parsed), actor, now(), hasOption(parsed, "fresh"));
       printResult(parsed, { worker: row.worker_id, desired_version: row.desired_version, fresh: hasOption(parsed, "fresh") },
         () => `${row.worker_id} restarts on the next tick${hasOption(parsed, "fresh") ? " in a new conversation" : ""}, ` +
           `within ${Math.round(TICK_INTERVAL_MS / 1000)}s. tt server status shows "restart pending" until the new generation starts.`);

@@ -142,7 +142,8 @@ A theme keeps its objects by id and replaces them. It never applies a partial ch
 - The portal keeps the last 1,000 events in memory.
 - A reconnecting theme sends the last `rev` it saw. If the portal still has everything after it, it sends just those. If it does not, or the `launch` id differs because the portal was restarted, it sends `reset` and the theme loads the snapshot again.
 - That is the whole recovery rule. It is always correct, because the snapshot is the truth and events only keep it fresh.
-- Messages are the one durable thing in the stream: they have the room database's own sequence number, so after a reset a theme refetches the open room's messages by number and misses none.
+- Room messages have their own durable sequence numbers. After a reset, reload the open conversations and merge messages by sequence.
+- Declare `keeper_messages` to receive `keeper_message` with payload `{alias, message}` and read `GET /api/v1/keepers/<alias>/messages?limit=N`. The history response is `{api, alias, messages}`, ordered oldest first within the bounded page. Each message has `seq, alias, request_id, direction, from, body, at, delivery`. Its sequence is separate from room history. Reload keeper history after a reset too.
 
 ## 3. Actions and authorization
 
@@ -155,15 +156,19 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | action | does | same as | level |
 |---|---|---|---|
 | `blocker.answer` | answers a blocker and closes it | `rooms room send --resolves` | normal |
-| `room.message` | sends a message to a room or one agent | `rooms msg send` | normal |
+| `room.message` | sends to a room or one exact member id | `rooms msg send` | normal |
+| `keeper.message` | sends privately to a registered keeper inbox | native keeper delivery | normal |
 | `keeper.assign` | sets or clears a room's keeper | `rooms keeper set` / `clear` | normal |
-| `goal.confirm`, `blocker.confirm` | keeps an item after a restart | `rooms goal confirm`, `rooms blocker confirm` | normal |
-| `goal.add`, `goal.close` | opens a goal, closes one with evidence | `rooms goal add`, `close` | normal |
+| `goal.confirm` | keeps a goal after a restart | `rooms goal confirm` | normal |
+| `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
 | `worker.resume` | resumes a held or paused worker | `rooms server resume` | normal |
 | `worker.restart`, `worker.pause`, `worker.stop` | as named | `rooms server …` | confirm |
-| `worker.interrupt`, `worker.steer` | live worker control | `rooms server interrupt`, `steer` | confirm for interrupt |
 
-- **One code path.** Each action calls the same commands-layer method the command line calls. No action has logic of its own. The acceptance test for every action is: the database and the room events afterwards are identical to running the command.
+- **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
+- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias}` (null clears), `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), and `{worker_id}` for each worker action.
+- **Message results.** `delivery_status` distinguishes queued, delivered, held and refused. Delivered means the room accepted the message or the transport reported a wake, not that the recipient answered. Held or uncertain messages are never silently sent again. Render the operator's own messages and replies from the stream, not local echo.
+- **Private keeper replies.** The native envelope gives the registered session a `tt msg reply` command. The reply must come from that inbox's verified process. The portal stores both sides separately from room events, and a different harness session taking over the alias does not inherit that conversation.
+- **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.
 - **Levels.** "confirm" means the request must carry `"confirmed": true`, and the catalogue tells themes which actions need it, so every theme asks before the same things.
 - **Double sends.** A theme sends a request id with each action; a repeat of the same id within a minute returns the first answer and does nothing again.
 - **Errors** use the existing error codes and messages, so a theme can show the same words the command line prints.
