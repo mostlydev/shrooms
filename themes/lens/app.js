@@ -25,6 +25,8 @@
     rooms: new Map(),
     keepers: new Map(),
     catalogue: [],
+    declared: [],
+    pendingIds: new Map(),
     roomId: null,
     standing: false,
     posting: false
@@ -96,24 +98,49 @@
     render();
   }
 
-  async function postAction(name, fields, confirmText) {
-    const entry = labels.catalogueEntry(name, state.catalogue);
+  function enabled(name) {
+    return labels.catalogueEntry(name, state.catalogue, state.declared);
+  }
+
+  function inputFor(need, name) {
+    if (name === "blocker.answer") return { room_id: need.room_id, blocker_id: need.subject_id };
+    if (name === "goal.confirm" || name === "goal.close") return { room_id: need.room_id, goal_id: need.subject_id };
+    if (name === "worker.resume" || name === "worker.restart" || name === "worker.pause" || name === "worker.stop") {
+      return { worker_id: need.subject_id };
+    }
+    return null;
+  }
+
+  async function postAction(name, input, confirmText) {
+    const entry = enabled(name);
     if (!entry || state.posting) return;
+    const args = labels.actionArgs(name, input);
+    if (!args) {
+      statusEl.textContent = "That action is missing a field.";
+      return;
+    }
     if (entry.confirm && !window.confirm(confirmText)) return;
+    const intent = `${name}\n${JSON.stringify(args)}`;
+    if (!state.pendingIds.has(intent)) state.pendingIds.set(intent, crypto.randomUUID());
+    const body = labels.actionRequest(name, input, state.pendingIds.get(intent), entry.confirm);
     state.posting = true;
     statusEl.textContent = "Sending…";
     try {
-      await api("POST", `/api/v1/actions/${encodeURIComponent(name)}`, {
-        request_id: crypto.randomUUID(),
-        confirmed: entry.confirm,
-        ...fields
-      });
+      await api("POST", `/api/v1/actions/${encodeURIComponent(name)}`, body);
+      state.pendingIds.delete(intent);
       statusEl.textContent = "Live";
     } catch (error) {
       statusEl.textContent = error.message;
     } finally {
       state.posting = false;
     }
+  }
+
+  function field(tag, className, label) {
+    const el = document.createElement(tag);
+    el.className = className;
+    if (label) el.setAttribute("aria-label", label);
+    return el;
   }
 
   function actionButtons(need) {
@@ -125,22 +152,51 @@
       return row;
     }
     for (const name of names) {
-      const entry = labels.catalogueEntry(name, state.catalogue);
+      const entry = enabled(name);
+      const known = inputFor(need, name);
+      if (!entry || !known) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = name;
+        button.disabled = true;
+        button.title = "Not in this portal's action catalogue.";
+        row.appendChild(button);
+        continue;
+      }
+      const subject = labels.subjectLabel(need.subject_id, allAgents());
+      if (name === "blocker.answer") {
+        const body = field("textarea", "composer", "Answer");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = name;
+        button.addEventListener("click", () => {
+          void postAction(name, { ...known, body: body.value }, `${name} for ${subject}?`);
+        });
+        row.appendChild(body);
+        row.appendChild(button);
+        continue;
+      }
+      if (name === "goal.close") {
+        const status = field("input", "composer", "Status");
+        status.value = "done";
+        const evidence = field("input", "composer", "Evidence");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = name;
+        button.addEventListener("click", () => {
+          void postAction(name, { ...known, status: status.value, evidence: evidence.value }, `${name} for ${subject}?`);
+        });
+        row.appendChild(status);
+        row.appendChild(evidence);
+        row.appendChild(button);
+        continue;
+      }
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = name;
-      if (!entry) {
-        button.disabled = true;
-        button.title = "Not in this portal's action catalogue.";
-      } else {
-        const subject = labels.subjectLabel(need.subject_id, allAgents());
-        button.addEventListener("click", () => {
-          void postAction(name, {
-            room_id: need.room_id,
-            subject_id: need.subject_id
-          }, `${name} for ${subject}?`);
-        });
-      }
+      button.addEventListener("click", () => {
+        void postAction(name, known, `${name} for ${subject}?`);
+      });
       row.appendChild(button);
     }
     return row;
@@ -200,19 +256,19 @@
     const keeperRow = document.createElement("div");
     keeperRow.className = "row";
     keeperRow.appendChild(text("span", "", room.keeper || "No keeper"));
-    const assign = labels.catalogueEntry("keeper.assign", state.catalogue);
+    const assign = enabled("keeper.assign");
     for (const keeper of state.keepers.values()) {
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = keeper.alias;
-      button.title = `${keeper.harness || "keeper"}:${keeper.alias}`;
+      button.title = keeper.alias;
       if (keeper.alias === room.keeper) button.className = "on";
       if (!assign) {
         button.disabled = true;
         button.title = "keeper.assign is not in this portal's action catalogue.";
       } else {
         button.addEventListener("click", () => {
-          void postAction("keeper.assign", { room_id: room.id, subject_id: keeper.alias, keeper: keeper.alias }, "");
+          void postAction("keeper.assign", { room_id: room.id, alias: keeper.alias }, `Set keeper ${keeper.alias}?`);
         });
       }
       keeperRow.appendChild(button);
@@ -222,10 +278,27 @@
     clear.textContent = "Clear";
     if (!assign) clear.disabled = true;
     else clear.addEventListener("click", () => {
-      void postAction("keeper.assign", { room_id: room.id, subject_id: null, keeper: null }, "");
+      void postAction("keeper.assign", { room_id: room.id, alias: null }, "Clear the keeper?");
     });
     keeperRow.appendChild(clear);
     article.appendChild(keeperRow);
+
+    const message = enabled("room.message");
+    if (message) {
+      article.appendChild(text("h2", "", "Message"));
+      const row = document.createElement("div");
+      row.className = "actions";
+      const body = field("textarea", "composer", "Message");
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "room.message";
+      button.addEventListener("click", () => {
+        void postAction("room.message", { room_id: room.id, body: body.value }, "Send this message?");
+      });
+      row.appendChild(body);
+      row.appendChild(button);
+      article.appendChild(row);
+    }
     return article;
   }
 
@@ -369,10 +442,16 @@
 
   api("GET", "/api/v1/meta")
     .then(meta => {
-      state.catalogue = meta && meta.catalogue && Array.isArray(meta.catalogue.actions) ? meta.catalogue.actions : [];
+      const actions = meta && meta.catalogue && Array.isArray(meta.catalogue.actions) ? meta.catalogue.actions : [];
+      const theme = meta && meta.theme ? meta.theme : {};
+      const uses = theme.uses && Array.isArray(theme.uses.actions) ? theme.uses.actions : [];
+      const optional = theme.optional && Array.isArray(theme.optional.actions) ? theme.optional.actions : [];
+      state.catalogue = actions;
+      state.declared = [...uses, ...optional];
     })
     .catch(() => {
       state.catalogue = [];
+      state.declared = [];
     })
     .then(() => loadSnapshot())
     .then(() => followStream())

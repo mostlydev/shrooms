@@ -88,14 +88,51 @@
     return order;
   }
 
-  function catalogueEntry(name, catalogue) {
+  function catalogueEntry(name, catalogue, declared) {
+    if (Array.isArray(declared) && !declared.includes(name)) return null;
     for (const entry of catalogue || []) {
-      if (typeof entry === "string" && entry === name) return { name, confirm: false };
-      if (entry && typeof entry === "object" && entry.name === name) {
-        return { name, confirm: entry.confirm === true };
-      }
+      if (!entry || typeof entry !== "object" || entry.name !== name) continue;
+      return { name, confirm: entry.confirm === true };
     }
     return null;
+  }
+
+  function actionArgs(name, input) {
+    const source = input || {};
+    const room_id = source.room_id;
+    switch (name) {
+      case "blocker.answer":
+        if (!source.body) return null;
+        return { room_id, blocker_id: source.blocker_id, body: source.body };
+      case "room.message": {
+        if (!source.body) return null;
+        const args = { room_id, body: source.body };
+        if (source.to_agent_id) args.to_agent_id = source.to_agent_id;
+        return args;
+      }
+      case "keeper.assign":
+        return { room_id, alias: source.alias == null || source.alias === "" ? null : source.alias };
+      case "goal.confirm":
+        return { room_id, goal_id: source.goal_id };
+      case "goal.close":
+        if (!["done", "failed", "withdrawn"].includes(source.status) || !source.evidence) return null;
+        return { room_id, goal_id: source.goal_id, status: source.status, evidence: source.evidence };
+      case "worker.resume":
+      case "worker.restart":
+      case "worker.pause":
+      case "worker.stop":
+        return { worker_id: source.worker_id };
+      default:
+        return null;
+    }
+  }
+
+  function actionRequest(name, input, requestId, confirm) {
+    const args = actionArgs(name, input);
+    if (!args || !requestId) return null;
+    const body = { request_id: requestId, args };
+    if (confirm === true) body.confirmed = true;
+    return body;
   }
 
   root.lensLabels = {
@@ -103,6 +140,8 @@
     subjectLabel,
     needLine,
     roomsInNeed,
-    catalogueEntry
+    catalogueEntry,
+    actionArgs,
+    actionRequest
   };
 })(globalThis);

@@ -13,7 +13,9 @@ function lensLabels() {
     memberLabel: (agent: { id: string; harness?: string }, peers: Array<{ id: string; harness?: string }>) => string;
     needLine: (need: { kind: string; subject_id: string; summary?: string; hold?: { reason?: string; folder_missing?: boolean; stale?: string } }, agents: Array<{ id: string; harness?: string }>, roomName?: string | null) => string;
     roomsInNeed: (needs: Array<{ room_id: string | null }>) => string[];
-    catalogueEntry: (name: string, catalogue: unknown[]) => { name: string; confirm: boolean } | null;
+    catalogueEntry: (name: string, catalogue: unknown[], declared?: string[]) => { name: string; confirm: boolean } | null;
+    actionArgs: (name: string, input: Record<string, unknown>) => Record<string, unknown> | null;
+    actionRequest: (name: string, input: Record<string, unknown>, requestId: string, confirm: boolean) => Record<string, unknown> | null;
   };
 }
 
@@ -75,11 +77,34 @@ test("lens labels members by harness and composes needs without invented names",
     { room_id: "b" }
   ])).toEqual(["b", "a"]);
 
-  expect(labels.catalogueEntry("keeper.assign", [])).toBeNull();
-  expect(labels.catalogueEntry("worker.restart", [{ name: "worker.restart", confirm: true }])).toEqual({
+  const declared = ["keeper.assign", "worker.restart", "blocker.answer", "room.message"];
+  expect(labels.catalogueEntry("keeper.assign", [], declared)).toBeNull();
+  expect(labels.catalogueEntry("worker.restart", [{ name: "worker.restart", confirm: true }], declared)).toEqual({
     name: "worker.restart", confirm: true
   });
-  expect(labels.catalogueEntry("keeper.assign", ["keeper.assign"])).toEqual({
-    name: "keeper.assign", confirm: false
+  expect(labels.catalogueEntry("keeper.assign", ["keeper.assign"], declared)).toBeNull();
+  expect(labels.catalogueEntry("keeper.assign", [{ name: "keeper.assign", confirm: false }], [])).toBeNull();
+
+  expect(labels.actionRequest("blocker.answer", {
+    room_id: "room-1", blocker_id: "B1", body: "Yes"
+  }, "req-1", false)).toEqual({
+    request_id: "req-1",
+    args: { room_id: "room-1", blocker_id: "B1", body: "Yes" }
   });
+  expect(labels.actionRequest("room.message", {
+    room_id: "room-1", body: "Hello"
+  }, "req-2", false)).toEqual({
+    request_id: "req-2",
+    args: { room_id: "room-1", body: "Hello" }
+  });
+  expect(labels.actionRequest("keeper.assign", { room_id: "room-1", alias: null }, "req-3", false)).toEqual({
+    request_id: "req-3",
+    args: { room_id: "room-1", alias: null }
+  });
+  expect(labels.actionRequest("worker.restart", { worker_id: "try-gone" }, "req-4", true)).toEqual({
+    request_id: "req-4",
+    confirmed: true,
+    args: { worker_id: "try-gone" }
+  });
+  expect(labels.actionArgs("blocker.answer", { room_id: "room-1", blocker_id: "B1", body: "" })).toBeNull();
 });

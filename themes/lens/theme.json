@@ -11,9 +11,10 @@
     "data": [],
     "actions": [
       "blocker.answer",
-      "blocker.confirm",
-      "goal.confirm",
+      "room.message",
       "keeper.assign",
+      "goal.confirm",
+      "goal.close",
       "worker.resume",
       "worker.restart",
       "worker.pause",
