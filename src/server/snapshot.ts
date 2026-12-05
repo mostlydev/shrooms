@@ -40,6 +40,7 @@ interface WorkerStatusRow {
   oldest_queued_at: string | null;
   exit_json: string | null;
   queued_inputs: number;
+  waiting_steers: number;
   uncertain_inputs: number;
   denied_requests: number;
 }
@@ -76,6 +77,13 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   const attentionColumns = columns.has("tool_started_at")
     ? "g.tool_started_at, g.tool_notice_ms, g.queue_notice_ms"
     : "NULL AS tool_started_at, NULL AS tool_notice_ms, NULL AS queue_notice_ms";
+  const steerCount = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all()
+    .some(column => column.name === "steer_text")
+    ? `(SELECT COUNT(*) FROM control_requests c WHERE c.worker_id = w.worker_id AND c.kind = 'steer'
+         AND c.state IN ('pending', 'running') AND c.authorized_generation = g.generation
+         AND c.authorized_desired_version = w.desired_version AND g.ended_at IS NULL AND w.desired = 'running'
+         AND w.hold_reason IS NULL AND w.restart_next = 0)`
+    : "0";
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
@@ -87,6 +95,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
            COALESCE(q.count, 0) AS queued_inputs, q.oldest_at AS oldest_queued_at,
+           ${steerCount} AS waiting_steers,
            COALESCE(i.count, 0) AS uncertain_inputs, COALESCE(a.count, 0) AS denied_requests
     FROM workers w
     LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.generation = (
@@ -185,6 +194,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       ...holdDetails,
       generation_process_started_at: row.process_started_at,
       queued_inputs: row.queued_inputs,
+      waiting_steers: row.waiting_steers,
       oldest_queued_at: row.oldest_queued_at,
       ...(turn && row.tool_started_at && row.tool_notice_ms !== null && ageMs(row.tool_started_at, now) >= row.tool_notice_ms
         ? { long_tool_at: row.tool_started_at } : {}),

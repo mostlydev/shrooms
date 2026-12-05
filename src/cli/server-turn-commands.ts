@@ -98,13 +98,14 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
           last_event_age_ms: Math.max(0, now.getTime() - Date.parse(active.last_event_at)) } : null,
         last_tool: lastTool,
         queued_inputs: snapshot.queued_inputs,
+        waiting_steers: snapshot.waiting_steers,
         processes: running && snapshot.generation?.ended_at === null
           ? await sampleWorkerProcesses(snapshot.generation.pid, snapshot.generation_process_started_at, check) : null
       };
       printResult(parsed, result, () => [
         `${worker} · ${active ? formatWorkerTurn(now, active) : "no active turn"}`,
         lastTool ? `Last tool: ${displayText(lastTool)}` : "No tool recorded.",
-        `${snapshot.queued_inputs} queued`,
+        `${snapshot.queued_inputs} queued${snapshot.waiting_steers ? ` · ${snapshot.waiting_steers} steer waiting` : ""}`,
         ...(result.processes ?? []).map(sample => `  pid ${sample.pid} · ${sample.cpu_percent}% CPU`)
       ].join("\n"));
       return;

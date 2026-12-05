@@ -6,7 +6,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { formatChatEvent } from "../src/cli/chat-format.js";
 import { planChatInterrupts } from "../src/cli/chat-interrupt.js";
 import { parseCommand } from "../src/cli/parser.js";
-import { handleServerCommand, requestWorkerInterrupt } from "../src/cli/server-commands.js";
+import { handleServerCommand, requestWorkerInterrupt, requestWorkerSteer } from "../src/cli/server-commands.js";
 import type { Capabilities, Harness, HarnessAdapter, InputMode, InputOutcome, InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../src/server/adapter.js";
 import { AcpWorkerHandle } from "../src/server/adapters/acp-worker.js";
 import type { ManagedProcess } from "../src/server/adapters/process.js";
@@ -79,6 +79,8 @@ class ControllableHandle implements WorkerHandle {
     readonly session: string,
     private readonly behavior: {
       interruptOutcome?: InterruptOutcome;
+      steerCap?: boolean;
+      steerOutcome?: InputOutcome;
       autoFinishPrompt?: (text: string) => boolean;
       onInterrupt?: (handle: ControllableHandle, expectedTurnId?: string) => Promise<InterruptOutcome | void> | InterruptOutcome | void;
       onSubmit?: (handle: ControllableHandle, input: { input_id: string; text: string; mode: InputMode }) => Promise<void> | void;
@@ -94,6 +96,13 @@ class ControllableHandle implements WorkerHandle {
   emit(event: WorkerEvent): void { for (const listener of this.listeners) listener(event); }
 
   async submit(input: { input_id: string; text: string; mode: InputMode }): Promise<InputOutcome> {
+    if (input.mode === "steer") {
+      if (!this.activeTurn || !this.behavior.steerCap) return "rejected";
+      const outcome = this.behavior.steerOutcome ?? "accepted";
+      if (outcome !== "rejected") this.prompts.push(input.text);
+      if (outcome === "accepted") this.emit({ type: "input", input_id: input.input_id, outcome, native_turn_id: this.activeTurn });
+      return outcome;
+    }
     if (this.activeTurn) return "rejected";
     this.prompts.push(input.text);
     await this.behavior.onSubmit?.(this, input);
@@ -148,6 +157,8 @@ class ControllableAdapter implements HarnessAdapter {
     readonly harness: Harness,
     private readonly behavior: {
       interruptOutcome?: InterruptOutcome;
+      steerCap?: boolean;
+      steerOutcome?: InputOutcome;
       interruptCap?: boolean;
       autoFinishPrompt?: (text: string) => boolean;
       onStart?: (spec: WorkerSpec, handle: ControllableHandle) => void;
@@ -157,6 +168,7 @@ class ControllableAdapter implements HarnessAdapter {
   ) {
     this.caps = {
       prompt: true,
+      steer: behavior.steerCap ?? false,
       resume: true,
       interrupt: behavior.interruptCap ?? true,
       approvals: true
@@ -1435,4 +1447,198 @@ test("real ACP handle keeps queued next prompt fenced after ACP timeout until a 
   expect(promptWrites[1]!.text).toBe("queued next acp input");
 
   await server.shutdown();
+});
+
+async function steerFixture(harness: "codex" | "claude" | "antigravity" = "antigravity", behavior:
+  ConstructorParameters<typeof ControllableAdapter>[1] = {}, verifyWorkerOperator?: NonNullable<Parameters<typeof createRoomBridge>[0]["verifyWorkerOperator"]>) {
+  const { root, dataDir, roomDir } = makeFixture();
+  const hostId = os.hostname();
+  const service = new TalkingStickService({ dataDir, hostId, nativeWakeTransport: createSystemNativeWakeTransport() });
+  cleanups.push(() => service.close());
+  const { room_id: roomId } = service.joinPath({ context_path: roomDir, agent_id: "human:operator",
+    process_metadata: { session_kind: "human_chat" } });
+  if (verifyWorkerOperator) vi.spyOn(service, "verifyWorkerOperator").mockImplementation(verifyWorkerOperator);
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => store.close());
+  const workerId = "w-steer";
+  const permissions: WorkerSpec["permissions"] = harness === "codex"
+    ? { harness, sandbox: "workspace-write", approval: "on-request" } : { harness, mode: "default" };
+  store.addWorker({ worker_id: workerId, harness, cwd: roomDir, permissions, env: [] }, "human:operator", new Date().toISOString());
+  const adapter = new ControllableAdapter(harness, { autoFinishPrompt: text => text.includes("tt join"), ...behavior, onStart: (spec, handle) => enrollHandle(service, hostId, spec, handle) });
+  const controller = new AbortController();
+  const liveness = () => "alive" as const;
+  const done = runServer({ dataDir, adapters: { [harness]: adapter }, signal: controller.signal, tickIntervalMs: 60_000,
+    log: () => {}, processLiveness: liveness, service, tmpRoot: path.join(root, "sock") });
+  cleanups.push(async () => { controller.abort(); await done; });
+  await until(() => adapter.handles.length === 1 && adapter.handles[0]!.hasListener());
+  const handle = adapter.handles[0]!;
+  await sleep(50);
+  await until(() => handle.activeTurn === null);
+  handle.prompts.length = 0;
+  await handle.submit({ input_id: "running-turn", text: "original turn", mode: "start_turn" });
+  expect(handle.activeTurn).toBe("running-turn");
+  const endTurn = () => {
+    const id = handle.activeTurn!;
+    handle.activeTurn = null;
+    handle.emit({ type: "turn_completed", native_turn_id: id, outcome: "success" });
+  };
+  const queue = async () => {
+    service.sendMessage({ room_id: roomId, agent_id: "human:operator",
+      to_agent_id: `${harness === "antigravity" ? "agy" : harness}:${workerId}`, body: "older room input" });
+    await service.flushWakes(roomId);
+    await until(() => store.nextIntake(workerId, 1) !== null);
+  };
+  const steer = (text: string, options: Partial<Parameters<typeof requestWorkerSteer>[0]> = {}) =>
+    requestWorkerSteer({ dataDir, workerId, actor: "human:operator", text, timeoutMs: 100, pollMs: 10, liveness, ...options });
+  return { service, store, roomId, handle, workerId, liveness, endTurn, queue, steer };
+}
+
+test.each(["claude", "antigravity"] as const)("%s delivers a pending steer before older room input, exposes its durable receipt and wakes no room recipient", async harness => {
+  const f = await steerFixture(harness);
+  await f.queue();
+  const pending = await f.steer("switch to review");
+  expect(pending.status).toBe("queued");
+  expect(f.handle.prompts).toEqual(["original turn"]);
+  expect(f.store.waitingWorkerInputs(f.workerId, 1).count).toBe(1);
+  expect(f.store.workerSteers(f.workerId, 1)).toHaveLength(1);
+
+  f.endTurn();
+  await until(() => f.store.controlRequest(pending.request_id)?.state === "completed");
+  const out = captureStdout();
+  await handleServerCommand(parseCommand(["server", "steer", "--status", pending.request_id, "--wait", "1", "--json"]), { liveness: f.liveness });
+  expect(JSON.parse(out())).toMatchObject({ status: "accepted", how: "next_turn", generation: 1, native_turn_id: expect.any(String) });
+  expect(f.handle.prompts).toHaveLength(2);
+  expect(f.handle.prompts[1]).toContain("switch to review");
+  f.endTurn();
+  await until(() => f.handle.prompts.length === 3);
+  expect(f.handle.prompts[2]).toContain("older room input");
+  expect(f.store.controlRequest(pending.request_id)?.steer_text).toBeNull();
+  const events = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 20, event_types: ["worker_steered"] });
+  expect(events).toHaveLength(1);
+  expect(events[0]!.payload?.body).toContain("switch to review");
+  expect(f.service.db.prepare("SELECT COUNT(*) AS n FROM native_event_receipts WHERE event_seq = ?").get(events[0]!.event_seq))
+    .toMatchObject({ n: 0 });
+});
+
+test("Codex starts no new turn and its receipt names the active native turn", async () => {
+  const f = await steerFixture("codex", { steerCap: true });
+  const receipt = await f.steer("switch direction");
+  expect(receipt).toMatchObject({ status: "accepted", how: "steered", generation: 1, native_turn_id: "running-turn" });
+  expect(f.handle.activeTurn).toBe("running-turn");
+  expect(f.handle.prompts).toHaveLength(2);
+});
+
+test.each(["interrupted", "unconfirmed"] as const)("--interrupt %s settles without letting older room input jump ahead", async interruptOutcome => {
+  const f = await steerFixture("antigravity", { interruptOutcome });
+  await f.queue();
+  const receipt = await f.steer("priority", { interrupt: true });
+  expect(f.handle.interruptCalls).toBe(1);
+  if (interruptOutcome === "interrupted") {
+    expect(receipt).toMatchObject({ status: "accepted", how: "after_interrupt", generation: 1 });
+    expect(f.handle.prompts[1]).toContain("priority");
+  } else {
+    expect(receipt).toMatchObject({ status: "not_delivered", error: "interrupt_unconfirmed" });
+    expect(f.handle.prompts).toHaveLength(1);
+  }
+});
+
+test("permission phase holds even a Codex steer until the permission is resolved", async () => {
+  const f = await steerFixture("codex", { steerCap: true });
+  f.handle.emit({ type: "activity", native_turn_id: "running-turn", kind: "permission_requested", activity_id: "p1" });
+  const receipt = await f.steer("not an approval answer");
+  expect(receipt.status).toBe("queued");
+  expect(f.handle.prompts).toHaveLength(1);
+  f.handle.emit({ type: "activity", native_turn_id: "running-turn", kind: "permission_resolved", activity_id: "p1" });
+  expect(f.store.latestGeneration(f.workerId)?.turn_phase).toBe("model");
+  await until(() => f.store.controlRequest(receipt.request_id)?.state === "completed");
+  expect(f.store.controlRequest(receipt.request_id)?.native_turn_id).toBe("running-turn");
+  expect(f.handle.prompts[1]).toContain("not an approval answer");
+});
+
+test("a queued steer is discarded on restart without writing to either generation", async () => {
+  const f = await steerFixture();
+  const pending = await f.steer("must not cross restart");
+  f.store.requestRestart(f.workerId, false, "human:operator", new Date().toISOString());
+  f.endTurn();
+  await until(() => f.store.controlRequest(pending.request_id)?.state === "failed");
+  expect(f.store.controlRequest(pending.request_id)).toMatchObject({ outcome: "not_delivered", error: "worker_restarted", steer_text: null });
+  expect(f.handle.prompts).toEqual(["original turn"]);
+});
+
+test("a keeper whose authorization changes before dispatch never writes the queued steer", async () => {
+  let valid = true;
+  let roomId: string | null = null;
+  const f = await steerFixture("antigravity", {}, (input) => {
+    if (input.is_operator) return { room_id: roomId, keeper_alias: null };
+    if (!valid) throw new Error("keeper changed");
+    return { room_id: roomId, keeper_alias: "fixture" };
+  });
+  roomId = f.roomId;
+  const row = f.store.createControlRequest({
+    request_id: "keeper-steer", kind: "steer", worker_id: f.workerId, actor: "claude:keeper", keeper_alias: "fixture",
+    steer_text: "must not be disclosed", authorized_generation: 1, authorized_desired_version: 1,
+    authorized_room_id: f.roomId, authorized_process_json: JSON.stringify({ harness_session_id: "harness:keeper" }),
+    created_at: new Date().toISOString()
+  });
+  expect(row.state).toBe("pending");
+  const pending = { request_id: row.request_id };
+  valid = false;
+  f.endTurn();
+  await until(() => f.store.controlRequest(pending.request_id)?.state === "failed");
+  expect(f.store.controlRequest(pending.request_id)).toMatchObject({ outcome: "not_delivered", error: "authorization_revoked", steer_text: null });
+  expect(f.handle.prompts).toEqual(["original turn"]);
+  const events = f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 20, event_types: ["worker_steered"] });
+  expect(events).toHaveLength(1);
+  expect(events[0]!.payload?.body).not.toContain("must not be disclosed");
+});
+
+test("an ambiguous Codex steer is never retried at the next turn", async () => {
+  const f = await steerFixture("codex", { steerCap: true, steerOutcome: "uncertain" });
+  const result = await f.steer("send once only");
+  expect(result.status).toBe("uncertain");
+  f.endTurn();
+  const fresh = await f.steer("new intent");
+  expect(fresh.status).toBe("accepted");
+  expect(f.handle.prompts.filter(text => text.includes("send once only"))).toHaveLength(1);
+  expect(f.store.controlRequest(result.request_id)?.steer_text).toBeNull();
+});
+
+test("written is not accepted until the same linked prompt starts", async () => {
+  const f = await steerFixture();
+  const submit = f.handle.submit.bind(f.handle);
+  let delayed: Parameters<WorkerHandle["submit"]>[0] | undefined;
+  f.handle.submit = async input => {
+    if (!input.text.includes("delayed acknowledgement")) return submit(input);
+    delayed = input;
+    return "written";
+  };
+  f.endTurn();
+  const result = await f.steer("delayed acknowledgement");
+  expect(result.status).toBe("queued");
+  expect(delayed).toBeDefined();
+  expect(f.store.controlRequest(result.request_id)).toMatchObject({ state: "running", outcome: null });
+  expect(f.store.waitingWorkerInputs(f.workerId, 1).count).toBe(0);
+  f.handle.emit({ type: "turn_started", input_id: delayed!.input_id, native_turn_id: "delayed-native" });
+  await until(() => f.store.controlRequest(result.request_id)?.state === "completed");
+  expect(f.store.controlRequest(result.request_id)).toMatchObject({ outcome: "accepted", native_turn_id: "delayed-native" });
+});
+
+test("a definitely unsent Codex steer waits for a fresh turn rather than trying the busy turn again", async () => {
+  const f = await steerFixture("codex", { steerCap: true, steerOutcome: "rejected" });
+  const result = await f.steer("definitely not written");
+  expect(result.status).toBe("queued");
+  expect(f.store.controlRequest(result.request_id)).toMatchObject({ state: "pending", delivery_mode: "next_turn" });
+  expect(f.handle.prompts).toEqual(["original turn"]);
+  f.endTurn();
+  await until(() => f.store.controlRequest(result.request_id)?.state === "completed");
+  expect(f.store.controlRequest(result.request_id)).toMatchObject({ outcome: "accepted", delivery_mode: "next_turn" });
+  expect(f.handle.prompts.filter(text => text.includes("definitely not written"))).toHaveLength(1);
+});
+
+test("steer rejects empty and oversized UTF-8 text before creating a request", async () => {
+  const f = await steerFixture();
+  await expect(f.steer("   ")).rejects.toThrow(/non-empty/);
+  await expect(f.steer("😀".repeat(2049))).rejects.toThrow(/8 KiB/);
+  expect(f.store.workerSteers(f.workerId, 1)).toHaveLength(0);
 });

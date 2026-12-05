@@ -170,6 +170,18 @@ if [ ! -f "$READY_FILE" ]; then
 fi
 
 "$TRY_WORK/bin/tt" server status --text
+if [ "${TRY_WORKER_STEER:-}" = "1" ]; then
+  cat <<'TEXT'
+In chat:
+  1. Enter /who. Expect try-agy working (model · turn ...).
+  2. Enter /worker steer try-agy --interrupt switch focus. Expect "Steer accepted by try-agy (after interrupt, generation #1)."
+     Expect one room steer event naming "switch focus", and no worker restart.
+  3. Enter /who again. Expect try-agy ready, with no steer waiting. Then /quit.
+Fail if the receipt stays queued, an extra generation starts, the room event is absent, or the scratch daemon outlives chat.
+This uses a scratch fake-ACP daemon only.
+TEXT
+  exit 0
+fi
 cat <<'TEXT'
 In chat:
   1. Enter /who. Expect try-agy working (model · turn ...) and the hint naming /worker interrupt <worker> [reason].

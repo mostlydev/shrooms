@@ -38,7 +38,7 @@ import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../p
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
 import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-navigator.js";
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
-import { formatInterruptOutcome, requestWorkerInterrupt } from "./server-commands.js";
+import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, requestWorkerSteer } from "./server-commands.js";
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
@@ -147,7 +147,7 @@ const STATE_CHANGE_EVENTS = new Set<EventType>([
   "pass",
   "takeover",
   "reservation_expired", "keeper_changed", "room_closing", "down_requested", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_moved",
-  "worker_held", "worker_attention", "pane_handoff"
+  "worker_held", "worker_attention", "worker_steered", "pane_handoff"
 ]);
 const OWNERSHIP_EVENTS: EventType[] = ["claim", "takeover"];
 const CONVERSATION_EVENTS: EventType[] = [
@@ -157,7 +157,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "kick",
   "invite",
   "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_resumed", "room_handoff_saved", "room_moved",
-  "worker_held", "worker_attention", "pane_handoff"
+  "worker_held", "worker_attention", "worker_steered", "pane_handoff"
 ];
 
 // Shared across room switches within one `tt chat` process.
@@ -1226,7 +1226,7 @@ export async function runChatSession(
         status: member.process_liveness === "gone" ? "ended" : describeMemberState(member, {
           members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           columns: dimensions().columns, interrupt_statuses: interruptStatuses(), busy_members: busyMembers()
-        }) })), goRooms);
+        }) })), goRooms, headlessInRoom(joined).map(worker => worker.worker_id));
   // Inline drawing: the composer occupies the last rows of the normal screen.
   // Erasing walks back up every row it drew, so a wrapped draft never leaves
   // fragments behind in the scrollback.
@@ -1775,6 +1775,7 @@ export async function runChatSession(
       ...(here.length ? ["Headless workers here (tt server):",
         ...headlessWhoLines(here, (id) => nameOf(id), new Date()).map((line) => `  ${sanitizeChatText(line)}`),
         "  In a shell, use tt server turn <worker> or tt server watch <worker> (operator or keeper).",
+        "  Steer with /worker steer <worker> [--interrupt] <text>.",
         ...(hasBusy ? ["  Interrupt a busy worker with /worker interrupt <worker> [reason], or Esc on an empty draft."] : [])] : []),
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
       ...(headless.notice ? [sanitizeChatText(headless.notice)] : [])
@@ -2323,9 +2324,37 @@ export async function runChatSession(
         return;
       }
       case "worker": {
+        const steer = /^steer\s+(\S+)(?:\s+([\s\S]*))?$/.exec(args.trim());
+        if (steer) {
+          const workerId = steer[1]!;
+          const body = steer[2]?.trim() ?? "";
+          const interrupt = /^--interrupt(?:\s|$)/.test(body);
+          const text = interrupt ? body.replace(/^--interrupt(?:\s+|$)/, "") : body;
+          if (!text || /^--or-restart(?:\s|$)/.test(text)) {
+            print("Usage: /worker steer <worker> [--interrupt] <text>");
+            return;
+          }
+          refreshHeadless(true);
+          if (!headlessInRoom(joined).some(worker => worker.worker_id === workerId)) {
+            print(`No headless worker named ${sanitizeChatText(workerId)} in this room. Check /who or /rooms.`);
+            return;
+          }
+          void requestWorkerSteer({ dataDir: resolveDataDir(), workerId, actor: selfId, text, interrupt,
+            processMetadata: identity.process_metadata }).then(result => {
+            if (closed) return;
+            print(sanitizeChatText(formatSteerOutcome(result)));
+            refreshHeadless(true);
+            redraw();
+          }).catch(error => {
+            if (closed) return;
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+            redraw();
+          });
+          return;
+        }
         const tokens = args.trim() ? args.trim().split(/\s+/) : [];
         if (tokens[0] !== "interrupt" || tokens.length < 2) {
-          print("Usage: /worker interrupt <worker> [--or-restart] [reason]");
+          print("Usage: /worker interrupt <worker> [--or-restart] [reason] or /worker steer <worker> [--interrupt] <text>");
           return;
         }
         const workerId = tokens[1]!;

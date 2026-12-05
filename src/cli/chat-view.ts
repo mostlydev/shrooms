@@ -102,7 +102,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "blockers", usage: "/blockers [show ID | add <question> | confirm ID… | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },
-  { name: "worker", usage: "/worker interrupt <worker> [--or-restart] [reason]", description: "interrupt a busy headless worker in this room without restarting it" },
+  { name: "worker", usage: "/worker interrupt|steer <worker>", description: "interrupt or steer a headless worker in this room" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
   { name: "keeper", usage: "/keeper [list|set|clear|message|messages]", description: "show or change the room’s keeper, or open a private keeper conversation" },
@@ -868,9 +868,21 @@ export interface ChatRoomCompletion {
 }
 
 export function getChatCompletions(draft: ChatDraft, names: string[], kickMembers: ChatMemberCompletion[] = [],
-  rooms: ChatRoomCompletion[] = []): ChatCompletion[] {
+  rooms: ChatRoomCompletion[] = [], workerIds: string[] = []): ChatCompletion[] {
   const before = draft.line.slice(0, draft.cursor);
   const after = draft.line.slice(draft.cursor);
+  const workerAction = /^(\/worker\s+)(\S*)$/i.exec(before);
+  const workerTarget = /^(\/worker\s+(?:steer|interrupt)\s+)(\S*)$/i.exec(before);
+  const workerPart = workerTarget ?? workerAction;
+  if (workerPart) {
+    const tail = after.replace(/^\S*/, "");
+    const typed = workerPart[2]!.toLowerCase();
+    return (workerTarget ? workerIds : ["interrupt", "steer"]).filter(value => value.toLowerCase().startsWith(typed)).map(value => {
+      const text = `${workerPart[1]}${value}${/^\s/.test(tail) ? "" : " "}`;
+      return { label: sanitizeChatText(value), description: workerTarget ? "headless worker" : "worker action",
+        draft: { line: text + tail, cursor: text.length } };
+    });
+  }
   const go = /^(\/go)(?:\s+#?([^\s]*))?$/i.exec(before);
   if (go) {
     const typed = (go[2] ?? "").toLowerCase();

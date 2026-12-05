@@ -32,7 +32,7 @@ import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTE
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { requestWorkerControl } from "../server/worker-control.js";
-import { ServerStore, type GenerationRow } from "../server/state.js";
+import { ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
@@ -45,7 +45,7 @@ import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServer
 import { staleLabel, staleRemedy } from "../server/hold-remedy.js";
 import { deriveCliIdentity, resolveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
-import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
+import { getStringOption, getStringOptions, hasOption, parseDurationMs, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../server/approval-detail.js";
 import { canonicalPath, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, workerStateDirectory, type ServerRoot } from "../server/root.js";
 import { validateExplicitSocketDir } from "../server/socket-path.js";
@@ -63,6 +63,8 @@ export const SERVER_USAGE = [
   "tt server pause|resume|stop|remove <worker>",
   "tt server restart <worker> [--fresh]",
   "tt server interrupt <worker> [--reason TEXT] [--or-restart]",
+  "tt server steer <worker> [<text> | --stdin] [--interrupt] [--timeout S]",
+  "tt server steer --status <request-id> [--wait S]",
   "tt server approvals [show <approval-id>]",
   "tt server run | install [--print] | uninstall [--print] | migrate | logs [--lines N]"
 ].join("\n");
@@ -74,7 +76,7 @@ export const RESTRICTED_WORKER_NOTE =
   "Restricted: anything this harness would ask about is refused, not prompted. It can only do what its own settings already allow.";
 
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "interrupt", "remove",
+const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "interrupt", "steer", "remove",
   "run", "install", "uninstall", "migrate", "watch", "turn"]);
 const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   status: new Set(["json", "text", "agent"]),
@@ -90,6 +92,7 @@ const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   remove: new Set(["json", "text"]),
   restart: new Set(["json", "text", "fresh"]),
   interrupt: new Set(["json", "text", "reason", "or-restart"]),
+  steer: new Set(["json", "text", "stdin", "interrupt", "timeout", "status", "wait"]),
   run: new Set(["json", "text"]),
   install: new Set(["json", "text", "print"]),
   uninstall: new Set(["json", "text", "print"]),
@@ -241,7 +244,7 @@ export async function requestWorkerInterrupt(input: {
         return {
           worker: input.workerId,
           request_id: requestId,
-          outcome: row.outcome ?? "unconfirmed",
+          outcome: (row.outcome as InterruptOutcome | null) ?? "unconfirmed",
           restarted: row.restarted === 1,
           generation: row.generation,
           room_event_seq: row.room_event_seq
@@ -263,6 +266,154 @@ export async function requestWorkerInterrupt(input: {
   } finally {
     store.close();
   }
+}
+
+export const MAX_STEER_BODY_BYTES = 8 * 1024;
+const STEER_WAIT_MS = 2000;
+const STEER_MAX_WAIT_MS = 120_000;
+
+export interface WorkerSteerResult {
+  worker: string;
+  request_id: string;
+  status: "queued" | SteerOutcome;
+  how: SteerMode | null;
+  generation: number | null;
+  native_turn_id: string | null;
+  error: string | null;
+  room_event_seq: number | null;
+}
+
+function steerResult(row: ControlRequestRow): WorkerSteerResult {
+  return {
+    worker: row.worker_id, request_id: row.request_id,
+    status: row.state === "pending" || row.state === "running" ? "queued" : row.outcome as SteerOutcome,
+    how: row.delivery_mode, generation: row.generation, native_turn_id: row.native_turn_id,
+    error: row.error, room_event_seq: row.room_event_seq
+  };
+}
+
+export function formatSteerOutcome(result: WorkerSteerResult): string {
+  const worker = displayText(result.worker, 80);
+  if (result.status === "accepted") {
+    const how = result.how === "steered" ? "mid-turn" : result.how === "after_interrupt" ? "after interrupt" : "next turn";
+    return `Steer accepted by ${worker} (${how}, generation #${result.generation}).`;
+  }
+  if (result.status === "queued") return `Steer queued for ${worker}. Check with tt server steer --status ${result.request_id}.`;
+  const detail = result.error ? ` (${displayText(result.error, 80).replaceAll("_", " ")})` : "";
+  return result.status === "uncertain"
+    ? `Steer delivery to ${worker} is uncertain${detail}. Check the worker before sending again.`
+    : `Steer ${result.status === "rejected" ? "rejected by" : "not delivered to"} ${worker}${detail}.`;
+}
+
+async function waitSteer(read: () => ControlRequestRow | null, waitMs: number, pollMs = 50): Promise<WorkerSteerResult> {
+  const deadline = Date.now() + Math.min(Math.max(waitMs, 0), STEER_MAX_WAIT_MS);
+  while (true) {
+    const row = read();
+    if (!row || row.kind !== "steer") fail("No such steer request.");
+    const result = steerResult(row);
+    const remaining = deadline - Date.now();
+    if (result.status !== "queued" || remaining <= 0) return result;
+    await new Promise(resolve => setTimeout(resolve, Math.min(Math.max(10, pollMs), remaining)));
+  }
+}
+
+export async function requestWorkerSteer(input: {
+  dataDir: string; workerId: string; actor: string; isOperator?: boolean; processMetadata?: ProcessMetadata;
+  text: string; interrupt?: boolean; liveness?: ProcessLivenessReader; timeoutMs?: number; pollMs?: number;
+}): Promise<WorkerSteerResult> {
+  const text = input.text.trim();
+  if (!text || text.includes("\0")) fail("A steer needs non-empty text without NUL bytes.");
+  if (Buffer.byteLength(text, "utf8") > MAX_STEER_BODY_BYTES) fail("A steer can contain at most 8 KiB of UTF-8 text.");
+  const state = inspectServerState(input.dataDir);
+  if (state.kind !== "ready") fail("No active server state. Check tt server status.");
+  const paths = serverPaths(state.root.dir);
+  const liveness = input.liveness ?? systemProcessLiveness();
+  const store = openStore(state.root.dir);
+  try {
+    const worker = store.worker(input.workerId);
+    if (!worker) fail(`No worker named ${input.workerId}.`);
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    const g = store.latestGeneration(input.workerId);
+    const liveGeneration = g && g.ended_at === null && g.pid !== null && g.process_started_at
+      ? { harness: spec.harness, session_id: g.session_id, pid: g.pid, process_started_at: g.process_started_at } : null;
+    const isOperator = input.isOperator ?? input.actor.startsWith("human:");
+    const auth = authorizeWorkerControl(input.dataDir, spec.cwd, input.actor, {
+      isOperator, processMetadata: input.processMetadata, liveGeneration
+    });
+    if (readServerDaemonStatus(paths.lock, liveness) !== "running") fail("The server is not running. Check tt server status.");
+    const requestId = randomUUID();
+    store.createControlRequest({
+      request_id: requestId, worker_id: input.workerId, kind: "steer", actor: input.actor,
+      keeper_alias: auth.keeper_alias, steer_text: text, interrupt_first: input.interrupt,
+      authorized_generation: liveGeneration ? g!.generation : null, authorized_desired_version: worker.desired_version,
+      authorized_room_id: auth.room_id, authorized_is_operator: isOperator,
+      authorized_process_json: !isOperator && input.processMetadata ? JSON.stringify(input.processMetadata) : null,
+      created_at: new Date().toISOString()
+    });
+    const socket = resolveLiveServerSocket(paths, liveness);
+    if (socket) await sendIntakePoke(socket);
+    return await waitSteer(() => store.controlRequest(requestId), input.timeoutMs ?? STEER_WAIT_MS, input.pollMs);
+  } finally {
+    store.close();
+  }
+}
+
+async function readSteerStatus(parsed: ParsedCommand, dataDir: string, requestId: string): Promise<WorkerSteerResult> {
+  const state = inspectServerState(dataDir);
+  if (state.kind !== "ready") fail("No such steer request.");
+  const db = openSqlite(serverPaths(state.root.dir).database, { readonly: true, timeout: 500 });
+  try {
+    const columns = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all();
+    if (!columns.some(column => column.name === "steer_text")) fail("No such steer request.");
+    const query = db.prepare<[string], ControlRequestRow>("SELECT * FROM control_requests WHERE request_id = ? AND kind = 'steer'");
+    const workerQuery = db.prepare<[string], { spec_json: string }>("SELECT spec_json FROM workers WHERE worker_id = ?");
+    const generationQuery = db.prepare<[string], Pick<GenerationRow, "pid" | "session_id" | "process_started_at">>(`SELECT
+      pid, session_id, process_started_at FROM generations WHERE worker_id = ? AND ended_at IS NULL ORDER BY generation DESC LIMIT 1`);
+    const identity = resolveCliIdentity(parsed, { ...process.env, TT_HARNESS_EXPORT: "1" });
+    const initial = query.get(requestId);
+    if (!initial) fail("No such steer request.");
+    const read = () => {
+      const row = query.get(requestId);
+      const worker = row && workerQuery.get(row.worker_id);
+      if (!row || !worker) return null;
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      const generation = generationQuery.get(row.worker_id);
+      const liveGeneration = generation && generation.pid !== null && generation.process_started_at
+        ? { harness: spec.harness, session_id: generation.session_id, pid: generation.pid,
+          process_started_at: generation.process_started_at } : null;
+      const auth = authorizeWorkerControl(dataDir, spec.cwd, identity.identity.agent_id, {
+        isOperator: identity.source === "human_cli_default", processMetadata: identity.identity.process_metadata, liveGeneration
+      });
+      if (identity.source !== "human_cli_default" && auth.room_id !== row.authorized_room_id) {
+        throw new ProtocolError("operator_only", "This steer belongs to another room.");
+      }
+      return row;
+    };
+    return await waitSteer(read, steerWaitOption(parsed, "wait", 0));
+  } finally {
+    db.close();
+  }
+}
+
+function steerWaitOption(parsed: ParsedCommand, name: "wait" | "timeout", fallback: number): number {
+  const value = parsed.options.get(name);
+  if (value === undefined) return fallback;
+  if (value === true) fail(`--${name} needs a duration.`);
+  const ms = parseDurationMs(value);
+  if (!Number.isSafeInteger(ms) || ms > STEER_MAX_WAIT_MS) fail(`--${name} must be between 0 and 120 seconds.`);
+  return ms;
+}
+
+async function readSteerStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += bytes.length;
+    if (size > MAX_STEER_BODY_BYTES) fail("A steer can contain at most 8 KiB of UTF-8 text.");
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 function fail(message: string): never {
@@ -703,7 +854,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   const previous = action === "install" ? readInstalledLaunchAgent(options.homeDir, true) : null;
   const renameInstall = action === "install" && (state.kind === "rename_required" || Boolean(previous));
   if (readOnly && action !== "install" && state.kind === "rename_required") fail("Run `tt server install` to migrate the old worker state.");
-  const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" || action === "interrupt" ? state.root : prepareServerRoot(dataDir);
+  const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" || action === "interrupt" || action === "steer" ? state.root : prepareServerRoot(dataDir);
   const paths = serverPaths(root.dir);
 
   if (turnRead) {
@@ -713,6 +864,31 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     return;
   }
 
+  if (action === "steer") {
+    if (hasOption(parsed, "agent")) fail("tt server steer does not accept --agent.");
+    if (hasOption(parsed, "status")) {
+      const id = getStringOption(parsed, "status");
+      if (!id || parsed.positionals.length !== 1 || ["stdin", "interrupt", "timeout"].some(flag => hasOption(parsed, flag))) {
+        fail("Usage: tt server steer --status <request-id> [--wait S]");
+      }
+      const result = await readSteerStatus(parsed, dataDir, id);
+      printResult(parsed, result, () => formatSteerOutcome(result));
+      return;
+    }
+    const workerId = workerArg(parsed);
+    const stdin = hasOption(parsed, "stdin");
+    if (hasOption(parsed, "wait") || (stdin && parsed.positionals.length > 2)) {
+      fail("Usage: tt server steer <worker> [<text> | --stdin] [--interrupt] [--timeout S]");
+    }
+    const text = stdin ? await readSteerStdin() : parsed.positionals.slice(2).join(" ");
+    const identity = resolveCliIdentity(parsed, { ...process.env, TT_HARNESS_EXPORT: "1" });
+    const result = await requestWorkerSteer({ dataDir, workerId, text, interrupt: hasOption(parsed, "interrupt"),
+      actor: identity.identity.agent_id, processMetadata: identity.identity.process_metadata,
+      isOperator: identity.source === "human_cli_default", liveness: options.liveness,
+      timeoutMs: steerWaitOption(parsed, "timeout", STEER_WAIT_MS) });
+    printResult(parsed, result, () => formatSteerOutcome(result));
+    return;
+  }
   if (action === "interrupt") {
     if (hasOption(parsed, "agent")) fail("Change the server (interrupt) does not accept --agent.");
     if (parsed.positionals.length !== 2) fail("Usage: tt server interrupt <worker> [--reason TEXT] [--or-restart]");
@@ -954,6 +1130,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
+          `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.

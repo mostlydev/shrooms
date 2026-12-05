@@ -11,7 +11,7 @@ function worker(overrides: Partial<ServerWorkerStatus> = {}): ServerWorkerStatus
     worker_id: "w1", harness: "claude", cwd: "/repo/pkg", desired: "running", desired_version: 1, hold_reason: null,
     next_start_at: null,
     generation: { generation: 2, state: "idle", pid: 10, session_id: "s1", started_at: "t", ended_at: null, last_model_activity_at: null },
-    generation_process_started_at: "start-10", queued_inputs: 0, oldest_queued_at: null, uncertain_inputs: 0, denied_requests: 0,
+    generation_process_started_at: "start-10", queued_inputs: 0, waiting_steers: 0, oldest_queued_at: null, uncertain_inputs: 0, denied_requests: 0,
     folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
     ...overrides
   };
