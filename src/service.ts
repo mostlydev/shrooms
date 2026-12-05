@@ -66,6 +66,7 @@ import type { WakeTransport } from "./wake.js";
 import {
   NATIVE_WAKE_TRANSPORTS,
   formatNativeWakeText,
+  formatKeeperDigestText,
   formatNativeEventText,
   newDeliveryToken,
   type NativeWakeReason,
@@ -315,6 +316,8 @@ interface KeeperDeliveryRow {
   host_id: string;
   status: string;
   acknowledged_at: string | null;
+  /** A post-boot digest's text; it replaces the event's own body in the envelope. */
+  digest_body?: string | null;
 }
 
 interface VisitorReplyDeliveryRow {
@@ -5884,13 +5887,14 @@ export class TalkingStickService {
   }
 
   /** Snapshot the explicitly designated recipient within the event transaction. */
-  private queueKeeperEvent(roomId: string, seq: number, actor: string | null): void {
+  private queueKeeperEvent(roomId: string, seq: number, actor: string | null, digestBody: string | null = null,
+    digestBoot: string | null = null): void {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox || inbox.agent_id === actor) return;
     this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
-      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
-        inbox.harness_session_id, inbox.host_id, inbox.transport);
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
+        inbox.harness_session_id, inbox.host_id, inbox.transport, digestBody, digestBoot);
     this.wakeRooms.add(roomId);
   }
 
@@ -5931,51 +5935,73 @@ export class TalkingStickService {
   }
 
   /**
-   * The post-boot digest: for each designated keeper, one room event listing
-   * every held worker in its rooms, and one keeper delivery for it. Each
-   * worker still gets its own room event, so each room keeps its record, and
-   * its (worker, generation, reason) is reserved against that event with the
-   * digest's sequence, so no later pass sends it again on its own. Everything
-   * commits in one transaction, or nothing does. Workers whose room has no
-   * keeper, or who have no room, are left for recordWorkerHold.
+   * The post-boot summary: one per designated keeper per server startup
+   * (`bootId`), covering every held worker in its rooms, including holds
+   * already announced one by one before the restart. A hold not yet announced
+   * gets only its own `worker_held` event, in its own room, and is reserved
+   * with `digest_seq` pointing at the summary, so no later pass announces it
+   * on its own. A summary of exactly one hold that is new here is that
+   * event's ordinary delivery. Otherwise the summary is a delivery of its own:
+   * a negative `event_seq` that no room event can have, its text in
+   * `digest_body`, its room the first covered room that keeper tends. Nothing
+   * crosses into a room's history, and an earlier per-worker delivery is left
+   * as it was. (inbox_id, digest_boot) is unique, so a retry or a later pass in
+   * the same startup adds nothing. Everything commits in one transaction.
+   * Workers whose room has no keeper, or who have no room, are left for recordWorkerHold.
    */
   recordWorkerHoldDigests<T extends { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string }>(
-    entries: readonly T[], format: (group: Array<T & { room_path: string; room_open: boolean }>) => string): number {
+    entries: readonly T[], bootId: string, format: (group: Array<T & { room_path: string; room_open: boolean }>) => string): number {
     const reserved = this.db.prepare("SELECT 1 FROM keeper_worker_notices WHERE worker_id = ? AND generation = ? AND hold_reason = ?");
+    const summarized = this.db.prepare("SELECT 1 FROM keeper_deliveries WHERE inbox_id = ? AND digest_boot = ?");
     return this.writeTransaction(() => {
-      const groups = new Map<string, Array<{ entry: T; room: PathRoomRow }>>();
+      const groups = new Map<string, Array<{ entry: T; room: PathRoomRow; fresh: boolean }>>();
       for (const entry of entries) {
-        if (reserved.get(entry.worker_id, entry.generation, entry.hold_reason)) continue;
         const room = this.workerRoom(entry.cwd);
         const inbox = room ? this.designatedKeeper(room.room_id) : undefined;
-        if (!room || !inbox) continue;
-        groups.set(inbox.inbox_id, [...(groups.get(inbox.inbox_id) ?? []), { entry, room }]);
+        if (!room || !inbox || summarized.get(inbox.inbox_id, bootId)) continue;
+        const fresh = !reserved.get(entry.worker_id, entry.generation, entry.hold_reason);
+        groups.set(inbox.inbox_id, [...(groups.get(inbox.inbox_id) ?? []), { entry, room, fresh }]);
       }
       let covered = 0;
       const timestamp = this.now().toISOString();
       for (const items of groups.values()) {
         items.sort((a, b) => a.room.canonical_path.localeCompare(b.room.canonical_path) || a.entry.worker_id.localeCompare(b.entry.worker_id));
-        const seqs = items.map(({ entry, room }) => {
-          const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "worker_held",
-            from_agent_id: WORKER_HOLD_ACTOR, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-            payload: { body: entry.body, delivery_hint: "normal" } });
-          this.db.prepare(`INSERT INTO keeper_worker_notices (worker_id, generation, hold_reason, room_id, event_seq, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)`).run(entry.worker_id, entry.generation, entry.hold_reason, room.room_id, seq, timestamp);
-          return seq;
-        });
-        // The digest lives in the first of the keeper's rooms; its delivery is the keeper's one message.
-        const anchor = items[0].room;
-        const body = format(items.map(({ entry, room }) => ({ ...entry, room_path: room.canonical_path, room_open: room.state !== "closed" })));
-        const digestSeq = this.appendEvent({ room_id: anchor.room_id, turn_id: anchor.turn_id, event_type: "worker_held",
-          from_agent_id: WORKER_HOLD_ACTOR, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
-          payload: { body, delivery_hint: "normal" } });
-        const link = this.db.prepare("UPDATE keeper_worker_notices SET digest_seq = ? WHERE event_seq = ?");
-        for (const seq of seqs) link.run(digestSeq, seq);
-        this.queueKeeperEvent(anchor.room_id, digestSeq, WORKER_HOLD_ACTOR);
+        const seqs = new Map(items.filter((item) => item.fresh).map(({ entry, room }) => [entry.worker_id, this.appendEvent({
+          room_id: room.room_id, turn_id: room.turn_id, event_type: "worker_held", from_agent_id: WORKER_HOLD_ACTOR,
+          to_agent_id: null, handoff: null, reason: null, created_at: timestamp, payload: { body: entry.body, delivery_hint: "normal" } })]));
+        const single = items.length === 1 && items[0].fresh;
+        const key = single ? seqs.get(items[0].entry.worker_id)! : this.nextDigestSeq();
+        for (const { entry, room, fresh } of items) {
+          if (!fresh) continue;
+          this.db.prepare(`INSERT INTO keeper_worker_notices (worker_id, generation, hold_reason, room_id, event_seq, created_at,
+            digest_seq) VALUES (?, ?, ?, ?, ?, ?, ?)`).run(entry.worker_id, entry.generation, entry.hold_reason, room.room_id,
+            seqs.get(entry.worker_id)!, timestamp, key);
+        }
+        const body = single ? null
+          : format(items.map(({ entry, room }) => ({ ...entry, room_path: room.canonical_path, room_open: room.state !== "closed" })));
+        this.queueKeeperEvent(items[0].room.room_id, key, WORKER_HOLD_ACTOR, body, bootId);
         covered += items.length;
       }
       return covered;
     });
+  }
+
+  /** A summary's own delivery key: below every key in use, so never a room event's sequence. */
+  private nextDigestSeq(): number {
+    const lowest = this.db.prepare<[], { low: number | null }>("SELECT MIN(event_seq) AS low FROM keeper_deliveries").get()?.low ?? 0;
+    return Math.min(0, lowest) - 1;
+  }
+
+  /** Re-arms this startup's summaries that definitely never left, on the same schedule as held-worker notices. */
+  rearmHoldDigests(bootId: string): number {
+    const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
+    const eligible = `d.digest_boot = ? AND d.status = 'failed' AND d.acknowledged_at IS NULL
+        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+        AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
+    if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${eligible}`).get(bootId, cutoff)) return 0;
+    return this.writeTransaction(() => this.db.prepare(`UPDATE keeper_deliveries AS d
+      SET status = 'pending', error = NULL, error_detail = NULL WHERE ${eligible}`).run(bootId, cutoff).changes);
   }
 
   /**
@@ -6009,11 +6035,11 @@ export class TalkingStickService {
       .run(eventSeq, cutoff).changes > 0);
   }
 
-  /** Rooms with a held-worker notice still waiting for its keeper delivery. */
+  /** Rooms with a held-worker notice or summary still waiting for its keeper delivery. */
   pendingWorkerHoldRooms(): string[] {
     return this.db.prepare<[], { room_id: string }>(`SELECT DISTINCT d.room_id FROM keeper_deliveries d
-      JOIN keeper_worker_notices n ON d.event_seq = COALESCE(n.digest_seq, n.event_seq)
-      WHERE d.status = 'pending'`).all().map(row => row.room_id);
+      WHERE d.status = 'pending' AND (d.digest_boot IS NOT NULL OR EXISTS (SELECT 1 FROM keeper_worker_notices n
+        WHERE d.event_seq = COALESCE(n.digest_seq, n.event_seq)))`).all().map(row => row.room_id);
   }
 
   /** The room `tt join` from a worker's folder would use; a missing folder still matches its own room. */
@@ -6057,8 +6083,9 @@ export class TalkingStickService {
       if (!updated.changes) return null;
       const inbox = this.designatedKeeper(row.room_id);
       const room = this.getRoomRow(row.room_id);
-      const stored = this.getEventBySeq(row.event_seq);
-      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || !stored || stored.room_id !== row.room_id) {
+      // A summary has no room event of its own; its text is on the row.
+      const stored = row.digest_body ? null : this.getEventBySeq(row.event_seq);
+      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || (!row.digest_body && (!stored || stored.room_id !== row.room_id))) {
         finish({ outcome: "failed", error: "keeper_changed" });
         return null;
       }
@@ -6066,9 +6093,11 @@ export class TalkingStickService {
         finish({ outcome: "failed", error: "keeper_process_unverified" });
         return null;
       }
-      const event = this.mapEvent(stored);
-      const text = formatNativeEventText({ token: row.token, room_id: row.room_id, path: room.canonical_path,
-        recipient: row.agent_id, events: [{ ...event, to_agent_id: row.agent_id }] });
+      // A summary covers several rooms, so its envelope is labelled as such and carries the summary.
+      const text = row.digest_body
+        ? formatKeeperDigestText({ token: row.token, body: row.digest_body })
+        : formatNativeEventText({ token: row.token, room_id: row.room_id, path: room.canonical_path,
+          recipient: row.agent_id, events: [{ ...this.mapEvent(stored!), to_agent_id: row.agent_id }] });
       if (!text) {
         finish({ outcome: "failed", error: "keeper_event_too_large" });
         return null;

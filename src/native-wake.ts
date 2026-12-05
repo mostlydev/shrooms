@@ -211,7 +211,31 @@ export function formatNativeEventText(input: {
   // boundary itself only needs to be unambiguous.
   lines.push("[/talking-stick]");
   const text = lines.join("\n");
-  return Buffer.byteLength(text, "utf8") > 24 * 1024 ? null : text;
+  return Buffer.byteLength(text, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES ? null : text;
+}
+
+/** The native envelope limit; anything longer is refused as keeper_event_too_large. */
+export const NATIVE_EVENT_TEXT_MAX_BYTES = 24 * 1024;
+
+/**
+ * A keeper's post-boot summary. It covers several rooms, so the header names
+ * no single room; each listed worker names its own. The body is bounded by
+ * its writer well under the envelope limit; past it, this keeps whole lines
+ * only, so a summary is never refused for its size.
+ */
+export function formatKeeperDigestText(input: { token: string; body: string }): string {
+  const head = `[talking-stick] held workers across your rooms · server summary · ack: tt ack ${input.token}`;
+  const tail = "[/talking-stick]";
+  const lines = [head];
+  let bytes = Buffer.byteLength(head, "utf8") + Buffer.byteLength(tail, "utf8") + 2;
+  for (const line of input.body.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n").map((text) => `  ${text}`)) {
+    const size = Buffer.byteLength(line, "utf8") + 1;
+    if (bytes + size > NATIVE_EVENT_TEXT_MAX_BYTES) break;
+    lines.push(line);
+    bytes += size;
+  }
+  lines.push(tail);
+  return lines.join("\n");
 }
 
 function sanitizeWakeLabel(value: string, max = 64): string {

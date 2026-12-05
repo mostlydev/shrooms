@@ -832,6 +832,13 @@ describe("Keeper in-place reattach on restart", () => {
     expect(deliveries[0].text).toContain("- w-a in ");
     expect(deliveries[0].text).toContain("- w-b in ");
     expect(deliveries[0].text).toContain("tt server restart w-b --fresh");
+    expect(deliveries[0].text.split("\n")[0]).toMatch(/^\[talking-stick\] held workers across your rooms · server summary · ack: tt ack \S+$/);
+    // The summary is its own delivery, acknowledged once like any other.
+    const token = /ack: tt ack (\S+)/.exec(deliveries[0].text)![1];
+    const ack = () => service.acknowledgeNativeDelivery({ agent_id: agentId, token, harness_session_id: `harness:${sessionId}`, host_id: HOST });
+    expect(ack()).toMatchObject({ status: "acknowledged" });
+    expect(ack()).toMatchObject({ status: "already_acknowledged" });
+    expect(service.db.prepare<[], { event_seq: number }>("SELECT event_seq FROM keeper_deliveries").get()!.event_seq).toBeLessThan(0);
 
     for (let index = 0; index < 3; index++) {
       await sim.server.tick();

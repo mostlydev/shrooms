@@ -972,9 +972,24 @@ const migrations: Migration[] = [
   }, {
     id: 56,
     name: "keeper_worker_notice_digest",
-    // A hold announced in a post-boot digest keeps its own room event; its
-    // keeper delivery is the digest's, so a retry resends the one digest.
-    up: `ALTER TABLE keeper_worker_notices ADD COLUMN digest_seq INTEGER;`
+    // The post-boot summary. Each held worker keeps only its own room event;
+    // the summary is one keeper delivery whose text lives on the row
+    // (digest_body), never in a room's history. Its event_seq is negative, so
+    // it never clashes with a room event's per-worker delivery, and
+    // digest_boot makes it one per keeper inbox per server startup. A hold first
+    // announced by a summary points at it through digest_seq. If a summary that
+    // never left is deleted (its anchor room deleted, its keeper unregistered),
+    // those reservations go too, so the holds are announced one by one instead.
+    up: `ALTER TABLE keeper_worker_notices ADD COLUMN digest_seq INTEGER;
+    ALTER TABLE keeper_deliveries ADD COLUMN digest_body TEXT;
+    ALTER TABLE keeper_deliveries ADD COLUMN digest_boot TEXT;
+    CREATE UNIQUE INDEX keeper_deliveries_digest_boot ON keeper_deliveries (inbox_id, digest_boot)
+      WHERE digest_boot IS NOT NULL;
+    CREATE TRIGGER keeper_digest_unsent_dropped AFTER DELETE ON keeper_deliveries
+      WHEN OLD.digest_body IS NOT NULL AND OLD.acknowledged_at IS NULL AND (OLD.status = 'pending' OR
+        (OLD.status = 'failed' AND (OLD.error IN ('keeper_process_unverified', 'native_wake_unavailable')
+          OR OLD.error_detail LIKE 'connect:%')))
+      BEGIN DELETE FROM keeper_worker_notices WHERE digest_seq = OLD.event_seq; END;`
   }
 ];
 

@@ -56,12 +56,15 @@ export interface RoomBridge {
    */
   noticeHold?(input: HeldWorkerNotice): boolean;
   /**
-   * Once after startup: each designated keeper gets one digest of every held
-   * worker in its rooms, and each of those holds is reserved as announced.
+   * Once per server startup (`bootId`): each designated keeper gets one summary
+   * of every held worker in its rooms, including holds announced before the
+   * restart, and each hold not yet announced is reserved.
    * Workers in a room without a keeper, or in no room, are left to noticeHold.
    * Returns how many workers the digests covered.
    */
-  noticeHoldDigest?(input: HeldWorkerDigestEntry[]): number;
+  noticeHoldDigest?(input: HeldWorkerDigestEntry[], bootId: string): number;
+  /** Re-arms that startup's summaries that definitely never reached their keeper. */
+  rearmHoldDigest?(bootId: string): number;
   /** Dispatches held-worker notices still waiting for their keeper. */
   flushHoldNotices?(): Promise<void>;
 }
@@ -109,22 +112,48 @@ export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id"
   return choices;
 }
 
+/** A summary's body stays under this many UTF-8 bytes, well inside the 24 KiB native envelope. */
+export const HELD_WORKER_DIGEST_MAX_BYTES = 16 * 1024;
+
+/** Most actionable first: a missing folder, then any other stale worker, then plain holds; then by room and worker. */
+function digestRank(entry: HeldWorkerDigestEntry & { room_open: boolean }): number {
+  const stale = staleReason(entry, entry.room_open);
+  return stale === "folder_missing" ? 0 : stale ? 1 : 2;
+}
+
 /**
- * The one digest a keeper gets after a server restart: every held worker in
+ * The one summary a keeper gets after a server restart: every held worker in
  * its rooms, its room, its hold, whether its folder is gone or it looks stale,
- * and the operator's choices. A keeper relays these; it removes nothing itself.
+ * and the operator's choices. Whole entries are listed up to `maxBytes`; the
+ * rest are counted in a last line pointing at the full list. A keeper relays
+ * these; it removes nothing itself.
  */
-export function heldWorkerDigestText(entries: ReadonlyArray<HeldWorkerDigestEntry & { room_path: string; room_open: boolean }>): string {
+export function heldWorkerDigestText(entries: ReadonlyArray<HeldWorkerDigestEntry & { room_path: string; room_open: boolean }>,
+  maxBytes = HELD_WORKER_DIGEST_MAX_BYTES): string {
   const count = entries.length;
+  const ordered = [...entries].sort((a, b) => digestRank(a) - digestRank(b) ||
+    a.room_path.localeCompare(b.room_path) || a.worker_id.localeCompare(b.worker_id));
   const lines = [`The server restarted with ${count} held worker${count === 1 ? "" : "s"} in your rooms. ` +
     "Each needs the operator; none starts until one of these is run."];
-  for (const entry of entries) {
+  const size = (text: string) => Buffer.byteLength(text, "utf8") + 1;
+  const more = (left: number) => `... and ${left} more held worker${left === 1 ? "" : "s"}. Run tt server status for the full list.`;
+  let used = size(lines[0]);
+  for (const [index, entry] of ordered.entries()) {
     const stale: StaleReason | null = staleReason(entry, entry.room_open);
     const state = [`held: ${entry.hold_reason}`, ...(entry.folder_missing ? ["folder missing"] : []),
       ...(stale && stale !== "folder_missing" ? [`stale: ${staleLabel(stale, entry.hold_boot_count)}`]
         : stale ? ["stale"] : [])].join(" · ");
-    lines.push(`- ${entry.worker_id} in ${entry.room_path} · ${state}`);
-    lines.push(...heldWorkerChoices(entry).map((choice) => `    ${choice}`));
+    const block = [`- ${entry.worker_id} in ${entry.room_path} · ${state}`,
+      ...heldWorkerChoices(entry).map((choice) => `    ${choice}`)];
+    const blockBytes = block.reduce((total, line) => total + size(line), 0);
+    const left = ordered.length - index - 1;
+    // Room is kept for the closing count whenever anything might still follow.
+    if (used + blockBytes + (left ? size(more(left)) : 0) > maxBytes) {
+      lines.push(more(ordered.length - index));
+      return lines.join("\n");
+    }
+    lines.push(...block);
+    used += blockBytes;
   }
   return lines.join("\n");
 }
@@ -245,10 +274,11 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
       service.rearmWorkerHoldDelivery(input);
       return false;
     },
-    noticeHoldDigest(entries) {
-      return service.recordWorkerHoldDigests(entries.map((entry) => ({ ...entry, body: heldWorkerNoticeText(entry) })),
+    noticeHoldDigest(entries, bootId) {
+      return service.recordWorkerHoldDigests(entries.map((entry) => ({ ...entry, body: heldWorkerNoticeText(entry) })), bootId,
         (group) => heldWorkerDigestText(group));
     },
+    rearmHoldDigest(bootId) { return service.rearmHoldDigests(bootId); },
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
     }

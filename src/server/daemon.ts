@@ -190,6 +190,8 @@ export class Server {
   private readonly bootDigestMaxWaitMs: number;
   /** Ticks finished since startup reconciliation; the digest waits for the first one's folder checks. */
   private ticksSinceStartup = 0;
+  /** This startup's identity: each keeper gets at most one summary per value. */
+  private bootId = "";
 
   constructor(options: ServerOptions) {
     this.store = options.store;
@@ -270,6 +272,8 @@ export class Server {
     this.store.pruneOrphanedWorkerRecords();
     this.reconciled = true;
     this.ticksSinceStartup = 0;
+    // Its own random id, so the ids that inputs and approvals draw from newId are unchanged.
+    this.bootId = randomUUID();
     this.bootDigestDeadline = this.now().getTime() + this.bootDigestMaxWaitMs;
   }
 
@@ -315,7 +319,7 @@ export class Server {
         try {
           announced += this.bridge.noticeHoldDigest(this.heldNotices().map(({ notice, worker }) => ({ ...notice,
             folder_missing: this.folderMissing(worker), hold_boot_count: worker.hold_boot_count,
-            desired: worker.desired })));
+            desired: worker.desired })), this.bootId);
         } catch (error) {
           // The digests commit together or not at all; the next pass tries again.
           failure ??= error;
@@ -330,6 +334,13 @@ export class Server {
     for (const { notice } of this.heldNotices()) {
       try {
         if (this.bridge.noticeHold(notice)) announced++;
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (this.bootId) {
+      try {
+        this.bridge.rearmHoldDigest?.(this.bootId);
       } catch (error) {
         failure ??= error;
       }

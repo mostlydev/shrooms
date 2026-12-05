@@ -844,9 +844,30 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     expect(alpha).toContain(`- b-gone in ${b} · held: auth_required · folder missing · stale`);
     expect(alpha).toContain("    restore the folder, then tt server resume b-gone");
     expect(alpha).toContain("    or remove it: tt server stop b-crash, then tt server remove b-crash");
-    expect(r.requests.find((request) => request.address === "beta")!.text).toContain("- c-boot in ");
-    // Each room still keeps its own line per worker; the room without a keeper gets only that.
-    expect(r.events(roomD)).toHaveLength(1);
+    // The summary covers several rooms, so its header names none of them.
+    expect(alpha.split("\n")[0]).toMatch(/^\[talking-stick\] held workers across your rooms · server summary · ack: tt ack \S+$/);
+    // A keeper with one new hold gets that hold's ordinary notice, no summary wrapper.
+    const beta = r.requests.find((request) => request.address === "beta")!.text;
+    expect(beta).toContain(`[talking-stick] room ${c} · ack: tt ack `);
+    expect(beta).toContain("Server worker c-boot is held (bootstrap_failed, never started)");
+    expect(beta).not.toContain("The server restarted with");
+    // Each room keeps only its own workers' lines: nothing names another room or its workers.
+    const own: Record<string, [string, string[]]> = { [roomA]: [a, ["a-auth", "a-fresh"]], [roomB]: [b, ["b-crash", "b-gone"]],
+      [roomC]: [c, ["c-boot"]], [roomD]: [d, ["d-nokeeper"]] };
+    const everyone = Object.values(own).flatMap(([, ids]) => ids);
+    for (const [roomId, [dir, ids]] of Object.entries(own)) {
+      const bodies = r.events(roomId).map((event) => JSON.parse(event.payload_json).body as string);
+      expect(bodies).toHaveLength(ids.length);
+      for (const id of ids) expect(bodies.some((body) => body.startsWith(`Server worker ${id} is held`))).toBe(true);
+      for (const body of bodies) {
+        for (const other of everyone.filter((id) => !ids.includes(id))) expect(body).not.toContain(other);
+        for (const [otherDir] of Object.values(own).filter(([path]) => path !== dir && !path.startsWith(`${dir}/`))) {
+          expect(body).not.toContain(`${otherDir} `);
+        }
+      }
+    }
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM room_events WHERE payload_json LIKE '%The server restarted%'").get())
+      .toEqual({ n: 0 });
     expect(r.service.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM keeper_worker_notices WHERE digest_seq IS NOT NULL").get()!.n).toBe(5);
 
     // Later ticks send nothing again.
@@ -862,6 +883,152 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     expect(r.requests).toHaveLength(3);
     expect(r.requests[2]).toMatchObject({ address: "alpha" });
     expect(r.requests[2].text).toContain("Server worker a-late is held (crash_loop, never started)");
+  });
+
+  test("a keeper with one held worker at boot gets one worker_held event and one ordinary delivery", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const a = r.folder("a");
+    const roomA = r.room(a);
+    r.keeper("alpha", [roomA]);
+    r.held("w1", a, "crash_loop");
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(1);
+    const events = r.events(roomA);
+    expect(events).toHaveLength(1);
+    expect(r.service.db.prepare("SELECT event_seq, digest_body, status FROM keeper_deliveries").all())
+      .toEqual([{ event_seq: events[0].event_seq, digest_body: null, status: "queued" }]);
+    expect(r.requests).toHaveLength(1);
+    expect(r.requests[0].text).toContain(`#${events[0].event_seq} worker_held server`);
+  });
+
+  test("a hold announced before a restart is in that startup's one summary, without touching its old delivery", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["a", "b"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    r.held("w-old", a, "auth_required");
+    // Announced one by one while the first server runs; the keeper acknowledged it.
+    let server = h.boot({ bridge: r.bridge });
+    expect(await server.noticeHolds()).toBe(1);
+    r.service.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = 'acked'").run();
+    const oldRow = () => r.service.db.prepare("SELECT * FROM keeper_deliveries WHERE event_seq > 0").all();
+    const before = oldRow();
+    expect(before).toHaveLength(1);
+    expect(r.requests).toHaveLength(1);
+
+    const summaries = () => r.service.db.prepare<[], { event_seq: number; digest_boot: string; room_id: string }>(
+      "SELECT event_seq, digest_boot, room_id FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq DESC").all();
+    for (const boot of [1, 2]) {
+      await h.shutdown();
+      server = h.boot({ bridge: r.bridge, bootDigest: true });
+      await server.tick();
+      // The first restart also brings a new hold in another room.
+      if (boot === 1) r.held("w-new", b, "crash_loop");
+      expect(await server.noticeHolds()).toBe(2);
+      expect(r.requests).toHaveLength(1 + boot);
+      const text = r.requests.at(-1)!.text;
+      expect(text).toContain("- w-old in ");
+      expect(text).toContain("- w-new in ");
+      // A second pass and a retry within the same startup add nothing.
+      await server.tick();
+      expect(await server.noticeHolds()).toBe(0);
+      expect(r.bridge.noticeHoldDigest!([], "unused")).toBe(0);
+      expect(r.requests).toHaveLength(1 + boot);
+      expect(summaries()).toHaveLength(boot);
+      // The summary's key is its own, never a room event's, and the old row is untouched.
+      expect(summaries()[0].event_seq).toBeLessThan(0);
+      expect(oldRow()).toEqual(before);
+    }
+    const [second, first] = summaries();
+    expect(second.digest_boot).not.toBe(first.digest_boot);
+    // Each room has only its own worker's line: w-old once, w-new once (it was new only after the first restart).
+    expect(r.events(roomA)).toHaveLength(1);
+    expect(r.events(roomB)).toHaveLength(1);
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries WHERE event_seq > 0").get()).toEqual({ n: 1 });
+  });
+
+  test("a summary too large for one envelope lists whole entries under 16 KiB, counts the rest, and is delivered once", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["räum-ä€", "zimmer-漢字"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    const total = 160;
+    for (let index = 0; index < total; index++) {
+      r.held(`wörker-€-${String(index).padStart(3, "0")}`, index % 2 ? b : a, index % 3 ? "auth_required" : "resume_failed");
+    }
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(total);
+    const [row] = r.service.db.prepare<[], { digest_body: string; status: string }>(
+      "SELECT digest_body, status FROM keeper_deliveries").all();
+    expect(row.status).toBe("queued");
+    expect(Buffer.byteLength(row.digest_body, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    const listed = row.digest_body.split("\n").filter((line) => line.startsWith("- ")).length;
+    expect(listed).toBeGreaterThan(10);
+    expect(listed).toBeLessThan(total);
+    const lines = row.digest_body.split("\n");
+    expect(lines.at(-1)).toBe(`... and ${total - listed} more held workers. Run tt server status for the full list.`);
+    // No entry is cut: every listed worker is followed by both of its choices.
+    for (const [index, line] of lines.entries()) {
+      if (line.startsWith("- ")) expect(lines[index + 2]).toMatch(/^ {4}or remove it: /);
+    }
+    expect(r.requests).toHaveLength(1);
+    expect(Buffer.byteLength(r.requests[0].text, "utf8")).toBeLessThanOrEqual(24 * 1024);
+    expect(r.requests[0].text).toContain("more held workers. Run tt server status for the full list.");
+    // Every worker still has its own line in its own room.
+    expect(r.events(roomA).length + r.events(roomB).length).toBe(total);
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(0);
+    expect(r.requests).toHaveLength(1);
+  });
+
+  test("a summary that never left is dropped with its anchor room; the other rooms' holds are then announced one by one", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["a", "b"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    r.held("a1", a, "crash_loop");
+    r.held("b1", b, "crash_loop");
+    r.setKeeperLiveness("gone");
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(2);
+    expect(r.service.db.prepare("SELECT room_id, status, error FROM keeper_deliveries").all())
+      .toEqual([{ room_id: roomA, status: "failed", error: "keeper_process_unverified" }]);
+    (r.service as unknown as { deleteRoom(id: string): void }).deleteRoom(roomA);
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries").get()).toEqual({ n: 0 });
+    r.setKeeperLiveness("alive");
+    expect(await server.noticeHolds()).toBe(1);
+    expect(r.requests).toHaveLength(1);
+    expect(r.requests[0].text).toContain("Server worker b1 is held (crash_loop, never started)");
+    expect(r.events(roomB)).toHaveLength(2);
+    expect(await server.noticeHolds()).toBe(0);
+  });
+
+  test("unregistering a keeper deletes its unsent summary, and its holds are then recorded one by one in their rooms", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["a", "b"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    r.held("a1", a, "crash_loop");
+    r.held("b1", b, "crash_loop");
+    r.setKeeperLiveness("gone");
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(2);
+    expect(r.service.unregisterKeeper({ alias: "alpha", agent_id: OP })).toBe(true);
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries").get()).toEqual({ n: 0 });
+    expect(await server.noticeHolds()).toBe(2);
+    expect(r.events(roomA)).toHaveLength(2);
+    expect(r.events(roomB)).toHaveLength(2);
+    expect(r.requests).toHaveLength(0);
+    expect(await server.noticeHolds()).toBe(0);
   });
 
   test("a digest for an unreachable keeper is recorded unsent, retried later once, and never replayed", async () => {

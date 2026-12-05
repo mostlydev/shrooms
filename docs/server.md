@@ -669,20 +669,36 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   restart and clears by itself once the old process exits. A room with no keeper still gets the event in its history and `tt chat`. A folder
   that no room covers yet is announced once a room exists for it. On the first tick after an
   upgrade, workers that were already held are each announced once.
-- **Post-boot digest.** After a server start, held-worker notices wait until boot has settled:
+- **Post-boot summary.** After a server start, held-worker notices wait until boot has settled:
   the first tick has checked every folder, and each worker that should run is running or held
   (boot starts are paced one at a time, so a worker still waiting its turn is not yet a hold).
-  The digest goes after at most five minutes even if starts are still pending. Then each
-  designated keeper gets one `worker_held` digest, in the first of its rooms with a held worker,
-  listing every held worker in its rooms: the room, the hold, whether the folder is gone or the
-  worker is stale, and the operator's choices. Each worker still gets its own event in its
-  room, and its (worker, generation, hold reason) is reserved in `keeper_worker_notices` with
-  the digest's sequence, all in one transaction, so later ticks do not announce those holds
-  again one by one. Holds in a room without a keeper, or in no room, take the per-worker path
-  above. A hold that happens later gets its own notice as before. The digest is a keeper
-  delivery like any other: when the keeper is unreachable it is recorded as definitely unsent,
-  tried again after five minutes while a covered worker stays held, and delivered once when the
-  keeper reattaches in place.
+  The summary goes after at most five minutes even if starts are still pending. Then each
+  designated keeper gets one summary per server startup of every held worker in its rooms,
+  including holds already announced one by one before the restart: the room, the hold, whether
+  the folder is gone or the worker is stale, and the operator's choices. Missing folders and
+  other stale workers are listed first, then by room and worker. Whole entries are listed up to
+  16 KiB of UTF-8 (the native envelope allows 24 KiB); the rest are counted in a closing line,
+  `... and N more held workers. Run tt server status for the full list.`
+  - Nothing of the summary is written to a room's history. A hold not announced before gets
+    only its own `worker_held` event in its own room, and is reserved in
+    `keeper_worker_notices` with `digest_seq` pointing at the summary, so later ticks do not
+    announce it again one by one. Earlier per-worker deliveries are left as they were.
+  - A keeper with exactly one hold, new at this startup, gets that hold's ordinary notice.
+    Otherwise the summary is a keeper delivery of its own: a negative `event_seq` that no room
+    event has, its text in `digest_body`, and `digest_boot` naming the startup. A unique index on
+    `(inbox_id, digest_boot)` allows one per keeper per startup, so a retry or a later tick adds
+    nothing and the next startup sends a new one. The envelope header reads
+    `[talking-stick] held workers across your rooms · server summary · ack: tt ack <token>`;
+    each listed worker names its own room. The row is kept against the first of the keeper's
+    covered rooms.
+  - It is a keeper delivery like any other: when the keeper is unreachable it is recorded as
+    definitely unsent, tried again after five minutes during the same startup, delivered once
+    when the keeper reattaches in place, and acknowledged with `tt ack` once.
+  - If a summary that never left is deleted, because the room it is kept against was deleted or
+    its keeper was unregistered, the holds it first announced lose their reservation and are
+    announced one by one on the next pass.
+  - Holds in a room without a keeper, or in no room, take the per-worker path above. A hold
+    that happens later gets its own notice as before.
 - **When a generation ends**, its written inputs become `uncertain`, any request still pending
   expires, and nothing carries over to the next generation. A new generation never inherits a writer
   lease: tt's own lease and guardian rules apply to each worker like any member.
