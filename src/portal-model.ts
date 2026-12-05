@@ -108,19 +108,15 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
     ...service.getRoomState({ room_id: room.room_id, read_only: true }),
     move: room.move
   }));
-  const bySession = new Map<string, Array<RoomMember & { canonical_path: string }>>();
-  for (const { room, members } of roster) {
-    for (const member of members) {
-      if (!member.harness_session_id || !live(member) || human(member)) continue;
-      const group = bySession.get(member.harness_session_id) ?? [];
-      group.push({ ...member, canonical_path: room.canonical_path });
-      bySession.set(member.harness_session_id, group);
-    }
-  }
+  const aliveByRoom = new Map(roster.map(({ room, members }) => [
+    room.room_id, new Set(members.filter(member => !human(member) && member.process_liveness === "alive")
+      .map(member => member.agent_id))
+  ]));
   const routed = routeHeadlessWorkers(server, {
-    membersForSession: (harness, session) => (bySession.get(session) ?? []).filter(member =>
-      (member.harness_name ?? member.agent_id.split(":", 1)[0]) === (harness === "antigravity" ? "agy" : harness)),
-    memberAlive: () => true, // The session index contains live members only.
+    membersForSession: (harness, session) => service.findMembersForSession({
+      harness_name: harness, harness_session_id: session
+    }),
+    memberAlive: (room, agent) => aliveByRoom.get(room)?.has(agent) ?? false,
     roomForPath: cwd => {
       const match = service.peekRoomForPath({ context_path: cwd });
       return { room_path: match.room_path, room_id: match.room?.room_id ?? null };

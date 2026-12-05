@@ -138,6 +138,43 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
   expect(JSON.stringify(snapshot)).not.toContain("Full text stays in history");
 });
 
+test("routes live Antigravity workers using the native harness name and exact local process", () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const local = makeRoomFolder("local");
+  const remote = makeRoomFolder("remote");
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+
+  for (const [id, pid, cwd, host] of [
+    ["busy", 101, local, HOST],
+    ["held", 102, local, HOST],
+    ["remote", 103, remote, "other-host"]
+  ] as const) {
+    service.joinPath({ context_path: cwd, agent_id: "agy:" + id, process_metadata: {
+      ...member(id, pid), harness_name: "antigravity", harness_host_id: host
+    } });
+    store.addWorker({ worker_id: id, harness: "antigravity", cwd: local,
+      permissions: { harness: "antigravity", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({ worker_id: id, generation: 1, pid, process_started_at: AT, pgid: pid,
+      session_id: id, state: "busy", started_at: AT });
+  }
+  store.hold("held", "crash_loop", AT);
+  const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const localRoom = snapshot.rooms.find(room => room.path === local)!;
+  expect(localRoom.agents).toMatchObject([
+    { id: "agy:busy", harness: "antigravity", state: "working", worker_id: "busy" },
+    { id: "agy:held", harness: "antigravity", state: "held", worker_id: "held" }
+  ]);
+  expect(snapshot.workers).toMatchObject([
+    { id: "busy", room_id: localRoom.id, agent_id: "agy:busy" },
+    { id: "held", room_id: localRoom.id, agent_id: "agy:held" },
+    { id: "remote", room_id: localRoom.id, agent_id: null }
+  ]);
+  expect(snapshot.rooms.find(room => room.path === remote)?.agents).toMatchObject([
+    { id: "agy:remote", state: "idle", worker_id: null }
+  ]);
+});
+
 test("snapshot and host follower leave the room and server databases byte-identical", async () => {
   const { service, dataDir, homeDir, makeRoomFolder } = fixture();
   const a = service.joinPath({ context_path: makeRoomFolder("a"), agent_id: "claude:a" }).room_id;
