@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Show the orrery portal theme on scratch rooms, keepers and workers, in a real browser, without touching live rooms or the real HOME.
+set -euo pipefail
+
+: "${TRY_WORK:?Run this scenario with scripts/try-pr.}"
+: "${TRY_ROOM:?Run this scenario with scripts/try-pr.}"
+: "${TRY_CLONE:?Run this scenario with scripts/try-pr.}"
+
+case "$(cd "$TRY_WORK" && pwd -P)" in
+  /tmp/*|/private/tmp/*) ;;
+  *) echo "The portal-orrery scenario needs a scratch directory under /tmp." >&2; exit 1 ;;
+esac
+if [ "$(pwd -P)" != "$(cd "$TRY_ROOM" && pwd -P)" ] ||
+   [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
+   [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] ||
+   { [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ] &&
+     [ "${TT_SUPERVISOR_STATE_DIR:-}" != "$TRY_WORK/supervisor" ]; }; then
+  echo "Use the isolated paths from scripts/try-pr." >&2
+  exit 1
+fi
+source "$TRY_CLONE/scripts/try-server-scratch.sh"
+unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
+unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
+export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
+export HOME="$TRY_WORK/home"
+mkdir -p "$HOME"
+
+# Invoke the scratch PR build directly so shell-startup PATH shims cannot shadow it.
+ROOMS="$TRY_WORK/bin/rooms"
+
+# Stand-in processes give the scratch members and keepers a real, exact process
+# to be alive as. Every one is stopped when this scenario exits.
+export ORRERY_PIDS="$TRY_WORK/orrery-stand-ins"
+: > "$ORRERY_PIDS"
+cleanup() {
+  if [ -f "$ORRERY_PIDS" ]; then
+    while read -r pid; do
+      [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done < "$ORRERY_PIDS"
+    rm -f "$ORRERY_PIDS"
+  fi
+}
+trap cleanup EXIT
+
+for name in beta gamma; do
+  mkdir -p "$TRY_WORK/$name"
+  git -C "$TRY_WORK/$name" init --quiet
+done
+
+# Seed rooms, keepers and the scratch server's worker rows. Nothing here starts
+# a server, a harness or launchd.
+node --input-type=module - <<'JS'
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const dist = process.env.TRY_CLONE + "/dist/";
+const { TalkingStickService } = await import(dist + "index.js");
+const { createSystemProcessInspector } = await import(dist + "process-utils.js");
+const { prepareServerRoot } = await import(dist + "server/root.js");
+const { ServerStore, serverDatabasePath } = await import(dist + "server/state.js");
+
+const host = os.hostname();
+const operator = "human:try-lead";
+const inspector = createSystemProcessInspector({ cacheTtlMs: 0 });
+const sleepFor = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function standIn() {
+  const child = spawn("sleep", ["86400"], { detached: true, stdio: "ignore" });
+  child.unref();
+  fs.appendFileSync(process.env.ORRERY_PIDS, `${child.pid}\n`);
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const seen = inspector.inspect(child.pid);
+    if (seen && seen.startTime) return { pid: child.pid, started: seen.startTime.trim() };
+    await sleepFor(20);
+  }
+  throw new Error("A stand-in process did not appear in the process list.");
+}
+
+const member = (harness, session, proc) => ({
+  session_kind: "harness_cli", harness_name: harness, harness_session_id: `harness:${session}`,
+  harness_pid: proc.pid, harness_process_started_at: proc.started, host_id: host, harness_host_id: host
+});
+
+const alpha = fs.realpathSync(process.env.TRY_ROOM);
+const beta = fs.realpathSync(path.join(process.env.TRY_WORK, "beta"));
+const gamma = fs.realpathSync(path.join(process.env.TRY_WORK, "gamma"));
+const gone = path.join(beta, "gone");
+const at = new Date().toISOString();
+
+const procs = {};
+for (const name of ["stick", "peer", "held", "grok", "lost", "keeper", "spare"]) procs[name] = await standIn();
+
+const service = new TalkingStickService({ dataDir: process.env.TALKING_STICK_DATA_DIR });
+let alphaRoom;
+try {
+  // alpha: two claude members (one holds the stick), a held codex worker, an open blocker, a goal, a keeper.
+  alphaRoom = service.joinPath({ context_path: alpha, agent_id: "claude:1a2b3c4d", process_metadata: member("claude", "orrery-stick", procs.stick) }).room_id;
+  service.joinPath({ context_path: alpha, agent_id: "claude:1a2b9f00", process_metadata: member("claude", "orrery-peer", procs.peer) });
+  service.joinPath({ context_path: alpha, agent_id: "codex:5e6f7a8b", process_metadata: member("codex", "orrery-held", procs.held) });
+  await service.waitForTurn({ room_id: alphaRoom, agent_id: "claude:1a2b3c4d", max_wait_ms: 0, auto_claim: true, allow_solo_claim: true });
+  service.addGoal({ room_id: alphaRoom, agent_id: "claude:1a2b3c4d", brief: "Ship the sample", completion_criterion: "The sample runs green" });
+  service.addBlocker({ room_id: alphaRoom, agent_id: "codex:5e6f7a8b", body: "Choose which sample runs first\nBoth are ready; only one can go first." });
+  service.sendMessage({ room_id: alphaRoom, agent_id: "claude:1a2b3c4d", body: "Holding the stick while the sample builds." });
+  service.sendMessage({ room_id: alphaRoom, agent_id: "claude:1a2b9f00", body: "Reviewing the sample output." });
+
+  // Two keepers: desk keeps alpha and stays reachable; spare keeps nothing and becomes unreachable.
+  for (const [alias, agent, proc] of [["desk", "codex:9d9d9d9d", procs.keeper], ["spare", "codex:8e8e8e8e", procs.spare]]) {
+    service.registerKeeper({ alias, agent_id: agent, endpoint: {
+      transport: "codex_queue", address: `orrery-${alias}`, secret: null,
+      harness_session_id: `harness:orrery-${alias}`, host_id: host, pid: proc.pid, process_started_at: proc.started
+    } });
+  }
+  service.setRoomKeeper({ room_id: alphaRoom, agent_id: operator, alias: "desk" });
+
+  // beta: no keeper, a grok worker whose folder is gone.
+  service.joinPath({ context_path: beta, agent_id: "grok:2222bbbb", process_metadata: member("grok", "orrery-grok", procs.grok) });
+  // gamma: no keeper, one member whose process has ended.
+  service.joinPath({ context_path: gamma, agent_id: "claude:7c7c7c7c", process_metadata: member("claude", "orrery-lost", procs.lost) });
+} finally {
+  service.close();
+}
+process.kill(procs.lost.pid);
+process.kill(procs.spare.pid);
+
+const store = new ServerStore(serverDatabasePath(prepareServerRoot(process.env.TALKING_STICK_DATA_DIR).dir));
+const add = (id, harness, cwd, session, proc) => {
+  store.addWorker({ worker_id: id, harness, cwd, permissions: { harness, mode: "default" }, env: [] }, operator, at);
+  store.recordGeneration({ worker_id: id, generation: 1, pid: proc.pid, process_started_at: proc.started, pgid: proc.pid,
+    session_id: session, state: "idle", started_at: at });
+};
+try {
+  add("orrery-codex", "codex", alpha, "orrery-held", procs.held);
+  store.hold("orrery-codex", "auth_required", at);
+  // Held across two server startups, so it also reads as stale.
+  store.countHeldStartup();
+  store.countHeldStartup();
+  fs.mkdirSync(gone, { recursive: true });
+  add("orrery-grok", "grok", gone, "orrery-grok", procs.grok);
+  fs.rmSync(gone, { recursive: true });
+} finally {
+  store.close();
+}
+JS
+
+cat <<'TEXT'
+The portal starts next without opening a browser (this scenario's HOME is a scratch folder, so a browser
+started from here would have an empty profile). It prints a private launch file: open that file in your own
+browser within 60 seconds, for example by dragging it onto a browser window. Look at the page at about
+1280x800, then narrower than 900px, then with the system in light mode and with reduced motion on.
+Stop the portal with Ctrl+C.
+Run it as: scripts/try-pr <PR>@<SHA> portal-orrery --no-chat
+
+What to look for:
+  - Header: the mushroom-cap glyph beside "shrooms", "3 rooms · 2 keepers", and "Live".
+  - Fleet: a dotted ring "desk" (codex · 1 room) with the room "room" on it; a dotted amber ring "spare"
+    (unreachable · codex · 0 rooms); a dashed "No keeper" ring with beta and gamma. Rooms are domed caps with
+    one arc per member. "room" has a red outline, a red "1" badge and an amber "1" badge; beta has an amber badge.
+  - Needs dock (always visible): "N things need you", in this order: the blocker "Choose which sample runs first",
+    "grok · beta is missing its folder", "codex · room is held: auth_required", then "claude · gamma is lost" as
+    information. Every action button is disabled and the dock says "Actions arrive with the next portal update."
+  - Click "room" (or Tab to it and press Enter): members around a core, a spoke from the core to "claude 1a2b3"
+    (the stick holder), "claude 1a2b9", and "codex" with an amber ring, a dotted outer ring and
+    "stale: held across 2 restarts". The sheet shows the keeper "desk", a disabled "Change keeper" list
+    (desk, spare, none), the blocker raised by "codex", the members, the goal and two messages labelled
+    "claude 1a2b3" and "claude 1a2b9". The compose "To" list holds the room, each member and "Keeper · desk";
+    Send is disabled with "Sending arrives with the next portal update."
+  - Escape, "All rooms" or a click on the dimmed backdrop returns to the fleet with focus back on the room.
+  - beta: "grok" has a broken red ring and "folder missing"; its detail says the folder is gone.
+  - Click "desk" or "spare" on its ring (or the keeper name in the sheet): the keeper view lists its rooms
+    and reachability, says the conversation appears once the portal supports it, and compose targets only that
+    keeper (disabled).
+  - Below 900px wide: a plain list of keepers and rooms; opening a room shows the sheet full width.
+Fail if:
+  - Any main label shows a full id such as claude:1a2b3c4d (tooltips may), a member has an invented name,
+    an action or Send button is enabled or does something, a held or folder-missing worker or the blocker
+    is easy to miss, anything animates with reduced motion on, the browser console reports a blocked script,
+    style or connection, or anything from outside this scratch directory appears.
+TEXT
+
+# Ctrl+C (or a TERM) from the operator is the normal way to finish: clean up and exit 0.
+# A portal that stops on its own with an error makes this scenario fail.
+stopped=0
+trap 'stopped=1' INT TERM
+"$ROOMS" portal --theme orrery --no-open && status=0 || status=$?
+if [ "$stopped" = 1 ] || [ "$status" = 130 ] || [ "$status" = 143 ]; then
+  exit 0
+fi
+exit "$status"
