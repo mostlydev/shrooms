@@ -7,6 +7,14 @@ import type { WorkerEvent, WorkerSpec } from "../src/server/adapter.js";
 import { AcpRpc } from "../src/server/adapters/acp-rpc.js";
 import { AntigravityAdapter } from "../src/server/adapters/antigravity.js";
 
+import { routeHeadlessWorkers, headlessWhoLines } from "../src/cli/chat-server.js";
+import { buildPortalSnapshot } from "../src/portal-model.js";
+import { Server } from "../src/server/daemon.js";
+import { createRoomBridge } from "../src/server/room-bridge.js";
+import { readServerWorkers } from "../src/server/snapshot.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { TalkingStickService } from "../src/service.js";
+
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 const posix = test.skipIf(process.platform === "win32");
@@ -132,4 +140,97 @@ posix("selects turn detail without forwarding foreign frames", async () => {
   expect(JSON.stringify(activity)).not.toContain("private-foreign");
   expect(activity.every(event => Object.keys(event).every(key =>
     ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
+});
+
+posix("a never-closing ACP tool and old undelivered input notify the keeper once without controlling the worker", async () => {
+  const { root, spec, adapter } = fixture();
+  let now = Date.parse("2026-12-05T10:00:00Z");
+  const clock = () => new Date(now);
+  const at = () => clock().toISOString();
+  const hostId = "local-fixture";
+  const wakes: string[] = [];
+  const dataDir = path.join(root, "room-data");
+  const room = new TalkingStickService({ dataDir, hostId, now: clock, processLivenessChecker: () => "alive",
+    nativeWakeTransport: { deliver: async request => { wakes.push(request.text); return { outcome: "queued" }; } }
+  });
+  cleanup.push(() => room.close());
+  const store = new ServerStore(serverDatabasePath(path.join(root, "server")));
+  cleanup.push(() => store.close());
+  const server = new Server({ store, adapters: { antigravity: adapter }, now: clock, processLiveness: () => "alive",
+    bridge: createRoomBridge(room, { hostId, dataDir }) });
+  cleanup.push(() => server.shutdown());
+  const { room_id } = room.joinPath({ context_path: root, agent_id: "agy:fixture" });
+  room.registerKeeper({ alias: "fixture", agent_id: "claude:keeper", endpoint: {
+    transport: "claude_inbox", address: path.join(root, "fixture.sock"), secret: "fixture", host_id: hostId,
+    pid: 1000, process_started_at: "fixture-start", harness_session_id: "harness:fixture-keeper"
+  } });
+  room.setRoomKeeper({ room_id, agent_id: "human:operator", alias: "fixture" });
+
+  const worker_id = spec.worker_id;
+  store.addWorker(spec, "human:operator", at());
+  server.reconcileStartup();
+  await server.tick();
+  await expect.poll(() => store.latestGeneration(worker_id)?.state).toBe("idle");
+  const live = store.latestGeneration(worker_id)!;
+  const { generation } = live;
+  room.joinPath({ context_path: root, agent_id: "agy:fixture", room_id, process_metadata: {
+    host_id: hostId, session_kind: "harness_cli", harness_name: "antigravity",
+    harness_host_id: hostId, harness_session_id: `harness:${live.session_id}`, harness_pid: live.pid,
+    harness_process_started_at: live.process_started_at
+  } });
+  const startedAt = at();
+  await server.submit(worker_id, "long-tool", "start_turn", "operator");
+  await expect.poll(() => store.latestGeneration(worker_id)?.turn_phase).toBe("tool");
+  expect(store.latestGeneration(worker_id)?.tool_started_at).toBe(startedAt);
+  expect(store.latestGeneration(worker_id)?.last_model_activity_at).toBe(startedAt);
+
+  const addInput = (id: string) => store.journalInput({
+    input_id: id, worker_id, generation, mode: "start_turn", source: "tt_envelope", created_at: at()
+  });
+  now += 6 * 60_000;
+  const oldest = at();
+  addInput("waiting-one");
+  now += 60_000;
+  addInput("waiting-two");
+  addInput("uncertain");
+  store.updateInput("uncertain", worker_id, generation, "uncertain", at());
+  await server.noticeWorkerAttention();
+  expect(wakes).toEqual([]);
+
+  const view = () => ({ kind: "ready" as const, daemon: "running" as const, workers: readServerWorkers(store.db, now) });
+  const portal = () => buildPortalSnapshot(room, view(), "human:operator", clock());
+  now += 24 * 60_000;
+  await server.noticeWorkerAttention();
+  await server.noticeWorkerAttention();
+  expect(wakes).toHaveLength(2);
+  expect(wakes[0]).toContain("running a tool for 31m");
+  expect(wakes[0]).toContain("fixture-private-title");
+  expect(wakes[0]).toContain("tt server restart agy1");
+  expect(wakes[0]).not.toContain("do not record raw command");
+  expect(wakes[1]).toContain("2 waiting · oldest 25m");
+  const [worker] = view().workers;
+  expect(worker).toMatchObject({ queued_inputs: 2, oldest_queued_at: oldest, uncertain_inputs: 1,
+    long_tool_at: startedAt, overdue_queue_at: oldest });
+  expect(portal().needs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "long_tool", subject_id: worker_id }),
+    expect.objectContaining({ kind: "queued_input", subject_id: worker_id, summary: expect.stringContaining("2 waiting · oldest 25m") })
+  ]));
+  expect(portal().rooms[0].agents[0]).toMatchObject({ id: "agy:fixture", queued: { count: 2, oldest_at: oldest } });
+  expect(JSON.stringify(portal())).not.toContain("fixture-private-title");
+  const headless = routeHeadlessWorkers(view(), {
+    membersForSession: () => [], memberAlive: () => false, roomForPath: room_path => ({ room_path, room_id })
+  });
+  expect(headlessWhoLines(headless.workers, String, clock())[0]).toContain("tool 31m");
+  expect(headlessWhoLines(headless.workers, String, clock())[0]).toContain("2 waiting · oldest 25m");
+  expect(JSON.stringify(room.getRecentRoomEvents({ room_id, limit: 50 }))).not.toContain("fixture-private-title");
+  expect(store.latestGeneration(worker_id)?.ended_at).toBeNull();
+  expect(store.worker(worker_id)).toMatchObject({ desired: "running", restart_next: 0, hold_reason: null });
+
+  store.updateInput("waiting-one", worker_id, generation, "accepted", at());
+  expect(view().workers[0]).toMatchObject({ queued_inputs: 1, oldest_queued_at: new Date(Date.parse(oldest) + 60_000).toISOString() });
+  await server.noticeWorkerAttention();
+  expect(wakes).toHaveLength(2);
+  store.updateInput("waiting-two", worker_id, generation, "written", at());
+  expect(view().workers[0]).toMatchObject({ queued_inputs: 0, oldest_queued_at: null, uncertain_inputs: 1 });
+  expect(portal().needs.some(need => need.kind === "queued_input")).toBe(false);
 });

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Show independent tool, wait and uncertain clocks using only throwaway state.
+set -euo pipefail
+: "${TRY_WORK:?Run with scripts/try-pr.}"
+: "${TRY_ROOM:?Run with scripts/try-pr.}"
+: "${TRY_CLONE:?Run with scripts/try-pr.}"
+case "$(cd "$TRY_WORK" && pwd -P)" in
+  /tmp/*|/private/tmp/*) ;;
+  *) echo "Expected a scratch directory under /tmp." >&2; exit 1 ;;
+esac
+if [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] || [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
+   [ "${TT_SERVER_STATE_DIR:-}" != "$TRY_WORK/server" ]; then
+  echo "Use the isolated paths from scripts/try-pr." >&2
+  exit 1
+fi
+
+FIXTURE_RUNNER_PID="$PPID" node --input-type=module - <<'JS'
+import fs from "node:fs";
+const dist = process.env.TRY_CLONE + "/dist/";
+const { createSystemProcessInspector } = await import(dist + "process-utils.js");
+const { prepareServerRoot } = await import(dist + "server/root.js");
+const { serverPaths } = await import(dist + "server/run.js");
+const { ServerStore } = await import(dist + "server/state.js");
+const { TalkingStickService } = await import(dist + "service.js");
+const pid = Number(process.env.FIXTURE_RUNNER_PID);
+const started = createSystemProcessInspector().inspect(pid)?.startTime;
+if (!started) throw new Error("Cannot identify the scratch runner process.");
+const paths = serverPaths(prepareServerRoot(process.env.TALKING_STICK_DATA_DIR).dir);
+const cwd = fs.realpathSync(process.env.TRY_ROOM);
+const now = Date.now();
+const at = minutes => new Date(now - minutes * 60_000).toISOString();
+const store = new ServerStore(paths.database);
+const room = new TalkingStickService({ dataDir: process.env.TALKING_STICK_DATA_DIR });
+try {
+  room.openRoom({ context_path: cwd });
+  store.addWorker({ worker_id: "try-tool", harness: "antigravity", cwd, env: [],
+    permissions: { harness: "antigravity", mode: "default" } }, "human:fixture-operator", at(70));
+  store.recordGeneration({ worker_id: "try-tool", generation: 1, pid: null, pgid: null, process_started_at: null,
+    session_id: null, started_at: at(70), state: "busy" });
+  store.updateGeneration("try-tool", 1, { turn_phase: "tool", turn_started_at: at(60), tool_started_at: at(48),
+    last_model_activity_at: at(12), tool_notice_ms: 1_800_000, queue_notice_ms: 900_000 });
+  for (const [input_id, age] of [["one", 41], ["two", 36], ["three", 28], ["uncertain", 55]]) {
+    store.journalInput({ input_id, worker_id: "try-tool", generation: 1, mode: "start_turn",
+      source: "tt_envelope", created_at: at(age) });
+  }
+  store.updateInput("uncertain", "try-tool", 1, "uncertain", at(2));
+} finally {
+  room.close();
+  store.close();
+}
+fs.writeFileSync(paths.lock, JSON.stringify({ pid, process_started_at: started, socket_path: null }), { flag: "wx", mode: 0o600 });
+JS
+
+"$TRY_WORK/bin/tt" server status --text
+cat <<'TEXT'
+Expected above and in chat /who: try-tool has tool 48m, 3 waiting with oldest
+41m, and 1 uncertain separately. Times may advance. /snapshot lists two
+attention needs, one for the tool and one for waiting input.
+Fail if uncertain input is included in waiting, either clock is absent, or
+the worker is described as held or restarting. No real server or harness started.
+TEXT

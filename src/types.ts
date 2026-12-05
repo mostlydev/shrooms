@@ -173,6 +173,7 @@ export type EventType =
   | "keeper_changed"
   | "liaison_set"
   | "worker_held"
+  | "worker_attention"
   | "pane_handoff"
   | "message_sent";
 

@@ -5,7 +5,7 @@ const MAX_ACTIVE_ITEMS = 256;
 
 export class TurnObservation {
   nativeId: string | null = null;
-  private readonly tools = new Set<string>();
+  readonly tools = new Map<string, { startedAt: string; label?: string }>();
   private readonly permissions = new Set<string>();
 
   constructor(readonly startedAt: string) {}
@@ -14,12 +14,20 @@ export class TurnObservation {
     return this.permissions.size ? "permission" : this.tools.size ? "tool" : "model";
   }
 
-  activity(kind: TurnActivity, id = ""): void {
+  get toolStartedAt(): string | null {
+    return this.tools.values().next().value?.startedAt ?? null;
+  }
+
+  activity(kind: TurnActivity, id = "", at = this.startedAt, label?: string): void {
     const key = id.slice(0, 512);
     switch (kind) {
       case "tool_started":
       case "tool_output":
-        if (this.tools.size < MAX_ACTIVE_ITEMS) this.tools.add(key);
+        if (!key) break;
+        const active = this.tools.get(key);
+        if (active) {
+          if (label && !active.label) active.label = label;
+        } else if (this.tools.size < MAX_ACTIVE_ITEMS) this.tools.set(key, { startedAt: at, label });
         break;
       case "tool_ended":
         this.tools.delete(key);

@@ -150,7 +150,7 @@ export type InputOutcome = "written" | "accepted" | "queued" | "rejected" | "unc
 
 export type TurnPhase = "model" | "tool" | "permission";
 export type TurnActivity = "text" | "thought" | "plan" | "tool_started" | "tool_output" | "tool_ended"
-  | "permission_requested" | "permission_resolved";
+  | "permission_requested" | "permission_resolved" | "session_update";
 
 export type WorkerEvent =
   | { type: "session"; session_id: string }

@@ -71,6 +71,9 @@ export interface GenerationRow {
   last_model_activity_at: string | null;
   turn_started_at: string | null;
   turn_phase: TurnPhase | null;
+  tool_started_at: string | null;
+  tool_notice_ms: number | null;
+  queue_notice_ms: number | null;
   delivery_token_hash: string | null;
 }
 
@@ -98,6 +101,9 @@ export interface InputRow {
  * crash during it is uncertain, never rejected. States only move forward, and
  * completed, rejected and uncertain are final.
  */
+// Written/dispatching inputs are no longer known undelivered, and uncertain is reported separately.
+export const WAITING_INPUT_FILTER = "(source = 'tt_envelope' AND state = 'journalled') OR state = 'queued'";
+
 export type InputState = "journalled" | "dispatching" | InputOutcome | "completed";
 
 const INPUT_RANK: Record<string, number> = { journalled: 0, dispatching: 1, written: 2, queued: 3, accepted: 4, completed: 5 };
@@ -232,6 +238,12 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 7,
   up: `ALTER TABLE generations ADD COLUMN turn_started_at TEXT;
   ALTER TABLE generations ADD COLUMN turn_phase TEXT;`
+}, {
+  // Migration 8 belongs to interrupt/control requests.
+  id: 9,
+  up: `ALTER TABLE generations ADD COLUMN tool_started_at TEXT;
+  ALTER TABLE generations ADD COLUMN tool_notice_ms INTEGER;
+  ALTER TABLE generations ADD COLUMN queue_notice_ms INTEGER;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -521,7 +533,7 @@ export class ServerStore {
     return (this.latestGeneration(workerId)?.generation ?? 0) + 1;
   }
 
-  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "delivery_token_hash">
+  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash">
     & { delivery_token_hash?: string | null }): void {
     this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
       delivery_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.worker_id, row.generation, row.pid, row.process_started_at,
@@ -529,7 +541,7 @@ export class ServerStore {
   }
 
   updateGeneration(workerId: string, generation: number, fields: Partial<Pick<GenerationRow,
-    "session_id" | "state" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "pid" | "process_started_at" | "pgid">>): void {
+    "session_id" | "state" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid">>): void {
     const entries = Object.entries(fields);
     if (!entries.length) return;
     this.db.prepare(`UPDATE generations SET ${entries.map(([key]) => `${key} = ?`).join(", ")}
@@ -543,7 +555,7 @@ export class ServerStore {
    */
   endGeneration(workerId: string, generation: number, at: string, exit: unknown): { uncertain: number } {
     return this.transaction(() => {
-      this.db.prepare(`UPDATE generations SET ended_at = ?, state = 'dead', exit_json = ?, turn_started_at = NULL, turn_phase = NULL
+      this.db.prepare(`UPDATE generations SET ended_at = ?, state = 'dead', exit_json = ?, turn_started_at = NULL, turn_phase = NULL, tool_started_at = NULL
         WHERE worker_id = ? AND generation = ? AND ended_at IS NULL`).run(at, JSON.stringify(exit), workerId, generation);
       // Anything that may have reached the process is uncertain; only input
       // never dispatched is rejected.
@@ -575,6 +587,12 @@ export class ServerStore {
 
   inputForBatch(batchToken: string): InputRow | null {
     return this.db.prepare<[string], InputRow>("SELECT * FROM inputs WHERE batch_token = ?").get(batchToken) ?? null;
+  }
+
+  waitingWorkerInputs(workerId: string, generation: number): { count: number; oldest_at: string | null } {
+    return this.db.prepare<[string, number], { count: number; oldest_at: string | null }>(`SELECT COUNT(*) count,
+      MIN(created_at) oldest_at FROM inputs WHERE worker_id = ? AND generation = ? AND (${WAITING_INPUT_FILTER})`)
+      .get(workerId, generation)!;
   }
 
   /** The next tt envelope this generation journalled but has not dispatched. */

@@ -526,6 +526,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "liaison_set",
   "keeper_changed",
   "worker_held",
+  "worker_attention",
   "pane_handoff",
   "message_sent",
   "room_closing",
@@ -5982,7 +5983,8 @@ export class TalkingStickService {
    * the designated keeper's delivery commit together. Without a room nothing
    * is reserved, so a later tick can still announce it.
    */
-  recordWorkerHold(input: { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string }):
+  recordWorkerHold(input: { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string; keeper_attention?: string;
+    attention_worker?: { harness: string; session_id: string | null; pid: number; process_started_at: string } }):
     { room_id: string; event_seq: number } | null {
     const key = [input.worker_id, input.generation, input.hold_reason] as const;
     const reserved = this.db.prepare("SELECT 1 FROM keeper_worker_notices WHERE worker_id = ? AND generation = ? AND hold_reason = ?");
@@ -5990,14 +5992,19 @@ export class TalkingStickService {
     const room = this.workerRoom(input.cwd);
     if (!room) return null;
     return this.writeTransaction(() => {
-      if (reserved.get(...key)) return null;
+      if (reserved.get(...key) || (input.keeper_attention && !this.designatedKeeper(room.room_id))) return null;
+      const worker = input.attention_worker;
+      if (worker?.session_id && this.findMembersForSession({ harness_name: worker.harness,
+        harness_session_id: `harness:${worker.session_id}` }).some(member => member.harness_pid === worker.pid &&
+        member.harness_process_started_at === worker.process_started_at.trim() && member.room_id !== room.room_id)) return null;
       const timestamp = this.now().toISOString();
-      const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "worker_held",
+      const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id,
+        event_type: input.keeper_attention ? "worker_attention" : "worker_held",
         from_agent_id: WORKER_HOLD_ACTOR, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
         payload: { body: input.body, delivery_hint: "normal" } });
       this.db.prepare(`INSERT INTO keeper_worker_notices (worker_id, generation, hold_reason, room_id, event_seq, created_at)
         VALUES (?, ?, ?, ?, ?, ?)`).run(...key, room.room_id, seq, timestamp);
-      this.queueKeeperEvent(room.room_id, seq, WORKER_HOLD_ACTOR);
+      this.queueKeeperEvent(room.room_id, seq, WORKER_HOLD_ACTOR, input.keeper_attention ?? null);
       return { room_id: room.room_id, event_seq: seq };
     });
   }
@@ -6249,9 +6256,10 @@ export class TalkingStickService {
       const inbox = this.designatedKeeper(row.room_id);
       const room = this.getRoomRow(row.room_id);
       // A summary has no room event of its own; its text is on the row.
-      const stored = row.digest_body ? null : this.getEventBySeq(row.event_seq);
+      const bootSummary = row.event_seq < 0 && row.digest_body;
+      const stored = bootSummary ? null : this.getEventBySeq(row.event_seq);
       // A summary goes only while its keeper still keeps every room it covers.
-      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || (!row.digest_body && (!stored || stored.room_id !== row.room_id))) {
+      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || (!bootSummary && (!stored || stored.room_id !== row.room_id))) {
         finish({ outcome: "failed", error: "keeper_changed" });
         return null;
       }
@@ -6265,7 +6273,7 @@ export class TalkingStickService {
       }
       // A summary covers several rooms, so its envelope is labelled as such and carries the summary.
       const text = row.digest_body
-        ? formatKeeperDigestText({ token: row.token, body: row.digest_body })
+        ? formatKeeperDigestText({ token: row.token, body: row.digest_body, ...(bootSummary ? {} : { label: "worker attention" }) })
         : formatNativeEventText({ token: row.token, room_id: row.room_id, path: room.canonical_path,
           recipient: row.agent_id, events: [{ ...this.mapEvent(stored!), to_agent_id: row.agent_id }] });
       if (!text) {
@@ -10460,7 +10468,7 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
-      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || row.event_type === "worker_held" ||
+      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || (row.event_type === "worker_held" || row.event_type === "worker_attention") ||
       row.event_type === "pane_handoff" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
