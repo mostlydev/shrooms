@@ -17,6 +17,13 @@ export function holdKind(reason: HoldReason): HoldKind {
   return TRANSIENT_HOLDS.has(reason) ? "transient" : "operator";
 }
 
+/** Action catalogue entry when a hold has a direct worker command. */
+export function holdAction(reason: HoldReason): "worker.resume" | "worker.restart" | null {
+  if (RESUME_HOLDS.has(reason)) return "worker.resume";
+  if (FRESH_HOLDS.has(reason)) return "worker.restart";
+  return null;
+}
+
 /** The command (or step) that clears a worker's hold. */
 export function holdRemedy(workerId: string, reason: HoldReason): string {
   if (reason === "folder_missing") return "restore the folder; the server starts it again";

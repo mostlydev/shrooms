@@ -8,6 +8,7 @@ import { printCommandHelp, printHelp, shouldUseJson } from "./cli/output.js";
 import { getCommand, helpGroups } from "./cli/registry.js";
 import { invokedCommandName } from "./cli/invoked-name.js";
 import { createRuntime } from "./cli/runtime.js";
+import { followHostEvents, isHostEventFollow } from "./cli/portal-commands.js";
 import { runStartupMaintenance } from "./cli/startup-maintenance.js";
 import { isStandalone, standaloneRoot } from "./standalone-mode.js";
 import { detectInstallSource, isPackageManager, resolveCurrentBinaryPath, STANDALONE_MIGRATION_NOTICE } from "./self-update.js";
@@ -82,6 +83,16 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   // command opens a runtime, including when this invocation is a dry run.
   if (command.name === "gc") {
     await command.handler({ parsed, cliEntryUrl: import.meta.url });
+    return;
+  }
+
+  // The portal's read surfaces must never migrate, pulse presence or flush a wake.
+  if (command.name === "snapshot") {
+    await command.handler({ parsed, cliEntryUrl: import.meta.url });
+    return;
+  }
+  if (isHostEventFollow(parsed)) {
+    await followHostEvents(parsed);
     return;
   }
 
