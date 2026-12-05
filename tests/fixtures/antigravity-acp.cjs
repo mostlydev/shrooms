@@ -2,7 +2,9 @@ const readline = require("node:readline");
 const fs = require("node:fs");
 const trace = value => fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify(value) + "\n");
 const send = body => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
-const sessionId = "fixture-conversation";
+// Only the scratch portal-e2e wrapper opts into orchestration and room messages.
+const portalFixture = process.env.PORTAL_E2E_WORKER ? require("../../scripts/try/portal-e2e-worker.cjs") : null;
+let sessionId = portalFixture?.previousSession() ?? "fixture-conversation";
 let pending;
 trace({ argv: process.argv.slice(2) });
 
@@ -15,6 +17,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       reply({ protocolVersion: 1 });
       break;
     case "session/new":
+      if (portalFixture) sessionId = portalFixture.startSession();
       reply({ sessionId });
       break;
     case "session/resume":
@@ -26,6 +29,18 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     case "session/prompt": {
       pending = message.id;
       send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk" } } });
+      if (portalFixture) {
+        try {
+          const complete = portalFixture.handlePrompt(message.params.prompt[0].text, sessionId, update =>
+            send({ method: "session/update", params: { sessionId, update } }));
+          if (complete) { reply({ stopReason: "end_turn" }); pending = undefined; }
+        } catch (error) {
+          fs.appendFileSync(process.env.FIXTURE_TRACE, `fixture CLI failed: ${String(error.stderr || error.message).slice(0, 2000)}\n`);
+          send({ id: message.id, error: { code: -32000, message: "fixture CLI failed" } });
+          pending = undefined;
+        }
+        break;
+      }
       if (message.params.prompt[0].text === "activity") {
         const update = (value, room = sessionId) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: room, update: value } });
         update({ sessionUpdate: "agent_thought_chunk", content: "private-foreign" }, "foreign");
