@@ -337,9 +337,9 @@ describe("controls", () => {
     await expect(run(["remove", "w1"])).rejects.toThrow("Stop w1 first");
   });
 
-  test("approve, deny, interrupt and reconcile are gone, for a human and a harness alike", async () => {
+  test("approve, deny and reconcile are gone, for a human and a harness alike", async () => {
     const { run } = setup();
-    for (const args of [["approve", "a1"], ["deny", "a1"], ["interrupt", "w1"], ["reconcile", "batch"]]) {
+    for (const args of [["approve", "a1"], ["deny", "a1"], ["reconcile", "batch"]]) {
       for (const harness of [null, "claude"]) {
         await expect(run(args, { resend: true }, harness)).rejects.toThrow("was removed: a supervised worker's permission prompts are denied at once");
       }

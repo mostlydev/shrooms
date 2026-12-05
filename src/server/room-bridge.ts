@@ -1,12 +1,12 @@
 import os from "node:os";
 import type { TalkingStickService } from "../service.js";
+import type { ProcessMetadata } from "../types.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
 import type { DesiredState, GenerationRow, HoldReason } from "./state.js";
 import { holdRemedy, removeRemedy, staleLabel, staleReason, type StaleReason } from "./hold-remedy.js";
-import { sanitizeRpcFailure, type Harness, type SanitizedRpcFailure } from "./adapter.js";
-
+import { sanitizeRpcFailure, type Harness, type InterruptOutcome, type SanitizedRpcFailure } from "./adapter.js";
 import { displayText } from "./approval-detail.js";
 import { durationLabel, type WorkerAttentionNotice } from "./worker-attention.js";
 
@@ -77,6 +77,41 @@ export interface RoomBridge {
   beginHoldDigestStartup?(bootId: string): number;
   /** Dispatches held-worker notices still waiting for their keeper. */
   flushHoldNotices?(): Promise<void>;
+  /** Records one room event for a headless worker interrupt action. */
+  recordWorkerInterrupt?(input: WorkerInterruptNotice): { room_id: string; event_seq: number } | null;
+  /** Revalidates a queued control request's keeper incarnation, room designation, and live native-room scope at dispatch. */
+  verifyWorkerOperator?(input: {
+    cwd: string;
+    agent_id: string;
+    is_operator?: boolean;
+    process_metadata?: ProcessMetadata;
+    expected_room_id?: string | null;
+    expected_keeper_alias?: string | null;
+    live_generation?: { harness: Harness; session_id: string | null; pid: number; process_started_at: string } | null;
+  }): { room_id: string | null; keeper_alias: string | null };
+}
+
+export interface WorkerInterruptNotice {
+  worker_id: string;
+  cwd: string;
+  room_id?: string | null;
+  generation: number | null;
+  actor: string;
+  keeper_alias: string | null;
+  outcome: InterruptOutcome;
+  restarted: boolean;
+  reason: string | null;
+}
+
+export function workerInterruptNoticeText(input: WorkerInterruptNotice): string {
+  const who = input.keeper_alias ? `keeper ${input.keeper_alias}` : input.actor;
+  const action = input.outcome === "interrupted"
+    ? `interrupted ${input.worker_id}`
+    : input.restarted
+      ? `restarted ${input.worker_id} after ${input.outcome} interrupt`
+      : `interrupt for ${input.worker_id} was ${input.outcome}`;
+  const reason = input.reason?.trim() ? `: ${displayText(input.reason.trim(), 200)}` : "";
+  return `${who} ${action}${reason}`;
 }
 
 export interface HeldWorkerDigestEntry extends HeldWorkerNotice {
@@ -309,6 +344,18 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     beginHoldDigestStartup(bootId) { return service.beginHoldDigestStartup(bootId); },
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
+    },
+    recordWorkerInterrupt(input) {
+      return service.recordWorkerInterrupt({
+        cwd: input.cwd,
+        room_id: input.room_id,
+        actor: input.actor,
+        keeper_alias: input.keeper_alias,
+        body: workerInterruptNoticeText(input)
+      });
+    },
+    verifyWorkerOperator(input) {
+      return service.verifyWorkerOperator(input);
     }
   };
 }

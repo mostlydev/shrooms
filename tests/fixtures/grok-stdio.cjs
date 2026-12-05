@@ -89,6 +89,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (message.method === "session/cancel") {
+    if (mode === "ignore-cancel") return;
     respond(pending, { stopReason: "cancelled" });
     pending = undefined;
     return;

@@ -102,6 +102,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "blockers", usage: "/blockers [show ID | add <question> | confirm ID… | withdraw ID <reason>]", description: "read and manage room blockers" },
   { name: "resolve", usage: "/resolve ID <answer>", description: "post a room message and close a blocker" },
   { name: "who", usage: "/who", description: "members and who has the stick" },
+  { name: "worker", usage: "/worker interrupt <worker> [--or-restart] [reason]", description: "interrupt a busy headless worker in this room without restarting it" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
   { name: "keeper", usage: "/keeper [list|set|clear|message|messages]", description: "show or change the room’s keeper, or open a private keeper conversation" },

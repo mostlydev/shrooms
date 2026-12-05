@@ -256,6 +256,28 @@ into the server database, room database, server log or chat. The file mode
 is not a wall between same-user processes. Any process running as this OS
 user can read the file directly, just as it can read native harness logs.
 
+To cancel a running turn without restarting the worker process or dropping its
+session, run `tt server interrupt <worker> [--reason TEXT] [--or-restart]` (or
+`/worker interrupt <worker> [--or-restart] [reason]` in chat, or press `Esc` on
+an empty draft in chat). Only the operator or the room's verified designated
+keeper may interrupt a worker; ordinary room members and keepers of other
+rooms are refused. Here, the operator means a local CLI invocation not
+identified as a harness session; it is not a separate OS identity check. If the
+live worker process is joined to another room, only the operator may interrupt
+it. Interrupt requests are stored in `server.sqlite` with the authorized
+generation, `desired_version`, room, and keeper process identity, wake the
+daemon immediately via a content-free `{ "type": "poke" }` message on the
+intake socket, revalidate keeper designation, native room scope, generation,
+and `desired_version` at dispatch, serialize per worker (holding the intake
+drain fence through any `--reason` delivery), and report `interrupted`,
+`not_busy`, `unsupported`, or `unconfirmed`. When confirmed, the process,
+session, and generation stay intact, pending permission requests are settled as
+denied, any `--reason` is delivered to the worker first, queued room inputs run
+next, and one `worker_interrupted` event is recorded in the room. Unconfirmed
+or unsupported interrupts never restart the worker unless `--or-restart` is
+passed (which requests a restart on the same session without `--fresh`, only if
+the worker is still on the authorized generation and `desired_version`).
+
 ## Upgrade workers from 0.33
 
 For a worker with a Keychain environment reference or model API credentials, record its options.

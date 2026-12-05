@@ -38,6 +38,7 @@ import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../p
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
 import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-navigator.js";
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
+import { formatInterruptOutcome, requestWorkerInterrupt } from "./server-commands.js";
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
@@ -1769,10 +1770,12 @@ export async function runChatSession(
   const describeHeadless = (): string[] => {
     const here = headlessInRoom(joined);
     const elsewhere = blockedElsewhere(here);
+    const hasBusy = here.some((worker) => worker.state === "working" || worker.state === "denying a prompt");
     return [
       ...(here.length ? ["Headless workers here (tt server):",
         ...headlessWhoLines(here, (id) => nameOf(id), new Date()).map((line) => `  ${sanitizeChatText(line)}`),
-        "  In a shell, use tt server turn <worker> or tt server watch <worker> (operator or keeper)."] : []),
+        "  In a shell, use tt server turn <worker> or tt server watch <worker> (operator or keeper).",
+        ...(hasBusy ? ["  Interrupt a busy worker with /worker interrupt <worker> [reason], or Esc on an empty draft."] : [])] : []),
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
       ...(headless.notice ? [sanitizeChatText(headless.notice)] : [])
     ];
@@ -2319,6 +2322,49 @@ export async function runChatSession(
         redraw();
         return;
       }
+      case "worker": {
+        const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+        if (tokens[0] !== "interrupt" || tokens.length < 2) {
+          print("Usage: /worker interrupt <worker> [--or-restart] [reason]");
+          return;
+        }
+        const workerId = tokens[1]!;
+        let orRestart = false;
+        const reasonParts: string[] = [];
+        for (const token of tokens.slice(2)) {
+          if (token === "--or-restart") {
+            orRestart = true;
+          } else {
+            reasonParts.push(token);
+          }
+        }
+        const reason = reasonParts.join(" ").trim() || null;
+        refreshHeadless(true);
+        const here = headlessInRoom(joined);
+        if (!here.some((worker) => worker.worker_id === workerId)) {
+          print(`No headless worker named ${sanitizeChatText(workerId)} in this room. Check /who or /rooms.`);
+          return;
+        }
+        print(`Interrupting ${sanitizeChatText(workerId)}…`);
+        void requestWorkerInterrupt({
+          dataDir: resolveDataDir(),
+          workerId,
+          actor: selfId,
+          processMetadata: identity.process_metadata,
+          reason,
+          orRestart
+        }).then((result) => {
+          if (closed) return;
+          print(sanitizeChatText(formatInterruptOutcome(result)));
+          refreshHeadless(true);
+          redraw();
+        }).catch((error) => {
+          if (closed) return;
+          print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          redraw();
+        });
+        return;
+      }
       case "snapshot": {
         if (args.trim()) { print("Usage: /snapshot"); return; }
         try {
@@ -2639,7 +2685,8 @@ export async function runChatSession(
     void (async () => {
       try {
         refreshMembers();
-        const plan = planChatInterrupts(members, selfId);
+        refreshHeadless(true);
+        const plan = planChatInterrupts(members, selfId, headlessInRoom(joined));
         if (plan.kind === "none") {
           interruptHint = { text: "nothing to interrupt", until: Date.now() + 3_000 };
           lastInterruptSignature = interruptSignature();
@@ -2649,6 +2696,37 @@ export async function runChatSession(
         interruptHint = null;
         await Promise.all(plan.steps.map(async (step) => {
           if (step.kind === "unsupported") return;
+          if (step.kind === "headless") {
+            interruptIndicators.set(step.agent_id, {
+              kind: "timed", label: "cancel requested", until: Date.now() + 15_000
+            });
+            if (!closed) {
+              lastInterruptSignature = interruptSignature();
+              redraw();
+            }
+            try {
+              const result = await requestWorkerInterrupt({
+                dataDir: resolveDataDir(),
+                workerId: step.worker_id,
+                actor: selfId,
+                processMetadata: identity.process_metadata
+              });
+              if (result.outcome !== "not_busy") {
+                interruptIndicators.set(step.agent_id, {
+                  kind: "timed",
+                  label: result.outcome === "interrupted" ? "interrupted" : `interrupt ${result.outcome}`,
+                  until: Date.now() + 3_000
+                });
+              } else {
+                interruptIndicators.delete(step.agent_id);
+              }
+            } catch {
+              interruptIndicators.set(step.agent_id, {
+                kind: "timed", label: "interrupt failed", until: Date.now() + 3_000
+              });
+            }
+            return;
+          }
           if (step.kind === "codex") {
             const member = members.find((candidate) => candidate.agent_id === step.agent_id);
             let result = await interruptCodexThread(step.thread_id);

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createSystemProcessInspector } from "../../process-utils.js";
-import { AuthModeError, type InputOutcome, type SpawnedProcess, type WorkerEvent, type WorkerHandle } from "../adapter.js";
+import { AuthModeError, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type WorkerEvent, type WorkerHandle } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { spawnManagedProcess, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
@@ -61,6 +61,7 @@ interface Turn {
   inboxId: string | null;
   /** Set only by session.inbox.delivered for that inbox item. */
   running: boolean;
+  waiters: Array<(outcome: "success" | "error" | "interrupted") => void>;
 }
 
 type Json = Record<string, unknown>;
@@ -165,6 +166,9 @@ export class OpencodeWorkerHandle implements WorkerHandle {
     if (this.terminal) return;
     this.terminal = true;
     clearTimeout(this.ackTimer);
+    const turn = this.turn;
+    this.turn = undefined;
+    if (turn) for (const resolve of turn.waiters.splice(0)) resolve("error");
     this.events.abort();
     if (this.listener) this.listener(event);
     else this.queued = [event];
@@ -174,6 +178,9 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   exit(code: number | null, signal: string | null): void {
     this.terminal = true;
     clearTimeout(this.ackTimer);
+    const turn = this.turn;
+    this.turn = undefined;
+    if (turn) for (const resolve of turn.waiters.splice(0)) resolve("error");
     this.events.abort();
     this.announced?.(null);
     this.emit({ type: "exited", code, signal });
@@ -478,11 +485,12 @@ export class OpencodeWorkerHandle implements WorkerHandle {
     }
     this.pending.clear();
     this.emit({ type: "turn_completed", native_turn_id: turn.inboxId, outcome });
+    for (const resolve of turn.waiters.splice(0)) resolve(outcome);
   }
 
   async submit(input: { input_id: string; text: string; mode: "start_turn" | "steer" }): Promise<InputOutcome> {
     if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal || !this.baseUrl) return "rejected";
-    const turn: Turn = { inputId: input.input_id, inboxId: null, running: false };
+    const turn: Turn = { inputId: input.input_id, inboxId: null, running: false, waiters: [] };
     this.turn = turn;
     const refused = (): InputOutcome => {
       this.turn = undefined;
@@ -542,11 +550,38 @@ export class OpencodeWorkerHandle implements WorkerHandle {
     return result.status >= 400 && result.status < 500 ? refused() : uncertain();
   }
 
-  async interrupt(expectedTurnId?: string): Promise<"interrupted" | "not_busy" | "unsupported"> {
+  async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
     const turn = this.turn;
     if (!turn?.running || !this.session || (expectedTurnId && turn.inboxId !== expectedTurnId)) return "not_busy";
-    const result = await this.request("POST", `/api/session/${encodeURIComponent(this.session)}/interrupt`);
-    return result.status === 200 && result.json.interrupted === true ? "interrupted" : "not_busy";
+    let timer: NodeJS.Timeout | undefined;
+    let waiter: (outcome: "success" | "error" | "interrupted" | "unconfirmed") => void = () => {};
+    const forget = () => {
+      clearTimeout(timer);
+      const index = turn.waiters.indexOf(waiter);
+      if (index >= 0) turn.waiters.splice(index, 1);
+    };
+    const ended = new Promise<"success" | "error" | "interrupted" | "unconfirmed">(resolve => {
+      waiter = value => { clearTimeout(timer); resolve(value); };
+      timer = setTimeout(() => { forget(); resolve("unconfirmed"); }, this.requestTimeoutMs);
+      turn.waiters.push(waiter);
+    });
+    let result: { status: number; json: Json };
+    try {
+      result = await this.request("POST", `/api/session/${encodeURIComponent(this.session)}/interrupt`);
+    } catch {
+      forget();
+      return "unconfirmed";
+    }
+    if (result.status === 404 || result.status === 405 || result.status === 501) {
+      forget();
+      return "unsupported";
+    }
+    if (result.status !== 200 || result.json.interrupted !== true) {
+      forget();
+      return "not_busy";
+    }
+    const outcome = await ended;
+    return outcome === "interrupted" ? "interrupted" : outcome === "success" ? "not_busy" : "unconfirmed";
   }
 
   async answerApproval(nativeRequestId: string, decision: "allow" | "deny", note?: string): Promise<void> {

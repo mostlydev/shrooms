@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess,
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type SpawnedProcess,
   type TurnActivity, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
@@ -403,7 +403,7 @@ class ClaudeHandle implements WorkerHandle {
     return "written";
   }
 
-  async interrupt(expectedTurnId?: string): Promise<"interrupted" | "not_busy" | "unsupported"> {
+  async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
     const turn = this.turn;
     if (!turn || (expectedTurnId !== undefined && turn.input_id !== expectedTurnId)) return "not_busy";
     turn.interruptRequested = true;
@@ -415,20 +415,20 @@ class ClaudeHandle implements WorkerHandle {
       const index = this.turnEnds.indexOf(waiter);
       if (index >= 0) this.turnEnds.splice(index, 1);
     };
-    const ended = new Promise<string>((resolve) => {
+    const ended = new Promise<"success" | "error" | "interrupted" | "unconfirmed">((resolve) => {
       waiter = (value) => { clearTimeout(timer); resolve(value); };
       timer = setTimeout(() => { forget(); resolve("unconfirmed"); }, this.options.requestTimeoutMs ?? 10_000);
       this.turnEnds.push(waiter);
     });
     try {
       await this.control({ subtype: "interrupt" }, this.options.requestTimeoutMs ?? 10_000);
-    } catch {
+    } catch (error) {
       forget();
       if (this.turn === turn) turn.interruptRequested = false;
-      return "unsupported";
+      return error instanceof ControlError && error.phase === "rejected" ? "unsupported" : "unconfirmed";
     }
     const outcome = await ended;
-    return outcome === "interrupted" ? "interrupted" : outcome === "success" ? "not_busy" : "unsupported";
+    return outcome === "interrupted" ? "interrupted" : outcome === "success" ? "not_busy" : "unconfirmed";
   }
 
   async answerApproval(id: string, decision: "allow" | "deny", note?: string): Promise<void> {

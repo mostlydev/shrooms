@@ -412,6 +412,8 @@ function describeSystemEvent(
     case "worker_attention":
     case "worker_held":
       return `${sanitizeChatText(event.payload?.body ?? "A server worker is held")} · /who`;
+    case "worker_interrupted":
+      return `${sanitizeChatText(event.payload?.body ?? "A server worker was interrupted")} · /who`;
     case "pane_handoff":
       return `${sanitizeChatText(event.payload?.body ?? "A headless worker moved to a pane")} · /who`;
     case "session_superseded":

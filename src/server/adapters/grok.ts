@@ -13,6 +13,7 @@ export interface GrokAdapterOptions {
   command?: string;
   argsPrefix?: string[];
   startTimeoutMs?: number;
+  requestTimeoutMs?: number;
   /** The GROK_HOME to run in; the user's own (GROK_HOME, else ~/.grok) by default. */
   home?: string;
 }
@@ -58,7 +59,8 @@ export class GrokAdapter implements HarnessAdapter {
       generation, harness: "grok", endpoint, token }) : null;
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const handle = new AcpWorkerHandle(generation, {
-      name: "Grok", resumeEchoesSession: false, journalPermissions: false
+      name: "Grok", resumeEchoesSession: false, journalPermissions: false,
+      requestTimeoutMs: this.options.requestTimeoutMs
     });
     try {
       const child = await spawnManagedProcess({

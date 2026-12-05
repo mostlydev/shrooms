@@ -3,9 +3,9 @@ import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
-  type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess, type TransientStartKind,
+  type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import type { GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
+import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
@@ -34,6 +34,8 @@ export const STOP_GRACE_MS = 10_000;
 export const ANSWER_TIMEOUT_MS = 10_000;
 /** No one worker's start, probe or stop may hold up a tick longer than this. */
 export const TICK_WAIT_MS = 15_000;
+/** Maximum time a live interrupt or post-interrupt reason write may wait before treating as uncertain. */
+export const CONTROL_TIMEOUT_MS = 15_000;
 export const PROBE_TIMEOUT_MS = 5_000;
 /** How many desired-running workers a tick may start. Serialized to prevent boot storms. */
 export const BOOT_START_CAP = 1;
@@ -67,6 +69,8 @@ export interface ServerOptions {
   newId?: () => string;
   /** How long one worker may hold up a tick; TICK_WAIT_MS by default. */
   tickWaitMs?: number;
+  /** How long a live interrupt or post-interrupt reason write may wait before timing out as uncertain. */
+  controlTimeoutMs?: number;
   /** Asks the owner of the tick loop for a tick now, without waiting out the interval. */
   requestTick?: () => void;
   /** The room side and the intake socket; without them workers get no server endpoint. */
@@ -127,6 +131,20 @@ async function bounded<T>(promise: Promise<T>, ms: number): Promise<T | undefine
   }
 }
 
+const CONTROL_TIMEOUT = Symbol("control_timeout");
+
+async function boundedControl<T>(promise: Promise<T>, ms: number): Promise<T | typeof CONTROL_TIMEOUT> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof CONTROL_TIMEOUT>((resolve) => { timer = setTimeout(() => resolve(CONTROL_TIMEOUT), ms); })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 const RESUME_RPC_METHODS = new Set(["thread/resume", "session/resume", "session/load"]);
 function isResumeRpcMethod(method?: string): boolean {
   return Boolean(method && RESUME_RPC_METHODS.has(method));
@@ -145,11 +163,17 @@ export class Server {
   private readonly handles = new Map<string, WorkerHandle>();
   private readonly starting = new Set<string>();
   private readonly stopping = new Set<string>();
+  private readonly interrupting = new Set<string>();
+  /** In-flight background control tasks, at most one per worker. */
+  private readonly controlInFlight = new Map<string, Promise<void>>();
+  /** Handles with an unsettled timed-out control write; no overlapping writes may start on them. */
+  private readonly blockedControlHandles = new WeakSet<WorkerHandle>();
   /** The last state a generation's own events reported, restored after an unknown probe. */
   private readonly reportedState = new Map<string, GenerationState>();
   private reconciled = false;
   private priorWorkers = new Map<string, PriorGenerationHold>();
   private readonly tickWaitMs: number;
+  private readonly controlTimeoutMs: number;
   private readonly requestTick: (() => void) | null;
   private readonly bridge: RoomBridge | null;
   private readonly socketPath: string | null;
@@ -214,6 +238,7 @@ export class Server {
     this.now = options.now ?? (() => new Date());
     this.newId = options.newId ?? randomUUID;
     this.tickWaitMs = options.tickWaitMs ?? TICK_WAIT_MS;
+    this.controlTimeoutMs = options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS;
     this.requestTick = options.requestTick ?? null;
     this.bridge = options.bridge ?? null;
     this.socketPath = options.socketPath ?? null;
@@ -284,6 +309,7 @@ export class Server {
       });
     }
     this.store.pruneOrphanedWorkerRecords();
+    this.store.failRunningControlRequests(this.at());
     this.reconciled = true;
     this.ticksSinceStartup = 0;
     // Its own random id, so the ids that inputs and approvals draw from newId are unchanged.
@@ -300,11 +326,326 @@ export class Server {
     this.store.pruneOrphanedWorkerRecords();
     this.refreshPriorGenerations("prior_generation_gone");
     this.refreshFolderHolds();
+    // Control requests run per-worker off the global tick so one unresponsive
+    // child write can never block reconciliation or restarts for other workers.
+    this.startControlRequests();
     this.scheduleStarts();
     await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
     if (!this.shuttingDown) this.reapGuards();
     this.ticksSinceStartup++;
     return this.nextStartDelay();
+  }
+
+  /**
+   * Starts pending durable control requests without blocking the global tick.
+   * Requests for distinct workers may run concurrently, while requests targeting the
+   * same worker are strictly serialized and never overlap a wedged control write.
+   */
+  startControlRequests(): boolean {
+    if (this.shuttingDown) return false;
+    const pending = this.store.pendingControlRequests();
+    if (!pending.length) return false;
+    let started = false;
+    for (const request of pending) {
+      const workerId = request.worker_id;
+      if (this.interrupting.has(workerId) || this.controlInFlight.has(workerId)) continue;
+      const liveHandle = this.handles.get(workerId);
+      if (liveHandle && (this.blockedControlHandles.has(liveHandle) || liveHandle.pendingControlWrite?.())) continue;
+      if (!this.store.claimControlRequest(request.request_id, this.at())) continue;
+      this.interrupting.add(workerId);
+      started = true;
+      let task!: Promise<void>;
+      task = this.executeClaimedControlRequest(request).finally(() => {
+        if (this.controlInFlight.get(workerId) === task) this.controlInFlight.delete(workerId);
+        if (!this.shuttingDown && this.store.pendingControlRequests().length > 0) {
+          this.requestTick?.();
+        }
+      });
+      this.controlInFlight.set(workerId, task);
+    }
+    return started;
+  }
+
+  /**
+   * Starts and awaits all runnable pending control requests until no unblocked
+   * requests remain in flight. Distinct workers run concurrently; requests for
+   * the same worker run strictly sequentially.
+   */
+  async processControlRequests(): Promise<void> {
+    while (!this.shuttingDown) {
+      const started = this.startControlRequests();
+      if (!started && this.controlInFlight.size === 0) return;
+      await Promise.allSettled([...this.controlInFlight.values()]);
+      if (!this.startControlRequests() && this.controlInFlight.size === 0) return;
+    }
+  }
+
+  private async executeClaimedControlRequest(request: ControlRequestRow): Promise<void> {
+    const workerId = request.worker_id;
+    let shouldDrain = false;
+    try {
+      if (request.kind !== "interrupt") {
+        this.store.completeControlRequest(request.request_id, {
+          state: "failed", outcome: "unsupported", error: `unknown_kind:${request.kind}`, finished_at: this.at()
+        });
+        return;
+      }
+
+      const worker = this.store.worker(workerId);
+      const handle = this.handles.get(workerId);
+      if (!worker || !handle || worker.desired !== "running" || worker.hold_reason || worker.restart_next || this.stopping.has(workerId)) {
+        const reason = worker?.restart_next ? "worker_restarting" : undefined;
+        this.store.audit(this.at(), request.actor, "worker_interrupt", workerId, {
+          request_id: request.request_id, outcome: "not_busy", restarted: false, generation: handle?.generation ?? null,
+          ...(reason ? { reason } : {})
+        });
+        this.store.completeControlRequest(request.request_id, {
+          state: "completed", outcome: "not_busy", restarted: false, generation: handle?.generation ?? null,
+          ...(reason ? { error: reason } : {}), finished_at: this.at()
+        });
+        return;
+      }
+
+      // Fence the request to the exact generation and desired_version authorized at submission.
+      if (request.authorized_generation === null || handle.generation !== request.authorized_generation) {
+        this.store.audit(this.at(), request.actor, "worker_interrupt", workerId, {
+          request_id: request.request_id, outcome: "not_busy", restarted: false,
+          generation: handle.generation, reason: "generation_mismatch"
+        });
+        this.store.completeControlRequest(request.request_id, {
+          state: "completed", outcome: "not_busy", restarted: false, generation: handle.generation,
+          error: "generation_mismatch", finished_at: this.at()
+        });
+        return;
+      }
+      if (request.authorized_desired_version === null || worker.desired_version !== request.authorized_desired_version) {
+        this.store.audit(this.at(), request.actor, "worker_interrupt", workerId, {
+          request_id: request.request_id, outcome: "not_busy", restarted: false,
+          generation: handle.generation, reason: "worker_state_changed"
+        });
+        this.store.completeControlRequest(request.request_id, {
+          state: "completed", outcome: "not_busy", restarted: false, generation: handle.generation,
+          error: "worker_state_changed", finished_at: this.at()
+        });
+        return;
+      }
+
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+
+      const revalidateAuthority = (currentSpec: WorkerSpec, currentHandle: WorkerHandle): boolean => {
+        if (request.authorized_is_operator === 1) return true;
+        if (!this.bridge?.verifyWorkerOperator || !request.authorized_room_id || !request.authorized_process_json) {
+          return false;
+        }
+        try {
+          const processMetadata = JSON.parse(request.authorized_process_json) as import("../types.js").ProcessMetadata;
+          this.bridge.verifyWorkerOperator({
+            cwd: currentSpec.cwd,
+            agent_id: request.actor,
+            is_operator: false,
+            process_metadata: processMetadata,
+            expected_room_id: request.authorized_room_id,
+            expected_keeper_alias: request.keeper_alias,
+            live_generation: {
+              harness: currentSpec.harness,
+              session_id: currentHandle.sessionId(),
+              pid: currentHandle.pid,
+              process_started_at: currentHandle.processStartedAt
+            }
+          });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      // Revalidate keeper incarnation, room designation, and native room scope at dispatch.
+      if (!revalidateAuthority(spec, handle)) {
+        this.store.audit(this.at(), request.actor, "worker_interrupt_refused", workerId, {
+          request_id: request.request_id, generation: handle.generation, reason: "authorization_revoked"
+        });
+        this.store.completeControlRequest(request.request_id, {
+          state: "failed", outcome: null, restarted: false, generation: handle.generation,
+          error: "authorization_revoked", finished_at: this.at()
+        });
+        return;
+      }
+
+      const state = this.reportedState.get(workerId) ?? "idle";
+      const activeTurnId = this.activeTurn.get(workerId) ?? null;
+      const busy = state === "busy" || state === "awaiting_approval" || this.turnObservation.has(workerId);
+      if (!busy) {
+        this.store.audit(this.at(), request.actor, "worker_interrupt", workerId, {
+          request_id: request.request_id, outcome: "not_busy", restarted: false, generation: handle.generation
+        });
+        this.store.completeControlRequest(request.request_id, {
+          state: "completed", outcome: "not_busy", restarted: false, generation: handle.generation, finished_at: this.at()
+        });
+        return;
+      }
+
+      let outcome: InterruptOutcome;
+      let completionError: string | null = null;
+      if (!this.adapters[spec.harness]?.capabilities().interrupt) {
+        outcome = "unsupported";
+      } else {
+        const interruptPromise = Promise.resolve().then(() => handle.interrupt(activeTurnId ?? undefined));
+        try {
+          const result = await boundedControl(interruptPromise, this.controlTimeoutMs);
+          if (result === CONTROL_TIMEOUT) {
+            outcome = "unconfirmed";
+            completionError = "control_timeout";
+            this.blockedControlHandles.add(handle);
+            void interruptPromise.then(
+              () => {
+                this.blockedControlHandles.delete(handle);
+                if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
+              },
+              () => {
+                this.blockedControlHandles.delete(handle);
+                if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
+              }
+            );
+          } else {
+            outcome = result;
+            const pendingWrite = handle.pendingControlWrite?.() ?? null;
+            if (pendingWrite) {
+              this.blockedControlHandles.add(handle);
+              void pendingWrite.finally(() => {
+                if (!handle.pendingControlWrite?.()) {
+                  this.blockedControlHandles.delete(handle);
+                  if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
+                }
+              });
+            }
+          }
+        } catch {
+          outcome = "unconfirmed";
+        }
+      }
+
+      const stillSameHandle = !this.shuttingDown && this.handles.get(workerId) === handle &&
+        handle.generation === request.authorized_generation;
+      const currentWorker = this.store.worker(workerId);
+      const currentSpec = currentWorker ? JSON.parse(currentWorker.spec_json) as WorkerSpec : null;
+      const stillAuthorized = Boolean(currentWorker && currentSpec && revalidateAuthority(currentSpec, handle));
+
+      if (outcome === "interrupted") {
+        for (const approval of this.store.pendingApprovals()) {
+          if (approval.worker_id === workerId && approval.generation === handle.generation) {
+            this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+          }
+        }
+      }
+
+      let restarted = false;
+      if ((outcome === "unconfirmed" || outcome === "unsupported") && request.or_restart === 1 && stillSameHandle && stillAuthorized) {
+        try {
+          restarted = this.store.requestRestartIfExpected(
+            workerId,
+            request.authorized_desired_version,
+            handle.generation,
+            false,
+            request.actor,
+            this.at()
+          );
+          if (restarted) this.requestTick?.();
+        } catch {
+          restarted = false;
+        }
+      }
+
+      let roomEventSeq: number | null = null;
+      if (outcome !== "not_busy" || restarted) {
+        try {
+          roomEventSeq = this.bridge?.recordWorkerInterrupt?.({
+            worker_id: workerId,
+            cwd: spec.cwd,
+            room_id: request.authorized_room_id,
+            generation: handle.generation,
+            actor: request.actor,
+            keeper_alias: request.keeper_alias,
+            outcome,
+            restarted,
+            reason: stillAuthorized ? request.reason : null
+          })?.event_seq ?? null;
+        } catch {
+          // A busy room DB must not lose the durable interrupt result.
+        }
+      }
+
+      // Deliver --reason BEFORE releasing the drain fence so queued room inputs
+      // can never jump ahead of the interrupt reason. Re-check keeper authority
+      // and worker state after the await; if keeper scope changed, skip the new
+      // prompt while retaining the completed interrupt outcome.
+      if (outcome === "interrupted" && stillSameHandle && !this.blockedControlHandles.has(handle)) {
+        const workerRunnable = Boolean(currentWorker && currentWorker.desired === "running" &&
+          currentWorker.desired_version === request.authorized_desired_version &&
+          !currentWorker.hold_reason && !currentWorker.restart_next && !this.stopping.has(workerId));
+        if (workerRunnable) {
+          const reasonText = stillAuthorized ? request.reason?.trim() : undefined;
+          const canPrompt = Boolean(this.adapters[spec.harness]?.capabilities().prompt);
+          if (reasonText && canPrompt && (this.reportedState.get(workerId) ?? "idle") === "idle") {
+            const who = request.keeper_alias ? `keeper ${request.keeper_alias}` : request.actor;
+            const note = `[talking-stick] Previous turn interrupted by ${who}: ${displayText(reasonText, 400)}`;
+            const inputId = this.newId();
+            this.store.journalInput({
+              input_id: inputId, worker_id: workerId, generation: handle.generation,
+              mode: "start_turn", source: "interrupt_reason", created_at: this.at()
+            });
+            const reasonPromise = this.dispatchInput(handle, workerId, inputId, note, "start_turn");
+            const dispatched = await boundedControl(reasonPromise, this.controlTimeoutMs);
+            if (dispatched === CONTROL_TIMEOUT) {
+              this.store.updateInput(inputId, workerId, handle.generation, "uncertain", this.at());
+              completionError = "reason_timeout";
+              this.blockedControlHandles.add(handle);
+              void reasonPromise.then(
+                () => {
+                  this.blockedControlHandles.delete(handle);
+                  if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
+                },
+                () => {
+                  this.blockedControlHandles.delete(handle);
+                  if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
+                }
+              );
+            } else if (dispatched.outcome === "rejected" || (this.reportedState.get(workerId) ?? "idle") === "idle") {
+              shouldDrain = true;
+            }
+          } else {
+            shouldDrain = true;
+          }
+        }
+      }
+
+      this.store.audit(this.at(), request.actor, "worker_interrupt", workerId, {
+        request_id: request.request_id,
+        generation: handle.generation,
+        native_turn_id: activeTurnId,
+        outcome,
+        restarted,
+        ...(completionError ? { error: completionError } : {}),
+        ...(request.keeper_alias ? { keeper_alias: request.keeper_alias } : {}),
+        ...(stillAuthorized && request.reason ? { reason: displayText(request.reason, 200) } : {})
+      });
+
+      this.store.completeControlRequest(request.request_id, {
+        state: "completed",
+        outcome,
+        restarted,
+        generation: handle.generation,
+        native_turn_id: activeTurnId,
+        room_event_seq: roomEventSeq,
+        error: completionError,
+        finished_at: this.at()
+      });
+    } finally {
+      this.interrupting.delete(workerId);
+    }
+
+    if (shouldDrain && !this.shuttingDown) {
+      this.drain(workerId);
+    }
   }
 
   /**
@@ -1311,6 +1652,10 @@ export class Server {
    * queued again without a second copy.
    */
   acceptIntake(message: IntakeMessage): IntakeAnswer {
+    if (message.type === "poke") {
+      this.requestTick?.();
+      return { outcome: "ok" };
+    }
     const handle = this.handles.get(message.worker_id);
     const worker = this.store.worker(message.worker_id);
     const row = handle ? this.store.generation(message.worker_id, handle.generation) : null;
@@ -1344,7 +1689,7 @@ export class Server {
       const worker = this.store.worker(workerId);
       const token = this.deliveryTokens.get(workerId);
       if (!handle || !worker || !token || token.generation !== handle.generation || !this.bridge) return;
-      if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId)) return;
+      if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId) || this.interrupting.has(workerId) || this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) return;
       const input = this.store.nextIntake(workerId, handle.generation);
       if (!input) return;
       const text = this.intakeText.get(input.input_id);
@@ -1437,6 +1782,7 @@ export class Server {
     await bounded(Promise.allSettled([...this.pendingStarts.values()].map((pending) => pending.done)), waitMs);
     for (const workerId of [...this.startRetries.keys()]) this.cancelPendingRetry(workerId, "stopped");
     await Promise.allSettled([...this.handles.entries()].map(([workerId, handle]) => this.stopHandle(workerId, handle)));
+    this.store.failRunningControlRequests(this.at(), "daemon_stopping");
   }
 
   /** Journals the input before writing it, so a crash never loses track of what was sent. */

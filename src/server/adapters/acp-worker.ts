@@ -1,5 +1,5 @@
 import { createSystemProcessInspector } from "../../process-utils.js";
-import type { InputOutcome, WorkerEvent, WorkerHandle } from "../adapter.js";
+import type { InputOutcome, InterruptOutcome, WorkerEvent, WorkerHandle } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AcpError, AcpRpc, acpObject, type AcpObject } from "./acp-rpc.js";
 import type { ManagedProcess } from "./process.js";
@@ -9,6 +9,7 @@ interface Turn {
   id: string;
   inputId: string;
   started: boolean;
+  waiters: Array<(outcome: "success" | "error" | "interrupted") => void>;
 }
 
 const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
@@ -23,15 +24,18 @@ export class AcpWorkerHandle implements WorkerHandle {
   private queued: WorkerEvent[] = [];
   private requested = new Map<string, number | string>();
   private terminal = false;
+  /** Tracks an in-flight session/cancel transport write independently of confirmation timeout. */
+  private pendingCancelWrite: Promise<void> | null = null;
 
   constructor(generation: number, private readonly native: {
-    name: string; resumeEchoesSession: boolean; journalPermissions: boolean;
+    name: string; resumeEchoesSession: boolean; journalPermissions: boolean; requestTimeoutMs?: number;
   }) { this.generation = generation; }
   get pid(): number { return this.child!.pid; }
   get processStartedAt(): string { return this.child!.processStartedAt; }
   get pgid(): number { return this.child!.pgid; }
   attach(child: ManagedProcess): void { this.child = child; this.rpc.process = child; }
   sessionId(): string | null { return this.session; }
+  pendingControlWrite(): Promise<void> | null { return this.pendingCancelWrite; }
 
   onEvent(listener: (event: WorkerEvent) => void): void {
     this.listener = listener;
@@ -47,6 +51,9 @@ export class AcpWorkerHandle implements WorkerHandle {
   fail(event: WorkerEvent): void {
     if (this.terminal) return;
     this.terminal = true;
+    const turn = this.turn;
+    this.turn = undefined;
+    if (turn) for (const resolve of turn.waiters.splice(0)) resolve("error");
     if (this.listener) this.listener(event);
     else this.queued = [event];
     this.rpc.close();
@@ -56,6 +63,9 @@ export class AcpWorkerHandle implements WorkerHandle {
   exit(code: number | null, signal: string | null): void {
     this.rpc.close();
     this.terminal = true;
+    const turn = this.turn;
+    this.turn = undefined;
+    if (turn) for (const resolve of turn.waiters.splice(0)) resolve("error");
     this.emit({ type: "exited", code, signal });
   }
 
@@ -169,8 +179,10 @@ export class AcpWorkerHandle implements WorkerHandle {
   }
 
   submit(input: Parameters<WorkerHandle["submit"]>[0]): Promise<InputOutcome> {
-    if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal) return Promise.resolve("rejected");
-    const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false };
+    if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal || this.pendingCancelWrite !== null) {
+      return Promise.resolve("rejected");
+    }
+    const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false, waiters: [] };
     this.turn = turn;
     return new Promise(resolve => {
       void this.rpc.request("session/prompt", { sessionId: this.session,
@@ -204,16 +216,47 @@ export class AcpWorkerHandle implements WorkerHandle {
   }
 
   private finish(turn: Turn, outcome: "success" | "error" | "interrupted"): void {
-    this.turn = undefined;
+    if (this.turn === turn) this.turn = undefined;
     for (const native_request_id of this.requested.keys()) this.emit({ type: "approval_resolved", native_request_id });
     this.requested.clear();
     this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
+    for (const resolve of turn.waiters.splice(0)) resolve(outcome);
   }
 
-  async interrupt(expectedTurnId?: string): Promise<"interrupted" | "not_busy"> {
-    if (!this.turn || (expectedTurnId && this.turn.id !== expectedTurnId) || !this.session) return "not_busy";
-    await this.respond({ method: "session/cancel", params: { sessionId: this.session } });
-    return "interrupted";
+  async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
+    if (this.pendingCancelWrite !== null) return "unconfirmed";
+    const turn = this.turn;
+    if (!turn || (expectedTurnId && turn.id !== expectedTurnId) || !this.session || this.terminal) return "not_busy";
+    let timer: NodeJS.Timeout | undefined;
+    let waiter: (outcome: "success" | "error" | "interrupted" | "unconfirmed") => void = () => {};
+    const forget = () => {
+      clearTimeout(timer);
+      const index = turn.waiters.indexOf(waiter);
+      if (index >= 0) turn.waiters.splice(index, 1);
+    };
+    const timeoutMs = this.native.requestTimeoutMs ?? 10_000;
+    const ended = new Promise<"success" | "error" | "interrupted" | "unconfirmed">(resolve => {
+      waiter = value => { clearTimeout(timer); resolve(value); };
+      timer = setTimeout(() => { forget(); resolve("unconfirmed"); }, timeoutMs);
+      turn.waiters.push(waiter);
+    });
+    const writePromise = this.respond({ method: "session/cancel", params: { sessionId: this.session } });
+    const trackedWrite = writePromise.then(() => {}, () => {}).finally(() => {
+      if (this.pendingCancelWrite === trackedWrite) this.pendingCancelWrite = null;
+    });
+    this.pendingCancelWrite = trackedWrite;
+    const writeResult = await Promise.race([
+      writePromise.then(() => "sent" as const, () => "failed" as const),
+      ended
+    ]);
+    if (writeResult === "failed") {
+      forget();
+      return "unconfirmed";
+    }
+    const outcome = writeResult === "sent" ? await ended : writeResult;
+    if (outcome === "interrupted") return "interrupted";
+    if (outcome === "success") return "not_busy";
+    return "unconfirmed";
   }
 
   async answerApproval(nativeRequestId: string, decision: "allow" | "deny"): Promise<void> {

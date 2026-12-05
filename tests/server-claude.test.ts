@@ -267,7 +267,7 @@ describe("review regressions", () => {
     const interrupted = handle.interrupt();
     (handle as unknown as { receive(line: string): void }).receive(JSON.stringify({ type: "result", subtype: "error_during_execution",
       is_error: true, session_id: handle.sessionId(), errors: ["provider unavailable"] }));
-    expect(await interrupted).toBe("unsupported");
+    expect(await interrupted).toBe("unconfirmed");
     expect(f.events).toContainEqual({ type: "turn_completed", native_turn_id: "i1", outcome: "error" });
   });
 

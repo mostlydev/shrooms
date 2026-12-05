@@ -172,7 +172,7 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
     expect(await h.interrupt()).toBe("interrupted"); expect(await h.interrupt()).toBe("not_busy");
     const uncertain = fixture("unconfirmed-interrupt"); const other = await uncertain.start();
     await other.submit({ input_id: "a", text: "busy", mode: "start_turn" });
-    expect(await other.interrupt()).toBe("unsupported");
+    expect(await other.interrupt()).toBe("unconfirmed");
   });
   test("preserves request id zero, clears cancelled approvals and never grants session-wide permissions", async () => {
     const f = fixture(); const h = await f.start();

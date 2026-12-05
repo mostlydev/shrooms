@@ -13,16 +13,18 @@ import { ensurePrivateSocketDir, privateSocketName } from "./socket-path.js";
 // originally bound, closing an old listener never removes a replacement placed
 // at the public pathname.
 
-export interface IntakeMessage {
-  type: "deliver";
-  worker_id: string;
-  generation: number;
-  token: string;
-  batch_token: string;
-  text: string;
-}
+export type IntakeMessage =
+  | {
+      type: "deliver";
+      worker_id: string;
+      generation: number;
+      token: string;
+      batch_token: string;
+      text: string;
+    }
+  | { type: "poke" };
 
-export type IntakeAnswer = { outcome: "queued" } | { outcome: "failed"; error: string };
+export type IntakeAnswer = { outcome: "queued" } | { outcome: "ok" } | { outcome: "failed"; error: string };
 
 export interface IntakeServer {
   readonly socketPath: string;
@@ -88,14 +90,25 @@ function createIntakeNetServer(
       } catch {
         return answer({ outcome: "failed", error: "bad_request" });
       }
-      const message = parsed as Partial<IntakeMessage> | null;
-      if (!message || typeof message !== "object" || message.type !== "deliver" || typeof message.worker_id !== "string" ||
+      const message = parsed as Record<string, unknown> | null;
+      if (!message || typeof message !== "object" || Array.isArray(message)) {
+        return answer({ outcome: "failed", error: "bad_request" });
+      }
+      if (message.type === "poke") {
+        // Content-free wakeup: carries no command, worker id, or authority.
+        const keys = Object.keys(message);
+        if (keys.length !== 1) return answer({ outcome: "failed", error: "bad_request" });
+        Promise.resolve().then(() => accept({ type: "poke" }))
+          .then(answer, () => answer({ outcome: "failed", error: "internal" }));
+        return;
+      }
+      if (message.type !== "deliver" || typeof message.worker_id !== "string" ||
           !Number.isInteger(message.generation) || typeof message.token !== "string" ||
           typeof message.batch_token !== "string" || typeof message.text !== "string") {
         return answer({ outcome: "failed", error: "bad_request" });
       }
       // A throw from accept, synchronous or not, answers failed instead of hanging.
-      Promise.resolve().then(() => accept(message as IntakeMessage))
+      Promise.resolve().then(() => accept(message as unknown as IntakeMessage))
         .then(answer, () => answer({ outcome: "failed", error: "internal" }));
     });
   });
@@ -235,4 +248,43 @@ export async function startIntakeServer(
       unlinkIfSameInode(listener);
     }
   };
+}
+
+/**
+ * Sends a content-free `{ type: "poke" }` wakeup to the live server intake
+ * socket so pending durable control requests run immediately instead of
+ * waiting for the 30s tick. Best-effort: returns false if unreachable.
+ */
+export function sendIntakePoke(socketPath: string, timeoutMs = 1500): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const socket = net.createConnection(socketPath);
+    socket.setEncoding("utf8");
+    let buffer = "";
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref();
+    socket.once("error", () => finish(false));
+    socket.once("connect", () => {
+      socket.write('{"type":"poke"}\n');
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const end = buffer.indexOf("\n");
+      if (end === -1) return;
+      try {
+        const reply = JSON.parse(buffer.slice(0, end)) as { outcome?: unknown };
+        finish(reply.outcome === "ok");
+      } catch {
+        finish(false);
+      }
+    });
+    socket.once("close", () => finish(false));
+  });
 }

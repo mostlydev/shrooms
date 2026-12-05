@@ -529,6 +529,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "keeper_changed",
   "worker_held",
   "worker_attention",
+  "worker_interrupted",
   "pane_handoff",
   "message_sent",
   "room_closing",
@@ -6079,6 +6080,94 @@ export class TalkingStickService {
     this.wakeRooms.add(roomId);
   }
 
+  /**
+   * Authorizes a live worker control action (interrupt, watch, steer):
+   * succeeds only for the operator or the verified live designated keeper of
+   * the room covering `cwd`. Refuses ordinary room members, keepers designated
+   * for a different room, and keepers when the live generation's exact native
+   * process is joined to another room (contradictory membership is operator-only).
+   */
+  verifyWorkerOperator(input: {
+    cwd: string;
+    agent_id: string;
+    is_operator?: boolean;
+    process_metadata?: ProcessMetadata;
+    expected_room_id?: string | null;
+    expected_keeper_alias?: string | null;
+    live_generation?: { harness: string; session_id: string | null; pid: number; process_started_at: string } | null;
+  }): {
+    room_id: string | null;
+    keeper_alias: string | null;
+  } {
+    const room = this.workerRoom(input.cwd);
+    const isOperator = input.is_operator ?? input.agent_id.startsWith("human:");
+    if (isOperator) {
+      return { room_id: room?.room_id ?? null, keeper_alias: null };
+    }
+    if (!room) {
+      throw new ProtocolError("operator_only", "Only the operator can control a worker outside any room.");
+    }
+    if (input.expected_room_id !== undefined && room.room_id !== input.expected_room_id) {
+      throw new ProtocolError("operator_only", "This worker's room changed; authorization is no longer valid.");
+    }
+    if (input.live_generation) {
+      const expectedStart = input.live_generation.process_started_at.trim();
+      const hasOtherRoom = input.live_generation.session_id
+        ? this.findMembersForSession({
+            harness_name: input.live_generation.harness,
+            harness_session_id: `harness:${input.live_generation.session_id}`
+          }).some(member =>
+            member.harness_pid === input.live_generation!.pid &&
+            member.harness_process_started_at === expectedStart &&
+            member.room_id !== room.room_id
+          )
+        : Boolean(this.db.prepare(`SELECT 1 FROM room_members
+            WHERE harness_name = ? AND harness_pid = ? AND trim(harness_process_started_at) = ? AND room_id != ?
+            LIMIT 1`).get(input.live_generation.harness, input.live_generation.pid, expectedStart, room.room_id));
+      if (hasOtherRoom) {
+        throw new ProtocolError("operator_only", "This worker is joined to another room; only the operator can control it.");
+      }
+    }
+    const alias = this.verifiedKeeperAlias(room.room_id, {
+      agent_id: input.agent_id,
+      process_metadata: input.process_metadata
+    });
+    if (!alias || (input.expected_keeper_alias && alias !== input.expected_keeper_alias)) {
+      throw new ProtocolError("operator_only", "Only the operator or this room's verified designated keeper can control its headless workers.");
+    }
+    return { room_id: room.room_id, keeper_alias: alias };
+  }
+
+  /** Records one room event for a headless worker interrupt action (no turn content). */
+  recordWorkerInterrupt(input: {
+    cwd: string;
+    room_id?: string | null;
+    actor: string;
+    keeper_alias?: string | null;
+    target_agent_id?: string | null;
+    body: string;
+  }): { room_id: string; event_seq: number } | null {
+    const room = input.room_id !== undefined
+      ? (input.room_id ? this.getRoomRow(input.room_id) : null)
+      : this.workerRoom(input.cwd);
+    if (!room) return null;
+    return this.writeTransaction(() => {
+      const seq = this.appendEvent({
+        room_id: room.room_id,
+        turn_id: room.turn_id,
+        event_type: "worker_interrupted",
+        from_agent_id: input.actor,
+        to_agent_id: input.target_agent_id ?? null,
+        handoff: null,
+        reason: null,
+        created_at: this.now().toISOString(),
+        keeper_alias: input.keeper_alias ?? undefined,
+        payload: { body: input.body, delivery_hint: "normal" }
+      });
+      return { room_id: room.room_id, event_seq: seq };
+    });
+  }
+
   /** One line in the room for each agent `rooms up --panes` moved, or failed to move, from a headless worker into a pane. */
   recordPaneHandoff(input: { room_id: string; actor: string; body: string }): number {
     return this.writeTransaction(() => {
@@ -10580,8 +10669,9 @@ export class TalkingStickService {
   private mapEvent(row: RoomEventRow): RoomEvent {
     const stored = row.payload_json ? JSON.parse(row.payload_json) as MessagePayload : null;
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
-      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" || (row.event_type === "worker_held" || row.event_type === "worker_attention") ||
-      row.event_type === "pane_handoff" ? stored
+      row.event_type.startsWith("room_") || row.event_type === "keeper_changed" ||
+      row.event_type === "worker_held" || row.event_type === "worker_attention" ||
+      row.event_type === "worker_interrupted" || row.event_type === "pane_handoff" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {
