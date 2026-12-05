@@ -214,6 +214,9 @@ interface MockNode {
   title: string;
   type: string;
   value: string;
+  selectionStart?: number;
+  selectionEnd?: number;
+  setSelectionRange?: (start: number, end: number) => void;
   hidden: boolean;
   disabled: boolean;
   inert: boolean;
@@ -259,7 +262,9 @@ function makeDom() {
       getAttribute: k => (k === "class" ? node.className || null : node.attributes.get(k) ?? null),
       removeAttribute: k => { node.attributes.delete(k); },
       addEventListener: (name, fn) => { (node.listeners[name] ??= []).push(fn); },
-      focus: () => { active = node; }
+      focus: () => { active = node; },
+      // Only text fields have a caret.
+      ...(tag === "textarea" ? { setSelectionRange: (start: number, end: number) => { node.selectionStart = start; node.selectionEnd = end; } } : {})
     };
     return node;
   };
@@ -887,6 +892,25 @@ test("a client that can act but is offered nothing still says why the controls a
   const buttons = findAll(host.roots(), node => node.attributes.has("data-action"));
   expect(buttons.length).toBeGreaterThan(0);
   expect(buttons.every(button => button.disabled)).toBe(true);
+});
+
+test("a redraw while the operator types in an inline field keeps the focus and the caret where they were", async () => {
+  const t = await themeWithActions();
+  await t.click(t.needButton("blocker.answer"));
+  const field = t.byKey("field:blocker:b-1")!;
+  field.value = "Run the first sample";
+  t.fire(field, "input");
+  field.selectionStart = 4;
+  field.selectionEnd = 9;
+  field.focus();
+
+  // A stream frame rebuilds the sheet, and with it the field.
+  await t.pushFrame("room", t.roomFrame());
+  const rebuilt = t.byKey("field:blocker:b-1")!;
+  expect(rebuilt).not.toBe(field);
+  expect(t.dom.document.activeElement).toBe(rebuilt);
+  expect(rebuilt.value).toBe("Run the first sample");
+  expect([rebuilt.selectionStart, rebuilt.selectionEnd]).toEqual([4, 9]);
 });
 
 test("an assignment is offered again only for the keeper that was asked for", async () => {

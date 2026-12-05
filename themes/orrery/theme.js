@@ -800,6 +800,23 @@
     return active && typeof active.getAttribute === "function" ? active.getAttribute("data-key") : null;
   }
 
+  /** Where the operator is typing in the focused field, so a redraw that rebuilds the field does not move it. */
+  function activeCaret() {
+    var active = doc.activeElement;
+    if (!active || typeof active.selectionStart !== "number" || typeof active.selectionEnd !== "number") return null;
+    return { start: active.selectionStart, end: active.selectionEnd, direction: active.selectionDirection || "none", scroll: active.scrollTop || 0 };
+  }
+
+  /** Puts the caret back in the rebuilt field, if it still holds the same words. */
+  function restoreCaret(key, caret) {
+    var node = key ? keyed.get(key) : null;
+    if (!caret || !node || typeof node.setSelectionRange !== "function") return;
+    var length = String(node.value || "").length;
+    if (caret.end > length) return;
+    try { node.setSelectionRange(caret.start, caret.end, caret.direction); } catch (error) { return; }
+    node.scrollTop = caret.scroll;
+  }
+
   function focusKey(key) {
     var node = key ? keyed.get(key) : null;
     if (node && typeof node.focus === "function") node.focus();
@@ -839,6 +856,7 @@
       return;
     }
     var previous = activeKey();
+    var caret = activeCaret();
     keyed = new Map();
     if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; }
     if (ui.memberId) {
@@ -860,7 +878,11 @@
     renderFocus(ui.area);
     syncKeeperThread();
     renderSheet();
-    if (previous && previous !== activeKey()) focusKey(previous);
+    // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
+    if (previous && keyed.get(previous) !== doc.activeElement) {
+      focusKey(previous);
+      restoreCaret(previous, caret);
+    }
   }
 
   // Needs dock
