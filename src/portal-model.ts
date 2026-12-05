@@ -4,7 +4,7 @@ import { resolveDatabasePath } from "./db.js";
 import { deriveHumanCliIdentity } from "./identity.js";
 import { TalkingStickService } from "./service.js";
 import { openSqlite } from "./sqlite.js";
-import { holdAction } from "./server/hold-remedy.js";
+import { holdAction, type StaleReason } from "./server/hold-remedy.js";
 import { readServerSnapshot, snapshotProblem, type ServerSnapshot } from "./server/snapshot.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
@@ -15,10 +15,20 @@ export const PORTAL_API = 1 as const;
 
 export type PortalAgentState = "working" | "idle" | "stick" | "held" | "lost";
 
+/** Why a worker cannot run, and whether its usual remedy may no longer be enough. */
+export interface PortalHold {
+  reason: string | null;
+  folder_missing: boolean;
+  stale: StaleReason | null;
+  boots_held: number;
+}
+
 interface PortalAgent {
   id: string;
   harness: string;
   state: PortalAgentState;
+  /** Null unless its worker is held or its folder is gone. */
+  hold: PortalHold | null;
   worker_id: string | null;
   doing: string | null;
   since: string | null;
@@ -33,6 +43,8 @@ interface PortalNeed {
   summary: string;
   actions: string[];
   informational: boolean;
+  /** Held-worker entries only. */
+  hold?: PortalHold;
 }
 
 /** Explicitly read-only: no schema migration, profile setup, presence or wake dispatch. */
@@ -77,14 +89,29 @@ function live(member: RoomMember): boolean {
 
 type RoutedWorker = ReturnType<typeof routeHeadlessWorkers>["workers"][number];
 
+/** A worker's hold as the server reports it; the portal adds no rule of its own. */
+function holdView(worker: Pick<RoutedWorker, "held" | "folder_missing" | "stale_reason" | "hold_boot_count"> | undefined): PortalHold | null {
+  if (!worker || (!worker.held && !worker.folder_missing)) return null;
+  return {
+    reason: worker.held, folder_missing: worker.folder_missing === true,
+    stale: worker.stale_reason ?? null, boots_held: worker.hold_boot_count ?? 0
+  };
+}
+
+/** Held, or meant to run with its folder gone: either way it cannot run until the operator acts. */
+function cannotRun(worker: RoutedWorker | undefined): boolean {
+  return Boolean(worker && (worker.held || (worker.folder_missing && (worker.desired ?? "running") === "running")));
+}
+
 function agentView(member: RoomMember, owner: string | null, worker: RoutedWorker | undefined): PortalAgent {
   const work = worker?.state === "working" || worker?.state === "denying a prompt";
-  const state: PortalAgentState = !live(member) ? "lost" : worker?.held ? "held" :
+  const state: PortalAgentState = !live(member) ? "lost" : cannotRun(worker) ? "held" :
     owner === member.agent_id ? "stick" : work ? "working" : "idle";
   return {
     id: member.agent_id,
     harness: member.harness_name ?? member.agent_id.split(":", 1)[0],
     state,
+    hold: holdView(worker),
     worker_id: worker?.worker_id ?? null,
     doing: state === "held" || state === "working" ? worker?.state ?? null : null,
     since: state === "working" ? worker?.busy_since ?? null : null,
@@ -100,7 +127,7 @@ function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string,
   for (const member of read.lost_members ?? []) {
     if (member.agent_id.startsWith("human:") || agents.has(member.agent_id)) continue;
     agents.set(member.agent_id, {
-      id: member.agent_id, harness: member.harness_name, state: "lost", worker_id: null, doing: null, since: member.lost_at
+      id: member.agent_id, harness: member.harness_name, state: "lost", hold: null, worker_id: null, doing: null, since: member.lost_at
     });
   }
   return [...agents.values()].sort((left, right) => left.id.localeCompare(right.id));
@@ -135,6 +162,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
   const rooms = roster.map(read => {
     const room = read.room;
     const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
+    const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
@@ -146,6 +174,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
       counts: {
         agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
         held: agents.filter(agent => agent.state === "held").length,
+        // Over every worker routed to the room, joined or not, as the CLI's room totals count them.
+        stale: roomWorkers.filter(worker => worker.stale_reason).length,
+        folder_missing: roomWorkers.filter(worker => worker.folder_missing).length,
         lost: agents.filter(agent => agent.state === "lost").length,
         open_goals: goals.filter(goal => goal.status === "open").length, open_blockers: blockers.length
       },
@@ -201,14 +232,20 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): Po
         summary: `${summary}. If stuck, run tt server restart ${worker.worker_id} (same session).`,
         actions: ["worker.restart"], informational: false });
     }
-    if (!worker.held) continue;
-    const action = holdAction(worker.held);
+    const hold = holdView(worker);
+    if (!hold || !cannotRun(worker)) continue;
+    const action = worker.held ? holdAction(worker.held) : null;
     holds.push({
       id: `held_worker:${worker.worker_id}`, kind: "held_worker", room_id: worker.room_id, subject_id: worker.worker_id,
-      summary: `${worker.worker_id} is held: ${worker.held}`,
-      actions: action ? [action] : [], informational: false
+      summary: `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
+        ...(hold.folder_missing ? ["missing its folder"] : [])].join(" and ")}`,
+      // The ordinary remedy first; removal is offered only for a stale worker.
+      actions: [...(action ? [action] : []), ...(hold.stale ? ["worker.remove"] : [])], informational: false, hold
     });
   }
+  // Most pressing first: folder missing, other stale, plain holds. The sort is stable within each.
+  const urgency = (need: PortalNeed) => need.hold?.folder_missing ? 0 : need.hold?.stale ? 1 : 2;
+  holds.sort((left, right) => urgency(left) - urgency(right));
   return [...blockers, ...holds, ...attention, ...reconfirm, ...lost];
 }
 
@@ -252,6 +289,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       return {
         id: worker.worker_id, harness: worker.harness, room_id: routedWorker?.room_id ?? null,
         agent_id: routedWorker?.agent_id ?? null, desired: worker.desired, hold_reason: worker.hold_reason,
+        hold: holdView(routedWorker),
         remedy: routedWorker?.remedy ?? worker.start_remedy ?? null,
         generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs
       };

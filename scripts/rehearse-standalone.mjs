@@ -60,6 +60,7 @@ try {
     check(fs.existsSync(path.join(path.dirname(tt), "skills", skill, "SKILL.md")), `the archive bundles ${skill}/SKILL.md`);
   }
   check(fs.existsSync(path.join(path.dirname(tt), "themes", "basic", "theme.json")), "the archive bundles themes/basic/theme.json");
+  check(fs.existsSync(path.join(path.dirname(tt), "themes", "portal.js")), "the archive bundles the shared themes/portal.js");
   const joined = run(["join"]);
   check(Boolean(joined.room_id), "join creates the repository room", joined);
   const serverStatus = run(["server", "status"]);
