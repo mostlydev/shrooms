@@ -159,6 +159,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
   const rooms = roster.map(read => {
     const room = read.room;
     const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
+    const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
@@ -170,8 +171,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
       counts: {
         agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
         held: agents.filter(agent => agent.state === "held").length,
-        stale: agents.filter(agent => agent.hold?.stale).length,
-        folder_missing: agents.filter(agent => agent.hold?.folder_missing).length,
+        // Over every worker routed to the room, joined or not, as the CLI's room totals count them.
+        stale: roomWorkers.filter(worker => worker.stale_reason).length,
+        folder_missing: roomWorkers.filter(worker => worker.folder_missing).length,
         lost: agents.filter(agent => agent.state === "lost").length,
         open_goals: goals.filter(goal => goal.status === "open").length, open_blockers: blockers.length
       },

@@ -253,7 +253,15 @@ test("reports why a worker cannot run, counts stale and folder-missing apart, an
   }
   store.addWorker({ worker_id: "roomless", harness: "claude", cwd: roomless,
     permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
-  for (const id of ["plain", "boots", "gone-held", "roomless"]) store.hold(id, "crash_loop", AT);
+  // Two workers in the room's folder that never joined it: one held across restarts, one whose folder is gone.
+  const sub = path.join(alpha, "sub");
+  fs.mkdirSync(sub);
+  for (const [id, cwd] of [["unjoined", alpha], ["unjoined-gone", sub]] as const) {
+    store.addWorker({ worker_id: id, harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  }
+  fs.rmSync(sub, { recursive: true });
+  for (const id of ["plain", "boots", "gone-held", "roomless", "unjoined"]) store.hold(id, "crash_loop", AT);
+  store.db.prepare("UPDATE workers SET hold_boot_count = 2 WHERE worker_id = 'unjoined'").run();
   store.db.prepare("UPDATE workers SET hold_boot_count = 2 WHERE worker_id = 'boots'").run();
   fs.rmSync(gone, { recursive: true });
 
@@ -268,19 +276,23 @@ test("reports why a worker cannot run, counts stale and folder-missing apart, an
     // No hold reason, but it cannot run.
     "claude:gone-free": ["held", { reason: null, folder_missing: true, stale: "folder_missing", boots_held: 0 }]
   });
-  expect(modelRoom.counts).toMatchObject({ agents: 5, working: 1, held: 4, stale: 3, folder_missing: 2 });
+  // Held counts the room's agents; stale and folder-missing also count the two workers that never joined.
+  expect(modelRoom.counts).toMatchObject({ agents: 5, working: 1, held: 4, stale: 5, folder_missing: 3 });
 
   expect(snapshot.needs.map(({ kind, room_id, subject_id, actions, hold }) => ({ kind, room_id, subject_id, actions, stale: hold?.stale ?? null }))).toEqual([
     { kind: "held_worker", room_id: room, subject_id: "gone-free", actions: ["worker.remove"], stale: "folder_missing" },
     { kind: "held_worker", room_id: room, subject_id: "gone-held", actions: ["worker.resume", "worker.remove"], stale: "folder_missing" },
+    { kind: "held_worker", room_id: room, subject_id: "unjoined-gone", actions: ["worker.remove"], stale: "folder_missing" },
     { kind: "held_worker", room_id: room, subject_id: "boots", actions: ["worker.resume", "worker.remove"], stale: "held_across_restarts" },
     // A stale worker with no open room has no room view to appear in, so it must appear here.
     { kind: "held_worker", room_id: null, subject_id: "roomless", actions: ["worker.resume", "worker.remove"], stale: "room_missing" },
+    { kind: "held_worker", room_id: room, subject_id: "unjoined", actions: ["worker.resume", "worker.remove"], stale: "held_across_restarts" },
     { kind: "held_worker", room_id: room, subject_id: "plain", actions: ["worker.resume"], stale: null }
   ]);
   expect(snapshot.needs.find(need => need.subject_id === "gone-held")?.summary).toBe("gone-held is held: crash_loop and missing its folder");
   expect(snapshot.needs.find(need => need.subject_id === "gone-free")?.summary).toBe("gone-free is missing its folder");
   expect(Object.fromEntries(snapshot.workers.map(worker => [worker.id, worker.hold?.stale ?? null]))).toEqual({
-    ok: null, plain: null, boots: "held_across_restarts", "gone-held": "folder_missing", "gone-free": "folder_missing", roomless: "room_missing"
+    ok: null, plain: null, boots: "held_across_restarts", "gone-held": "folder_missing", "gone-free": "folder_missing", roomless: "room_missing",
+    unjoined: "held_across_restarts", "unjoined-gone": "folder_missing"
   });
 });
