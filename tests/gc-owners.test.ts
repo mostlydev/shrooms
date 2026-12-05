@@ -70,7 +70,7 @@ function countMatching(db: SqliteDatabase, table: string, column: string, value:
 }
 
 describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
-  test("keeper inbox owner: unregistering removes every inbox-owned row across sqlite_master without touching other keepers", () => {
+  test("keeper inbox owner: unregistering removes every inbox-owned row across sqlite_master without touching other keepers", async () => {
     const dir = makeTempDir("tt-gc-keeper-");
     const wsA = path.join(dir, "room-a");
     const wsB = path.join(dir, "room-b");
@@ -125,6 +125,9 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
     service.addBlocker({ room_id: roomA, agent_id: "claude:a", body: "Question for alpha?" });
     service.addBlocker({ room_id: roomB, agent_id: "claude:b", body: "Question for beta?" });
 
+    await service.messageKeeper({ alias: "alpha", agent_id: OPERATOR, body: "Private question to alpha?" });
+    await service.messageKeeper({ alias: "beta", agent_id: OPERATOR, body: "Private question to beta?" });
+
     // Also plant pre-existing orphaned keeper_deliveries rows for a long-gone inbox_id,
     // including a stuck `dispatching` row left behind by a crashed dispatcher.
     service.db.prepare(`INSERT INTO keeper_deliveries
@@ -136,7 +139,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
 
     const inboxTables = tablesWithColumn(service.db, "inbox_id");
     expect(inboxTables).toEqual(expect.arrayContaining([
-      "keeper_inboxes", "room_keepers", "set_keepers", "keeper_deliveries"
+      "keeper_inboxes", "room_keepers", "set_keepers", "keeper_deliveries", "keeper_conversation_messages"
     ]));
 
     expect(service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR })).toBe(true);
