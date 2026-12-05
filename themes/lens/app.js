@@ -374,6 +374,8 @@
       if (option.value === target) item.selected = true;
       select.appendChild(item);
     }
+    const focusId = composeKey(room, target);
+    select.setAttribute("data-focus-id", focusId);
     select.value = target;
     select.addEventListener("change", () => {
       state.composeTarget = select.value;
@@ -382,6 +384,7 @@
     section.appendChild(select);
 
     const draft = field("textarea", "composer", "Message");
+    draft.setAttribute("data-focus-id", focusId);
     draft.value = state.drafts[key] || "";
     section.appendChild(draft);
 
@@ -589,24 +592,19 @@
 
   function composerPlace() {
     const active = document.activeElement;
-    if (!active || typeof active.getAttribute !== "function" || state.standing) return null;
+    if (!active || typeof active.getAttribute !== "function") return null;
     const label = active.getAttribute("aria-label");
     if (label !== "Message" && label !== "Message target") return null;
-    const room = state.rooms.get(state.roomId);
-    if (!room) return null;
-    return {
-      label,
-      key: composeKey(room, selectedTarget(room)),
-      start: active.selectionStart,
-      end: active.selectionEnd
-    };
+    const id = active.getAttribute("data-focus-id");
+    if (!id) return null;
+    return { label, id, start: active.selectionStart, end: active.selectionEnd };
   }
 
-  function restoreComposer(place, room) {
-    if (!place || !room) return;
-    if (composeKey(room, selectedTarget(room)) !== place.key) return;
+  function restoreComposer(place) {
+    if (!place) return;
     const node = labeled(pageEl, place.label);
     if (!node || typeof node.focus !== "function") return;
+    if (typeof node.getAttribute !== "function" || node.getAttribute("data-focus-id") !== place.id) return;
     node.focus();
     if (place.label === "Message" && typeof place.start === "number") {
       const end = typeof place.end === "number" ? place.end : place.start;
@@ -633,7 +631,7 @@
     }
     followThread(room);
     pageEl.appendChild(renderRoom(room));
-    restoreComposer(place, room);
+    restoreComposer(place);
     const outside = state.needs.filter(need => need.room_id !== room.id);
     if (outside.length > 0) {
       const aside = document.createElement("section");

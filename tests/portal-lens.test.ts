@@ -430,6 +430,39 @@ test("lens renders one label per room and keeps actions disabled until the share
   (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(calls).toHaveLength(3);
+  const keeperDraft = draftBox();
+  keeperDraft.value = "inbox words";
+  (keeperDraft.listeners as { input: () => void }).input();
+  (keeperDraft.focus as () => void)();
+  const inboxId = (keeperDraft.getAttribute as (name: string) => string)("data-focus-id");
+  gated.inbox = "inbox-next";
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "needs", rev: 7, payload: snapshot.needs
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const replaced = draftBox();
+  expect((replaced.getAttribute as (name: string) => string)("data-focus-id")).not.toBe(inboxId);
+  expect((context.document as { activeElement: unknown }).activeElement).not.toBe(replaced);
+  gated.inbox = "inbox-a";
+  const lensState = (context.lensConnection as {
+    state: { keepers: Map<string, { alias: string; inbox?: string }>; drafts: Record<string, string> };
+  }).state;
+  lensState.keepers.set("keeper-b", { alias: "keeper-b", inbox: "inbox-b" });
+  choose("keeper:keeper-b");
+  const privateDraft = draftBox();
+  privateDraft.value = "private words";
+  (privateDraft.listeners as { input: () => void }).input();
+  (privateDraft.focus as () => void)();
+  const privateId = (privateDraft.getAttribute as (name: string) => string)("data-focus-id");
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "removed", rev: 8, payload: { kind: "keeper", id: "keeper-b" }
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const roomDraft = draftBox();
+  expect((roomDraft.getAttribute as (name: string) => string)("data-focus-id")).not.toBe(privateId);
+  expect((context.document as { activeElement: unknown }).activeElement).not.toBe(roomDraft);
+  expect(roomDraft.value).not.toBe("private words");
+  expect(lensState.drafts[privateId]).toBe("private words");
   choose("room");
   const again = draftBox();
   again.value = "second room note";
