@@ -26,6 +26,13 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     case "session/prompt": {
       pending = message.id;
       send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk" } } });
+      if (message.params.prompt[0].text === "activity") {
+        const update = (value, room = sessionId) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: room, update: value } });
+        update({ sessionUpdate: "agent_thought_chunk", content: "private-foreign" }, "foreign");
+        update({ sessionUpdate: "tool_call", toolCallId: "tool-1", status: "pending", title: "private-tool" });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "in_progress", content: ["private-output"] });
+        update({ sessionUpdate: "tool_call_update", toolCallId: "tool-1", status: "completed", rawOutput: "private-result" });
+      }
       switch (message.params.prompt[0].text) {
         case "wait":
           break;

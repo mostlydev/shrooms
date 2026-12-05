@@ -298,3 +298,19 @@ test.skipIf(process.platform === "win32")("review: Codex approval summaries esca
   expect(event.detail).toContain("\\u202e");
   expect(event.summary).not.toMatch(/[\u202e\u0085\u200b]/);
 });
+
+test("observes this turn without forwarding frame content", async () => {
+  const f = fixture();
+  const handle = await f.start();
+  const { events } = f;
+  await handle.submit({ input_id: "i-observe", text: "activity", mode: "start_turn" });
+  await until(() => events.some(event => event.type === "turn_completed"));
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["text", "turn-1", undefined],
+    ["tool_started", "turn-1", "tool-1"],
+    ["tool_output", "turn-1", "tool-1"],
+    ["tool_ended", "turn-1", "tool-1"]
+  ]);
+  expect(JSON.stringify(activity)).not.toContain("private-");
+});

@@ -57,6 +57,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (message.type !== "user") return;
   busy = true;
   out({ type: "system", subtype: "init", session_id: session, apiKeySource: mode === "init-api-key" ? "ANTHROPIC_API_KEY" : "none" });
+  if (mode === "activity") {
+    const stream = (event, session_id = session) => out({ type: "stream_event", session_id, event });
+    stream({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "private-thought" } }, "foreign");
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "private-text" } });
+    out({ type: "assistant", session_id: session, message: { content: [{ type: "tool_use", id: "tool-1", name: "private-tool" }] } });
+    out({ type: "tool_progress", session_id: session, tool_use_id: "tool-1", tool_name: "private-tool" });
+    out({ type: "user", session_id: session, message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "private-result" }] } });
+    return result("success");
+  }
   if (mode === "approval" || mode === "cancel" || mode === "long-approval" || mode === "huge-approval") {
     pendingTool = "perm-1";
     // A long command hides its end past any summary; a huge one is too large to review.

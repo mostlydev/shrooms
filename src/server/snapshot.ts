@@ -1,5 +1,5 @@
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
-import { parseExitRpc, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
+import { parseExitRpc, type TurnPhase, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
 import { readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
 import { holdKind } from "./hold-remedy.js";
@@ -26,6 +26,8 @@ interface WorkerStatusRow {
   started_at: string | null;
   ended_at: string | null;
   last_model_activity_at: string | null;
+  turn_started_at: string | null;
+  turn_phase: TurnPhase | null;
   exit_json: string | null;
   queued_inputs: number;
   uncertain_inputs: number;
@@ -40,13 +42,23 @@ export function hasUnrestrictedPermissions(permissions?: WorkerPermissions): boo
   return permissions.mode === "bypassPermissions";
 }
 
+export interface WorkerTurnStatus {
+  phase: TurnPhase;
+  started_at: string;
+  last_event_at: string;
+}
+
 export function readServerWorkers(db: SqliteDatabase) {
+  // Read-only callers can still open a server database that has not been migrated.
+  const columns = new Set(db.prepare<[], { name: string }>("PRAGMA table_info(generations)").all().map(row => row.name));
+  const turnColumns = columns.has("turn_phase") && columns.has("turn_started_at")
+    ? "g.turn_started_at, g.turn_phase" : "NULL AS turn_started_at, NULL AS turn_phase";
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
     SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
-           g.started_at, g.ended_at, g.last_model_activity_at,
+           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns},
            g.exit_json,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
@@ -104,6 +116,11 @@ export function readServerWorkers(db: SqliteDatabase) {
     // A handoff in flight for this worker's latest generation holds its seat.
     const handoff = parsePaneHandoff(row.pane_handoff_json);
     const paneHandoff = holdsSeat(handoff) && handoff!.generation === row.generation ? handoff! : null;
+    const turn: WorkerTurnStatus | null = row.desired === "running" && !effectiveHold && !row.restart_next &&
+      row.ended_at === null && (row.generation_state === "busy" || row.generation_state === "awaiting_approval") &&
+      row.turn_phase && row.turn_started_at && row.last_model_activity_at
+      ? { phase: row.turn_phase, started_at: row.turn_started_at, last_event_at: row.last_model_activity_at }
+      : null;
     return {
       worker_id: row.worker_id,
       harness: spec.harness,
@@ -127,7 +144,8 @@ export function readServerWorkers(db: SqliteDatabase) {
         session_id: row.session_id,
         started_at: row.started_at!,
         ended_at: row.ended_at,
-        last_model_activity_at: row.last_model_activity_at
+        last_model_activity_at: row.last_model_activity_at,
+        ...(turn ? { turn } : {})
       },
       ...(effectiveHold && exitRpc ? { start_rpc: exitRpc } : {}),
       ...holdDetails,

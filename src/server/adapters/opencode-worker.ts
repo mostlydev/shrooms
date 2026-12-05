@@ -349,6 +349,23 @@ export class OpencodeWorkerHandle implements WorkerHandle {
           this.emit({ type: "approval_resolved", native_request_id: data.requestID });
         }
         return;
+      case "session.text.started":
+      case "session.text.delta":
+      case "session.text.ended":
+      case "session.reasoning.started":
+      case "session.reasoning.delta":
+      case "session.reasoning.ended":
+      case "session.tool.called":
+      case "session.tool.progress":
+      case "session.tool.success":
+      case "session.tool.failed": {
+        if (!turn?.running || !turn.inboxId || data.sessionID !== this.session) return;
+        const kind = event.type.startsWith("session.text.") ? "text" : event.type.startsWith("session.reasoning.") ? "thought" :
+          event.type === "session.tool.called" ? "tool_started" : event.type === "session.tool.progress" ? "tool_output" : "tool_ended";
+        if (kind.startsWith("tool_") && typeof data.id !== "string") return;
+        this.emit({ type: "activity", native_turn_id: turn.inboxId, kind, activity_id: typeof data.id === "string" ? data.id : undefined });
+        return;
+      }
       case "session.deleted":
         this.fail({ type: "protocol_error" });
         return;

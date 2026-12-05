@@ -8,6 +8,10 @@ import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 
+const TOOL_ITEMS = new Set([
+  "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch", "imageView", "imageGeneration"
+]);
+
 type Json = Record<string, unknown>;
 function object(value: unknown): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : {};
@@ -298,6 +302,21 @@ class CodexHandle implements WorkerHandle {
     return verdict;
   }
 
+  private observeActivity(method: string, params: Json): void {
+    if (!this.turn || params.turnId !== this.turn) return;
+    const item = object(params.item);
+    const kind = method === "item/agentMessage/delta" ? "text" :
+      ["item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded"].includes(method) ? "thought" :
+        method === "item/plan/delta" || method === "turn/plan/updated" ? "plan" :
+          ["item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress"].includes(method) ? "tool_output" :
+            typeof item.type === "string" && TOOL_ITEMS.has(item.type)
+              ? method === "item/started" ? "tool_started" : method === "item/completed" ? "tool_ended" : null : null;
+    if (!kind) return;
+    const id = typeof item.id === "string" ? item.id : params.itemId;
+    if (kind.startsWith("tool_") && typeof id !== "string") return;
+    this.emit({ type: "activity", native_turn_id: this.turn, kind, activity_id: typeof id === "string" ? id : undefined });
+  }
+
   private notification(message: Json): void {
     const method = message.method as string;
     const params = object(message.params);
@@ -331,6 +350,8 @@ class CodexHandle implements WorkerHandle {
       this.emit({ type: "state", state: "disconnected" });
     } else if (method === "error") {
       if (authenticationError(params.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+    } else {
+      this.observeActivity(method, params);
     }
   }
 
@@ -371,7 +392,10 @@ class CodexHandle implements WorkerHandle {
       () => this.emit({ type: "input", input_id: input.input_id, outcome: "written" }));
       const id = input.mode === "steer" ? result.turnId : object(result.turn).id;
       if (typeof id !== "string" || (target && id !== target)) return "uncertain";
-      if (!this.completed.has(id)) this.turn = id;
+      if (!this.completed.has(id) && this.turn !== id) {
+        this.turn = id;
+        this.emit({ type: "turn_started", native_turn_id: id, input_id: input.input_id });
+      }
       this.emit({ type: "input", input_id: input.input_id, outcome: "accepted", native_turn_id: id });
       // A steer can finish before its RPC response links this input to the
       // turn. Reassert the known completion after that link, so its journal

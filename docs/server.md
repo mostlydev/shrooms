@@ -168,6 +168,14 @@ A restricted worker's permission prompts are denied automatically and recorded. 
 [Permissions and environment](#permissions-and-environment) for worker settings, and
 [Codex](#codex) for explicit paths when using a version manager or launchd.
 
+During a headless turn, `tt server status` and `/who` show the current phase
+(`model`, `tool`, or `permission`), the time since the turn began, and the time
+since the last observed activity. A quiet tool can still be running. A quiet
+model phase does not prove the model has stalled. Status JSON includes
+`generation.turn` with `phase`, `started_at`, and `last_event_at` only for an
+observed active turn. Activity tracking stores only its times and phase, not
+model text, tool names, arguments, or output.
+
 ## Upgrade workers from 0.33
 
 For a worker with a Keychain environment reference or model API credentials, record its options.
