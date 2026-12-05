@@ -1,9 +1,14 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveDataDir } from "../config.js";
-import type { EnvReference, Harness, WorkerPermissions, WorkerSpec } from "../server/adapter.js";
+import { ProtocolError } from "../errors.js";
+import { readPortalProfile } from "../portal-model.js";
+import type { ProcessMetadata } from "../types.js";
+import type { EnvReference, Harness, InterruptOutcome, WorkerPermissions, WorkerSpec } from "../server/adapter.js";
+import { sendIntakePoke } from "../server/intake.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
 import { preflightWorkerExecutable } from "../server/executable.js";
 import { builtinAdapters } from "../server/adapters/index.js";
@@ -38,7 +43,7 @@ import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
 import { staleLabel, staleRemedy } from "../server/hold-remedy.js";
-import { deriveCliIdentity } from "./identity.js";
+import { deriveCliIdentity, resolveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../server/approval-detail.js";
@@ -57,6 +62,7 @@ export const SERVER_USAGE = [
   "  Headless workers bypass tool prompts by default. Use --restricted for standard harness permissions.",
   "tt server pause|resume|stop|remove <worker>",
   "tt server restart <worker> [--fresh]",
+  "tt server interrupt <worker> [--reason TEXT] [--or-restart]",
   "tt server approvals [show <approval-id>]",
   "tt server run | install [--print] | uninstall [--print] | migrate | logs [--lines N]"
 ].join("\n");
@@ -68,7 +74,7 @@ export const RESTRICTED_WORKER_NOTE =
   "Restricted: anything this harness would ask about is refused, not prompted. It can only do what its own settings already allow.";
 
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "remove",
+const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "interrupt", "remove",
   "run", "install", "uninstall", "migrate", "watch", "turn"]);
 const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   status: new Set(["json", "text", "agent"]),
@@ -83,13 +89,14 @@ const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   stop: new Set(["json", "text"]),
   remove: new Set(["json", "text"]),
   restart: new Set(["json", "text", "fresh"]),
+  interrupt: new Set(["json", "text", "reason", "or-restart"]),
   run: new Set(["json", "text"]),
   install: new Set(["json", "text", "print"]),
   uninstall: new Set(["json", "text", "print"]),
   migrate: new Set(["json", "text"])
 };
 /** Removed with the human gate: a headless worker's prompts are denied at once, and nothing is left to decide. */
-const REMOVED_ACTIONS = new Set(["approve", "deny", "interrupt", "reconcile"]);
+const REMOVED_ACTIONS = new Set(["approve", "deny", "reconcile"]);
 
 export interface ServerCommandOptions {
   homeDir?: string;
@@ -101,6 +108,161 @@ export interface ServerCommandOptions {
   sleep?: (ms: number) => void;
   startupWaitMs?: number;
   watchSignal?: AbortSignal;
+  interruptTimeoutMs?: number;
+  interruptPollMs?: number;
+}
+
+export interface WorkerInterruptResult {
+  worker: string;
+  request_id: string;
+  outcome: InterruptOutcome;
+  restarted: boolean;
+  generation: number | null;
+  room_event_seq: number | null;
+  timed_out?: boolean;
+}
+
+export function formatInterruptOutcome(result: WorkerInterruptResult): string {
+  switch (result.outcome) {
+    case "interrupted":
+      return `Interrupted ${result.worker}${result.generation ? ` (generation #${result.generation}, session preserved)` : ""}.`;
+    case "not_busy":
+      return `${result.worker} is not running a turn.`;
+    case "unsupported":
+      return result.restarted
+        ? `${result.worker} does not support live interrupt; restart requested (keeps session).`
+        : `${result.worker} does not support live interrupt. Run \`tt server restart ${result.worker}\` to restart it on the same session, or retry with \`--or-restart\`.`;
+    case "unconfirmed":
+      return result.restarted
+        ? `Interrupt for ${result.worker} was not confirmed; restart requested (keeps session).`
+        : `Interrupt for ${result.worker} was not confirmed. Run \`tt server restart ${result.worker}\` to restart it on the same session, or retry with \`--or-restart\`.`;
+  }
+}
+
+function authorizeWorkerControl(
+  dataDir: string,
+  cwd: string,
+  actor: string,
+  options: {
+    isOperator?: boolean;
+    processMetadata?: ProcessMetadata;
+    liveGeneration?: { harness: string; session_id: string | null; pid: number; process_started_at: string } | null;
+  } = {}
+): { room_id: string | null; keeper_alias: string | null } {
+  const isOperator = options.isOperator ?? actor.startsWith("human:");
+  return readPortalProfile(dataDir, (service) => {
+    if (!service) {
+      if (isOperator) return { room_id: null, keeper_alias: null };
+      throw new ProtocolError("operator_only", "Only the operator or this room's verified designated keeper can control its headless workers.");
+    }
+    return service.verifyWorkerOperator({
+      cwd,
+      agent_id: actor,
+      is_operator: isOperator,
+      process_metadata: options.processMetadata,
+      live_generation: options.liveGeneration
+    });
+  });
+}
+
+export async function requestWorkerInterrupt(input: {
+  dataDir: string;
+  workerId: string;
+  actor: string;
+  isOperator?: boolean;
+  processMetadata?: ProcessMetadata;
+  reason?: string | null;
+  orRestart?: boolean;
+  liveness?: ProcessLivenessReader;
+  timeoutMs?: number;
+  pollMs?: number;
+}): Promise<WorkerInterruptResult> {
+  const state = inspectServerState(input.dataDir);
+  if (state.kind === "none") fail(`No worker named ${input.workerId}.`);
+  if (state.kind === "legacy" || state.kind === "migrating") {
+    fail(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run \`tt server migrate\`.`);
+  }
+  if (state.kind === "rename_required") fail("Run `tt server install` to migrate the old worker state.");
+
+  const paths = serverPaths(state.root.dir);
+  const liveness = input.liveness ?? systemProcessLiveness();
+  const store = openStore(state.root.dir);
+  try {
+    const worker = store.worker(input.workerId);
+    if (!worker) fail(`No worker named ${input.workerId}.`);
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    const latest = store.latestGeneration(input.workerId);
+    const liveGeneration = latest && latest.ended_at === null && latest.pid !== null && latest.process_started_at
+      ? { harness: spec.harness, session_id: latest.session_id ?? null, pid: latest.pid, process_started_at: latest.process_started_at }
+      : null;
+    const isOperator = input.isOperator ?? input.actor.startsWith("human:");
+    const auth = authorizeWorkerControl(input.dataDir, spec.cwd, input.actor, {
+      isOperator,
+      processMetadata: input.processMetadata,
+      liveGeneration
+    });
+
+    if (readServerDaemonStatus(paths.lock, liveness) !== "running") {
+      fail("The server is not running; start it or check `tt server status`.");
+    }
+
+    const requestId = randomUUID();
+    const reason = input.reason?.trim() ? input.reason.trim() : null;
+    store.createControlRequest({
+      request_id: requestId,
+      worker_id: input.workerId,
+      kind: "interrupt",
+      actor: input.actor,
+      keeper_alias: auth.keeper_alias,
+      reason,
+      or_restart: Boolean(input.orRestart),
+      authorized_generation: latest && latest.ended_at === null ? latest.generation : null,
+      authorized_desired_version: worker.desired_version,
+      authorized_room_id: auth.room_id,
+      authorized_is_operator: isOperator,
+      authorized_process_json: !isOperator && input.processMetadata ? JSON.stringify(input.processMetadata) : null,
+      created_at: new Date().toISOString()
+    });
+
+    const socketPath = resolveLiveServerSocket(paths, liveness);
+    if (socketPath) {
+      await sendIntakePoke(socketPath);
+    }
+
+    const timeoutMs = input.timeoutMs ?? 15_000;
+    const pollMs = Math.max(10, input.pollMs ?? 50);
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const row = store.controlRequest(requestId);
+      if (row && (row.state === "completed" || row.state === "failed")) {
+        if (row.state === "failed" && row.error === "authorization_revoked") {
+          throw new ProtocolError("operator_only", "Interrupt authorization is no longer valid for this worker.");
+        }
+        return {
+          worker: input.workerId,
+          request_id: requestId,
+          outcome: row.outcome ?? "unconfirmed",
+          restarted: row.restarted === 1,
+          generation: row.generation,
+          room_event_seq: row.room_event_seq
+        };
+      }
+      if (Date.now() >= deadline) {
+        return {
+          worker: input.workerId,
+          request_id: requestId,
+          outcome: "unconfirmed",
+          restarted: false,
+          generation: null,
+          room_event_seq: null,
+          timed_out: true
+        };
+      }
+      await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
+  } finally {
+    store.close();
+  }
 }
 
 function fail(message: string): never {
@@ -541,7 +703,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   const previous = action === "install" ? readInstalledLaunchAgent(options.homeDir, true) : null;
   const renameInstall = action === "install" && (state.kind === "rename_required" || Boolean(previous));
   if (readOnly && action !== "install" && state.kind === "rename_required") fail("Run `tt server install` to migrate the old worker state.");
-  const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" ? state.root : prepareServerRoot(dataDir);
+  const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" || action === "interrupt" ? state.root : prepareServerRoot(dataDir);
   const paths = serverPaths(root.dir);
 
   if (turnRead) {
@@ -551,6 +713,26 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     return;
   }
 
+  if (action === "interrupt") {
+    if (hasOption(parsed, "agent")) fail("Change the server (interrupt) does not accept --agent.");
+    if (parsed.positionals.length !== 2) fail("Usage: tt server interrupt <worker> [--reason TEXT] [--or-restart]");
+    if (parsed.options.get("reason") === true) fail("--reason needs text.");
+    const resolved = resolveCliIdentity(parsed, { ...process.env, TT_HARNESS_EXPORT: "1" });
+    const result = await requestWorkerInterrupt({
+      dataDir,
+      workerId: workerArg(parsed),
+      actor: resolved.identity.agent_id,
+      isOperator: resolved.source === "human_cli_default",
+      processMetadata: resolved.identity.process_metadata,
+      reason: getStringOption(parsed, "reason"),
+      orRestart: hasOption(parsed, "or-restart"),
+      liveness: options.liveness,
+      timeoutMs: options.interruptTimeoutMs,
+      pollMs: options.interruptPollMs
+    });
+    printResult(parsed, result, () => formatInterruptOutcome(result));
+    return;
+  }
   if (action === "gc") {
     if (!hasOption(parsed, "dry-run") || parsed.positionals.length !== 1) fail("Use tt server gc --dry-run to preview automatic cleanup.");
     const result = previewMembershipGc(dataDir, paths);

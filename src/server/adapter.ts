@@ -147,6 +147,7 @@ export type InputMode = "start_turn" | "steer";
  * uncertain means it was written but never acknowledged, and is never retried.
  */
 export type InputOutcome = "written" | "accepted" | "queued" | "rejected" | "uncertain";
+export type InterruptOutcome = "interrupted" | "not_busy" | "unsupported" | "unconfirmed";
 
 export type TurnPhase = "model" | "tool" | "permission";
 export type TurnActivity = "text" | "thought" | "plan" | "tool_started" | "tool_output" | "tool_ended"
@@ -186,7 +187,14 @@ export interface WorkerHandle {
   /** Writes one journalled input; a timeout after writing resolves uncertain. */
   submit(input: { input_id: string; text: string; mode: InputMode }): Promise<InputOutcome>;
   /** With a native turn id, interrupts only that turn: any other, or none, is not_busy. */
-  interrupt(expectedTurnId?: string): Promise<"interrupted" | "not_busy" | "unsupported">;
+  interrupt(expectedTurnId?: string): Promise<InterruptOutcome>;
+  /**
+   * When an interrupt returned before its underlying session-wide cancel write
+   * settled on the child transport, returns a promise that settles when that
+   * write finishes (or null when no cancel write is pending). The daemon keeps
+   * same-worker prompts and controls fenced until it settles.
+   */
+  pendingControlWrite?(): Promise<void> | null;
   /**
    * Answers the request with this native id on this handle's generation only.
    * It rejects when the harness no longer has that request pending.

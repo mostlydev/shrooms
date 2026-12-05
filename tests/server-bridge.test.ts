@@ -344,7 +344,7 @@ describe("the intake socket", () => {
 
   test("accepts one request per connection and keeps UTF-8 split across chunks", async () => {
     const seen: string[] = [];
-    const socketPath = await serve((message) => { seen.push(message.text); return { outcome: "queued" }; });
+    const socketPath = await serve((message) => { if (message.type === "deliver") seen.push(message.text); return { outcome: "queued" }; });
     const line = Buffer.from(`${JSON.stringify(valid("界👩🏽‍💻 end"))}\n${JSON.stringify(valid("second"))}\n`);
     const split = line.indexOf(Buffer.from("界")) + 1;
     expect(JSON.parse(await request(socketPath, [line.subarray(0, split), line.subarray(split)]))).toEqual({ outcome: "queued" });

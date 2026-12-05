@@ -5,7 +5,7 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
 import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
-import type { InputMode, InputOutcome, TurnPhase, WorkerSpec } from "./adapter.js";
+import type { InputMode, InputOutcome, InterruptOutcome, TurnPhase, WorkerSpec } from "./adapter.js";
 
 // The server's durable desired and observed state, in its own database
 // beside the room database, so room migrations never depend on it.
@@ -113,6 +113,31 @@ export function inputAdvances(current: InputState, next: InputState): boolean {
   // A turn that started is certain, so a late uncertain or rejected result cannot undo it.
   if (next === "uncertain" || next === "rejected") return INPUT_RANK[current] < INPUT_RANK.accepted;
   return INPUT_RANK[next] > INPUT_RANK[current];
+}
+
+export interface ControlRequestRow {
+  request_id: string;
+  worker_id: string;
+  kind: "interrupt";
+  actor: string;
+  keeper_alias: string | null;
+  reason: string | null;
+  or_restart: number;
+  authorized_generation: number | null;
+  authorized_desired_version: number | null;
+  authorized_room_id: string | null;
+  authorized_is_operator: number;
+  authorized_process_json: string | null;
+  state: "pending" | "running" | "completed" | "failed";
+  outcome: InterruptOutcome | null;
+  restarted: number;
+  generation: number | null;
+  native_turn_id: string | null;
+  room_event_seq: number | null;
+  error: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
 }
 
 export interface ApprovalRow {
@@ -239,7 +264,33 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   up: `ALTER TABLE generations ADD COLUMN turn_started_at TEXT;
   ALTER TABLE generations ADD COLUMN turn_phase TEXT;`
 }, {
-  // Migration 8 belongs to interrupt/control requests.
+  id: 8,
+  up: `CREATE TABLE control_requests (
+    request_id TEXT PRIMARY KEY,
+    worker_id TEXT NOT NULL REFERENCES workers(worker_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    keeper_alias TEXT,
+    reason TEXT,
+    or_restart INTEGER NOT NULL DEFAULT 0,
+    authorized_generation INTEGER,
+    authorized_desired_version INTEGER,
+    authorized_room_id TEXT,
+    authorized_is_operator INTEGER NOT NULL DEFAULT 0,
+    authorized_process_json TEXT,
+    state TEXT NOT NULL,
+    outcome TEXT,
+    restarted INTEGER NOT NULL DEFAULT 0,
+    generation INTEGER,
+    native_turn_id TEXT,
+    room_event_seq INTEGER,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT
+  );
+  CREATE INDEX control_requests_pending ON control_requests (state, created_at);`
+}, {
   id: 9,
   up: `ALTER TABLE generations ADD COLUMN tool_started_at TEXT;
   ALTER TABLE generations ADD COLUMN tool_notice_ms INTEGER;
@@ -322,6 +373,7 @@ export class ServerStore {
       this.db.prepare("DELETE FROM crashes WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM inputs WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM approvals WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM control_requests WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM audit WHERE worker_id = ?").run(workerId);
       return removed;
     });
@@ -335,6 +387,8 @@ export class ServerStore {
         SELECT rowid FROM crashes WHERE worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
       deleted += this.db.prepare(`DELETE FROM approvals WHERE approval_id IN (
         SELECT approval_id FROM approvals WHERE worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
+      deleted += this.db.prepare(`DELETE FROM control_requests WHERE request_id IN (
+        SELECT request_id FROM control_requests WHERE worker_id NOT IN (SELECT worker_id FROM workers) LIMIT ?)`).run(limit).changes;
       deleted += this.db.prepare(`DELETE FROM inputs WHERE input_id IN (
         SELECT input_id FROM inputs WHERE worker_id NOT IN (SELECT worker_id FROM workers)
           AND input_id NOT IN (SELECT input_id FROM bootstrap_sessions) LIMIT ?)`).run(limit).changes;
@@ -643,6 +697,38 @@ export class ServerStore {
     });
   }
 
+  /**
+   * Requests a restart only if the worker is still running at the exact
+   * authorized desired_version and generation, so an older control request can
+   * never overwrite a newer operator stop, pause, or restart.
+   */
+  requestRestartIfExpected(
+    workerId: string,
+    expectedDesiredVersion: number,
+    expectedGeneration: number,
+    fresh: boolean,
+    actor: string,
+    at: string
+  ): boolean {
+    return this.transaction(() => {
+      const worker = this.worker(workerId);
+      const latest = this.latestGeneration(workerId);
+      if (!worker || worker.desired !== "running" || worker.desired_version !== expectedDesiredVersion ||
+          worker.hold_reason || worker.restart_next ||
+          !latest || latest.ended_at !== null || latest.generation !== expectedGeneration) {
+        return false;
+      }
+      if (!fresh) this.requireFreshAfterDeparture(workerId);
+      const changed = this.db.prepare(`UPDATE workers SET desired = 'running', desired_version = desired_version + 1,
+        hold_reason = NULL, next_start_at = NULL, restart_next = 1, fresh_next = ?
+        WHERE worker_id = ? AND desired = 'running' AND desired_version = ? AND hold_reason IS NULL AND restart_next = 0`)
+        .run(fresh ? 1 : 0, workerId, expectedDesiredVersion);
+      if (changed.changes !== 1) return false;
+      this.audit(at, actor, fresh ? "restart_fresh" : "restart", workerId);
+      return true;
+    });
+  }
+
   clearRestart(workerId: string): void {
     this.db.prepare("UPDATE workers SET restart_next = 0 WHERE worker_id = ?").run(workerId);
   }
@@ -727,6 +813,98 @@ export class ServerStore {
       if (!result.more) break;
     }
     return total;
+  }
+
+  createControlRequest(input: {
+    request_id: string;
+    worker_id: string;
+    kind: "interrupt";
+    actor: string;
+    keeper_alias?: string | null;
+    reason?: string | null;
+    or_restart?: boolean;
+    authorized_generation?: number | null;
+    authorized_desired_version?: number | null;
+    authorized_room_id?: string | null;
+    authorized_is_operator?: boolean;
+    authorized_process_json?: string | null;
+    created_at: string;
+  }): ControlRequestRow {
+    return this.transaction(() => {
+      if (!this.worker(input.worker_id)) throw new Error(`No worker named ${input.worker_id}.`);
+      this.db.prepare(`INSERT INTO control_requests
+        (request_id, worker_id, kind, actor, keeper_alias, reason, or_restart,
+         authorized_generation, authorized_desired_version, authorized_room_id,
+         authorized_is_operator, authorized_process_json, state, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+        .run(
+          input.request_id,
+          input.worker_id,
+          input.kind,
+          input.actor,
+          input.keeper_alias ?? null,
+          input.reason ?? null,
+          input.or_restart ? 1 : 0,
+          input.authorized_generation ?? null,
+          input.authorized_desired_version ?? null,
+          input.authorized_room_id ?? null,
+          input.authorized_is_operator ? 1 : 0,
+          input.authorized_process_json ?? null,
+          input.created_at
+        );
+      return this.controlRequest(input.request_id)!;
+    });
+  }
+
+  controlRequest(requestId: string): ControlRequestRow | null {
+    return this.db.prepare<[string], ControlRequestRow>(
+      "SELECT * FROM control_requests WHERE request_id = ?"
+    ).get(requestId) ?? null;
+  }
+
+  pendingControlRequests(): ControlRequestRow[] {
+    return this.db.prepare<[], ControlRequestRow>(
+      "SELECT * FROM control_requests WHERE state = 'pending' ORDER BY created_at, rowid"
+    ).all();
+  }
+
+  claimControlRequest(requestId: string, at: string): boolean {
+    return this.db.prepare(
+      "UPDATE control_requests SET state = 'running', started_at = ? WHERE request_id = ? AND state = 'pending'"
+    ).run(at, requestId).changes === 1;
+  }
+
+  completeControlRequest(requestId: string, result: {
+    state: "completed" | "failed";
+    outcome: InterruptOutcome | null;
+    restarted?: boolean;
+    generation?: number | null;
+    native_turn_id?: string | null;
+    room_event_seq?: number | null;
+    error?: string | null;
+    finished_at: string;
+  }): void {
+    this.db.prepare(`UPDATE control_requests
+      SET state = ?, outcome = ?, restarted = ?, generation = ?, native_turn_id = ?, room_event_seq = ?, error = ?, finished_at = ?
+      WHERE request_id = ? AND state IN ('pending', 'running')`)
+      .run(
+        result.state,
+        result.outcome,
+        result.restarted ? 1 : 0,
+        result.generation ?? null,
+        result.native_turn_id ?? null,
+        result.room_event_seq ?? null,
+        result.error ?? null,
+        result.finished_at,
+        requestId
+      );
+  }
+
+  failRunningControlRequests(at: string, error = "daemon_restarted"): void {
+    this.db.prepare(`UPDATE control_requests
+      SET state = 'failed', outcome = 'unconfirmed', error = ?, finished_at = ?
+      WHERE state = 'running'`)
+      .run(error, at);
   }
 
   auditRows(workerId?: string): Array<{ at: string; actor: string; action: string; worker_id: string | null; detail: string | null }> {

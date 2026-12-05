@@ -419,3 +419,11 @@ test("selects turn detail without forwarding foreign frames", async () => {
   expect(activity.every(event => Object.keys(event).every(key =>
     ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });
+
+test("reports unconfirmed when Grok ACP session/cancel does not settle session/prompt in time", async () => {
+  const f = fixture("ignore-cancel", { requestTimeoutMs: 120 });
+  const handle = await f.start();
+  expect(await handle.submit({ input_id: "hung", text: "wait", mode: "start_turn" })).toBe("written");
+  expect(await handle.interrupt("hung")).toBe("unconfirmed");
+  expect(f.events.some(event => event.type === "turn_completed")).toBe(false);
+});

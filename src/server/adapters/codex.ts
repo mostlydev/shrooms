@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
 
@@ -420,13 +420,14 @@ class CodexHandle implements WorkerHandle {
     }
     finally { this.inputStarting = null; }
   }
-  async interrupt(expectedTurnId?: string): Promise<"interrupted" | "not_busy" | "unsupported"> {
+  async interrupt(expectedTurnId?: string): Promise<InterruptOutcome> {
     const turn = this.turn;
     if (!turn || !this.thread || (expectedTurnId !== undefined && turn !== expectedTurnId)) return "not_busy";
     try {
       await this.rpc.request("turn/interrupt", { threadId: this.thread, turnId: turn }, this.options.requestTimeoutMs ?? 10_000);
       if (this.completed.get(turn) === "interrupted") return "interrupted";
-      if (this.completed.has(turn)) return "not_busy";
+      if (this.completed.get(turn) === "success") return "not_busy";
+      if (this.completed.has(turn)) return "unconfirmed";
       const outcome = await new Promise<string>((resolve) => {
         const done = (value: string) => {
           clearTimeout(timer);
@@ -437,8 +438,10 @@ class CodexHandle implements WorkerHandle {
         const timer = setTimeout(() => done("unconfirmed"), this.options.requestTimeoutMs ?? 10_000);
         this.turnEnds.set(turn, [...(this.turnEnds.get(turn) ?? []), done]);
       });
-      return outcome === "interrupted" ? "interrupted" : "unsupported";
-    } catch { return "unsupported"; }
+      return outcome === "interrupted" ? "interrupted" : outcome === "success" ? "not_busy" : "unconfirmed";
+    } catch (error) {
+      return error instanceof RpcError && error.code === -32601 ? "unsupported" : "unconfirmed";
+    }
   }
   async answerApproval(key: string, decision: "allow" | "deny"): Promise<void> {
     const pending = this.pendingApprovals.get(key);

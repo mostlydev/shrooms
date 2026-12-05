@@ -15,6 +15,7 @@ export interface AntigravityAdapterOptions {
   command?: string;
   argsPrefix?: string[];
   startTimeoutMs?: number;
+  requestTimeoutMs?: number;
 }
 
 export function resolveAntigravityExecutable(env: NodeJS.ProcessEnv): string {
@@ -83,7 +84,8 @@ export class AntigravityAdapter implements HarnessAdapter {
     });
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const handle = new AcpWorkerHandle(generation, {
-      name: "Antigravity", resumeEchoesSession: true, journalPermissions: true
+      name: "Antigravity", resumeEchoesSession: true, journalPermissions: true,
+      requestTimeoutMs: this.options.requestTimeoutMs
     });
     try {
       const child = await spawnManagedProcess({

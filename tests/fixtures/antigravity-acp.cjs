@@ -70,6 +70,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       break;
     }
     case "session/cancel":
+      if (process.env.FAKE_AGY_IGNORE_CANCEL === "1") break;
       send({ id: pending, result: { stopReason: "cancelled" } });
       pending = undefined;
       break;

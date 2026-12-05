@@ -192,6 +192,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
       store.recordCrash(id, at);
       store.recordApproval({ approval_id: `app-${id}`, worker_id: id, generation: 1, native_request_id: "req-1",
         tool: "Bash", summary: "echo hi", detail: "echo hi", requested_at: at });
+      store.createControlRequest({ request_id: `ctrl-${id}`, worker_id: id, kind: "interrupt", actor: OPERATOR, created_at: at });
       store.endGeneration(id, 1, at, { code: 0, signal: null });
     }
     // Pre-existing orphaned rows for a previously deleted worker.
@@ -204,7 +205,7 @@ describe("GC owner completeness and orphan cleanup (G7 slice b)", () => {
 
     const workerTables = tablesWithColumn(store.db, "worker_id");
     expect(workerTables).toEqual(expect.arrayContaining([
-      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "audit"
+      "workers", "generations", "bootstrap_sessions", "crashes", "inputs", "approvals", "control_requests", "audit"
     ]));
 
     expect(store.removeWorker("w1")).toBe(true);

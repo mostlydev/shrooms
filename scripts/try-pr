@@ -101,7 +101,7 @@ export TALKING_STICK_DISABLE_SKILL_SYNC=1
 export TT_DISABLE_KEEPER_PROMPTS=1
 export TT_SERVER_STATE_DIR="$work/server"
 export PATH="$work/bin:$PATH"
-export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work"
+export TRY_ROOM="$work/room" TRY_CLONE="$clone" TRY_WORK="$work" TRY_PR_PID="$$"
 
 echo "Pull request #$pr at $head_sha"
 echo "Mock room:  $work/room"

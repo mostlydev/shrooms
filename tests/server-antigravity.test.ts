@@ -19,7 +19,7 @@ const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 const posix = test.skipIf(process.platform === "win32");
 
-function fixture() {
+function fixture(options: { requestTimeoutMs?: number } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-agy-acp-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const trace = path.join(root, "trace.jsonl");
@@ -29,7 +29,8 @@ function fixture() {
     env: [{ name: "HOME", from: "literal", value: root }, { name: "FIXTURE_TRACE", from: "literal", value: trace }]
   };
   const adapter = new AntigravityAdapter({ command: process.execPath,
-    argsPrefix: [fileURLToPath(new URL("./fixtures/antigravity-acp.cjs", import.meta.url))], startTimeoutMs: 2_000 });
+    argsPrefix: [fileURLToPath(new URL("./fixtures/antigravity-acp.cjs", import.meta.url))],
+    startTimeoutMs: 2_000, requestTimeoutMs: options.requestTimeoutMs });
   const events: WorkerEvent[] = [];
   const start = async () => {
     const handle = await adapter.start(spec, 1, () => {});
@@ -233,4 +234,13 @@ posix("a never-closing ACP tool and old undelivered input notify the keeper once
   store.updateInput("waiting-two", worker_id, generation, "written", at());
   expect(view().workers[0]).toMatchObject({ queued_inputs: 0, oldest_queued_at: null, uncertain_inputs: 1 });
   expect(portal().needs.some(need => need.kind === "queued_input")).toBe(false);
+});
+
+posix("reports unconfirmed when ACP session/cancel does not settle session/prompt in time", async () => {
+  const f = fixture({ requestTimeoutMs: 120 });
+  f.spec.env.push({ name: "FAKE_AGY_IGNORE_CANCEL", from: "literal", value: "1" });
+  const handle = await f.start();
+  expect(await handle.submit({ input_id: "hung", text: "wait", mode: "start_turn" })).toBe("written");
+  expect(await handle.interrupt("hung")).toBe("unconfirmed");
+  expect(f.events.some(event => event.type === "turn_completed")).toBe(false);
 });
