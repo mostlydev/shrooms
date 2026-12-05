@@ -1,0 +1,23 @@
+{
+  "name": "lens",
+  "title": "Lens",
+  "api": 1,
+  "entry": "index.html",
+  "uses": {
+    "data": ["needs", "rooms", "keepers"],
+    "actions": []
+  },
+  "optional": {
+    "data": [],
+    "actions": [
+      "blocker.answer",
+      "blocker.confirm",
+      "goal.confirm",
+      "keeper.assign",
+      "worker.resume",
+      "worker.restart",
+      "worker.pause",
+      "worker.stop"
+    ]
+  }
+}

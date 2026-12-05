@@ -1,0 +1,84 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f4f1ea;
+  --ink: #1c1915;
+  --muted: #5c564c;
+  --line: #d9d1c3;
+  --mark: #6b3a2a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161411;
+    --ink: #f3ecdf;
+    --muted: #b3aa9c;
+    --line: #3a342c;
+    --mark: #e0b089;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 1.05rem/1.5 "Iowan Old Style", Palatino, "Palatino Linotype", Georgia, serif;
+}
+
+.bar, main {
+  width: min(40rem, calc(100% - 2rem));
+  margin: 0 auto;
+}
+
+.bar { padding: 1.25rem 0 0.5rem; }
+
+.standing { margin: 0; font-size: 1.35rem; }
+
+.status, .muted { color: var(--muted); }
+
+.bar-actions, .row, .agents, .needs, .rooms, .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.75rem;
+}
+
+.bar-actions { margin: 0.75rem 0; }
+
+button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.2rem 0.75rem;
+  cursor: pointer;
+}
+
+button[aria-current="true"], button.on {
+  border-color: var(--mark);
+  color: var(--mark);
+}
+
+button:disabled { cursor: default; color: var(--muted); }
+
+h1 { font-size: 2rem; line-height: 1.15; margin: 0.4rem 0; }
+
+h2 { font-size: 0.85rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); margin: 1.25rem 0 0.4rem; }
+
+ul { list-style: none; margin: 0; padding: 0; }
+
+li { margin: 0.35rem 0; }
+
+.need { font-weight: 600; }
+
+.unknown { border-bottom: 1px dashed var(--mark); }
+
+.detail { color: var(--muted); font-size: 0.95rem; }

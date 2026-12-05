@@ -1,0 +1,85 @@
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { expect, test } from "vitest";
+import { discoverBuiltinThemes, loadPortalTheme, resolveThemeAsset } from "../src/portal/theme.js";
+
+const themeDir = path.resolve("themes/lens");
+
+function lensLabels() {
+  const context = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  return context.lensLabels as {
+    memberLabel: (agent: { id: string; harness?: string }, peers: Array<{ id: string; harness?: string }>) => string;
+    needLine: (need: { kind: string; subject_id: string; summary?: string; hold?: { reason?: string; folder_missing?: boolean; stale?: string } }, agents: Array<{ id: string; harness?: string }>, roomName?: string | null) => string;
+    roomsInNeed: (needs: Array<{ room_id: string | null }>) => string[];
+    catalogueEntry: (name: string, catalogue: unknown[]) => { name: string; confirm: boolean } | null;
+  };
+}
+
+test("lens is a built-in text theme and serves only its own assets", () => {
+  const theme = loadPortalTheme(themeDir);
+  expect(theme.manifest).toMatchObject({
+    name: "lens",
+    title: "Lens",
+    api: 1,
+    entry: "index.html",
+    uses: { data: ["needs", "rooms", "keepers"], actions: [] }
+  });
+  expect(discoverBuiltinThemes().map(item => item.manifest.name)).toEqual(["basic", "lens"]);
+  for (const asset of ["index.html", "style.css", "app.js", "labels.js"]) {
+    const resolved = resolveThemeAsset(theme, `/${asset}`);
+    expect(resolved.ok).toBe(true);
+  }
+  expect(resolveThemeAsset(theme, "/theme.json").ok).toBe(false);
+  const page = fs.readFileSync(path.join(themeDir, "index.html"), "utf8");
+  const script = fs.readFileSync(path.join(themeDir, "app.js"), "utf8");
+  const style = fs.readFileSync(path.join(themeDir, "style.css"), "utf8");
+  expect(page).not.toMatch(/https?:\/\//);
+  expect(script).not.toMatch(/https?:\/\//);
+  expect(style).toContain("prefers-reduced-motion");
+  expect(style).toContain("prefers-color-scheme");
+  expect(`${page}\n${script}\n${style}`).not.toMatch(/Ridge|quiet room|invented/i);
+});
+
+test("lens labels members by harness and composes needs without invented names", () => {
+  const labels = lensLabels();
+  const grok = { id: "grok:e1821d6c", harness: "grok" };
+  const other = { id: "grok:e182aaaa", harness: "grok" };
+  const claude = { id: "claude:0b9e74c4", harness: "claude" };
+  expect(labels.memberLabel(grok, [grok, claude])).toBe("grok");
+  expect(labels.memberLabel(grok, [grok, other])).toBe("grok e1821");
+  expect(labels.memberLabel(other, [grok, other])).toBe("grok e182a");
+  expect(labels.memberLabel({ id: "human:wojtek:chat:abc", harness: "human" }, [])).toBe("wojtek");
+  expect(labels.memberLabel(grok, [grok])).not.toBe(grok.id);
+
+  const agents = [grok, claude];
+  expect(labels.needLine({
+    kind: "blocker", subject_id: "B1", summary: "made-up sentence"
+  }, agents, "shrooms")).toBe("Blocker · B1 · shrooms");
+  expect(labels.needLine({
+    kind: "lost_agent", subject_id: grok.id, summary: "made-up sentence"
+  }, agents, null)).toBe("Lost · grok");
+  expect(labels.needLine({
+    kind: "held_worker", subject_id: "try-gone", summary: "made-up sentence",
+    hold: { reason: "auth_required", folder_missing: true, stale: "folder_missing" }
+  }, agents, null)).toBe("Held worker · try-gone · auth_required · folder missing");
+  expect(labels.needLine({
+    kind: "future_kind", subject_id: "x", summary: "Server worker is held"
+  }, agents, null)).toBe("Server worker is held");
+
+  expect(labels.roomsInNeed([
+    { room_id: "b" },
+    { room_id: null },
+    { room_id: "a" },
+    { room_id: "b" }
+  ])).toEqual(["b", "a"]);
+
+  expect(labels.catalogueEntry("keeper.assign", [])).toBeNull();
+  expect(labels.catalogueEntry("worker.restart", [{ name: "worker.restart", confirm: true }])).toEqual({
+    name: "worker.restart", confirm: true
+  });
+  expect(labels.catalogueEntry("keeper.assign", ["keeper.assign"])).toEqual({
+    name: "keeper.assign", confirm: false
+  });
+});

@@ -1,0 +1,382 @@
+(() => {
+  const labels = globalThis.lensLabels;
+  const TOKEN_KEY = "rooms.portal.token";
+  const KNOWN_AGENT_STATES = new Set(["working", "idle", "stick", "held", "lost"]);
+  const KNOWN_ROOM_STATES = new Set(["open", "down", "moving"]);
+
+  const standingEl = document.getElementById("standing");
+  const statusEl = document.getElementById("status");
+  const stepEl = document.getElementById("step");
+  const standEl = document.getElementById("stand");
+  const pageEl = document.getElementById("page");
+
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (!token) {
+    standingEl.textContent = "No portal token in this tab. Open the portal from the private launch page.";
+    stepEl.hidden = true;
+    standEl.hidden = true;
+    return;
+  }
+
+  const state = {
+    launch: null,
+    rev: 0,
+    needs: [],
+    rooms: new Map(),
+    keepers: new Map(),
+    catalogue: [],
+    roomId: null,
+    standing: false,
+    posting: false
+  };
+
+  function text(tag, className, value) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    el.textContent = value;
+    return el;
+  }
+
+  function safeEnum(value, known) {
+    return typeof value === "string" && known.has(value) ? value : "unknown";
+  }
+
+  async function api(method, path, body) {
+    const res = await fetch(path, {
+      method,
+      headers: {
+        "X-Portal-Token": token,
+        ...(body ? { "Content-Type": "application/json" } : {})
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function agentsIn(room) {
+    return room && Array.isArray(room.agents) ? room.agents : [];
+  }
+
+  function allAgents() {
+    const list = [];
+    for (const room of state.rooms.values()) list.push(...agentsIn(room));
+    return list;
+  }
+
+  function roomName(roomId) {
+    const room = state.rooms.get(roomId);
+    return room && room.name ? room.name : null;
+  }
+
+  function orderedRooms() {
+    const ids = labels.roomsInNeed(state.needs);
+    for (const room of state.rooms.values()) {
+      if (!ids.includes(room.id)) ids.push(room.id);
+    }
+    return ids.map(id => state.rooms.get(id)).filter(Boolean);
+  }
+
+  function ensureRoom() {
+    const needed = labels.roomsInNeed(state.needs).filter(id => state.rooms.has(id));
+    if (state.roomId && state.rooms.has(state.roomId)) return;
+    state.roomId = needed[0] || (state.rooms.size ? [...state.rooms.keys()][0] : null);
+  }
+
+  function stepRoom() {
+    const needed = labels.roomsInNeed(state.needs).filter(id => state.rooms.has(id));
+    const cycle = needed.length > 0 ? needed : [...state.rooms.keys()];
+    if (cycle.length === 0) return;
+    const index = Math.max(0, cycle.indexOf(state.roomId));
+    state.roomId = cycle[(index + 1) % cycle.length];
+    state.standing = false;
+    render();
+  }
+
+  async function postAction(name, fields, confirmText) {
+    const entry = labels.catalogueEntry(name, state.catalogue);
+    if (!entry || state.posting) return;
+    if (entry.confirm && !window.confirm(confirmText)) return;
+    state.posting = true;
+    statusEl.textContent = "Sending…";
+    try {
+      await api("POST", `/api/v1/actions/${encodeURIComponent(name)}`, {
+        request_id: crypto.randomUUID(),
+        confirmed: entry.confirm,
+        ...fields
+      });
+      statusEl.textContent = "Live";
+    } catch (error) {
+      statusEl.textContent = error.message;
+    } finally {
+      state.posting = false;
+    }
+  }
+
+  function actionButtons(need) {
+    const row = document.createElement("div");
+    row.className = "actions";
+    const names = Array.isArray(need.actions) ? need.actions : [];
+    if (names.length === 0) {
+      row.appendChild(text("span", "muted", "No action from here."));
+      return row;
+    }
+    for (const name of names) {
+      const entry = labels.catalogueEntry(name, state.catalogue);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = name;
+      if (!entry) {
+        button.disabled = true;
+        button.title = "Not in this portal's action catalogue.";
+      } else {
+        const subject = labels.subjectLabel(need.subject_id, allAgents());
+        button.addEventListener("click", () => {
+          void postAction(name, {
+            room_id: need.room_id,
+            subject_id: need.subject_id
+          }, `${name} for ${subject}?`);
+        });
+      }
+      row.appendChild(button);
+    }
+    return row;
+  }
+
+  function renderNeed(need, spanning) {
+    const item = document.createElement("li");
+    const known = ["blocker", "held_worker", "reconfirm", "lost_agent"];
+    const agents = spanning ? allAgents() : agentsIn(state.rooms.get(need.room_id));
+    const line = labels.needLine(need, agents, spanning ? roomName(need.room_id) : null);
+    const title = text("div", "need", line);
+    if (!known.includes(need.kind)) title.classList.add("unknown");
+    item.appendChild(title);
+    if (need.kind === "blocker" || need.kind === "held_worker" || !known.includes(need.kind)) {
+      item.classList.add("cannot-miss");
+    }
+    item.appendChild(actionButtons(need));
+    return item;
+  }
+
+  function renderRoom(room) {
+    const article = document.createElement("article");
+    const stateName = safeEnum(room.state, KNOWN_ROOM_STATES);
+    const heading = text("h1", "", room.name || room.id);
+    heading.title = room.path || room.id;
+    article.appendChild(heading);
+    const meta = text("p", "muted", stateName === "unknown" ? "unknown" : stateName);
+    if (stateName === "unknown") meta.classList.add("unknown");
+    article.appendChild(meta);
+
+    article.appendChild(text("h2", "", "Needs"));
+    const needs = state.needs.filter(need => need.room_id === room.id);
+    const list = document.createElement("ul");
+    list.className = "needs";
+    if (needs.length === 0) list.appendChild(text("li", "muted", "Nothing in this room needs an answer."));
+    for (const need of needs) list.appendChild(renderNeed(need, false));
+    article.appendChild(list);
+
+    article.appendChild(text("h2", "", "Here"));
+    const agents = document.createElement("ul");
+    agents.className = "agents";
+    const members = agentsIn(room);
+    if (members.length === 0) agents.appendChild(text("li", "muted", "No agents."));
+    for (const agent of members) {
+      const item = document.createElement("li");
+      const label = text("span", "", labels.memberLabel(agent, members));
+      label.title = agent.id;
+      const agentState = safeEnum(agent.state, KNOWN_AGENT_STATES);
+      const mark = text("span", agentState === "unknown" ? "unknown" : "muted", ` · ${agentState}`);
+      item.appendChild(label);
+      item.appendChild(mark);
+      agents.appendChild(item);
+    }
+    article.appendChild(agents);
+
+    article.appendChild(text("h2", "", "Keeper"));
+    const keeperRow = document.createElement("div");
+    keeperRow.className = "row";
+    keeperRow.appendChild(text("span", "", room.keeper || "No keeper"));
+    const assign = labels.catalogueEntry("keeper.assign", state.catalogue);
+    for (const keeper of state.keepers.values()) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = keeper.alias;
+      button.title = `${keeper.harness || "keeper"}:${keeper.alias}`;
+      if (keeper.alias === room.keeper) button.className = "on";
+      if (!assign) {
+        button.disabled = true;
+        button.title = "keeper.assign is not in this portal's action catalogue.";
+      } else {
+        button.addEventListener("click", () => {
+          void postAction("keeper.assign", { room_id: room.id, subject_id: keeper.alias, keeper: keeper.alias }, "");
+        });
+      }
+      keeperRow.appendChild(button);
+    }
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.textContent = "Clear";
+    if (!assign) clear.disabled = true;
+    else clear.addEventListener("click", () => {
+      void postAction("keeper.assign", { room_id: room.id, subject_id: null, keeper: null }, "");
+    });
+    keeperRow.appendChild(clear);
+    article.appendChild(keeperRow);
+    return article;
+  }
+
+  function renderStand() {
+    const section = document.createElement("section");
+    section.appendChild(text("h1", "", "How things stand"));
+    const spanning = state.needs.filter(need => need.room_id == null);
+    if (spanning.length > 0) {
+      section.appendChild(text("h2", "", "No open room"));
+      const list = document.createElement("ul");
+      for (const need of spanning) list.appendChild(renderNeed(need, true));
+      section.appendChild(list);
+    }
+    section.appendChild(text("h2", "", "Rooms"));
+    const rooms = document.createElement("ul");
+    rooms.className = "rooms";
+    for (const room of orderedRooms()) {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      const roomNeeds = state.needs.filter(need => need.room_id === room.id);
+      const lead = roomNeeds[0]
+        ? labels.needLine(roomNeeds[0], agentsIn(room), null)
+        : (safeEnum(room.state, KNOWN_ROOM_STATES) === "unknown" ? "unknown" : "Nothing needs an answer");
+      button.textContent = `${room.name || room.id} · ${lead}`;
+      button.addEventListener("click", () => {
+        state.roomId = room.id;
+        state.standing = false;
+        render();
+      });
+      item.appendChild(button);
+      rooms.appendChild(item);
+    }
+    section.appendChild(rooms);
+    return section;
+  }
+
+  function render() {
+    ensureRoom();
+    const needed = labels.roomsInNeed(state.needs);
+    standingEl.textContent = needed.length === 0
+      ? "Nothing needs an answer."
+      : needed.length === 1 ? "One room needs an answer." : `${needed.length} rooms need an answer.`;
+    const room = state.rooms.get(state.roomId);
+    stepEl.disabled = state.rooms.size < 2;
+    standEl.textContent = state.standing ? "Back to the room" : "How things stand";
+    pageEl.textContent = "";
+    if (state.standing || !room) {
+      pageEl.appendChild(renderStand());
+      return;
+    }
+    pageEl.appendChild(renderRoom(room));
+    const outside = state.needs.filter(need => need.room_id !== room.id);
+    if (outside.length > 0) {
+      const aside = document.createElement("section");
+      aside.appendChild(text("h2", "", "Also"));
+      const list = document.createElement("ul");
+      for (const need of outside) list.appendChild(renderNeed(need, true));
+      aside.appendChild(list);
+      pageEl.appendChild(aside);
+    }
+  }
+
+  stepEl.addEventListener("click", stepRoom);
+  standEl.addEventListener("click", () => {
+    state.standing = !state.standing;
+    render();
+  });
+
+  async function loadSnapshot() {
+    const snap = await api("GET", "/api/v1/snapshot");
+    state.launch = snap.launch;
+    state.rev = snap.rev || 0;
+    state.needs = snap.needs || [];
+    state.rooms = new Map((snap.rooms || []).map(room => [room.id, room]));
+    state.keepers = new Map((snap.keepers || []).map(keeper => [keeper.alias, keeper]));
+    render();
+  }
+
+  async function applyEnvelope(envelope) {
+    if (envelope.kind === "reset") {
+      await loadSnapshot();
+      return;
+    }
+    if (typeof envelope.rev === "number") state.rev = envelope.rev;
+    const payload = envelope.payload;
+    switch (envelope.kind) {
+      case "room":
+        state.rooms.set(payload.id, payload);
+        break;
+      case "keeper":
+        state.keepers.set(payload.alias, payload);
+        break;
+      case "needs":
+        state.needs = Array.isArray(payload) ? payload : [];
+        break;
+      case "removed":
+        if (payload && payload.kind === "room") {
+          state.rooms.delete(payload.id);
+          if (state.roomId === payload.id) state.roomId = null;
+        }
+        if (payload && payload.kind === "keeper") state.keepers.delete(payload.id);
+        break;
+      default:
+        break;
+    }
+    render();
+  }
+
+  async function followStream() {
+    while (true) {
+      try {
+        const params = new URLSearchParams({ after: String(state.rev) });
+        if (state.launch) params.set("launch", state.launch);
+        const res = await fetch(`/api/v1/events?${params.toString()}`, {
+          headers: { "X-Portal-Token": token }
+        });
+        if (!res.ok || !res.body) throw new Error(`Stream HTTP ${res.status}`);
+        statusEl.textContent = "Live";
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+          for (const frame of frames) {
+            const dataLines = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trim());
+            if (dataLines.length === 0) continue;
+            await applyEnvelope(JSON.parse(dataLines.join("\n")));
+          }
+        }
+      } catch (error) {
+        statusEl.textContent = `Reconnecting… (${error.message})`;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+  }
+
+  api("GET", "/api/v1/meta")
+    .then(meta => {
+      state.catalogue = meta && meta.catalogue && Array.isArray(meta.catalogue.actions) ? meta.catalogue.actions : [];
+    })
+    .catch(() => {
+      state.catalogue = [];
+    })
+    .then(() => loadSnapshot())
+    .then(() => followStream())
+    .catch(error => {
+      standingEl.textContent = `Could not connect: ${error.message}`;
+    });
+})();
