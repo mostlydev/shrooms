@@ -418,11 +418,20 @@
 
   let shownThread = "";
 
+  function closeKeeperThread() {
+    if (!shownThread.startsWith("keeper:")) return;
+    const alias = shownThread.slice("keeper:".length);
+    shownThread = "";
+    if (alias && typeof connection.closeKeeperMessages === "function") connection.closeKeeperMessages(alias);
+  }
+
   function ensureThread(room) {
     const target = selectedTarget(room);
     const mark = target.startsWith("keeper:") ? target : `room:${room.id}`;
     if (shownThread === mark) return;
+    const leaving = shownThread.startsWith("keeper:") ? shownThread.slice("keeper:".length) : "";
     shownThread = mark;
+    if (leaving && typeof connection.closeKeeperMessages === "function") connection.closeKeeperMessages(leaving);
     void openThread(target, room.id);
   }
 
@@ -468,13 +477,17 @@
     const unchanged = (state.drafts[key] || "") === body;
     if (answer && answer.ok) {
       const delivery = answer.result && answer.result.delivery_status;
-      state.statuses[key] = delivery || "sent";
       delete state.retries[key];
+      if (delivery === "held" || delivery === "refused") state.statuses[key] = `${delivery} — not sent`;
+      else state.statuses[key] = delivery || "sent";
       if (unchanged && delivery === "queued") state.accepted[key] = body;
       if (unchanged && delivery === "delivered") {
         delete state.drafts[key];
         if (state.accepted[key] === body) delete state.accepted[key];
       }
+    } else if (answer && answer.code === "retry_expired") {
+      delete state.retries[key];
+      state.statuses[key] = "Nothing was sent. Check the conversation before sending again.";
     } else {
       state.statuses[key] = (answer && (answer.message || answer.code)) || "unknown";
       if (answer && answer.retry && answer.request_id) state.retries[key] = { body, requestId: answer.request_id };
@@ -529,6 +542,7 @@
     standEl.textContent = state.standing ? "Back to the room" : "How things stand";
     pageEl.textContent = "";
     if (state.standing || !room) {
+      closeKeeperThread();
       pageEl.appendChild(renderStand());
       return;
     }

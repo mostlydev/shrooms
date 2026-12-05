@@ -372,6 +372,7 @@ test("lens renders one label per room and keeps actions disabled until the share
     };
     messages: (roomId: string) => unknown[];
     keeperMessages?: (alias: string) => unknown[];
+    closeKeeperMessages?: (alias: string) => void;
     stop: () => void;
   };
   link.messages = () => [{ seq: 8, from: "human:operator:chat:1234abcd", body: "room reply" }];
@@ -385,8 +386,12 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(roomView).toContain("#8 operator");
   expect(roomView).toContain("room reply");
   expect(roomView).not.toContain("human:operator:chat:1234abcd");
+  const closed: string[] = [];
+  link.closeKeeperMessages = (alias: string) => { closed.push(alias); };
   choose("keeper:keeper-a");
+  expect(closed).toEqual([]);
   (ids.stand.listeners as { click: () => void }).click();
+  expect(closed).toEqual(["keeper-a"]);
   (ids.stand.listeners as { click: () => void }).click();
   const keeperView = String(ids.page.textContent);
   expect(keeperView).toContain("#2 reply · operator");
@@ -420,6 +425,27 @@ test("lens renders one label per room and keeps actions disabled until the share
   choose("member:codex:nothextwo");
   await typeAndSend("retry me edited");
   expect(calls.at(-1)?.args).toEqual({ room_id: "r1", body: "retry me edited", to_agent_id: "codex:nothextwo" });
+  expect(calls.at(-1)?.options).toEqual({});
+
+  choose("room");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, code: "uncertain", retry: true, request_id: "req-uncertain", message: "uncertain" };
+  };
+  await typeAndSend("uncertain draft");
+  expect(draftBox().value).toBe("uncertain draft");
+  await typeAndSend("uncertain draft");
+  expect(calls.at(-1)?.options).toEqual({ requestId: "req-uncertain" });
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, code: "retry_expired" };
+  };
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.at(-1)?.options).toEqual({ requestId: "req-uncertain" });
+  expect(draftBox().value).toBe("uncertain draft");
+  expect(String(ids.page.textContent)).toContain("Check the conversation before sending again.");
+  await typeAndSend("uncertain draft");
   expect(calls.at(-1)?.options).toEqual({});
 
   choose("room");
