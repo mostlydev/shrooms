@@ -448,6 +448,12 @@
   // RoomsPortal.act(name, args, { confirmed }) answers { ok: true, result } or { ok: false, code, message }.
   function actionsReady() { return typeof Portal.act === "function" && typeof Portal.actions === "function"; }
 
+  /** Whether the portal offers this theme any action at all. A client that can act but is offered nothing is read-only. */
+  function actionsOffered() {
+    if (!actionsReady()) return false;
+    try { return list(Portal.actions()).length > 0; } catch (error) { return false; }
+  }
+
   function catalogueEntry(name) {
     if (!actionsReady()) return null;
     var entries;
@@ -804,7 +810,7 @@
     needsHeading.textContent = heading;
     beaconEl.className = "beacon" + (hasBlocker ? " is-blocker" : hasHeld ? " is-held" : "");
     dockEl.className = "dock" + (hasBlocker ? " has-blocker" : "") + (hasHeld ? " has-held" : "");
-    needsReason.textContent = ui.actionError || (actionsReady() || needs.length === 0 ? "" : ACTIONS_LATER + ".");
+    needsReason.textContent = ui.actionError || (actionsOffered() || needs.length === 0 ? "" : ACTIONS_LATER + ".");
 
     needsList.textContent = "";
     if (needs.length === 0) {

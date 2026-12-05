@@ -816,6 +816,15 @@ test("Try again reuses the same request id until the portal says the retry expir
   expect(send._text).toBe("Send");
 });
 
+test("a client that can act but is offered nothing still says why the controls are off", async () => {
+  // The shared client gains act() and actions() before every portal lists actions.
+  const host = await loadTheme({ act: () => Promise.resolve({ ok: false }), actions: () => [] });
+  expect(host.dom.byId.get("needs-reason")!._text).toBe(`${ACTIONS_LATER}.`);
+  const buttons = findAll(host.roots(), node => node.attributes.has("data-action"));
+  expect(buttons.length).toBeGreaterThan(0);
+  expect(buttons.every(button => button.disabled)).toBe(true);
+});
+
 test("an assignment is offered again only for the keeper that was asked for", async () => {
   const t = await themeWithActions();
   await t.click(t.byKey("room:room-a")!);
