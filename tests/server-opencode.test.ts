@@ -369,7 +369,7 @@ exec ${shellLiteral(process.execPath)} ${shellLiteral(fixture)} "$@"
   expect(fs.existsSync(policy.policyFile)).toBe(false);
 });
 
-test("observes this turn without forwarding frame content", async () => {
+test("selects turn detail without forwarding foreign frames", async () => {
   const { handle, events, until } = await start();
   await handle.submit({ input_id: "i-observe", text: "activity", mode: "start_turn" });
   await until(() => events.some(event => event.type === "turn_completed"));
@@ -380,5 +380,8 @@ test("observes this turn without forwarding frame content", async () => {
     ["tool_output", "inbox_1", "tool-1"],
     ["tool_ended", "inbox_1", "tool-1"]
   ]);
-  expect(JSON.stringify(activity)).not.toContain("private-");
+  expect(JSON.stringify(activity)).toContain("private-");
+  expect(JSON.stringify(activity)).not.toContain("private-foreign");
+  expect(activity.every(event => Object.keys(event).every(key =>
+    ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });

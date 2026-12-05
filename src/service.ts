@@ -6278,6 +6278,21 @@ export class TalkingStickService {
         WHERE d.event_seq = COALESCE(n.digest_seq, n.event_seq)))`).all().map(row => row.room_id);
   }
 
+  /** Bind turn content to one room only; a worker in more than one room is operator-only. */
+  workerTurnRoom(input: { cwd: string; harness: string; session_id: string | null; pid: number; process_started_at: string }): string | null {
+    const expected = this.workerRoom(input.cwd)?.room_id ?? null;
+    if (!expected || !input.session_id) return expected;
+    const members = this.findMembersForSession({ harness_name: input.harness, harness_session_id: `harness:${input.session_id}` });
+    return members.some(member => member.harness_pid === input.pid &&
+      member.harness_process_started_at === input.process_started_at.trim() && member.room_id !== expected) ? null : expected;
+  }
+
+  /** Verify the keeper against the room this worker's own join would use. */
+  verifiedWorkerRoom(cwd: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | null {
+    const room = this.workerRoom(cwd);
+    return room && this.verifiedKeeperAlias(room.room_id, caller) ? room.room_id : null;
+  }
+
   /** The room `tt join` from a worker's folder would use; a missing folder still matches its own room. */
   private workerRoom(cwd: string): PathRoomRow | null {
     const candidates = roomCandidatePaths(resolveContextPath(cwd));

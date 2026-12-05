@@ -31,6 +31,8 @@ import { ServerStore, type GenerationRow } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
+import { handleServerTurnCommand } from "./server-turn-commands.js";
+import { removeWorkerTurnLog } from "../server/turn-log.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
@@ -39,7 +41,7 @@ import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, type ParsedCommand } from "./parser.js";
 import { displayText, safeDetail } from "../server/approval-detail.js";
-import { canonicalPath, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, type ServerRoot } from "../server/root.js";
+import { canonicalPath, inspectServerState, migrateServerState, prepareServerRoot, previousServerRoot, serverRootFor, workerStateDirectory, type ServerRoot } from "../server/root.js";
 import { validateExplicitSocketDir } from "../server/socket-path.js";
 import { installRenamedServer } from "../server/install-cutover.js";
 import { isModelCredential, MODEL_CREDENTIAL_MESSAGE } from "../server/adapters/process.js";
@@ -48,6 +50,7 @@ import { isModelCredential, MODEL_CREDENTIAL_MESSAGE } from "../server/adapters/
 
 export const SERVER_USAGE = [
   "tt server status | gc --dry-run",
+  "tt server turn <worker> [--json] | watch <worker> [--since N] [--json]",
   "tt server add <worker> --harness claude|codex|grok|agy|opencode --cwd PATH [--model M] [--restricted | --permission-mode default|plan|bypassPermissions]",
   "  [--sandbox read-only|workspace-write|danger-full-access --approval on-request|untrusted|never] [--env NAME[=literal:VALUE]]",
   "  Headless workers bypass tool prompts by default. Use --restricted for standard harness permissions.",
@@ -65,10 +68,12 @@ export const RESTRICTED_WORKER_NOTE =
 
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "remove",
-  "run", "install", "uninstall", "migrate"]);
+  "run", "install", "uninstall", "migrate", "watch", "turn"]);
 const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   status: new Set(["json", "text", "agent"]),
   approvals: new Set(["json", "text", "agent"]),
+  watch: new Set(["since", "json", "text"]),
+  turn: new Set(["json", "text"]),
   logs: new Set(["json", "text", "agent", "lines"]),
   gc: new Set(["json", "text", "agent", "dry-run"]),
   add: new Set(["json", "text", "harness", "cwd", "model", "restricted", "permission-mode", "sandbox", "approval", "env", "resume"]),
@@ -94,6 +99,7 @@ export interface ServerCommandOptions {
   inspector?: ProcessInspector;
   sleep?: (ms: number) => void;
   startupWaitMs?: number;
+  watchSignal?: AbortSignal;
 }
 
 function fail(message: string): never {
@@ -502,7 +508,7 @@ export function upgradeWorkerService(program?: string[]): boolean {
 export async function handleServerCommand(parsed: ParsedCommand, options: ServerCommandOptions = {}): Promise<void> {
   const dataDir = resolveDataDir();
   const action = parsed.positionals[0] ?? "status";
-  const actor = deriveCliIdentity(parsed).agent_id;
+  const turnRead = action === "watch" || action === "turn";
   const now = () => new Date().toISOString();
   // Unknown and removed actions refuse before anything is resolved or created.
   if (REMOVED_ACTIONS.has(action)) {
@@ -510,6 +516,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       "so nothing waits on a decision. See `tt server approvals` for what was denied.");
   }
   if (!KNOWN_ACTIONS.has(action)) fail(`Unknown server action ${action}.\n${SERVER_USAGE}`);
+  if (turnRead && hasOption(parsed, "agent")) fail(`tt server ${action} does not accept --agent.`);
   if (!["status", "approvals", "logs", "gc"].includes(action) && getStringOption(parsed, "agent")) {
     fail(`Change the server (${action}) does not accept --agent.`);
   }
@@ -525,7 +532,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   // Reading never creates state; writing prepares the protected root, and both
   // refuse while older state in the data directory still waits to move.
   const preview = (action === "install" || action === "uninstall") && hasOption(parsed, "print");
-  const readOnly = ["status", "approvals", "logs", "gc"].includes(action) || preview;
+  const readOnly = ["status", "approvals", "logs", "gc"].includes(action) || turnRead || preview;
   const state = inspectServerState(dataDir);
   if (readOnly && (state.kind === "legacy" || state.kind === "migrating")) {
     fail(`Server state in ${state.root.dataDir} must move to ${state.root.dir} first: run \`tt server migrate\`.`);
@@ -535,6 +542,13 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   if (readOnly && action !== "install" && state.kind === "rename_required") fail("Run `tt server install` to migrate the old worker state.");
   const root = readOnly || renameInstall || action === "migrate" || action === "uninstall" ? state.root : prepareServerRoot(dataDir);
   const paths = serverPaths(root.dir);
+
+  if (turnRead) {
+    if (state.kind === "none") fail("No workers.");
+    if (parsed.positionals.length !== 2) fail(`Use tt server ${action} <worker>.`);
+    await handleServerTurnCommand(parsed, root, action, { liveness: options.liveness, signal: options.watchSignal });
+    return;
+  }
 
   if (action === "gc") {
     if (!hasOption(parsed, "dry-run") || parsed.positionals.length !== 1) fail("Use tt server gc --dry-run to preview automatic cleanup.");
@@ -717,6 +731,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       () => action === "approvals" ? "No permission requests." : "No workers.");
     return;
   }
+  const actor = deriveCliIdentity(parsed).agent_id;
   const store = openStore(root.dir);
   try {
     if (action === "approvals" && parsed.positionals[1] === "show") {
@@ -827,6 +842,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       }
       store.transaction(() => {
         store.removeWorker(workerId);
+        if (WORKER_ID.test(workerId)) removeWorkerTurnLog(workerStateDirectory(root), workerId);
         store.audit(now(), actor, "remove", null, { worker_id: workerId });
       });
       printResult(parsed, { status: "removed", worker: workerId }, () => `Removed ${workerId}.`);

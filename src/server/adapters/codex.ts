@@ -7,6 +7,7 @@ import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
+import { turnDetail } from "./turn-content.js";
 
 const TOOL_ITEMS = new Set([
   "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "webSearch", "imageView", "imageGeneration"
@@ -314,7 +315,11 @@ class CodexHandle implements WorkerHandle {
     if (!kind) return;
     const id = typeof item.id === "string" ? item.id : params.itemId;
     if (kind.startsWith("tool_") && typeof id !== "string") return;
-    this.emit({ type: "activity", native_turn_id: this.turn, kind, activity_id: typeof id === "string" ? id : undefined });
+    const tool = kind.startsWith("tool_") ? item.tool ?? item.type : undefined;
+    const text = params.delta ?? params.message ?? (kind === "tool_started" ? item.command :
+      kind === "tool_ended" && item.type !== "commandExecution" ? object(item.result).content : undefined);
+    this.emit({ type: "activity", native_turn_id: this.turn, kind, activity_id: typeof id === "string" ? id : undefined,
+      detail: turnDetail(tool, text) });
   }
 
   private notification(message: Json): void {
