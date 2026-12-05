@@ -413,7 +413,8 @@
       const row = document.createElement("li");
       const who = speaker(item.from, room);
       const kind = item.direction ? `${item.direction} · ` : "";
-      const meta = text("div", "muted", `#${item.seq} ${kind}${who}`);
+      const knownDelivery = item.direction === "question" && (item.delivery === "queued" || item.delivery === "delivered" || item.delivery === "held" || item.delivery === "refused");
+      const meta = text("div", "muted", `#${item.seq} ${kind}${who}${knownDelivery ? ` · ${item.delivery}` : ""}`);
       const detail = portalNames() ? portalNames().memberDetail(item.from) : "";
       if (detail && detail !== who) meta.title = detail;
       row.appendChild(meta);
@@ -493,13 +494,27 @@
     delete state.flights[key];
     const unchanged = (state.drafts[key] || "") === body;
     const delivery = answer && answer.result && answer.result.delivery_status;
-    const posted = Boolean(answer && answer.ok && name === "room.message" && answer.result && answer.result.event_seq != null);
-    if (posted) {
+    const eventSeq = answer && answer.result ? answer.result.event_seq : undefined;
+    if (answer && answer.ok && name === "room.message") {
       delete state.retries[key];
-      state.statuses[key] = postedStatus(target, delivery);
-      if (delivery === "queued") state.accepted[key] = body;
-      else if (state.accepted[key] === body) delete state.accepted[key];
-      if (unchanged) delete state.drafts[key];
+      if (typeof eventSeq !== "number") {
+        state.statuses[key] = "Not confirmed: check the room before sending again";
+      } else {
+        state.statuses[key] = postedStatus(target, delivery);
+        if (delivery === "queued") state.accepted[key] = body;
+        else if (state.accepted[key] === body) delete state.accepted[key];
+        if (unchanged) delete state.drafts[key];
+      }
+    } else if (answer && answer.ok && name === "keeper.message") {
+      delete state.retries[key];
+      if (delivery === "refused") state.statuses[key] = "Not sent: the keeper could not be reached";
+      else if (delivery === "held") state.statuses[key] = "Not confirmed: check the conversation before sending again";
+      else {
+        state.statuses[key] = delivery === "queued" ? "Sent · waiting for delivery" : "Sent";
+        if (delivery === "queued") state.accepted[key] = body;
+        else if (state.accepted[key] === body) delete state.accepted[key];
+        if (unchanged) delete state.drafts[key];
+      }
     } else if (answer && answer.ok) {
       delete state.retries[key];
       if (name === "keeper.message" && delivery === "refused") state.statuses[key] = "Refused — it did not go out";
@@ -558,6 +573,48 @@
     return section;
   }
 
+  function labeled(root, label) {
+    let found = null;
+    const walk = (node) => {
+      if (!node || found) return;
+      if (typeof node.getAttribute === "function" && node.getAttribute("aria-label") === label) {
+        found = node;
+        return;
+      }
+      for (const child of node.children || []) walk(child);
+    };
+    walk(root);
+    return found;
+  }
+
+  function composerPlace() {
+    const active = document.activeElement;
+    if (!active || typeof active.getAttribute !== "function" || state.standing) return null;
+    const label = active.getAttribute("aria-label");
+    if (label !== "Message" && label !== "Message target") return null;
+    const room = state.rooms.get(state.roomId);
+    if (!room) return null;
+    return {
+      label,
+      key: composeKey(room, selectedTarget(room)),
+      start: active.selectionStart,
+      end: active.selectionEnd
+    };
+  }
+
+  function restoreComposer(place, room) {
+    if (!place || !room) return;
+    if (composeKey(room, selectedTarget(room)) !== place.key) return;
+    const node = labeled(pageEl, place.label);
+    if (!node || typeof node.focus !== "function") return;
+    node.focus();
+    if (place.label === "Message" && typeof place.start === "number") {
+      const end = typeof place.end === "number" ? place.end : place.start;
+      node.selectionStart = place.start;
+      node.selectionEnd = end;
+    }
+  }
+
   function render() {
     ensureRoom();
     const needed = labels.roomsInNeed(state.needs);
@@ -567,6 +624,7 @@
     const room = state.rooms.get(state.roomId);
     stepEl.disabled = state.rooms.size < 2;
     standEl.textContent = state.standing ? "Back to the room" : "How things stand";
+    const place = composerPlace();
     pageEl.textContent = "";
     if (state.standing || !room) {
       closeKeeperThread();
@@ -575,6 +633,7 @@
     }
     followThread(room);
     pageEl.appendChild(renderRoom(room));
+    restoreComposer(place, room);
     const outside = state.needs.filter(need => need.room_id !== room.id);
     if (outside.length > 0) {
       const aside = document.createElement("section");

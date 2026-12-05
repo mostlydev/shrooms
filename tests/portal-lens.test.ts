@@ -101,6 +101,10 @@ test("lens renders one label per room and keeps actions disabled until the share
     };
     node.classList = { add(name: string) { (node.classes as Set<string>).add(name); } };
     node.setAttribute = (key: string, value: string) => { (node.attrs as Record<string, string>)[key] = value; };
+    node.getAttribute = (key: string) => (node.attrs as Record<string, string>)[key];
+    node.focus = () => { activeElement = node; };
+    node.selectionStart = 0;
+    node.selectionEnd = 0;
     node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
     node.addEventListener = (type: string, fn: () => void) => { (node.listeners as Record<string, () => void>)[type] = fn; };
     node.listeners = {};
@@ -116,8 +120,18 @@ test("lens renders one label per room and keeps actions disabled until the share
     });
     return node;
   }
+  let activeElement: Record<string, unknown> | null = null;
   const ids: Record<string, ReturnType<typeof create>> = {
     standing: create("p"), status: create("p"), step: create("button"), stand: create("button"), page: create("main")
+  };
+  const mutedLines = () => {
+    const found: string[] = [];
+    const walk = (node: Record<string, unknown>) => {
+      if (node.className === "muted") found.push(String(node.textContent));
+      for (const child of node.children as Array<Record<string, unknown>>) walk(child);
+    };
+    walk(ids.page);
+    return found;
   };
   const buttons = () => {
     const found: Array<Record<string, unknown>> = [];
@@ -162,6 +176,7 @@ test("lens renders one label per room and keeps actions disabled until the share
     URLSearchParams, TextDecoder, console, setTimeout,
     sessionStorage: { getItem: () => "token" },
     document: {
+      get activeElement() { return activeElement; },
       getElementById: (id: string) => ids[id] ?? null,
       createElement: create
     },
@@ -179,19 +194,50 @@ test("lens renders one label per room and keeps actions disabled until the share
         await streamP;
         const frame = `data: ${JSON.stringify({ api: 1, kind: "needs", rev: 4, payload: snapshot.needs })}\n\n`;
         const bytes = new TextEncoder().encode(frame);
-        let reads = 0;
+        const queued: Uint8Array[] = [];
+        let wake: (() => void) | null = null;
+        let opened = false;
+        (context as { deliverFrame?: (envelope: unknown) => void }).deliverFrame = (envelope: unknown) => {
+          queued.push(new TextEncoder().encode(`data: ${JSON.stringify(envelope)}\n\n`));
+          if (wake) {
+            const resolve = wake;
+            wake = null;
+            resolve();
+          }
+        };
         return {
           ok: true,
           body: {
             getReader: () => ({
               async read() {
-                reads += 1;
-                if (reads === 1) return { done: false, value: bytes };
-                queueMicrotask(updated);
-                return { done: true };
+                if (!opened) {
+                  opened = true;
+                  return { done: false, value: bytes };
+                }
+                while (queued.length === 0) {
+                  if (updated) {
+                    const notify = updated;
+                    updated = undefined as unknown as () => void;
+                    queueMicrotask(notify);
+                  }
+                  await new Promise<void>(resolve => { wake = resolve; });
+                }
+                return { done: false, value: queued.shift() };
               }
             })
           }
+        };
+      }
+      if (url.includes("/keepers/") && url.includes("/messages")) {
+        historyUrls.push(url);
+        return {
+          ok: true,
+          json: async () => ({
+            messages: [{
+              seq: 4, direction: "question", from: "human:operator:chat:1234abcd",
+              body: "settled question", delivery: "refused"
+            }]
+          })
         };
       }
       if (url.includes("/messages")) {
@@ -298,6 +344,23 @@ test("lens renders one label per room and keeps actions disabled until the share
     select.value = value;
     (select.listeners as { change: () => void }).change();
   };
+  const typing = draftBox();
+  typing.value = "hello";
+  (typing.listeners as { input: () => void }).input();
+  typing.selectionStart = 2;
+  typing.selectionEnd = 2;
+  (typing.focus as () => void)();
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "needs", rev: 5, payload: snapshot.needs
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const focused = (context.document as { activeElement: Record<string, unknown> }).activeElement;
+  expect((focused.getAttribute as (name: string) => string)("aria-label")).toBe("Message");
+  expect(focused.value).toBe("hello");
+  expect(focused.selectionStart).toBe(2);
+  focused.value = "heXllo";
+  (focused.listeners as { input: () => void }).input();
+  expect(draftBox().value).toBe("heXllo");
   const typeAndSend = async (body: string) => {
     const draft = draftBox();
     draft.value = body;
@@ -314,12 +377,9 @@ test("lens renders one label per room and keeps actions disabled until the share
     options: {}
   }]);
   expect(String(ids.page.textContent)).not.toContain("note for the room");
-  expect(String(ids.page.textContent)).toContain("queued");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
   expect(draftBox().value).toBe("note for the room");
-  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
-  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
-  await new Promise(resolve => setTimeout(resolve, 0));
-  expect(calls).toHaveLength(1);
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(false);
   choose("keeper:keeper-a");
   expect(draftBox().value).toBe("");
   choose("room");
@@ -332,6 +392,9 @@ test("lens renders one label per room and keeps actions disabled until the share
     options: {}
   });
   choose("keeper:keeper-a");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(mutedLines()).toContain("#4 question · operator · refused");
+  expect(String(ids.page.textContent)).toContain("settled question");
   expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
   expect(buttons().find(button => button.textContent === "Send")?.title).toBe("This keeper has no inbox.");
   (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
@@ -348,7 +411,22 @@ test("lens renders one label per room and keeps actions disabled until the share
     options: {}
   });
   expect(String(ids.page.textContent)).not.toContain("note for the keeper");
-  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+  expect(draftBox().value).toBe("");
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "keeper_message", rev: 6,
+    payload: {
+      alias: "keeper-a",
+      message: {
+        seq: 7, direction: "question", from: "human:operator:chat:1234abcd",
+        body: "streamed question", delivery: null, inbox: "inbox-a"
+      }
+    }
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const streamed = mutedLines().find(line => line.includes("streamed question") || line.includes("#7"));
+  expect(streamed).toBe("#7 question · operator");
+  expect(String(ids.page.textContent)).toContain("streamed question");
   (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(calls).toHaveLength(3);
@@ -373,6 +451,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   finishFlight({ ok: true, result: { delivery_status: "delivered" }, request_id: "req-2" });
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(draftBox().value).toBe("edited while sending");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
   const link = context.lensConnection as {
     state: {
       composeTarget: string;
@@ -386,9 +465,11 @@ test("lens renders one label per room and keeps actions disabled until the share
     stop: () => void;
   };
   link.messages = () => [{ seq: 8, from: "human:operator:chat:1234abcd", body: "room reply" }];
-  link.keeperMessages = () => [{
-    seq: 2, alias: "keeper-a", direction: "reply", from: "human:operator:chat:1234abcd", body: "keeper reply"
-  }];
+  link.keeperMessages = () => [
+    { seq: 5, direction: "question", from: "human:operator:chat:1234abcd", body: "open question", delivery: null },
+    { seq: 4, direction: "question", from: "human:operator:chat:1234abcd", body: "settled question", delivery: "refused" },
+    { seq: 2, alias: "keeper-a", direction: "reply", from: "human:operator:chat:1234abcd", body: "keeper reply", delivery: "delivered" }
+  ];
   choose("room");
   (ids.stand.listeners as { click: () => void }).click();
   (ids.stand.listeners as { click: () => void }).click();
@@ -408,6 +489,9 @@ test("lens renders one label per room and keeps actions disabled until the share
   (ids.stand.listeners as { click: () => void }).click();
   const keeperView = String(ids.page.textContent);
   expect(keeperView).toContain("#2 reply · operator");
+  expect(mutedLines()).toContain("#5 question · operator");
+  expect(mutedLines()).toContain("#4 question · operator · refused");
+  expect(mutedLines()).not.toContain("#2 reply · operator · delivered");
   expect(keeperView).toContain("keeper reply");
   expect(keeperView).not.toContain("human:operator:chat:1234abcd");
 
@@ -415,12 +499,12 @@ test("lens renders one label per room and keeps actions disabled until the share
   portal.act = async () => ({ ok: true, result: { delivery_status: "refused" }, request_id: "req-refused" });
   await typeAndSend("only draft");
   expect(draftBox().value).toBe("only draft");
-  expect(String(ids.page.textContent)).toContain("refused");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
   portal.act = async () => ({ ok: true, result: { delivery_status: "held" }, request_id: "req-held" });
   (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(draftBox().value).toBe("only draft");
-  expect(String(ids.page.textContent)).toContain("held");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
 
   portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
     calls.push({ name, args, options });
@@ -456,7 +540,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   };
   await typeAndSend("keeper stayed");
   expect(draftBox().value).toBe("keeper stayed");
-  expect(String(ids.page.textContent)).toContain("Refused — it did not go out");
+  expect(String(ids.page.textContent)).toContain("Not sent: the keeper could not be reached");
   expect(String(ids.page.textContent)).not.toContain("Posted");
   portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
     calls.push({ name, args, options });
@@ -465,7 +549,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(draftBox().value).toBe("keeper stayed");
-  expect(String(ids.page.textContent)).toContain("Held — unconfirmed.");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the conversation before sending again");
   choose("room");
 
   portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
@@ -578,6 +662,22 @@ test("lens renders one label per room and keeps actions disabled until the share
   await typeAndSend("alias draft");
   expect(calls.at(-1)?.args).toEqual({ alias: "keeper-a", body: "alias draft" });
   expect(calls.at(-1)?.options).toEqual({});
+  let finishKeeper: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishKeeper = resolve; });
+  };
+  const pendingKeeper = draftBox();
+  pendingKeeper.value = "keeper pending";
+  (pendingKeeper.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  const editedKeeper = draftBox();
+  editedKeeper.value = "keeper pending edited";
+  (editedKeeper.listeners as { input: () => void }).input();
+  finishKeeper({ ok: true, result: { delivery_status: "queued" }, request_id: "req-keeper-queued" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("keeper pending edited");
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
 
   view.composeTarget = "keeper:gone";
   view.keepers.delete("keeper-a");
