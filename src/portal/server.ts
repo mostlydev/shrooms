@@ -14,6 +14,7 @@ import {
 import {
   PORTAL_DATA_SECTIONS,
   resolvePackageRoot,
+  resolveBuiltinThemesDir,
   resolveThemeAsset,
   type LoadedPortalTheme
 } from "./theme.js";
@@ -58,6 +59,13 @@ export interface PortalServerHandle {
   readonly token: string;
   readonly stream: PortalStream;
   close(): Promise<void>;
+}
+
+/** The shared client every theme may load. It ships beside the built-in themes. */
+const SHARED_CLIENT_PATH = "/portal.js";
+
+function readSharedClient(): Buffer {
+  return fs.readFileSync(path.join(resolveBuiltinThemesDir(), "portal.js"));
 }
 
 function safeEqual(left: string, right: string): boolean {
@@ -222,6 +230,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   const keepaliveMs = options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
 
   const token = randomBytes(32).toString("hex");
+  const sharedClient = readSharedClient();
   const launchCode = randomBytes(32).toString("hex");
   const stream = new PortalStream({
     dataDir: options.dataDir,
@@ -590,6 +599,17 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     // Static files from the validated theme folder only.
     if (method !== "GET" && method !== "HEAD") {
       sendText(res, 405, "Method not allowed.", { Allow: "GET, HEAD" });
+      return;
+    }
+
+    // The shared client is the portal's own file, never a theme's.
+    if (rawPathname === SHARED_CLIENT_PATH) {
+      res.writeHead(200, {
+        ...commonSecurityHeaders(THEME_CSP),
+        "Content-Type": "text/javascript; charset=utf-8",
+        "Content-Length": String(sharedClient.length)
+      });
+      res.end(method === "HEAD" ? undefined : sharedClient);
       return;
     }
 
