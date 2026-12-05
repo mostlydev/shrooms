@@ -25,8 +25,13 @@ function keeps(keeper: KeeperListEntry): string {
 
 /** The stale-inbox hint, or null when every inbox is reachable. */
 export function keeperListHint(keepers: readonly KeeperListEntry[]): string | null {
-  const stale = keepers.filter((keeper) => !keeper.reachable).map((keeper) => keeper.alias);
-  return stale.length ? `Unreachable: ${stale.join(", ")}. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.` : null;
+  const stale = keepers.filter((keeper) => !keeper.reachable);
+  if (!stale.length) return null;
+  const aliases = stale.map((keeper) => keeper.alias).join(", ");
+  if (stale.some((keeper) => keeper.transport === "claude_inbox")) {
+    return `Unreachable: ${aliases}. Resume a claude_inbox session and run rooms keeper register <alias> to reattach in place, or remove a stale inbox with rooms keeper unregister <alias> from the operator shell.`;
+  }
+  return `Unreachable: ${aliases}. To remove a stale inbox, run rooms keeper unregister <alias> from the operator shell.`;
 }
 
 /** One line per inbox, then one hint when any is unreachable. */
@@ -143,7 +148,13 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
     return [row,
       ...(cut ? wrapPlain(keeper.alias, Math.max(1, width - 4)).map((line) => muted(`    ${line}`)) : []),
       // Details wrap when the terminal is narrow; nothing about the selected inbox is cut off.
-      ...[`${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`, keeps(keeper)]
+      ...[
+        `${sanitizeChatText(keeper.agent_id)} · ${keeper.transport} · ${lastAck(keeper, now)}`,
+        keeps(keeper),
+        ...(!keeper.reachable && keeper.transport === "claude_inbox"
+          ? [`reattach: resume session and run rooms keeper register ${keeper.alias}`]
+          : [])
+      ]
         .flatMap((detail) => wrapPlain(detail, Math.max(1, width - 4))).map((line) => muted(`    ${line}`))];
   };
   const body: string[] = [];

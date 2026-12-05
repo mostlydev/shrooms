@@ -279,9 +279,18 @@ export function setKeeperLabel(state: SetKeeperState, since: (iso: string) => st
   const others = !kept ? "" : compact ? ` · ${kept} with other keeper` : ` · ${plural(kept, "room")} kept by another keeper`;
   if (!state.keeper) return `Keeper: no keeper approved${others}`;
   const alias = state.keeper.alias;
+  const unreachable = !state.keeper.reachable;
   if (state.status === "needs_renewal") {
+    if (unreachable) {
+      return compact ? `Keeper: UNREACHABLE · renew, ${state.new_paths.length} new · ${alias}${others}`
+        : `Keeper: ${alias} · UNREACHABLE · approval needs renewing: ${plural(state.new_paths.length, "new folder")}${others}`;
+    }
     return compact ? `Keeper: renew, ${state.new_paths.length} new · ${alias}${others}`
       : `Keeper: ${alias} · approval needs renewing: ${plural(state.new_paths.length, "new folder")}${others}`;
+  }
+  if (unreachable) {
+    return compact ? `Keeper: UNREACHABLE · ${alias}${others}`
+      : `Keeper: ${alias} · UNREACHABLE · approved ${since(state.keeper.approved_at)}${others}`;
   }
   return compact ? `Keeper: ${alias} approved${others}` : `Keeper: ${alias} approved ${since(state.keeper.approved_at)}${others}`;
 }
@@ -289,6 +298,11 @@ export function setKeeperLabel(state: SetKeeperState, since: (iso: string) => st
 /** The keeper line plus what to do about it, for CLI text. */
 export function setKeeperLines(state: SetKeeperState): string[] {
   const lines = [setKeeperLabel(state)];
+  if (state.keeper && !state.keeper.reachable) {
+    lines.push(state.keeper.transport === "claude_inbox"
+      ? `  reattach: resume the session and run rooms keeper register ${state.keeper.alias} (or remove with rooms keeper unregister ${state.keeper.alias})`
+      : `  stale: remove with rooms keeper unregister ${state.keeper.alias}, or run rooms keeper register ${state.keeper.alias} from the new session`);
+  }
   if (state.status === "needs_renewal") {
     lines.push(...state.new_paths.map((entry) => `  new: ${entry}`),
       `  renew: start the set from ${state.keeper!.alias}'s session, or rooms keeper set ${state.keeper!.alias} --set ${state.set_name}`);

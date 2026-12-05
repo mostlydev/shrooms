@@ -965,6 +965,10 @@ const migrations: Migration[] = [
       name TEXT PRIMARY KEY,
       cursor_rowid INTEGER NOT NULL
     );`
+  }, {
+    id: 55,
+    name: "keeper_proof_root",
+    up: `ALTER TABLE keeper_inboxes ADD COLUMN proof_root TEXT;`
   }
 ];
 
