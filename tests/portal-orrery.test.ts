@@ -635,7 +635,7 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
 
 test("orrery sends each action with the pinned arguments, only when the catalogue lists it", async () => {
   const calls: unknown[][] = [];
-  let answer: unknown = { ok: true, result: {} };
+  let answer: unknown = { ok: true, result: { event_seq: 7 } };
   const act = (...args: unknown[]) => { calls.push(args); return Promise.resolve(answer); };
   const actions = () => [
     { name: "blocker.answer", confirm: false }, { name: "room.message", confirm: false },
@@ -688,7 +688,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   expect(calls.at(-1)).toEqual(["goal.close", { room_id: "room-a", goal_id: "g-1", status: "failed", evidence: "Checks are green" }, { confirmed: false }]);
   expect(dom.byId.get("needs-reason")!._text).toBe("Close goal failed: No such goal.");
   expect(byKey("field:goal:g-1")!.value).toBe("Checks are green");
-  answer = { ok: true, result: {} };
+  answer = { ok: true, result: { event_seq: 7 } };
 
   // Keeper change without dragging.
   const select = byKey("keeper-choice")!;
@@ -830,7 +830,7 @@ test("an action in flight stays disabled across re-renders and is sent once", as
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(true);
   await t.submit();
   expect(t.calls).toHaveLength(2);
-  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "r-2" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "r-2" });
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
   expect(t.body.value).toBe("");
 });
@@ -875,7 +875,7 @@ test("Try again reuses the same request id until the portal says the retry expir
   t.type("Other words");
   await t.submit();
   expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "Other words" }, options: { confirmed: false } });
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "req-3" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "req-3" });
   expect(t.body.value).toBe("");
   expect(send._text).toBe("Send");
 });
@@ -973,11 +973,24 @@ test("a room message is posted for every delivery status: its draft is cleared a
   t.body.value = "One more";
   await t.submit();
   expect(reason._text).toBe("");
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "m-last" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "m-last" });
   expect(reason._text).toBe("Posted · waiting for delivery");
   // A status line belongs to its target: a target not yet written to shows none.
   await t.chooseTarget("member:agy:1111aaaa");
   expect(reason._text).toBe("");
+});
+
+test("a room message answer without an event sequence is not taken as posted", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  t.type("Is this in the room?");
+  await t.submit();
+  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "u-1" });
+  expect(t.body.value).toBe("Is this in the room?");
+  expect(t.dom.byId.get("compose-reason")!._text).toBe("Not confirmed: check the room before sending again");
+  expect(t.dom.byId.get("compose-send")!._text).toBe("Send");
+  // What happened to a message is said by the compose box, not by the needs dock.
+  expect(t.dom.byId.get("needs-reason")!._text).toBe("");
 });
 
 test("a held room message whose box changed meanwhile keeps the new words", async () => {
@@ -986,7 +999,7 @@ test("a held room message whose box changed meanwhile keeps the new words", asyn
   t.type("first");
   await t.submit();
   t.type("first and more");
-  await t.answer({ ok: true, result: { delivery_status: "held" }, request_id: "h-1" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "held" }, request_id: "h-1" });
   expect(t.body.value).toBe("first and more");
   expect(t.dom.byId.get("compose-reason")!._text).toBe("Posted · delivery held");
   // The draft survives a trip elsewhere.
@@ -1196,7 +1209,7 @@ test("a late completion clears only its own unchanged draft", async () => {
   t.type("first");
   await t.submit();
   t.type("first and more");
-  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "x-1" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "x-1" });
   expect(t.body.value).toBe("first and more");
 
   // Sent, then the operator leaves: the unchanged draft for that target is cleared, nothing else.
@@ -1207,7 +1220,7 @@ test("a late completion clears only its own unchanged draft", async () => {
   await t.submit();
   await t.click(t.byKey("room:room-b")!);
   t.type("beta words");
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "x-2" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "x-2" });
   expect(t.body.value).toBe("beta words");
   await t.click(t.byKey("room:room-a")!);
   expect(t.target.value).toBe("room");

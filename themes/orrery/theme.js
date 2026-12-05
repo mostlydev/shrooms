@@ -55,6 +55,7 @@
   // What an accepted message did. A room message is posted to the room whatever its delivery says.
   var POSTED_TEXT = { queued: "Posted · waiting for delivery", held: "Posted · delivery held" };
   var POSTED_UNWOKEN_TEXT = "Posted · recipient not woken";
+  var POSTED_UNKNOWN_TEXT = "Not confirmed: check the room before sending again";
   var POSTED_NOBODY_WOKEN_TEXT = "Posted · no recipient was woken";
   // A private keeper message went out only when it was queued or delivered.
   var KEEPER_SENT_TEXT = { queued: "Sent · waiting for delivery" };
@@ -574,7 +575,9 @@
   function setNote(key, text) {
     if (text) ui.notes.set(key, text); else ui.notes.delete(key);
     ui.passing.delete(key);
-    ui.actionError = text || "";
+    // A message's outcome is shown by its compose box; the needs dock speaks only for other actions.
+    var composed = key.indexOf("room.message|") === 0 || key.indexOf("keeper.message|") === 0;
+    if (!composed) ui.actionError = text || "";
   }
 
   /** A short line about what a finished send did. It is not a warning, so the dock does not repeat it. */
@@ -600,8 +603,11 @@
    * did not go out, and held is unconfirmed. Neither of those is offered
    * again under its old id. sent says whether the draft may be cleared.
    */
-  function acceptedOutcome(name, args, delivery) {
+  function acceptedOutcome(name, args, result) {
+    var delivery = result ? result.delivery_status : undefined;
     if (name === "room.message") {
+      // Posted means the portal named the room event. Without one the answer proves nothing: the words stay.
+      if (!result || typeof result.event_seq !== "number") return { sent: false, note: POSTED_UNKNOWN_TEXT, passing: false };
       var posted = delivery === "refused" ? (args && args.to_agent_id ? POSTED_UNWOKEN_TEXT : POSTED_NOBODY_WOKEN_TEXT) :
         POSTED_TEXT[delivery] || "Posted";
       return { sent: true, note: posted, passing: true };
@@ -656,7 +662,7 @@
         if (answer.ok === true) {
           // A definite answer ends the intent: nothing about it is offered again.
           ui.intents.delete(key);
-          var outcome = acceptedOutcome(name, sendArgs, answer.result && answer.result.delivery_status);
+          var outcome = acceptedOutcome(name, sendArgs, answer.result);
           if (outcome.passing) setPassingNote(key, outcome.note);
           else setNote(key, outcome.note);
           if (outcome.sent && onSent) onSent(sendArgs);
