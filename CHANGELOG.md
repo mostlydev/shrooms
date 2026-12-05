@@ -24,6 +24,8 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- An unwritten room input is sent to a resumed headless worker after a same-session restart without waiting for another room message. Inputs that might already have reached the old process are not replayed.
+
 - Headless workers now survive high-load machine restarts without permanently holding on transient boot timeouts:
   - Split transient startup failures (timed-out or unreadable `claude auth status` probes and unconfirmed Claude/Codex/Grok/Antigravity startup handshakes) from definite `auth_required`, parsed `wrong_auth_mode`, and explicit protocol rejections. Subscription auth remains fail-closed: workers never start without a confirmed subscription login, and parsed auth failures or explicit resume rejections are never retried automatically.
   - Added bounded startup retries with exponential backoff and jitter inside the same generation (avoiding generation churn past the retained history cap) after confirming any spawned child process is definitively gone. Exhausted retries hold as `auth_check_failed` or `start_timeout` (`hold_kind: "transient"`) with `tt server resume <worker>` keeping the saved session.
