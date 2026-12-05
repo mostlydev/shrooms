@@ -95,11 +95,20 @@ const adapter = {
 };
 
 const controller = new AbortController();
-const chatPid = Number(process.env.FIXTURE_CHAT_PID);
+const watchPid = Number(process.env.FIXTURE_WATCH_PID);
+const tryWork = process.env.TRY_WORK;
 const watchParent = setInterval(() => {
-  try { process.kill(chatPid, 0); } catch { controller.abort(); }
+  if (tryWork && !fs.existsSync(tryWork)) {
+    controller.abort();
+    return;
+  }
+  if (Number.isInteger(watchPid) && watchPid > 1) {
+    try { process.kill(watchPid, 0); } catch { controller.abort(); }
+  }
 }, 500);
 watchParent.unref();
+const maxLifetime = setTimeout(() => controller.abort(), 15 * 60_000);
+maxLifetime.unref();
 
 const running = runServer({
   dataDir,
@@ -130,9 +139,19 @@ await running;
 service.close();
 JS
 
-# Watch the parent shell PID (which execs into tt chat) so this scratch daemon
-# stops automatically as soon as chat exits.
-FIXTURE_CHAT_PID="$PPID" READY_FILE="$READY_FILE" node "$TRY_WORK/daemon.mjs" </dev/null >"$DAEMON_LOG" 2>&1 &
+# scripts/try-pr runs scenarios inside a subshell `(cd "$work/room" && bash "$seed")`
+# and then runs `exec tt chat` in the parent `try-pr` process. Watch the `try-pr`
+# grandparent PID when present so the scratch daemon stays alive through `tt chat`
+# and stops automatically as soon as chat (or `--no-chat` try-pr) exits.
+WATCH_PID="$PPID"
+GPID="$(ps -o ppid= -p "$PPID" 2>/dev/null | tr -d ' ' || true)"
+if [ -n "$GPID" ] && [ "$GPID" -gt 1 ] 2>/dev/null; then
+  GCMD="$(ps -o args= -p "$GPID" 2>/dev/null || true)"
+  case "$GCMD" in
+    *try-pr*) WATCH_PID="$GPID" ;;
+  esac
+fi
+FIXTURE_WATCH_PID="$WATCH_PID" READY_FILE="$READY_FILE" node "$TRY_WORK/daemon.mjs" </dev/null >"$DAEMON_LOG" 2>&1 &
 
 for _ in $(seq 1 80); do
   [ -f "$READY_FILE" ] && break
