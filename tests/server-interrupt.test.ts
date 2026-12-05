@@ -1555,7 +1555,7 @@ test("permission phase holds even a Codex steer until the permission is resolved
   const receipt = await f.steer("not an approval answer");
   expect(receipt.status).toBe("queued");
   expect(f.handle.prompts).toHaveLength(1);
-  f.handle.emit({ type: "activity", native_turn_id: "running-turn", kind: "permission_resolved", activity_id: "p1" });
+  f.handle.emit({ type: "approval_resolved", native_request_id: "p1" });
   expect(f.store.latestGeneration(f.workerId)?.turn_phase).toBe("model");
   await until(() => f.store.controlRequest(receipt.request_id)?.state === "completed");
   expect(f.store.controlRequest(receipt.request_id)?.native_turn_id).toBe("running-turn");

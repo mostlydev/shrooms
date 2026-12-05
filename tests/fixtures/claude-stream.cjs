@@ -57,6 +57,15 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (message.type !== "user") return;
   busy = true;
   out({ type: "system", subtype: "init", session_id: session, apiKeySource: mode === "init-api-key" ? "ANTHROPIC_API_KEY" : "none" });
+  if (mode === "steer-gated" && message.message.content === "fixture hold turn") {
+    const gate = setInterval(() => {
+      if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;
+      clearInterval(gate);
+      result("success");
+    }, 10);
+    gate.unref();
+    return;
+  }
   if (mode === "activity") {
     const stream = (event, session_id = session) => out({ type: "stream_event", session_id, event });
     stream({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "private-thought" } }, "foreign");

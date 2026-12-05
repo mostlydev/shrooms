@@ -1663,6 +1663,7 @@ export class Server {
         this.reportedState.set(workerId, "busy");
         this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
         this.observeTurn(workerId, generation, at, turn, "busy");
+        this.drain(workerId);
         break;
       }
       case "activity": {
@@ -1772,6 +1773,7 @@ export class Server {
           }
           this.observeTurn(workerId, generation, at, turn);
         }
+        this.drain(workerId);
         break;
       }
       case "state":
@@ -1886,7 +1888,6 @@ export class Server {
 
   /** Writes journalled envelopes in order, one at a time per worker. */
   private drain(workerId: string): void {
-    if (!this.bridge) { this.requestTick?.(); return; }
     const previous = this.draining.get(workerId) ?? Promise.resolve();
     const next = previous.then(() => this.drainOnce(workerId)).catch(() => {});
     this.draining.set(workerId, next);
@@ -1894,6 +1895,7 @@ export class Server {
 
   private async drainOnce(workerId: string): Promise<void> {
     for (;;) {
+      if (this.startControlRequests(workerId)) return;
       const handle = this.handles.get(workerId);
       const worker = this.store.worker(workerId);
       const token = this.deliveryTokens.get(workerId);
@@ -1901,7 +1903,6 @@ export class Server {
       if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
           this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.blockedControlHandles.has(handle) ||
           handle.pendingControlWrite?.()) return;
-      if (this.startControlRequests(workerId)) return;
       const input = this.store.nextIntake(workerId, handle.generation);
       if (!input) return;
       const text = this.intakeText.get(input.input_id);
@@ -2045,6 +2046,7 @@ export class Server {
       this.startTurnLog(workerId, handle, at);
       this.observeTurn(workerId, generation, at, undefined, "busy");
     }
+    if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
     return { input_id: inputId, outcome };
   }
 
