@@ -231,5 +231,9 @@ else if (args === "uninstall -g talking-stick") {
     expect(plan).toContain(path.join(releaseRoot, "scripts", "install.sh"));
     expect(plan).toContain(fs.realpathSync(install));
     expect(plan).toContain(fs.realpathSync(bin));
+    const themes = run(["portal", "--themes"], root);
+    expect(themes.themes.map((theme: { name: string }) => theme.name)).toContain("basic");
+    const printed = execFileSync(tt, ["portal", "--theme", "basic", "--print", "--text"], { env: env(), encoding: "utf8" });
+    expect(printed).toContain("Theme: basic (Basic)");
   });
 });

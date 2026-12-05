@@ -2,6 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { afterEach, expect, test, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
@@ -101,7 +102,8 @@ interface SseClient {
 function connectSse(
   port: number,
   token: string,
-  query = ""
+  query = "",
+  extraHeaders: Record<string, string> = {}
 ): Promise<SseClient> {
   return new Promise((resolve, reject) => {
     const events: PortalStreamEnvelope[] = [];
@@ -118,7 +120,8 @@ function connectSse(
         path: `/api/v1/events${query}`,
         headers: {
           Host: `127.0.0.1:${port}`,
-          "X-Portal-Token": token
+          "X-Portal-Token": token,
+          ...extraHeaders
         }
       },
       res => {
@@ -626,7 +629,23 @@ test("streams live updates, pauses polling when idle, replays exact missed event
   expect(lateEvents[0]).toMatchObject({ api: 1, launch: portal.launch, kind: "reset", payload: null });
   await clientLate.close();
 
-  // 6. Portal restart (new launch id) -> client with old launch id gets reset
+  // 6. Resume without launch (bare ?after, Last-Event-ID, or CLI launch=null) emits reset
+  const bareAfter = await connectSse(portal.port, portal.token, `?after=${beforeOverflowRev}`);
+  const bareAfterEvents = await bareAfter.waitFor(events => events.length >= 1);
+  expect(bareAfterEvents[0]).toMatchObject({ api: 1, launch: portal.launch, kind: "reset", payload: null });
+  await bareAfter.close();
+
+  const lastEventIdOnly = await connectSse(portal.port, portal.token, "", { "Last-Event-ID": String(portal.stream.currentRev) });
+  const lastEventIdEvents = await lastEventIdOnly.waitFor(events => events.length >= 1);
+  expect(lastEventIdEvents[0]).toMatchObject({ api: 1, launch: portal.launch, kind: "reset", payload: null });
+  await lastEventIdOnly.close();
+
+  const cliLaunch = await connectSse(portal.port, portal.token, "?after=0&launch=null");
+  const cliLaunchEvents = await cliLaunch.waitFor(events => events.length >= 1);
+  expect(cliLaunchEvents[0]).toMatchObject({ api: 1, launch: portal.launch, kind: "reset", payload: null });
+  await cliLaunch.close();
+
+  // 7. Portal restart (new launch id) -> client with old launch id gets reset
   const restarted = await startServer(dataDir, {
     streamOptions: { eventPollMs: 25, modelPollMs: 60 },
     keepaliveMs: 0
@@ -650,11 +669,17 @@ test("CLI supports --themes, --print, and refuses to start rooms portal inside a
   expect(fs.existsSync(absentDir)).toBe(false);
 
   const beforePrint = output().length;
-  await runCli(["portal", "--theme", "basic", "--print"]);
+  await runCli(["portal", "--theme", "basic", "--print", "--text"]);
   const summary = output().slice(beforePrint);
   expect(summary).toContain("Theme: basic (Basic)");
   expect(summary).toContain("API: v1");
   expect(summary).toContain("Data: needs, rooms, keepers, sets, shared_goals, workers, messages");
+  expect(fs.existsSync(absentDir)).toBe(false);
+
+  const beforePrintJson = output().length;
+  await runCli(["portal", "--theme", "basic", "--print", "--json"]);
+  const printedJson = JSON.parse(output().slice(beforePrintJson));
+  expect(printedJson.theme).toMatchObject({ name: "basic", title: "Basic", api: 1 });
   expect(fs.existsSync(absentDir)).toBe(false);
 
   // Rejects unknown or traversal theme names
@@ -687,4 +712,174 @@ test("built-in basic theme serves all static assets with strict CSP and no exter
     expect(res.headers["content-type"]).toBe(expectedType);
     expect(res.body).not.toMatch(/https?:\/\//i);
   }
+});
+
+test("basic theme merges in-flight room messages by seq without dropping live SSE messages", async () => {
+  interface MockEl {
+    tag: string;
+    className: string;
+    type: string;
+    children: MockEl[];
+    listeners: Record<string, Array<() => void>>;
+    _text: string;
+    textContent: string;
+    appendChild(child: MockEl): MockEl;
+    addEventListener(name: string, fn: () => void): void;
+  }
+
+  const makeEl = (tag: string): MockEl => {
+    const el: MockEl = {
+      tag,
+      className: "",
+      type: "",
+      children: [],
+      listeners: {},
+      _text: "",
+      get textContent() {
+        return el.children.length > 0 ? el.children.map(c => c.textContent).join(" ") : el._text;
+      },
+      set textContent(value: string) {
+        el._text = value;
+        if (value === "") el.children.length = 0;
+      },
+      appendChild(child: MockEl) {
+        el.children.push(child);
+        return child;
+      },
+      addEventListener(name: string, fn: () => void) {
+        el.listeners[name] ??= [];
+        el.listeners[name]!.push(fn);
+      }
+    };
+    return el;
+  };
+
+  const elements = new Map<string, MockEl>();
+  for (const id of ["status", "counts", "needs-list", "rooms-list", "messages-room", "messages-list", "keepers-list", "workers-list"]) {
+    elements.set(id, makeEl("div"));
+  }
+
+  let resolveMessagesGet: ((value: unknown) => void) | null = null;
+  let pushSseChunk: ((chunk: string | null) => void) | null = null;
+  const sseQueue: Array<string | null> = [];
+  const sseWaiters: Array<(chunk: string | null) => void> = [];
+
+  pushSseChunk = chunk => {
+    const waiter = sseWaiters.shift();
+    if (waiter) waiter(chunk);
+    else sseQueue.push(chunk);
+  };
+
+  const nextSseChunk = () => new Promise<string | null>(resolve => {
+    if (sseQueue.length > 0) resolve(sseQueue.shift()!);
+    else sseWaiters.push(resolve);
+  });
+
+  const encoder = new TextEncoder();
+  const mockFetch = (url: string) => {
+    if (url === "/api/v1/snapshot") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          api: 1,
+          launch: "launch-1",
+          rev: 0,
+          needs: [],
+          rooms: [{ id: "room-1", name: "alpha", state: "open", keeper: null, agents: [] }],
+          keepers: [],
+          workers: []
+        })
+      });
+    }
+    if (url.startsWith("/api/v1/events")) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              const chunk = await nextSseChunk();
+              return chunk === null ? { done: true, value: undefined } : { done: false, value: encoder.encode(chunk) };
+            }
+          })
+        }
+      });
+    }
+    if (url.startsWith("/api/v1/rooms/room-1/messages")) {
+      return new Promise(resolve => {
+        resolveMessagesGet = (payload: unknown) => resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve(payload)
+        });
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const appSource = fs.readFileSync(path.resolve("themes/basic/app.js"), "utf8");
+  const sandbox = {
+    document: {
+      getElementById: (id: string) => elements.get(id) ?? null,
+      createElement: (tag: string) => makeEl(tag)
+    },
+    sessionStorage: {
+      getItem: (key: string) => key === "rooms.portal.token" ? "test-token" : null
+    },
+    fetch: mockFetch,
+    URLSearchParams,
+    TextDecoder,
+    setTimeout: () => 0,
+    encodeURIComponent
+  };
+  vm.runInNewContext(appSource, sandbox);
+
+  // Wait for snapshot render so the room button exists
+  await sleep(20);
+  const roomsList = elements.get("rooms-list")!;
+  expect(roomsList.children).toHaveLength(1);
+  const roomButton = roomsList.children[0]!.children[0]!;
+  expect(roomButton.listeners.click).toHaveLength(1);
+
+  // Click room -> starts GET /messages (held open in flight)
+  roomButton.listeners.click[0]!();
+  await sleep(10);
+  expect(resolveMessagesGet).not.toBeNull();
+
+  // Live SSE message seq 3 arrives BEFORE the GET /messages response settles
+  const liveEnvelope = {
+    api: 1,
+    launch: "launch-1",
+    rev: 1,
+    kind: "message",
+    payload: {
+      room_id: "room-1",
+      message: { seq: 3, room_id: "room-1", from: "claude:a", to: null, recipients: null, at: AT, body: "live during fetch" }
+    }
+  };
+  pushSseChunk!(`id: 1\nevent: message\ndata: ${JSON.stringify(liveEnvelope)}\n\n`);
+  await sleep(20);
+
+  // Now the older GET /messages page [seq 1, seq 2] arrives
+  resolveMessagesGet!({
+    api: 1,
+    room_id: "room-1",
+    messages: [
+      { seq: 1, room_id: "room-1", from: "claude:a", to: null, recipients: null, at: AT, body: "older-1" },
+      { seq: 2, room_id: "room-1", from: "claude:a", to: null, recipients: null, at: AT, body: "older-2" }
+    ],
+    has_more: false,
+    next_before: null
+  });
+  await sleep(20);
+
+  // All 3 messages must remain rendered in seq order
+  const rendered = elements.get("messages-list")!.children.map(li => li.textContent);
+  expect(rendered).toEqual([
+    "#1 claude:a older-1",
+    "#2 claude:a older-2",
+    "#3 claude:a live during fetch"
+  ]);
+  pushSseChunk!(null);
 });

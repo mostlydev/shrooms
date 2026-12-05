@@ -106,14 +106,14 @@ This is the durable room log. The HTTP live model stream (`GET /api/v1/events`),
 - Every request checks exact `Host` (`127.0.0.1:<port>`) and rejects foreign `Origin` headers with `403`. Every `/api/v1/*` request requires the token in `X-Portal-Token` or `Authorization: Bearer` (query parameters are refused with `401`).
 - Static theme files are served strictly from inside the validated theme folder with a fixed extension allowlist, `realpath` symlink containment, no access to `theme.json`, and a strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`).
 - `rooms portal --themes` lists built-in themes and `rooms portal [--theme NAME] --print` shows a theme's declared data sections and actions before running. Starting the portal refuses to run inside an agent session.
-- `GET /api/v1/meta`, `GET /api/v1/snapshot`, `GET /api/v1/rooms/<room-id>/messages`, and `GET /api/v1/events` enforce the theme's declared `uses.data` sections and never mutate the room or server databases. The event stream runs zero background polls while no client is connected.
+- `GET /api/v1/meta`, `GET /api/v1/snapshot`, `GET /api/v1/rooms/<room-id>/messages`, and `GET /api/v1/events` enforce the theme's declared `uses.data` sections and never mutate the room or server databases. Resuming `/api/v1/events` (via `after` or `Last-Event-ID`) requires a matching `launch` id; missing or mismatched `launch` (including a CLI snapshot cursor where `launch` is `null`) emits `reset`. The event stream runs zero background polls while no client is connected.
 
 ### What is sent
 
 One long-lived stream:
 
 ```
-GET /api/v1/events?after=<rev>          rooms events --all --follow --json
+GET /api/v1/events?after=<rev>&launch=<launch>   rooms events --all --follow --json
 ```
 
 Each event has a `rev` (a counter that only goes up within one run of the portal) and one of these kinds:

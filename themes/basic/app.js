@@ -34,6 +34,17 @@
     return typeof value === "string" && known.has(value) ? value : "unknown";
   }
 
+  function mergeMessages(existing, incoming) {
+    const bySeq = new Map();
+    for (const msg of existing || []) {
+      if (msg && typeof msg.seq === "number") bySeq.set(msg.seq, msg);
+    }
+    for (const msg of incoming || []) {
+      if (msg && typeof msg.seq === "number") bySeq.set(msg.seq, msg);
+    }
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, {
       headers: { "X-Portal-Token": token }
@@ -171,7 +182,8 @@
     renderMessages();
     try {
       const data = await apiGet(`/api/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=50`);
-      state.messagesByRoom.set(roomId, data.messages || []);
+      const existing = state.messagesByRoom.get(roomId) || [];
+      state.messagesByRoom.set(roomId, mergeMessages(existing, data.messages || []));
       renderMessages();
     } catch (err) {
       messagesRoomEl.textContent = `Could not load messages: ${err.message}`;
@@ -217,10 +229,7 @@
       case "message":
         if (payload && payload.room_id && payload.message) {
           const existing = state.messagesByRoom.get(payload.room_id) || [];
-          if (!existing.some(item => item.seq === payload.message.seq)) {
-            existing.push(payload.message);
-            state.messagesByRoom.set(payload.room_id, existing);
-          }
+          state.messagesByRoom.set(payload.room_id, mergeMessages(existing, [payload.message]));
         }
         break;
       case "removed":

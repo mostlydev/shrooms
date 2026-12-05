@@ -197,7 +197,8 @@ export class PortalStream {
       return () => {};
     }
 
-    const launchMismatch = options.launch !== undefined && options.launch !== this.launch;
+    const wantsResume = options.after !== undefined || options.launch !== undefined;
+    const launchMismatch = wantsResume && options.launch !== this.launch;
     if (this.lastSnapshot === null) {
       this.initializeBaseline();
     } else {
