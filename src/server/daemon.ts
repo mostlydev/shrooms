@@ -553,6 +553,16 @@ export class Server {
           }
         }
         how = "after_interrupt";
+        // An ACP turn can report completion before the outstanding write's
+        // callback settles. Keep the control fence through the actual write.
+        const pendingCancel = handle.pendingControlWrite?.();
+        if (pendingCancel) {
+          const settled = await boundedControl(pendingCancel.then(() => true, () => false), this.controlTimeoutMs);
+          if (settled !== true) {
+            this.finishSteer(request, "not_delivered", { error: "interrupt_write_unconfirmed" });
+            return;
+          }
+        }
       } else if (result.outcome !== "not_busy" || state() !== "idle") {
         this.finishSteer(request, "not_delivered", { error: result.error ?? `interrupt_${result.outcome}` });
         return;

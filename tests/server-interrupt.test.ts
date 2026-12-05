@@ -1508,6 +1508,12 @@ test.each(["claude", "antigravity"] as const)("%s delivers a pending steer befor
   const out = captureStdout();
   await handleServerCommand(parseCommand(["server", "steer", "--status", pending.request_id, "--wait", "1", "--json"]), { liveness: f.liveness });
   expect(JSON.parse(out())).toMatchObject({ status: "accepted", how: "next_turn", generation: 1, native_turn_id: expect.any(String) });
+  const previous = out().length;
+  await handleServerCommand(parseCommand(["server", "turn", f.workerId, "--json"]), { liveness: f.liveness });
+  const turn = JSON.parse(out().slice(previous));
+  expect(turn.steer_receipts).toEqual([{ request_id: pending.request_id, status: "accepted", how: "next_turn",
+    generation: 1, native_turn_id: expect.any(String), error: null }]);
+  expect(JSON.stringify(turn)).not.toContain("switch to review");
   expect(f.handle.prompts).toHaveLength(2);
   expect(f.handle.prompts[1]).toContain("switch to review");
   f.endTurn();
@@ -1641,4 +1647,24 @@ test("steer rejects empty and oversized UTF-8 text before creating a request", a
   await expect(f.steer("   ")).rejects.toThrow(/non-empty/);
   await expect(f.steer("😀".repeat(2049))).rejects.toThrow(/8 KiB/);
   expect(f.store.workerSteers(f.workerId, 1)).toHaveLength(0);
+});
+
+test("a confirmed interrupt still fences its steer until the native cancel write has settled", async () => {
+  let release!: () => void;
+  const write = new Promise<void>(resolve => { release = resolve; });
+  let pending = true;
+  const writeDone = write.finally(() => { pending = false; });
+  const f = await steerFixture("antigravity", {
+    onInterrupt: handle => {
+      (handle as ControllableHandle & Required<Pick<WorkerHandle, "pendingControlWrite">>).pendingControlWrite =
+        () => pending ? writeDone : null;
+    }
+  });
+  const queued = await f.steer("wait for the cancel write", { interrupt: true });
+  expect(queued.status).toBe("queued");
+  expect(f.handle.activeTurn).toBeNull();
+  expect(f.handle.prompts).toEqual(["original turn"]);
+  release();
+  await until(() => f.store.controlRequest(queued.request_id)?.state === "completed");
+  expect(f.store.controlRequest(queued.request_id)).toMatchObject({ outcome: "accepted", delivery_mode: "after_interrupt" });
 });

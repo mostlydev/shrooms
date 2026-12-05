@@ -301,8 +301,9 @@ The command waits briefly (override with `--timeout S`) and returns the delivery
 receipt or a queued request ID. Use `tt server steer --status <request-id>
 [--wait S] [--json]` for the final receipt. Accepted means the harness started
 or joined a turn, not that the worker acted. Waiting steers are counted
-separately in server status, `tt server turn` and chat `/who`. The body is
-cleared from the control row when settled. The authorized room gets a
+separately in server status, `tt server turn` and chat `/who`. The turn view
+also lists the latest ten receipts without their bodies. The body is cleared
+from the control row when settled. The authorized room gets a
 `worker_steered` event with the outcome and a bounded excerpt that wakes
 nobody. Steer receipts are not visitor replies and do not use `tt room replies`.
 
