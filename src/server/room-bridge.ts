@@ -16,6 +16,8 @@ import { durationLabel, type WorkerAttentionNotice } from "./worker-attention.js
 
 export interface RoomBridge {
   noticeAttention?(input: WorkerAttentionNotice): void;
+  /** Room scope for new turn content. Null means operator-only. */
+  workerTurnRoom?(input: { cwd: string; harness: Harness; session_id: string | null; pid: number; process_started_at: string }): string | null;
   /** fenceManagedDelivery for one batch, proven by this generation's endpoint and token. */
   fence(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
     transition: "writing" | "written" | "unsent" }): void;
@@ -169,6 +171,7 @@ export function heldWorkerDigestText(entries: ReadonlyArray<HeldWorkerDigestEntr
 export function createRoomBridge(service: TalkingStickService, options: { dataDir?: string; hostId?: string } = {}): RoomBridge {
   const hostId = options.hostId ?? os.hostname();
   return {
+    workerTurnRoom: input => service.workerTurnRoom(input),
     fence: (input) => { service.fenceManagedBatch(input); },
     recover(input) {
       const harnessSessionId = `harness:${input.session_id}`;

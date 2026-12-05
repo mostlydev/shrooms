@@ -401,7 +401,7 @@ test.each(["missing-session", "wrong-session"])("review: a live Grok process doe
   expect(await handle.probe()).toBe("unknown");
 });
 
-test("observes this turn without forwarding raw frame content", async () => {
+test("selects turn detail without forwarding foreign frames", async () => {
   const f = fixture();
   const handle = await f.start();
   const { events } = f;
@@ -414,6 +414,8 @@ test("observes this turn without forwarding raw frame content", async () => {
     ["tool_output", "i-observe", "tool-1"],
     ["tool_ended", "i-observe", "tool-1"]
   ]);
-  expect(activity.some(event => event.tool_label === "private-tool")).toBe(true);
-  expect(JSON.stringify(activity)).not.toMatch(/private-(?:output|foreign|thought|result|text)/);
+  expect(JSON.stringify(activity)).toContain("private-");
+  expect(JSON.stringify(activity)).not.toContain("private-foreign");
+  expect(activity.every(event => Object.keys(event).every(key =>
+    ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });

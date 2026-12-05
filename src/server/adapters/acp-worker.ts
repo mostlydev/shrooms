@@ -3,6 +3,7 @@ import type { InputOutcome, WorkerEvent, WorkerHandle } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AcpError, AcpRpc, acpObject, type AcpObject } from "./acp-rpc.js";
 import type { ManagedProcess } from "./process.js";
+import { turnDetail } from "./turn-content.js";
 
 interface Turn {
   id: string;
@@ -107,10 +108,16 @@ export class AcpWorkerHandle implements WorkerHandle {
         kind === "plan" ? "plan" : !id || (kind !== "tool_call" && kind !== "tool_call_update") ? "session_update" :
           update.status === "completed" || update.status === "failed" || update.status === "cancelled" ? "tool_ended" :
             kind === "tool_call" ? "tool_started" : "tool_output";
-      const label = typeof update.title === "string" && id && (kind === "tool_call" || kind === "tool_call_update")
-        ? update.title.slice(0, 160) : undefined;
-      this.emit({ type: "activity", native_turn_id: turn.id, kind: activity,
-        activity_id: id, ...(label ? { tool_label: label } : {}) });
+      let detail: ReturnType<typeof turnDetail>;
+      if (activity !== "session_update") {
+        const content = Array.isArray(update.content) ? update.content.map(value => {
+          const item = acpObject(value);
+          return item.type === "content" ? item.content : item;
+        }) : acpObject(update.content).text ?? update.content;
+        detail = turnDetail(update.title,
+          content ?? (activity === "tool_started" ? acpObject(update.rawInput).command : update.rawOutput));
+      }
+      this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id, detail });
       return;
     }
     if (typeof message.id !== "number" && typeof message.id !== "string") return;

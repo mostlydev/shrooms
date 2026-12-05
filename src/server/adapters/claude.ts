@@ -9,6 +9,7 @@ import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess,
   type TurnActivity, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
+import { turnDetail } from "./turn-content.js";
 
 // Claude Code headless: `claude -p` speaking stream-json on stdin and stdout,
 // with the user's own settings and login. Permission prompts come back as
@@ -179,7 +180,7 @@ class ClaudeHandle implements WorkerHandle {
   private controls = new Map<string, ControlWaiter>();
   private pendingApprovals = new Map<string, Json>();
   /** The input being run, and whether its turn has shown output yet. */
-  private turn: { input_id: string; started: boolean; interruptRequested: boolean } | null = null;
+  private turn: { input_id: string; started: boolean; interruptRequested: boolean; streamedText?: boolean; streamedThought?: boolean } | null = null;
   private turnEnds: Array<(outcome: "success" | "error" | "interrupted" | "unconfirmed") => void> = [];
   private closed = false;
   private overflowed = false;
@@ -288,28 +289,41 @@ class ClaudeHandle implements WorkerHandle {
     }
     const turn = this.turn;
     if (!turn) return;
-    const activity = (kind: TurnActivity, id?: unknown, tool?: unknown) => {
+    const activity = (kind: TurnActivity, id?: unknown, tool?: unknown, text?: unknown) => {
       this.emit({ type: "activity", native_turn_id: turn.input_id, kind,
-        activity_id: typeof id === "string" ? id : undefined, ...(typeof tool === "string" ? { tool_label: tool.slice(0, 160) } : {}) });
+        activity_id: typeof id === "string" ? id : undefined, detail: turnDetail(tool, text) });
     };
     if (type === "stream_event") {
       const event = object(message.event);
       const delta = object(event.delta);
       if (event.type === "content_block_delta") {
-        if (delta.type === "text_delta" || delta.type === "input_json_delta") activity("text");
-        else if (delta.type === "thinking_delta") activity("thought");
+        if (delta.type === "text_delta") {
+          turn.streamedText = true;
+          activity("text", undefined, undefined, delta.text);
+        }
+        else if (delta.type === "input_json_delta") activity("text");
+        else if (delta.type === "thinking_delta") {
+          turn.streamedThought = true;
+          activity("thought", undefined, undefined, delta.thinking);
+        }
       }
     } else if (type === "assistant" || type === "user") {
       const content = object(message.message).content;
       for (const raw of Array.isArray(content) ? content : []) {
         const block = object(raw);
-        if (type === "assistant" && block.type === "text") activity("text");
-        if (type === "assistant" && block.type === "thinking") activity("thought");
-        if (type === "assistant" && block.type === "tool_use" && typeof block.id === "string") activity("tool_started", block.id, block.name);
-        if (type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") activity("tool_ended", block.tool_use_id);
+        // Claude supplies assembled assistant messages after its stream deltas.
+        // Use their text only when that assistant message did not stream it.
+        if (type === "assistant" && block.type === "text" && !turn.streamedText) activity("text", undefined, undefined, block.text);
+        if (type === "assistant" && block.type === "thinking" && !turn.streamedThought) activity("thought", undefined, undefined, block.thinking);
+        if (type === "assistant" && block.type === "tool_use" && typeof block.id === "string") activity("tool_started", block.id, block.name, object(block.input).command);
+        if (type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") activity("tool_ended", block.tool_use_id, undefined, block.content);
+      }
+      if (type === "assistant") {
+        turn.streamedText = false;
+        turn.streamedThought = false;
       }
     } else if (type === "tool_progress" && typeof message.tool_use_id === "string") {
-      activity("tool_output", message.tool_use_id, message.tool_name);
+      activity("tool_output", message.tool_use_id, message.tool_name, message.output);
     }
   }
 

@@ -8,6 +8,7 @@ import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, Tr
 import type { GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, type WorkerAttentionNotice } from "./worker-attention.js";
+import { TurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
@@ -181,6 +182,7 @@ export class Server {
   private readonly sessionsStarted = new Set<string>();
   /** Bumped by every state a generation's own events report, so a late submit result never overrides it. */
   private readonly stateVersion = new Map<string, number>();
+  private readonly turnLogs = new Map<string, TurnLog>();
   private readonly turnObservation = new Map<string, TurnObservation>();
   private readonly toolNoticeMs: number;
   private readonly queueNoticeMs: number;
@@ -997,6 +999,7 @@ export class Server {
     this.reportedState.set(worker.worker_id, "idle");
     this.activeTurn.delete(worker.worker_id);
     this.turnObservation.delete(worker.worker_id);
+    this.turnLogs.delete(worker.worker_id);
     this.probeUnknown.delete(worker.worker_id);
     if (supervised) this.deliveryTokens.set(worker.worker_id, { generation, ...supervised });
     handle.onEvent((event) => this.onEvent(worker.worker_id, generation, event));
@@ -1080,6 +1083,30 @@ export class Server {
     });
   }
 
+  private startTurnLog(workerId: string, handle: WorkerHandle, at: string): void {
+    if (!this.stateDir) return;
+    this.turnLogs.delete(workerId);
+    try {
+      const spec = JSON.parse(this.store.worker(workerId)?.spec_json ?? "{}") as Partial<WorkerSpec>;
+      let roomId: string | null = null;
+      try {
+        if (spec.cwd && spec.harness) roomId = this.bridge?.workerTurnRoom?.({ cwd: spec.cwd, harness: spec.harness,
+          session_id: handle.sessionId(), pid: handle.pid, process_started_at: handle.processStartedAt }) ?? null;
+      } catch { /* unknown room: operator-only */ }
+      this.turnLogs.set(workerId, new TurnLog(workerTurnLogPath(this.stateDir, workerId), at, roomId));
+    } catch {
+      // Observation failure must not stop a worker or put frame content in a shared log.
+    }
+  }
+
+  private logTurn(workerId: string, kind: TurnLogEvent["kind"], at: string, detail?: { tool?: string; text?: string }): void {
+    try {
+      this.turnLogs.get(workerId)?.append(kind, at, detail);
+    } catch {
+      this.turnLogs.delete(workerId);
+    }
+  }
+
   private onEvent(workerId: string, generation: number, event: WorkerEvent): void {
     const handle = this.handles.get(workerId);
     // Events from an older generation never touch the current one.
@@ -1103,6 +1130,7 @@ export class Server {
         if (observed?.nativeId === event.native_turn_id) break;
         const turn = observed?.nativeId === null ? observed : new TurnObservation(at);
         turn.nativeId = event.native_turn_id;
+        if (turn !== observed) this.startTurnLog(workerId, handle, turn.startedAt);
         this.activeTurn.set(workerId, event.native_turn_id);
         this.reportedState.set(workerId, "busy");
         this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
@@ -1112,7 +1140,8 @@ export class Server {
       case "activity": {
         const turn = this.turnObservation.get(workerId);
         if (!turn || turn.nativeId !== event.native_turn_id) break;
-        turn.activity(event.kind, event.activity_id, at, event.tool_label);
+        turn.activity(event.kind, event.activity_id, at, event.detail?.tool?.slice(0, 160));
+        if (event.kind !== "session_update") this.logTurn(workerId, event.kind, at, event.detail);
         this.observeTurn(workerId, generation, at, turn);
         break;
       }
@@ -1121,6 +1150,8 @@ export class Server {
         const active = this.activeTurn.get(workerId);
         if (active && active !== event.native_turn_id) break;
         this.activeTurn.delete(workerId);
+        this.logTurn(workerId, "turn_completed", at, { text: event.outcome });
+        this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
         report("idle", { last_model_activity_at: at, turn_started_at: null, turn_phase: null, tool_started_at: null });
         if (this.store.db.prepare(`SELECT 1 FROM inputs
@@ -1153,12 +1184,14 @@ export class Server {
         const turn = this.turnObservation.get(workerId);
         if (turn) {
           turn.activity("permission_requested", event.native_request_id);
+          this.logTurn(workerId, "permission_requested", at);
           this.observeTurn(workerId, generation, at, turn);
         }
         void this.deliverAnswer(handle, approvalId, event.native_request_id, "deny", DENY_NOTE).then((answer) => {
           inFlight.delete(event.native_request_id);
           if (turn && this.handles.get(workerId) === handle && this.turnObservation.get(workerId) === turn) {
             turn.activity("permission_resolved", event.native_request_id);
+            this.logTurn(workerId, "permission_resolved", this.at());
             this.observeTurn(workerId, generation, this.at(), turn);
           }
           // Undelivered, the worker may still be waiting on the prompt: it is
@@ -1233,6 +1266,7 @@ export class Server {
     this.activeTurn.delete(workerId);
     this.turnObservation.delete(workerId);
     this.queueEpisodes.delete(workerId);
+    this.turnLogs.delete(workerId);
     this.denying.delete(`${workerId}\u0000${handle.generation}`);
     const delivery = this.deliveryTokens.get(workerId);
     if (delivery?.generation === handle.generation) {
@@ -1356,7 +1390,9 @@ export class Server {
       if ((outcome === "accepted" || outcome === "written") && !busy &&
           this.handles.get(workerId) === handle && (this.stateVersion.get(workerId) ?? 0) === version) {
         this.reportedState.set(workerId, "busy");
-        this.observeTurn(workerId, handle.generation, this.at(), undefined, "busy");
+        const at = this.at();
+        this.startTurnLog(workerId, handle, at);
+        this.observeTurn(workerId, handle.generation, at, undefined, "busy");
       }
     }
   }
@@ -1437,7 +1473,9 @@ export class Server {
     if ((outcome === "accepted" || outcome === "written") && mode === "start_turn" && !busy &&
         this.handles.get(workerId) === handle && (this.stateVersion.get(workerId) ?? 0) === version) {
       this.reportedState.set(workerId, "busy");
-      this.observeTurn(workerId, generation, this.at(), undefined, "busy");
+      const at = this.at();
+      this.startTurnLog(workerId, handle, at);
+      this.observeTurn(workerId, generation, at, undefined, "busy");
     }
     return { input_id: inputId, outcome };
   }
