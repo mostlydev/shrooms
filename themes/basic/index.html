@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>shrooms portal</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>shrooms portal</h1>
+      <p id="status" class="status">Connecting…</p>
+    </div>
+    <div id="counts" class="counts"></div>
+  </header>
+
+  <main class="layout">
+    <section class="panel" aria-labelledby="needs-heading">
+      <h2 id="needs-heading">Needs attention</h2>
+      <ul id="needs-list" class="list"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="rooms-heading">
+      <h2 id="rooms-heading">Rooms</h2>
+      <ul id="rooms-list" class="list"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="messages-heading">
+      <h2 id="messages-heading">Messages</h2>
+      <p id="messages-room" class="muted">Select a room to inspect recent messages.</p>
+      <ul id="messages-list" class="list"></ul>
+    </section>
+
+    <section class="panel" aria-labelledby="keepers-heading">
+      <h2 id="keepers-heading">Keepers &amp; workers</h2>
+      <ul id="keepers-list" class="list"></ul>
+      <ul id="workers-list" class="list"></ul>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

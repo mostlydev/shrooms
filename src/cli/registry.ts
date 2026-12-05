@@ -27,7 +27,7 @@ import {
 import { handleInstructionsCommand } from "./instructions-commands.js";
 import { handleMsgCommand } from "./msg-commands.js";
 import { handleNotesCommand } from "./notes-commands.js";
-import { handlePortalSnapshot } from "./portal-commands.js";
+import { handlePortalCommand, handlePortalSnapshot, PORTAL_USAGE } from "./portal-commands.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
 import {
   handleEventsCommand,
@@ -73,7 +73,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "set", "room", "list", "snapshot", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -372,6 +372,12 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     usage: "tt snapshot --json",
     description: "Read the host-wide room, keeper and worker model without changing the profile.",
     handler: ({ parsed }) => handlePortalSnapshot(parsed)
+  },
+  {
+    name: "portal", needsRuntime: false, startupMaintenance: false, internal: false,
+    usage: PORTAL_USAGE,
+    description: "Run the local loopback web portal for a built-in theme (read-only API and live stream). Operator shell only.",
+    handler: ({ parsed }) => handlePortalCommand(parsed)
   },
   {
     name: "events",

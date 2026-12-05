@@ -21,6 +21,7 @@ try {
   fs.copyFileSync("package.json", path.join(stage, "package.json"));
   fs.copyFileSync("LICENSE.md", path.join(stage, "LICENSE.md"));
   fs.cpSync("skills", path.join(stage, "skills"), { recursive: true });
+  fs.cpSync("themes", path.join(stage, "themes"), { recursive: true });
   fs.mkdirSync(path.join(stage, "scripts"));
   fs.copyFileSync("scripts/install.sh", path.join(stage, "scripts/install.sh"));
   const commands = [executable];
@@ -30,7 +31,7 @@ try {
   }
   const archive = `${name}.tar.gz`;
   // Relative paths: GNU tar reads a "C:" drive prefix as a remote host.
-  execFileSync("tar", ["-czf", archive, "-C", path.basename(stage), ...commands, "package.json", "LICENSE.md", "skills", "scripts"], { cwd: output });
+  execFileSync("tar", ["-czf", archive, "-C", path.basename(stage), ...commands, "package.json", "LICENSE.md", "skills", "themes", "scripts"], { cwd: output });
   const digest = createHash("sha256").update(fs.readFileSync(path.join(output, archive))).digest("hex");
   fs.writeFileSync(path.join(output, `${name}.sha256`), `${digest}  ${archive}\n`);
   console.log(path.join(output, archive));

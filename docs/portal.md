@@ -1,6 +1,6 @@
 # The portal: one data, event and action layer, with pluggable themes
 
-Status: P1 implemented. The snapshot model, read-only CLI export, cross-room event follower and chat overview are available. The HTTP portal and themes are planned. Each stage in the plan below lands as its own pull request and updates this page to say what is built.
+Status: P1 and P2 implemented. The snapshot model, read-only CLI export, cross-room event follower, chat overview, local loopback HTTP portal (`rooms portal`), live change stream with resume and reset, and theme folder validation are available. Actions (P3) and default/second design themes (P4–P5) are planned. Each stage in the plan below lands as its own pull request and updates this page to say what is built.
 
 ## What it is for
 
@@ -97,14 +97,23 @@ Needs are ranked as open blockers, held workers, reconfirmations, then informati
 {"api":1,"rev":413,"event":{"event_seq":413,"room_id":"…","event_type":"message_sent"}}
 ```
 
-This is the durable room log. The stream of model object changes, reconnect resets and driver-generated revisions below are P2.
+This is the durable room log. The HTTP live model stream (`GET /api/v1/events`), reconnect replay/reset and idle pause are implemented in P2.
+
+### P2 HTTP portal behavior
+
+- `rooms portal [--theme NAME] [--port N] [--no-open]` listens on `127.0.0.1` only, generates a per-run 256-bit in-memory token, writes an owner-only (`0600`) launch page inside `<dataDir>/portal-launch` (`0700`) with a single-use 60-second launch code, and deletes the launch file on first `POST /launch` or expiry.
+- `POST /launch` verifies exact `Host`, rejects web `Origin` headers (accepting only absent or `Origin: null` from the local launch file), consumes the code once, and stores the portal token in the origin's `sessionStorage` with a nonce CSP before redirecting to `/`. No cookies are set and the token never appears in URLs or command arguments.
+- Every request checks exact `Host` (`127.0.0.1:<port>`) and rejects foreign `Origin` headers with `403`. Every `/api/v1/*` request requires the token in `X-Portal-Token` or `Authorization: Bearer` (query parameters are refused with `401`).
+- Static theme files are served strictly from inside the validated theme folder with a fixed extension allowlist, `realpath` symlink containment, no access to `theme.json`, and a strict CSP (`default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`).
+- `rooms portal --themes` lists built-in themes and `rooms portal [--theme NAME] --print` shows a theme's declared data sections and actions before running. Starting the portal refuses to run inside an agent session.
+- `GET /api/v1/meta`, `GET /api/v1/snapshot`, `GET /api/v1/rooms/<room-id>/messages`, and `GET /api/v1/events` enforce the theme's declared `uses.data` sections and never mutate the room or server databases. Resuming `/api/v1/events` (via `after` or `Last-Event-ID`) requires a matching `launch` id; missing or mismatched `launch` (including a CLI snapshot cursor where `launch` is `null`) emits `reset`. The event stream runs zero background polls while no client is connected.
 
 ### What is sent
 
 One long-lived stream:
 
 ```
-GET /api/v1/events?after=<rev>          rooms events --all --follow --json
+GET /api/v1/events?after=<rev>&launch=<launch>   rooms events --all --follow --json
 ```
 
 Each event has a `rev` (a counter that only goes up within one run of the portal) and one of these kinds:

@@ -2333,7 +2333,7 @@ export async function runChatSession(
             }),
             ...(attention.length > 12 ? [`  ${attention.length - 12} more need attention`] : []),
             ...(snapshot.workers_problem ? [sanitizeChatText(snapshot.workers_problem)] : []),
-            "Browse with /rooms. Export with tt snapshot --json."
+            "Browse with /rooms. Export with tt snapshot --json, or run rooms portal in your shell."
           ].join("\n"));
         } catch (error) {
           print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);

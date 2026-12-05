@@ -14,6 +14,7 @@ changes will be called out under **Breaking changes**.
 ### Added
 
 - `rooms snapshot --json` exports the host’s rooms, keepers, goals, blockers and workers without changing the profile. `rooms events --all --follow --json` follows the durable host event log, and `/snapshot` in chat summarizes what needs attention.
+- `rooms portal` runs a read-only local loopback (`127.0.0.1`) HTTP portal with a per-run 256-bit in-memory token, owner-only single-use launch page, exact `Host`/`Origin` enforcement, strict CSP, validated static theme serving (`themes/basic`, `--themes`, `--print`), `/api/v1/meta`, `/api/v1/snapshot`, `/api/v1/rooms/<room-id>/messages`, and live `/api/v1/events` SSE streaming with 1,000-event ring-buffer resume, `reset` recovery, and zero polling when idle. Refuses to start inside an agent session.
 
 ### Fixed
 

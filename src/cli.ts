@@ -87,7 +87,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   }
 
   // The portal's read surfaces must never migrate, pulse presence or flush a wake.
-  if (command.name === "snapshot") {
+  if (command.name === "snapshot" || command.name === "portal") {
     await command.handler({ parsed, cliEntryUrl: import.meta.url });
     return;
   }
