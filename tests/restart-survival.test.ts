@@ -599,4 +599,56 @@ describe("G9 Slice 1: simulated restart survival", () => {
     expect(notice).not.toContain("--fresh");
     expect(notice).not.toContain("Starting fresh drops");
   });
+
+  test("a superseded older fresh retry completing must not consume a newer restart --fresh", async () => {
+    const h = createRestartHarness({ serverOptions: { startRetryBaseMs: 0, tickWaitMs: 20 } });
+    h.addWorker("w1", "claude");
+    const server = h.boot();
+    h.store.requestRestart("w1", true, OP, h.now().toISOString());
+    h.adapters.claude.queue("w1", { kind: "error", error: new TransientStartError("start_timeout", "timeout") });
+    await server.tick();
+    expect(h.store.latestGeneration("w1")?.state).toBe("retrying");
+
+    const adapter = h.adapters.claude;
+    const original = adapter.start.bind(adapter);
+    let finish!: () => void;
+    const release = new Promise<void>((resolve) => { finish = resolve; });
+    adapter.start = async (spec, generation, onSpawn) => {
+      const handle = await original(spec, generation, onSpawn);
+      await release;
+      return handle;
+    };
+    await server.tick();
+    h.store.requestRestart("w1", true, OP, h.now().toISOString());
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(h.store.worker("w1")).toMatchObject({ restart_next: 1, fresh_next: 1, hold_reason: null });
+    adapter.start = original;
+    await server.tick();
+    expect(h.adapters.claude.calls.map((call) => call.resume)).toEqual([undefined, undefined, undefined]);
+    expect(server.handle("w1")?.generation).toBe(2);
+  });
+
+  test("a definite failure from a superseded retry must not hold a newer restart", async () => {
+    const h = createRestartHarness({ serverOptions: { startRetryBaseMs: 0, tickWaitMs: 20 } });
+    h.addWorker("w1", "claude");
+    const server = h.boot();
+    h.adapters.claude.queue("w1", { kind: "error", error: new TransientStartError("auth_probe_failed", "timeout") });
+    await server.tick();
+
+    let finish!: () => void;
+    const release = new Promise<void>((resolve) => { finish = resolve; });
+    h.adapters.claude.start = async () => {
+      await release;
+      throw new AuthModeError("wrong_auth_mode", "old start rejected");
+    };
+    await server.tick();
+    h.store.requestRestart("w1", true, OP, h.now().toISOString());
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(h.store.worker("w1")).toMatchObject({ restart_next: 1, fresh_next: 1, hold_reason: null });
+    expect(h.store.latestGeneration("w1")?.ended_at).not.toBeNull();
+  });
 });

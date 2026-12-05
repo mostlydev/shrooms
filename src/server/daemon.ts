@@ -698,14 +698,19 @@ export class Server {
         }, signal);
     } catch (error) {
       this.starting.delete(worker.worker_id);
+      const childStillPresent = (): boolean => {
+        if (spawned === null) return false;
+        const deadChild: SpawnedProcess = spawned;
+        return this.processLiveness(deadChild.pid, deadChild.processStartedAt) !== "gone";
+      };
       if (this.shuttingDown || signal.aborted) {
-        if (spawned !== null) {
-          const deadChild: SpawnedProcess = spawned;
-          if (this.processLiveness(deadChild.pid, deadChild.processStartedAt) !== "gone") return;
-        }
+        if (childStillPresent()) return;
         this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
         return;
       }
+      const isCurrentControl = (row: WorkerRow | null): boolean =>
+        Boolean(row && row.desired === "running" && !row.hold_reason &&
+          row.desired_version === worker.desired_version && !row.restart_next);
       // Transient startup timeout or auth-probe failure: retry boundedly inside this
       // same generation after confirming any spawned child is definitively gone.
       if (error instanceof TransientStartError) {
@@ -724,8 +729,7 @@ export class Server {
           }
         }
         const liveWorker = this.store.worker(worker.worker_id);
-        if (!liveWorker || liveWorker.desired !== "running" || liveWorker.hold_reason ||
-            liveWorker.desired_version !== worker.desired_version || liveWorker.restart_next) {
+        if (!isCurrentControl(liveWorker)) {
           this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
           return;
         }
@@ -748,49 +752,82 @@ export class Server {
         }
         const holdReason: HoldReason = error.kind === "auth_probe_failed" ? "auth_check_failed" : "start_timeout";
         const detail = { reason: holdReason, error: error.message, attempts: nextAttempt, ...(rpc ? { rpc } : {}) };
-        this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
-        this.store.hold(worker.worker_id, holdReason, this.at());
-        this.store.audit(this.at(), "server", holdReason, worker.worker_id, { generation, ...detail });
+        this.store.transaction(() => {
+          this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
+          if (isCurrentControl(this.store.worker(worker.worker_id))) {
+            this.store.hold(worker.worker_id, holdReason, this.at());
+          }
+          this.store.audit(this.at(), "server", holdReason, worker.worker_id, { generation, ...detail });
+        });
         return;
       }
+      // Definite failure: preserve the live/unverified-child fence if a spawned child
+      // was not confirmed gone, and never overwrite worker state for a newer control version.
+      const keepChildFence = childStillPresent();
       // Not on a subscription login: held for the operator, never retried as a crash.
       if (error instanceof AuthModeError) {
-        this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: error.reason, error: error.message });
-        this.store.hold(worker.worker_id, error.reason, this.at());
-        this.store.audit(this.at(), "server", error.reason, worker.worker_id, { generation, error: error.message });
+        this.store.transaction(() => {
+          if (!keepChildFence) {
+            this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: error.reason, error: error.message });
+          }
+          if (isCurrentControl(this.store.worker(worker.worker_id))) {
+            this.store.hold(worker.worker_id, error.reason, this.at());
+          }
+          this.store.audit(this.at(), "server", error.reason, worker.worker_id, { generation, error: error.message });
+        });
         return;
       }
       if (error instanceof WorkerExecutableError) {
-        this.store.endGeneration(worker.worker_id, generation, this.at(), {
-          reason: "start_failed", error: error.message, executable_env: error.envName
+        this.store.transaction(() => {
+          if (!keepChildFence) {
+            this.store.endGeneration(worker.worker_id, generation, this.at(), {
+              reason: "start_failed", error: error.message, executable_env: error.envName
+            });
+          }
+          if (isCurrentControl(this.store.worker(worker.worker_id))) {
+            this.store.hold(worker.worker_id, "start_failed", this.at());
+          }
         });
-        this.store.hold(worker.worker_id, "start_failed", this.at());
         return;
       }
       if (error instanceof StartProtocolError) {
         const rpc = sanitizeRpcFailure(error.rpc);
         const detail = { reason: "start_failed", error: error.message, ...(rpc ? { rpc } : {}) };
-        this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
-        this.store.audit(this.at(), "server", "start_protocol_error", worker.worker_id, { generation, ...detail });
-        if (resume && isResumeRpcMethod(rpc?.method)) {
-          this.store.hold(worker.worker_id, "resume_failed", this.at());
-        } else {
-          this.store.hold(worker.worker_id, "protocol_error", this.at());
-        }
+        this.store.transaction(() => {
+          if (!keepChildFence) this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
+          this.store.audit(this.at(), "server", "start_protocol_error", worker.worker_id, { generation, ...detail });
+          if (isCurrentControl(this.store.worker(worker.worker_id))) {
+            if (resume && isResumeRpcMethod(rpc?.method)) {
+              this.store.hold(worker.worker_id, "resume_failed", this.at());
+            } else {
+              this.store.hold(worker.worker_id, "protocol_error", this.at());
+            }
+          }
+        });
         return;
       }
-      this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "start_failed", error: String(error) });
-      if (resume) this.store.hold(worker.worker_id, "resume_failed", this.at());
-      else this.crashed(worker.worker_id, { reason: "start_failed", error: String(error) });
+      this.store.transaction(() => {
+        if (!keepChildFence) this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "start_failed", error: String(error) });
+        if (isCurrentControl(this.store.worker(worker.worker_id))) {
+          if (resume) this.store.hold(worker.worker_id, "resume_failed", this.at());
+          else this.crashed(worker.worker_id, { reason: "start_failed", error: String(error) });
+        }
+      });
       return;
     }
     this.starting.delete(worker.worker_id);
-    this.store.transaction(() => {
+    const superseded = this.store.transaction(() => {
       this.store.updateGeneration(worker.worker_id, generation, { pid: handle.pid, process_started_at: handle.processStartedAt,
         pgid: handle.pgid, session_id: handle.sessionId() ?? resume ?? null, state: resume ? "starting" : "idle" });
-      this.store.setNextStart(worker.worker_id, null);
-      if (worker.fresh_next) this.store.clearFresh(worker.worker_id);
+      const latestWorker = this.store.worker(worker.worker_id);
+      const stillCurrent = Boolean(latestWorker && latestWorker.desired === "running" &&
+        latestWorker.desired_version === worker.desired_version && !latestWorker.restart_next);
+      if (stillCurrent) {
+        this.store.setNextStart(worker.worker_id, null);
+        if (worker.fresh_next) this.store.clearFresh(worker.worker_id);
+      }
       this.store.audit(this.at(), "server", "start", worker.worker_id, { generation, pid: handle.pid, resumed: Boolean(resume) });
+      return !stillCurrent;
     });
     this.handles.set(worker.worker_id, handle);
     // A start that finished as the daemon stopped is stopped straight away.
@@ -805,7 +842,7 @@ export class Server {
     handle.onEvent((event) => this.onEvent(worker.worker_id, generation, event));
     // A control change while it started wins: the start was for an older version.
     const current = this.store.worker(worker.worker_id);
-    if (!current || current.desired !== "running" || current.desired_version !== worker.desired_version) {
+    if (superseded || !current || current.desired !== "running" || current.desired_version !== worker.desired_version || current.restart_next) {
       await this.stopHandle(worker.worker_id, handle);
       return;
     }
