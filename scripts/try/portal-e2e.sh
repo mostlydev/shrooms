@@ -134,10 +134,12 @@ REAL scratch daemon, two fake ACP agents, one local fake keeper. No model or log
 Open the portal launch file printed below in your browser within 60 seconds.
 
 1. In alpha, send "fixture room hello" to Room. Next send "fixture member hello"
-   to alpha's agy. Expect two posted rows and the separate "alpha echo: ..." replies
-   on the stream. Neither echo is drawn locally.
+   to alpha's agy. Each send shows "Posted…" and empties the box. Expect two
+   posted rows and separate "alpha echo: ..." replies on the stream, not local echo.
 2. Open fixture-keeper, send "fixture keeper hello", and expect the question and
    "keeper echo: fixture keeper hello" in its private conversation, not in alpha.
+   A delivery word may arrive later than the question. Leave the keeper view and
+   return: the same question and reply should appear once each.
 3. In alpha, send "fixture lock" to its agy. This deliberately leaves a tool open.
    Send "fixture waiting" to the same agy. Look for one waiting input with an older
    age, the running tool, and both needs. The tool/queue thresholds are 2 seconds,
@@ -145,17 +147,29 @@ Open the portal launch file printed below in your browser within 60 seconds.
    Use the portal's Restart remedy and confirm, or run:
      $control restart
    Verify the worker returns to idle, waiting drops to zero, and both needs clear.
+   Expect a late "alpha echo: fixture waiting" from the resumed session. The
+   interrupted "fixture lock" may count as one uncertain input, not waiting.
    No --fresh is used for the lock recovery.
 4. While the portal stays open, run from another terminal:
      $control down
      $control up
    Wait for beta to leave the open-room state (down is retained as a room
    record), then return to open with its agy after up. Do not reload the page.
-5. Optionally inspect the isolated worker states with:
+5. Verify keeper assignment. Open beta, choose None under Change keeper, and
+   select Assign. Expect beta under No keeper in the fleet after closing the sheet.
+   Orrery at desktop width: with a mouse or trackpad, press on the beta orb,
+   move until the fixture-keeper ring highlights, and release over its center.
+   Do not use a synthetic HTML drag. Expect beta to move onto the reachable
+   fixture-keeper ring without opening the room sheet or reloading. If tracking
+   requests, expect exactly one keeper.assign POST from this drag. Reopen beta
+   and confirm its keeper is fixture-keeper. In Lens, which has no orbits, use
+   the assignment control to restore fixture-keeper instead.
+6. Optionally inspect the isolated worker states with:
      $control status
 
 Fail if any reply is missing or duplicated, the keeper exchange enters room chat,
-the waiting count/needs fail to clear on recovery, or beta's lifecycle is stale.
+the waiting count/needs fail to clear on recovery, beta's lifecycle is stale,
+or keeper assignment does not update the room and fleet without a reload.
 Ctrl+C here stops the scratch portal, server and keeper. Never use live paths.
 TEXT
 

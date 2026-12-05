@@ -2,6 +2,7 @@ const readline = require("node:readline");
 const fs = require("node:fs");
 const trace = value => fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringify(value) + "\n");
 const send = body => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
+// Only the scratch portal-e2e wrapper opts into orchestration and room messages.
 const portalFixture = process.env.PORTAL_E2E_WORKER ? require("../../scripts/try/portal-e2e-worker.cjs") : null;
 let sessionId = portalFixture?.previousSession() ?? "fixture-conversation";
 let pending;

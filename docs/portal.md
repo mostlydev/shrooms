@@ -325,9 +325,10 @@ Run `scripts/try-pr <PR>@<full-SHA> portal-e2e --no-chat` in a terminal. It star
 a real daemon with two disposable fake ACP workers and a local keeper inbox
 under a separate scratch home, state directory and sockets. Open the printed
 private launch file within 60 seconds. The scenario prints the messages and
-lifecycle steps and what must change on screen. The fake ACP executable is
-pinned, and the worker search path excludes installed harnesses. No model
-account is required.
+lifecycle steps, a mouse or trackpad check for assigning a room onto a
+reachable keeper ring in Orrery, and what must change on screen. The fake ACP
+executable is pinned, and the worker search path excludes installed harnesses.
+No model account is required.
 
 Use `PORTAL_E2E_THEME=lens` before the same command to rehearse with Lens when
 that theme is included in the pinned build. Stop the scenario with Ctrl+C; it
