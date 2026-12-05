@@ -1,10 +1,30 @@
+import { execFile } from "node:child_process";
 import { once } from "node:events";
+import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import { resolveDataDir } from "../config.js";
+import { runningInsideHarness } from "../identity.js";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
-import { hasOption, parseOptionalInteger, parseWaitTimeout, type ParsedCommand } from "./parser.js";
+import { createPortalServer } from "../portal/server.js";
+import {
+  discoverBuiltinThemes,
+  formatThemeSummary,
+  readLastPortalTheme,
+  resolveBuiltinThemeByName,
+  saveLastPortalTheme,
+  type LoadedPortalTheme
+} from "../portal/theme.js";
+import { printResult } from "./output.js";
+import { getStringOption, hasOption, parseOptionalInteger, parseWaitTimeout, type ParsedCommand } from "./parser.js";
 
+const execFileAsync = promisify(execFile);
 const POLL_MS = 250;
+
+export const PORTAL_USAGE =
+  "rooms portal [--theme NAME] [--port N] [--no-open] | rooms portal --themes | rooms portal [--theme NAME] --print";
+
+const PORTAL_ALLOWED_FLAGS = new Set(["theme", "themes", "port", "print", "no-open", "json", "text"]);
 
 /** A path, room override or selector keeps the existing room-scoped follower. */
 export function isHostEventFollow(parsed: ParsedCommand): boolean {
@@ -18,6 +38,174 @@ export function handlePortalSnapshot(parsed: ParsedCommand): void {
     throw new Error("Usage: tt snapshot --json");
   }
   process.stdout.write(JSON.stringify(readPortalSnapshot(), null, 2) + "\n");
+}
+
+function selectPortalTheme(dataDir: string, explicitName: string | undefined): LoadedPortalTheme {
+  if (explicitName !== undefined) {
+    return resolveBuiltinThemeByName(explicitName);
+  }
+  const remembered = readLastPortalTheme(dataDir);
+  if (remembered) {
+    try {
+      return resolveBuiltinThemeByName(remembered);
+    } catch {
+      // Fall back to default built-in theme if a previously saved name is no longer present.
+    }
+  }
+  const themes = discoverBuiltinThemes();
+  const preferred = themes.find(theme => theme.manifest.name === "basic") ?? themes[0];
+  if (!preferred) {
+    throw new Error("No built-in portal themes were found in this installation.");
+  }
+  return preferred;
+}
+
+async function openLaunchFileInBrowser(
+  launchFilePath: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<{ opened: true } | { opened: false; reason: string }> {
+  if (env.TT_DISABLE_PORTAL_OPEN === "1") {
+    return { opened: false, reason: "disabled by TT_DISABLE_PORTAL_OPEN" };
+  }
+  if (env.SSH_CONNECTION || env.SSH_TTY) {
+    return { opened: false, reason: "over SSH" };
+  }
+
+  let opener: string;
+  if (process.platform === "darwin") {
+    try {
+      const consoleUid = fs.statSync("/dev/console").uid;
+      if (!consoleUid || consoleUid !== process.getuid?.()) {
+        return { opened: false, reason: "no local macOS desktop session for this user" };
+      }
+    } catch {
+      return { opened: false, reason: "could not verify local macOS desktop session" };
+    }
+    opener = "/usr/bin/open";
+  } else if (process.platform === "linux") {
+    if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
+      return { opened: false, reason: "no local X11 or Wayland display" };
+    }
+    opener = "xdg-open";
+  } else {
+    return { opened: false, reason: `automatic browser open is unsupported on ${process.platform}` };
+  }
+
+  try {
+    await execFileAsync(opener, [launchFilePath], { env });
+    return { opened: true };
+  } catch (error) {
+    return {
+      opened: false,
+      reason: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> {
+  if (parsed.positionals.length > 0) {
+    throw new Error(`Usage: ${PORTAL_USAGE}`);
+  }
+  for (const [flag] of parsed.options) {
+    if (!PORTAL_ALLOWED_FLAGS.has(flag)) {
+      throw new Error(`Unknown option --${flag}. Usage: ${PORTAL_USAGE}`);
+    }
+  }
+
+  const dataDir = resolveDataDir();
+  const listThemes = hasOption(parsed, "themes");
+  const printOnly = hasOption(parsed, "print");
+  const noOpen = hasOption(parsed, "no-open");
+
+  if (parsed.options.get("theme") === true) {
+    throw new Error("--theme requires a theme name.");
+  }
+  const explicitTheme = getStringOption(parsed, "theme");
+
+  if (listThemes) {
+    if (explicitTheme !== undefined || parsed.options.has("port") || printOnly || noOpen) {
+      throw new Error(`Usage: ${PORTAL_USAGE}`);
+    }
+    const themes = discoverBuiltinThemes();
+    const remembered = readLastPortalTheme(dataDir);
+    const payload = {
+      themes: themes.map(theme => ({
+        name: theme.manifest.name,
+        title: theme.manifest.title,
+        api: theme.manifest.api,
+        data: theme.manifest.uses.data,
+        actions: theme.manifest.uses.actions
+      })),
+      remembered
+    };
+    printResult(parsed, payload, () => {
+      if (themes.length === 0) return "No built-in portal themes found.";
+      return themes
+        .map(theme => {
+          const marker = theme.manifest.name === remembered ? " (last used)" : "";
+          return `${theme.manifest.name} — ${theme.manifest.title}${marker} (api v${theme.manifest.api}, data: ${theme.manifest.uses.data.join(", ") || "none"})`;
+        })
+        .join("\n");
+    });
+    return;
+  }
+
+  const theme = selectPortalTheme(dataDir, explicitTheme);
+
+  if (printOnly) {
+    printResult(parsed, { theme: theme.manifest }, () => formatThemeSummary(theme));
+    return;
+  }
+
+  if (runningInsideHarness()) {
+    throw new Error("Run rooms portal from an operator shell, not inside an agent session.");
+  }
+
+  const port = parseOptionalInteger(parsed, "port");
+  if (port !== undefined && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+    throw new Error("Use a port from 1 to 65535 for --port.");
+  }
+
+  if (explicitTheme !== undefined) {
+    saveLastPortalTheme(dataDir, theme.manifest.name);
+  }
+
+  const handle = await createPortalServer({
+    dataDir,
+    theme,
+    port: port ?? 0
+  });
+
+  const stop = new AbortController();
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const abort = () => stop.abort();
+  for (const signal of signals) process.once(signal, abort);
+
+  try {
+    process.stdout.write(`Portal (${theme.manifest.name}) listening on ${handle.url}\n`);
+    if (noOpen) {
+      process.stdout.write(`Open this private launch file within 60s: ${handle.launchFilePath}\n`);
+    } else {
+      const outcome = await openLaunchFileInBrowser(handle.launchFilePath);
+      if (outcome.opened) {
+        process.stdout.write("Opened in browser.\n");
+      } else {
+        process.stdout.write(`Browser not opened (${outcome.reason}). Open this private launch file within 60s: ${handle.launchFilePath}\n`);
+      }
+    }
+    process.stdout.write("Press Ctrl+C to stop.\n");
+
+    await new Promise<void>(resolve => {
+      if (stop.signal.aborted) {
+        resolve();
+        return;
+      }
+      stop.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  } finally {
+    for (const signal of signals) process.off(signal, abort);
+    await handle.close();
+  }
 }
 
 export async function followHostEvents(parsed: ParsedCommand): Promise<void> {
