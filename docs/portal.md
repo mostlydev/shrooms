@@ -87,6 +87,17 @@ The agent state rule is ordered: a known lost or inactive member is lost, an exa
 
 Needs are ranked as open blockers, held workers, reconfirmations, then informational lost agents. Existing room and worker order is preserved within a rank. Action names describe the corresponding catalogue entries even before the portal can execute them. If an item needs a manual remedy, its action list is empty.
 
+### Stale and folder-missing workers
+
+`rooms server status` and chat tell the operator when a held worker's usual remedy is not enough (stale) and when its folder is gone. The model carries the same facts, taken from the server's own fields; the portal adds no rule.
+
+- **agent**: `state` keeps its five values. `hold` is `{ reason, folder_missing, stale, boots_held }`, or null when the agent's worker is neither held nor missing its folder. `stale` is `folder_missing`, `room_missing`, `held_across_restarts` or null. A worker that is meant to run and whose folder is missing reports `held` even with a null reason, because it cannot run.
+- **worker**: the same `hold` object beside `hold_reason`, so a worker that matches no member can still be shown.
+- **room counts**: `stale` and `folder_missing` beside `held`, counted over the room's agents. `working` never includes a held agent.
+- **needs**: a held-worker entry carries the same `hold` object, and lists `worker.remove` after its ordinary remedy when `hold.stale` is not null. Within held workers the order is folder missing, other stale, plain holds. A stale worker with no open room has a null room and still appears; no room view would show it.
+- **action**: `worker.remove` means stop, then remove, behind a confirmation. It is named in needs now and joins the catalogue with the action stage; until then a theme shows it disabled. It is never offered for a worker that is not stale and never run automatically.
+- **stream**: no new event type. A change in any of these fields sends the whole agent, room and worker objects again.
+
 ## 2. Events: delivery and resume
 
 ### P1 CLI follower
@@ -212,7 +223,7 @@ theme.json
 - **Declared use is enforced.** The portal refuses any action the running theme did not declare, and does not send data sections it did not ask for. `rooms portal --theme <name> --print` shows what a theme can see and do before it runs.
 - **Static files only.** The portal serves files from inside the theme's folder and nothing else, with a fixed list of file types.
 - **No inline code and no outside network.** Every page is served with a content policy that allows scripts, styles, images and fonts from the portal itself and connections to the portal itself, and nothing else. A theme cannot load a script from the internet or send data anywhere. The current single-file mockups each split mechanically into one HTML, one CSS and one script file.
-- **A shared client.** The portal serves a small script, `/portal.js`, that does the transport: load the snapshot, follow the stream with resume, call an action. A theme that uses it contains only presentation. Using it is optional; the HTTP contract is the real interface.
+- **A shared client.** The portal serves a small script, `/portal.js`, to every theme. It does the transport (load the snapshot, follow the stream with resume and reset, read a room's messages; calling an action arrives with the action stage) and it holds the one implementation of how members are named: `RoomsPortal.memberLabel(member, room)`, `memberLabelAcrossRooms`, `memberDetail`, `workerLabel`, `workerLabelAcrossRooms` and `needText(need, state)`. A theme that uses it contains only presentation. Using it is optional; the HTTP contract is the real interface, and the naming rule below binds a theme either way. The path `/portal.js` belongs to the portal: a theme's own file of that name is never served.
 - **Where themes live.** Built-in themes ship in each release, in a `themes/` folder next to `skills/`. Whether an operator may also point the portal at a theme folder of their own is a question for the operator below.
 - **Choosing one.** `rooms portal --theme <name>`; the last choice is remembered. One theme per run. `rooms portal --themes` lists them.
 
@@ -224,7 +235,19 @@ So that themes differ in look and not in what they hide:
 - show a room's keeper and let it be changed without dragging;
 - show an unknown state as unknown;
 - ask before every action marked "confirm";
-- work without animation when the browser asks for reduced motion.
+- work without animation when the browser asks for reduced motion;
+- name members by the rule below.
+
+**How a member is named.** Internally a member is `harness:id`. A theme does not put that in front of the operator.
+- A member's label is its harness: `claude`, `codex`, `agy`, `grok`. The room it sits in is the context.
+- Only when two members of one harness are in the same room does each gain the shortest part of its id that tells them apart, starting at four characters: `claude 1a2b`.
+- The full `harness:id` appears only in a detail view or a tooltip, never as the main label.
+- A person is shown by their username.
+- In a list that spans rooms, such as the needs list, the label is followed by the room's short name, because there the room is not the context.
+- A server worker that is a member of its room is named as that member. One that is not yet a member is named by its harness, with its worker id added only when another such worker of the same harness is in the same room.
+- The snapshot's `summary` for a need names its subject by full id. A theme builds that sentence from the need's kind and subject with the same labels, and uses `summary` as sent only for a kind it does not know.
+- No invented or generated names, in themes, sample data or documentation.
+- Keeper aliases are not members' names and are shown as they are.
 
 A theme may leave out anything else: goals, sets, workers, messages.
 
@@ -274,7 +297,9 @@ Notes on the stages:
 - The portal joins a room as an observer the first time the operator writes to it, and shows as one more console there.
 - A worker's raw turn output is not in the first version.
 - Local browser only. No use through a forwarded port in the first version.
-- Not decided yet: which theme is the default and which is the second.
+- The default theme is the orbital one: rooms on their keepers' orbits, a room opening into a focus layer with its members around it and a spoke to the stick holder, the sidebar kept. It has one look, with a subtle mushroom treatment always on and no setting for it. Light or dark follows the system's colour-scheme preference; a theme stores nothing.
+- The second theme is a text theme, with no orbital elements.
+- Members are named by harness, as set out under "What every theme must do".
 
 ## 9. Open questions
 
