@@ -37,6 +37,8 @@ describe("headless worker state", () => {
     const remedies: Record<HoldReason, string> = {
       auth_required: "tt server resume w1",
       wrong_auth_mode: "tt server resume w1",
+      auth_check_failed: "tt server resume w1",
+      start_timeout: "tt server resume w1",
       deny_undelivered: "tt server resume w1",
       crash_loop: "tt server resume w1", executable_ready: "tt server resume w1",
       resume_failed: "tt server restart w1 --fresh",
@@ -75,6 +77,9 @@ describe("headless worker state", () => {
     expect(workerState(worker(), "unknown")).toMatchObject({ state: "server state unknown", blocked: false });
     expect(workerState(worker(), "running")).toMatchObject({ state: "ready", blocked: false });
     expect(workerState(worker({ generation: null }), "running").state).toBe("starting");
+    const retrying = { generation: 1, state: "retrying" as const, pid: null, session_id: "s1", started_at: "t", ended_at: null, last_model_activity_at: null };
+    expect(workerState(worker({ generation: retrying, next_start_at: "soon" }), "running"))
+      .toEqual({ state: "retrying", held: null, blocked: false, remedy: null });
     const ended = { generation: 2, state: "dead" as const, pid: 10, session_id: "s1", started_at: "t", ended_at: "later", last_model_activity_at: null };
     expect(workerState(worker({ generation: ended, next_start_at: "soon" }), "running").state).toBe("restarting");
     expect(workerState(worker({ generation: ended }), "running").state).toBe("exited");

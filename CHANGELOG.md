@@ -11,6 +11,14 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Fixed
+
+- Headless workers now survive high-load machine restarts without permanently holding on transient boot timeouts:
+  - Split transient startup failures (timed-out or unreadable `claude auth status` probes and unconfirmed Claude/Codex/Grok/Antigravity startup handshakes) from definite `auth_required`, parsed `wrong_auth_mode`, and explicit protocol rejections. Subscription auth remains fail-closed: workers never start without a confirmed subscription login, and parsed auth failures or explicit resume rejections are never retried automatically.
+  - Added bounded startup retries with exponential backoff and jitter inside the same generation (avoiding generation churn past the retained history cap) after confirming any spawned child process is definitively gone. Exhausted retries hold as `auth_check_failed` or `start_timeout` (`hold_kind: "transient"`) with `tt server resume <worker>` keeping the saved session.
+  - Serialized boot launches (`BOOT_START_CAP = 1`) so workers start one at a time with staggered spacing instead of stampeding on reboot.
+  - Preserved sanitized `(method, code, phase)` RPC failure metadata (without raw error payloads) in startup audit logs, server status, `tt chat /who`, and held-worker notices, including a context-loss note when a resume rejection requires `--fresh`.
+
 ## [0.47.0] — 2026-11-30
 
 Full notes: [`docs/releases/0.47.0.md`](docs/releases/0.47.0.md).

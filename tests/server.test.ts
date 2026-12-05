@@ -763,10 +763,11 @@ describe("ownership through a crash", () => {
     codex.holdStart = new Promise(() => {});
     const server = make(store, undefined, { codex, tickWaitMs: 20 });
     server.reconcileStartup();
-    store.addWorker({ ...spec, worker_id: "hung", harness: "codex", permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" } }, "human:op", "t");
     store.addWorker(spec, "human:op", "t");
     await server.tick();
     expect(server.handle("w1")).toBeDefined();
+    store.addWorker({ ...spec, worker_id: "hung", harness: "codex", permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" } }, "human:op", "t");
+    await server.tick();
     store.setDesired("w1", "stopped", "human:op", "t1");
     await server.tick();
     expect(server.handle("w1")).toBeUndefined();

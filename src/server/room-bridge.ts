@@ -5,7 +5,7 @@ import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
 import type { GenerationRow, HoldReason } from "./state.js";
 import { holdRemedy } from "./hold-remedy.js";
-import type { Harness } from "./adapter.js";
+import { sanitizeRpcFailure, type Harness, type SanitizedRpcFailure } from "./adapter.js";
 
 // What the server asks of the room. It never writes presence or model
 // activity; the only membership it touches is an authorized recovery join for
@@ -65,13 +65,24 @@ export interface HeldWorkerNotice {
   generation: number;
   hold_reason: HoldReason;
   cwd: string;
+  /** Sanitized (method, code, phase) when a protocol rejection or timeout caused the hold. */
+  rpc?: SanitizedRpcFailure;
 }
 
 /** One line naming the worker, its folder, the hold and the command that clears it. */
 export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
   const when = input.generation > 0 ? `generation ${input.generation}` : "never started";
-  return `Server worker ${input.worker_id} is held (${input.hold_reason}, ${when}) in ${input.cwd}. ` +
-    `Next: ${holdRemedy(input.worker_id, input.hold_reason)}`;
+  const rpc = sanitizeRpcFailure(input.rpc);
+  const rpcParts = rpc
+    ? [rpc.method, rpc.code !== undefined ? `code ${rpc.code}` : null].filter(Boolean).join(", ")
+    : "";
+  const reasonLabel = rpcParts ? `${input.hold_reason} (${rpcParts})` : input.hold_reason;
+  const remedy = holdRemedy(input.worker_id, input.hold_reason);
+  const contextNote = input.hold_reason === "resume_failed" && rpcParts
+    ? ". Starting fresh drops the saved conversation context."
+    : "";
+  return `Server worker ${input.worker_id} is held (${reasonLabel}, ${when}) in ${input.cwd}. ` +
+    `Next: ${remedy}${contextNote}`;
 }
 
 export function createRoomBridge(service: TalkingStickService, options: { dataDir?: string; hostId?: string } = {}): RoomBridge {

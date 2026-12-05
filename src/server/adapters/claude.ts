@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess,
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 
@@ -24,33 +24,42 @@ function authenticationError(value: unknown): boolean {
   return /invalid api key|please run \/login|not logged in|authentication|unauthori[sz]ed|401/i.test(JSON.stringify(value ?? ""));
 }
 
+class ControlError extends Error {
+  constructor(message: string, readonly phase: "unsent" | "uncertain" | "rejected", readonly method: string) {
+    super(message);
+  }
+}
+
 export interface ClaudeAdapterOptions {
   /** Injectable executable and prefix for deterministic protocol fixtures. */
   command?: string;
   argsPrefix?: string[];
   requestTimeoutMs?: number;
   startTimeoutMs?: number;
+  authTimeoutMs?: number;
   /** Reads `claude auth status --json`; runs the executable by default. */
   readAuthStatus?: ClaudeAuthReader;
 }
 
 /** Runs a non-model status command and parses its JSON, or rejects. */
-export type ClaudeAuthReader = (command: string, args: string[], env: NodeJS.ProcessEnv, cwd: string) => Promise<unknown>;
+export type ClaudeAuthReader = (command: string, args: string[], env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal) => Promise<unknown>;
 
-const readClaudeAuthStatus: ClaudeAuthReader = (command, args, env, cwd) => new Promise((resolve, reject) => {
-  execFile(command, args, { env, cwd, encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }, (error, stdout) => {
-    let status: unknown;
-    try { status = JSON.parse(stdout); } catch { reject(new Error("unreadable auth status")); return; }
-    // A failed command authorizes nothing. The one exception is the signed-out
-    // answer, which exits non-zero by design; a killed, timed-out or
-    // overflowing command fails whatever it printed.
-    if (error && !(typeof error.code === "number" && !error.killed && !error.signal && claudeAuthVerdict(status) === "auth_required")) {
-      reject(new Error("auth status failed"));
-      return;
-    }
-    resolve(status);
+function createClaudeAuthReader(timeoutMs: number): ClaudeAuthReader {
+  return (command, args, env, cwd, signal) => new Promise((resolve, reject) => {
+    execFile(command, args, { env, cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer: 256 * 1024, ...(signal ? { signal } : {}) }, (error, stdout) => {
+      let status: unknown;
+      try { status = JSON.parse(stdout); } catch { reject(new Error("unreadable auth status")); return; }
+      // A failed command authorizes nothing. The one exception is the signed-out
+      // answer, which exits non-zero by design; a killed, timed-out or
+      // overflowing command fails whatever it printed.
+      if (error && !(typeof error.code === "number" && !error.killed && !error.signal && claudeAuthVerdict(status) === "auth_required")) {
+        reject(new Error("auth status failed"));
+        return;
+      }
+      resolve(status);
+    });
   });
-});
+}
 
 /**
  * Whether `claude auth status` shows a subscription login: claude.ai, or a
@@ -101,15 +110,20 @@ export class ClaudeAdapter implements HarnessAdapter {
     const command = this.options.command ?? resolveClaudeExecutable(env);
     // Before anything that could reach a model: the same executable, home,
     // settings and directory the worker would use must show a subscription
-    // login. An unreadable answer fails closed. Only the verdict is kept.
-    const status = await (this.options.readAuthStatus ?? readClaudeAuthStatus)(command,
-      [...(this.options.argsPrefix ?? []), "auth", "status", "--json"], env, spec.cwd).catch(() => undefined);
+    // login. An unreadable or timed-out probe fails closed and may be retried
+    // by the daemon, never mislabeled as an API-key login. Only the verdict is kept.
+    const readAuthStatus = this.options.readAuthStatus ?? createClaudeAuthReader(this.options.authTimeoutMs ?? 15_000);
+    const status = await readAuthStatus(command,
+      [...(this.options.argsPrefix ?? []), "auth", "status", "--json"], env, spec.cwd, signal).catch(() => undefined);
+    if (signal?.aborted) throw new Error("Claude start aborted.");
     const verdict = status === undefined ? "unknown" : claudeAuthVerdict(status);
     if (verdict === "auth_required") throw new AuthModeError("auth_required", "Claude is not signed in. Sign in with your subscription (`claude`, then /login).");
     if (verdict === "wrong_auth_mode") {
       throw new AuthModeError("wrong_auth_mode", "Claude is not signed in with a subscription; headless workers never use an API key or another provider.");
     }
-    if (verdict === "unknown") throw new AuthModeError("wrong_auth_mode", "`claude auth status` couldn't confirm a subscription login, so the worker wasn't started.");
+    if (verdict === "unknown") {
+      throw new TransientStartError("auth_probe_failed", "`claude auth status` couldn't confirm a subscription login, so the worker wasn't started.");
+    }
     if (signal?.aborted) throw new Error("Claude start aborted.");
     // A fresh conversation is given its id up front, so the server knows
     // the session before the first turn; a resume names the recorded one.
@@ -143,12 +157,20 @@ export class ClaudeAdapter implements HarnessAdapter {
     } catch (error) {
       await handle.stop(100).catch(() => {});
       evidence?.clear();
+      if (error instanceof ControlError) {
+        if (error.phase === "uncertain" && !signal?.aborted) {
+          throw new TransientStartError("start_timeout", error.message, { method: error.method, phase: error.phase });
+        }
+        if (error.phase === "rejected") {
+          throw new StartProtocolError(error.message, { method: error.method, phase: error.phase });
+        }
+      }
       throw error;
     }
   }
 }
 
-interface ControlWaiter { resolve(value: Json): void; reject(error: Error): void; timer: NodeJS.Timeout }
+interface ControlWaiter { method: string; resolve(value: Json): void; reject(error: Error): void; timer: NodeJS.Timeout }
 
 class ClaudeHandle implements WorkerHandle {
   private child: ManagedProcess | null = null;
@@ -193,28 +215,32 @@ class ClaudeHandle implements WorkerHandle {
   }
 
   private control(request: Json, timeoutMs: number): Promise<Json> {
+    const method = typeof request.subtype === "string" ? request.subtype : "control";
     if (!this.child?.alive()) return Promise.reject(new UnsentInputError("Claude is not connected."));
     const id = `tt-${randomUUID()}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.controls.delete(id); reject(new Error("Claude control request is unconfirmed.")); }, timeoutMs);
-      this.controls.set(id, { resolve, reject, timer });
+      const timer = setTimeout(() => { this.controls.delete(id); reject(new ControlError("Claude control request is unconfirmed.", "uncertain", method)); }, timeoutMs);
+      this.controls.set(id, { method, resolve, reject, timer });
       this.child!.write(JSON.stringify({ type: "control_request", request_id: id, request })).catch((error) => {
         const waiter = this.controls.get(id);
         if (!waiter) return;
         clearTimeout(timer);
         this.controls.delete(id);
-        reject(error instanceof UnsentInputError ? error : new Error("Claude control write is unconfirmed."));
+        reject(error instanceof UnsentInputError ? error : new ControlError("Claude control write is unconfirmed.", "uncertain", method));
       });
     });
   }
   private failControls(): void {
-    for (const waiter of this.controls.values()) { clearTimeout(waiter.timer); waiter.reject(new Error("Claude connection ended.")); }
+    for (const waiter of this.controls.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new ControlError("Claude connection ended.", "uncertain", waiter.method));
+    }
     this.controls.clear();
   }
 
   async initialize(): Promise<void> {
     const response = await this.control({ subtype: "initialize" }, this.options.startTimeoutMs ?? 15_000);
-    if (response.subtype !== "success") throw new Error("Claude did not initialize the session.");
+    if (response.subtype !== "success") throw new ControlError("Claude did not initialize the session.", "rejected", "initialize");
     this.emit({ type: "session", session_id: this.session });
   }
 
@@ -242,7 +268,7 @@ class ClaudeHandle implements WorkerHandle {
       this.controls.delete(id);
       // A raw error can carry user or auth data; keep only its kind.
       if (response.subtype === "success") waiter.resolve({ subtype: "success", ...object(response.response) });
-      else waiter.reject(new Error("Claude rejected the control request."));
+      else waiter.reject(new ControlError("Claude rejected the control request.", "rejected", waiter.method));
       return;
     }
     if (type === "control_request") { this.request(message); return; }

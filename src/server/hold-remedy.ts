@@ -1,9 +1,21 @@
 import type { HoldReason } from "./state.js";
 
+export type HoldKind = "transient" | "operator";
+
+/** Transient startup holds that exhausted bounded retries; cleared with resume using the same session. */
+const TRANSIENT_HOLDS: ReadonlySet<HoldReason> = new Set(["auth_check_failed", "start_timeout"]);
 /** Holds the operator clears with resume, per docs/server.md. */
-const RESUME_HOLDS: ReadonlySet<HoldReason> = new Set(["auth_required", "wrong_auth_mode", "deny_undelivered", "crash_loop", "executable_ready"]);
+const RESUME_HOLDS: ReadonlySet<HoldReason> = new Set([
+  "auth_required", "wrong_auth_mode", "auth_check_failed", "start_timeout",
+  "deny_undelivered", "crash_loop", "executable_ready"
+]);
 /** Holds that need a new conversation. */
 const FRESH_HOLDS: ReadonlySet<HoldReason> = new Set(["resume_failed", "bootstrap_failed"]);
+
+/** Whether a hold came from exhausted transient startup retries or requires operator action. */
+export function holdKind(reason: HoldReason): HoldKind {
+  return TRANSIENT_HOLDS.has(reason) ? "transient" : "operator";
+}
 
 /** The command (or step) that clears a worker's hold. */
 export function holdRemedy(workerId: string, reason: HoldReason): string {

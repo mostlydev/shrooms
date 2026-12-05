@@ -2,9 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
-import { AuthModeError, WorkerExecutableError, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type WorkerEvent, type WorkerHandle,
-  type WorkerSpec } from "./adapter.js";
-import type { GenerationRow, GenerationState, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
+import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
+  type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess, type TransientStartKind,
+  type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
+import type { GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import type { RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
@@ -31,9 +32,13 @@ export const ANSWER_TIMEOUT_MS = 10_000;
 /** No one worker's start, probe or stop may hold up a tick longer than this. */
 export const TICK_WAIT_MS = 15_000;
 export const PROBE_TIMEOUT_MS = 5_000;
-/** How many desired-running workers a tick may start. The rest wait a few seconds. */
-export const BOOT_START_CAP = 2;
+/** How many desired-running workers a tick may start. Serialized to prevent boot storms. */
+export const BOOT_START_CAP = 1;
 export const BOOT_STAGGER_MS = 3_000;
+/** Bounded retries inside one generation for transient startup timeouts / auth-probe failures. */
+export const START_RETRY_LIMIT = 3;
+export const START_RETRY_BASE_MS = 2_000;
+export const START_RETRY_MAX_MS = 16_000;
 /** How often the server bounds its own history once it has caught up. */
 export const HISTORY_PRUNE_INTERVAL_MS = 60 * 60_000;
 /** Batches one history pass may run; a longer backlog continues on the next tick. */
@@ -68,6 +73,14 @@ export interface ServerOptions {
   stateDir?: string;
   /** How long a denial may take to reach a worker; ANSWER_TIMEOUT_MS by default. */
   answerTimeoutMs?: number;
+  /** Max automatic retries within one generation for transient startup failures; START_RETRY_LIMIT by default. */
+  startRetryLimit?: number;
+  /** Base backoff delay for transient startup retries; START_RETRY_BASE_MS by default. */
+  startRetryBaseMs?: number;
+  /** Max backoff delay (before jitter) for transient startup retries; START_RETRY_MAX_MS by default. */
+  startRetryMaxMs?: number;
+  /** Jitter source in [0, 1) for transient startup retry backoff; Math.random by default. */
+  retryJitter?: () => number;
 }
 
 function hashToken(token: string): string {
@@ -122,6 +135,18 @@ export class Server {
   private readonly dataDir: string | null;
   private readonly stateDir: string | null;
   private readonly answerTimeoutMs: number;
+  private readonly startRetryLimit: number;
+  private readonly startRetryBaseMs: number;
+  private readonly startRetryMaxMs: number;
+  private readonly retryJitter: () => number;
+  /** Single-generation transient retry state: keeps generation, session and delivery token across retries. */
+  private readonly startRetries = new Map<string, {
+    generation: number;
+    attempts: number;
+    kind: TransientStartKind;
+    resume: string | undefined;
+    supervised: { token: string; address: string } | null;
+  }>();
   /** Native request ids whose denial is still on its way, per worker and generation. */
   private readonly denying = new Map<string, Set<string>>();
   /** This daemon's delivery tokens; only hashes are stored. */
@@ -158,6 +183,10 @@ export class Server {
     this.dataDir = options.dataDir ?? null;
     this.stateDir = options.stateDir ?? null;
     this.answerTimeoutMs = options.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
+    this.startRetryLimit = Math.max(0, options.startRetryLimit ?? START_RETRY_LIMIT);
+    this.startRetryBaseMs = Math.max(0, options.startRetryBaseMs ?? START_RETRY_BASE_MS);
+    this.startRetryMaxMs = Math.max(this.startRetryBaseMs, options.startRetryMaxMs ?? START_RETRY_MAX_MS);
+    this.retryJitter = options.retryJitter ?? Math.random;
   }
 
   private at(): string {
@@ -253,8 +282,10 @@ export class Server {
         continue;
       }
       try {
+        const latest = this.store.latestGeneration(worker.worker_id);
+        const rpc = latest && latest.generation === worker.generation ? parseExitRpc(latest.exit_json) : undefined;
         if (this.bridge.noticeHold({ worker_id: worker.worker_id, generation: worker.generation,
-          hold_reason: worker.hold_reason, cwd })) announced++;
+          hold_reason: worker.hold_reason, cwd, ...(rpc ? { rpc } : {}) })) announced++;
       } catch (error) {
         failure ??= error;
       }
@@ -273,9 +304,14 @@ export class Server {
     const holds = new Map<string, PriorGenerationHold>();
     for (const row of this.store.liveGenerations()) {
       if (this.starting.has(row.worker_id) || this.pendingStarts.has(row.worker_id) ||
-          this.handles.get(row.worker_id)?.generation === row.generation) continue;
-      const liveness = row.pid === null || !row.process_started_at?.trim()
-        ? "unknown" : this.processLiveness(row.pid, row.process_started_at);
+          this.handles.get(row.worker_id)?.generation === row.generation ||
+          this.startRetries.get(row.worker_id)?.generation === row.generation) continue;
+      // A generation left in `retrying` with pid === null already proved its prior
+      // child was gone before sleeping; close it cleanly instead of holding unknown.
+      const liveness = row.state === "retrying" && row.pid === null
+        ? "gone"
+        : row.pid === null || !row.process_started_at?.trim()
+          ? "unknown" : this.processLiveness(row.pid, row.process_started_at);
       if (liveness !== "gone") {
         if (holds.get(row.worker_id) !== "prior_generation_alive") {
           holds.set(row.worker_id, liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown");
@@ -321,9 +357,9 @@ export class Server {
     const now = this.now().getTime();
     // A worker sits in both sets while its start is awaited. Count it once.
     const inflight = new Set([...this.pendingStarts.keys(), ...this.starting]).size;
-    // A quiet boot may start a pair together. Once any worker is up, a tick adds
-    // one, so a late tick cannot launch every overdue worker at once.
-    const limit = this.handles.size === 0 ? BOOT_START_CAP : 1;
+    // Serialize starts (at most BOOT_START_CAP = 1 inflight, including auth probes)
+    // so reboots and recovery bursts never stampede harnesses at once.
+    const limit = BOOT_START_CAP;
     const waiting = this.store.workers().filter(worker => {
       if (worker.desired !== "running" || worker.hold_reason || this.priorWorkers.has(worker.worker_id)) return false;
       if (this.handles.has(worker.worker_id) || this.pendingStarts.has(worker.worker_id) ||
@@ -403,9 +439,26 @@ export class Server {
     }
   }
 
+  private computeRetryDelay(attempt: number): number {
+    if (this.startRetryBaseMs <= 0) return 0;
+    const base = Math.min(this.startRetryBaseMs * 2 ** (attempt - 1), this.startRetryMaxMs);
+    const raw = this.retryJitter();
+    const jitter = Number.isFinite(raw) ? Math.max(0, Math.min(0.999999, raw)) : 0.5;
+    return Math.max(0, Math.round(base * (0.75 + 0.5 * jitter)));
+  }
+
+  /** Ends any in-generation retry waiting on backoff when control state changes or shuts down. */
+  private cancelPendingRetry(workerId: string, reason: string): void {
+    const pending = this.startRetries.get(workerId);
+    if (!pending) return;
+    this.startRetries.delete(workerId);
+    this.store.endGeneration(workerId, pending.generation, this.at(), { reason, during: "retry" });
+  }
+
   private async reconcileWorker(worker: WorkerRow): Promise<void> {
     const handle = this.handles.get(worker.worker_id);
     if (worker.desired === "running" && this.folderMissing(worker)) {
+      this.cancelPendingRetry(worker.worker_id, "folder_missing");
       const current = this.store.worker(worker.worker_id);
       if (current && !current.hold_reason) this.store.hold(worker.worker_id, "folder_missing", this.at());
       if (handle && !this.stopping.has(worker.worker_id) && !this.sharedFolderStopBlocked(worker.worker_id, handle)) {
@@ -414,6 +467,7 @@ export class Server {
       return;
     }
     if (worker.desired !== "running") {
+      this.cancelPendingRetry(worker.worker_id, "stopped");
       if (handle && !this.stopping.has(worker.worker_id)) {
         this.noteOperatorDeparture(worker, handle);
         await this.stopHandle(worker.worker_id, handle);
@@ -455,14 +509,22 @@ export class Server {
     // The tick's snapshot can be stale: another worker's reconcile may have held or stopped this one.
     const current = this.store.worker(worker.worker_id);
     if (!current || current.desired !== "running" || current.hold_reason || this.starting.has(worker.worker_id) ||
-        this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id)) return;
-    if (worker.next_start_at && Date.parse(worker.next_start_at) > this.now().getTime()) return;
+        this.stopping.has(worker.worker_id) || this.priorWorkers.has(worker.worker_id)) {
+      if (!current || current.desired !== "running" || current.hold_reason) {
+        this.cancelPendingRetry(worker.worker_id, current?.hold_reason ?? "stopped");
+      }
+      return;
+    }
+    if (current.restart_next || current.fresh_next) {
+      this.cancelPendingRetry(worker.worker_id, "restarted");
+    }
+    if (current.next_start_at && Date.parse(current.next_start_at) > this.now().getTime()) return;
     if (this.shuttingDown) return;
     // The restart is pending until its replacement is actually started, so a start the
     // stagger put off still shows as a restart and not as a worker that just died.
     if (current.restart_next) this.store.clearRestart(worker.worker_id);
     const controller = new AbortController();
-    const done = this.start(worker, controller.signal).finally(() => this.pendingStarts.delete(worker.worker_id));
+    const done = this.start(current, controller.signal).finally(() => this.pendingStarts.delete(worker.worker_id));
     this.pendingStarts.set(worker.worker_id, { controller, done });
     await done;
   }
@@ -558,30 +620,51 @@ export class Server {
       this.store.hold(worker.worker_id, "start_failed", this.at());
       return;
     }
-    // The configured session seeds only the first start. After that the latest
-    // generation decides, including a fresh start that recorded no session.
-    const latest = this.store.latestGeneration(worker.worker_id);
-    if (latest && !worker.fresh_next && this.store.refuseDepartedResume(worker, this.at())) return;
-    const resume = worker.fresh_next ? undefined
-      : latest ? latest.session_id ?? undefined : spec.resume_session_id;
-    // Continuing a conversation the adapter cannot resume would quietly start a new one.
-    if (resume && !adapter.capabilities().resume) {
-      this.store.hold(worker.worker_id, "resume_failed", this.at());
-      return;
-    }
-    // The intent is durable before the spawn, and the child the moment it
-    // exists, so a crash at any point leaves evidence and never a duplicate.
-    // The intent carries the session it means to resume, so a failed attempt
-    // never loses the conversation for the next one.
-    const generation = this.store.nextGenerationNumber(worker.worker_id);
-    // Only a worker that can take a prompt gets a server endpoint.
-    const supervised = this.bridge && this.socketPath && adapter.capabilities().prompt
-      ? { token: randomBytes(24).toString("base64url"), address: `${this.socketPath}#${worker.worker_id}@${generation}` }
+    const pendingRetry = this.startRetries.get(worker.worker_id);
+    const retryingRow = pendingRetry && !worker.fresh_next
+      ? this.store.generation(worker.worker_id, pendingRetry.generation)
       : null;
-    this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
-      pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
-      delivery_token_hash: supervised ? hashToken(supervised.token) : null });
+    const reuseGeneration = Boolean(retryingRow && !retryingRow.ended_at && retryingRow.state === "retrying");
+    if (pendingRetry && !reuseGeneration) {
+      this.cancelPendingRetry(worker.worker_id, "restarted");
+    }
+    let generation: number;
+    let resume: string | undefined;
+    let supervised: { token: string; address: string } | null;
+    if (reuseGeneration && pendingRetry) {
+      generation = pendingRetry.generation;
+      resume = pendingRetry.resume;
+      supervised = pendingRetry.supervised;
+      this.store.updateGeneration(worker.worker_id, generation, {
+        state: "starting", pid: null, process_started_at: null, pgid: null
+      });
+    } else {
+      // The configured session seeds only the first start. After that the latest
+      // generation decides, including a fresh start that recorded no session.
+      const latest = this.store.latestGeneration(worker.worker_id);
+      if (latest && !worker.fresh_next && this.store.refuseDepartedResume(worker, this.at())) return;
+      resume = worker.fresh_next ? undefined
+        : latest ? latest.session_id ?? undefined : spec.resume_session_id;
+      // Continuing a conversation the adapter cannot resume would quietly start a new one.
+      if (resume && !adapter.capabilities().resume) {
+        this.store.hold(worker.worker_id, "resume_failed", this.at());
+        return;
+      }
+      // The intent is durable before the spawn, and the child the moment it
+      // exists, so a crash at any point leaves evidence and never a duplicate.
+      // The intent carries the session it means to resume, so a failed attempt
+      // never loses the conversation for the next one.
+      generation = this.store.nextGenerationNumber(worker.worker_id);
+      // Only a worker that can take a prompt gets a server endpoint.
+      supervised = this.bridge && this.socketPath && adapter.capabilities().prompt
+        ? { token: randomBytes(24).toString("base64url"), address: `${this.socketPath}#${worker.worker_id}@${generation}` }
+        : null;
+      this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
+        pgid: null, session_id: resume ?? null, state: "starting", started_at: this.at(),
+        delivery_token_hash: supervised ? hashToken(supervised.token) : null });
+    }
     this.starting.add(worker.worker_id);
+    let spawned: SpawnedProcess | null = null;
     let handle: WorkerHandle;
     try {
       handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
@@ -589,14 +672,66 @@ export class Server {
         ...(supervised || this.dataDir ? { server_env: {
           ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
           ...(supervised ? { TT_SERVER_ENDPOINT: supervised.address, TT_SERVER_TOKEN: supervised.token } : {}) } } : {}) },
-        generation, (child) => this.store.updateGeneration(worker.worker_id, generation,
-          { pid: child.pid, process_started_at: child.processStartedAt, pgid: child.pgid }), signal);
+        generation, (child) => {
+          spawned = child;
+          this.store.updateGeneration(worker.worker_id, generation,
+            { pid: child.pid, process_started_at: child.processStartedAt, pgid: child.pgid });
+        }, signal);
     } catch (error) {
       this.starting.delete(worker.worker_id);
       if (this.shuttingDown || signal.aborted) {
+        this.startRetries.delete(worker.worker_id);
         this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
         return;
       }
+      // Transient startup timeout or auth-probe failure: retry boundedly inside this
+      // same generation after confirming any spawned child is definitively gone.
+      if (error instanceof TransientStartError) {
+        const rpc = sanitizeRpcFailure(error.rpc);
+        if (spawned !== null) {
+          const deadChild: SpawnedProcess = spawned;
+          const liveness = this.processLiveness(deadChild.pid, deadChild.processStartedAt);
+          if (liveness !== "gone") {
+            this.startRetries.delete(worker.worker_id);
+            const hold: PriorGenerationHold = liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown";
+            this.priorWorkers.set(worker.worker_id, hold);
+            this.store.hold(worker.worker_id, hold, this.at());
+            this.store.audit(this.at(), "server", "start_retry_blocked", worker.worker_id, {
+              generation, pid: deadChild.pid, liveness, kind: error.kind, ...(rpc ? { rpc } : {})
+            });
+            return;
+          }
+        }
+        const liveWorker = this.store.worker(worker.worker_id);
+        if (!liveWorker || liveWorker.desired !== "running" || liveWorker.hold_reason ||
+            liveWorker.desired_version !== worker.desired_version || liveWorker.fresh_next) {
+          this.startRetries.delete(worker.worker_id);
+          this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
+          return;
+        }
+        const nextAttempt = (reuseGeneration && pendingRetry ? pendingRetry.attempts : 0) + 1;
+        if (nextAttempt <= this.startRetryLimit) {
+          const delay = this.computeRetryDelay(nextAttempt);
+          this.store.updateGeneration(worker.worker_id, generation, {
+            state: "retrying", pid: null, process_started_at: null, pgid: null
+          });
+          this.startRetries.set(worker.worker_id, { generation, attempts: nextAttempt, kind: error.kind, resume, supervised });
+          this.store.setNextStart(worker.worker_id, new Date(this.now().getTime() + delay).toISOString());
+          this.store.audit(this.at(), "server", "start_retry", worker.worker_id, {
+            generation, attempt: nextAttempt, max_attempts: this.startRetryLimit, kind: error.kind, delay_ms: delay,
+            ...(rpc ? { rpc } : {})
+          });
+          return;
+        }
+        this.startRetries.delete(worker.worker_id);
+        const holdReason: HoldReason = error.kind === "auth_probe_failed" ? "auth_check_failed" : "start_timeout";
+        const detail = { reason: holdReason, error: error.message, attempts: nextAttempt, ...(rpc ? { rpc } : {}) };
+        this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
+        this.store.hold(worker.worker_id, holdReason, this.at());
+        this.store.audit(this.at(), "server", holdReason, worker.worker_id, { generation, ...detail });
+        return;
+      }
+      this.startRetries.delete(worker.worker_id);
       // Not on a subscription login: held for the operator, never retried as a crash.
       if (error instanceof AuthModeError) {
         this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: error.reason, error: error.message });
@@ -611,15 +746,26 @@ export class Server {
         this.store.hold(worker.worker_id, "start_failed", this.at());
         return;
       }
+      if (error instanceof StartProtocolError) {
+        const rpc = sanitizeRpcFailure(error.rpc);
+        const detail = { reason: "start_failed", error: error.message, ...(rpc ? { rpc } : {}) };
+        this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
+        this.store.audit(this.at(), "server", "start_protocol_error", worker.worker_id, { generation, ...detail });
+        if (resume) this.store.hold(worker.worker_id, "resume_failed", this.at());
+        else this.crashed(worker.worker_id, detail);
+        return;
+      }
       this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "start_failed", error: String(error) });
       if (resume) this.store.hold(worker.worker_id, "resume_failed", this.at());
       else this.crashed(worker.worker_id, { reason: "start_failed", error: String(error) });
       return;
     }
     this.starting.delete(worker.worker_id);
+    this.startRetries.delete(worker.worker_id);
     this.store.transaction(() => {
       this.store.updateGeneration(worker.worker_id, generation, { pid: handle.pid, process_started_at: handle.processStartedAt,
         pgid: handle.pgid, session_id: handle.sessionId() ?? resume ?? null, state: resume ? "starting" : "idle" });
+      this.store.setNextStart(worker.worker_id, null);
       if (worker.fresh_next) this.store.clearFresh(worker.worker_id);
       this.store.audit(this.at(), "server", "start", worker.worker_id, { generation, pid: handle.pid, resumed: Boolean(resume) });
     });
@@ -994,6 +1140,7 @@ export class Server {
     // Pending starts are cancelled and waited for, so no child outlives the daemon.
     for (const pending of this.pendingStarts.values()) pending.controller.abort();
     await bounded(Promise.allSettled([...this.pendingStarts.values()].map((pending) => pending.done)), waitMs);
+    for (const workerId of [...this.startRetries.keys()]) this.cancelPendingRetry(workerId, "stopped");
     await Promise.allSettled([...this.handles.entries()].map(([workerId, handle]) => this.stopHandle(workerId, handle)));
   }
 
