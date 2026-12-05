@@ -59,7 +59,9 @@ try {
   for (const skill of ["rooms", "rooms-keeper", "talking-stick"]) {
     check(fs.existsSync(path.join(path.dirname(tt), "skills", skill, "SKILL.md")), `the archive bundles ${skill}/SKILL.md`);
   }
-  check(fs.existsSync(path.join(path.dirname(tt), "themes", "basic", "theme.json")), "the archive bundles themes/basic/theme.json");
+  for (const theme of ["basic", "orrery"]) {
+    check(fs.existsSync(path.join(path.dirname(tt), "themes", theme, "theme.json")), `the archive bundles themes/${theme}/theme.json`);
+  }
   check(fs.existsSync(path.join(path.dirname(tt), "themes", "portal.js")), "the archive bundles the shared themes/portal.js");
   const joined = run(["join"]);
   check(Boolean(joined.room_id), "join creates the repository room", joined);

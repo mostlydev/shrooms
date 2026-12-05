@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>shrooms · Orrery</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/theme.css">
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg id="brand-glyph" width="22" height="22" viewBox="0 0 24 24" fill="none">
+          <path d="M4.5 13.5C4.5 8.5 7.9 5 12 5C16.1 5 19.5 8.5 19.5 13.5C19.5 14.3 18.8 14.8 18 14.8H6C5.2 14.8 4.5 14.3 4.5 13.5Z"
+                fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M10.2 14.8V18.2C10.2 19.1 10.9 19.8 11.8 19.8H12.2C13.1 19.8 13.8 19.1 13.8 18.2V14.8"
+                stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <path d="M8.8 14.8L9.6 11.8M12 14.8V11.2M15.2 14.8L14.4 11.8"
+                stroke="currentColor" stroke-width="1.1" stroke-opacity="0.45" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <h1 class="brand-title">shrooms</h1>
+      <span class="brand-sub" id="fleet-pulse"></span>
+      <button class="glass-btn back-pill" id="back-btn" type="button" hidden>← All rooms</button>
+    </div>
+    <div class="top-right">
+      <p class="status" id="status" role="status" aria-live="polite">Connecting…</p>
+      <ul class="legend" aria-label="State key">
+        <li><span class="key key-stick" aria-hidden="true"></span>stick</li>
+        <li><span class="key key-working" aria-hidden="true"></span>working</li>
+        <li><span class="key key-idle" aria-hidden="true"></span>idle</li>
+        <li><span class="key key-held" aria-hidden="true"></span>held</li>
+        <li><span class="key key-lost" aria-hidden="true"></span>lost</li>
+        <li><span class="key key-unknown" aria-hidden="true"></span>unknown</li>
+      </ul>
+    </div>
+  </header>
+
+  <main class="stage" id="stage" aria-label="Keepers and their rooms"></main>
+  <div class="stage-empty" id="stage-empty" hidden>
+    <p class="stage-empty-title" id="stage-empty-title"></p>
+    <p class="stage-empty-detail" id="stage-empty-detail"></p>
+  </div>
+
+  <section class="focus-layer" id="focus-layer" aria-label="Room" hidden></section>
+
+  <section class="dock" id="needs" aria-labelledby="needs-heading">
+    <div class="dock-head">
+      <span class="beacon" id="needs-beacon" aria-hidden="true"></span>
+      <h2 class="dock-title" id="needs-heading">Nothing needs you</h2>
+      <p class="reason" id="needs-reason"></p>
+    </div>
+    <ol class="needs-list" id="needs-list"></ol>
+  </section>
+
+  <aside class="sheet" id="sheet" aria-labelledby="sheet-title" hidden>
+    <div class="sheet-head">
+      <div class="sheet-heading">
+        <h2 class="sheet-title" id="sheet-title"></h2>
+        <p class="sheet-sub" id="sheet-sub"></p>
+      </div>
+      <button class="sheet-close" id="sheet-close" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="sheet-body" id="sheet-body"></div>
+    <form class="compose" id="compose" aria-label="Write a message">
+      <div class="compose-row">
+        <label class="compose-label" for="compose-target">To</label>
+        <select class="compose-target" id="compose-target"></select>
+      </div>
+      <div class="compose-row">
+        <textarea class="compose-body" id="compose-body" rows="2" placeholder="Write a message…" aria-label="Message"></textarea>
+        <button class="compose-send" id="compose-send" type="submit">Send</button>
+      </div>
+      <p class="reason" id="compose-reason"></p>
+    </form>
+  </aside>
+
+  <script src="/portal.js" defer></script>
+  <script src="/theme.js" defer></script>
+</body>
+</html>

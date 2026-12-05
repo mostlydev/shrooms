@@ -24,6 +24,9 @@ const POLL_MS = 250;
 export const PORTAL_USAGE =
   "rooms portal [--theme NAME] [--port N] [--no-open] | rooms portal --themes | rooms portal [--theme NAME] --print";
 
+/** The theme used when none was chosen or remembered: orrery, then basic, then any built-in theme. */
+const DEFAULT_THEME_ORDER = ["orrery", "basic"];
+
 const PORTAL_ALLOWED_FLAGS = new Set(["theme", "themes", "port", "print", "no-open", "json", "text"]);
 
 /** A path, room override or selector keeps the existing room-scoped follower. */
@@ -53,7 +56,7 @@ function selectPortalTheme(dataDir: string, explicitName: string | undefined): L
     }
   }
   const themes = discoverBuiltinThemes();
-  const preferred = themes.find(theme => theme.manifest.name === "basic") ?? themes[0];
+  const preferred = DEFAULT_THEME_ORDER.map(name => themes.find(theme => theme.manifest.name === name)).find(Boolean) ?? themes[0];
   if (!preferred) {
     throw new Error("No built-in portal themes were found in this installation.");
   }

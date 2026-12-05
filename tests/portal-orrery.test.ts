@@ -1,0 +1,764 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+import { afterEach, expect, test, vi } from "vitest";
+import { createPortalServer } from "../src/portal/server.js";
+import { loadPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
+
+const THEME_DIR = path.resolve("themes/orrery");
+const ACTIONS_LATER = "Actions arrive with the next portal update";
+// Names from the design mockups, kept as hashes so they do not appear here either. None may appear in the theme or its fixtures.
+const MOCKUP_NAME_HASHES = new Set(["b1e3c2ec1a80a8cc", "313ce7d71787960e", "8db59feb4d217f26", "a50128d59f482a86",
+  "07f15cde5b181425", "3c38aafb0579dafe", "1dc31c02dcd7914d", "cfd90af8403941bf", "a925617886e8799c", "1406ccbdf9060d6b",
+  "62feb5716c915926", "ce9255f4a1bcbec6", "c4ddeffba8c2336a", "e0e2087b3efad83c", "4b79be6a5c777ed0", "c38c694be0201b1f",
+  "0030418a278acf41", "092c79e8f80e559e", "b87b369705089d20", "037d390cd4ef796e", "fcf1d7decc4ba529", "6e280589a5439a7b",
+  "12c2152e65615efc"]);
+
+function mockupNamesIn(source: string): string[] {
+  const lower = source.toLowerCase();
+  const words = new Set([...lower.split(/[^a-z0-9]+/), ...lower.split(/[^a-z0-9-]+/)]);
+  return [...words].filter(word => word && MOCKUP_NAME_HASHES.has(createHash("sha256").update(word).digest("hex").slice(0, 16)));
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+function get(port: number, pathName: string, host: string): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: "127.0.0.1", port, path: pathName, headers: { Host: host } }, res => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("orrery manifest validates and declares only what it reads", () => {
+  const theme = loadPortalTheme(THEME_DIR);
+  expect(theme.manifest).toMatchObject({ name: "orrery", title: "Orrery", api: 1, entry: "index.html" });
+  expect(theme.manifest.uses.data).toEqual(["needs", "rooms", "keepers", "workers", "shared_goals", "messages"]);
+  expect(theme.manifest.uses.actions).toEqual([]);
+  expect(theme.manifest.optional.actions).toEqual([
+    "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "goal.confirm", "goal.close",
+    "worker.resume", "worker.restart", "worker.pause", "worker.stop", "worker.remove"
+  ]);
+  expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
+});
+
+test("orrery serves every asset with the strict content policy and nothing inline or external", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "tt-portal-orrery-")));
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  vi.stubEnv("TALKING_STICK_DATA_DIR", path.join(root, "data"));
+  vi.stubEnv("TT_SERVER_STATE_DIR", path.join(root, "server"));
+  vi.stubEnv("HOME", path.join(root, "home"));
+  const portal = await createPortalServer({ dataDir: path.join(root, "data"), theme: resolveBuiltinThemeByName("orrery") });
+  cleanups.push(() => portal.close());
+
+  const files = fs.readdirSync(THEME_DIR).filter(name => name !== "theme.json").sort();
+  expect(files).toEqual(["index.html", "theme.css", "theme.js"]);
+  for (const [assetPath, type] of [
+    ["/", "text/html; charset=utf-8"],
+    ["/theme.css", "text/css; charset=utf-8"],
+    ["/theme.js", "text/javascript; charset=utf-8"],
+    ["/portal.js", "text/javascript; charset=utf-8"]
+  ] as const) {
+    const res = await get(portal.port, assetPath, portal.host);
+    expect(res.status).toBe(200);
+    expect(res.headers["content-type"]).toBe(type);
+    const csp = String(res.headers["content-security-policy"]);
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("style-src 'self'");
+    expect(csp).not.toContain("unsafe-inline");
+    expect(res.headers["set-cookie"]).toBeUndefined();
+    const body = res.body;
+    expect(body).not.toMatch(/https?:\/\//i);
+    expect(body).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+    expect(body).not.toMatch(/\sstyle\s*=/i);
+    expect(body).not.toMatch(/setAttribute\(\s*["']style/);
+    expect(body).not.toMatch(/<style/i);
+    expect(body).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    expect(body).not.toMatch(/localStorage|document\.cookie|indexedDB/);
+    expect(body).not.toMatch(/@import|url\(/);
+  }
+  const index = await get(portal.port, "/", portal.host);
+  expect(index.body).toContain('<script src="/portal.js" defer></script>');
+  expect(index.body).toContain('<script src="/theme.js" defer></script>');
+  // The theme's own script never touches session storage; only the shared client does, for the token.
+  expect(fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8")).not.toMatch(/sessionStorage/);
+});
+
+test("theme files and fixtures use no names from the design mockups", () => {
+  const sources = ["index.html", "theme.css", "theme.js", "theme.json"]
+    .map(name => fs.readFileSync(path.join(THEME_DIR, name), "utf8"))
+    .concat(JSON.stringify(fixtureSnapshot()), JSON.stringify(fixtureMessages()));
+  for (const source of sources) expect(mockupNamesIn(source)).toEqual([]);
+  // The check itself works: a known mockup alias is caught.
+  expect(mockupNamesIn(["helix", "02"].join("-"))).toHaveLength(1);
+});
+
+// ── Contrast ────────────────────────────────────────────────────────────
+
+type Rgba = [number, number, number, number];
+
+function parseColor(value: string): Rgba {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    return [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16)).concat(1) as Rgba;
+  }
+  const parts = /rgba?\(([^)]+)\)/.exec(trimmed)![1]!.split(",").map(Number);
+  return [parts[0]!, parts[1]!, parts[2]!, parts[3] ?? 1];
+}
+
+function over(fg: Rgba, bg: Rgba): Rgba {
+  const a = fg[3];
+  return [fg[0] * a + bg[0] * (1 - a), fg[1] * a + bg[1] * (1 - a), fg[2] * a + bg[2] * (1 - a), 1];
+}
+
+function luminance(color: Rgba): number {
+  const [r, g, b] = color.slice(0, 3).map(v => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  }) as [number, number, number];
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(fg: string, bg: Rgba): number {
+  const a = luminance(over(parseColor(fg), bg));
+  const b = luminance(bg);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+function palette(block: string): Record<string, string> {
+  const vars: Record<string, string> = {};
+  for (const match of block.matchAll(/--([a-z0-9-]+):\s*([^;]+);/g)) vars[match[1]!] = match[2]!.trim();
+  return vars;
+}
+
+function orreryContrast() {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
+  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
+  const result: Record<string, Record<string, number>> = {};
+  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
+    const bgA = parseColor(vars["bg-a"]!);
+    const bgB = parseColor(vars["bg-b"]!);
+    const backgrounds = [bgA, bgB, over(parseColor(vars["glass-strong"]!), bgA), over(parseColor(vars["orb-fill"]!), bgA)];
+    const worst = (token: string) => Math.min(...backgrounds.map(bg => contrast(vars[token]!, bg)));
+    const rows: Record<string, number> = {};
+    for (const token of ["text", "text-2", "text-3", "working", "held", "blocker", "accent", "stick", "idle-text", "lost-text", "idle", "lost"]) {
+      rows[token] = Math.round(worst(token) * 100) / 100;
+    }
+    result[scheme] = rows;
+  }
+  return result;
+}
+
+test("state text reaches 4.5:1 and state rings 3:1 on both backgrounds", () => {
+  const ratios = orreryContrast();
+  for (const scheme of ["dark", "light"]) {
+    const rows = ratios[scheme]!;
+    for (const token of ["text", "text-2", "text-3", "working", "held", "blocker", "accent", "stick", "idle-text", "lost-text"]) {
+      expect(rows[token], `${scheme} ${token}`).toBeGreaterThanOrEqual(4.5);
+    }
+    for (const token of ["idle", "lost"]) expect(rows[token], `${scheme} ${token} ring`).toBeGreaterThanOrEqual(3);
+  }
+});
+
+// ── Mock DOM ────────────────────────────────────────────────────────────
+
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+interface MockNode {
+  tag: string;
+  ns: string | null;
+  id: string;
+  className: string;
+  children: MockNode[];
+  attributes: Map<string, string>;
+  listeners: Record<string, Array<(event?: unknown) => void>>;
+  styles: Map<string, string>;
+  _text: string;
+  title: string;
+  type: string;
+  value: string;
+  hidden: boolean;
+  disabled: boolean;
+  inert: boolean;
+  namespaceURI: string | null;
+  textContent: string;
+  classList: { add(c: string): void; remove(c: string): void; toggle(c: string, on?: boolean): boolean; contains(c: string): boolean };
+  style: { setProperty(k: string, v: string): void; removeProperty(k: string): void };
+  appendChild(child: MockNode): MockNode;
+  setAttribute(k: string, v: string): void;
+  getAttribute(k: string): string | null;
+  removeAttribute(k: string): void;
+  addEventListener(name: string, fn: (event?: unknown) => void): void;
+  focus(): void;
+}
+
+function makeDom() {
+  let active: MockNode | null = null;
+  const makeNode = (tag: string, ns: string | null = null): MockNode => {
+    const node: MockNode = {
+      tag, ns, id: "", className: "", children: [], attributes: new Map(), listeners: {}, styles: new Map(), _text: "",
+      title: "", type: "", value: "", hidden: false, disabled: false, inert: false, namespaceURI: ns,
+      get textContent() {
+        return node.children.length ? node.children.map(child => child.textContent).join("") : node._text;
+      },
+      set textContent(value: string) {
+        node._text = String(value);
+        node.children.length = 0;
+      },
+      classList: {
+        add: c => { node.className = [...new Set(node.className.split(/\s+/).filter(Boolean).concat(c))].join(" "); },
+        remove: c => { node.className = node.className.split(/\s+/).filter(x => x && x !== c).join(" "); },
+        toggle: (c, on) => {
+          const has = node.className.split(/\s+/).includes(c);
+          const want = on === undefined ? !has : on;
+          if (want) node.classList.add(c); else node.classList.remove(c);
+          return want;
+        },
+        contains: c => node.className.split(/\s+/).includes(c)
+      },
+      style: { setProperty: (k, v) => { node.styles.set(k, v); }, removeProperty: k => { node.styles.delete(k); } },
+      appendChild: child => { node.children.push(child); return child; },
+      setAttribute: (k, v) => { node.attributes.set(k, String(v)); if (k === "class") node.className = String(v); },
+      getAttribute: k => (k === "class" ? node.className || null : node.attributes.get(k) ?? null),
+      removeAttribute: k => { node.attributes.delete(k); },
+      addEventListener: (name, fn) => { (node.listeners[name] ??= []).push(fn); },
+      focus: () => { active = node; }
+    };
+    return node;
+  };
+  const html = fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8");
+  const byId = new Map<string, MockNode>();
+  for (const match of html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"/g)) {
+    const node = makeNode(match[1]!, match[1] === "svg" ? SVG_NAMESPACE : null);
+    node.id = match[2]!;
+    byId.set(node.id, node);
+  }
+  const documentListeners: Record<string, Array<(event: unknown) => void>> = {};
+  const document = {
+    body: makeNode("body"),
+    get activeElement() { return active; },
+    getElementById: (id: string) => byId.get(id) ?? null,
+    createElement: (tag: string) => makeNode(tag),
+    createElementNS: (ns: string, tag: string) => makeNode(tag, ns),
+    addEventListener: (name: string, fn: (event: unknown) => void) => { (documentListeners[name] ??= []).push(fn); }
+  };
+  return { document, byId, documentListeners };
+}
+
+function walk(node: MockNode, visit: (node: MockNode) => void) {
+  visit(node);
+  for (const child of node.children) walk(child, visit);
+}
+
+function findAll(roots: MockNode[], predicate: (node: MockNode) => boolean): MockNode[] {
+  const found: MockNode[] = [];
+  for (const rootNode of roots) walk(rootNode, node => { if (predicate(node)) found.push(node); });
+  return found;
+}
+
+const hasClass = (name: string) => (node: MockNode) => node.className.split(/\s+/).includes(name);
+
+const NOW = Date.now();
+const minutesAgo = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+
+function fixtureSnapshot() {
+  const codexHold = { reason: "auth_required", folder_missing: false, stale: "held_across_restarts", boots_held: 2 };
+  const grokHold = { reason: null, folder_missing: true, stale: "folder_missing", boots_held: 0 };
+  return {
+    api: 1,
+    launch: "launch-1",
+    rev: 1,
+    generated_at: minutesAgo(0),
+    operator: { id: "human:operator" },
+    keepers: [
+      { alias: "keeper-one", harness: "claude", reachable: true, rooms: ["room-a"], sets: [] },
+      { alias: "keeper-two", harness: "codex", reachable: false, rooms: [], sets: [] }
+    ],
+    rooms: [
+      {
+        id: "room-a", name: "alpha", path: "/fixture/alpha", state: "open", keeper: "keeper-one",
+        stick_holder: "claude:1a2b3c4d",
+        agents: [
+          { id: "agy:1111aaaa", harness: "agy", state: "dreaming", hold: null, worker_id: null, doing: null, since: null },
+          { id: "claude:1a2b3c4d", harness: "claude", state: "stick", hold: null, worker_id: null, doing: null, since: null },
+          {
+            id: "claude:1a2b9f00", harness: "claude", state: "working", hold: null, worker_id: "w-claude", doing: "working",
+            since: minutesAgo(9), queued: { count: 2, oldest_at: minutesAgo(5) }
+          },
+          { id: "codex:5e6f7a8b", harness: "codex", state: "held", hold: codexHold, worker_id: "w-codex", doing: null, since: null }
+        ],
+        goals: [{ id: "g-1", title: "Ship the sample", done_when: "The sample runs", status: "open", needs_reconfirm: true, shared_goal_id: null }],
+        blockers: [{
+          id: "b-1", title: "Choose which sample runs first", body: "Choose which sample runs first", author_id: "codex:5e6f7a8b",
+          created_at: minutesAgo(3), goal_id: null, needs_reconfirm: false
+        }],
+        counts: { agents: 4, working: 2, held: 1, stale: 1, folder_missing: 0, lost: 0, open_goals: 1, open_blockers: 1 },
+        last_message: null, last_activity_at: null
+      },
+      {
+        id: "room-b", name: "beta", path: "/fixture/beta", state: "open", keeper: null, stick_holder: null,
+        agents: [
+          { id: "claude:7c7c7c7c", harness: "claude", state: "lost", hold: null, worker_id: null, doing: null, since: minutesAgo(30) },
+          { id: "grok:2222bbbb", harness: "grok", state: "held", hold: grokHold, worker_id: "w-grok", doing: null, since: null }
+        ],
+        goals: [], blockers: [],
+        counts: { agents: 2, working: 0, held: 1, stale: 1, folder_missing: 1, lost: 1, open_goals: 0, open_blockers: 0 },
+        last_message: null, last_activity_at: null
+      }
+    ],
+    workers: [
+      { id: "w-claude", harness: "claude", room_id: "room-a", agent_id: "claude:1a2b9f00", desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: "working", queued_inputs: 2 },
+      { id: "w-codex", harness: "codex", room_id: "room-a", agent_id: "codex:5e6f7a8b", desired: "running", hold_reason: "auth_required", hold: codexHold, remedy: "tt server resume w-codex", generation_state: null, queued_inputs: 0 },
+      { id: "w-grok", harness: "grok", room_id: "room-b", agent_id: "grok:2222bbbb", desired: "running", hold_reason: null, hold: grokHold, remedy: "restore the folder, then tt server resume w-grok", generation_state: null, queued_inputs: 0 }
+    ],
+    shared_goals: [],
+    needs: [
+      { id: "blocker:room-a:b-1", kind: "blocker", room_id: "room-a", subject_id: "b-1", summary: "Choose which sample runs first", actions: ["blocker.answer"], informational: false },
+      { id: "held_worker:w-grok", kind: "held_worker", room_id: "room-b", subject_id: "w-grok", summary: "w-grok is missing its folder", actions: ["worker.remove"], informational: false, hold: grokHold },
+      { id: "held_worker:w-codex", kind: "held_worker", room_id: "room-a", subject_id: "w-codex", summary: "w-codex is held: auth_required", actions: ["worker.resume", "worker.remove"], informational: false, hold: codexHold },
+      { id: "reconfirm:goal:room-a:g-1", kind: "reconfirm", room_id: "room-a", subject_id: "g-1", summary: "Reconfirm g-1: Ship the sample", actions: ["goal.confirm"], informational: false },
+      { id: "long_tool:w-claude", kind: "long_tool", room_id: "room-a", subject_id: "w-claude", summary: "w-claude has run one tool for 20 minutes", actions: ["worker.restart"], informational: false },
+      { id: "queued_input:w-claude", kind: "queued_input", room_id: "room-a", subject_id: "w-claude", summary: "w-claude has 2 inputs waiting", actions: [], informational: false },
+      { id: "future:room-a:x", kind: "future_kind", room_id: "room-a", subject_id: "x", summary: "Something new needs a look", actions: [], informational: false },
+      { id: "lost_agent:room-b:claude:7c7c7c7c", kind: "lost_agent", room_id: "room-b", subject_id: "claude:7c7c7c7c", summary: "claude:7c7c7c7c is lost", actions: [], informational: true }
+    ]
+  };
+}
+
+function fixtureMessages() {
+  return [
+    { seq: 1, room_id: "room-a", from: "claude:1a2b3c4d", to: null, recipients: null, at: minutesAgo(4), body: "Holding the stick for the sample." },
+    { seq: 2, room_id: "room-a", from: "human:operator:chat:1234abcd", to: "claude:1a2b9f00", recipients: null, at: minutesAgo(2), body: "Please check the sample." }
+  ];
+}
+
+const FULL_IDS = ["agy:1111aaaa", "claude:1a2b3c4d", "claude:1a2b9f00", "codex:5e6f7a8b", "claude:7c7c7c7c", "grok:2222bbbb", "human:operator"];
+
+function sleep(ms: number) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+async function loadTheme(options: {
+  act?: (...args: unknown[]) => unknown; actions?: () => unknown; width?: number; token?: string | null;
+  snapshot?: ReturnType<typeof fixtureSnapshot>; confirm?: () => boolean;
+} = {}) {
+  const dom = makeDom();
+  const snapshot = options.snapshot ?? fixtureSnapshot();
+  const token = options.token === undefined ? "test-token" : options.token;
+  const fetch = (url: string) => {
+    if (url === "/api/v1/snapshot") return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshot) });
+    if (url.startsWith("/api/v1/events")) {
+      // A stream that stays open and sends nothing.
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } });
+    }
+    if (url.startsWith("/api/v1/rooms/room-a/messages")) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, room_id: "room-a", messages: fixtureMessages() }) });
+    }
+    if (url.startsWith("/api/v1/rooms/")) {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, messages: [] }) });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+  const sandbox: Record<string, unknown> = {
+    document: dom.document,
+    sessionStorage: { getItem: (key: string) => (key === "rooms.portal.token" ? token : null) },
+    fetch,
+    URLSearchParams,
+    TextDecoder,
+    setTimeout: () => 0,
+    encodeURIComponent,
+    innerWidth: options.width ?? 1280,
+    innerHeight: 800,
+    confirm: options.confirm ?? (() => true),
+    Map, Set, Promise, Date, Math, JSON, Array, Object, String, Number
+  };
+  const context = vm.createContext(sandbox);
+  vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
+  const portal = (context as unknown as { RoomsPortal: Record<string, unknown> }).RoomsPortal;
+  if (options.act) portal.act = options.act;
+  if (options.actions) portal.actions = options.actions;
+  vm.runInContext(fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8"), context);
+  await sleep(20);
+  const roots = () => [...dom.byId.values()];
+  const click = async (node: MockNode) => {
+    for (const fn of node.listeners.click ?? []) fn({ preventDefault() {} });
+    await sleep(20);
+  };
+  const byKey = (key: string) => findAll(roots(), node => node.attributes.get("data-key") === key)[0];
+  return { dom, context, portal, roots, click, byKey, snapshot };
+}
+
+function assertNoFullIdsInText(roots: MockNode[]) {
+  const texts: string[] = [];
+  const titles: string[] = [];
+  for (const node of findAll(roots, () => true)) {
+    texts.push(node._text);
+    if (node.attributes.has("aria-label")) texts.push(node.attributes.get("aria-label")!);
+    if (node.title) titles.push(node.title);
+  }
+  for (const id of FULL_IDS) {
+    for (const text of texts) expect(text, `full id ${id} in text`).not.toContain(id);
+  }
+  return titles;
+}
+
+test("orrery renders needs, labels, the stick spoke, holds, queues and unknown states from a snapshot", async () => {
+  const { dom, portal, roots, click, byKey, snapshot } = await loadTheme();
+  const needText = portal.needText as (need: unknown, state: unknown) => string;
+
+  // Needs: in snapshot order, sentences from the shared client, actions disabled with the reason.
+  const needItems = dom.byId.get("needs-list")!.children;
+  expect(needItems).toHaveLength(snapshot.needs.length);
+  const rendered = needItems.map(item => findAll([item], hasClass("need-text"))[0]!._text);
+  const state = (portal.emptyState as () => Record<string, unknown>)();
+  (portal.applySnapshot as (s: unknown, snap: unknown) => void)(state, snapshot);
+  expect(rendered).toEqual(snapshot.needs.map(need => needText(need, state)));
+  expect(rendered[1]).toBe("grok · beta is missing its folder");
+  expect(rendered[2]).toBe("codex · alpha is held: auth_required");
+  expect(rendered[7]).toBe("claude · beta is lost");
+  // A worker need of a known room is named as its member, not by worker id.
+  expect(rendered[4]).toBe("claude 1a2b9 · alpha has run one tool for 20 minutes");
+  expect(rendered[6]).toBe("Something new needs a look");
+  expect(needItems.map(item => findAll([item], hasClass("need-kind"))[0]!._text))
+    .toEqual(["blocker", "held", "held", "reconfirm", "long tool", "waiting input", "unknown", "lost"]);
+  expect(dom.byId.get("needs-heading")!._text).toBe("7 things need you · 1 for information");
+  expect(dom.byId.get("needs-reason")!._text).toBe(`${ACTIONS_LATER}.`);
+  expect(dom.byId.get("needs")!.className).toContain("has-blocker");
+  const needButtons = findAll(roots(), node => node.attributes.has("data-action"));
+  expect(needButtons.map(button => button.attributes.get("data-action")))
+    .toEqual(["blocker.answer", "worker.remove", "worker.resume", "worker.remove", "goal.confirm", "worker.restart"]);
+  for (const button of needButtons) {
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe(ACTIONS_LATER);
+  }
+
+  // Fleet: keepers as orbits, the room with no keeper on the unassigned ring, each orb a button.
+  const orbits = findAll([dom.byId.get("stage")!], hasClass("orbit-group"));
+  expect(orbits.map(orbit => orbit.attributes.get("data-orbit"))).toEqual(["keeper-one", "keeper-two", "unassigned"]);
+  expect(orbits[1]!.className).toContain("is-offline");
+  const alphaOrb = byKey("room:room-a")!;
+  expect(alphaOrb.tag).toBe("button");
+  expect(alphaOrb.className).toContain("has-blocker");
+  expect(alphaOrb.className).toContain("has-held");
+  expect(alphaOrb.className).not.toContain("is-draggable");
+  expect(findAll([alphaOrb], hasClass("orb-cue"))[0]!._text).toBe("1 blocker");
+  expect(findAll([alphaOrb], hasClass("arc-unknown"))).toHaveLength(1);
+  for (const orb of findAll([dom.byId.get("stage")!], hasClass("room-orb"))) {
+    for (const key of ["left", "top"]) expect(Number.isFinite(parseFloat(orb.styles.get(key)!))).toBe(true);
+  }
+  assertNoFullIdsInText(roots());
+
+  // Open alpha: core, satellites, spoke to the stick holder.
+  await click(alphaOrb);
+  expect(dom.document.body.className).toContain("is-focused");
+  expect(dom.byId.get("focus-layer")!.hidden).toBe(false);
+  expect(dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(dom.byId.get("back-btn")!.hidden).toBe(false);
+  const layer = dom.byId.get("focus-layer")!;
+  const satellites = findAll([layer], hasClass("member-orb"));
+  expect(satellites.map(s => findAll([s], hasClass("member-label"))[0]!._text))
+    .toEqual(["agy", "claude 1a2b3", "claude 1a2b9", "codex"]);
+  expect(satellites.map(s => findAll([s], hasClass("member-state"))[0]!._text))
+    .toEqual(["unknown", "stick", "working", "held"]);
+  expect(satellites.map(s => s.title)).toEqual(["agy:1111aaaa", "claude:1a2b3c4d", "claude:1a2b9f00", "codex:5e6f7a8b"]);
+  const spokes = findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"));
+  expect(spokes).toHaveLength(1);
+  const holder = satellites[1]!;
+  expect(Math.abs(Number(spokes[0]!.attributes.get("x2")) - parseFloat(holder.styles.get("left")!))).toBeLessThan(0.2);
+  expect(Math.abs(Number(spokes[0]!.attributes.get("y2")) - parseFloat(holder.styles.get("top")!))).toBeLessThan(0.2);
+
+  // Queue badge only where agent.queued.count > 0.
+  const badges = findAll([layer], hasClass("queued-badge"));
+  expect(badges).toHaveLength(1);
+  expect(badges[0]!._text).toBe("2");
+  expect(badges[0]!.title).toBe("2 waiting · oldest 5m");
+
+  // Stale hold: ring and line on the satellite, and the full reason in the sheet.
+  expect(findAll([satellites[3]!], hasClass("ring-stale"))).toHaveLength(1);
+  expect(findAll([satellites[3]!], hasClass("member-doing"))[0]!._text).toBe("stale: held across 2 restarts");
+  const sheetTexts = () => findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text);
+  expect(sheetTexts()).toContain("Stale: held across 2 restarts");
+  expect(sheetTexts()).toContain("Held: auth_required");
+  expect(sheetTexts()).toContain("Next: tt server resume w-codex");
+  expect(sheetTexts()).toContain("Blocker · raised by codex");
+
+  // Messages from the room, labelled by harness, people by the shared client's username rule.
+  const memberLabel = portal.memberLabel as (member: unknown, room: unknown) => string;
+  const alpha = snapshot.rooms[0];
+  const person = memberLabel("human:operator:chat:1234abcd", alpha);
+  expect(person.startsWith("operator")).toBe(true);
+  expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg-from")).map(node => node._text))
+    .toEqual(["claude 1a2b3", `${person} → claude 1a2b9`]);
+
+  // Keeper and compose controls are present but disabled with their reason.
+  const keeperSelect = byKey("keeper-choice")!;
+  expect(keeperSelect.disabled).toBe(true);
+  expect(keeperSelect.children.map(option => option.value)).toEqual(["keeper-one", "keeper-two", ""]);
+  expect(byKey("keeper-assign")!.disabled).toBe(true);
+  expect(dom.byId.get("compose-target")!.children.map(option => option._text))
+    .toEqual(["Room · alpha", "agy", "claude 1a2b3", "claude 1a2b9", "codex", "Keeper · keeper-one"]);
+  expect(dom.byId.get("compose-send")!.disabled).toBe(true);
+  expect(dom.byId.get("compose-body")!.disabled).toBe(true);
+  expect(dom.byId.get("compose-reason")!._text).toBe("Sending arrives with the next portal update.");
+
+  // Selecting the queued member shows its queue in the detail and targets it.
+  await click(satellites[2]!);
+  expect(dom.byId.get("compose-target")!.value).toBe("member:claude:1a2b9f00");
+  expect(sheetTexts()).toContain("2 waiting · oldest 5m");
+  assertNoFullIdsInText(roots());
+
+  // Escape returns to the fleet.
+  for (const fn of dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(dom.document.body.className).not.toContain("is-focused");
+  expect(dom.byId.get("focus-layer")!.hidden).toBe(true);
+
+  // Beta: a folder-missing worker and a lost member; no keeper.
+  await click(byKey("room:room-b")!);
+  const betaSatellites = findAll([layer], hasClass("member-orb"));
+  expect(betaSatellites.map(s => findAll([s], hasClass("member-label"))[0]!._text)).toEqual(["claude", "grok"]);
+  expect(betaSatellites[1]!.className).toContain("is-folder-missing");
+  expect(findAll([betaSatellites[1]!], hasClass("ring-folder-missing"))).toHaveLength(1);
+  expect(findAll([betaSatellites[1]!], hasClass("member-doing"))[0]!._text).toBe("folder missing");
+  expect(findAll(roots(), hasClass("queued-badge"))).toHaveLength(0);
+  expect(findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"))).toHaveLength(0);
+  expect(sheetTexts()).toContain("Folder missing: the worker's folder is gone, so it cannot run.");
+  expect(sheetTexts()).toContain("No keeper");
+
+  // The keeper view lists that keeper's rooms and targets the keeper.
+  await click(byKey("orbit:keeper-one")!);
+  expect(dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+  expect(dom.byId.get("focus-layer")!.hidden).toBe(true);
+  expect(byKey("keeper-room:room-a")).toBeDefined();
+  expect(dom.byId.get("compose-target")!.children.map(option => option.value)).toEqual(["keeper:keeper-one"]);
+  expect(dom.byId.get("compose-send")!.disabled).toBe(true);
+  expect(findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text))
+    .toContain("The conversation with this keeper appears here once the portal supports it.");
+  assertNoFullIdsInText(roots());
+});
+
+test("orrery sends each action with the pinned arguments, only when the catalogue lists it", async () => {
+  const calls: unknown[][] = [];
+  let answer: unknown = { ok: true, result: {} };
+  const act = (...args: unknown[]) => { calls.push(args); return Promise.resolve(answer); };
+  const actions = () => [
+    { name: "blocker.answer", confirm: false }, { name: "room.message", confirm: false },
+    { name: "keeper.message", confirm: false }, { name: "keeper.assign", confirm: false },
+    { name: "goal.confirm", confirm: false }, { name: "goal.close", confirm: false },
+    { name: "worker.resume", confirm: false }, { name: "worker.restart", confirm: true }
+  ];
+  let confirms = 0;
+  const { dom, roots, click, byKey } = await loadTheme({ act, actions, confirm: () => { confirms++; return true; } });
+  const needButtons = () => findAll([dom.byId.get("needs-list")!], node => node.attributes.has("data-action"));
+  const needButton = (name: string, index = 0) => needButtons().filter(b => b.attributes.get("data-action") === name)[index]!;
+  const type = (node: MockNode, value: string) => { node.value = value; for (const fn of node.listeners.input ?? []) fn(); };
+
+  expect(dom.byId.get("needs-reason")!._text).toBe("");
+  // Not in the catalogue: still disabled.
+  for (const button of needButtons().filter(b => b.attributes.get("data-action") === "worker.remove")) expect(button.disabled).toBe(true);
+
+  // One-click worker and goal actions.
+  await click(needButton("worker.resume"));
+  expect(calls.at(-1)).toEqual(["worker.resume", { worker_id: "w-codex" }, { confirmed: false }]);
+  expect(confirms).toBe(0);
+  await click(needButton("worker.restart"));
+  expect(calls.at(-1)).toEqual(["worker.restart", { worker_id: "w-claude" }, { confirmed: true }]);
+  expect(confirms).toBe(1);
+  await click(needButton("goal.confirm"));
+  expect(calls.at(-1)).toEqual(["goal.confirm", { room_id: "room-a", goal_id: "g-1" }, { confirmed: false }]);
+
+  // Answering a blocker is never one click: it opens the room with a field beside the blocker.
+  const before = calls.length;
+  await click(needButton("blocker.answer"));
+  expect(calls.length).toBe(before);
+  expect(dom.document.body.className).toContain("is-focused");
+  expect(byKey("field:blocker:b-1")).toBeDefined();
+  expect((dom.document.activeElement as MockNode | null)?.attributes.get("data-key")).toBe("field:blocker:b-1");
+  await click(byKey("field-send:blocker:b-1")!);
+  expect(calls.length).toBe(before);
+  type(byKey("field:blocker:b-1")!, "Run the first sample");
+  await click(byKey("field-send:blocker:b-1")!);
+  expect(calls.at(-1)).toEqual(["blocker.answer", { room_id: "room-a", blocker_id: "b-1", body: "Run the first sample" }, { confirmed: false }]);
+  expect(byKey("field:blocker:b-1")).toBeUndefined();
+
+  // A failed action keeps what was typed and says why.
+  answer = { ok: false, code: "goal_not_found", message: "No such goal." };
+  await click(byKey("open-goal:g-1")!);
+  type(byKey("field:goal:g-1")!, "Checks are green");
+  const outcome = byKey("field-status:goal:g-1")!;
+  outcome.value = "failed";
+  for (const fn of outcome.listeners.change ?? []) fn();
+  await click(byKey("field-send:goal:g-1")!);
+  expect(calls.at(-1)).toEqual(["goal.close", { room_id: "room-a", goal_id: "g-1", status: "failed", evidence: "Checks are green" }, { confirmed: false }]);
+  expect(dom.byId.get("needs-reason")!._text).toBe("Close goal failed: No such goal.");
+  expect(byKey("field:goal:g-1")!.value).toBe("Checks are green");
+  answer = { ok: true, result: {} };
+
+  // Keeper change without dragging.
+  const select = byKey("keeper-choice")!;
+  expect(select.disabled).toBe(false);
+  select.value = "keeper-two";
+  for (const fn of select.listeners.change ?? []) fn();
+  await click(byKey("keeper-assign")!);
+  expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: "keeper-two" }, { confirmed: false }]);
+  byKey("keeper-choice")!.value = "";
+  for (const fn of byKey("keeper-choice")!.listeners.change ?? []) fn();
+  await click(byKey("keeper-assign")!);
+  expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: null }, { confirmed: false }]);
+
+  // Messages to the room, to one member and to the keeper; nothing is echoed locally.
+  const target = dom.byId.get("compose-target")!;
+  const body = dom.byId.get("compose-body")!;
+  const send = async (value: string, text: string) => {
+    target.value = value;
+    for (const fn of target.listeners.change ?? []) fn();
+    body.value = text;
+    for (const fn of dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+    await sleep(20);
+  };
+  const messagesBefore = findAll([dom.byId.get("sheet-body")!], hasClass("msg")).length;
+  await send("room", "Hello room");
+  expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello room" }, { confirmed: false }]);
+  expect(body.value).toBe("");
+  await send("member:claude:1a2b9f00", "Hello you");
+  expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello you", to_agent_id: "claude:1a2b9f00" }, { confirmed: false }]);
+  await send("keeper:keeper-one", "Hello keeper");
+  expect(calls.at(-1)).toEqual(["keeper.message", { alias: "keeper-one", body: "Hello keeper" }, { confirmed: false }]);
+  expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg"))).toHaveLength(messagesBefore);
+
+  // Dragging is offered only now.
+  expect(byKey("room:room-a")!.className).toContain("is-draggable");
+  assertNoFullIdsInText(roots().filter(node => node.id !== "compose-body"));
+});
+
+test("orrery keeps every action disabled when the portal has act but no catalogue", async () => {
+  const { dom, roots, click, byKey } = await loadTheme({ act: () => Promise.resolve({ ok: true }) });
+  for (const button of findAll(roots(), node => node.attributes.has("data-action"))) expect(button.disabled).toBe(true);
+  await click(byKey("room:room-a")!);
+  expect(byKey("keeper-choice")!.disabled).toBe(true);
+  expect(dom.byId.get("compose-send")!.disabled).toBe(true);
+  expect(byKey("room:room-a")!.className).not.toContain("is-draggable");
+});
+
+test("orrery explains a missing token and an empty host", async () => {
+  const noToken = await loadTheme({ token: null });
+  expect(noToken.dom.byId.get("stage-empty")!.hidden).toBe(false);
+  expect(noToken.dom.byId.get("stage-empty-title")!._text).toBe("This tab has no portal token.");
+  expect(noToken.dom.byId.get("status")!._text).toBe("No portal token");
+  expect(findAll([noToken.dom.byId.get("stage")!], hasClass("orbit-group"))).toHaveLength(0);
+
+  const empty = { ...fixtureSnapshot(), rooms: [], keepers: [], workers: [], needs: [] };
+  const host = await loadTheme({ snapshot: empty });
+  expect(host.dom.byId.get("stage-empty-title")!._text).toBe("No rooms yet.");
+  expect(host.dom.byId.get("needs-heading")!._text).toBe("Nothing needs you");
+  expect(host.dom.byId.get("needs-list")!.children[0]!.textContent).toContain("No open blockers, held workers");
+  expect(host.dom.byId.get("fleet-pulse")!._text).toBe("0 rooms · 0 keepers");
+});
+
+test("orrery has one look: system colour scheme and reduced motion, no toggles", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const html = fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8");
+  expect(css).toContain("@media (prefers-color-scheme: light)");
+  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*animation: none !important;[\s\S]*transition: none !important;/);
+  for (const source of [css, html, js]) expect(source).not.toMatch(/data-theme|data-mush|toggle-theme|mush-toggle/);
+});
+
+// ── Layout ──────────────────────────────────────────────────────────────
+
+interface FleetLayout { scale: number; orbD: number; orbits: Array<{ id: string; x: number; y: number; r: number; rooms: Array<{ x: number; y: number }> }> }
+
+async function layoutApi() {
+  const { context } = await loadTheme();
+  return (context as unknown as {
+    RoomsOrrery: {
+      computeFleetLayout(orbits: Array<{ id: string; count: number }>, w: number, h: number): FleetLayout;
+      computeFocusLayout(count: number, w: number, h: number): { cx: number; cy: number; r: number; members: Array<{ x: number; y: number }> };
+    };
+  }).RoomsOrrery;
+}
+
+function spread(rooms: number, keepers: number): Array<{ id: string; count: number }> {
+  const slots = Math.max(1, keepers) + (keepers === 0 ? 0 : 1);
+  const orbits = Array.from({ length: slots }, (_, i) => ({ id: i < keepers ? `keeper:k${i}` : "unassigned", count: 0 }));
+  for (let i = 0; i < rooms; i++) orbits[i % orbits.length]!.count++;
+  return keepers === 0 ? orbits.slice(0, rooms > 0 ? 1 : 0) : orbits;
+}
+
+test("fleet layout keeps every orbit and room finite and inside the stage", async () => {
+  const api = await layoutApi();
+  for (const [w, h] of [[1280, 620], [1280, 800], [1920, 1000], [900, 500], [320, 200]] as const) {
+    for (const rooms of [0, 1, 8, 40]) {
+      for (const keepers of [0, 1, 2, 3, 4]) {
+        const orbits = spread(rooms, keepers);
+        const layout = api.computeFleetLayout(orbits, w, h);
+        expect(layout.orbits).toHaveLength(orbits.length);
+        expect(layout.orbits.reduce((sum, orbit) => sum + orbit.rooms.length, 0)).toBe(orbits.reduce((s, o) => s + o.count, 0));
+        for (const orbit of layout.orbits) {
+          for (const point of [orbit, ...orbit.rooms]) {
+            expect(Number.isFinite(point.x) && Number.isFinite(point.y)).toBe(true);
+            expect(point.x).toBeGreaterThanOrEqual(0);
+            expect(point.x).toBeLessThanOrEqual(w);
+            expect(point.y).toBeGreaterThanOrEqual(0);
+            expect(point.y).toBeLessThanOrEqual(h);
+          }
+          expect(Number.isFinite(orbit.r) && orbit.r >= 0).toBe(true);
+        }
+      }
+    }
+  }
+});
+
+test("fleet layout does not overlap rooms or orbits on a 1280x800 screen", async () => {
+  const api = await layoutApi();
+  // The stage left above a needs dock of a few rows.
+  const [w, h] = [1280, 800 - 70 - 180];
+  for (const [rooms, keepers] of [[1, 1], [8, 0], [8, 3], [12, 2], [24, 4], [40, 4]] as const) {
+    const layout = api.computeFleetLayout(spread(rooms, keepers), w, h);
+    const points = layout.orbits.flatMap(orbit => orbit.rooms);
+    for (let i = 0; i < points.length; i++) {
+      for (let j = i + 1; j < points.length; j++) {
+        const d = Math.hypot(points[i]!.x - points[j]!.x, points[i]!.y - points[j]!.y);
+        expect(d, `${rooms} rooms / ${keepers} keepers`).toBeGreaterThanOrEqual(layout.orbD);
+      }
+    }
+    for (let i = 0; i < layout.orbits.length; i++) {
+      for (let j = i + 1; j < layout.orbits.length; j++) {
+        const a = layout.orbits[i]!;
+        const b = layout.orbits[j]!;
+        expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(a.r + b.r);
+      }
+    }
+  }
+});
+
+test("focus layout keeps the core and members finite and inside the area", async () => {
+  const api = await layoutApi();
+  for (const [w, h] of [[796, 550], [1436, 700], [300, 240], [0, 0]] as const) {
+    for (const count of [0, 1, 2, 3, 8, 20]) {
+      const layout = api.computeFocusLayout(count, w, h);
+      expect(layout.members).toHaveLength(count);
+      for (const point of [{ x: layout.cx, y: layout.cy }, ...layout.members]) {
+        expect(Number.isFinite(point.x) && Number.isFinite(point.y)).toBe(true);
+        expect(point.x).toBeGreaterThanOrEqual(0);
+        expect(point.x).toBeLessThanOrEqual(w);
+        expect(point.y).toBeGreaterThanOrEqual(0);
+        expect(point.y).toBeLessThanOrEqual(h);
+      }
+    }
+  }
+});

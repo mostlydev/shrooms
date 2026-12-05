@@ -1,0 +1,26 @@
+{
+  "name": "orrery",
+  "title": "Orrery",
+  "api": 1,
+  "entry": "index.html",
+  "uses": {
+    "data": ["needs", "rooms", "keepers", "workers", "shared_goals", "messages"],
+    "actions": []
+  },
+  "optional": {
+    "actions": [
+      "blocker.answer",
+      "blocker.confirm",
+      "room.message",
+      "keeper.message",
+      "keeper.assign",
+      "goal.confirm",
+      "goal.close",
+      "worker.resume",
+      "worker.restart",
+      "worker.pause",
+      "worker.stop",
+      "worker.remove"
+    ]
+  }
+}

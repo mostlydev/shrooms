@@ -1,6 +1,6 @@
 # The portal: one data, event and action layer, with pluggable themes
 
-Status: P1 and P2 implemented. The snapshot model, read-only CLI export, cross-room event follower, chat overview, local loopback HTTP portal (`rooms portal`), live change stream with resume and reset, and theme folder validation are available. Actions (P3) and default/second design themes (P4–P5) are planned. Each stage in the plan below lands as its own pull request and updates this page to say what is built.
+Status: P1 and P2 implemented. The snapshot model, read-only CLI export, cross-room event follower, chat overview, local loopback HTTP portal (`rooms portal`), live change stream with resume and reset, and theme folder validation are available. The default theme, orrery (P4), is in place with its actions disabled until the action stage. Actions (P3) and a second design theme (P5) are planned. Each stage in the plan below lands as its own pull request and updates this page to say what is built.
 
 ## What it is for
 
@@ -251,6 +251,20 @@ So that themes differ in look and not in what they hide:
 - Keeper aliases are not members' names and are shown as they are.
 
 A theme may leave out anything else: goals, sets, workers, messages.
+
+### The orrery theme (default)
+
+`themes/orrery` is the built-in default: `rooms portal` uses it when no theme was chosen or remembered, and falls back to `basic` if it is missing.
+
+- **Fleet.** Each keeper is a dotted fairy-ring orbit labelled with its alias, harness and room count; an unreachable keeper's ring and label turn amber. Rooms sit on their keeper's orbit as domed caps with one arc per member, coloured by state, a member count and a one-word cue. Open blockers and held workers add a red or amber outline and a numbered badge. Rooms with no keeper share a dashed "No keeper" ring. The layout is computed from the data for any number of keepers and rooms, shrinking the caps when many rooms share the screen; below 900 pixels wide it becomes a plain list.
+- **Room.** Clicking a room, or pressing Enter on it, opens its members around a core, each with a state ring (stick, working, idle, held, lost, or unknown for any other value), its label and a short line about what it is doing. A spoke joins the core to the stick holder. A worker whose folder is missing has a broken red ring; a stale one has a dotted outer ring; the detail says which. When an agent carries `queued` with a count above zero, its satellite shows the count and its detail says how many inputs wait and for how long. Escape, "All rooms" or the dimmed backdrop returns to the fleet.
+- **Needs.** A dock that is always on screen lists `needs` in snapshot order, each sentence from `needText`, with the entry's actions as buttons and a button to open its room.
+- **Sheet.** Beside an open room: its keeper with reachability and a "Change keeper" list (every keeper and "none"), blockers and held workers with their remedy, the selected member's detail, the members, goals and shared goals, recent messages, and a message panel whose target is the room, one member or the room's keeper. A keeper view, reached from a keeper's orbit label or the sheet, lists that keeper's rooms and reachability with the same message panel addressed to the keeper.
+- **Actions.** Until the action stage lands, every action button, the keeper change and Send are disabled and say "Actions arrive with the next portal update" (or "Sending arrives…"). The theme enables a control only when the shared client offers `RoomsPortal.act` and `RoomsPortal.actions()` lists the action, asks first when the catalogue marks it `confirm` (and always for restart, pause, stop and remove), and only then lets a room be dragged onto another keeper's orbit. An action that needs words is never one click: answering a blocker or closing a goal opens the room with a field beside that blocker or goal, with its own Send. A sent message is not echoed; it shows when it arrives on the stream.
+- **Keeper conversation.** The keeper view's message panel is addressed to the keeper; its conversation appears once the portal carries keeper messages.
+- **Need kinds.** Besides blocker, held, reconfirm and lost, `long_tool` shows as "long tool" and `queued_input` as "waiting input". Any other kind is tagged "unknown" and still shows the shared client's sentence.
+- **One look, nothing stored.** The fairy-ring shapes are always on; there is no mushroom, light or dark setting. Light or dark follows the system's colour-scheme preference, and reduced motion turns off every animation and transition. The theme keeps nothing in local storage or cookies; only the shared client keeps the portal token in the tab's session storage.
+- **Contrast.** State text reaches 4.5:1 and state rings 3:1 against both backgrounds; `tests/portal-orrery.test.ts` checks the palette.
 
 ## 5. Security on a shared machine
 
