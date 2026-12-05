@@ -43,6 +43,9 @@
         if (source.to_agent_id) args.to_agent_id = source.to_agent_id;
         return args;
       }
+      case "keeper.message":
+        if (!source.alias || !source.body) return null;
+        return { alias: source.alias, body: source.body };
       case "keeper.assign":
         return { room_id, alias: source.alias == null || source.alias === "" ? null : source.alias };
       case "goal.confirm":

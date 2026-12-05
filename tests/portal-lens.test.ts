@@ -25,7 +25,7 @@ test("lens is a built-in text theme and serves only its own assets", () => {
     title: "Lens",
     api: 1,
     entry: "index.html",
-    uses: { data: ["needs", "rooms", "keepers"], actions: [] }
+    uses: { data: ["needs", "rooms", "keepers", "messages", "keeper_messages"], actions: [] }
   });
   expect(discoverBuiltinThemes().map(item => item.manifest.name)).toEqual(["basic", "lens"]);
   for (const asset of ["index.html", "style.css", "app.js", "labels.js"]) {
@@ -146,7 +146,7 @@ test("lens renders one label per room and keeps actions disabled until the share
         { id: "codex:bbbb2222", harness: "codex", state: "working" }
       ] }
     ],
-    keepers: []
+    keepers: [{ alias: "keeper-a", harness: "claude", reachable: true, rooms: ["r1"] }]
   };
   let painted!: () => void;
   const paintedP = new Promise<void>(resolve => { painted = resolve; });
@@ -220,8 +220,28 @@ test("lens renders one label per room and keeps actions disabled until the share
   const remove = () => buttons().find(button => button.textContent === "worker.remove");
   expect(answer()?.disabled).toBe(true);
   expect(remove()?.disabled).toBe(true);
-  const portal = context.RoomsPortal as { actions?: () => unknown; act?: () => Promise<unknown> };
-  portal.actions = () => [{ name: "blocker.answer", confirm: false }];
+  const controls = (tag: string) => {
+    const found: Array<Record<string, unknown>> = [];
+    const walk = (node: Record<string, unknown>) => {
+      if (node.tag === tag) found.push(node);
+      for (const child of node.children as Array<Record<string, unknown>>) walk(child);
+    };
+    walk(ids.page);
+    return found;
+  };
+  expect(controls("select").length).toBe(1);
+  expect(String(ids.page.textContent)).toContain("Room");
+  expect(String(ids.page.textContent)).toContain("keeper-a");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  const portal = context.RoomsPortal as {
+    actions?: () => Array<{ name: string; confirm: boolean }>;
+    act?: (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => Promise<unknown>;
+  };
+  portal.actions = () => [
+    { name: "blocker.answer", confirm: false },
+    { name: "room.message", confirm: false },
+    { name: "keeper.message", confirm: false }
+  ];
   portal.act = async () => ({ ok: true });
   releaseStream();
   await updatedP;
@@ -231,5 +251,75 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(after).not.toMatch(/codex [0-9a-f]/);
   expect(after).toContain("codex · beta is lost");
   expect(after).not.toContain("try-watch");
-  (context.lensConnection as { stop: () => void }).stop();
+  const calls: Array<{ name: string; args: Record<string, unknown>; options: Record<string, unknown> }> = [];
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "queued" }, request_id: "req-1" };
+  };
+  const draftBox = () => {
+    const box = controls("textarea").find(node => typeof (node.listeners as { input?: unknown }).input === "function");
+    if (!box) throw new Error("compose draft missing");
+    return box;
+  };
+  const choose = (value: string) => {
+    const select = controls("select")[0];
+    select.value = value;
+    (select.listeners as { change: () => void }).change();
+  };
+  const typeAndSend = async (body: string) => {
+    const draft = draftBox();
+    draft.value = body;
+    (draft.listeners as { input: () => void }).input();
+    const send = buttons().find(button => button.textContent === "Send");
+    expect(send?.disabled).toBe(false);
+    (send?.listeners as { click: () => void }).click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  await typeAndSend("note for the room");
+  expect(calls).toEqual([{
+    name: "room.message",
+    args: { room_id: "r1", body: "note for the room" },
+    options: {}
+  }]);
+  expect(String(ids.page.textContent)).not.toContain("note for the room");
+  expect(String(ids.page.textContent)).toContain("queued");
+  choose("member:codex:nothexone");
+  await typeAndSend("note for one member");
+  expect(calls[1]).toEqual({
+    name: "room.message",
+    args: { room_id: "r1", body: "note for one member", to_agent_id: "codex:nothexone" },
+    options: {}
+  });
+  choose("keeper:keeper-a");
+  await typeAndSend("note for the keeper");
+  expect(calls[2]).toEqual({
+    name: "keeper.message",
+    args: { alias: "keeper-a", body: "note for the keeper" },
+    options: {}
+  });
+  expect(String(ids.page.textContent)).not.toContain("note for the keeper");
+  const link = context.lensConnection as {
+    messages: (roomId: string) => unknown[];
+    keeperMessages?: (alias: string) => unknown[];
+    stop: () => void;
+  };
+  link.messages = () => [{ seq: 8, from: "human:operator:chat:1234abcd", body: "room reply" }];
+  link.keeperMessages = () => [{
+    seq: 2, alias: "keeper-a", direction: "reply", from: "human:operator:chat:1234abcd", body: "keeper reply"
+  }];
+  choose("room");
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  const roomView = String(ids.page.textContent);
+  expect(roomView).toContain("#8 operator");
+  expect(roomView).toContain("room reply");
+  expect(roomView).not.toContain("human:operator:chat:1234abcd");
+  choose("keeper:keeper-a");
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  const keeperView = String(ids.page.textContent);
+  expect(keeperView).toContain("#2 reply · operator");
+  expect(keeperView).toContain("keeper reply");
+  expect(keeperView).not.toContain("human:operator:chat:1234abcd");
+  link.stop();
 });

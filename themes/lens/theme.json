@@ -4,7 +4,7 @@
   "api": 1,
   "entry": "index.html",
   "uses": {
-    "data": ["needs", "rooms", "keepers"],
+    "data": ["needs", "rooms", "keepers", "messages", "keeper_messages"],
     "actions": []
   },
   "optional": {
@@ -12,6 +12,7 @@
     "actions": [
       "blocker.answer",
       "room.message",
+      "keeper.message",
       "keeper.assign",
       "goal.confirm",
       "goal.close",

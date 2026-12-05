@@ -271,23 +271,141 @@
     keeperRow.appendChild(clear);
     article.appendChild(keeperRow);
 
-    const message = enabled("room.message");
-    if (message) {
-      article.appendChild(text("h2", "", "Message"));
-      const row = document.createElement("div");
-      row.className = "actions";
-      const body = field("textarea", "composer", "Message");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = "room.message";
-      button.addEventListener("click", () => {
-        void postAction("room.message", { room_id: room.id, body: body.value }, "Send this message?");
-      });
-      row.appendChild(body);
-      row.appendChild(button);
-      article.appendChild(row);
-    }
+    article.appendChild(renderCompose(room));
     return article;
+  }
+
+  function composeAction(target) {
+    return target && target.startsWith("keeper:") ? "keeper.message" : "room.message";
+  }
+
+  function composeArgs(target, room, body) {
+    if (target && target.startsWith("keeper:")) return { alias: target.slice("keeper:".length), body };
+    if (target && target.startsWith("member:")) {
+      return { room_id: room.id, body, to_agent_id: target.slice("member:".length) };
+    }
+    return { room_id: room.id, body };
+  }
+
+  function threadFor(target, room) {
+    if (target && target.startsWith("keeper:")) {
+      const alias = target.slice("keeper:".length);
+      return typeof connection.keeperMessages === "function" ? connection.keeperMessages(alias) : [];
+    }
+    return typeof connection.messages === "function" ? connection.messages(room.id) : [];
+  }
+
+  function speaker(from, room) {
+    if (!from) return "unknown";
+    const portal = portalNames();
+    if (!portal) return "unknown";
+    return portal.memberLabel(from, room);
+  }
+
+  function renderCompose(room) {
+    const section = document.createElement("section");
+    section.appendChild(text("h2", "", "Message"));
+    const target = state.composeTarget || "room";
+    const actionName = composeAction(target);
+    const entry = enabled(actionName);
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", "Message target");
+    const options = [{ value: "room", label: "Room" }];
+    for (const agent of agentsIn(room)) options.push({ value: `member:${agent.id}`, label: memberName(agent, room) });
+    for (const keeper of state.keepers.values()) options.push({ value: `keeper:${keeper.alias}`, label: keeper.alias });
+    for (const option of options) {
+      const item = document.createElement("option");
+      item.value = option.value;
+      item.textContent = option.label;
+      if (option.value === target) item.selected = true;
+      select.appendChild(item);
+    }
+    if (!options.some(option => option.value === target)) select.value = "room";
+    else select.value = target;
+    select.addEventListener("change", () => {
+      state.composeTarget = select.value;
+      state.composeStatus = "";
+      void openThread(select.value, room.id);
+    });
+    section.appendChild(select);
+
+    const draft = field("textarea", "composer", "Message");
+    draft.value = state.composeDraft || "";
+    draft.addEventListener("input", () => { state.composeDraft = draft.value; });
+    section.appendChild(draft);
+
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Send";
+    button.disabled = !entry || state.posting;
+    if (!entry) button.title = `${actionName} is not in this portal's action catalogue.`;
+    button.addEventListener("click", () => { void sendCompose(room); });
+    section.appendChild(button);
+    if (state.composeStatus) section.appendChild(text("p", "muted", state.composeStatus));
+
+    const list = document.createElement("ul");
+    list.className = "thread";
+    const items = threadFor(select.value || target, room);
+    if (items.length === 0) list.appendChild(text("li", "muted", "No replies yet."));
+    for (const item of items) {
+      const row = document.createElement("li");
+      const who = speaker(item.from, room);
+      const kind = item.direction ? `${item.direction} · ` : "";
+      const meta = text("div", "muted", `#${item.seq} ${kind}${who}`);
+      const detail = portalNames() ? portalNames().memberDetail(item.from) : "";
+      if (detail && detail !== who) meta.title = detail;
+      row.appendChild(meta);
+      row.appendChild(text("div", "", item.body || ""));
+      list.appendChild(row);
+    }
+    section.appendChild(list);
+    return section;
+  }
+
+  async function openThread(target, roomId) {
+    try {
+      if (target && target.startsWith("keeper:")) {
+        if (typeof connection.loadKeeperMessages === "function") await connection.loadKeeperMessages(target.slice("keeper:".length), 50);
+        return;
+      }
+      if (typeof connection.loadMessages === "function") await connection.loadMessages(roomId, 50);
+    } catch (error) {
+      statusEl.textContent = error.message;
+    }
+  }
+
+  async function sendCompose(room) {
+    const target = state.composeTarget || "room";
+    const name = composeAction(target);
+    const entry = enabled(name);
+    const portal = portalApi();
+    if (!entry || !portal || state.posting) return;
+    const args = labels.actionArgs(name, composeArgs(target, room, state.composeDraft || ""));
+    if (!args) {
+      statusEl.textContent = "That action is missing a field.";
+      return;
+    }
+    const subject = target.startsWith("keeper:")
+      ? target.slice("keeper:".length)
+      : target.startsWith("member:") ? memberName({ id: target.slice("member:".length) }, room) : "the room";
+    if (entry.confirm && !window.confirm(`Send ${name} to ${subject}?`)) return;
+    state.posting = true;
+    statusEl.textContent = "Sending…";
+    const options = {};
+    if (entry.confirm) options.confirmed = true;
+    if (state.composeRequestId) options.requestId = state.composeRequestId;
+    const answer = await portal.act(name, args, options);
+    state.posting = false;
+    if (answer && answer.ok) {
+      state.composeDraft = "";
+      state.composeRequestId = null;
+      state.composeStatus = (answer.result && answer.result.delivery_status) || "sent";
+    } else {
+      state.composeRequestId = answer && answer.retry ? answer.request_id : null;
+      state.composeStatus = (answer && (answer.message || answer.code)) || "unknown";
+    }
+    statusEl.textContent = state.composeStatus;
+    render();
   }
 
   function renderStand() {
@@ -384,5 +502,9 @@
   state.roomId = null;
   state.standing = false;
   state.posting = false;
+  state.composeTarget = "room";
+  state.composeDraft = "";
+  state.composeStatus = "";
+  state.composeRequestId = null;
   globalThis.lensConnection = connection;
 })();
