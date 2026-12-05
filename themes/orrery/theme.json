@@ -8,6 +8,7 @@
     "actions": []
   },
   "optional": {
+    "data": ["keeper_messages"],
     "actions": [
       "blocker.answer",
       "blocker.confirm",

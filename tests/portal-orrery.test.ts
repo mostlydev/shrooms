@@ -48,6 +48,9 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest).toMatchObject({ name: "orrery", title: "Orrery", api: 1, entry: "index.html" });
   expect(theme.manifest.uses.data).toEqual(["needs", "rooms", "keepers", "workers", "shared_goals", "messages"]);
   expect(theme.manifest.uses.actions).toEqual([]);
+  // Keeper history is optional: the theme reads it when the portal sends it.
+  expect(theme.manifest.optional.data).toEqual(["keeper_messages"]);
+  expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "worker.pause", "worker.stop", "worker.remove"
@@ -173,6 +176,24 @@ test("state text reaches 4.5:1 and state rings 3:1 on both backgrounds", () => {
       expect(rows[token], `${scheme} ${token}`).toBeGreaterThanOrEqual(4.5);
     }
     for (const token of ["idle", "lost"]) expect(rows[token], `${scheme} ${token} ring`).toBeGreaterThanOrEqual(3);
+  }
+});
+
+test("the small print on the operator's own message bubble reaches 4.5:1 in both schemes", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
+  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
+  // The time and the delivery word use text-2; held and refused use their state colours.
+  expect(css).toMatch(/\.msg\.is-human \.msg-meta, \.msg-delivery \{ color: var\(--text-2\); \}/);
+  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
+    const bgA = parseColor(vars["bg-a"]!);
+    const tint = parseColor(vars["accent-soft"]!);
+    // The bubble sits on the sheet (glass over the page) or, in a narrow window, on the page itself.
+    const bubbles = [over(tint, over(parseColor(vars["glass-strong"]!), bgA)), over(tint, bgA)];
+    for (const token of ["text-2", "held", "blocker"]) {
+      const worst = Math.min(...bubbles.map(bg => contrast(vars[token]!, bg)));
+      expect(worst, `${scheme} ${token} on the operator bubble`).toBeGreaterThanOrEqual(4.5);
+    }
   }
 });
 
@@ -352,9 +373,15 @@ const FULL_IDS = ["agy:1111aaaa", "claude:1a2b3c4d", "claude:1a2b9f00", "codex:5
 
 function sleep(ms: number) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
+type KeeperHistory = (alias: string) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
+
 async function loadTheme(options: {
   act?: (...args: unknown[]) => unknown; actions?: () => unknown; width?: number; token?: string | null;
   snapshot?: ReturnType<typeof fixtureSnapshot>; confirm?: () => boolean;
+  // Answers GET /api/v1/keepers/<alias>/messages; by default an empty conversation for the keeper's inbox.
+  keeperHistory?: KeeperHistory;
+  // An older shared client: connect() returns no keeper-thread functions.
+  withoutKeeperThreads?: boolean;
 } = {}) {
   const dom = makeDom();
   const snapshot = options.snapshot ?? fixtureSnapshot();
@@ -388,8 +415,24 @@ async function loadTheme(options: {
     if (url.startsWith("/api/v1/rooms/")) {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, messages: [] }) });
     }
+    if (url === "/api/v1/meta") {
+      // A catalogue with no actions: tests that act replace act() and actions() themselves.
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, catalogue: { actions: [] }, theme: { name: "orrery" } }) });
+    }
+    const keeperMatch = /^\/api\/v1\/keepers\/([^/?]+)\/messages\?limit=\d+$/.exec(url);
+    if (keeperMatch) {
+      const alias = decodeURIComponent(keeperMatch[1]!);
+      keeperReads.push(alias);
+      if (options.keeperHistory) return options.keeperHistory(alias);
+      const keeper = (snapshot.keepers as Array<{ alias: string; inbox?: string | null }>).find(entry => entry.alias === alias);
+      const inbox = keeper?.inbox ?? null;
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, alias, inbox, messages: [] }) });
+    }
     throw new Error(`Unexpected fetch ${url}`);
   };
+  const keeperReads: string[] = [];
+  // What the theme asked of the connection's keeper threads, in order.
+  const threadCalls: string[] = [];
   const windowListeners: Record<string, Array<() => void>> = {};
   const sandbox: Record<string, unknown> = {
     document: dom.document,
@@ -410,6 +453,21 @@ async function loadTheme(options: {
   const portal = (context as unknown as { RoomsPortal: Record<string, unknown> }).RoomsPortal;
   if (options.act) portal.act = options.act;
   if (options.actions) portal.actions = options.actions;
+  const connect = portal.connect as (handlers: unknown) => Record<string, unknown>;
+  portal.connect = (handlers: unknown) => {
+    const connection = connect(handlers);
+    if (options.withoutKeeperThreads) {
+      delete connection.loadKeeperMessages;
+      delete connection.closeKeeperMessages;
+      delete connection.keeperMessages;
+      return connection;
+    }
+    const load = connection.loadKeeperMessages as (alias: string, limit?: number) => Promise<unknown>;
+    const close = connection.closeKeeperMessages as (alias: string) => void;
+    connection.loadKeeperMessages = (alias: string, limit?: number) => { threadCalls.push(`load ${alias}`); return load(alias, limit); };
+    connection.closeKeeperMessages = (alias: string) => { threadCalls.push(`close ${alias}`); close(alias); };
+    return connection;
+  };
   vm.runInContext(fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8"), context);
   await sleep(20);
   const roots = () => [...dom.byId.values()];
@@ -422,7 +480,7 @@ async function loadTheme(options: {
     for (const fn of windowListeners.resize ?? []) fn();
     await sleep(10);
   };
-  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize };
+  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls };
 }
 
 function assertNoFullIdsInText(roots: MockNode[]) {
@@ -569,14 +627,15 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(byKey("keeper-room:room-a")).toBeDefined();
   expect(dom.byId.get("compose-target")!.children.map(option => option.value)).toEqual(["keeper:keeper-one"]);
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
+  // Reading the keeper's conversation needs no action: it is read, and here it is empty.
   expect(findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text))
-    .toContain("The conversation with this keeper appears here once the portal supports it.");
+    .toContain("No messages with this keeper yet.");
   assertNoFullIdsInText(roots());
 });
 
 test("orrery sends each action with the pinned arguments, only when the catalogue lists it", async () => {
   const calls: unknown[][] = [];
-  let answer: unknown = { ok: true, result: {} };
+  let answer: unknown = { ok: true, result: { event_seq: 7 } };
   const act = (...args: unknown[]) => { calls.push(args); return Promise.resolve(answer); };
   const actions = () => [
     { name: "blocker.answer", confirm: false }, { name: "room.message", confirm: false },
@@ -629,7 +688,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   expect(calls.at(-1)).toEqual(["goal.close", { room_id: "room-a", goal_id: "g-1", status: "failed", evidence: "Checks are green" }, { confirmed: false }]);
   expect(dom.byId.get("needs-reason")!._text).toBe("Close goal failed: No such goal.");
   expect(byKey("field:goal:g-1")!.value).toBe("Checks are green");
-  answer = { ok: true, result: {} };
+  answer = { ok: true, result: { event_seq: 7 } };
 
   // Keeper change without dragging.
   const select = byKey("keeper-choice")!;
@@ -690,6 +749,11 @@ test("orrery explains a missing token and an empty host", async () => {
   expect(host.dom.byId.get("needs-heading")!._text).toBe("Nothing needs you");
   expect(host.dom.byId.get("needs-list")!.children[0]!.textContent).toContain("No open blockers, held workers");
   expect(host.dom.byId.get("fleet-pulse")!._text).toBe("0 rooms · 0 keepers");
+});
+
+test("the compose Send is off in the page itself, before any view has been opened", () => {
+  const html = fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8");
+  expect(html).toMatch(/<button[^>]*\bid="compose-send"[^>]*\bdisabled\b[^>]*>/);
 });
 
 test("orrery has one look: system colour scheme and reduced motion, no toggles", () => {
@@ -766,7 +830,7 @@ test("an action in flight stays disabled across re-renders and is sent once", as
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(true);
   await t.submit();
   expect(t.calls).toHaveLength(2);
-  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "r-2" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "r-2" });
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
   expect(t.body.value).toBe("");
 });
@@ -811,7 +875,7 @@ test("Try again reuses the same request id until the portal says the retry expir
   t.type("Other words");
   await t.submit();
   expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "Other words" }, options: { confirmed: false } });
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "req-3" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "req-3" });
   expect(t.body.value).toBe("");
   expect(send._text).toBe("Send");
 });
@@ -867,28 +931,241 @@ test("a private message needs a keeper whose inbox the portal identifies, and a 
   expect(t.calls).toHaveLength(1);
 });
 
-test("a held or refused message keeps its text and is not treated as sent", async () => {
+test("a room message is posted for every delivery status: its draft is cleared and nothing is offered again", async () => {
   const t = await themeWithActions();
   await t.click(t.byKey("room:room-a")!);
-  await t.chooseTarget("member:claude:1a2b9f00");
-  t.type("Please look");
+  const send = t.dom.byId.get("compose-send")!;
+  const reason = t.dom.byId.get("compose-reason")!;
+  const cases: Array<{ target: string; status?: string; text: string }> = [
+    { target: "member:claude:1a2b9f00", status: "queued", text: "Posted · waiting for delivery" },
+    { target: "member:claude:1a2b9f00", status: "held", text: "Posted · delivery held" },
+    { target: "member:claude:1a2b9f00", status: "refused", text: "Posted · recipient not woken" },
+    { target: "room", status: "refused", text: "Posted · no recipient was woken" },
+    { target: "room", status: "delivered", text: "Posted" },
+    { target: "member:codex:5e6f7a8b", text: "Posted" }
+  ];
+  for (const [index, item] of cases.entries()) {
+    await t.chooseTarget(item.target);
+    t.type("Please look");
+    await t.submit();
+    const first = t.calls.at(-1)!;
+    expect(first.options).toEqual({ confirmed: false });
+    const result = item.status === undefined ? { event_seq: 10 + index } : { event_seq: 10 + index, delivery_status: item.status };
+    await t.answer({ ok: true, result, request_id: `m-${index}` });
+    // Posted: the unchanged draft is gone, the line says what happened, and Send is plain Send.
+    expect(t.body.value, item.text).toBe("");
+    expect(reason._text, `${item.target} ${item.status}`).toBe(item.text);
+    expect(send._text).toBe("Send");
+    expect(send.disabled).toBe(false);
+    // The dock does not repeat a status line as if it were a problem.
+    expect(t.dom.byId.get("needs-reason")!._text).toBe("");
+    // Typing the same words again clears the line and makes a new request, without the old id.
+    t.type("Please look");
+    expect(reason._text).toBe("");
+    expect(send._text).toBe("Send");
+    await t.submit();
+    expect(t.calls.at(-1)).toEqual({ name: "room.message", args: first.args, options: { confirmed: false } });
+    await t.answer({ ok: true, result: { event_seq: 50 + index, delivery_status: "delivered" }, request_id: `n-${index}` });
+    expect(reason._text).toBe("Posted");
+  }
+  // Sending again clears the line too, while the new request is on its way (words set without an input event).
+  expect(reason._text).toBe("Posted");
+  t.body.value = "One more";
   await t.submit();
-  expect(t.calls[0]!.args).toEqual({ room_id: "room-a", body: "Please look", to_agent_id: "claude:1a2b9f00" });
-  await t.answer({ ok: true, result: { delivery_status: "held" }, request_id: "m-1" });
-  expect(t.dom.byId.get("compose-reason")!._text).toBe("Held: the recipient cannot take it right now");
-  expect(t.body.value).toBe("Please look");
+  expect(reason._text).toBe("");
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "m-last" });
+  expect(reason._text).toBe("Posted · waiting for delivery");
+  // A status line belongs to its target: a target not yet written to shows none.
+  await t.chooseTarget("member:agy:1111aaaa");
+  expect(reason._text).toBe("");
+});
+
+test("a room message answer without an event sequence is not taken as posted", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  t.type("Is this in the room?");
   await t.submit();
-  await t.answer({ ok: true, result: { delivery_status: "refused" }, request_id: "m-2" });
-  expect(t.dom.byId.get("compose-reason")!._text).toBe("Refused: the recipient could not be reached");
-  expect(t.body.value).toBe("Please look");
+  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "u-1" });
+  expect(t.body.value).toBe("Is this in the room?");
+  expect(t.dom.byId.get("compose-reason")!._text).toBe("Not confirmed: check the room before sending again");
+  expect(t.dom.byId.get("compose-send")!._text).toBe("Send");
+  // What happened to a message is said by the compose box, not by the needs dock.
+  expect(t.dom.byId.get("needs-reason")!._text).toBe("");
+});
+
+test("a held room message whose box changed meanwhile keeps the new words", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  t.type("first");
+  await t.submit();
+  t.type("first and more");
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "held" }, request_id: "h-1" });
+  expect(t.body.value).toBe("first and more");
+  expect(t.dom.byId.get("compose-reason")!._text).toBe("Posted · delivery held");
   // The draft survives a trip elsewhere.
   await t.click(t.byKey("room:room-b")!);
   await t.click(t.byKey("room:room-a")!);
-  expect(t.body.value).toBe("Please look");
+  expect(t.body.value).toBe("first and more");
+});
+
+test("a private keeper message is accepted when queued or delivered and kept when refused or held", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("orbit:keeper-one")!);
+  const send = t.dom.byId.get("compose-send")!;
+  const reason = () => t.dom.byId.get("compose-reason")!._text;
+
+  t.type("Status of the sample?");
   await t.submit();
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "m-3" });
+  expect(t.calls.at(-1)).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "Status of the sample?" }, options: { confirmed: false } });
+  await t.answer({ ok: true, result: { request_id: "k-1", delivery_status: "queued" }, request_id: "k-1" });
   expect(t.body.value).toBe("");
-  expect(t.dom.byId.get("compose-reason")!._text).toBe("");
+  expect(reason()).toBe("Sent · waiting for delivery");
+  t.type("And the second one?");
+  expect(reason()).toBe("");
+  await t.submit();
+  await t.answer({ ok: true, result: { request_id: "k-2", delivery_status: "delivered" }, request_id: "k-2" });
+  expect(t.body.value).toBe("");
+  expect(reason()).toBe("Sent");
+
+  // Refused: it did not go out. The words stay, and Send is a new request.
+  t.type("Are you there?");
+  await t.submit();
+  await t.answer({ ok: true, result: { request_id: "k-3", delivery_status: "refused" }, request_id: "k-3" });
+  expect(t.body.value).toBe("Are you there?");
+  expect(reason()).toBe("Not sent: the keeper could not be reached");
+  expect(send._text).toBe("Send");
+  expect(send.disabled).toBe(false);
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "Are you there?" }, options: { confirmed: false } });
+
+  // Held: unconfirmed. The words stay, the operator is told to check, and the old id is not offered.
+  await t.answer({ ok: true, result: { request_id: "k-4", delivery_status: "held" }, request_id: "k-4" });
+  expect(t.body.value).toBe("Are you there?");
+  expect(reason()).toBe("Not confirmed: check the conversation before sending again");
+  expect(send._text).toBe("Send");
+  expect(send._text).not.toBe("Try again");
+  // A warning stays while the operator edits the words.
+  t.type("Are you there? (again)");
+  expect(reason()).toBe("Not confirmed: check the conversation before sending again");
+  await t.submit();
+  expect(t.calls.at(-1)!.options).toEqual({ confirmed: false });
+  expect(t.calls.every(call => !("requestId" in call.options))).toBe(true);
+});
+
+function keeperMessage(seq: number, direction: "question" | "reply", body: string, delivery: string | null, minutes: number) {
+  return {
+    seq, alias: "keeper-one", inbox: "inbox-one", request_id: `q-${seq}`, direction,
+    from: direction === "question" ? "human:operator" : "claude:1a2b9f00", body, at: minutesAgo(minutes), delivery
+  };
+}
+
+function clockOf(iso: string) {
+  const at = new Date(iso);
+  return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+}
+
+test("the keeper view shows the private conversation oldest first and follows the stream", async () => {
+  const history = [
+    keeperMessage(3, "question", "Anything else?", null, 3),
+    keeperMessage(1, "question", "<b>Is the sample green?</b>", "delivered", 9),
+    keeperMessage(4, "question", "Still there?", "held", 2),
+    keeperMessage(2, "reply", "It is green.", null, 8),
+    keeperMessage(5, "question", "Last one", "refused", 1)
+  ];
+  const t = await loadTheme({
+    keeperHistory: alias => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, alias, inbox: "inbox-one", messages: history }) })
+  });
+  await t.click(t.byKey("orbit:keeper-one")!);
+  const rows = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-msg"));
+  const who = () => rows().map(row => findAll([row], hasClass("msg-from"))[0]!._text);
+  const bodies = () => rows().map(row => findAll([row], hasClass("msg-body"))[0]!);
+  const delivery = () => rows().map(row => findAll([row], hasClass("msg-delivery")).map(node => node._text).join(""));
+  expect(who()).toEqual(["you", "keeper-one", "you", "you", "you"]);
+  expect(bodies().map(node => node._text)).toEqual(["<b>Is the sample green?</b>", "It is green.", "Anything else?", "Still there?", "Last one"]);
+  // Bodies are text only: markup stays as written and makes no elements.
+  expect(bodies().every(node => node.children.length === 0)).toBe(true);
+  // The operator's questions carry their delivery word; a null delivery shows nothing, and a reply none.
+  expect(delivery()).toEqual(["delivered", "", "", "held", "refused"]);
+  expect(rows().map(row => findAll([row], hasClass("msg-time"))[0]!._text))
+    .toEqual([9, 8, 3, 2, 1].map(minutes => clockOf(minutesAgo(minutes))));
+  expect(rows()[0]!.className).toContain("is-human");
+  expect(rows()[1]!.className).not.toContain("is-human");
+  const sheetText = () => findAll([t.dom.byId.get("sheet-body")!], () => true).map(node => node._text);
+  expect(sheetText()).not.toContain("No messages with this keeper yet.");
+  expect(sheetText()).not.toContain("The conversation could not be read.");
+
+  // A reply on the stream is added at the end; nothing is read again.
+  await t.pushFrame("keeper_message", { alias: "keeper-one", message: keeperMessage(6, "reply", "Now it is.", null, 0) });
+  expect(who()).toEqual(["you", "keeper-one", "you", "you", "you", "keeper-one"]);
+  expect(bodies().at(-1)!._text).toBe("Now it is.");
+  expect(t.keeperReads).toEqual(["keeper-one"]);
+  expect(t.threadCalls).toEqual(["load keeper-one"]);
+  assertNoFullIdsInText(t.roots());
+
+  // Another keeper with nothing said yet.
+  await t.click(t.byKey("orbit:keeper-two")!);
+  expect(rows()).toHaveLength(0);
+  expect(sheetText()).toContain("No messages with this keeper yet.");
+});
+
+test("a conversation that cannot be read says so and leaves the keeper view working", async () => {
+  const t = await loadTheme({
+    act: () => new Promise(() => {}),
+    actions: FULL_CATALOGUE,
+    keeperHistory: () => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) })
+  });
+  await t.click(t.byKey("orbit:keeper-one")!);
+  const sheetText = () => findAll([t.dom.byId.get("sheet-body")!], () => true).map(node => node._text);
+  expect(sheetText()).toContain("The conversation could not be read.");
+  expect(sheetText()).not.toContain("No messages with this keeper yet.");
+  expect(t.byKey("keeper-room:room-a")).toBeDefined();
+  expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
+  expect(t.dom.byId.get("compose-target")!.value).toBe("keeper:keeper-one");
+  // A reply that arrives on the stream still shows.
+  await t.pushFrame("keeper_message", { alias: "keeper-one", message: keeperMessage(7, "reply", "Here now.", null, 0) });
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-msg")).map(row => findAll([row], hasClass("msg-body"))[0]!._text))
+    .toEqual(["Here now."]);
+  expect(t.keeperReads).toEqual(["keeper-one"]);
+});
+
+test("a keeper conversation is closed exactly when its view is left", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("orbit:keeper-one")!);
+  expect(t.threadCalls).toEqual(["load keeper-one"]);
+  // Re-renders of the same view neither read it again nor close it.
+  await t.pushFrame("room", t.roomFrame());
+  await t.resize();
+  t.type("a draft");
+  expect(t.threadCalls).toEqual(["load keeper-one"]);
+  // Opening a room from the keeper view.
+  await t.click(t.byKey("keeper-room:room-a")!);
+  expect(t.threadCalls).toEqual(["load keeper-one", "close keeper-one"]);
+  // Back to the keeper from the room's sheet, then straight to another keeper.
+  await t.click(t.byKey("keeper-link")!);
+  await t.click(t.byKey("orbit:keeper-two")!);
+  expect(t.threadCalls).toEqual(["load keeper-one", "close keeper-one", "load keeper-one", "close keeper-one", "load keeper-two"]);
+  // Closing the sheet, and Escape.
+  await t.click(t.dom.byId.get("sheet-close")!);
+  expect(t.threadCalls.slice(5)).toEqual(["close keeper-two"]);
+  await t.click(t.byKey("orbit:keeper-one")!);
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(t.threadCalls.slice(6)).toEqual(["load keeper-one", "close keeper-one"]);
+  // A room view never opens a keeper thread.
+  await t.click(t.byKey("room:room-b")!);
+  await t.click(t.dom.byId.get("sheet-close")!);
+  expect(t.threadCalls).toHaveLength(8);
+  expect(t.keeperReads).toEqual(["keeper-one", "keeper-one", "keeper-two", "keeper-one"]);
+});
+
+test("an older shared client without keeper threads keeps a quiet placeholder", async () => {
+  const t = await loadTheme({ withoutKeeperThreads: true });
+  await t.click(t.byKey("orbit:keeper-one")!);
+  const sheetText = findAll([t.dom.byId.get("sheet-body")!], () => true).map(node => node._text);
+  expect(sheetText).toContain("The conversation with this keeper appears here once the portal supports it.");
+  expect(sheetText).not.toContain("The conversation could not be read.");
+  await t.click(t.dom.byId.get("sheet-close")!);
+  expect(t.keeperReads).toEqual([]);
 });
 
 test("drafts and the To choice belong to their room or keeper and target", async () => {
@@ -932,7 +1209,7 @@ test("a late completion clears only its own unchanged draft", async () => {
   t.type("first");
   await t.submit();
   t.type("first and more");
-  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "x-1" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "x-1" });
   expect(t.body.value).toBe("first and more");
 
   // Sent, then the operator leaves: the unchanged draft for that target is cleared, nothing else.
@@ -943,7 +1220,7 @@ test("a late completion clears only its own unchanged draft", async () => {
   await t.submit();
   await t.click(t.byKey("room:room-b")!);
   t.type("beta words");
-  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "x-2" });
+  await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "x-2" });
   expect(t.body.value).toBe("beta words");
   await t.click(t.byKey("room:room-a")!);
   expect(t.target.value).toBe("room");
