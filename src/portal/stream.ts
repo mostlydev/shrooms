@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
-import type { RoomEvent } from "../types.js";
+import type { KeeperConversationMessage, RoomEvent } from "../types.js";
 import type { PortalDataSection } from "./theme.js";
 
 export type PortalSnapshot = ReturnType<typeof readPortalSnapshot>;
@@ -27,6 +27,7 @@ export type PortalStreamEventKind =
   | "shared_goal"
   | "needs"
   | "message"
+  | "keeper_message"
   | "removed"
   | "reset";
 
@@ -40,6 +41,7 @@ export interface PortalStreamEnvelope {
 
 export interface PortalStreamOptions {
   dataDir: string;
+  keeperMessages?: boolean;
   eventPollMs?: number;
   modelPollMs?: number;
   maxBuffer?: number;
@@ -128,6 +130,7 @@ export function eventMatchesAllowedData(
     case "shared_goal": return allowedData.has("shared_goals");
     case "needs": return allowedData.has("needs");
     case "message": return allowedData.has("messages");
+    case "keeper_message": return allowedData.has("keeper_messages");
     case "removed": {
       const payload = event.payload as { kind?: PortalRemovedKind } | null;
       return payload?.kind ? allowedData.has(sectionForRemovedKind(payload.kind)) : false;
@@ -149,13 +152,14 @@ export class PortalStream {
   private readonly ring: PortalStreamEnvelope[] = [];
   private lastSnapshot: PortalSnapshot | null = null;
   private lastEventCursor: number | null = null;
+  private keeperMessageCursor: number | null = null;
   private readonly subscribers = new Set<Subscriber>();
   private eventTimer: NodeJS.Timeout | null = null;
   private modelTimer: NodeJS.Timeout | null = null;
   private backgroundPolls = 0;
   private closed = false;
 
-  constructor(options: PortalStreamOptions) {
+  constructor(private readonly options: PortalStreamOptions) {
     this.launch = options.launchId ?? randomUUID();
     this.eventPollMs = options.eventPollMs ?? DEFAULT_EVENT_POLL_MS;
     this.modelPollMs = options.modelPollMs ?? DEFAULT_MODEL_POLL_MS;
@@ -260,6 +264,7 @@ export class PortalStream {
     const snapshot = this.readSnapshotFn();
     this.lastSnapshot = snapshot;
     this.lastEventCursor = snapshot.rev;
+    this.refreshKeeperMessageCursor();
   }
 
   private startPolling(): void {
@@ -307,7 +312,7 @@ export class PortalStream {
       return;
     }
     const { sawEvents, overflowed } = this.drainRoomEvents();
-    if (overflowed) {
+    if (overflowed || this.drainKeeperMessages()) {
       this.handleOverflow();
       return;
     }
@@ -318,7 +323,7 @@ export class PortalStream {
 
   private syncModelAndEvents(): void {
     const { overflowed } = this.drainRoomEvents();
-    if (overflowed) {
+    if (overflowed || this.drainKeeperMessages()) {
       this.handleOverflow();
       return;
     }
@@ -362,10 +367,34 @@ export class PortalStream {
     return { sawEvents, overflowed: false };
   }
 
+  private refreshKeeperMessageCursor(): void {
+    if (!this.options.keeperMessages) return;
+    this.keeperMessageCursor = readPortalProfile(this.options.dataDir, service => service?.keeperConversationCursor() ?? 0);
+  }
+
+  private drainKeeperMessages(): boolean {
+    if (this.keeperMessageCursor === null) return false;
+    const cursor = this.keeperMessageCursor;
+    const messages: KeeperConversationMessage[] = readPortalProfile(this.options.dataDir, service =>
+      service?.listKeeperConversation({ after: cursor, limit: this.maxBuffer + 1 }) ?? []);
+    if (messages.length > this.maxBuffer) return true;
+    // Aliases can be reassigned between polls. Publish the keeper's new
+    // identity first so the client can fence and reopen its conversation.
+    const isCurrent = (message: KeeperConversationMessage) => this.lastSnapshot?.keepers.some(keeper =>
+      keeper.alias === message.alias && keeper.inbox === message.inbox);
+    if (messages.some(message => !isCurrent(message))) this.diffModel();
+    for (const message of messages) {
+      this.keeperMessageCursor = message.seq;
+      if (isCurrent(message)) this.pushEvent("keeper_message", { alias: message.alias, message });
+    }
+    return false;
+  }
+
   private handleOverflow(): void {
     const snapshot = this.readSnapshotFn();
     this.lastSnapshot = snapshot;
     this.lastEventCursor = snapshot.rev;
+    this.refreshKeeperMessageCursor();
     this.rev += 1;
     this.evictedUpToRev = this.rev;
     this.ring.length = 0;

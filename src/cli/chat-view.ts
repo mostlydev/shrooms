@@ -104,7 +104,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "who", usage: "/who", description: "members and who has the stick" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
-  { name: "keeper", usage: "/keeper [list|set [alias]|clear]", description: "show or change the room’s keeper; /keeper set picks from registered inboxes" },
+  { name: "keeper", usage: "/keeper [list|set|clear|message|messages]", description: "show or change the room’s keeper, or open a private keeper conversation" },
   { name: "up", usage: "/up", description: "reopen this room" },
   { name: "rooms", usage: "/rooms [room]", description: "browse host rooms or folders; / filter, Tab views (Ctrl+T)" },
   { name: "snapshot", usage: "/snapshot", description: "host overview and what needs the operator" },

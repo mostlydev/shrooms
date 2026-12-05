@@ -96,6 +96,12 @@ export async function readReplies(runtime: Runtime, parsed: ParsedCommand, reque
 export async function replyToRequest(runtime: Runtime, parsed: ParsedCommand, requestId: string | undefined, rest: string[]): Promise<void> {
   if (!requestId) throw new Error("Usage: tt msg reply <request-id> <body...> [--stdin]");
   const body = await messageBody(parsed, rest);
+  if (requestId.startsWith("kp-")) {
+    if (hasOption(parsed, "agent")) throw new Error("A private keeper reply requires the registered session, without --agent.");
+    const message = runtime.commands.replyToKeeperConversation(deriveCliIdentity(parsed), { request_id: requestId, body });
+    printResult(parsed, message, () => `Answered private keeper question ${message.request_id}.`);
+    return;
+  }
   const result = await runtime.commands.replyToRequestAndWake(deriveCliIdentity(parsed), { request_id: requestId, body });
   printResult(parsed, result, () => {
     const push = result.return_delivery

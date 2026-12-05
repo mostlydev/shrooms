@@ -8,6 +8,7 @@ import type {
   GoalOutcome,
   InviteMode,
   KeeperInboxSummary,
+  KeeperConversationMessage,
   PendingKeeperApproval,
   PendingSetKeeperApproval,
   RoomBlocker,
@@ -69,6 +70,7 @@ import {
   formatKeeperDigestText,
   formatNativeEventText,
   newDeliveryToken,
+  NATIVE_EVENT_TEXT_MAX_BYTES,
   type NativeWakeReason,
   type NativeWakeResult,
   type NativeWakeState,
@@ -5260,6 +5262,112 @@ export class TalkingStickService {
     return this.db.prepare<[string], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE alias = ?").get(alias);
   }
 
+  /** Direct questions use the registered keeper inbox, not an arbitrary room. */
+  async messageKeeper(input: { alias: string; body: string; agent_id: string }): Promise<{
+    request_id: string; delivery_status: "queued" | "delivered" | "held" | "refused";
+  }> {
+    if (!input.body.trim()) throw new ProtocolError("invalid_body", "Message body must not be empty.");
+    this.assertVisitorBody(input.body);
+    const alias = input.alias.trim().toLowerCase();
+    const requestId = `kp-${randomUUID()}`;
+    const inbox = this.writeTransaction(() => {
+      const keeper = this.keeperInbox(alias);
+      if (!keeper) throw new ProtocolError("keeper_not_found", "No keeper inbox has that alias.");
+      this.db.prepare(`INSERT INTO keeper_conversation_messages (
+        inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'question', ?, ?, ?)`).run(
+        keeper.inbox_id, keeper.agent_id, keeper.harness_session_id, keeper.host_id, requestId, input.agent_id, input.body, this.now().toISOString()
+      );
+      return keeper;
+    });
+    const isCurrent = () => {
+      const current = this.keeperInbox(alias);
+      return Boolean(current?.inbox_id === inbox.inbox_id && this.sameKeeperIncarnation(current, inbox) && this.keeperAlive(current));
+    };
+    const finish = (delivery_status: "queued" | "delivered" | "held" | "refused") => {
+      this.db.prepare(`UPDATE keeper_conversation_messages SET delivery = ? WHERE request_id = ?
+        AND direction = 'question' AND delivery IS NULL`).run(delivery_status, requestId);
+      return { request_id: requestId, delivery_status };
+    };
+    if (!isCurrent()) return finish("refused");
+    const envelope = [
+      "[talking-stick] private keeper message",
+      `  Operator via portal · reply: tt msg reply ${requestId} --stdin`,
+      ...input.body.replace(/\r\n?/g, "\n").split("\n").map(line => `  ${line}`),
+      "[/talking-stick]"
+    ].join("\n");
+    if (Buffer.byteLength(envelope, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES) return finish("refused");
+    const result = await this.deliverOutsideWake({
+      transport: inbox.transport, address: inbox.address, secret: inbox.secret, text: envelope
+    }, isCurrent, isCurrent);
+    return finish(result.outcome === "failed" ? "refused" :
+      result.outcome === "ambiguous" ? "held" : result.outcome === "queued" ? "queued" : "delivered");
+  }
+
+  replyToKeeperConversation(input: ReplyToRequestInput): KeeperConversationMessage {
+    if (!input.body.trim()) throw new ProtocolError("invalid_body", "Message body must not be empty.");
+    this.assertVisitorBody(input.body);
+    return this.writeTransaction(() => {
+      const question = this.db.prepare<[string], { inbox_id: string; keeper_agent_id: string; keeper_session_id: string; keeper_host_id: string }>(
+        `SELECT inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id FROM keeper_conversation_messages
+         WHERE request_id = ? AND direction = 'question'`).get(input.request_id);
+      const inbox = question && this.keeperInboxById(question.inbox_id);
+      if (!question || !inbox || question.keeper_agent_id !== inbox.agent_id ||
+          question.keeper_session_id !== inbox.harness_session_id || question.keeper_host_id !== inbox.host_id || !this.isVerifiedKeeper(inbox, input)) {
+        throw new ProtocolError("request_not_found", "No keeper question is available to this session.");
+      }
+      const at = this.now().toISOString();
+      const inserted = this.db.prepare(`INSERT INTO keeper_conversation_messages (
+        inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'reply', ?, ?, ?)`).run(
+        inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id, input.request_id, input.agent_id, input.body, at
+      );
+      return { seq: Number(inserted.lastInsertRowid), alias: inbox.alias, inbox: this.keeperConversationInbox(inbox), request_id: input.request_id,
+        direction: "reply", from: input.agent_id, body: input.body, at, delivery: null };
+    });
+  }
+
+  keeperConversationCursor(): number {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_conversation_messages'").get()) return 0;
+    return this.db.prepare<[], { seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'keeper_conversation_messages'").get()?.seq ?? 0;
+  }
+
+  private keeperConversationInbox(inbox: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">): string {
+    // A new process of the same session keeps its conversation. Reusing an
+    // alias for a new session must not also reuse its conversation.
+    return createHash("sha256").update(JSON.stringify([
+      inbox.inbox_id, inbox.agent_id, inbox.harness_session_id, inbox.host_id
+    ])).digest("hex");
+  }
+
+  readKeeperConversation(alias: string, limit: number): { inbox: string | null; messages: KeeperConversationMessage[] } {
+    const keeper = this.keeperInbox(alias);
+    if (!keeper) return { inbox: null, messages: [] };
+    // Fence the page to the same keeper identity as its header even if a
+    // different CLI process changes the registration between these reads.
+    const messages = this.listKeeperConversation({ keeper, limit }).reverse();
+    return { inbox: this.keeperConversationInbox(keeper), messages };
+  }
+
+  listKeeperConversation(input: { keeper?: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">; after?: number; limit: number }): KeeperConversationMessage[] {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_conversation_messages'").get()) return [];
+    const byKeeper = input.keeper;
+    type MessageRow = Omit<KeeperConversationMessage, "inbox"> &
+      Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">;
+    const rows = this.db.prepare<Array<string | number>, MessageRow>(`SELECT m.seq, i.alias, m.request_id,
+        m.direction, m.from_agent_id AS "from", m.body, m.created_at AS at, m.delivery,
+        i.inbox_id, i.agent_id, i.harness_session_id, i.host_id
+      FROM keeper_conversation_messages m JOIN keeper_inboxes i ON i.inbox_id = m.inbox_id
+        AND i.agent_id = m.keeper_agent_id AND i.harness_session_id = m.keeper_session_id AND i.host_id = m.keeper_host_id
+      WHERE ${byKeeper ? "i.inbox_id = ? AND i.agent_id = ? AND i.harness_session_id = ? AND i.host_id = ?" : "m.seq > ?"}
+      ORDER BY m.seq ${byKeeper ? "DESC" : "ASC"} LIMIT ?`).all(
+        ...(byKeeper ? [byKeeper.inbox_id, byKeeper.agent_id, byKeeper.harness_session_id, byKeeper.host_id] : [input.after ?? 0]), input.limit
+      );
+    return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, ...message }) => ({
+      ...message, inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })
+    }));
+  }
+
   private designatedKeeper(roomId: string): KeeperInboxRow | undefined {
     return this.db.prepare<[string], KeeperInboxRow>(`SELECT i.* FROM room_keepers r
       JOIN keeper_inboxes i USING (inbox_id) WHERE r.room_id = ?`).get(roomId);
@@ -5284,14 +5392,17 @@ export class TalkingStickService {
 
   private verifiedKeeperAlias(roomId: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | undefined {
     const inbox = this.designatedKeeper(roomId);
+    return inbox && this.isVerifiedKeeper(inbox, caller) ? inbox.alias : undefined;
+  }
+
+  private isVerifiedKeeper(inbox: KeeperInboxRow, caller: { agent_id: string; process_metadata?: ProcessMetadata }): boolean {
     const metadata = caller.process_metadata;
-    if (!inbox || !metadata || inbox.agent_id !== caller.agent_id ||
-        inbox.host_id !== (metadata.harness_host_id ?? metadata.host_id) ||
-        inbox.harness_session_id !== metadata.harness_session_id ||
-        inbox.pid !== (metadata.harness_pid ?? metadata.pid) ||
-        inbox.process_started_at.trim() !== (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim() ||
-        !this.keeperAlive(inbox)) return undefined;
-    return inbox.alias;
+    return Boolean(metadata && inbox.agent_id === caller.agent_id &&
+      inbox.host_id === (metadata.harness_host_id ?? metadata.host_id) &&
+      inbox.harness_session_id === metadata.harness_session_id &&
+      inbox.pid === (metadata.harness_pid ?? metadata.pid) &&
+      inbox.process_started_at.trim() === (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim() &&
+      this.keeperAlive(inbox));
   }
 
   private requireNoKeeperInbox(roomId: string, agentId: string, metadata: RequiredProcessMetadata): void {
@@ -5935,7 +6046,7 @@ export class TalkingStickService {
   }
 
   /** Every registered keeper inbox, reachable ones first. A read: callers need not be room members. */
-  listKeepers(): KeeperListEntry[] {
+  listKeepers(options: { conversationTokens?: boolean } = {}): KeeperListEntry[] {
     const inboxes = this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes").all();
     const acknowledged = this.db.prepare<[string], { at: string | null }>(
       "SELECT MAX(acknowledged_at) AS at FROM keeper_deliveries WHERE inbox_id = ?");
@@ -5944,6 +6055,7 @@ export class TalkingStickService {
     return inboxes.map((inbox): KeeperListEntry => ({
       ...this.publicKeeper(inbox),
       incarnation: this.keeperIncarnation(inbox),
+      ...(options.conversationTokens ? { conversation_inbox: this.keeperConversationInbox(inbox) } : {}),
       harness: harnessOf(inbox.agent_id),
       last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
       rooms: this.keeperRooms(inbox.inbox_id).map((room) => ({ room_id: room.room_id, path: room.canonical_path,

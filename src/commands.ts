@@ -779,6 +779,24 @@ export class TalkingStickCommands {
     });
   }
 
+  messageKeeper(identity: DerivedIdentity, input: { alias: string; body: string }) {
+    if (!identity.agent_id.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may start a private keeper conversation.");
+    }
+    return this.service.messageKeeper({ ...input, agent_id: identity.agent_id });
+  }
+
+  listKeeperConversation(identity: DerivedIdentity, alias: string) {
+    if (!identity.agent_id.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may read a private keeper conversation.");
+    }
+    return this.service.readKeeperConversation(alias, 20).messages;
+  }
+
+  replyToKeeperConversation(identity: DerivedIdentity, input: { request_id: string; body: string }) {
+    return this.service.replyToKeeperConversation({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
   replyToRequest(identity: DerivedIdentity, input: { request_id: string; body: string }): ReplyToRequestResult {
     return this.service.replyToRequest({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }

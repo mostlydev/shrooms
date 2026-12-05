@@ -11,7 +11,8 @@ export const PORTAL_DATA_SECTIONS = [
   "sets",
   "shared_goals",
   "workers",
-  "messages"
+  "messages",
+  "keeper_messages"
 ] as const;
 
 export type PortalDataSection = (typeof PORTAL_DATA_SECTIONS)[number];

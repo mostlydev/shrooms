@@ -256,7 +256,9 @@ test("refuses missing/wrong/query token, wrong Host, foreign Origin, and sets st
     api_versions: [1],
     launch: portal.launch,
     theme: { name: "basic", title: "Basic" },
-    catalogue: { actions: [] }
+    catalogue: { actions: expect.arrayContaining([
+      { name: "room.message", confirm: false }, { name: "worker.stop", confirm: true }
+    ]) }
   });
 
   const okBearer = await rawRequest(portal.port, {
@@ -494,6 +496,185 @@ test("enforces theme folder containment, symlink jails, asset allowlist, and API
   });
   expect(msgRes.status).toBe(403);
   expect(JSON.parse(msgRes.body).code).toBe("undeclared_data");
+});
+
+test("checks declared actions, origin, confirmation and request identity before writing", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, { theme: {
+    ...basic, manifest: { ...basic.manifest, uses: { ...basic.manifest.uses, actions: ["room.message", "worker.stop"] } }
+  } });
+  const post = (name: string, data: unknown, origin: string | undefined = portal.url, type = "application/json") =>
+    rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/${name}`,
+      headers: { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": type,
+        ...(origin === undefined ? {} : { Origin: origin }) }, body: JSON.stringify(data) });
+  const args = { room_id: room.room_id, body: "hello from the portal", to_agent_id: "claude:a" };
+  const payload = { request_id: "send-once", args };
+  for (const origin of ["null", "https://foreign.example"]) {
+    expect((await post("room.message", payload, origin)).status).toBe(403);
+  }
+  const noOrigin = await rawRequest(portal.port, { method: "POST", path: "/api/v1/actions/room.message",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify(payload) });
+  expect(noOrigin.status).toBe(403);
+  expect((await post("room.message", payload, portal.url, "text/plain")).status).toBe(415);
+  expect((await post("keeper.assign", { request_id: "assign", args: { room_id: room.room_id, alias: null } })).status).toBe(403);
+  const unconfirmed = await post("worker.stop", { request_id: "stop", args: { worker_id: "w1" } });
+  expect(JSON.parse(unconfirmed.body)).toMatchObject({ ok: false, code: "confirmation_required" });
+  const [first, retry] = await Promise.all([post("room.message", payload), post("room.message", payload)]);
+  expect(first.status).toBe(200);
+  expect(retry.body).toBe(first.body);
+  expect((await post("room.message", { ...payload, args: { ...args, body: "changed" } })).status).toBe(409);
+  const rows = service.getRecentRoomEvents({ room_id: room.room_id, limit: 20 });
+  expect(rows.filter((event) => event.payload?.body === args.body)).toHaveLength(1);
+});
+
+test("portal commands write blocker, keeper, goal and worker changes through normal state paths", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const roomId = service.joinPath({ context_path: cwd, agent_id: "claude:fixture" }).room_id;
+  const blocker = service.addBlocker({ room_id: roomId, agent_id: "claude:fixture", body: "Choose a sample" });
+  const goal = service.addGoal({ room_id: roomId, agent_id: "claude:fixture", brief: "Read sample", completion_criterion: "Checked" });
+  const serverDb = serverPaths(prepareServerRoot(dataDir).dir).database;
+  const store = new ServerStore(serverDb);
+  cleanups.push(() => store.close());
+  store.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] },
+    "human:operator", AT);
+  const basic = resolveBuiltinThemeByName("basic");
+  const names = ["blocker.answer", "keeper.assign", "goal.confirm", "goal.close",
+    "worker.pause", "worker.resume", "worker.restart", "worker.stop"];
+  const portal = await startServer(dataDir, { theme: {
+    ...basic, manifest: { ...basic.manifest, uses: { ...basic.manifest.uses, actions: names } }
+  } });
+  const post = async (name: string, args: unknown, confirmed = false) => {
+    const result = await rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/${name}`,
+      headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: name, args, ...(confirmed ? { confirmed: true } : {}) }) });
+    expect(JSON.parse(result.body)).toMatchObject({ ok: true });
+    expect(result.status).toBe(200);
+  };
+  await post("blocker.answer", { room_id: roomId, blocker_id: blocker.blocker_id, body: "Use the first one" });
+  expect(service.listBlockers({ room_id: roomId })).toEqual([]);
+  await post("keeper.assign", { room_id: roomId, alias: null });
+  expect(service.getRoomKeeper(roomId)).toBeNull();
+  await post("goal.confirm", { room_id: roomId, goal_id: goal.goal_id });
+  await post("goal.close", { room_id: roomId, goal_id: goal.goal_id, status: "done", evidence: "Checked" });
+  expect(service.listGoals({ room_id: roomId, all: true })).toMatchObject([{ goal_id: goal.goal_id, status: "done" }]);
+  await post("worker.pause", { worker_id: "w1" }, true);
+  expect(store.worker("w1")?.desired).toBe("paused");
+  await post("worker.resume", { worker_id: "w1" });
+  expect(store.worker("w1")?.desired).toBe("running");
+  await post("worker.restart", { worker_id: "w1" }, true);
+  expect(store.worker("w1")).toMatchObject({ restart_next: 1, fresh_next: 0 });
+  await post("worker.stop", { worker_id: "w1" }, true);
+  expect(store.worker("w1")?.desired).toBe("stopped");
+});
+
+test("streams private keeper questions and replies and reads them on reload, outside room history", async () => {
+  const { dataDir, root, makeRoomDir } = makeFixture();
+  const nativeWakes: string[] = [];
+  let alive = true;
+  const deadPids = new Set<number>();
+  const service = new TalkingStickService({
+    dataDir, hostId: HOST, keeperSessionProof: () => true,
+    processLivenessChecker: (proc) => alive && !deadPids.has(proc.harness_pid ?? proc.pid ?? -1) ? "alive" : "gone",
+    nativeWakeTransport: { deliver: request => {
+      if (!request.can_send?.()) return { outcome: "failed" };
+      nativeWakes.push(request.text);
+      return { outcome: "queued" };
+    } }
+  });
+  cleanups.push(() => service.close());
+  const keeperId = "claude:private-test";
+  const metadata = { harness_session_id: "harness:test-private", host_id: HOST, pid: 5001, process_started_at: AT };
+  service.registerKeeper({ alias: "desk", agent_id: keeperId, endpoint: {
+    ...metadata, transport: "claude_inbox", address: path.join(root, "fixture.sock"), secret: "fixture-only"
+  } });
+  const originalInbox = service.readKeeperConversation("desk", 10).inbox;
+  expect(originalInbox).toMatch(/^[a-f0-9]{64}$/);
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "codex:fixture" });
+  const cursor = service.getHostEventCursor();
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, {
+    theme: { ...basic, allowedData: new Set([...basic.allowedData, "keeper_messages"]),
+      manifest: { ...basic.manifest, uses: { ...basic.manifest.uses, actions: ["keeper.message"] } } },
+    streamOptions: { eventPollMs: 15 }
+  });
+  const stream = await connectSse(portal.port, portal.token);
+  cleanups.push(() => stream.close());
+
+  const question = await service.messageKeeper({ alias: "desk", agent_id: "human:operator", body: "Private question" });
+  expect(question.delivery_status).toBe("queued");
+  expect(nativeWakes).toHaveLength(1);
+  expect(nativeWakes[0]).toContain(`tt msg reply ${question.request_id} --stdin`);
+  expect(nativeWakes[0]).not.toContain("fixture-only");
+  expect(() => service.replyToKeeperConversation({ agent_id: "codex:fixture", request_id: question.request_id, body: "Wrong sender" }))
+    .toThrow("No keeper question is available to this session.");
+  expect(() => service.replyToKeeperConversation({ agent_id: keeperId, process_metadata: { ...metadata, pid: 5002 },
+    request_id: question.request_id, body: "Different process" })).toThrow("No keeper question is available to this session.");
+  const reply = service.replyToKeeperConversation({
+    agent_id: keeperId, process_metadata: metadata, request_id: question.request_id, body: "Private answer"
+  });
+  expect(service.getHostEventCursor()).toBe(cursor);
+  expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 20, event_types: ["message_sent"] })).toEqual([]);
+  const events = await stream.waitFor(events => events.filter(event => event.kind === "keeper_message").length === 2);
+  expect(events.filter(event => event.kind === "keeper_message").map(event => event.payload)).toEqual([
+    { alias: "desk", message: expect.objectContaining({ direction: "question", body: "Private question" }) },
+    { alias: "desk", message: reply }
+  ]);
+  const historyPath = "/api/v1/keepers/desk/messages";
+  const history = await rawRequest(portal.port, { path: historyPath,
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  expect(JSON.parse(history.body)).toMatchObject({ alias: "desk", inbox: originalInbox, messages: [
+    { body: "Private question", delivery: "queued", inbox: originalInbox }, { body: "Private answer", inbox: originalInbox }
+  ] });
+  const undeclared = await startServer(dataDir);
+  const absent = await rawRequest(undeclared.port, { path: historyPath,
+    headers: { Host: undeclared.host, "X-Portal-Token": undeclared.token } });
+  expect(absent.status).toBe(403);
+  alive = false;
+  expect(await service.messageKeeper({ alias: "desk", agent_id: "human:operator", body: "Not sent" }))
+    .toMatchObject({ delivery_status: "refused" });
+  expect(nativeWakes).toHaveLength(1);
+  const refusal = await rawRequest(portal.port, { path: "/api/v1/actions/keeper.message", method: "POST",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: "unreachable-keeper", args: { alias: "desk", body: "Unreachable now" } }) });
+  expect(refusal.status).toBe(200);
+  expect(JSON.parse(refusal.body)).toMatchObject({ ok: true, result: { delivery_status: "refused" } });
+  expect(service.getHostEventCursor()).toBe(cursor);
+
+  alive = true;
+  deadPids.add(metadata.pid);
+  const reattached = service.registerKeeper({ alias: "desk", agent_id: keeperId, endpoint: {
+    ...metadata, pid: 5020, transport: "claude_inbox", address: path.join(root, "reattached.sock"), secret: "new-fixture-secret"
+  } });
+  expect(reattached.reattached).toBe(true);
+  expect(service.readKeeperConversation("desk", 10)).toMatchObject({
+    inbox: originalInbox, messages: expect.arrayContaining([{ ...reply }])
+  });
+
+  // The approved takeover keeps the DB inbox row but changes its conversation.
+  service.prepareKeeperTakeover({ alias: "desk", agent_id: "codex:replacement", endpoint: {
+    ...metadata, pid: 5030, harness_session_id: "harness:replacement",
+    transport: "codex_queue", address: "replacement", secret: null
+  } }).commit();
+  const replacement = service.readKeeperConversation("desk", 10);
+  expect(replacement.inbox).toMatch(/^[a-f0-9]{64}$/);
+  expect(replacement.inbox).not.toBe(originalInbox);
+  expect(replacement.messages).toEqual([]);
+  const empty = await rawRequest(portal.port, { path: historyPath,
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  expect(JSON.parse(empty.body)).toMatchObject({ alias: "desk", inbox: replacement.inbox, messages: [] });
+  await service.messageKeeper({ alias: "desk", agent_id: "human:operator", body: "For the new keeper" });
+  const afterTakeover = await stream.waitFor(events => events.some(event => event.kind === "keeper_message" &&
+    (event.payload as { message: { inbox: string | null } }).message.inbox === replacement.inbox));
+  const keeperUpdate = afterTakeover.findIndex(event => event.kind === "keeper" &&
+    (event.payload as { inbox?: string }).inbox === replacement.inbox);
+  const newMessage = afterTakeover.findIndex(event => event.kind === "keeper_message" &&
+    (event.payload as { message: { inbox: string | null } }).message.inbox === replacement.inbox);
+  expect(keeperUpdate).toBeGreaterThanOrEqual(0);
+  expect(newMessage).toBeGreaterThan(keeperUpdate);
 });
 
 test("paginates room messages and leaves SQLite databases byte-identical", async () => {

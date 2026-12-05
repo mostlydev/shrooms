@@ -18,7 +18,7 @@ import {
   type ProcessInspection,
   type ProcessInspector
 } from "./process-utils.js";
-import type { ProcessMetadata, SessionKind } from "./types.js";
+import { HUMAN_CHAT_SESSION_KIND, type ProcessMetadata, type SessionKind } from "./types.js";
 
 export type { HarnessCliHarness } from "./harness-model.js";
 
@@ -94,6 +94,16 @@ export function deriveHumanCliIdentity(
       display_name: displayName
     }
   };
+}
+
+/** Long-lived operator messages use the same observer identity in chat and the portal. */
+export function createChatIdentity(agentId?: string): DerivedIdentity {
+  const identity = deriveHumanCliIdentity({
+    agentId,
+    displayName: agentId?.replace(/^[^:]+:/, ""),
+    sessionKind: HUMAN_CHAT_SESSION_KIND
+  });
+  return { ...identity, agent_id: `${identity.agent_id}:chat:${crypto.randomUUID().slice(0, 8)}` };
 }
 
 export function deriveHarnessCliIdentity(
