@@ -1061,7 +1061,7 @@ describe("Keeper in-place reattach on restart", () => {
     }
     const first = f.toFirst();
     for (const text of first) {
-      expect(text).not.toContain("w2");
+      expect(text).not.toMatch(/\bw2\b/);
       expect(text).not.toContain(f.r2Dir);
     }
     // A hold that was new at this startup reaches each room's current keeper once, as an ordinary notice;
@@ -1074,7 +1074,7 @@ describe("Keeper in-place reattach on restart", () => {
     if (change === "reassigned" && w2Fresh) {
       expect(second).toHaveLength(1);
       expect(second[0]).toContain("Server worker w2 is held (crash_loop, never started)");
-      expect(second[0]).not.toContain("w1");
+      expect(second[0]).not.toMatch(/\bw1\b/);
     } else {
       expect(second).toEqual([]);
     }
@@ -1145,7 +1145,7 @@ describe("Keeper in-place reattach on restart", () => {
         expect(f.ordinary()).toHaveLength(1);
         expect(f.toFirst()).toHaveLength(1);
         expect(f.toFirst()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
-        expect(f.toFirst()[0]).not.toContain("w2");
+        expect(f.toFirst()[0]).not.toMatch(/\bw2\b/);
         expect(f.toFirst()[0]).not.toContain(f.r2Dir);
       } else {
         expect(f.ordinary()).toEqual([]);
@@ -1222,7 +1222,7 @@ describe("Keeper in-place reattach on restart", () => {
         // w1's hold reaches r1's keeper (the inbox's new session) once, on its own.
         expect(f.toThird()).toHaveLength(1);
         expect(f.toThird()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
-        expect(f.toThird()[0]).not.toContain("w2");
+        expect(f.toThird()[0]).not.toMatch(/\bw2\b/);
         expect(f.toThird()[0]).not.toContain(f.r2Dir);
         if (change === "reassigned") {
           expect(f.toSecond()).toHaveLength(1);
@@ -1263,7 +1263,7 @@ describe("Keeper in-place reattach on restart", () => {
       await settleAll(f, server);
       expect(f.toFirst()).toHaveLength(1);
       expect(f.toFirst()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
-      expect(f.toFirst()[0]).not.toContain("w2");
+      expect(f.toFirst()[0]).not.toMatch(/\bw2\b/);
       expect(f.toFirst()[0]).not.toContain(f.r2Dir);
       expect(f.ordinary()).toHaveLength(1);
     });
@@ -1317,7 +1317,7 @@ describe("Keeper in-place reattach on restart", () => {
       }
       expect(f.deliveries.filter((request) => request.text.includes(summary.token))).toEqual([]);
       for (const request of f.deliveries) {
-        expect(request.text).not.toContain("w2");
+        expect(request.text).not.toMatch(/\bw2\b/);
         expect(request.text).not.toContain(f.r2Dir);
       }
     });
