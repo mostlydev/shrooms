@@ -1107,8 +1107,8 @@ describe("Keeper in-place reattach on restart", () => {
     findFlight("Late woken outcome").resolve({ outcome: "steered" });
     await firstFlush;
 
-    // Next normal flush delivers ONLY the two definitely-unsent rows to sock2/tok-2, once each.
-    await cliService.flushWakes();
+    // Without ANY extra flush command, firstFlush itself dispatched ONLY the two definitely-unsent
+    // rows to sock2/tok-2, once each!
     expect(deliveredToNew).toHaveLength(2);
     for (const req of deliveredToNew) expect(req).toMatchObject({ address: sock2, secret: "tok-2" });
     const deliveredText = deliveredToNew.map((r) => r.text).join("\n");

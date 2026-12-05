@@ -5985,7 +5985,7 @@ export class TalkingStickService {
     );
   }
 
-  private async dispatchKeeperEvent(row: KeeperDeliveryRow): Promise<void> {
+  private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<void> {
     const finish = (result: NativeWakeResult) => {
       const status = result.outcome === "steered" ? "woken" : result.outcome;
       this.db.prepare(`UPDATE keeper_deliveries SET status = ?, error = ?, error_detail = ?, attempted_at = ?
@@ -6029,6 +6029,7 @@ export class TalkingStickService {
     if (!claimed) return;
     const { transport, address, secret } = claimed.inbox;
     let settledInCanSend = false;
+    let shouldRedispatch = false;
     const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, () =>
       Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
         WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND EXISTS (
@@ -6042,6 +6043,7 @@ export class TalkingStickService {
           // re-arm for the new incarnation instead of stranding or fencing it.
           if (rearmIfReattached(claimed.inbox)) {
             settledInCanSend = true;
+            shouldRedispatch = true;
             return false;
           }
           finish({ outcome: "failed", error: "keeper_changed" });
@@ -6053,19 +6055,28 @@ export class TalkingStickService {
       }
       return false;
     });
-    if (settledInCanSend) return;
-    this.writeTransaction(() => {
-      const detail = safeWakeDetail(result.detail) ?? null;
-      const definitelyUnsent =
-        result.outcome === "failed" &&
-        (result.error === "keeper_process_unverified" ||
-          result.error === "native_wake_unavailable" ||
-          Boolean(detail?.startsWith("connect:")));
-      // If a pre-write failure settles after reattach's one-time rearm pass, re-arm it
-      // for the new incarnation; unknown and post-write outcomes stay fenced.
-      if (definitelyUnsent && rearmIfReattached(claimed.inbox)) return;
-      finish(result);
-    });
+    if (!settledInCanSend) {
+      this.writeTransaction(() => {
+        const detail = safeWakeDetail(result.detail) ?? null;
+        const definitelyUnsent =
+          result.outcome === "failed" &&
+          (result.error === "keeper_process_unverified" ||
+            result.error === "native_wake_unavailable" ||
+            Boolean(detail?.startsWith("connect:")));
+        // If a pre-write failure settles after reattach's one-time rearm pass, re-arm it
+        // for the new incarnation; unknown and post-write outcomes stay fenced.
+        if (definitelyUnsent && rearmIfReattached(claimed.inbox)) {
+          shouldRedispatch = true;
+          return;
+        }
+        finish(result);
+      });
+    }
+    // Dispatch the re-armed row before this flush returns so it is never stranded waiting for
+    // an unrelated future command. Strictly bounded to one redispatch per call.
+    if (shouldRedispatch && retryOnReattach) {
+      await this.dispatchKeeperEvent(row, false);
+    }
   }
 
   private async deliverOutsideWake(
