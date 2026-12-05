@@ -611,25 +611,54 @@ test("a history for the old inbox that the stream overtook is discarded and the 
   f.portal.stop();
 });
 
-test("an inbox given as null is an absent inbox, and a history with none is not shown under a marked keeper", async () => {
-  let history: unknown = { ...HISTORY, inbox: null };
-  let keeper: unknown = { ...DESK, inbox: null };
-  const f = connected({ snapshot: () => withDesk("launch-1", keeper), history: () => history });
+test("a portal that marks nothing is taken as it comes, and a keeper marked null is an unmarked keeper", async () => {
+  const f = connected({ snapshot: () => withDesk("launch-1", { ...DESK, inbox: null }), history: () => HISTORY });
   await f.settle();
   expect(seqs(await f.portal.loadKeeperMessages("desk"))).toEqual([1, 2]);
   f.feed(keeperFrame(4, null));
+  f.feed(said(5, 3));
   await f.settle();
   expect(historyReads(f.gets)).toBe(1);
-  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1, 2]);
-
-  keeper = { ...DESK, inbox: "inbox-a" };
-  const g = connected({ snapshot: () => withDesk("launch-1", keeper), history: () => inbox(null, 0) });
-  await g.settle();
-  g.client.applyEvent(g.portal.state, said(4, 5, { inbox: "inbox-a" }));
-  expect(await g.portal.loadKeeperMessages("desk")).toEqual([]);
-  expect(g.portal.keeperMessages("desk")).toEqual([]);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1, 2, 3]);
   f.portal.stop();
-  g.portal.stop();
+});
+
+test("a history marked null means no keeper holds the alias: nothing is shown, arrivals included", async () => {
+  let answer: (body: unknown) => void = () => {};
+  const f = connected({
+    snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }),
+    history: () => new Promise(resolve => { answer = resolve; })
+  });
+  await f.settle();
+  const reading = f.portal.loadKeeperMessages("desk");
+  await f.settle();
+  f.client.applyEvent(f.portal.state, said(4, 5, { inbox: "inbox-a" }));
+  answer({ api: 1, alias: "desk", inbox: null, messages: [{ seq: 1, alias: "desk", body: "stray" }] });
+  expect(await reading).toEqual([]);
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  f.portal.stop();
+});
+
+test("a marked history or message is not shown while no keeper is registered under the alias", async () => {
+  const f = connected({ history: () => inbox("inbox-b", 2) });
+  await f.settle();
+  // Removed, and the new registration has not arrived on the stream yet.
+  expect(await f.portal.loadKeeperMessages("desk")).toEqual([]);
+  f.feed(said(4, 3, { inbox: "inbox-b" }));
+  await f.settle();
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+
+  f.feed(keeperFrame(5, "inbox-b"));
+  await f.settle();
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2]);
+  // An unmarked message under a marked keeper is not taken either.
+  f.feed(said(6, 4));
+  f.feed(said(7, 5, { inbox: "inbox-b" }));
+  await f.settle();
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2, 5]);
+  f.portal.stop();
 });
 
 test("an open thread is read again after its keeper is replaced or the stream resets, and a closed one is not", async () => {

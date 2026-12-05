@@ -315,9 +315,9 @@
         break;
       case "keeper_message":
         if (payload && payload.alias && payload.message) {
-          var holder = state.keepers.get(payload.alias);
-          // A message marked for another inbox than the alias now names is not this keeper's.
-          if (holder && holder.inbox && payload.message.inbox && payload.message.inbox !== holder.inbox) break;
+          // A marked message belongs to the registered keeper with that same mark, and to
+          // nobody else; an unmarked one is taken only when the keeper is unmarked too.
+          if (inboxOf(payload.message) !== inboxOf(state.keepers.get(payload.alias))) break;
           state.keeper_messages.set(payload.alias, mergeMessages(state.keeper_messages.get(payload.alias), [payload.message]));
           if (state.keeper_arrivals.has(payload.alias)) state.keeper_arrivals.get(payload.alias).push(payload.message);
         }
@@ -557,12 +557,16 @@
           if (state.keeper_arrivals.get(alias) !== arrivals || !openKeepers.has(alias)) return state.keeper_messages.get(alias) || [];
           var current = inboxOf(state.keepers.get(alias));
           var answered = inboxOf(data);
-          if (current && answered !== current) {
+          // A marked history is shown only under a registered keeper with that
+          // same mark. A history marked null says no keeper holds the alias.
+          // Only a portal that marks nothing at all is taken as it comes.
+          var unmarked = data.inbox === undefined && !current;
+          if (!unmarked && (!answered || answered !== current)) {
             state.keeper_messages.delete(alias);
             onChange(state);
             return [];
           }
-          var mine = function (message) { return !answered || !message || !message.inbox || message.inbox === answered; };
+          var mine = function (message) { return message && inboxOf(message) === answered; };
           var history = Array.isArray(data.messages) ? data.messages : [];
           state.keeper_messages.set(alias, mergeMessages(history.filter(mine), arrivals.filter(mine)));
           onChange(state);
