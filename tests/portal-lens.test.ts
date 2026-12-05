@@ -826,5 +826,46 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(String(ids.page.textContent)).not.toContain("queued at send");
   expect(ids.status.textContent).toBe("Posted");
   expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+
+  choose("member:codex:nothextwo");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", event_seq: 40 } });
+  await typeAndSend("member post");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  choose("room");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", event_seq: 41 } });
+  await typeAndSend("room post");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  roomThread.push({ seq: 40, from: "codex:nothextwo", body: "member event" });
+  choose("member:codex:nothextwo");
+  expect(String(ids.page.textContent)).toContain("member event");
+  expect(mutedLines()).toContain("Posted");
+  expect(mutedLines()).not.toContain("Posted · queued at send");
+  expect(ids.status.textContent).toBe("Posted · queued at send");
+  choose("room");
+  expect(mutedLines()).toContain("Posted · queued at send");
+
+  view.keepers.set("keeper-a", { alias: "keeper-a", inbox: "inbox-a" });
+  view.keepers.set("keeper-b", { alias: "keeper-b", inbox: "inbox-b" });
+  view.composeTarget = "keeper:keeper-a";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", request_id: "kp-a" } });
+  await typeAndSend("question a");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  choose("keeper:keeper-b");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "queued", request_id: "kp-b" } });
+  await typeAndSend("question b");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  keeperThread.push({
+    seq: 30, direction: "reply", request_id: "kp-a", inbox: "inbox-a",
+    from: "claude:keeper", body: "reply a", delivery: null
+  });
+  choose("keeper:keeper-a");
+  expect(String(ids.page.textContent)).toContain("reply a");
+  expect(mutedLines()).toContain("Sent");
+  expect(mutedLines()).not.toContain("Sent · waiting for delivery");
+  expect(ids.status.textContent).toBe("Sent · waiting for delivery");
+  choose("keeper:keeper-b");
+  expect(mutedLines()).toContain("Sent · waiting for delivery");
   link.stop();
 });

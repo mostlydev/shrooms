@@ -124,7 +124,7 @@
     if (!entry || state.flights[key]) return;
     const args = labels.actionArgs(name, input);
     if (!args) {
-      statusEl.textContent = "That action is missing a field.";
+      releaseStatus("That action is missing a field.");
       return;
     }
     const portal = portalApi();
@@ -135,17 +135,17 @@
     if (entry.confirm) options.confirmed = true;
     if (retry && retry.args === JSON.stringify(args)) options.requestId = retry.requestId;
     state.flights[key] = true;
-    statusEl.textContent = "Sending…";
+    releaseStatus("Sending…");
     render();
     try {
       const answer = await portal.act(name, args, options);
       if (answer && answer.retry && answer.request_id) state.retries[key] = { args: JSON.stringify(args), requestId: answer.request_id };
       else delete state.retries[key];
-      statusEl.textContent = answer && answer.ok
+      releaseStatus(answer && answer.ok
         ? ((answer.result && answer.result.delivery_status) || "Live")
-        : ((answer && (answer.message || answer.code)) || "unknown");
+        : ((answer && (answer.message || answer.code)) || "unknown"));
     } catch (error) {
-      statusEl.textContent = error.message;
+      releaseStatus(error.message);
     } finally {
       delete state.flights[key];
       render();
@@ -470,7 +470,7 @@
       }
       if (typeof connection.loadMessages === "function") await connection.loadMessages(roomId, 50);
     } catch (error) {
-      statusEl.textContent = error.message;
+      releaseStatus(error.message);
     }
   }
 
@@ -491,7 +491,7 @@
       if (!seen) return;
       state.statuses[key] = "Posted";
       delete state.awaiting[key];
-      if (statusEl.textContent === "Posted · queued at send") statusEl.textContent = "Posted";
+      if (state.statusKey === key) statusEl.textContent = "Posted";
       return;
     }
     if (mark.kind !== "keeper" || state.statuses[key] !== "Sent · waiting for delivery") return;
@@ -507,7 +507,17 @@
     if (!replied) return;
     state.statuses[key] = "Sent";
     delete state.awaiting[key];
-    if (statusEl.textContent === "Sent · waiting for delivery") statusEl.textContent = "Sent";
+    if (state.statusKey === key) statusEl.textContent = "Sent";
+  }
+
+  function claimStatus(key) {
+    statusState.statusKey = key;
+    statusEl.textContent = statusState.statuses[key];
+  }
+
+  function releaseStatus(text) {
+    if (statusState) statusState.statusKey = null;
+    statusEl.textContent = text;
   }
 
   function postedStatus(target, delivery) {
@@ -529,14 +539,15 @@
     const body = state.drafts[key] || "";
     if (!body.trim()) {
       state.statuses[key] = "Write a message before sending.";
-      statusEl.textContent = state.statuses[key];
+      claimStatus(key);
       render();
       return;
     }
     if (state.accepted[key] === body) return;
     const args = labels.actionArgs(name, composeArgs(target, room, body));
     if (!args) {
-      statusEl.textContent = "That action is missing a field.";
+      state.statuses[key] = "That action is missing a field.";
+      claimStatus(key);
       return;
     }
     const subject = target.startsWith("keeper:")
@@ -548,7 +559,7 @@
     if (entry.confirm) options.confirmed = true;
     if (retry && retry.body === body) options.requestId = retry.requestId;
     state.flights[key] = true;
-    statusEl.textContent = "Sending…";
+    releaseStatus("Sending…");
     render();
     const answer = await portal.act(name, args, options);
     delete state.flights[key];
@@ -604,7 +615,7 @@
       if (answer && answer.retry && answer.request_id) state.retries[key] = { body, requestId: answer.request_id };
       else delete state.retries[key];
     }
-    statusEl.textContent = state.statuses[key];
+    claimStatus(key);
     render();
   }
 
@@ -727,11 +738,12 @@
       standingEl.textContent = `Could not connect: ${report.detail || "unknown"}`;
       return;
     }
-    if (report.phase === "live") statusEl.textContent = "Live";
-    else if (report.phase === "reconnecting") statusEl.textContent = `Reconnecting… (${report.detail || "unknown"})`;
-    else if (report.phase === "connecting") statusEl.textContent = "Connecting…";
+    if (report.phase === "live") releaseStatus("Live");
+    else if (report.phase === "reconnecting") releaseStatus(`Reconnecting… (${report.detail || "unknown"})`);
+    else if (report.phase === "connecting") releaseStatus("Connecting…");
   }
 
+  let statusState = null;
   const connection = globalThis.RoomsPortal.connect({
     onChange(next) {
       if (state.roomId && next && next.rooms && !next.rooms.has(state.roomId)) state.roomId = null;
@@ -740,12 +752,14 @@
     onStatus: showStatus
   });
   const state = connection.state;
+  statusState = state;
   state.roomId = null;
   state.standing = false;
   state.composeTarget = "room";
   state.drafts = {};
   state.statuses = {};
   state.awaiting = {};
+  state.statusKey = null;
   state.flights = {};
   state.retries = {};
   state.accepted = {};
