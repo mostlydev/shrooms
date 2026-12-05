@@ -27,9 +27,25 @@
     return typeof member === "string" ? member : text(member && member.id);
   }
 
+  /** The short name a harness is shown by. */
+  var HARNESS_LABELS = { antigravity: "agy" };
+
+  function shortHarness(name) {
+    var value = text(name);
+    return Object.prototype.hasOwnProperty.call(HARNESS_LABELS, value) ? HARNESS_LABELS[value] : value;
+  }
+
+  /**
+   * The harness part of a label. It comes from the id, so a member given as
+   * an object and the same member given as a bare id (a message's sender, a
+   * need's subject) are always named alike. The declared harness is used only
+   * for an id that has no harness part.
+   */
   function harnessOf(member) {
+    var parts = splitId(memberId(member));
+    if (parts.rest) return shortHarness(parts.kind);
     var declared = typeof member === "string" ? "" : text(member && member.harness);
-    return declared || splitId(memberId(member)).kind;
+    return shortHarness(declared || parts.kind);
   }
 
   function roomAgents(room) {
@@ -42,12 +58,13 @@
    * A member is named by its harness; the room is the context. Only when
    * another member of the same harness is in the room does it gain the
    * shortest part of its id that tells the two apart. A person is named by
-   * their username. The full id is for a tooltip or detail view: memberDetail.
+   * their username alone, whatever follows it in the id. The full id is for
+   * a tooltip or detail view: memberDetail.
    */
   function memberLabel(member, room) {
     var id = memberId(member);
     var parts = splitId(id);
-    if (parts.kind === "human") return parts.rest || id;
+    if (parts.kind === "human") return parts.rest.split(":")[0] || id;
     var harness = harnessOf(member);
     if (!harness) return id;
     var peers = [];
@@ -108,7 +125,7 @@
     if (!worker) return "";
     var room = lookup(state && state.rooms, worker.room_id);
     if (worker.agent_id) return memberLabel({ id: worker.agent_id, harness: worker.harness }, room);
-    var harness = text(worker.harness) || text(worker.id);
+    var harness = shortHarness(worker.harness) || text(worker.id);
     var all = values(state && state.workers);
     for (var index = 0; index < all.length; index++) {
       var other = all[index];
@@ -162,7 +179,19 @@
         return label + " is " + (parts.length ? parts.join(" and ") : "held");
       }
     }
-    return text(need.summary) || text(need.id);
+    // Any other need about a worker of this room: the snapshot's sentence
+    // opens with the worker's id, which gives way to the member's label.
+    var summary = text(need.summary);
+    var subject = text(need.subject_id);
+    if (subject && summary.indexOf(subject + " ") === 0) {
+      var members = roomAgents(room);
+      for (var member = 0; member < members.length; member++) {
+        if (members[member] && members[member].worker_id === subject) {
+          return memberLabelAcrossRooms(members[member], room) + summary.slice(subject.length);
+        }
+      }
+    }
+    return summary || text(need.id);
   }
 
   function mergeMessages(existing, incoming) {
@@ -197,10 +226,33 @@
     state.workers_problem = snapshot.workers_problem || null;
   }
 
-  /** Applies one stream event to the state. Returns "reset" when the snapshot must be loaded again. */
+  /** Replaces the entry with the same key in a list, or adds it, keeping the list's order. */
+  function upsert(list, key, entry) {
+    var next = (list || []).slice();
+    for (var index = 0; index < next.length; index++) {
+      if (next[index] && next[index][key] === entry[key]) { next[index] = entry; return next; }
+    }
+    next.push(entry);
+    return next;
+  }
+
+  function without(list, key, value) {
+    return (list || []).filter(function (entry) { return !entry || entry[key] !== value; });
+  }
+
+  /**
+   * Applies one stream event to the state. Returns "reset" when the snapshot
+   * must be loaded again, "stale" for an event at or before the position the
+   * state already holds (a frame read before a reset, or sent twice), and
+   * "applied" otherwise.
+   */
   function applyEvent(state, envelope) {
     if (!envelope || envelope.kind === "reset") return "reset";
-    if (typeof envelope.rev === "number") state.rev = envelope.rev;
+    if (envelope.launch && state.launch && envelope.launch !== state.launch) return "reset";
+    if (typeof envelope.rev === "number") {
+      if (envelope.rev <= state.rev) return "stale";
+      state.rev = envelope.rev;
+    }
     var payload = envelope.payload;
     switch (envelope.kind) {
       case "room":
@@ -211,6 +263,12 @@
         break;
       case "worker":
         if (payload && payload.id) state.workers.set(payload.id, payload);
+        break;
+      case "set":
+        if (payload && payload.name) state.sets = upsert(state.sets, "name", payload);
+        break;
+      case "shared_goal":
+        if (payload && payload.id) state.shared_goals = upsert(state.shared_goals, "id", payload);
         break;
       case "needs":
         state.needs = Array.isArray(payload) ? payload : [];
@@ -224,6 +282,8 @@
         if (payload && payload.kind === "room") state.rooms.delete(payload.id);
         if (payload && payload.kind === "keeper") state.keepers.delete(payload.id);
         if (payload && payload.kind === "worker") state.workers.delete(payload.id);
+        if (payload && payload.kind === "set") state.sets = without(state.sets, "name", payload.id);
+        if (payload && payload.kind === "shared_goal") state.shared_goals = without(state.shared_goals, "id", payload.id);
         break;
       default:
         break;
@@ -302,8 +362,9 @@
                 .filter(function (line) { return line.startsWith("data:"); })
                 .map(function (line) { return line.slice(5).trim(); });
               if (lines.length === 0) continue;
-              if (applyEvent(state, JSON.parse(lines.join("\n"))) === "reset") await reload();
-              else onChange(state);
+              var outcome = applyEvent(state, JSON.parse(lines.join("\n")));
+              if (outcome === "reset") await reload();
+              else if (outcome === "applied") onChange(state);
             }
           }
         } catch (error) {

@@ -11,6 +11,10 @@ interface Need {
   hold?: { reason: string | null; folder_missing: boolean; stale: string | null; boots_held: number };
 }
 interface State { rooms: Map<string, Room>; workers: Map<string, Worker> }
+interface StreamState {
+  launch: string | null; rev: number; needs: unknown[]; rooms: Map<string, { id: string; name?: string }>;
+  sets: Array<{ name: string; members?: unknown[] }>; shared_goals: Array<{ id: string; status?: string }>;
+}
 interface Client {
   memberLabel(member: Member | string, room?: Room | null): string;
   memberLabelAcrossRooms(member: Member | string, room?: Room | null): string;
@@ -18,6 +22,9 @@ interface Client {
   workerLabel(worker: Worker, state: State): string;
   workerLabelAcrossRooms(worker: Worker, state: State): string;
   needText(need: Need, state: State): string;
+  emptyState(): StreamState;
+  applySnapshot(state: StreamState, snapshot: Record<string, unknown>): void;
+  applyEvent(state: StreamState, envelope: Record<string, unknown> | null): "reset" | "stale" | "applied";
 }
 
 function loadClient(): Client {
@@ -65,11 +72,32 @@ test("a person is named by their username, and an id given as text works like a 
   expect(client.memberLabel("claude:ffff0000", here)).toBe("claude ffff");
 });
 
-test("a declared harness wins over the id prefix, and an id with no harness part is shown as it is", () => {
-  const here: Room = { id: "room-alpha", name: "alpha", agents: [{ id: "agy:cc33dd44", harness: "antigravity" }] };
-  expect(client.memberLabel(here.agents[0]!, here)).toBe("antigravity");
+test("the harness comes from the id, so an object and a bare id name the same member alike", () => {
+  // The model reports Antigravity members with harness "antigravity" and ids that start with "agy".
+  const here: Room = { id: "room-alpha", name: "alpha", agents: [
+    { id: "agy:1111aaaa", harness: "antigravity" }, { id: "agy:2222bbbb", harness: "antigravity" }
+  ] };
+  expect(here.agents.map(member => client.memberLabel(member, here))).toEqual(["agy 1111", "agy 2222"]);
+  // As a message's sender or a need's subject only the id is known.
+  expect(client.memberLabel("agy:1111aaaa", here)).toBe("agy 1111");
+  expect(client.memberLabelAcrossRooms("agy:2222bbbb", here)).toBe("agy 2222 · alpha");
+  // A sender who has left is still told apart from the two who are present.
+  expect(client.memberLabel("agy:3333cccc", here)).toBe("agy 3333");
+  const alone: Room = { id: "room-beta", name: "beta", agents: [{ id: "agy:1111aaaa", harness: "antigravity" }] };
+  expect(client.memberLabel(alone.agents[0]!, alone)).toBe("agy");
+});
+
+test("a declared harness is used only for an id with no harness part", () => {
+  expect(client.memberLabel({ id: "solo", harness: "antigravity" }, null)).toBe("agy");
   expect(client.memberLabel("solo", null)).toBe("solo");
   expect(client.memberLabel({ id: "" }, null)).toBe("");
+});
+
+test("a person is named by username alone, whatever follows it in the id", () => {
+  const here = room("alpha", "claude:1a2b3c4d");
+  expect(client.memberLabel("human:operator:chat:1234abcd", here)).toBe("operator");
+  expect(client.memberLabelAcrossRooms({ id: "human:operator:chat:1234abcd" }, here)).toBe("operator · alpha");
+  expect(client.memberDetail("human:operator:chat:1234abcd")).toBe("human:operator:chat:1234abcd");
 });
 
 test("in a list that spans rooms the label is followed by the room's short name", () => {
@@ -122,4 +150,49 @@ test("a held worker's need is named through its room member, without the workers
     .toBe("claude 9f8e · alpha is missing its folder");
   // Before the hold fields existed a need carried none; the sentence still reads.
   expect(client.needText(need("w-one", undefined), withoutWorkers)).toBe("claude 1a2b · alpha is held");
+});
+
+test("sets and shared goals follow the stream: replaced whole, added, and removed", () => {
+  const live = client.emptyState();
+  client.applySnapshot(live, { launch: "launch-1", rev: 10,
+    sets: [{ name: "one", members: [] }, { name: "two", members: [] }],
+    shared_goals: [{ id: "SG1", status: "open" }] });
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 11, kind: "set", payload: { name: "one", members: ["m"] } })).toBe("applied");
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 12, kind: "set", payload: { name: "three", members: [] } })).toBe("applied");
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 13, kind: "removed", payload: { kind: "set", id: "two" } })).toBe("applied");
+  expect(live.sets).toEqual([{ name: "one", members: ["m"] }, { name: "three", members: [] }]);
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 14, kind: "shared_goal", payload: { id: "SG1", status: "done" } })).toBe("applied");
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 15, kind: "shared_goal", payload: { id: "SG2", status: "open" } })).toBe("applied");
+  expect(live.shared_goals).toEqual([{ id: "SG1", status: "done" }, { id: "SG2", status: "open" }]);
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 16, kind: "removed", payload: { kind: "shared_goal", id: "SG1" } })).toBe("applied");
+  expect(live.shared_goals).toEqual([{ id: "SG2", status: "open" }]);
+  expect(live.rev).toBe(16);
+});
+
+test("a frame read before a reset cannot roll the state back after the snapshot is loaded again", () => {
+  const live = client.emptyState();
+  client.applySnapshot(live, { launch: "launch-1", rev: 5, rooms: [{ id: "r1", name: "old" }] });
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 5, kind: "reset", payload: null })).toBe("reset");
+  // The theme loads the snapshot again; it is ahead of frames still sitting in the read buffer.
+  client.applySnapshot(live, { launch: "launch-1", rev: 9, rooms: [{ id: "r1", name: "new" }] });
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 7, kind: "room", payload: { id: "r1", name: "older" } })).toBe("stale");
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 9, kind: "removed", payload: { kind: "room", id: "r1" } })).toBe("stale");
+  expect(live.rooms.get("r1")).toEqual({ id: "r1", name: "new" });
+  expect(live.rev).toBe(9);
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 10, kind: "room", payload: { id: "r1", name: "newest" } })).toBe("applied");
+  expect(live.rooms.get("r1")?.name).toBe("newest");
+  // A frame from another launch of the portal means the state is no longer comparable.
+  expect(client.applyEvent(live, { launch: "launch-2", rev: 1, kind: "room", payload: { id: "r1", name: "other" } })).toBe("reset");
+  expect(live.rooms.get("r1")?.name).toBe("newest");
+});
+
+test("a need of a kind this client does not know still names a room member's worker by label", () => {
+  const here: Room = { id: "room-alpha", name: "alpha", agents: [{ id: "codex:5e6f7a8b", harness: "codex", worker_id: "w-codex" }] };
+  const all = state([here]);
+  const need = (subject: string, summary: string): Need =>
+    ({ id: `long_tool:${subject}`, kind: "long_tool", room_id: here.id, subject_id: subject, summary });
+  expect(client.needText(need("w-codex", "w-codex has run a tool for 48m"), all)).toBe("codex · alpha has run a tool for 48m");
+  // Not a member's worker, or a sentence that does not open with the id: left as sent.
+  expect(client.needText(need("w-other", "w-other has run a tool for 48m"), all)).toBe("w-other has run a tool for 48m");
+  expect(client.needText(need("w-codex", "A tool has run for 48m"), all)).toBe("A tool has run for 48m");
 });
