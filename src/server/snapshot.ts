@@ -10,7 +10,8 @@ import { holdKind, staleReason, type StaleReason } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
-import { MEMBERSHIP_STOP_REASON_SQL, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
+import { ageMs } from "./worker-attention.js";
+import { MEMBERSHIP_STOP_REASON_SQL, WAITING_INPUT_FILTER, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
 
 interface WorkerStatusRow {
   worker_id: string;
@@ -33,6 +34,10 @@ interface WorkerStatusRow {
   last_model_activity_at: string | null;
   turn_started_at: string | null;
   turn_phase: TurnPhase | null;
+  tool_started_at: string | null;
+  tool_notice_ms: number | null;
+  queue_notice_ms: number | null;
+  oldest_queued_at: string | null;
   exit_json: string | null;
   queued_inputs: number;
   uncertain_inputs: number;
@@ -56,9 +61,10 @@ export interface WorkerTurnStatus {
   phase: TurnPhase;
   started_at: string;
   last_event_at: string;
+  tool_started_at?: string;
 }
 
-export function readServerWorkers(db: SqliteDatabase) {
+export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   // A reader can be newer than the server that last opened this database;
   // until that server migrates it, nobody has counted held startups.
   const bootCount = db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('workers')").all()
@@ -67,26 +73,29 @@ export function readServerWorkers(db: SqliteDatabase) {
   const columns = new Set(db.prepare<[], { name: string }>("PRAGMA table_info(generations)").all().map(row => row.name));
   const turnColumns = columns.has("turn_phase") && columns.has("turn_started_at")
     ? "g.turn_started_at, g.turn_phase" : "NULL AS turn_started_at, NULL AS turn_phase";
+  const attentionColumns = columns.has("tool_started_at")
+    ? "g.tool_started_at, g.tool_notice_ms, g.queue_notice_ms"
+    : "NULL AS tool_started_at, NULL AS tool_notice_ms, NULL AS queue_notice_ms";
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
     SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
            ${bootCount} AS hold_boot_count,
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
-           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns},
+           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns},
            g.exit_json,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
-           COALESCE(q.count, 0) AS queued_inputs,
+           COALESCE(q.count, 0) AS queued_inputs, q.oldest_at AS oldest_queued_at,
            COALESCE(i.count, 0) AS uncertain_inputs, COALESCE(a.count, 0) AS denied_requests
     FROM workers w
     LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.generation = (
       SELECT MAX(latest.generation) FROM generations latest WHERE latest.worker_id = w.worker_id
     )
     LEFT JOIN (
-      SELECT worker_id, generation, COUNT(*) AS count
+      SELECT worker_id, generation, COUNT(*) AS count, MIN(created_at) AS oldest_at
       FROM inputs
-      WHERE (source = 'tt_envelope' AND state = 'journalled') OR state = 'queued'
+      WHERE ${WAITING_INPUT_FILTER}
       GROUP BY worker_id, generation
     ) q ON q.worker_id = g.worker_id AND q.generation = g.generation AND g.ended_at IS NULL
     LEFT JOIN (SELECT worker_id, COUNT(*) AS count FROM inputs WHERE state = 'uncertain' GROUP BY worker_id) i
@@ -137,7 +146,8 @@ export function readServerWorkers(db: SqliteDatabase) {
     const turn: WorkerTurnStatus | null = row.desired === "running" && !effectiveHold && !row.restart_next &&
       row.ended_at === null && (row.generation_state === "busy" || row.generation_state === "awaiting_approval") &&
       row.turn_phase && row.turn_started_at && row.last_model_activity_at
-      ? { phase: row.turn_phase, started_at: row.turn_started_at, last_event_at: row.last_model_activity_at }
+      ? { phase: row.turn_phase, started_at: row.turn_started_at, last_event_at: row.last_model_activity_at,
+        ...(row.tool_started_at ? { tool_started_at: row.tool_started_at } : {}) }
       : null;
     return {
       worker_id: row.worker_id,
@@ -175,6 +185,11 @@ export function readServerWorkers(db: SqliteDatabase) {
       ...holdDetails,
       generation_process_started_at: row.process_started_at,
       queued_inputs: row.queued_inputs,
+      oldest_queued_at: row.oldest_queued_at,
+      ...(turn && row.tool_started_at && row.tool_notice_ms !== null && ageMs(row.tool_started_at, now) >= row.tool_notice_ms
+        ? { long_tool_at: row.tool_started_at } : {}),
+      ...(turn && row.oldest_queued_at && row.queue_notice_ms !== null && ageMs(row.oldest_queued_at, now) >= row.queue_notice_ms
+        ? { overdue_queue_at: row.oldest_queued_at } : {}),
       uncertain_inputs: row.uncertain_inputs,
       denied_requests: row.denied_requests
     };

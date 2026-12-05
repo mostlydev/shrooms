@@ -164,6 +164,27 @@ held:
 | `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. |
 | `folder_missing` | The worker's folder is gone; the record is kept. Restore the folder and the server starts it again, or stop and remove the worker. |
 
+### Tool time and waiting input
+
+While a tool is open, status and chat show its elapsed time separately from the
+turn age and last reported activity. A quiet tool can be healthy. A waiting
+message is an intake the server has not sent yet or the harness says is queued.
+Status JSON includes `oldest_queued_at` alongside `queued_inputs`. Written but
+unconfirmed input is not counted as waiting. Uncertain inputs are reported
+separately and are not replayed automatically.
+
+The server posts one notice to the room's designated keeper per overdue tool
+or sustained queue episode while the worker is busy. The portal shows the
+same conditions under needs. Defaults are 30 minutes for a tool and 15 minutes
+for waiting input. Set the server environment variables
+`TT_SERVER_LONG_TOOL_MS` or `TT_SERVER_QUEUED_INPUT_MS` to positive milliseconds
+to change the thresholds. The server checks them on its normal tick.
+A bounded tool title, when supplied by the harness, goes only in the
+designated keeper's delivery. Raw command arguments and tool output are
+not collected by this feature. Nothing stops, restarts, or interrupts a worker
+automatically. If it is stuck, the keeper can recommend
+`tt server restart <worker>` to resume the same native session.
+
 ### Running, held and stale workers
 
 Running totals in `tt server status` (`Workers: … running`, and `summary` in `--json`),

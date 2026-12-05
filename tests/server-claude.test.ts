@@ -300,7 +300,7 @@ test("the server enrols a fresh Claude worker with one bootstrap turn", async ()
   expect(prompts[0].message.content).toContain("tt join --json");
 });
 
-test("observes this turn without forwarding frame content", async () => {
+test("observes this turn without forwarding raw frame content", async () => {
   const f = fixture("activity");
   const handle = await f.start();
   const { events } = f;
@@ -313,5 +313,6 @@ test("observes this turn without forwarding frame content", async () => {
     ["tool_output", "i-observe", "tool-1"],
     ["tool_ended", "i-observe", "tool-1"]
   ]);
-  expect(JSON.stringify(activity)).not.toContain("private-");
+  expect(activity.some(event => event.tool_label === "private-tool")).toBe(true);
+  expect(JSON.stringify(activity)).not.toMatch(/private-(?:output|foreign|thought|result|text)/);
 });

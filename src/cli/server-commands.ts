@@ -30,6 +30,7 @@ import { ServerStore, type GenerationRow } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
+import { waitingLabel } from "../server/worker-attention.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
@@ -754,7 +755,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
-          `${w.queued_inputs ? `  ${w.queued_inputs} queued` : ""}` +
+          `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.

@@ -7,6 +7,7 @@ import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, Tr
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
+import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
@@ -92,6 +93,8 @@ export interface ServerOptions {
    * Explicit opt-in for the production daemon: holds found after startup go
    * to each room's keeper as one digest per keeper instead of one notice per worker.
    */
+  toolNoticeMs?: number;
+  queueNoticeMs?: number;
   bootDigest?: boolean;
   /** How long that digest may wait for boot starts; BOOT_DIGEST_MAX_WAIT_MS by default. */
   bootDigestMaxWaitMs?: number;
@@ -179,6 +182,9 @@ export class Server {
   /** Bumped by every state a generation's own events report, so a late submit result never overrides it. */
   private readonly stateVersion = new Map<string, number>();
   private readonly turnObservation = new Map<string, TurnObservation>();
+  private readonly toolNoticeMs: number;
+  private readonly queueNoticeMs: number;
+  private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
   private readonly activeTurn = new Map<string, string>();
   /** Workers whose last probe could not be read get no input until it reads alive. */
   private readonly probeUnknown = new Set<string>();
@@ -218,6 +224,8 @@ export class Server {
     this.startRetryBaseMs = Math.max(0, options.startRetryBaseMs ?? START_RETRY_BASE_MS);
     this.startRetryMaxMs = Math.max(this.startRetryBaseMs, options.startRetryMaxMs ?? START_RETRY_MAX_MS);
     this.retryJitter = options.retryJitter ?? Math.random;
+    this.toolNoticeMs = options.toolNoticeMs ?? DEFAULT_TOOL_NOTICE_MS;
+    this.queueNoticeMs = options.queueNoticeMs ?? DEFAULT_QUEUE_NOTICE_MS;
     this.bootDigestPending = options.bootDigest ?? false;
     this.bootDigestMaxWaitMs = Math.max(0, options.bootDigestMaxWaitMs ?? BOOT_DIGEST_MAX_WAIT_MS);
   }
@@ -366,6 +374,48 @@ export class Server {
     }
     if (failure !== undefined) throw failure;
     return announced;
+  }
+
+  /** Report overdue work only. Delivery keys dedupe a tool or contiguous queue episode. */
+  async noticeWorkerAttention(): Promise<void> {
+    const bridge = this.bridge;
+    if (this.shuttingDown || !bridge?.noticeAttention) return;
+    let foundAttention = false;
+    const now = this.now().getTime();
+    for (const [workerId, handle] of this.handles) {
+      const worker = this.store.worker(workerId);
+      if (!worker || worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
+          this.stopping.has(workerId) || this.probeUnknown.has(workerId)) continue;
+      const busy = this.reportedState.get(workerId) === "busy" || this.reportedState.get(workerId) === "awaiting_approval";
+      const generation = handle.generation;
+      const { cwd, harness } = JSON.parse(worker.spec_json) as WorkerSpec;
+      const deliver = (notice: Omit<WorkerAttentionNotice, "worker_id" | "generation" | "cwd" | "harness" | "session_id" | "pid" | "process_started_at">) => {
+        foundAttention = true;
+        bridge.noticeAttention!({ worker_id: workerId, generation, cwd,
+          harness, session_id: handle.sessionId(), pid: handle.pid, process_started_at: handle.processStartedAt, ...notice });
+      };
+      const turn = this.turnObservation.get(workerId);
+      if (busy && turn) {
+        for (const [id, tool] of turn.tools) {
+          const age = ageMs(tool.startedAt, now);
+          if (age < this.toolNoticeMs) continue;
+          deliver({ kind: "long_tool", key: hashToken(JSON.stringify([turn.nativeId, id, tool.startedAt])),
+            started_at: tool.startedAt, age_ms: age, title: tool.label });
+        }
+      }
+      if (!busy && !this.queueEpisodes.has(workerId)) continue;
+      const queue = this.store.waitingWorkerInputs(workerId, generation);
+      const age = ageMs(queue.oldest_at, now);
+      if (!queue.oldest_at || age < this.queueNoticeMs) {
+        this.queueEpisodes.delete(workerId);
+      } else if (busy) {
+        const previous = this.queueEpisodes.get(workerId);
+        const key = previous?.generation === generation ? previous.key : hashToken(queue.oldest_at);
+        this.queueEpisodes.set(workerId, { generation, key });
+        deliver({ kind: "queued_input", key, started_at: queue.oldest_at, age_ms: age, count: queue.count });
+      }
+    }
+    if (foundAttention) await bridge.flushHoldNotices?.();
   }
 
   private recordStartup(): void {
@@ -1024,7 +1074,9 @@ export class Server {
     state?: "busy"): void {
     this.turnObservation.set(workerId, observation);
     this.store.updateGeneration(workerId, generation, {
-      ...(state ? { state } : {}), turn_started_at: observation.startedAt, turn_phase: observation.phase, last_model_activity_at: at
+      ...(state ? { state, tool_notice_ms: this.toolNoticeMs, queue_notice_ms: this.queueNoticeMs } : {}),
+      turn_started_at: observation.startedAt, turn_phase: observation.phase, last_model_activity_at: at,
+      tool_started_at: observation.toolStartedAt
     });
   }
 
@@ -1033,7 +1085,7 @@ export class Server {
     // Events from an older generation never touch the current one.
     if (!handle || handle.generation !== generation) return;
     const at = this.at();
-    const report = (state: GenerationState, fields: Partial<Pick<GenerationRow, "last_model_activity_at" | "turn_started_at" | "turn_phase">> = {}) => {
+    const report = (state: GenerationState, fields: Partial<Pick<GenerationRow, "last_model_activity_at" | "turn_started_at" | "turn_phase" | "tool_started_at">> = {}) => {
       this.reportedState.set(workerId, state);
       this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
       this.store.updateGeneration(workerId, generation, { state, ...fields });
@@ -1060,7 +1112,7 @@ export class Server {
       case "activity": {
         const turn = this.turnObservation.get(workerId);
         if (!turn || turn.nativeId !== event.native_turn_id) break;
-        turn.activity(event.kind, event.activity_id);
+        turn.activity(event.kind, event.activity_id, at, event.tool_label);
         this.observeTurn(workerId, generation, at, turn);
         break;
       }
@@ -1070,7 +1122,7 @@ export class Server {
         if (active && active !== event.native_turn_id) break;
         this.activeTurn.delete(workerId);
         this.turnObservation.delete(workerId);
-        report("idle", { last_model_activity_at: at, turn_started_at: null, turn_phase: null });
+        report("idle", { last_model_activity_at: at, turn_started_at: null, turn_phase: null, tool_started_at: null });
         if (this.store.db.prepare(`SELECT 1 FROM inputs
           WHERE worker_id = ? AND generation = ? AND native_turn_id = ? AND source = 'bootstrap'`)
           .get(workerId, generation, event.native_turn_id) &&
@@ -1180,6 +1232,7 @@ export class Server {
     this.handles.delete(workerId);
     this.activeTurn.delete(workerId);
     this.turnObservation.delete(workerId);
+    this.queueEpisodes.delete(workerId);
     this.denying.delete(`${workerId}\u0000${handle.generation}`);
     const delivery = this.deliveryTokens.get(workerId);
     if (delivery?.generation === handle.generation) {

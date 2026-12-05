@@ -299,7 +299,7 @@ test.skipIf(process.platform === "win32")("review: Codex approval summaries esca
   expect(event.summary).not.toMatch(/[\u202e\u0085\u200b]/);
 });
 
-test("observes this turn without forwarding frame content", async () => {
+test("observes this turn without forwarding raw frame content", async () => {
   const f = fixture();
   const handle = await f.start();
   const { events } = f;

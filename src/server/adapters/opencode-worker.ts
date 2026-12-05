@@ -363,7 +363,8 @@ export class OpencodeWorkerHandle implements WorkerHandle {
         const kind = event.type.startsWith("session.text.") ? "text" : event.type.startsWith("session.reasoning.") ? "thought" :
           event.type === "session.tool.called" ? "tool_started" : event.type === "session.tool.progress" ? "tool_output" : "tool_ended";
         if (kind.startsWith("tool_") && typeof data.id !== "string") return;
-        this.emit({ type: "activity", native_turn_id: turn.inboxId, kind, activity_id: typeof data.id === "string" ? data.id : undefined });
+        this.emit({ type: "activity", native_turn_id: turn.inboxId, kind, activity_id: typeof data.id === "string" ? data.id : undefined,
+          ...(kind === "tool_started" && typeof data.name === "string" ? { tool_label: data.name.slice(0, 160) } : {}) });
         return;
       }
       case "session.deleted":

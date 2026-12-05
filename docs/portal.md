@@ -63,6 +63,12 @@ GET /api/v1/snapshot          rooms snapshot --json
 - **worker**: id, harness, room id, desired state, hold reason and its remedy text, generation state, queued inputs. With live worker control: turn phase, turn start, last event time.
 - **needs**: one entry per thing that needs the operator: an open blocker, a held worker, an item waiting to be reconfirmed. Each has a kind, the room, one sentence, and the names of the actions that deal with it. Lost agents are listed last and marked as informational. Every theme gets the same list in the same order.
 
+A headless agent may also have `queued: { count, oldest_at }` (an ISO timestamp
+or null). It counts pending input, not uncertain input. The `long_tool` and
+`queued_input` need kinds appear while an active worker exceeds a configured
+threshold. The existing whole-object stream carries these changes, with no
+new event type. No tool title or output is added to the portal model.
+
 Messages are not in the snapshot. A room's messages are fetched when a theme opens that room:
 
 ```

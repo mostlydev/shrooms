@@ -288,9 +288,9 @@ class ClaudeHandle implements WorkerHandle {
     }
     const turn = this.turn;
     if (!turn) return;
-    const activity = (kind: TurnActivity, id?: unknown) => {
+    const activity = (kind: TurnActivity, id?: unknown, tool?: unknown) => {
       this.emit({ type: "activity", native_turn_id: turn.input_id, kind,
-        activity_id: typeof id === "string" ? id : undefined });
+        activity_id: typeof id === "string" ? id : undefined, ...(typeof tool === "string" ? { tool_label: tool.slice(0, 160) } : {}) });
     };
     if (type === "stream_event") {
       const event = object(message.event);
@@ -305,11 +305,11 @@ class ClaudeHandle implements WorkerHandle {
         const block = object(raw);
         if (type === "assistant" && block.type === "text") activity("text");
         if (type === "assistant" && block.type === "thinking") activity("thought");
-        if (type === "assistant" && block.type === "tool_use" && typeof block.id === "string") activity("tool_started", block.id);
+        if (type === "assistant" && block.type === "tool_use" && typeof block.id === "string") activity("tool_started", block.id, block.name);
         if (type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") activity("tool_ended", block.tool_use_id);
       }
     } else if (type === "tool_progress" && typeof message.tool_use_id === "string") {
-      activity("tool_output", message.tool_use_id);
+      activity("tool_output", message.tool_use_id, message.tool_name);
     }
   }
 

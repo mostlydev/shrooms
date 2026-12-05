@@ -98,15 +98,19 @@ export class AcpWorkerHandle implements WorkerHandle {
       const update = acpObject(params.update);
       const kind = update.sessionUpdate;
       const turn = this.turn;
-      if (params.sessionId !== this.session || !turn || typeof kind !== "string" || !TURN_UPDATES.has(kind)) return;
+      if (params.sessionId !== this.session || !turn || typeof kind !== "string") return;
+      // Metadata must not prove a turn started. Once it did, updates are live activity.
+      if (!TURN_UPDATES.has(kind) && !turn.started) return;
       this.started(turn);
       const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
       const activity = kind === "agent_message_chunk" ? "text" : kind === "agent_thought_chunk" ? "thought" :
-        kind === "plan" ? "plan" : update.status === "completed" || update.status === "failed" ? "tool_ended" :
-          kind === "tool_call" ? "tool_started" : "tool_output";
-      if (id || activity === "text" || activity === "thought" || activity === "plan") {
-        this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id });
-      }
+        kind === "plan" ? "plan" : !id || (kind !== "tool_call" && kind !== "tool_call_update") ? "session_update" :
+          update.status === "completed" || update.status === "failed" || update.status === "cancelled" ? "tool_ended" :
+            kind === "tool_call" ? "tool_started" : "tool_output";
+      const label = typeof update.title === "string" && id && (kind === "tool_call" || kind === "tool_call_update")
+        ? update.title.slice(0, 160) : undefined;
+      this.emit({ type: "activity", native_turn_id: turn.id, kind: activity,
+        activity_id: id, ...(label ? { tool_label: label } : {}) });
       return;
     }
     if (typeof message.id !== "number" && typeof message.id !== "string") return;

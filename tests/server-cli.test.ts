@@ -270,14 +270,14 @@ describe("controls", () => {
       summary: { total: 1, running: 1, held: 0, stale: 0, folder_missing: 0, paused: 0, stopped: 0 },
       workers: [{
         worker_id: "w1", harness: "claude", cwd, desired: "running", desired_version: 1,
-        hold_reason: null, next_start_at: null, queued_inputs: 0, uncertain_inputs: 0, denied_requests: 0,
+        hold_reason: null, next_start_at: null, queued_inputs: 0, oldest_queued_at: null, uncertain_inputs: 0, denied_requests: 0,
         folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
         generation: { generation: 1, state: "idle", pid: 12, session_id: "session", started_at: "started", ended_at: null, last_model_activity_at: null }
       }],
       recent_requests: []
     });
     store().journalInput({ input_id: "in1", worker_id: "w1", generation: 1, mode: "start_turn", source: "tt_envelope", created_at: "started", batch_token: "bt1" });
-    expect(await runText(["status"])).toContain("1 queued");
+    expect(await runText(["status"])).toContain("1 waiting");
   });
 
   test.each([

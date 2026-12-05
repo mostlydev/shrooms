@@ -314,7 +314,9 @@ class CodexHandle implements WorkerHandle {
     if (!kind) return;
     const id = typeof item.id === "string" ? item.id : params.itemId;
     if (kind.startsWith("tool_") && typeof id !== "string") return;
-    this.emit({ type: "activity", native_turn_id: this.turn, kind, activity_id: typeof id === "string" ? id : undefined });
+    const label = kind === "tool_started" && (typeof item.tool === "string" ? item.tool : item.type);
+    this.emit({ type: "activity", native_turn_id: this.turn, kind, activity_id: typeof id === "string" ? id : undefined,
+      ...(typeof label === "string" ? { tool_label: label.slice(0, 160) } : {}) });
   }
 
   private notification(message: Json): void {

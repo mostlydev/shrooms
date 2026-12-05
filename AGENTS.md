@@ -6,6 +6,8 @@
 
 ## Build, Test, and Development Commands
 
+Run test and build commands with a finite timeout, for example `timeout 900 npm test`. Use `gtimeout` on macOS if that is the installed name.
+
 - `npm install`: install dependencies for local development.
 - `npm run build`: compile TypeScript into `dist/` and mark `dist/cli.js` executable.
 - `npm test`: run the full Vitest suite once.
