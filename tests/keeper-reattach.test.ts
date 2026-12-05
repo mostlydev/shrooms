@@ -929,6 +929,13 @@ describe("Keeper in-place reattach on restart", () => {
         .toBe(true);
       await new TalkingStickCommands(service).flushWakes(undefined, agentId);
     };
+    // Another session approved for alias "first": the same inbox, a new Codex incarnation at address "third".
+    const takeover = () => {
+      livePids.set(3204, { pid: 3204, ppid: 1, startTime: start1, command: "codex" });
+      return service.prepareKeeperTakeover({ alias: "first", agent_id: "codex:third", endpoint: { transport: "codex_queue",
+        address: "third", secret: null, harness_session_id: "harness:third", host_id: HOST, pid: 3204, process_started_at: start1 } })
+        .commit();
+    };
     const to = (address: string) => deliveries.filter((request) => request.address === address).map((request) => request.text);
     const toFirst = () => [...to(sock1), ...to(sock2)];
     const summary = () => service.db.prepare<[], { event_seq: number; token: string; digest_boot: string; status: string;
@@ -941,7 +948,8 @@ describe("Keeper in-place reattach on restart", () => {
     /** Ordinary keeper deliveries: a room event's own delivery, never a summary. */
     const ordinary = () => service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NULL").all();
     return { service, store, r1, r2, r1Dir, r2Dir, held, boot, keeperDown, keeperUp, reattach, deliveries, toFirst, beforeSend,
-      whileWriting, outcomes, ack, ordinary, summary, deleteRoom, toSecond: () => to("second"), current: () => running! };
+      whileWriting, outcomes, ack, ordinary, summary, deleteRoom, takeover, toSecond: () => to("second"), toThird: () => to("third"),
+      current: () => running! };
   }
 
   test("a newer startup retires an earlier summary that never left: only the current one is delivered, once", async () => {
@@ -1144,6 +1152,86 @@ describe("Keeper in-place reattach on restart", () => {
         expect(f.toFirst()).toHaveLength(1);
       }
     });
+
+    type Change = "deleted" | "reassigned" | "cleared";
+    const changeSecondRoom = (f: ReturnType<typeof summaryFixture>, change: Change) => {
+      if (change === "deleted") f.deleteRoom(f.r2);
+      else f.service.setRoomKeeper({ room_id: f.r2, agent_id: OPERATOR, alias: change === "reassigned" ? "second" : null });
+    };
+    const summaryRow = (f: ReturnType<typeof summaryFixture>) =>
+      f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq").all();
+
+    test.each((["sent", "uncertain", "not written"] as const).flatMap((ending) =>
+      (["deleted", "reassigned", "cleared"] as const).map((change) => [ending, change] as const)))(
+      "a keeper takeover while a summary is being sent (%s) keeps its holds unreleased when the second room is then %s",
+      async (ending, change) => {
+        const { f, server } = await twoRoomSummary("tt-summary-takeover-flight-");
+        const takeNow = () => {
+          expect(f.summary().status).toBe("dispatching");
+          f.takeover();
+        };
+        // "not written": the takeover lands after the claim but before the pre-write check, so no byte goes out.
+        if (ending === "not written") f.beforeSend.push(takeNow);
+        else {
+          f.whileWriting.push(takeNow);
+          if (ending === "uncertain") f.outcomes.push({ outcome: "ambiguous" });
+        }
+        expect(await server.noticeHolds()).toBe(2);
+        expect(f.toFirst()).toHaveLength(ending === "not written" ? 0 : 1);
+        // The takeover's failure stands; the transport's own result never overwrites it.
+        expect(f.summary()).toMatchObject({ status: "failed", error: "keeper_changed_in_flight" });
+        const settled = summaryRow(f);
+
+        changeSecondRoom(f, change);
+        await settleAll(f, server);
+        // Neither timed retry path brings it back, however long ago it was tried.
+        f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z' WHERE digest_body IS NOT NULL").run();
+        expect(f.service.rearmHoldDigests(f.summary().digest_boot)).toBe(0);
+        expect(f.service.rearmWorkerHoldDelivery({ worker_id: "w1", generation: 0, hold_reason: "crash_loop" })).toBe(false);
+        f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = ? WHERE digest_body IS NOT NULL")
+          .run((settled[0] as { attempted_at: string | null }).attempted_at);
+        await settleAll(f, server);
+
+        expect(f.ordinary()).toEqual([]);
+        expect(summaryRow(f)).toEqual(settled);
+        expect(f.toFirst()).toHaveLength(ending === "not written" ? 0 : 1);
+        expect(f.toThird()).toEqual([]);
+        expect(f.toSecond()).toEqual([]);
+      });
+
+    test.each(["deleted", "reassigned", "cleared"] as const)(
+      "a keeper takeover while a summary is still pending, then the second room is %s: its new holds go out once as ordinary notices",
+      async (change) => {
+        const { f, server } = await twoRoomSummary("tt-summary-takeover-pending-", false);
+        expect(await server.noticeHolds()).toBe(2);
+        expect(f.summary()).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+        // The timed retry re-arms it; the keeper is still down, so it waits in the queue, never dispatched.
+        f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z' WHERE digest_body IS NOT NULL").run();
+        expect(f.service.rearmHoldDigests(f.summary().digest_boot)).toBe(1);
+        expect(f.summary()).toMatchObject({ status: "pending", error: null });
+        f.takeover();
+        expect(f.summary()).toMatchObject({ status: "failed", error: "keeper_changed" });
+
+        changeSecondRoom(f, change);
+        // Deleting the room voids it at once; a keeper change is caught by the server's next sweep.
+        if (change === "deleted") expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+        await settleAll(f, server);
+        await settleAll(f, server);
+        expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+        expect(f.toFirst()).toEqual([]);
+        // w1's hold reaches r1's keeper (the inbox's new session) once, on its own.
+        expect(f.toThird()).toHaveLength(1);
+        expect(f.toThird()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+        expect(f.toThird()[0]).not.toContain("w2");
+        expect(f.toThird()[0]).not.toContain(f.r2Dir);
+        if (change === "reassigned") {
+          expect(f.toSecond()).toHaveLength(1);
+          expect(f.toSecond()[0]).toContain("Server worker w2 is held (crash_loop, never started)");
+        } else {
+          expect(f.toSecond()).toEqual([]);
+        }
+        expect(f.ordinary()).toHaveLength(change === "reassigned" ? 2 : 1);
+      });
 
     test.each(["unsent and superseded", "sent"] as const)("a summary from an earlier startup, %s", async (history) => {
       const { f } = await twoRoomSummary("tt-summary-del-old-", history === "sent");

@@ -331,7 +331,8 @@ function keeperDeliverySendable(d: string): string {
 /**
  * The gate for voiding a summary and releasing its holds: a summary of the
  * current startup that definitely never left (pending, or failed before any
- * write, never acknowledged; never queued, woken, ambiguous or dispatching)
+ * write, never acknowledged; never queued, woken, ambiguous or dispatching,
+ * and never failed by a keeper takeover while it was being sent)
  * and that the send rule now refuses.
  */
 function keeperDigestInvalidatable(d: string): string {
@@ -5651,7 +5652,11 @@ export class TalkingStickService {
         for (const room of rooms) this.assertKeeperIsNotMember(room.room_id, caller);
         const other = this.keeperInboxForSession(caller);
         if (other && other.inbox_id !== inbox.inbox_id) throw new ProtocolError("keeper_registered", "The requesting session already has another inbox.");
-        this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'keeper_changed'
+        // A summary caught mid-send may already have been written by the old
+        // transport. It gets its own error so it is never taken for one that
+        // definitely never left: not retried, and its holds never released.
+        this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed',
+          error = CASE WHEN status = 'dispatching' AND digest_body IS NOT NULL THEN 'keeper_changed_in_flight' ELSE 'keeper_changed' END
           WHERE inbox_id = ? AND status IN ('pending', 'dispatching')`).run(inbox.inbox_id);
         const proofRoot = this.captureKeeperProofRoot(caller);
         this.db.prepare(`UPDATE keeper_inboxes SET agent_id = ?, harness_session_id = ?, host_id = ?, pid = ?,
