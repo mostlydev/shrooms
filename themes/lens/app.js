@@ -60,10 +60,8 @@
     return room && Array.isArray(room.agents) ? room.agents : [];
   }
 
-  function allAgents() {
-    const list = [];
-    for (const room of state.rooms.values()) list.push(...agentsIn(room));
-    return list;
+  function peersFor(need) {
+    return agentsIn(state.rooms.get(need && need.room_id));
   }
 
   function roomName(roomId) {
@@ -167,7 +165,7 @@
         row.appendChild(button);
         continue;
       }
-      const subject = labels.subjectLabel(need.subject_id, allAgents());
+      const subject = labels.subjectLabel(need.subject_id, peersFor(need));
       if (name === "blocker.answer") {
         const body = field("textarea", "composer", "Answer");
         const button = document.createElement("button");
@@ -209,7 +207,7 @@
   function renderNeed(need, spanning) {
     const item = document.createElement("li");
     const known = ["blocker", "held_worker", "reconfirm", "lost_agent"];
-    const agents = spanning ? allAgents() : agentsIn(state.rooms.get(need.room_id));
+    const agents = peersFor(need);
     const line = labels.needLine(need, agents, spanning ? roomName(need.room_id) : null);
     const title = text("div", "need", line);
     if (!known.includes(need.kind)) title.classList.add("unknown");
@@ -442,6 +440,7 @@
       } catch (error) {
         statusEl.textContent = `Reconnecting… (${error.message})`;
       }
+      if (globalThis.lensSingleStream === true) return;
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
   }

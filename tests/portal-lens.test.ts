@@ -113,3 +113,122 @@ test("lens labels members by harness and composes needs without invented names",
   });
   expect(labels.actionArgs("blocker.answer", { room_id: "room-1", blocker_id: "B1", body: "" })).toBeNull();
 });
+
+test("lens renders one label per room and keeps actions disabled until the shared client lists them", async () => {
+  function create(tag: string) {
+    const node: Record<string, unknown> = {
+      tag, children: [] as unknown[], className: "", classes: new Set<string>(), attrs: {},
+      hidden: false, disabled: false, title: "", type: "", value: "", id: "", _text: ""
+    };
+    node.classList = { add(name: string) { (node.classes as Set<string>).add(name); } };
+    node.setAttribute = (key: string, value: string) => { (node.attrs as Record<string, string>)[key] = value; };
+    node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
+    node.addEventListener = (type: string, fn: () => void) => { (node.listeners as Record<string, () => void>)[type] = fn; };
+    node.listeners = {};
+    Object.defineProperty(node, "textContent", {
+      get() {
+        const children = node.children as Array<{ textContent: string }>;
+        return children.length ? children.map(child => child.textContent).join("") : String(node._text);
+      },
+      set(value: string) {
+        node._text = String(value);
+        node.children = [];
+      }
+    });
+    return node;
+  }
+  const ids: Record<string, ReturnType<typeof create>> = {
+    standing: create("p"), status: create("p"), step: create("button"), stand: create("button"), page: create("main")
+  };
+  const buttons = () => {
+    const found: Array<Record<string, unknown>> = [];
+    const walk = (node: Record<string, unknown>) => {
+      if (node.tag === "button") found.push(node);
+      for (const child of node.children as Array<Record<string, unknown>>) walk(child);
+    };
+    walk(ids.page);
+    return found;
+  };
+  const snapshot = {
+    api: 1, launch: "launch-1", rev: 3,
+    needs: [
+      { id: "n1", kind: "blocker", room_id: "r1", subject_id: "B1", summary: "unused", actions: ["blocker.answer", "worker.remove"] },
+      { id: "n2", kind: "lost_agent", room_id: "r2", subject_id: "codex:bbbb2222", summary: "unused", actions: [] }
+    ],
+    rooms: [
+      { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null, agents: [
+        { id: "codex:aaaa1111", harness: "codex", state: "idle" }
+      ] },
+      { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null, agents: [
+        { id: "codex:bbbb2222", harness: "codex", state: "working" }
+      ] }
+    ],
+    keepers: []
+  };
+  let painted!: () => void;
+  const paintedP = new Promise<void>(resolve => { painted = resolve; });
+  let releaseStream!: () => void;
+  const streamP = new Promise<void>(resolve => { releaseStream = resolve; });
+  let updated!: () => void;
+  const updatedP = new Promise<void>(resolve => { updated = resolve; });
+  const context = vm.createContext({
+    URLSearchParams, TextDecoder, console,
+    lensSingleStream: true,
+    sessionStorage: { getItem: () => "token" },
+    document: {
+      getElementById: (id: string) => ids[id] ?? null,
+      createElement: create
+    },
+    fetch: async (url: string) => {
+      if (url.includes("/snapshot")) {
+        return {
+          ok: true,
+          json: async () => {
+            setTimeout(painted, 0);
+            return snapshot;
+          }
+        };
+      }
+      if (url.includes("/events")) {
+        await streamP;
+        const frame = `data: ${JSON.stringify({ api: 1, kind: "needs", rev: 4, payload: snapshot.needs })}\n\n`;
+        const bytes = new TextEncoder().encode(frame);
+        let reads = 0;
+        return {
+          ok: true,
+          body: {
+            getReader: () => ({
+              async read() {
+                reads += 1;
+                if (reads === 1) return { done: false, value: bytes };
+                queueMicrotask(updated);
+                return { done: true };
+              }
+            })
+          }
+        };
+      }
+      throw new Error(url);
+    }
+  });
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  await paintedP;
+  const before = String(ids.page.textContent);
+  expect(before).toContain("codex · idle");
+  expect(before).toContain("Lost · codex · beta");
+  expect(before).not.toMatch(/codex [0-9a-f]/);
+  const answer = () => buttons().find(button => button.textContent === "blocker.answer");
+  const remove = () => buttons().find(button => button.textContent === "worker.remove");
+  expect(answer()?.disabled).toBe(true);
+  expect(remove()?.disabled).toBe(true);
+  context.RoomsPortal = {
+    actions: () => [{ name: "blocker.answer", confirm: false }],
+    act: async () => ({ ok: true })
+  };
+  releaseStream();
+  await updatedP;
+  expect(answer()?.disabled).toBe(false);
+  expect(remove()?.disabled).toBe(true);
+  expect(String(ids.page.textContent)).not.toMatch(/codex [0-9a-f]/);
+});
