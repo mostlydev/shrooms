@@ -7,7 +7,7 @@ import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, Tr
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
-import type { HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
+import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
@@ -192,6 +192,8 @@ export class Server {
   private ticksSinceStartup = 0;
   /** This startup's identity: each keeper gets at most one summary per value. */
   private bootId = "";
+  /** Earlier startups' unsent summaries are still to be retired. */
+  private retirePending = false;
 
   constructor(options: ServerOptions) {
     this.store = options.store;
@@ -274,6 +276,9 @@ export class Server {
     this.ticksSinceStartup = 0;
     // Its own random id, so the ids that inputs and approvals draw from newId are unchanged.
     this.bootId = randomUUID();
+    // Retired before anything of this startup can re-arm or flush; retried by the next notice pass if the room database is busy.
+    this.retirePending = this.bootDigestPending && Boolean(this.bridge?.retireHoldDigests);
+    this.retireDigests();
     this.bootDigestDeadline = this.now().getTime() + this.bootDigestMaxWaitMs;
   }
 
@@ -311,15 +316,15 @@ export class Server {
     if (!this.bridge?.noticeHold) return 0;
     let announced = 0;
     let failure: unknown;
+    this.retireDigests();
+    if (this.retirePending) throw new ServerError("Earlier startups' unsent summaries could not be retired yet.");
     if (this.bootDigestPending) {
       // Until boot settles, every hold waits for the digest, so a keeper is
       // not sent one notice per worker for what one restart left behind.
       if (!this.bootSettled()) return 0;
       if (this.bridge.noticeHoldDigest) {
         try {
-          announced += this.bridge.noticeHoldDigest(this.heldNotices().map(({ notice, worker }) => ({ ...notice,
-            folder_missing: this.folderMissing(worker), hold_boot_count: worker.hold_boot_count,
-            desired: worker.desired })), this.bootId);
+          announced += this.bridge.noticeHoldDigest(this.digestEntries(), this.bootId);
         } catch (error) {
           // The digests commit together or not at all; the next pass tries again.
           failure ??= error;
@@ -329,6 +334,13 @@ export class Server {
       else {
         try { await this.bridge.flushHoldNotices?.(); } catch { /* the first failure is reported */ }
         throw failure;
+      }
+    }
+    if (this.bridge.reissueHoldDigests) {
+      try {
+        announced += this.bridge.reissueHoldDigests(this.digestEntries(), this.bootId);
+      } catch (error) {
+        failure ??= error;
       }
     }
     for (const { notice } of this.heldNotices()) {
@@ -352,6 +364,20 @@ export class Server {
     }
     if (failure !== undefined) throw failure;
     return announced;
+  }
+
+  private retireDigests(): void {
+    if (!this.retirePending) return;
+    try {
+      this.bridge?.retireHoldDigests?.(this.bootId);
+      this.retirePending = false;
+    } catch { /* a busy room database: the next notice pass retries */ }
+  }
+
+  /** The summary entry for each held worker, with what its room line and the summary say about it. */
+  private digestEntries(): HeldWorkerDigestEntry[] {
+    return this.heldNotices().map(({ notice, worker }) => ({ ...notice, folder_missing: this.folderMissing(worker),
+      hold_boot_count: worker.hold_boot_count, desired: worker.desired }));
   }
 
   /** Every held worker that needs someone, as the notice the room gets for it. */

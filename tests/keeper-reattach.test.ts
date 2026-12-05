@@ -847,6 +847,205 @@ describe("Keeper in-place reattach on restart", () => {
     expect(deliveries).toHaveLength(1);
   });
 
+  /**
+   * A reattachable Claude keeper ("first") for rooms r1 and r2 and a Codex
+   * keeper ("second"), over one service; servers are started and stopped by
+   * hand, so each start is a new server startup.
+   */
+  function summaryFixture(prefix: string) {
+    const dir = makeTempDir(prefix);
+    const dataDir = path.join(dir, "data");
+    const claudeDir = path.join(dir, "claude-config");
+    const r1Dir = path.join(dir, "r1");
+    const r2Dir = path.join(dir, "r2");
+    fs.mkdirSync(r1Dir, { recursive: true });
+    fs.mkdirSync(r2Dir, { recursive: true });
+    const [pid1, pid2, codexPid] = [3201, 3202, 3203];
+    const [start1, start2] = ["2026-12-05T09:00:00.000Z", "2026-12-05T09:05:00.000Z"];
+    const [sock1, sock2] = [path.join(dir, "3201.sock"), path.join(dir, "3202.sock")];
+    const sessionId = "keeper-summary-1";
+    const agentId = "claude:keeper04";
+    const livePids = new Map<number, ProcessInspection>([
+      [pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" }],
+      [codexPid, { pid: codexPid, ppid: 1, startTime: start1, command: "codex" }]
+    ]);
+    const deliveries: NativeWakeRequest[] = [];
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        const live = pid ? livePids.get(pid) : undefined;
+        return live && live.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      nativeWakeTransport: { deliver: (request) => {
+        if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
+        if (request.on_queue && !request.on_queue()) return { outcome: "failed", error: "not_admitted" };
+        deliveries.push(request);
+        return { outcome: "queued" };
+      } }
+    });
+    cleanup.push(() => service.close());
+    const r1 = service.joinPath({ agent_id: MEMBER, context_path: r1Dir }).room_id;
+    const r2 = service.joinPath({ agent_id: MEMBER, context_path: r2Dir }).room_id;
+    const claudeEndpoint = (address: string, secret: string, pid: number, started: string) => ({ transport: "claude_inbox" as const,
+      address, secret, harness_session_id: `harness:${sessionId}`, host_id: HOST, pid, process_started_at: started });
+    service.registerKeeper({ alias: "first", agent_id: agentId, endpoint: claudeEndpoint(sock1, "tok-1", pid1, start1) });
+    service.registerKeeper({ alias: "second", agent_id: "codex:second", endpoint: { transport: "codex_queue", address: "second",
+      secret: null, harness_session_id: "harness:second", host_id: HOST, pid: codexPid, process_started_at: start1 } });
+    for (const room of [r1, r2]) service.setRoomKeeper({ room_id: room, agent_id: OPERATOR, alias: "first" });
+    const store = new ServerStore(serverDatabasePath(dataDir));
+    cleanup.push(() => store.close());
+    const held = (id: string, cwd: string, reason: "auth_required" | "crash_loop") => {
+      store.addWorker({ worker_id: id, harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, start1);
+      store.hold(id, reason, start1);
+    };
+    let workerPid = 9400;
+    let running: { server: Server; store: ServerStore; stop: () => Promise<void> } | null = null;
+    const boot = async (bootDigest = true) => {
+      await running?.stop();
+      running = startSimulatedServer(dataDir, service, new ScriptedAdapter("claude", () => ++workerPid), { bootDigest });
+      await running.server.tick();
+      return running.server;
+    };
+    const keeperDown = () => livePids.delete(pid1);
+    const reattach = async () => {
+      livePids.set(pid2, { pid: pid2, ppid: 1, startTime: start2, command: "claude" });
+      writeClaudeSessionFile(claudeDir, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) + 500 });
+      expect(service.registerKeeper({ alias: "first", agent_id: agentId, endpoint: claudeEndpoint(sock2, "tok-2", pid2, start2) }).reattached)
+        .toBe(true);
+      await new TalkingStickCommands(service).flushWakes(undefined, agentId);
+    };
+    const to = (address: string) => deliveries.filter((request) => request.address === address).map((request) => request.text);
+    const toFirst = () => [...to(sock1), ...to(sock2)];
+    return { service, store, r1, r2, r1Dir, r2Dir, held, boot, keeperDown, reattach, deliveries, toFirst,
+      toSecond: () => to("second"), current: () => running! };
+  }
+
+  test("a newer startup retires an earlier summary that never left: only the current one is delivered, once", async () => {
+    const f = summaryFixture("tt-summary-retire-");
+    // Startup 0: two holds, keeper reachable; its summary is delivered and acknowledged.
+    f.held("w0a", f.r1Dir, "crash_loop");
+    f.held("w0b", f.r2Dir, "crash_loop");
+    let server = await f.boot(false);
+    await f.boot();
+    server = f.current().server;
+    expect(await server.noticeHolds()).toBe(2);
+    expect(f.toFirst()).toHaveLength(1);
+    f.service.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = 'acked' WHERE digest_body IS NOT NULL").run();
+    const sent = f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE acknowledged_at IS NOT NULL").all();
+    const rows = () => f.service.db.prepare<[], { event_seq: number; token: string; digest_boot: string; status: string; error: string | null }>(
+      "SELECT event_seq, token, digest_boot, status, error FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq").all();
+
+    // Startup A: keeper unreachable, two fresh holds; A's summary is recorded unsent.
+    f.keeperDown();
+    f.held("wa1", f.r1Dir, "auth_required");
+    f.held("wa2", f.r2Dir, "auth_required");
+    server = await f.boot();
+    expect(await server.noticeHolds()).toBe(4);
+    const summaryA = rows()[0];
+    expect(summaryA).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+
+    // Startup B, still unreachable: A's summary is retired before anything else runs.
+    server = await f.boot();
+    expect(rows().find((row) => row.event_seq === summaryA.event_seq)).toMatchObject({ status: "failed", error: "superseded" });
+    expect(await server.noticeHolds()).toBe(4);
+    // A retired summary no longer speaks for any room.
+    expect(f.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms WHERE event_seq = ?").get(summaryA.event_seq))
+      .toEqual({ n: 0 });
+    const summaryB = rows()[0];
+    expect(summaryB.digest_boot).not.toBe(summaryA.digest_boot);
+    // Neither timed retry path can bring A back, however long ago it was tried.
+    f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z' WHERE acknowledged_at IS NULL").run();
+    expect(f.service.rearmHoldDigests(summaryA.digest_boot)).toBe(0);
+    expect(f.service.rearmWorkerHoldDelivery({ worker_id: "wa1", generation: 0, hold_reason: "auth_required" })).toBe(false);
+
+    await f.reattach();
+    for (let index = 0; index < 3; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    const delivered = f.toFirst().slice(1);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toContain(`ack: tt ack ${summaryB.token}`);
+    expect(delivered[0]).not.toContain(summaryA.token);
+    expect(rows().find((row) => row.event_seq === summaryA.event_seq)).toMatchObject({ status: "failed", error: "superseded" });
+    expect(f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE acknowledged_at IS NOT NULL").all()).toEqual(sent);
+  });
+
+  test("both retry paths in one startup send a summary once", async () => {
+    const f = summaryFixture("tt-summary-once-");
+    f.held("w1", f.r1Dir, "crash_loop");
+    f.held("w2", f.r2Dir, "crash_loop");
+    f.keeperDown();
+    const server = await f.boot();
+    expect(await server.noticeHolds()).toBe(2);
+    f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z'").run();
+    await f.reattach();
+    // The timed retry and a second re-arm after the reattach both run; nothing is sent twice.
+    await server.noticeHolds();
+    f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z'").run();
+    await server.noticeHolds();
+    expect(f.toFirst()).toHaveLength(1);
+  });
+
+  test.each([
+    ["reassigned", "both holds fresh"],
+    ["cleared", "both holds fresh"],
+    ["reassigned", "r2 announced before the restart"],
+    ["reassigned", "both announced before the restart"]
+  ] as const)("a summary whose second room is %s before delivery never names it to the first keeper (%s)", async (change, history) => {
+    const f = summaryFixture("tt-summary-scope-");
+    if (history !== "both holds fresh") {
+      // The first server announces these one by one while the keeper is reachable.
+      f.held("w2", f.r2Dir, "crash_loop");
+      if (history === "both announced before the restart") f.held("w1", f.r1Dir, "crash_loop");
+      const first = await f.boot(false);
+      expect(await first.noticeHolds()).toBe(history === "both announced before the restart" ? 2 : 1);
+      f.deliveries.length = 0;
+    }
+    if (history !== "both announced before the restart") f.held("w1", f.r1Dir, "crash_loop");
+    if (history === "both holds fresh") f.held("w2", f.r2Dir, "crash_loop");
+    f.keeperDown();
+    const server = await f.boot();
+    expect(await server.noticeHolds()).toBe(2);
+    const covered = f.service.db.prepare<[], { room_id: string }>("SELECT room_id FROM keeper_digest_rooms ORDER BY room_id").all()
+      .map((row) => row.room_id);
+    expect(covered.sort()).toEqual([f.r1, f.r2].sort());
+
+    f.service.setRoomKeeper({ room_id: f.r2, agent_id: OPERATOR, alias: change === "reassigned" ? "second" : null });
+    for (let index = 0; index < 2; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    await f.reattach();
+    for (let index = 0; index < 3; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    const first = f.toFirst();
+    expect(first).toHaveLength(1);
+    expect(first[0]).toContain("w1");
+    expect(first[0]).not.toContain("w2");
+    expect(first[0]).not.toContain(f.r2Dir);
+    const second = f.toSecond();
+    if (change === "reassigned") {
+      expect(second).toHaveLength(1);
+      expect(second[0]).toContain("w2");
+      expect(second[0]).not.toContain("w1");
+      expect(second[0]).not.toContain(f.r1Dir);
+    } else {
+      expect(second).toEqual([]);
+    }
+    // Nothing was announced again in either room: each has its one line per worker.
+    const lines = (room: string) => f.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM room_events WHERE room_id = ? AND event_type = 'worker_held'").get(room)!.n;
+    expect([lines(f.r1), lines(f.r2)]).toEqual([1, 1]);
+  });
+
   test("fails closed when prior PID is alive or unknown, when allow_reattach is false, for different sessions, and for codex_queue", () => {
     const dir = makeTempDir("tt-reattach-fail-closed-");
     const claudeDir = path.join(dir, "claude-config");

@@ -976,15 +976,27 @@ const migrations: Migration[] = [
     // the summary is one keeper delivery whose text lives on the row
     // (digest_body), never in a room's history. Its event_seq is negative, so
     // it never clashes with a room event's per-worker delivery, and
-    // digest_boot makes it one per keeper inbox per server startup. A hold first
-    // announced by a summary points at it through digest_seq. If a summary that
-    // never left is deleted (its anchor room deleted, its keeper unregistered),
-    // those reservations go too, so the holds are announced one by one instead.
+    // digest_boot makes it one per keeper inbox per server startup (a summary
+    // reissued after a keeper change carries "<startup>:<cancelled key>").
+    // keeper_digest_rooms is the exact set of rooms a summary covers, written
+    // with it; it is checked before sending and goes with the summary or room.
+    // A hold first announced by a summary points at it through digest_seq. If a
+    // summary that never left is deleted (its anchor room deleted, its keeper
+    // unregistered), those reservations go too, so the holds are announced one
+    // by one instead. A summary retired by a newer startup is kept, refused.
     up: `ALTER TABLE keeper_worker_notices ADD COLUMN digest_seq INTEGER;
     ALTER TABLE keeper_deliveries ADD COLUMN digest_body TEXT;
     ALTER TABLE keeper_deliveries ADD COLUMN digest_boot TEXT;
     CREATE UNIQUE INDEX keeper_deliveries_digest_boot ON keeper_deliveries (inbox_id, digest_boot)
       WHERE digest_boot IS NOT NULL;
+    CREATE TABLE keeper_digest_rooms (
+      event_seq INTEGER NOT NULL,
+      room_id TEXT NOT NULL REFERENCES path_rooms (room_id) ON DELETE CASCADE,
+      PRIMARY KEY (event_seq, room_id)
+    );
+    CREATE TRIGGER keeper_digest_deleted AFTER DELETE ON keeper_deliveries
+      WHEN OLD.digest_body IS NOT NULL
+      BEGIN DELETE FROM keeper_digest_rooms WHERE event_seq = OLD.event_seq; END;
     CREATE TRIGGER keeper_digest_unsent_dropped AFTER DELETE ON keeper_deliveries
       WHEN OLD.digest_body IS NOT NULL AND OLD.acknowledged_at IS NULL AND (OLD.status = 'pending' OR
         (OLD.status = 'failed' AND (OLD.error IN ('keeper_process_unverified', 'native_wake_unavailable')

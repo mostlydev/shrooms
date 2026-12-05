@@ -694,6 +694,16 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   - It is a keeper delivery like any other: when the keeper is unreachable it is recorded as
     definitely unsent, tried again after five minutes during the same startup, delivered once
     when the keeper reattaches in place, and acknowledged with `tt ack` once.
+  - A new startup first retires every earlier summary that never left: it stays in
+    `keeper_deliveries` as `failed` with error `superseded`, so neither the timed retry nor a
+    reattach can send it, and its holds stay reserved because the new summary covers them.
+    Summaries that were sent, and their acknowledgement tokens, are left alone.
+  - `keeper_digest_rooms` records exactly which rooms each summary covers, written with it and
+    removed with it (and when a covered room is deleted). A summary is sent only while its
+    keeper still keeps every one of those rooms. If any of them is reassigned or loses its
+    keeper first, the summary is never sent (`digest_reissued`), and the server writes a new
+    summary for each affected room's current keeper from the holds still there, once, without
+    announcing anything in a room again. A keeper never hears about a room it no longer keeps.
   - If a summary that never left is deleted, because the room it is kept against was deleted or
     its keeper was unregistered, the holds it first announced lose their reservation and are
     announced one by one on the next pass.
