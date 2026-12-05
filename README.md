@@ -89,6 +89,13 @@ In chat, use `/rooms` to switch rooms, `/who` for members and worker status, `/h
 for the logbook, and `/blockers` for decisions the room needs from you.
 Address an agent with `@name`. Use `/help` for all chat commands.
 
+## Watch rooms in the portal
+
+From your own shell, run `rooms portal` to open a local browser view of your rooms.
+See waiting input and workers that need attention, and send messages to a room,
+a member, or a keeper. Choose `rooms portal --theme lens` for a text-only view.
+[Portal guide](docs/portal.md)
+
 ## Tend rooms with a keeper
 
 Start the keeper skill in a separate agent session using `/rooms-keeper` in Claude Code
@@ -113,7 +120,7 @@ the same time. Roles assign responsibilities such as implementer or reviewer. Us
 - [Install, update, or uninstall](docs/install.md)
 - [Room commands, operator chat, and troubleshooting](docs/reference.md)
 - [Headless rooms and the server](docs/server.md)
-- [Host snapshots, cross-room events, and the portal design](docs/portal.md)
+- [Host snapshots, cross-room events, and the local portal](docs/portal.md)
 - [Configure pane permission and folder-trust prompts](docs/skip-permission-prompts.md)
 - [Changes and release notes](CHANGELOG.md)
 

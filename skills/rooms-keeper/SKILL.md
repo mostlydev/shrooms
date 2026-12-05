@@ -129,7 +129,13 @@ rooms server restart <worker> [--fresh]          # restart a worker (--fresh sta
 rooms server stop <worker>                       # stop a running worker
 rooms server remove <worker>                     # remove a worker from the server roster
 rooms server logs [--lines N]                    # read recent server logs
+rooms server turn <worker>                       # inspect turn phase and activity
+rooms server watch <worker>                      # follow the private turn log
 ```
+
+With the operator's instruction, use `rooms server interrupt <worker> [--reason TEXT]`
+to cancel an active headless turn without restarting its process or losing its session.
+Do not pass `--or-restart` unless the operator also approved a restart.
 
 When a headless worker enters a held state (`bootstrap_failed`, `wrong_auth_mode`, `resume_failed`, `crash_loop`, `folder_missing`), the room records a `worker_held` event and notifies the designated keeper once with the worker name, reason, and clearing command.
 
