@@ -54,6 +54,7 @@
   var RETRY_EXPIRED_TEXT = "Not sent again. Check the conversation before sending it once more.";
   // What an accepted message did. A room message is posted to the room whatever its delivery says.
   var POSTED_TEXT = { queued: "Posted · waiting for delivery", held: "Posted · delivery held" };
+  var COMPOSE_MOVED_TEXT = "The recipient changed while you were typing. Check \"To\" before you go on.";
   var POSTED_UNWOKEN_TEXT = "Posted · recipient not woken";
   var POSTED_UNKNOWN_TEXT = "Not confirmed: check the room before sending again";
   var POSTED_NOBODY_WOKEN_TEXT = "Posted · no recipient was woken";
@@ -1838,11 +1839,18 @@
     composeTarget.value = target;
     // Each view and target keeps its own words; switching shows that target's draft.
     var draftKey = composeDraftKey(view, target);
+    var moved = false;
     if (ui.composeShown !== draftKey) {
+      // The box now belongs to another recipient. If the operator was typing in it, that was
+      // not their doing (they would be on the "To" list or elsewhere): a recipient went away
+      // or its inbox was replaced. The next keystroke must not land in the new draft unasked.
+      moved = ui.composeShown !== null && doc.activeElement === composeBody;
+      if (moved && typeof composeBody.blur === "function") composeBody.blur();
       composeBody.value = ui.drafts.get(draftKey) || "";
       ui.composeShown = draftKey;
     }
     showComposeSend();
+    if (moved) composeReason.textContent = COMPOSE_MOVED_TEXT;
   }
 
   function renderSheet() {
@@ -1908,6 +1916,8 @@
     var value = str(composeTarget.value);
     ui.targets.set(view, value);
     if (ui.roomId) ui.memberId = value.indexOf("member:") === 0 ? value.slice(7) : null;
+    // The operator chose this recipient: the box follows without giving up the focus.
+    ui.composeShown = null;
     render();
   });
   composeForm.addEventListener("submit", function (event) {

@@ -217,6 +217,8 @@ interface MockNode {
   selectionStart?: number;
   selectionEnd?: number;
   setSelectionRange?: (start: number, end: number) => void;
+  focus(): void;
+  blur(): void;
   hidden: boolean;
   disabled: boolean;
   inert: boolean;
@@ -263,6 +265,7 @@ function makeDom() {
       removeAttribute: k => { node.attributes.delete(k); },
       addEventListener: (name, fn) => { (node.listeners[name] ??= []).push(fn); },
       focus: () => { active = node; },
+      blur: () => { if (active === node) active = null; },
       // Only text fields have a caret.
       ...(tag === "textarea" ? { setSelectionRange: (start: number, end: number) => { node.selectionStart = start; node.selectionEnd = end; } } : {})
     };
@@ -911,6 +914,43 @@ test("a redraw while the operator types in an inline field keeps the focus and t
   expect(t.dom.document.activeElement).toBe(rebuilt);
   expect(rebuilt.value).toBe("Run the first sample");
   expect([rebuilt.selectionStart, rebuilt.selectionEnd]).toEqual([4, 9]);
+});
+
+test("the compose box gives up the focus when its recipient changes under the operator's hands", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  await t.chooseTarget("keeper:keeper-one");
+  t.type("private words for the keeper");
+  t.body.focus();
+
+  // An update that leaves the recipient alone leaves the typing alone.
+  await t.pushFrame("room", t.roomFrame());
+  expect(t.dom.document.activeElement).toBe(t.body);
+  expect(t.body.value).toBe("private words for the keeper");
+
+  // The room loses its keeper: the box falls back to the room, and must not take the next keystroke.
+  await t.pushFrame("room", { ...(t.roomFrame() as Record<string, unknown>), keeper: null });
+  expect(t.target.value).toBe("room");
+  expect(t.dom.document.activeElement).not.toBe(t.body);
+  expect(t.body.value).toBe("");
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("The recipient changed while you were typing");
+  await t.submit();
+  expect(t.calls).toHaveLength(0);
+
+  // In a keeper view, another inbox taking the alias is another recipient too.
+  await t.click(t.byKey("orbit:keeper-two")!);
+  t.type("for the second keeper");
+  t.body.focus();
+  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
+  await t.pushFrame("keeper", { ...keepers[1], inbox: "inbox-replaced" });
+  expect(t.dom.document.activeElement).not.toBe(t.body);
+  expect(t.body.value).toBe("");
+
+  // Choosing a recipient oneself is not such a change.
+  await t.click(t.byKey("room:room-a")!);
+  t.body.focus();
+  await t.chooseTarget("member:claude:1a2b9f00");
+  expect(t.dom.byId.get("compose-reason")!._text).not.toContain("The recipient changed");
 });
 
 test("an assignment is offered again only for the keeper that was asked for", async () => {
