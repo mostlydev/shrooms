@@ -49,6 +49,9 @@
   var STALE_TEXT = { folder_missing: "folder missing", room_missing: "no open room" };
   var ACTIONS_LATER = "Actions arrive with the next portal update";
   var SEND_LATER = "Sending arrives with the next portal update";
+  var HELD_TEXT = "Held: the recipient cannot take it right now";
+  var REFUSED_TEXT = "Refused: the recipient could not be reached";
+  var RETRY_EXPIRED_TEXT = "Not sent again. Check the conversation before sending it once more.";
   var KEEPER_TALK_LATER = "The conversation with this keeper appears here once the portal supports it.";
   var UNASSIGNED = "unassigned";
 
@@ -273,7 +276,13 @@
     roomId: null,
     keeperAlias: null,
     memberId: null,
-    composeTarget: null,
+    // The "To" choice of each view ("room:<id>" or "keeper:<alias>"), and the draft key shown in the compose box.
+    targets: new Map(),
+    composeShown: null,
+    // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
+    intents: new Map(),
+    notes: new Map(),
+    renderDeferred: false,
     keeperChoice: null,
     actionError: "",
     // The open inline field ("blocker:<id>" or "goal:<id>") and what has been typed into each.
@@ -486,33 +495,115 @@
     return null;
   }
 
-  /** Runs an action. Messages are never echoed here: they arrive on the stream. */
-  function requestAction(name, args, button, onDone) {
+  // What identifies an intent: the action and the thing it acts on, never the words sent.
+  var INTENT_FIELDS = {
+    "blocker.answer": ["room_id", "blocker_id"],
+    "blocker.confirm": ["room_id", "blocker_id"],
+    "room.message": ["room_id", "to_agent_id"],
+    "keeper.message": ["alias"],
+    "keeper.assign": ["room_id"],
+    "goal.confirm": ["room_id", "goal_id"],
+    "goal.close": ["room_id", "goal_id"]
+  };
+
+  function intentKey(name, args) {
+    var fields = INTENT_FIELDS[name] || (name.indexOf("worker.") === 0 ? ["worker_id"] : Object.keys(args || {}).sort());
+    return name + "|" + fields.map(function (field) {
+      var value = args ? args[field] : null;
+      return value === null || value === undefined ? "" : String(value);
+    }).join("|");
+  }
+
+  /** The intent in flight, or waiting to be tried again, for this action and subject. */
+  function intentOf(name, args) { return args ? ui.intents.get(intentKey(name, args)) || null : null; }
+
+  function noteFor(name, args) { return args ? ui.notes.get(intentKey(name, args)) || "" : ""; }
+
+  function setNote(key, text) {
+    if (text) ui.notes.set(key, text); else ui.notes.delete(key);
+    ui.actionError = text || "";
+  }
+
+  function shortLabel(name) { return actionLabel(name).replace(/…$/, ""); }
+
+  /**
+   * Runs an action once per intent. While it is in flight every control for
+   * the same intent renders disabled. An answer that may be retried keeps its
+   * request id, and "Try again" sends the same name, arguments and id. A sent
+   * message is never echoed here: it arrives on the stream. onSent runs only
+   * when the action took effect, with the arguments that were sent.
+   */
+  function requestAction(name, args, onSent) {
     if (!actionAvailable(name) || !args) return;
-    var confirmed = false;
-    if (actionNeedsConfirm(name)) {
-      if (typeof root.confirm !== "function" || !root.confirm(actionLabel(name).replace(/…$/, "") + "?")) return;
+    var key = intentKey(name, args);
+    var stored = ui.intents.get(key) || null;
+    if (stored && stored.pending) return;
+    var retrying = Boolean(stored && stored.requestId);
+    var sendArgs = retrying ? stored.args : args;
+    var confirmed = retrying ? stored.confirmed : false;
+    if (!retrying && actionNeedsConfirm(name)) {
+      if (typeof root.confirm !== "function" || !root.confirm(shortLabel(name) + "?")) return;
       confirmed = true;
     }
-    if (button) button.disabled = true;
-    ui.actionError = "";
+    var intent = { pending: true, args: sendArgs, confirmed: confirmed, requestId: retrying ? stored.requestId : null };
+    ui.intents.set(key, intent);
+    setNote(key, "");
+    render();
+    var options = { confirmed: confirmed };
+    if (intent.requestId) options.requestId = intent.requestId;
+    var keepForRetry = function (requestId, text) {
+      ui.intents.set(key, { pending: false, args: sendArgs, confirmed: confirmed, requestId: requestId });
+      setNote(key, text);
+    };
     Promise.resolve()
-      .then(function () { return Portal.act(name, args, { confirmed: confirmed }); })
+      .then(function () { return Portal.act(name, sendArgs, options); })
       .then(function (answer) {
-        if (answer && answer.ok === true) {
-          if (onDone) onDone();
+        answer = answer || {};
+        var why = str(answer.message) || str(answer.code) || "no answer";
+        if (answer.ok === true) {
+          ui.intents.delete(key);
+          var delivery = answer.result && answer.result.delivery_status;
+          if (delivery === "held") setNote(key, HELD_TEXT);
+          else if (delivery === "refused") setNote(key, REFUSED_TEXT);
+          else if (onSent) onSent(sendArgs);
           return;
         }
-        ui.actionError = actionLabel(name).replace(/…$/, "") + " failed: " +
-          (str(answer && answer.message) || str(answer && answer.code) || "no answer");
+        var requestId = str(answer.request_id) || intent.requestId;
+        if (answer.retry === true && requestId) {
+          keepForRetry(requestId, shortLabel(name) + " did not go through (" + why + "). Try again sends the same request.");
+          return;
+        }
+        ui.intents.delete(key);
+        setNote(key, answer.code === "retry_expired" ? RETRY_EXPIRED_TEXT : shortLabel(name) + " failed: " + why);
       })
       .catch(function (error) {
-        ui.actionError = actionLabel(name).replace(/…$/, "") + " failed: " + (str(error && error.message) || "unknown error");
+        var why = str(error && error.message) || "unknown error";
+        // Whether it was sent is unknown; a known request id may still be tried again.
+        if (intent.requestId) keepForRetry(intent.requestId, shortLabel(name) + " did not go through (" + why + "). Try again sends the same request.");
+        else {
+          ui.intents.delete(key);
+          setNote(key, shortLabel(name) + " failed: " + why);
+        }
       })
-      .then(function () {
-        if (button) button.disabled = false;
-        scheduleRender();
-      });
+      .then(function () { render(); });
+  }
+
+  /** Shows an intent's state on its control: disabled while in flight, "Try again" when it may be retried. */
+  function showIntent(button, name, args, idleLabel) {
+    var intent = intentOf(name, args);
+    button.textContent = idleLabel;
+    button.removeAttribute("aria-busy");
+    if (intent && intent.pending) {
+      button.disabled = true;
+      button.textContent = "Sending…";
+      button.setAttribute("aria-busy", "true");
+    } else if (intent && intent.requestId) {
+      button.disabled = false;
+      button.textContent = "Try again";
+    }
+    var note = noteFor(name, args);
+    if (note) button.title = note;
+    return button;
   }
 
   function disable(button, reason) {
@@ -533,7 +624,8 @@
       return button;
     }
     if (!args) return disable(button, "This entry does not say which item to act on");
-    button.addEventListener("click", function () { requestAction(name, args, button); });
+    showIntent(button, name, args, actionLabel(name));
+    button.addEventListener("click", function () { requestAction(name, args); });
     return button;
   }
 
@@ -550,8 +642,8 @@
   function openRoom(roomId) {
     ui.roomId = roomId;
     ui.keeperAlias = null;
-    ui.memberId = null;
-    ui.composeTarget = null;
+    var target = str(ui.targets.get("room:" + roomId));
+    ui.memberId = target.indexOf("member:") === 0 ? target.slice(7) : null;
     ui.keeperChoice = null;
     ui.field = null;
     render();
@@ -573,7 +665,7 @@
     ui.roomId = null;
     ui.keeperAlias = alias;
     ui.memberId = null;
-    ui.composeTarget = null;
+    ui.field = null;
     render();
     focusKey(from ? "back" : "sheet-close");
   }
@@ -583,7 +675,6 @@
     ui.roomId = null;
     ui.keeperAlias = null;
     ui.memberId = null;
-    ui.composeTarget = null;
     ui.field = null;
     render();
     if (returnKey) focusKey(returnKey);
@@ -591,7 +682,7 @@
 
   function selectMember(memberId) {
     ui.memberId = ui.memberId === memberId ? null : memberId;
-    ui.composeTarget = ui.memberId ? "member:" + ui.memberId : "room";
+    if (ui.roomId) ui.targets.set("room:" + ui.roomId, ui.memberId ? "member:" + ui.memberId : "room");
     render();
   }
 
@@ -642,6 +733,11 @@
   }
 
   function render() {
+    // A drag holds pointer capture on its orb: rebuilding the stage now would orphan it.
+    if (ui.dragging) {
+      ui.renderDeferred = true;
+      return;
+    }
     var previous = activeKey();
     keyed = new Map();
     if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; }
@@ -941,24 +1037,34 @@
       orb.style.setProperty("translate", px(dx) + " " + px(dy));
       markDropTarget(hitOrbit(event.clientX, event.clientY));
     });
+    // Ends a drag. Renders that arrived during the drag were held back; one runs now.
     var finish = function (event, cancelled) {
       if (!drag || event.pointerId !== drag.id) return;
       var moved = drag.moved;
       drag = null;
       ui.dragging = false;
-      if (!moved) return;
-      swallowClick = true;
-      orb.classList.remove("is-dragging");
-      orb.style.removeProperty("translate");
-      var target = cancelled ? null : hitOrbit(event.clientX, event.clientY);
-      markDropTarget(null);
-      var current = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
-      if (target && target.alias !== current) {
-        requestAction("keeper.assign", keeperAssignArgs(room.id, target.alias), null);
+      if (moved) {
+        // A drop is followed by a click on the same orb, which must not open the room.
+        swallowClick = !cancelled;
+        orb.classList.remove("is-dragging");
+        orb.style.removeProperty("translate");
+        markDropTarget(null);
+        var target = cancelled ? null : hitOrbit(event.clientX, event.clientY);
+        var current = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
+        if (target && target.alias !== current) {
+          ui.renderDeferred = false;
+          requestAction("keeper.assign", keeperAssignArgs(room.id, target.alias));
+          return;
+        }
+      }
+      if (ui.renderDeferred) {
+        ui.renderDeferred = false;
+        render();
       }
     };
     orb.addEventListener("pointerup", function (event) { finish(event, false); });
     orb.addEventListener("pointercancel", function (event) { finish(event, true); });
+    orb.addEventListener("lostpointercapture", function (event) { finish(event, true); });
   }
 
   // Focus layer
@@ -1144,11 +1250,15 @@
     assign.type = "button";
     keep(assign, "keeper-assign");
     if (allowed) {
+      showIntent(assign, "keeper.assign", keeperAssignArgs(room.id, null), "Assign");
       assign.addEventListener("click", function () {
         var choice = select.value || null;
-        if (choice === (room.keeper || null)) return;
-        requestAction("keeper.assign", keeperAssignArgs(room.id, choice), assign);
+        var waiting = intentOf("keeper.assign", keeperAssignArgs(room.id, null));
+        if (choice === (room.keeper || null) && !(waiting && waiting.requestId)) return;
+        requestAction("keeper.assign", keeperAssignArgs(room.id, choice), function () { ui.keeperChoice = null; });
       });
+      var assignNote = noteFor("keeper.assign", keeperAssignArgs(room.id, null));
+      if (assignNote) section.appendChild(el("p", "reason", assignNote));
     } else {
       select.disabled = true;
       assign.disabled = true;
@@ -1166,27 +1276,52 @@
    * A field with its own Send, for an action that needs words. What is typed
    * survives re-renders; it is cleared only when the action succeeds.
    */
-  function inlineField(key, label, placeholder, extra, onSend) {
+  function fieldDraftKey(roomId, fieldKey) { return "field|" + roomId + "|" + fieldKey; }
+
+  /**
+   * Clears a draft after its action took effect, but only if it still holds
+   * exactly the words that were sent: the operator may have typed more since.
+   */
+  function clearDraftIfSent(draftKey, sentText) {
+    if (str(ui.drafts.get(draftKey)).trim() !== sentText) return false;
+    ui.drafts.delete(draftKey);
+    return true;
+  }
+
+  /**
+   * A field with its own Send, for an action that needs words (plan.name,
+   * plan.args(text)). What is typed survives re-renders and navigation; it is
+   * cleared only when the action took effect with exactly that text.
+   */
+  function inlineField(fieldKey, roomId, label, placeholder, extra, plan, onSent) {
+    var draftKey = fieldDraftKey(roomId, fieldKey);
     var form = el("div", "inline-field");
     if (extra) form.appendChild(extra);
     var area = el("textarea", "inline-text");
     area.rows = 3;
     area.placeholder = placeholder;
     area.setAttribute("aria-label", label);
-    area.value = ui.drafts.get(key) || "";
-    area.addEventListener("input", function () { ui.drafts.set(key, area.value); });
-    keep(area, "field:" + key);
+    area.value = ui.drafts.get(draftKey) || "";
+    area.addEventListener("input", function () { ui.drafts.set(draftKey, area.value); });
+    keep(area, "field:" + fieldKey);
     form.appendChild(area);
     var row = el("div", "alert-actions");
     var send = el("button", "pill-btn is-primary", "Send");
     send.type = "button";
-    keep(send, "field-send:" + key);
+    keep(send, "field-send:" + fieldKey);
+    var probe = plan.args("");
+    showIntent(send, plan.name, probe, "Send");
     send.addEventListener("click", function () {
+      ui.drafts.set(draftKey, area.value);
       var text = str(area.value).trim();
-      if (!text) { if (typeof area.focus === "function") area.focus(); return; }
-      onSend(text, send, function () {
-        ui.drafts.delete(key);
-        ui.field = null;
+      var waiting = intentOf(plan.name, probe);
+      if (!text && !(waiting && waiting.requestId)) { if (typeof area.focus === "function") area.focus(); return; }
+      requestAction(plan.name, plan.args(text), function (sent) {
+        var sentText = str(sent.body || sent.evidence);
+        if (clearDraftIfSent(draftKey, sentText)) {
+          if (ui.roomId === roomId && ui.field === fieldKey) ui.field = null;
+          if (onSent) onSent();
+        }
       });
     });
     var cancel = el("button", "pill-btn", "Cancel");
@@ -1194,11 +1329,13 @@
     cancel.addEventListener("click", function () {
       ui.field = null;
       render();
-      focusKey("open-" + key);
+      focusKey("open-" + fieldKey);
     });
     row.appendChild(send);
     row.appendChild(cancel);
     form.appendChild(row);
+    var note = noteFor(plan.name, probe);
+    if (note) form.appendChild(el("p", "reason field-note", note));
     return form;
   }
 
@@ -1244,8 +1381,9 @@
       if (blocker.needs_reconfirm) actions.appendChild(actionButton("blocker.confirm", blockerConfirmArgs(room.id, blocker.id), false));
       alert.appendChild(actions);
       if (ui.field === fieldKey && actionAvailable("blocker.answer")) {
-        alert.appendChild(inlineField(fieldKey, "Answer to the blocker", "Write the answer…", null, function (text, send, done) {
-          requestAction("blocker.answer", blockerAnswerArgs(room.id, blocker.id, text), send, done);
+        alert.appendChild(inlineField(fieldKey, room.id, "Answer to the blocker", "Write the answer…", null, {
+          name: "blocker.answer",
+          args: function (text) { return blockerAnswerArgs(room.id, blocker.id, text); }
         }));
       }
       section.appendChild(alert);
@@ -1354,7 +1492,7 @@
     actions.appendChild(close);
     card.appendChild(actions);
     if (ui.field !== fieldKey || !actionAvailable("goal.close")) return;
-    var statusKey = "goal-status:" + goal.id;
+    var statusKey = "field|" + room.id + "|goal-status:" + goal.id;
     var outcome = el("div", "s-row");
     var outcomeLabel = el("label", "reach", "Outcome");
     var select = el("select", "keeper-select");
@@ -1370,14 +1508,13 @@
     keep(select, "field-status:" + fieldKey);
     outcome.appendChild(outcomeLabel);
     outcome.appendChild(select);
-    card.appendChild(inlineField(fieldKey, "Evidence for closing the goal", "What shows the outcome…", outcome,
-      function (text, send, done) {
+    card.appendChild(inlineField(fieldKey, room.id, "Evidence for closing the goal", "What shows the outcome…", outcome, {
+      name: "goal.close",
+      args: function (text) {
         var status = GOAL_OUTCOMES.indexOf(select.value) >= 0 ? select.value : "done";
-        requestAction("goal.close", goalCloseArgs(room.id, goal.id, status, text), send, function () {
-          ui.drafts.delete(statusKey);
-          done();
-        });
-      }));
+        return goalCloseArgs(room.id, goal.id, status, text);
+      }
+    }, function () { ui.drafts.delete(statusKey); }));
   }
 
   function messagesBlock(room) {
@@ -1453,10 +1590,22 @@
     return null;
   }
 
+  /** The view the compose panel belongs to: an open room or a keeper. */
+  function composeView() {
+    return ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "keeper:" + ui.keeperAlias : null;
+  }
+
+  function composeDraftKey(view, target) { return "compose|" + view + "|" + target; }
+
   function renderCompose(room, alias) {
+    var view = composeView();
     var options = composeOptions(room, alias);
     var values = options.map(function (option) { return option.value; });
-    if (values.indexOf(ui.composeTarget) < 0) ui.composeTarget = values[0] || null;
+    var target = ui.targets.get(view);
+    if (values.indexOf(target) < 0) {
+      target = values[0] || "";
+      ui.targets.set(view, target);
+    }
     composeTarget.textContent = "";
     options.forEach(function (option) {
       var node = el("option", null, option.text);
@@ -1464,13 +1613,21 @@
       if (option.title) node.title = option.title;
       composeTarget.appendChild(node);
     });
-    composeTarget.value = ui.composeTarget || "";
-    var planned = composeAction(ui.composeTarget, "");
+    composeTarget.value = target;
+    // Each view and target keeps its own words; switching shows that target's draft.
+    var draftKey = composeDraftKey(view, target);
+    if (ui.composeShown !== draftKey) {
+      composeBody.value = ui.drafts.get(draftKey) || "";
+      ui.composeShown = draftKey;
+    }
+    var planned = composeAction(target, "");
     var sendable = Boolean(planned && actionAvailable(planned.name));
     composeBody.disabled = !sendable;
     composeSend.disabled = !sendable;
     composeSend.title = sendable ? "" : SEND_LATER;
-    composeReason.textContent = sendable ? "" : SEND_LATER + ".";
+    if (sendable) showIntent(composeSend, planned.name, planned.args, "Send");
+    else composeSend.textContent = "Send";
+    composeReason.textContent = sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
   }
 
   function renderSheet() {
@@ -1524,19 +1681,34 @@
   // ── Events ────────────────────────────────────────────────────────────
   backBtn.addEventListener("click", closeAll);
   sheetClose.addEventListener("click", closeAll);
+  composeBody.addEventListener("input", function () {
+    if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
+  });
   composeTarget.addEventListener("change", function () {
-    ui.composeTarget = composeTarget.value;
+    var view = composeView();
+    if (!view) return;
     var value = str(composeTarget.value);
-    ui.memberId = value.indexOf("member:") === 0 ? value.slice(7) : null;
+    ui.targets.set(view, value);
+    if (ui.roomId) ui.memberId = value.indexOf("member:") === 0 ? value.slice(7) : null;
     render();
   });
   composeForm.addEventListener("submit", function (event) {
     if (event && typeof event.preventDefault === "function") event.preventDefault();
+    var view = composeView();
+    if (!view) return;
+    var draftKey = composeDraftKey(view, str(ui.targets.get(view)));
+    ui.drafts.set(draftKey, composeBody.value);
     var text = str(composeBody.value).trim();
-    var planned = composeAction(ui.composeTarget, text);
-    if (!text || !planned || !actionAvailable(planned.name)) return;
-    // The message shows when it arrives on the stream; only the field is cleared.
-    requestAction(planned.name, planned.args, composeSend, function () { composeBody.value = ""; });
+    var planned = composeAction(ui.targets.get(view), text);
+    if (!planned || !actionAvailable(planned.name)) return;
+    var waiting = intentOf(planned.name, planned.args);
+    if (!text && !(waiting && waiting.requestId)) return;
+    // The message shows when it arrives on the stream. Only this target's draft is cleared,
+    // and only if it still holds exactly what was sent.
+    requestAction(planned.name, planned.args, function (sent) {
+      var sentText = str(sent.body);
+      if (clearDraftIfSent(draftKey, sentText) && ui.composeShown === draftKey) composeBody.value = "";
+    });
   });
   doc.addEventListener("keydown", function (event) {
     if (event.key !== "Escape" || ui.dragging) return;

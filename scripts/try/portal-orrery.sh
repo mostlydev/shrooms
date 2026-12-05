@@ -149,6 +149,7 @@ started from here would have an empty profile). It prints a private launch file:
 browser within 60 seconds, for example by dragging it onto a browser window. Look at the page at about
 1280x800, then narrower than 900px, then with the system in light mode and with reduced motion on.
 Stop the portal with Ctrl+C.
+Run it as: scripts/try-pr <PR>@<SHA> portal-orrery --no-chat
 
 What to look for:
   - Header: the mushroom-cap glyph beside "shrooms", "3 rooms · 2 keepers", and "Live".
@@ -177,4 +178,12 @@ Fail if:
     style or connection, or anything from outside this scratch directory appears.
 TEXT
 
-"$ROOMS" portal --theme orrery --no-open || true
+# Ctrl+C (or a TERM) from the operator is the normal way to finish: clean up and exit 0.
+# A portal that stops on its own with an error makes this scenario fail.
+stopped=0
+trap 'stopped=1' INT TERM
+"$ROOMS" portal --theme orrery --no-open && status=0 || status=$?
+if [ "$stopped" = 1 ] || [ "$status" = 130 ] || [ "$status" = 143 ]; then
+  exit 0
+fi
+exit "$status"

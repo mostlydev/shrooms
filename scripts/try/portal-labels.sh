@@ -105,6 +105,7 @@ The portal starts next with the basic theme and without opening a browser (this 
 folder, so a browser started from here would have an empty profile). It prints a private launch file: open
 that file in your own browser within 60 seconds, for example by dragging it onto a browser window.
 Stop the portal with Ctrl+C.
+Run it as: scripts/try-pr <PR>@<SHA> portal-labels --no-chat
 
 What to look for under Rooms:
   - "room" lists its members as:  agy 3f1c, agy 8b2d, claude, codex 5e6f, codex c4d2, grok  (each with its state).
@@ -117,4 +118,12 @@ Fail if:
     anything from outside this scratch directory appears.
 TEXT
 
-"$ROOMS" portal --theme basic --no-open || true
+# Ctrl+C (or a TERM) from the operator is the normal way to finish: clean up and exit 0.
+# A portal that stops on its own with an error makes this scenario fail.
+stopped=0
+trap 'stopped=1' INT TERM
+"$ROOMS" portal --theme basic --no-open && status=0 || status=$?
+if [ "$stopped" = 1 ] || [ "$status" = 130 ] || [ "$status" = 143 ]; then
+  exit 0
+fi
+exit "$status"

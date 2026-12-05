@@ -359,11 +359,28 @@ async function loadTheme(options: {
   const dom = makeDom();
   const snapshot = options.snapshot ?? fixtureSnapshot();
   const token = options.token === undefined ? "test-token" : options.token;
+  // The live stream: frames pushed by the test, one SSE frame per push.
+  const frames: string[] = [];
+  const readers: Array<(chunk: string) => void> = [];
+  const encoder = new TextEncoder();
+  let rev = Number(snapshot.rev) || 0;
+  const pushFrame = async (kind: string, payload: unknown) => {
+    rev += 1;
+    const chunk = `id: ${rev}\nevent: ${kind}\ndata: ${JSON.stringify({ api: 1, launch: snapshot.launch, rev, kind, payload })}\n\n`;
+    const reader = readers.shift();
+    if (reader) reader(chunk); else frames.push(chunk);
+    await sleep(20);
+  };
   const fetch = (url: string) => {
     if (url === "/api/v1/snapshot") return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snapshot) });
     if (url.startsWith("/api/v1/events")) {
-      // A stream that stays open and sends nothing.
-      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } });
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => ({
+        read: () => new Promise(resolve => {
+          const deliver = (chunk: string) => resolve({ done: false, value: encoder.encode(chunk) });
+          const queued = frames.shift();
+          if (queued) deliver(queued); else readers.push(deliver);
+        })
+      }) } });
     }
     if (url.startsWith("/api/v1/rooms/room-a/messages")) {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, room_id: "room-a", messages: fixtureMessages() }) });
@@ -373,6 +390,7 @@ async function loadTheme(options: {
     }
     throw new Error(`Unexpected fetch ${url}`);
   };
+  const windowListeners: Record<string, Array<() => void>> = {};
   const sandbox: Record<string, unknown> = {
     document: dom.document,
     sessionStorage: { getItem: (key: string) => (key === "rooms.portal.token" ? token : null) },
@@ -384,6 +402,7 @@ async function loadTheme(options: {
     innerWidth: options.width ?? 1280,
     innerHeight: 800,
     confirm: options.confirm ?? (() => true),
+    addEventListener: (name: string, fn: () => void) => { (windowListeners[name] ??= []).push(fn); },
     Map, Set, Promise, Date, Math, JSON, Array, Object, String, Number
   };
   const context = vm.createContext(sandbox);
@@ -399,7 +418,11 @@ async function loadTheme(options: {
     await sleep(20);
   };
   const byKey = (key: string) => findAll(roots(), node => node.attributes.get("data-key") === key)[0];
-  return { dom, context, portal, roots, click, byKey, snapshot };
+  const resize = async () => {
+    for (const fn of windowListeners.resize ?? []) fn();
+    await sleep(10);
+  };
+  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize };
 }
 
 function assertNoFullIdsInText(roots: MockNode[]) {
@@ -676,6 +699,274 @@ test("orrery has one look: system colour scheme and reduced motion, no toggles",
   expect(css).toContain("@media (prefers-color-scheme: light)");
   expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*animation: none !important;[\s\S]*transition: none !important;/);
   for (const source of [css, html, js]) expect(source).not.toMatch(/data-theme|data-mush|toggle-theme|mush-toggle/);
+});
+
+// ── In-flight actions, retries, delivery and drafts ─────────────────────
+
+const FULL_CATALOGUE = () => [
+  { name: "blocker.answer", confirm: false }, { name: "room.message", confirm: false },
+  { name: "keeper.message", confirm: false }, { name: "keeper.assign", confirm: false },
+  { name: "goal.confirm", confirm: false }, { name: "goal.close", confirm: false },
+  { name: "worker.resume", confirm: false }, { name: "worker.restart", confirm: true }
+];
+
+/** An act() whose answers the test hands out one at a time. */
+function heldAct() {
+  const calls: Array<{ name: unknown; args: unknown; options: Record<string, unknown> }> = [];
+  const pending: Array<(answer: unknown) => void> = [];
+  const act = (name: unknown, args: unknown, options: unknown) => {
+    calls.push({ name, args, options: options as Record<string, unknown> });
+    return new Promise(resolve => pending.push(resolve));
+  };
+  const answer = async (value: unknown) => {
+    pending.shift()!(value);
+    await sleep(20);
+  };
+  return { act, calls, answer, pending };
+}
+
+async function themeWithActions() {
+  const held = heldAct();
+  const loaded = await loadTheme({ act: held.act, actions: FULL_CATALOGUE });
+  const { dom } = loaded;
+  const needButton = (name: string) => findAll([dom.byId.get("needs-list")!], node => node.attributes.get("data-action") === name)[0]!;
+  const fire = (node: MockNode, name: string, event: unknown = { preventDefault() {} }) => {
+    for (const fn of node.listeners[name] ?? []) fn(event);
+  };
+  const body = dom.byId.get("compose-body")!;
+  const target = dom.byId.get("compose-target")!;
+  const type = (value: string) => { body.value = value; fire(body, "input"); };
+  const chooseTarget = async (value: string) => { target.value = value; fire(target, "change"); await sleep(10); };
+  const submit = async () => { fire(dom.byId.get("compose")!, "submit"); await sleep(20); };
+  const roomFrame = () => loaded.snapshot.rooms[0];
+  return { ...loaded, ...held, needButton, fire, body, target, type, chooseTarget, submit, roomFrame };
+}
+
+test("an action in flight stays disabled across re-renders and is sent once", async () => {
+  const t = await themeWithActions();
+  await t.click(t.needButton("worker.resume"));
+  expect(t.calls).toHaveLength(1);
+  // A stream frame rebuilds the dock: the new button is still disabled.
+  await t.pushFrame("room", t.roomFrame());
+  const rebuilt = t.needButton("worker.resume");
+  expect(rebuilt.disabled).toBe(true);
+  expect(rebuilt._text).toBe("Sending…");
+  await t.click(rebuilt);
+  expect(t.calls).toHaveLength(1);
+  await t.answer({ ok: true, result: {}, request_id: "r-1" });
+  expect(t.needButton("worker.resume").disabled).toBe(false);
+
+  // The same for Send in the compose panel.
+  await t.click(t.byKey("room:room-a")!);
+  t.type("Status please");
+  await t.submit();
+  expect(t.calls).toHaveLength(2);
+  await t.pushFrame("room", t.roomFrame());
+  await t.resize();
+  expect(t.dom.byId.get("compose-send")!.disabled).toBe(true);
+  await t.submit();
+  expect(t.calls).toHaveLength(2);
+  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "r-2" });
+  expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
+  expect(t.body.value).toBe("");
+});
+
+test("Try again reuses the same request id until the portal says the retry expired", async () => {
+  const t = await themeWithActions();
+  await t.click(t.needButton("worker.resume"));
+  await t.answer({ ok: false, code: "unreachable", message: "The server did not answer.", request_id: "req-1", retry: true });
+  const again = t.needButton("worker.resume");
+  expect(again._text).toBe("Try again");
+  expect(again.disabled).toBe(false);
+  await t.click(again);
+  expect(t.calls[1]).toEqual({ name: "worker.resume", args: { worker_id: "w-codex" }, options: { confirmed: false, requestId: "req-1" } });
+  await t.answer({ ok: false, code: "uncertain", message: "Unknown.", request_id: "req-1", retry: true });
+  await t.click(t.needButton("worker.resume"));
+  expect(t.calls[2]!.options).toEqual({ confirmed: false, requestId: "req-1" });
+  await t.answer({ ok: false, code: "retry_expired", message: "Too late.", request_id: "req-1" });
+  expect(t.dom.byId.get("needs-reason")!._text).toBe("Not sent again. Check the conversation before sending it once more.");
+  expect(t.needButton("worker.resume")._text).toBe("Resume");
+  await t.click(t.needButton("worker.resume"));
+  expect(t.calls[3]!.options).toEqual({ confirmed: false });
+
+  // A message retry sends the same words even if the operator edited the box meanwhile.
+  await t.answer({ ok: true, result: {}, request_id: "req-9" });
+  await t.click(t.byKey("room:room-a")!);
+  t.type("First words");
+  await t.submit();
+  await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "req-2", retry: true });
+  expect(t.dom.byId.get("compose-send")!._text).toBe("Try again");
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("Try again sends the same request");
+  t.type("First words, edited");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({ name: "room.message", args: { room_id: "room-a", body: "First words" }, options: { confirmed: false, requestId: "req-2" } });
+  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "req-2" });
+  // The edited text is newer than what was sent, so it stays.
+  expect(t.body.value).toBe("First words, edited");
+});
+
+test("a held or refused message keeps its text and is not treated as sent", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  await t.chooseTarget("member:claude:1a2b9f00");
+  t.type("Please look");
+  await t.submit();
+  expect(t.calls[0]!.args).toEqual({ room_id: "room-a", body: "Please look", to_agent_id: "claude:1a2b9f00" });
+  await t.answer({ ok: true, result: { delivery_status: "held" }, request_id: "m-1" });
+  expect(t.dom.byId.get("compose-reason")!._text).toBe("Held: the recipient cannot take it right now");
+  expect(t.body.value).toBe("Please look");
+  await t.submit();
+  await t.answer({ ok: true, result: { delivery_status: "refused" }, request_id: "m-2" });
+  expect(t.dom.byId.get("compose-reason")!._text).toBe("Refused: the recipient could not be reached");
+  expect(t.body.value).toBe("Please look");
+  // The draft survives a trip elsewhere.
+  await t.click(t.byKey("room:room-b")!);
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.body.value).toBe("Please look");
+  await t.submit();
+  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "m-3" });
+  expect(t.body.value).toBe("");
+  expect(t.dom.byId.get("compose-reason")!._text).toBe("");
+});
+
+test("drafts and the To choice belong to their room or keeper and target", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  await t.chooseTarget("member:claude:1a2b9f00");
+  t.type("for the member");
+  await t.chooseTarget("room");
+  expect(t.body.value).toBe("");
+  t.type("for the room");
+  await t.click(t.byKey("room:room-b")!);
+  expect(t.target.value).toBe("room");
+  expect(t.body.value).toBe("");
+  t.type("for beta");
+  await t.click(t.byKey("orbit:keeper-one")!);
+  expect(t.target.value).toBe("keeper:keeper-one");
+  expect(t.body.value).toBe("");
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.target.value).toBe("room");
+  expect(t.body.value).toBe("for the room");
+  await t.chooseTarget("member:claude:1a2b9f00");
+  expect(t.body.value).toBe("for the member");
+  await t.click(t.byKey("room:room-b")!);
+  expect(t.body.value).toBe("for beta");
+  // Inline answers are drafts of their own too.
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("open-blocker:b-1")!);
+  const field = t.byKey("field:blocker:b-1")!;
+  field.value = "half an answer";
+  t.fire(field, "input");
+  await t.click(t.byKey("room:room-b")!);
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("open-blocker:b-1")!);
+  expect(t.byKey("field:blocker:b-1")!.value).toBe("half an answer");
+  expect(t.calls).toHaveLength(0);
+});
+
+test("a late completion clears only its own unchanged draft", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  t.type("first");
+  await t.submit();
+  t.type("first and more");
+  await t.answer({ ok: true, result: { delivery_status: "delivered" }, request_id: "x-1" });
+  expect(t.body.value).toBe("first and more");
+
+  // Sent, then the operator leaves: the unchanged draft for that target is cleared, nothing else.
+  await t.chooseTarget("member:claude:1a2b9f00");
+  t.type("to the member");
+  await t.chooseTarget("room");
+  t.type("hello room");
+  await t.submit();
+  await t.click(t.byKey("room:room-b")!);
+  t.type("beta words");
+  await t.answer({ ok: true, result: { delivery_status: "queued" }, request_id: "x-2" });
+  expect(t.body.value).toBe("beta words");
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.target.value).toBe("room");
+  expect(t.body.value).toBe("");
+  await t.chooseTarget("member:claude:1a2b9f00");
+  expect(t.body.value).toBe("to the member");
+
+  // The same rule for an inline answer.
+  await t.click(t.byKey("open-blocker:b-1")!);
+  const field = t.byKey("field:blocker:b-1")!;
+  field.value = "Run the first";
+  t.fire(field, "input");
+  await t.click(t.byKey("field-send:blocker:b-1")!);
+  expect(t.byKey("field-send:blocker:b-1")!.disabled).toBe(true);
+  const rebuilt = t.byKey("field:blocker:b-1")!;
+  rebuilt.value = "Run the first, then the second";
+  t.fire(rebuilt, "input");
+  await t.answer({ ok: true, result: {}, request_id: "x-3" });
+  expect(t.byKey("field:blocker:b-1")!.value).toBe("Run the first, then the second");
+});
+
+// ── Dragging a room to another keeper ───────────────────────────────────
+
+function orbitCenter(stage: MockNode, alias: string) {
+  const group = stage.children.find(child => child.attributes.get("data-orbit") === alias)!;
+  const left = parseFloat(group.styles.get("left")!);
+  const top = parseFloat(group.styles.get("top")!);
+  const width = parseFloat(group.styles.get("width")!);
+  return { x: left + width / 2, y: top + width / 2 };
+}
+
+test("a drag survives stream frames and resizes and assigns once on drop", async () => {
+  const t = await themeWithActions();
+  const stage = t.dom.byId.get("stage")!;
+  const orb = t.byKey("room:room-a")!;
+  expect(orb.className).toContain("is-draggable");
+  const firstGroup = stage.children[0];
+  const drop = orbitCenter(stage, "keeper-two");
+  t.fire(orb, "pointerdown", { button: 0, pointerId: 7, clientX: 100, clientY: 100 });
+  t.fire(orb, "pointermove", { pointerId: 7, clientX: drop.x, clientY: drop.y });
+  expect(orb.className).toContain("is-dragging");
+  await t.pushFrame("room", t.roomFrame());
+  await t.resize();
+  // The stage was not rebuilt under the dragged orb.
+  expect(stage.children[0]).toBe(firstGroup);
+  expect(t.byKey("room:room-a")).toBe(orb);
+  t.fire(orb, "pointerup", { pointerId: 7, clientX: drop.x, clientY: drop.y });
+  t.fire(orb, "lostpointercapture", { pointerId: 7 });
+  t.fire(orb, "click");
+  await sleep(20);
+  expect(t.calls).toEqual([{ name: "keeper.assign", args: { room_id: "room-a", alias: "keeper-two" }, options: { confirmed: false } }]);
+  expect(t.dom.document.body.className).not.toContain("is-focused");
+  // Deferred renders ran: the stage is rebuilt and nothing is mid-drag.
+  expect(stage.children[0]).not.toBe(firstGroup);
+  expect(findAll([stage], hasClass("is-dragging"))).toHaveLength(0);
+  await t.answer({ ok: true, result: {}, request_id: "d-1" });
+  // Escape works again, which it does not during a drag.
+  await t.click(t.byKey("room:room-a")!);
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(t.dom.document.body.className).not.toContain("is-focused");
+});
+
+test("losing pointer capture ends a drag without assigning", async () => {
+  const t = await themeWithActions();
+  const stage = t.dom.byId.get("stage")!;
+  const orb = t.byKey("room:room-a")!;
+  const firstGroup = stage.children[0];
+  const drop = orbitCenter(stage, "keeper-two");
+  t.fire(orb, "pointerdown", { button: 0, pointerId: 3, clientX: 100, clientY: 100 });
+  t.fire(orb, "pointermove", { pointerId: 3, clientX: drop.x, clientY: drop.y });
+  await t.pushFrame("room", t.roomFrame());
+  expect(stage.children[0]).toBe(firstGroup);
+  t.fire(orb, "lostpointercapture", { pointerId: 3 });
+  await sleep(10);
+  expect(t.calls).toHaveLength(0);
+  expect(orb.className).not.toContain("is-dragging");
+  expect(orb.styles.has("translate")).toBe(false);
+  expect(stage.children[0]).not.toBe(firstGroup);
+  // Not dragging any more: the next frame rebuilds the stage at once, and a click opens the room.
+  const after = stage.children[0];
+  await t.pushFrame("room", t.roomFrame());
+  expect(stage.children[0]).not.toBe(after);
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.dom.document.body.className).toContain("is-focused");
 });
 
 // ── Layout ──────────────────────────────────────────────────────────────
