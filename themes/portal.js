@@ -210,7 +210,7 @@
     return {
       launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), keepers: new Map(), workers: new Map(),
       sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(),
-      keeper_arrivals: new Map()
+      keeper_arrivals: new Map(), keeper_dropped: new Set()
     };
   }
 
@@ -226,11 +226,19 @@
     return true;
   }
 
-  /** Forgets a keeper's conversation, and makes any read of it still under way come to nothing. */
+  /**
+   * Forgets a keeper's conversation, and makes any read of it still under way
+   * come to nothing. The alias is noted so a connection that has the thread
+   * open can read it again for whoever holds the alias now.
+   */
   function dropKeeperConversation(state, alias) {
     state.keeper_messages.delete(alias);
     state.keeper_arrivals.delete(alias);
+    state.keeper_dropped.add(alias);
   }
+
+  /** The opaque mark of a keeper's inbox, or null when the portal gives none. */
+  function inboxOf(holder) { return holder && holder.inbox ? holder.inbox : null; }
 
   function applySnapshot(state, snapshot) {
     state.launch = snapshot.launch || null;
@@ -283,8 +291,8 @@
         break;
       case "keeper":
         if (payload && payload.alias) {
-          var known = state.keepers.get(payload.alias);
-          if (known && !sameInbox(known, payload)) dropKeeperConversation(state, payload.alias);
+          // A keeper that is new under its alias, or a different inbox, starts with no conversation.
+          if (!sameInbox(state.keepers.get(payload.alias), payload)) dropKeeperConversation(state, payload.alias);
           state.keepers.set(payload.alias, payload);
         }
         break;
@@ -502,6 +510,19 @@
       onChange(state);
     }
 
+    // Threads the theme opened. Kept apart from the messages held, so a
+    // conversation can be dropped and still be read again for the new holder.
+    var openKeepers = new Set();
+
+    /** Reads again each open thread whose conversation was just dropped, if a keeper holds the alias. */
+    function refetchDropped() {
+      var dropped = Array.from(state.keeper_dropped);
+      state.keeper_dropped.clear();
+      dropped.forEach(function (alias) {
+        if (openKeepers.has(alias) && state.keepers.has(alias)) loadKeeperMessages(alias).catch(function () {});
+      });
+    }
+
     async function loadMessages(roomId, limit) {
       var data = await get("/api/v1/rooms/" + encodeURIComponent(roomId) + "/messages?limit=" + (limit || 50));
       state.messages.set(roomId, mergeMessages(state.messages.get(roomId), data.messages || []));
@@ -512,13 +533,20 @@
     var keeperLoads = new Map();
 
     /**
-     * A keeper's private conversation with the operator, oldest first. Needs
-     * the keeper_messages section. What the portal returns replaces what was
-     * held, so a conversation that no longer exists goes away; only messages
-     * that arrived on the stream while the read was under way are kept beside
-     * it. A read that the keeper's removal or replacement overtook is discarded.
+     * Opens a keeper's private conversation with the operator and reads it,
+     * oldest first. Needs the keeper_messages section. The thread stays open
+     * until closeKeeperMessages: it follows the stream, and is read again
+     * after a reset or when another inbox takes the alias.
+     *
+     * What the portal returns replaces what was held, so a conversation that
+     * no longer exists goes away; only messages that arrived on the stream
+     * while the read was under way are kept beside it. A read that the
+     * keeper's removal or replacement overtook is discarded. So is a history
+     * for another inbox than the one the alias names here: the read ran ahead
+     * of the stream, and the thread is read again when the stream catches up.
      */
     function loadKeeperMessages(alias, limit) {
+      openKeepers.add(alias);
       var running = keeperLoads.get(alias);
       if (running && state.keeper_arrivals.get(alias) === running.arrivals) return running.promise;
       var arrivals = [];
@@ -526,10 +554,17 @@
       var entry = { arrivals: arrivals, promise: null };
       entry.promise = get("/api/v1/keepers/" + encodeURIComponent(alias) + "/messages?limit=" + (limit || 50))
         .then(function (data) {
-          if (state.keeper_arrivals.get(alias) !== arrivals) return state.keeper_messages.get(alias) || [];
+          if (state.keeper_arrivals.get(alias) !== arrivals || !openKeepers.has(alias)) return state.keeper_messages.get(alias) || [];
+          var current = inboxOf(state.keepers.get(alias));
+          var answered = inboxOf(data);
+          if (current && answered !== current) {
+            state.keeper_messages.delete(alias);
+            onChange(state);
+            return [];
+          }
+          var mine = function (message) { return !answered || !message || !message.inbox || message.inbox === answered; };
           var history = Array.isArray(data.messages) ? data.messages : [];
-          if (data.inbox) history = history.filter(function (message) { return !message.inbox || message.inbox === data.inbox; });
-          state.keeper_messages.set(alias, mergeMessages(history, arrivals));
+          state.keeper_messages.set(alias, mergeMessages(history.filter(mine), arrivals.filter(mine)));
           onChange(state);
           return state.keeper_messages.get(alias);
         })
@@ -539,6 +574,13 @@
         });
       keeperLoads.set(alias, entry);
       return entry.promise;
+    }
+
+    /** Closes a keeper thread: it is no longer followed or read again, and its messages are let go. */
+    function closeKeeperMessages(alias) {
+      openKeepers.delete(alias);
+      state.keeper_messages.delete(alias);
+      state.keeper_arrivals.delete(alias);
     }
 
     /** What the portal offers this theme. An older portal offers no actions, and that is not an error. */
@@ -555,10 +597,14 @@
         if (state.rooms.has(opened[index])) await loadMessages(opened[index]);
         else state.messages.delete(opened[index]);
       }
-      var keepers = Array.from(state.keeper_messages.keys());
+      // Every open thread is read again, whether or not anything was held for it.
+      state.keeper_dropped.clear();
+      var keepers = Array.from(openKeepers);
       for (var keeper = 0; keeper < keepers.length; keeper++) {
-        try { await loadKeeperMessages(keepers[keeper]); } catch (error) { dropKeeperConversation(state, keepers[keeper]); }
+        if (!state.keepers.has(keepers[keeper])) { state.keeper_messages.delete(keepers[keeper]); continue; }
+        try { await loadKeeperMessages(keepers[keeper]); } catch (error) { state.keeper_messages.delete(keepers[keeper]); }
       }
+      state.keeper_dropped.clear();
     }
 
     async function follow() {
@@ -585,7 +631,10 @@
               if (lines.length === 0) continue;
               var outcome = applyEvent(state, JSON.parse(lines.join("\n")));
               if (outcome === "reset") await reload();
-              else if (outcome === "applied") onChange(state);
+              else if (outcome === "applied") {
+                onChange(state);
+                refetchDropped();
+              }
             }
           }
         } catch (error) {
@@ -600,6 +649,7 @@
       loadMessages: loadMessages,
       messages: function (roomId) { return state.messages.get(roomId) || []; },
       loadKeeperMessages: loadKeeperMessages,
+      closeKeeperMessages: closeKeeperMessages,
       keeperMessages: function (alias) { return state.keeper_messages.get(alias) || []; },
       stop: function () { stopped = true; }
     };

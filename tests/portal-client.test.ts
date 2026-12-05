@@ -203,6 +203,7 @@ interface ActAnswer { ok: boolean; code?: string; message?: string; result?: unk
 interface ActionClient {
   connect(handlers: { onChange?: (state: unknown) => void; onStatus?: (status: { phase: string }) => void }): {
     stop(): void; loadKeeperMessages(alias: string, limit?: number): Promise<unknown[]>; keeperMessages(alias: string): unknown[];
+    closeKeeperMessages(alias: string): void;
     state: unknown;
   };
   actions(): Array<{ name: string; confirm: boolean }>;
@@ -562,5 +563,102 @@ test("when the portal marks inboxes, a change of inbox under one alias starts a 
   f.client.applyEvent(f.portal.state, said(7, 5, { inbox: "inbox-a" }));
   expect(f.portal.keeperMessages("desk")).toEqual([]);
   expect(seqs(await f.portal.loadKeeperMessages("desk"))).toEqual([2]);
+  f.portal.stop();
+});
+
+const inbox = (token: string | null, seq: number) =>
+  ({ api: 1, alias: "desk", inbox: token, messages: token ? [{ seq, alias: "desk", inbox: token, body: "from " + token }] : [] });
+const keeperFrame = (rev: number, token: string | null) =>
+  ({ api: 1, launch: "launch-1", rev, kind: "keeper", payload: { ...DESK, inbox: token } });
+const historyReads = (gets: string[]) => gets.filter(url => url.startsWith("/api/v1/keepers/desk/")).length;
+
+test("a history that ran ahead of the stream is not shown under the old inbox, and is read again when the stream catches up", async () => {
+  const f = connected({ snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }), history: () => inbox("inbox-b", 2) });
+  await f.settle();
+  // The portal already answers for inbox B while this client still knows inbox A.
+  expect(await f.portal.loadKeeperMessages("desk")).toEqual([]);
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+
+  f.feed(keeperFrame(4, "inbox-b"));
+  await f.settle();
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2]);
+  f.portal.stop();
+});
+
+test("a history for the old inbox that the stream overtook is discarded and the open thread is read for the new inbox", async () => {
+  const answers: Array<(body: unknown) => void> = [];
+  const f = connected({
+    snapshot: () => withDesk("launch-1", { ...DESK, inbox: "inbox-a" }),
+    history: () => new Promise(resolve => { answers.push(resolve); })
+  });
+  await f.settle();
+  const reading = f.portal.loadKeeperMessages("desk");
+  await f.settle();
+  f.feed(keeperFrame(4, "inbox-b"));
+  f.feed(said(5, 3, { inbox: "inbox-b" }));
+  f.feed(said(6, 9, { inbox: "inbox-a" }));
+  await f.settle();
+  expect(answers).toHaveLength(2);
+  answers[0](inbox("inbox-a", 1));
+  // The overtaken read hands back what is held now, which is only B's arrival.
+  expect(seqs(await reading)).toEqual([3]);
+  answers[1](inbox("inbox-b", 2));
+  await f.settle();
+  // B's history and B's arrival; nothing of A's, neither its history nor its late message.
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([2, 3]);
+  f.portal.stop();
+});
+
+test("an inbox given as null is an absent inbox, and a history with none is not shown under a marked keeper", async () => {
+  let history: unknown = { ...HISTORY, inbox: null };
+  let keeper: unknown = { ...DESK, inbox: null };
+  const f = connected({ snapshot: () => withDesk("launch-1", keeper), history: () => history });
+  await f.settle();
+  expect(seqs(await f.portal.loadKeeperMessages("desk"))).toEqual([1, 2]);
+  f.feed(keeperFrame(4, null));
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(1);
+  expect(seqs(f.portal.keeperMessages("desk"))).toEqual([1, 2]);
+
+  keeper = { ...DESK, inbox: "inbox-a" };
+  const g = connected({ snapshot: () => withDesk("launch-1", keeper), history: () => inbox(null, 0) });
+  await g.settle();
+  g.client.applyEvent(g.portal.state, said(4, 5, { inbox: "inbox-a" }));
+  expect(await g.portal.loadKeeperMessages("desk")).toEqual([]);
+  expect(g.portal.keeperMessages("desk")).toEqual([]);
+  f.portal.stop();
+  g.portal.stop();
+});
+
+test("an open thread is read again after its keeper is replaced or the stream resets, and a closed one is not", async () => {
+  let launch = "launch-1";
+  let history: unknown = HISTORY;
+  const f = connected({ snapshot: () => withDesk(launch), history: () => history });
+  await f.settle();
+  await f.portal.loadKeeperMessages("desk");
+
+  // Removed and registered again: nothing is held, and the thread is still open.
+  history = { api: 1, alias: "desk", messages: [{ seq: 1, alias: "desk", body: "a new keeper" }] };
+  f.feed({ api: 1, launch: "launch-1", rev: 4, kind: "removed", payload: { kind: "keeper", id: "desk" } });
+  await f.settle();
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  expect(historyReads(f.gets)).toBe(1);
+  f.feed({ api: 1, launch: "launch-1", rev: 5, kind: "keeper", payload: DESK });
+  await f.settle();
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
+  expect(f.portal.keeperMessages("desk")).toEqual([{ seq: 1, alias: "desk", body: "a new keeper" }]);
+
+  f.portal.closeKeeperMessages("desk");
+  expect(f.portal.keeperMessages("desk")).toEqual([]);
+  launch = "launch-2";
+  f.feed({ api: 1, launch: "launch-2", rev: 1, kind: "needs", payload: [] });
+  await f.settle();
+  await f.settle();
+  f.feed({ api: 1, launch: "launch-2", rev: 4, kind: "keeper_message", payload: { alias: "desk", message: { seq: 2, alias: "desk", body: "later" } } });
+  await f.settle();
+  expect(historyReads(f.gets)).toBe(2);
   f.portal.stop();
 });
