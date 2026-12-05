@@ -13,6 +13,7 @@ import { GrokAdapter } from "../src/server/adapters/grok.js";
 import { BOOT_STAGGER_MS, Server, type ProcessLivenessReader, type ServerOptions } from "../src/server/daemon.js";
 import { holdKind, STALE_HOLD_BOOT_COUNT } from "../src/server/hold-remedy.js";
 import { createRoomBridge, heldWorkerNoticeText } from "../src/server/room-bridge.js";
+import { readTurnLog, workerTurnLogPath } from "../src/server/turn-log.js";
 import { readServerWorkers, withRoomStaleness, workerTotals } from "../src/server/snapshot.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { headlessCounts, headlessWhoLines, routeHeadlessWorkers, workerState } from "../src/cli/chat-server.js";
@@ -1118,4 +1119,40 @@ test("G11 S1 distinguishes quiet tools and quiet model time, and starts observat
   await h.settle();
   expect(h.store.latestGeneration(id)).toMatchObject({ generation: 2, turn_started_at: null, turn_phase: null });
   expect(current()).toBeUndefined();
+});
+
+test("G11 S2 appends turn output only to the private log across worker generations", async () => {
+  const h = createRestartHarness();
+  const id = "w-watch-log";
+  const dataDir = path.join(h.root, "room-data");
+  const service = new TalkingStickService({ dataDir });
+  cleanup.push(() => service.close());
+  const { room_id } = service.joinPath({ agent_id: "codex:fixture", context_path: h.project });
+  h.addWorker(id, "codex");
+  const boot = () => h.boot({ stateDir: h.root, bridge: createRoomBridge(service, { dataDir }) });
+  boot();
+  await h.settle();
+  const first = h.adapters.codex.handles.get(id)!;
+  const marker = "private fixture output / not a room event";
+  const log = workerTurnLogPath(h.root, id);
+  first.emit({ type: "turn_started", native_turn_id: "native-1" });
+  first.emit({ type: "activity", native_turn_id: "native-1", kind: "tool_started", activity_id: "native-tool",
+    detail: { tool: "fixture-tool", text: "fixture command" } });
+  first.emit({ type: "activity", native_turn_id: "native-1", kind: "tool_output", activity_id: "native-tool", detail: { text: marker } });
+  first.emit({ type: "activity", native_turn_id: "foreign", kind: "tool_output", detail: { text: "foreign-text" } });
+  first.emit({ type: "turn_completed", native_turn_id: "native-1", outcome: "success" });
+  expect(readTurnLog(log)?.events.map(e => e.text)).toEqual([undefined, "fixture command", marker, "success"]);
+  expect(fs.readFileSync(log, "utf8")).not.toMatch(/foreign-text|native-tool|native-1/);
+  expect(JSON.stringify(h.store.latestGeneration(id))).not.toContain(marker);
+  expect(JSON.stringify(h.store.db.prepare("SELECT * FROM audit").all())).not.toContain(marker);
+  expect(JSON.stringify(service.getRecentRoomEvents({ room_id, limit: 50 }))).not.toContain(marker);
+  await h.shutdown();
+  boot();
+  await h.settle();
+  const next = h.adapters.codex.handles.get(id)!;
+  next.emit({ type: "turn_started", native_turn_id: "native-2" });
+  expect(readTurnLog(log)?.events.map(e => e.turn)).toEqual([1, 1, 1, 1, 2]);
+  next.emit({ type: "turn_completed", native_turn_id: "native-2", outcome: "success" });
+  next.emit({ type: "turn_started", native_turn_id: "native-3" });
+  expect(fs.readFileSync(log, "utf8")).not.toContain(marker);
 });

@@ -1782,7 +1782,8 @@ export async function runChatSession(
     const elsewhere = blockedElsewhere(here);
     return [
       ...(here.length ? ["Headless workers here (tt server):",
-        ...headlessWhoLines(here, (id) => nameOf(id), new Date()).map((line) => `  ${sanitizeChatText(line)}`)] : []),
+        ...headlessWhoLines(here, (id) => nameOf(id), new Date()).map((line) => `  ${sanitizeChatText(line)}`),
+        "  In a shell, use tt server turn <worker> or tt server watch <worker> (operator or keeper)."] : []),
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
       ...(headless.notice ? [sanitizeChatText(headless.notice)] : [])
     ];

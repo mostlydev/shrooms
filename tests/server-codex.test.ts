@@ -299,7 +299,7 @@ test.skipIf(process.platform === "win32")("review: Codex approval summaries esca
   expect(event.summary).not.toMatch(/[\u202e\u0085\u200b]/);
 });
 
-test("observes this turn without forwarding frame content", async () => {
+test("selects turn detail without forwarding foreign frames", async () => {
   const f = fixture();
   const handle = await f.start();
   const { events } = f;
@@ -312,5 +312,8 @@ test("observes this turn without forwarding frame content", async () => {
     ["tool_output", "turn-1", "tool-1"],
     ["tool_ended", "turn-1", "tool-1"]
   ]);
-  expect(JSON.stringify(activity)).not.toContain("private-");
+  expect(JSON.stringify(activity)).toContain("private-");
+  expect(JSON.stringify(activity)).not.toContain("private-foreign");
+  expect(activity.every(event => Object.keys(event).every(key =>
+    ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });
