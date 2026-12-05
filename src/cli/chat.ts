@@ -2249,9 +2249,19 @@ export async function runChatSession(
         const [verb, alias, ...rest] = args.trim().split(/\s+/).filter(Boolean);
         if (!verb) {
           refreshMembers();
-          print(describeKeeper());
+          print([describeKeeper(), "Chat privately with /keeper message <alias> <text> or read /keeper messages <alias>."].join("\n"));
         } else if (verb === "list" && !alias) {
           print(keeperListLines(runtime.commands.listKeepers()).join("\n"));
+        } else if (verb === "message" && alias && rest.length) {
+          const body = args.trim().replace(/^message\s+\S+\s+/, "");
+          void runtime.commands.messageKeeper(identity, { alias, body })
+            .then(result => print(`Keeper ${sanitizeChatText(alias)} · ${result.delivery_status}. Read with /keeper messages ${sanitizeChatText(alias)}.`))
+            .catch(error => print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`));
+        } else if (verb === "messages" && alias && !rest.length) {
+          const messages = runtime.commands.listKeeperConversation(identity, alias);
+          const title = `Private keeper conversation · ${sanitizeChatText(alias)}`;
+          print(messages.length ? [title, ...messages.map(message =>
+            `  ${message.direction === "reply" ? sanitizeChatText(alias) : "you"}: ${sanitizeChatText(message.body)}`)].join("\n") : `${title} · no messages`);
         } else if (verb === "set" && !alias) {
           openKeeperPicker();
         } else if (!rest.length && ((verb === "set" && alias) || (verb === "clear" && !alias))) {
@@ -2259,7 +2269,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|set [alias]|clear]");
+          print("Usage: /keeper [list|set [alias]|clear|message <alias> <text>|messages <alias>]");
         }
         return;
       }

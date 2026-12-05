@@ -4044,6 +4044,22 @@ describe("/keeper list and the /keeper set picker", () => {
     }
   });
 
+  test("/keeper message and messages show a private conversation without a room event", async () => {
+    const { root, service, roomId } = keeperRoom();
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper message beta private sample\r");
+      await until(() => state.out.includes("Keeper beta · refused"));
+      input.write("/keeper messages beta\r");
+      await until(() => state.out.includes("you: private sample"));
+      expect(service.getRecentRoomEvents({ room_id: roomId, limit: 10, event_types: ["message_sent"] })).toEqual([]);
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
   test("/keeper set opens the picker, ↓ and Enter designate, and u then y unregisters an unreachable inbox", async () => {
     const { root, service, roomId } = keeperRoom();
     const { input, state, session } = startChat(service, root);

@@ -786,6 +786,13 @@ export class TalkingStickCommands {
     return this.service.messageKeeper({ ...input, agent_id: identity.agent_id });
   }
 
+  listKeeperConversation(identity: DerivedIdentity, alias: string) {
+    if (!identity.agent_id.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator may read a private keeper conversation.");
+    }
+    return this.service.listKeeperConversation({ alias, limit: 20 }).reverse();
+  }
+
   replyToKeeperConversation(identity: DerivedIdentity, input: { request_id: string; body: string }) {
     return this.service.replyToKeeperConversation({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
