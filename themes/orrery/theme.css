@@ -848,6 +848,8 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .msg-from { color: var(--text-2); font-weight: 600; }
 .msg-body { font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg-when { display: inline-flex; gap: 6px; }
+/* On the operator's own bubble the tinted background costs contrast, so its small print is a step brighter. */
+.msg.is-human .msg-meta, .msg-delivery { color: var(--text-2); }
 .msg-delivery.is-held { color: var(--held); }
 .msg-delivery.is-refused { color: var(--blocker); }
 

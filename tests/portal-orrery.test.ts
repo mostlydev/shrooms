@@ -179,6 +179,24 @@ test("state text reaches 4.5:1 and state rings 3:1 on both backgrounds", () => {
   }
 });
 
+test("the small print on the operator's own message bubble reaches 4.5:1 in both schemes", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
+  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
+  // The time and the delivery word use text-2; held and refused use their state colours.
+  expect(css).toMatch(/\.msg\.is-human \.msg-meta, \.msg-delivery \{ color: var\(--text-2\); \}/);
+  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
+    const bgA = parseColor(vars["bg-a"]!);
+    const tint = parseColor(vars["accent-soft"]!);
+    // The bubble sits on the sheet (glass over the page) or, in a narrow window, on the page itself.
+    const bubbles = [over(tint, over(parseColor(vars["glass-strong"]!), bgA)), over(tint, bgA)];
+    for (const token of ["text-2", "held", "blocker"]) {
+      const worst = Math.min(...bubbles.map(bg => contrast(vars[token]!, bg)));
+      expect(worst, `${scheme} ${token} on the operator bubble`).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+});
+
 // ── Mock DOM ────────────────────────────────────────────────────────────
 
 const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
