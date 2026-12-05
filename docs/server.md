@@ -219,14 +219,16 @@ the queued count, and a process/CPU sample when available. `watch` reads the
 private file directly and follows new events until Ctrl+C. `--since N` skips
 events through sequence N. JSON watch output is one event per line. Only the
 operator or the verified designated keeper of that worker's room can use
-these commands. The rest of the room cannot. If a worker moves rooms, the
+these commands. Here, the operator means a local CLI invocation not
+identified as a harness session. It is not a separate OS identity check.
+If a worker moves rooms, the
 destination keeper cannot read the source room's turn content. A worker whose
 turn cannot be bound to one room has an operator-only log.
 
 The daemon writes one `0600` file per worker in the server state directory.
 It keeps the current and previous turn, replaces the file at the next turn,
 and removes it with the worker. Events are limited to 16 KiB each, and the
-file to 2,000 events and 2 MiB. The oldest events are dropped first and
+whole file, across both turns, to 2,000 events and 2 MiB. The oldest events are dropped first and
 `watch` shows a dropped-events marker. The file can contain model text,
 tool names, commands and output. The turn log does not copy that content
 into the server database, room database, server log or chat. The file mode
