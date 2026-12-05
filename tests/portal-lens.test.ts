@@ -12,6 +12,7 @@ function lensLabels() {
   return context.lensLabels as {
     memberLabel: (agent: { id: string; harness?: string }, peers: Array<{ id: string; harness?: string }>) => string;
     needLine: (need: { kind: string; subject_id: string; summary?: string; hold?: { reason?: string; folder_missing?: boolean; stale?: string } }, agents: Array<{ id: string; harness?: string }>, roomName?: string | null) => string;
+    queueLine: (agent: { queued?: { count?: number; oldest_at?: string } }, now?: number) => string | null;
     roomsInNeed: (needs: Array<{ room_id: string | null }>) => string[];
     catalogueEntry: (name: string, catalogue: unknown[], declared?: string[]) => { name: string; confirm: boolean } | null;
     actionArgs: (name: string, input: Record<string, unknown>) => Record<string, unknown> | null;
@@ -52,7 +53,11 @@ test("lens labels members by harness and composes needs without invented names",
   expect(labels.memberLabel(grok, [grok, claude])).toBe("grok");
   expect(labels.memberLabel(grok, [grok, other])).toBe("grok e1821");
   expect(labels.memberLabel(other, [grok, other])).toBe("grok e182a");
-  expect(labels.memberLabel({ id: "human:wojtek:chat:abc", harness: "human" }, [])).toBe("wojtek");
+  expect(labels.memberLabel({ id: "human:operator:chat:abc", harness: "human" }, [])).toBe("operator");
+  const at = Date.parse("2026-12-05T12:00:00.000Z");
+  expect(labels.queueLine({}, at)).toBeNull();
+  expect(labels.queueLine({ queued: { count: 0, oldest_at: "2026-12-05T11:00:00.000Z" } }, at)).toBeNull();
+  expect(labels.queueLine({ queued: { count: 2, oldest_at: "2026-12-05T11:55:00.000Z" } }, at)).toBe("2 waiting · oldest 5m");
   expect(labels.memberLabel(grok, [grok])).not.toBe(grok.id);
 
   const agents = [grok, claude];

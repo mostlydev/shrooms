@@ -24,9 +24,6 @@
     needs: [],
     rooms: new Map(),
     keepers: new Map(),
-    catalogue: [],
-    declared: [],
-    pendingIds: new Map(),
     roomId: null,
     standing: false,
     posting: false
@@ -98,8 +95,17 @@
     render();
   }
 
+  function portalApi() {
+    const portal = globalThis.RoomsPortal;
+    if (!portal || typeof portal.actions !== "function" || typeof portal.act !== "function") return null;
+    return portal;
+  }
+
   function enabled(name) {
-    return labels.catalogueEntry(name, state.catalogue, state.declared);
+    const portal = portalApi();
+    if (!portal) return null;
+    const listed = portal.actions();
+    return labels.catalogueEntry(name, Array.isArray(listed) ? listed : []);
   }
 
   function inputFor(need, name) {
@@ -119,15 +125,13 @@
       statusEl.textContent = "That action is missing a field.";
       return;
     }
+    const portal = portalApi();
+    if (!portal) return;
     if (entry.confirm && !window.confirm(confirmText)) return;
-    const intent = `${name}\n${JSON.stringify(args)}`;
-    if (!state.pendingIds.has(intent)) state.pendingIds.set(intent, crypto.randomUUID());
-    const body = labels.actionRequest(name, input, state.pendingIds.get(intent), entry.confirm);
     state.posting = true;
     statusEl.textContent = "Sending…";
     try {
-      await api("POST", `/api/v1/actions/${encodeURIComponent(name)}`, body);
-      state.pendingIds.delete(intent);
+      await portal.act(name, args, entry.confirm ? { confirmed: true } : {});
       statusEl.textContent = "Live";
     } catch (error) {
       statusEl.textContent = error.message;
@@ -248,6 +252,8 @@
       const mark = text("span", agentState === "unknown" ? "unknown" : "muted", ` · ${agentState}`);
       item.appendChild(label);
       item.appendChild(mark);
+      const waiting = labels.queueLine(agent, Date.now());
+      if (waiting) item.appendChild(text("span", "muted", ` · ${waiting}`));
       agents.appendChild(item);
     }
     article.appendChild(agents);
@@ -440,20 +446,7 @@
     }
   }
 
-  api("GET", "/api/v1/meta")
-    .then(meta => {
-      const actions = meta && meta.catalogue && Array.isArray(meta.catalogue.actions) ? meta.catalogue.actions : [];
-      const theme = meta && meta.theme ? meta.theme : {};
-      const uses = theme.uses && Array.isArray(theme.uses.actions) ? theme.uses.actions : [];
-      const optional = theme.optional && Array.isArray(theme.optional.actions) ? theme.optional.actions : [];
-      state.catalogue = actions;
-      state.declared = [...uses, ...optional];
-    })
-    .catch(() => {
-      state.catalogue = [];
-      state.declared = [];
-    })
-    .then(() => loadSnapshot())
+  loadSnapshot()
     .then(() => followStream())
     .catch(error => {
       standingEl.textContent = `Could not connect: ${error.message}`;

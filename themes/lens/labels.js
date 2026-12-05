@@ -76,6 +76,16 @@
     return parts.filter(Boolean).join(" · ");
   }
 
+  function queueLine(agent, now) {
+    const queued = agent && agent.queued;
+    if (!queued || typeof queued !== "object") return null;
+    if (typeof queued.count !== "number" || queued.count <= 0) return null;
+    const oldest = Date.parse(queued.oldest_at);
+    if (Number.isNaN(oldest)) return `${queued.count} waiting`;
+    const minutes = Math.max(0, Math.floor(((now || Date.now()) - oldest) / 60000));
+    return `${queued.count} waiting · oldest ${minutes}m`;
+  }
+
   function roomsInNeed(needs) {
     const order = [];
     const seen = new Set();
@@ -139,6 +149,7 @@
     memberLabel,
     subjectLabel,
     needLine,
+    queueLine,
     roomsInNeed,
     catalogueEntry,
     actionArgs,
