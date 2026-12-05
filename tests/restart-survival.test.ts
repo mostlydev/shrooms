@@ -514,4 +514,89 @@ describe("G9 Slice 1: simulated restart survival", () => {
     }, 1, () => {})).rejects.toMatchObject({ name: "TransientStartError", kind: "auth_probe_failed" });
     expect(fs.existsSync(trace)).toBe(false);
   });
+
+  test("pausing during an in-flight retry keeps the live child generation unended for crash reconciliation", async () => {
+    const h = createRestartHarness({ serverOptions: { startRetryBaseMs: 0, tickWaitMs: 20 } });
+    h.addWorker("w1", "claude");
+    h.adapters.claude.queue("w1", { kind: "error", error: new TransientStartError("start_timeout", "timeout") });
+    const adapter = h.adapters.claude;
+    const original = adapter.start.bind(adapter);
+    let finish!: () => void;
+    const release = new Promise<void>((resolve) => { finish = resolve; });
+    let livePid: number | undefined;
+    adapter.start = async (spec, generation, onSpawn) => {
+      const handle = await original(spec, generation, (child) => { livePid = child.pid; onSpawn(child); });
+      await release;
+      return handle;
+    };
+    const server = h.boot();
+    try {
+      await server.tick();
+      await server.tick();
+      expect(livePid).toBeDefined();
+      expect(h.store.latestGeneration("w1")).toMatchObject({ generation: 1, ended_at: null, pid: livePid });
+      h.store.setDesired("w1", "paused", OP, h.now().toISOString());
+      await server.tick();
+      // Live child must stay unended while in-flight so a crash cannot lose the startup fence.
+      expect(h.store.latestGeneration("w1")).toMatchObject({ generation: 1, ended_at: null, pid: livePid });
+    } finally {
+      finish();
+    }
+  });
+
+  test("an explicit restart --fresh bounds transient startup retries within one generation", async () => {
+    const h = createRestartHarness({ serverOptions: { startRetryBaseMs: 2_000, startRetryLimit: 1 } });
+    h.addWorker("w1", "claude");
+    const first = h.boot();
+    await first.tick();
+    await h.shutdown();
+
+    h.store.requestRestart("w1", true, OP, h.now().toISOString());
+    const fail = { kind: "error" as const, error: new TransientStartError("auth_probe_failed", "timeout") };
+    h.adapters.claude.queue("w1", fail, fail, fail);
+    const second = h.boot();
+    await second.tick();
+    h.advance(2_000);
+    await second.tick();
+
+    expect(h.adapters.claude.calls.map((call) => call.generation)).toEqual([1, 2, 2]);
+    expect(h.store.worker("w1")?.hold_reason).toBe("auth_check_failed");
+    expect(h.store.latestGeneration("w1")?.session_id).toBeNull();
+  });
+
+  test("a definite initialize rejection on a resumed worker holds as protocol_error and preserves the saved session", async () => {
+    const h = createRestartHarness();
+    h.addWorker("w1", "codex");
+    const first = h.boot();
+    await first.tick();
+    const savedSession = first.handle("w1")!.sessionId();
+    await h.shutdown();
+
+    h.adapters.codex.queue("w1", {
+      kind: "error",
+      spawnFirst: true,
+      error: new StartProtocolError("Codex rejected the protocol request.", {
+        method: "initialize", code: -32601, phase: "rejected"
+      })
+    });
+    const server = h.boot();
+    await server.tick();
+
+    expect(h.store.worker("w1")?.hold_reason).toBe("protocol_error");
+    expect(h.store.latestGeneration("w1")?.session_id).toBe(savedSession);
+    const status = readServerWorkers(h.store.db)[0];
+    expect(status).toMatchObject({
+      hold_reason: "protocol_error",
+      hold_kind: "operator",
+      start_rpc: { method: "initialize", code: -32601, phase: "rejected" },
+      start_error: "Startup protocol request rejected (initialize, code -32601)."
+    });
+    expect(status.start_remedy).not.toContain("--fresh");
+    const notice = heldWorkerNoticeText({
+      worker_id: "w1", generation: 2, hold_reason: "protocol_error", cwd: h.project, rpc: status.start_rpc
+    });
+    expect(notice).toContain("protocol_error (initialize, code -32601)");
+    expect(notice).not.toContain("--fresh");
+    expect(notice).not.toContain("Starting fresh drops");
+  });
 });

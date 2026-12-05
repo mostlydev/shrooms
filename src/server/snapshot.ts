@@ -97,6 +97,9 @@ export function readServerWorkers(db: SqliteDatabase) {
     } else if (effectiveHold === "resume_failed" && rpcSummary) {
       holdDetails.start_error = `Resume rejected (${rpcSummary}).`;
       holdDetails.start_remedy = `Run tt server restart ${row.worker_id} --fresh (starts a new conversation and drops saved session context).`;
+    } else if (effectiveHold === "protocol_error" && rpcSummary) {
+      holdDetails.start_error = `Startup protocol request rejected (${rpcSummary}).`;
+      holdDetails.start_remedy = `Check tt server status and logs; saved conversation is preserved.`;
     }
     // A handoff in flight for this worker's latest generation holds its seat.
     const handoff = parsePaneHandoff(row.pane_handoff_json);

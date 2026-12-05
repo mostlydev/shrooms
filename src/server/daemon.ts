@@ -109,6 +109,11 @@ async function bounded<T>(promise: Promise<T>, ms: number): Promise<T | undefine
   }
 }
 
+const RESUME_RPC_METHODS = new Set(["thread/resume", "session/resume", "session/load"]);
+function isResumeRpcMethod(method?: string): boolean {
+  return Boolean(method && RESUME_RPC_METHODS.has(method));
+}
+
 export class ServerError extends Error {}
 
 export class Server {
@@ -139,12 +144,13 @@ export class Server {
   private readonly startRetryBaseMs: number;
   private readonly startRetryMaxMs: number;
   private readonly retryJitter: () => number;
-  /** Single-generation transient retry state: keeps generation, session and delivery token across retries. */
+  /** Single-generation transient retry state: only populated while sleeping in backoff (never while in-flight). */
   private readonly startRetries = new Map<string, {
     generation: number;
     attempts: number;
     kind: TransientStartKind;
     resume: string | undefined;
+    desiredVersion: number;
     supervised: { token: string; address: string } | null;
   }>();
   /** Native request ids whose denial is still on its way, per worker and generation. */
@@ -447,11 +453,17 @@ export class Server {
     return Math.max(0, Math.round(base * (0.75 + 0.5 * jitter)));
   }
 
-  /** Ends any in-generation retry waiting on backoff when control state changes or shuts down. */
+  /**
+   * Ends any in-generation retry waiting on backoff when control state changes or shuts down.
+   * Never closes an in-flight start or a generation that has recorded a live child PID.
+   */
   private cancelPendingRetry(workerId: string, reason: string): void {
     const pending = this.startRetries.get(workerId);
     if (!pending) return;
+    if (this.starting.has(workerId) || this.pendingStarts.has(workerId)) return;
     this.startRetries.delete(workerId);
+    const row = this.store.generation(workerId, pending.generation);
+    if (!row || row.ended_at || row.state !== "retrying" || row.pid !== null) return;
     this.store.endGeneration(workerId, pending.generation, this.at(), { reason, during: "retry" });
   }
 
@@ -515,7 +527,8 @@ export class Server {
       }
       return;
     }
-    if (current.restart_next || current.fresh_next) {
+    const pendingRetry = this.startRetries.get(worker.worker_id);
+    if (pendingRetry && (current.restart_next || current.desired_version !== pendingRetry.desiredVersion)) {
       this.cancelPendingRetry(worker.worker_id, "restarted");
     }
     if (current.next_start_at && Date.parse(current.next_start_at) > this.now().getTime()) return;
@@ -621,12 +634,18 @@ export class Server {
       return;
     }
     const pendingRetry = this.startRetries.get(worker.worker_id);
-    const retryingRow = pendingRetry && !worker.fresh_next
+    // Claim and remove pending retry before launching so an in-flight start is never
+    // treated as a sleeping backoff row by pause, folder_missing, or shutdown.
+    if (pendingRetry) this.startRetries.delete(worker.worker_id);
+    const retryingRow = pendingRetry && worker.desired_version === pendingRetry.desiredVersion
       ? this.store.generation(worker.worker_id, pendingRetry.generation)
       : null;
-    const reuseGeneration = Boolean(retryingRow && !retryingRow.ended_at && retryingRow.state === "retrying");
+    const reuseGeneration = Boolean(retryingRow && !retryingRow.ended_at && retryingRow.state === "retrying" && retryingRow.pid === null);
     if (pendingRetry && !reuseGeneration) {
-      this.cancelPendingRetry(worker.worker_id, "restarted");
+      const stale = this.store.generation(worker.worker_id, pendingRetry.generation);
+      if (stale && !stale.ended_at && stale.state === "retrying" && stale.pid === null) {
+        this.store.endGeneration(worker.worker_id, pendingRetry.generation, this.at(), { reason: "restarted", during: "retry" });
+      }
     }
     let generation: number;
     let resume: string | undefined;
@@ -680,7 +699,10 @@ export class Server {
     } catch (error) {
       this.starting.delete(worker.worker_id);
       if (this.shuttingDown || signal.aborted) {
-        this.startRetries.delete(worker.worker_id);
+        if (spawned !== null) {
+          const deadChild: SpawnedProcess = spawned;
+          if (this.processLiveness(deadChild.pid, deadChild.processStartedAt) !== "gone") return;
+        }
         this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
         return;
       }
@@ -692,7 +714,6 @@ export class Server {
           const deadChild: SpawnedProcess = spawned;
           const liveness = this.processLiveness(deadChild.pid, deadChild.processStartedAt);
           if (liveness !== "gone") {
-            this.startRetries.delete(worker.worker_id);
             const hold: PriorGenerationHold = liveness === "alive" ? "prior_generation_alive" : "prior_generation_unknown";
             this.priorWorkers.set(worker.worker_id, hold);
             this.store.hold(worker.worker_id, hold, this.at());
@@ -704,8 +725,7 @@ export class Server {
         }
         const liveWorker = this.store.worker(worker.worker_id);
         if (!liveWorker || liveWorker.desired !== "running" || liveWorker.hold_reason ||
-            liveWorker.desired_version !== worker.desired_version || liveWorker.fresh_next) {
-          this.startRetries.delete(worker.worker_id);
+            liveWorker.desired_version !== worker.desired_version || liveWorker.restart_next) {
           this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "stopped", during: "start" });
           return;
         }
@@ -715,7 +735,10 @@ export class Server {
           this.store.updateGeneration(worker.worker_id, generation, {
             state: "retrying", pid: null, process_started_at: null, pgid: null
           });
-          this.startRetries.set(worker.worker_id, { generation, attempts: nextAttempt, kind: error.kind, resume, supervised });
+          this.startRetries.set(worker.worker_id, {
+            generation, attempts: nextAttempt, kind: error.kind, resume,
+            desiredVersion: worker.desired_version, supervised
+          });
           this.store.setNextStart(worker.worker_id, new Date(this.now().getTime() + delay).toISOString());
           this.store.audit(this.at(), "server", "start_retry", worker.worker_id, {
             generation, attempt: nextAttempt, max_attempts: this.startRetryLimit, kind: error.kind, delay_ms: delay,
@@ -723,7 +746,6 @@ export class Server {
           });
           return;
         }
-        this.startRetries.delete(worker.worker_id);
         const holdReason: HoldReason = error.kind === "auth_probe_failed" ? "auth_check_failed" : "start_timeout";
         const detail = { reason: holdReason, error: error.message, attempts: nextAttempt, ...(rpc ? { rpc } : {}) };
         this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
@@ -731,7 +753,6 @@ export class Server {
         this.store.audit(this.at(), "server", holdReason, worker.worker_id, { generation, ...detail });
         return;
       }
-      this.startRetries.delete(worker.worker_id);
       // Not on a subscription login: held for the operator, never retried as a crash.
       if (error instanceof AuthModeError) {
         this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: error.reason, error: error.message });
@@ -751,8 +772,11 @@ export class Server {
         const detail = { reason: "start_failed", error: error.message, ...(rpc ? { rpc } : {}) };
         this.store.endGeneration(worker.worker_id, generation, this.at(), detail);
         this.store.audit(this.at(), "server", "start_protocol_error", worker.worker_id, { generation, ...detail });
-        if (resume) this.store.hold(worker.worker_id, "resume_failed", this.at());
-        else this.crashed(worker.worker_id, detail);
+        if (resume && isResumeRpcMethod(rpc?.method)) {
+          this.store.hold(worker.worker_id, "resume_failed", this.at());
+        } else {
+          this.store.hold(worker.worker_id, "protocol_error", this.at());
+        }
         return;
       }
       this.store.endGeneration(worker.worker_id, generation, this.at(), { reason: "start_failed", error: String(error) });
@@ -761,7 +785,6 @@ export class Server {
       return;
     }
     this.starting.delete(worker.worker_id);
-    this.startRetries.delete(worker.worker_id);
     this.store.transaction(() => {
       this.store.updateGeneration(worker.worker_id, generation, { pid: handle.pid, process_started_at: handle.processStartedAt,
         pgid: handle.pgid, session_id: handle.sessionId() ?? resume ?? null, state: resume ? "starting" : "idle" });
