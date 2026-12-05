@@ -5281,7 +5281,7 @@ export class TalkingStickService {
     });
     const isCurrent = () => {
       const current = this.keeperInbox(alias);
-      return Boolean(current && this.sameKeeperIncarnation(current, inbox) && this.keeperAlive(current));
+      return Boolean(current?.inbox_id === inbox.inbox_id && this.sameKeeperIncarnation(current, inbox) && this.keeperAlive(current));
     };
     const finish = (delivery_status: "queued" | "delivered" | "held" | "refused") => {
       this.db.prepare(`UPDATE keeper_conversation_messages SET delivery = ? WHERE request_id = ?
