@@ -224,7 +224,7 @@ During a headless turn, `tt server status` and `/who` show the current phase
 since the last observed activity. Every session-scoped harness event — including
 ACP `session/update` frames and notifications, stream-json control/progress and
 non-delta events, Codex thread/turn notifications, OpenCode session/tool-input
-events, and native approval settlements or refusals — refreshes
+events, and active-turn approval settlements or scoped request refusals — refreshes
 `last_model_activity_at` (and `turn.last_event_at`) without adding metadata noise
 to the private turn log or resetting an active tool's `tool_started_at` clock. A
 quiet tool can still be running. A quiet model phase does not prove the model has

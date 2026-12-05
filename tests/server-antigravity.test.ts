@@ -289,11 +289,19 @@ posix("advances last_model_activity_at on pre-turn ACP updates, tool output, and
   expect(turn()).toEqual({ phase: "model", started_at: t0, last_event_at: t1b });
   expect(readTurnLog(workerTurnLogPath(stateDir, spec.worker_id))?.events.map(event => event.kind)).toEqual(["turn_started"]);
 
-  // Foreign session notifications never advance this worker's activity clock.
+  // Foreign session notifications and foreign-session server requests never advance this worker's activity clock.
   now += 10_000;
   send({ method: "session/update", params: { sessionId: "foreign-session", update: { sessionUpdate: "usage_update" } } });
   send({ method: "session/status", params: { sessionId: "foreign-session", status: "thinking" } });
+  send({ id: 88, method: "fs/readTextFile", params: { sessionId: "foreign-session", path: "secret" } });
   expect(turn()?.last_event_at).toBe(t1b);
+
+  // Same-session refused requests during the active turn do refresh activity time without forging turn start.
+  now += 2_000;
+  const t1c = at();
+  send({ id: 89, method: "fs/readTextFile", params: { sessionId, path: "secret" } });
+  expect(turn()?.last_event_at).toBe(t1c);
+  expect(store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(submitted.input_id)).toEqual({ state: "written" });
 
   // Starting a tool marks the turn accepted and anchors tool_started_at.
   now += 5_000;

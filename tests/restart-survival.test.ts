@@ -1158,7 +1158,7 @@ test("G11 S2 appends turn output only to the private log across worker generatio
   expect(fs.readFileSync(log, "utf8")).not.toContain(marker);
 });
 
-test("G11 S4a refreshes last_model_activity_at on pre-turn metadata, native approval_resolved, approval_refused, and request_refused", async () => {
+test("G11 S4a refreshes last_model_activity_at on pre-turn metadata and native approval_resolved while keeping unscoped refusals audit-only", async () => {
   const h = createRestartHarness();
   const id = "w-activity";
   h.addWorker(id, "codex");
@@ -1206,14 +1206,13 @@ test("G11 S4a refreshes last_model_activity_at on pre-turn metadata, native appr
   await new Promise(resolve => setTimeout(resolve, 10));
   expect(readTurnLog(log)?.events.filter(e => e.kind === "permission_resolved")).toHaveLength(1);
 
-  // Refused approvals and unsupported requests during an active turn also bump last_model_activity_at.
+  // Unscoped refusal audits (e.g. foreign-thread or late refusals) keep auditing without masking a stalled turn.
   h.advance(4_000);
-  const t4 = h.now().toISOString();
   handle.emit({ type: "approval_refused", native_request_id: "req-2", tool: "shell", summary: "run rm", detail: "{}" });
-  expect(current()?.last_event_at).toBe(t4);
+  expect(current()?.last_event_at).toBe(t3);
 
   h.advance(6_000);
-  const t5 = h.now().toISOString();
   handle.emit({ type: "request_refused", method: "fs/readTextFile" });
-  expect(current()?.last_event_at).toBe(t5);
+  expect(current()?.last_event_at).toBe(t3);
+  expect(h.store.auditRows(id).some(row => row.action === "native_request_refused")).toBe(true);
 });

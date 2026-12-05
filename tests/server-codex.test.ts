@@ -330,7 +330,12 @@ test("reports session_update for non-tool notifications, thread-scoped updates, 
     ["session_update", "turn-1", undefined],
     ["session_update", "turn-1", undefined],
     ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
     ["session_update", "turn-1", undefined]
   ]);
   expect(activity.every(event => event.detail === undefined)).toBe(true);
+  expect(JSON.stringify(activity)).not.toContain("phantom-tool");
+  expect(JSON.stringify(activity)).not.toContain("unattributed-secret");
+  expect(events.filter(event => event.type === "request_refused")).toHaveLength(3);
 });

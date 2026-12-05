@@ -148,6 +148,7 @@ export class AcpWorkerHandle implements WorkerHandle {
       }
       const detail = approvalDetail(params);
       if (!detail) {
+        this.emit({ type: "activity", native_turn_id: this.turn.id, kind: "session_update" });
         this.emit({ type: "request_refused", method: message.method });
         void this.cancelPermission(message.id).catch(() => this.fail({ type: "protocol_error" }));
         return;
@@ -174,6 +175,9 @@ export class AcpWorkerHandle implements WorkerHandle {
       this.requested.set(key, message.id);
       this.emit({ type: "approval_requested", native_request_id: key, tool, summary, detail });
       return;
+    }
+    if (params.sessionId === this.session && this.turn) {
+      this.emit({ type: "activity", native_turn_id: this.turn.id, kind: "session_update" });
     }
     this.emit({ type: "request_refused", method: message.method });
     void this.respond({ id: message.id, error: { code: -32601, message: "Method not available." } })

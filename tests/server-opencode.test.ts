@@ -395,7 +395,9 @@ test("reports session_update for tool input, status, and missing-id tool events 
     ["session_update", "inbox_1", undefined],
     ["session_update", "inbox_1", undefined],
     ["session_update", "inbox_1", undefined],
+    ["session_update", "inbox_1", undefined],
     ["session_update", "inbox_1", undefined]
   ]);
   expect(activity.every(event => event.detail === undefined)).toBe(true);
+  await until(() => events.filter(event => event.type === "request_refused").length === 2);
 });

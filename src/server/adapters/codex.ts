@@ -305,7 +305,13 @@ class CodexHandle implements WorkerHandle {
 
   private observeActivity(method: string, params: Json): void {
     if (!this.turn) return;
-    if (params.turnId !== undefined && params.turnId !== this.turn) return;
+    // Untagged-turn notifications on this thread refresh activity metadata only
+    // and never enter typed turn-log or tool-state tracking.
+    if (params.turnId === undefined) {
+      this.emit({ type: "activity", native_turn_id: this.turn, kind: "session_update" });
+      return;
+    }
+    if (params.turnId !== this.turn) return;
     const item = object(params.item);
     const kind = method === "item/agentMessage/delta" ? "text" :
       ["item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded"].includes(method) ? "thought" :
@@ -370,6 +376,9 @@ class CodexHandle implements WorkerHandle {
     if (params.threadId !== this.thread || detail === null ||
         (method !== "item/commandExecution/requestApproval" && method !== "item/fileChange/requestApproval")) {
       // This request is refused immediately: no pending question remains.
+      if (this.turn && params.threadId === this.thread && (params.turnId === undefined || params.turnId === this.turn)) {
+        this.emit({ type: "activity", native_turn_id: this.turn, kind: "session_update" });
+      }
       this.emit({ type: "request_refused", method });
       void this.rpc.send({ id, error: { code: -32601, message: "This managed adapter does not support that request." } }).catch(() => {
         this.disconnected = true;

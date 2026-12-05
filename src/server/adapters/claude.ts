@@ -347,6 +347,9 @@ class ClaudeHandle implements WorkerHandle {
     if (!id) return;
     if (request.subtype !== "can_use_tool") {
       // Only permission prompts are supported; anything else is refused at once.
+      if (this.turn && (message.session_id === undefined || message.session_id === this.session)) {
+        this.emit({ type: "activity", native_turn_id: this.turn.input_id, kind: "session_update" });
+      }
       this.emit({ type: "request_refused", method: String(request.subtype ?? "unknown") });
       void this.child?.write(JSON.stringify({ type: "control_response",
         response: { subtype: "error", request_id: id, error: "This managed adapter does not support that request." } })).catch(() => {});
@@ -359,6 +362,9 @@ class ClaudeHandle implements WorkerHandle {
     const detail = approvalDetail({ tool_name: tool, input });
     if (detail === null) {
       // Too large to review whole, so it is never put to a human.
+      if (this.turn && (message.session_id === undefined || message.session_id === this.session)) {
+        this.emit({ type: "activity", native_turn_id: this.turn.input_id, kind: "session_update" });
+      }
       this.emit({ type: "request_refused", method: "can_use_tool" });
       void this.child?.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id,
         response: { behavior: "deny", message: "This request is too large for the operator to review." } } })).catch(() => {});

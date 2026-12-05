@@ -1566,8 +1566,6 @@ export class Server {
           requested_at: at
         });
         this.store.audit(at, "server", "approval_denied", workerId, { generation, approval_id: approvalId, tool });
-        const turn = this.turnObservation.get(workerId);
-        if (turn) this.observeTurn(workerId, generation, at, turn);
         break;
       }
       case "approval_resolved": {
@@ -1599,13 +1597,10 @@ export class Server {
         report("disconnected");
         this.store.hold(workerId, "resume_failed", at);
         break;
-      case "request_refused": {
+      case "request_refused":
         this.store.audit(at, "server", "native_request_refused", workerId, { generation,
           method: event.method.replace(/[^A-Za-z0-9/_-]/g, "?").slice(0, 160) });
-        const turn = this.turnObservation.get(workerId);
-        if (turn) this.observeTurn(workerId, generation, at, turn);
         break;
-      }
       case "protocol_error":
         this.store.hold(workerId, "protocol_error", at);
         this.stopHandle(workerId, handle).catch(() => {});

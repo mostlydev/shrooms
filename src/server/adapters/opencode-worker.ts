@@ -429,7 +429,11 @@ export class OpencodeWorkerHandle implements WorkerHandle {
     if (this.terminal) return;
     if (!ours || !turn?.running || this.turn !== turn) { await this.refuse(sessionId, id); return; }
     const detail = approvalDetail(data);
-    if (detail === null) { await this.refuse(sessionId, id); return; }
+    if (detail === null) {
+      if (turn.inboxId) this.emit({ type: "activity", native_turn_id: turn.inboxId, kind: "session_update" });
+      await this.refuse(sessionId, id);
+      return;
+    }
     this.pending.set(id, sessionId);
     const action = typeof data.action === "string" ? data.action : "tool";
     const message = typeof data.message === "string" ? data.message : `OpenCode asks to ${action}.`;
