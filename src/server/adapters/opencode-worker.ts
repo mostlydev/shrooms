@@ -360,9 +360,14 @@ export class OpencodeWorkerHandle implements WorkerHandle {
           this.emit({ type: "approval_resolved", native_request_id: data.requestID });
         }
         return;
+      case "session.execution.started":
+        return;
       case "session.tool.input.started": {
-        if (!turn?.running || !turn.inboxId || data.sessionID !== this.session || typeof data.id !== "string") return;
-        if (this.toolNames.size < 256 && typeof data.name === "string") this.toolNames.set(data.id, data.name);
+        if (!turn?.running || !turn.inboxId || data.sessionID !== this.session) return;
+        if (typeof data.id === "string" && this.toolNames.size < 256 && typeof data.name === "string") {
+          this.toolNames.set(data.id, data.name);
+        }
+        this.emit({ type: "activity", native_turn_id: turn.inboxId, kind: "session_update" });
         return;
       }
       case "session.text.started":
@@ -378,7 +383,10 @@ export class OpencodeWorkerHandle implements WorkerHandle {
         if (!turn?.running || !turn.inboxId || data.sessionID !== this.session) return;
         const kind = event.type.startsWith("session.text.") ? "text" : event.type.startsWith("session.reasoning.") ? "thought" :
           event.type === "session.tool.called" ? "tool_started" : event.type === "session.tool.progress" ? "tool_output" : "tool_ended";
-        if (kind.startsWith("tool_") && typeof data.id !== "string") return;
+        if (kind.startsWith("tool_") && typeof data.id !== "string") {
+          this.emit({ type: "activity", native_turn_id: turn.inboxId, kind: "session_update" });
+          return;
+        }
         const tool = typeof data.id === "string" ? this.toolNames.get(data.id) ?? data.name : undefined;
         if (kind === "tool_ended" && typeof data.id === "string") this.toolNames.delete(data.id);
         const text = data.delta ?? (event.type === "session.tool.called" ? object(data.input).command :
@@ -391,6 +399,9 @@ export class OpencodeWorkerHandle implements WorkerHandle {
         this.fail({ type: "protocol_error" });
         return;
       default:
+        if (turn?.running && turn.inboxId && data.sessionID === this.session) {
+          this.emit({ type: "activity", native_turn_id: turn.inboxId, kind: "session_update" });
+        }
         return;
     }
   }

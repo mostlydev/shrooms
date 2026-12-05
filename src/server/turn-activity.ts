@@ -18,6 +18,10 @@ export class TurnObservation {
     return this.tools.values().next().value?.startedAt ?? null;
   }
 
+  hasPermission(id: string): boolean {
+    return this.permissions.has(id.slice(0, 512));
+  }
+
   activity(kind: TurnActivity, id = "", at = this.startedAt, label?: string): void {
     const key = id.slice(0, 512);
     switch (kind) {

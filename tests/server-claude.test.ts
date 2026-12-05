@@ -318,3 +318,23 @@ test("selects turn detail without forwarding foreign frames", async () => {
   expect(activity.every(event => Object.keys(event).every(key =>
     ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });
+
+test("reports session_update for non-delta stream, system, and assembled assistant frames without forwarding foreign sessions", async () => {
+  const f = fixture("activity-extra");
+  const handle = await f.start();
+  const { events } = f;
+  await handle.submit({ input_id: "i-extra", text: "activity-extra", mode: "start_turn" });
+  await until(() => events.some(event => event.type === "turn_completed"));
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["session_update", "i-extra", undefined],
+    ["session_update", "i-extra", undefined],
+    ["session_update", "i-extra", undefined],
+    ["text", "i-extra", undefined],
+    ["session_update", "i-extra", undefined],
+    ["session_update", "i-extra", undefined],
+    ["session_update", "i-extra", undefined],
+    ["session_update", "i-extra", undefined]
+  ]);
+  expect(activity.filter(event => event.kind === "session_update").every(event => event.detail === undefined)).toBe(true);
+});

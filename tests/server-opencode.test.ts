@@ -385,3 +385,17 @@ test("selects turn detail without forwarding foreign frames", async () => {
   expect(activity.every(event => Object.keys(event).every(key =>
     ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });
+
+test("reports session_update for tool input, status, and missing-id tool events without forwarding foreign sessions", async () => {
+  const { handle, events, until } = await start();
+  await handle.submit({ input_id: "i-extra", text: "activity-extra", mode: "start_turn" });
+  await until(() => events.some(event => event.type === "turn_completed"));
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["session_update", "inbox_1", undefined],
+    ["session_update", "inbox_1", undefined],
+    ["session_update", "inbox_1", undefined],
+    ["session_update", "inbox_1", undefined]
+  ]);
+  expect(activity.every(event => event.detail === undefined)).toBe(true);
+});

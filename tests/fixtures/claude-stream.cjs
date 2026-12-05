@@ -66,6 +66,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     out({ type: "user", session_id: session, message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "private-result" }] } });
     return result("success");
   }
+  if (mode === "activity-extra") {
+    const stream = (event, session_id = session) => out({ type: "stream_event", session_id, event });
+    stream({ type: "ping" }, "foreign");
+    out({ type: "system", subtype: "task_progress", session_id: "foreign" });
+    stream({ type: "content_block_start", index: 0, content_block: { type: "thinking" } });
+    stream({ type: "content_block_delta", delta: { type: "signature_delta", signature: "sig" } });
+    stream({ type: "ping" });
+    stream({ type: "content_block_delta", delta: { type: "text_delta", text: "streamed" } });
+    out({ type: "assistant", session_id: session, message: { content: [{ type: "text", text: "streamed" }] } });
+    out({ type: "tool_progress", session_id: session, tool_name: "Bash" });
+    out({ type: "system", subtype: "task_progress", session_id: session });
+    out({ type: "tool_use_summary", session_id: session, summary: "ran bash" });
+    return result("success");
+  }
   if (mode === "approval" || mode === "cancel" || mode === "long-approval" || mode === "huge-approval") {
     pendingTool = "perm-1";
     // A long command hides its end past any summary; a huge one is too large to review.

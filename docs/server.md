@@ -221,11 +221,16 @@ A restricted worker's permission prompts are denied automatically and recorded. 
 
 During a headless turn, `tt server status` and `/who` show the current phase
 (`model`, `tool`, or `permission`), the time since the turn began, and the time
-since the last observed activity. A quiet tool can still be running. A quiet
-model phase does not prove the model has stalled. Status JSON includes
-`generation.turn` with `phase`, `started_at`, and `last_event_at` only for an
-observed active turn. The server database stores only the activity times and
-phase. That metadata is also what `/who` shows.
+since the last observed activity. Every session-scoped harness event — including
+ACP `session/update` frames and notifications, stream-json control/progress and
+non-delta events, Codex thread/turn notifications, OpenCode session/tool-input
+events, and native approval settlements or refusals — refreshes
+`last_model_activity_at` (and `turn.last_event_at`) without adding metadata noise
+to the private turn log or resetting an active tool's `tool_started_at` clock. A
+quiet tool can still be running. A quiet model phase does not prove the model has
+stalled. Status JSON includes `generation.turn` with `phase`, `started_at`, and
+`last_event_at` only for an observed active turn. The server database stores only
+the activity times and phase. That metadata is also what `/who` shows.
 
 To inspect an individual worker:
 

@@ -130,6 +130,13 @@ const server = http.createServer((request, response) => {
           emit("session.tool.progress", { ...item, metadata: { output: "private-output" } });
           emit("session.tool.success", { ...item, content: ["private-result"] });
         }
+        if (text === "activity-extra") {
+          emit("session.status", { sessionID: "ses_other", status: "busy" });
+          emit("session.tool.input.started", { sessionID, id: "tool-2", name: "bash" });
+          emit("session.tool.input.delta", { sessionID, id: "tool-2", delta: "echo hi" });
+          emit("session.status", { sessionID, status: "running" });
+          emit("session.tool.progress", { sessionID, metadata: { output: "missing-id" } });
+        }
         if (text.includes("child-ask")) {
           sessions.set("ses_grandchild", { id: "ses_grandchild", parentID: "ses_child" });
           sessions.set("ses_child", { id: "ses_child", parentID: sessionID });

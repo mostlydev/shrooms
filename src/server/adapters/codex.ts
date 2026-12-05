@@ -304,7 +304,8 @@ class CodexHandle implements WorkerHandle {
   }
 
   private observeActivity(method: string, params: Json): void {
-    if (!this.turn || params.turnId !== this.turn) return;
+    if (!this.turn) return;
+    if (params.turnId !== undefined && params.turnId !== this.turn) return;
     const item = object(params.item);
     const kind = method === "item/agentMessage/delta" ? "text" :
       ["item/reasoning/textDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded"].includes(method) ? "thought" :
@@ -312,9 +313,11 @@ class CodexHandle implements WorkerHandle {
           ["item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/mcpToolCall/progress"].includes(method) ? "tool_output" :
             typeof item.type === "string" && TOOL_ITEMS.has(item.type)
               ? method === "item/started" ? "tool_started" : method === "item/completed" ? "tool_ended" : null : null;
-    if (!kind) return;
     const id = typeof item.id === "string" ? item.id : params.itemId;
-    if (kind.startsWith("tool_") && typeof id !== "string") return;
+    if (!kind || (kind.startsWith("tool_") && typeof id !== "string")) {
+      this.emit({ type: "activity", native_turn_id: this.turn, kind: "session_update" });
+      return;
+    }
     const tool = kind.startsWith("tool_") ? item.tool ?? item.type : undefined;
     const text = params.delta ?? params.message ?? (kind === "tool_started" ? item.command :
       kind === "tool_ended" && item.type !== "commandExecution" ? object(item.result).content : undefined);
@@ -355,6 +358,7 @@ class CodexHandle implements WorkerHandle {
       this.emit({ type: "state", state: "disconnected" });
     } else if (method === "error") {
       if (authenticationError(params.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+      else this.observeActivity(method, params);
     } else {
       this.observeActivity(method, params);
     }
