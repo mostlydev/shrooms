@@ -138,12 +138,12 @@ posix("real ACP interrupts, writes the steer first and accepts it only on a link
   await f.live.submit({ input_id: "agy-first", text: "wait", mode: "start_turn" });
   await ticklessWait(() => f.store.latestGeneration(f.worker)?.state === "busy");
   f.olderInput();
+  const prompts = () => f.frames().filter(frame => frame.method === "session/prompt").map(frame => frame.params.prompt[0].text);
   const rid = f.steer("fixture delay acceptance", true);
   await ticklessWait(() => {
     const row = f.store.controlRequest(rid);
-    return Boolean(row?.input_id && f.store.inputRow(row.input_id, f.worker, 1)?.state === "written");
+    return prompts().length === 2 && Boolean(row?.input_id && f.store.inputRow(row.input_id, f.worker, 1)?.state === "written");
   });
-  const prompts = () => f.frames().filter(frame => frame.method === "session/prompt").map(frame => frame.params.prompt[0].text);
   expect(prompts()).toEqual(["wait", expect.stringContaining("fixture delay acceptance")]);
   expect(f.frames().filter(frame => frame.method === "session/cancel")).toHaveLength(1);
   expect(f.store.controlRequest(rid)).toMatchObject({ state: "running", outcome: null, delivery_mode: "after_interrupt" });
