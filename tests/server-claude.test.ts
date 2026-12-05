@@ -299,3 +299,19 @@ test("the server enrols a fresh Claude worker with one bootstrap turn", async ()
   expect(prompts).toHaveLength(1);
   expect(prompts[0].message.content).toContain("tt join --json");
 });
+
+test("observes this turn without forwarding frame content", async () => {
+  const f = fixture("activity");
+  const handle = await f.start();
+  const { events } = f;
+  await handle.submit({ input_id: "i-observe", text: "activity", mode: "start_turn" });
+  await until(() => events.some(event => event.type === "turn_completed"));
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["text", "i-observe", undefined],
+    ["tool_started", "i-observe", "tool-1"],
+    ["tool_output", "i-observe", "tool-1"],
+    ["tool_ended", "i-observe", "tool-1"]
+  ]);
+  expect(JSON.stringify(activity)).not.toContain("private-");
+});

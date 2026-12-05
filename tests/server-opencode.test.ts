@@ -368,3 +368,17 @@ exec ${shellLiteral(process.execPath)} ${shellLiteral(fixture)} "$@"
   }
   expect(fs.existsSync(policy.policyFile)).toBe(false);
 });
+
+test("observes this turn without forwarding frame content", async () => {
+  const { handle, events, until } = await start();
+  await handle.submit({ input_id: "i-observe", text: "activity", mode: "start_turn" });
+  await until(() => events.some(event => event.type === "turn_completed"));
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["text", "inbox_1", undefined],
+    ["tool_started", "inbox_1", "tool-1"],
+    ["tool_output", "inbox_1", "tool-1"],
+    ["tool_ended", "inbox_1", "tool-1"]
+  ]);
+  expect(JSON.stringify(activity)).not.toContain("private-");
+});

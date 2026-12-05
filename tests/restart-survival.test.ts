@@ -45,6 +45,7 @@ class SimulatedHandle implements WorkerHandle {
   }
   sessionId(): string | null { return this.session; }
   onEvent(listener: (event: WorkerEvent) => void): void { this.listeners.push(listener); }
+  emit(event: WorkerEvent): void { for (const listener of this.listeners) listener(event); }
   async submit(): Promise<"accepted"> { return "accepted"; }
   async interrupt(): Promise<"not_busy"> { return "not_busy"; }
   async answerApproval(): Promise<void> {}
@@ -62,6 +63,7 @@ type StartOutcome =
 
 class ScriptedAdapter implements HarnessAdapter {
   readonly calls: Array<{ workerId: string; generation: number; resume?: string; at: number }> = [];
+  readonly handles = new Map<string, SimulatedHandle>();
   readonly livePids = new Set<number>();
   inFlight = 0;
   maxInFlight = 0;
@@ -103,6 +105,7 @@ class ScriptedAdapter implements HarnessAdapter {
       onSpawn(child);
       const session = spec.resume_session_id ?? next.session ?? `${this.harness}-${spec.worker_id}-s1`;
       const handle = new SimulatedHandle(spec, generation, pid, session);
+      this.handles.set(spec.worker_id, handle);
       const origStop = handle.stop.bind(handle);
       handle.stop = async () => {
         this.livePids.delete(pid);
@@ -651,4 +654,52 @@ describe("G9 Slice 1: simulated restart survival", () => {
     expect(h.store.worker("w1")).toMatchObject({ restart_next: 1, fresh_next: 1, hold_reason: null });
     expect(h.store.latestGeneration("w1")?.ended_at).not.toBeNull();
   });
+});
+
+test("G11 S1 distinguishes quiet tools and quiet model time, and starts observation cleanly after a reboot", async () => {
+  const h = createRestartHarness();
+  const id = "w-watch";
+  h.addWorker(id, "codex");
+  h.boot();
+  await h.settle();
+  const handle = h.adapters.codex.handles.get(id)!;
+  const started = h.now().toISOString();
+  const current = () => readServerWorkers(h.store.db)[0].generation?.turn;
+  const emit = (kind: "text" | "tool_started" | "tool_output" | "tool_ended" | "permission_requested" | "permission_resolved",
+    item?: string, turn = "one") => handle.emit({ type: "activity", native_turn_id: turn, kind, activity_id: item });
+  handle.emit({ type: "turn_started", native_turn_id: "one" });
+  expect(current()).toEqual({ phase: "model", started_at: started, last_event_at: started });
+  h.advance(2_000);
+  emit("tool_started", "content-marker-one");
+  emit("tool_started", "content-marker-two");
+  h.advance(3_000);
+  emit("permission_requested", "content-marker-permission");
+  expect(current()?.phase).toBe("permission");
+  emit("permission_resolved", "content-marker-permission");
+  expect(current()?.phase).toBe("tool");
+  h.advance(3_000);
+  emit("tool_ended", "content-marker-one");
+  emit("text", undefined, "old-turn");
+  handle.emit({ type: "turn_completed", native_turn_id: "old-turn", outcome: "success" });
+  expect(current()).toEqual({ phase: "tool", started_at: started, last_event_at: h.now().toISOString() });
+  emit("tool_output", "content-marker-two");
+  h.advance(9_000);
+  const view = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: readServerWorkers(h.store.db) }, {
+    membersForSession: () => [], memberAlive: () => false,
+    roomForPath: (room_path) => ({ room_path, room_id: null })
+  });
+  expect(headlessWhoLines(view.workers, String, h.now())[0]).toContain("tool · turn 17s · last event 9s ago");
+  expect(JSON.stringify(h.store.latestGeneration(id))).not.toContain("content-marker");
+  expect(JSON.stringify(h.store.db.prepare("SELECT * FROM audit").all())).not.toContain("content-marker");
+  emit("tool_ended", "content-marker-two");
+  expect(current()).toEqual({ phase: "model", started_at: started, last_event_at: h.now().toISOString() });
+  handle.emit({ type: "turn_completed", native_turn_id: "one", outcome: "success" });
+  expect(current()).toBeUndefined();
+  handle.emit({ type: "turn_started", native_turn_id: "two" });
+  await h.shutdown();
+  expect(h.store.latestGeneration(id)).toMatchObject({ generation: 1, turn_started_at: null, turn_phase: null });
+  h.boot();
+  await h.settle();
+  expect(h.store.latestGeneration(id)).toMatchObject({ generation: 2, turn_started_at: null, turn_phase: null });
+  expect(current()).toBeUndefined();
 });

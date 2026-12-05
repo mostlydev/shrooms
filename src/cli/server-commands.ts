@@ -30,6 +30,7 @@ import { ServerStore, type GenerationRow } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
+import { formatWorkerTurn } from "./worker-turn-format.js";
 import { hasUnrestrictedPermissions, readServerDaemonStatus, readServerWorkers } from "../server/snapshot.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
@@ -707,16 +708,24 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const status = describeStatus(store);
       const liveness = options.liveness ?? systemProcessLiveness();
       const socketPath = resolveLiveServerSocket(paths, liveness);
+      const daemon = readServerDaemonStatus(paths.lock, liveness);
+      const workers: typeof status.workers = daemon === "running" ? status.workers : status.workers.map(w => {
+        if (!w.generation?.turn) return w;
+        const { turn: _turn, ...generation } = w.generation;
+        return { ...w, generation };
+      });
       const result = action === "approvals" ? { recent_requests: status.recent_requests }
-        : { daemon: readServerDaemonStatus(paths.lock, liveness), socket_path: socketPath, ...status };
+        : { daemon, socket_path: socketPath, ...status, workers };
       printResult(parsed, result, () => {
         if (action === "approvals") {
           return status.recent_requests.map((a) => `${a.approval_id}  ${a.worker_id}#${a.generation}  ${a.status}  ${displayText(a.tool, 80)}: ${displayText(a.summary, 500)}`)
             .join("\n") || "No permission requests.";
         }
-        const workerLines = status.workers.map((w) => `${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
+        const now = new Date();
+        const workerLines = workers.map((w) => `${w.worker_id}  ${w.harness}  ${w.desired}${w.hold_reason ? ` (held: ${w.hold_reason})` : ""}  ` +
           `${w.generation ? `#${w.generation.generation} ${w.generation.state}` : "never started"}${w.stop_reason ? ` · ${w.stop_reason}` : ""}` +
           `${w.restart_pending ? " · restart pending" : ""}` +
+          `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
           `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? `  ${w.queued_inputs} queued` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +

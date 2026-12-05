@@ -7,7 +7,7 @@ import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type SpawnedProcess,
-  type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
+  type TurnActivity, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 
 // Claude Code headless: `claude -p` speaking stream-json on stdin and stdout,
@@ -134,7 +134,7 @@ export class ClaudeAdapter implements HarnessAdapter {
         token: spec.server_env.TT_SERVER_TOKEN }) : null;
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const args = [...(this.options.argsPrefix ?? []), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-      "--verbose", "--setting-sources", "user,project,local", "--permission-mode", spec.permissions.mode,
+      "--verbose", "--include-partial-messages", "--setting-sources", "user,project,local", "--permission-mode", spec.permissions.mode,
       "--permission-prompt-tool", "stdio", ...(spec.model ? ["--model", spec.model] : []),
       ...(spec.resume_session_id ? ["--resume", session] : ["--session-id", session])];
     const handle = new ClaudeHandle(spec, generation, session, this.options);
@@ -271,18 +271,53 @@ class ClaudeHandle implements WorkerHandle {
       else waiter.reject(new ControlError("Claude rejected the control request.", "rejected", waiter.method));
       return;
     }
-    if (type === "control_request") { this.request(message); return; }
+    if (type === "control_request") {
+      if (object(message.request).subtype === "can_use_tool") this.observeStart();
+      this.request(message);
+      return;
+    }
     if (type === "control_cancel_request") {
       const id = typeof message.request_id === "string" ? message.request_id : null;
       if (id && this.pendingApprovals.delete(id)) this.emit({ type: "approval_resolved", native_request_id: id });
       return;
     }
     if (type === "result") { this.finish(message); return; }
-    // Any other output belongs to the running turn: its first sign is the start.
-    if (this.turn && !this.turn.started && (type === "system" || type === "assistant" || type === "user" || type === "stream_event")) {
-      this.turn.started = true;
-      this.emit({ type: "turn_started", native_turn_id: this.turn.input_id, input_id: this.turn.input_id });
+    if (message.session_id !== undefined && message.session_id !== this.session) return;
+    if (type === "system" || type === "assistant" || type === "user" || type === "stream_event" || type === "tool_progress") {
+      this.observeStart();
     }
+    const turn = this.turn;
+    if (!turn) return;
+    const activity = (kind: TurnActivity, id?: unknown) => {
+      this.emit({ type: "activity", native_turn_id: turn.input_id, kind,
+        activity_id: typeof id === "string" ? id : undefined });
+    };
+    if (type === "stream_event") {
+      const event = object(message.event);
+      const delta = object(event.delta);
+      if (event.type === "content_block_delta") {
+        if (delta.type === "text_delta" || delta.type === "input_json_delta") activity("text");
+        else if (delta.type === "thinking_delta") activity("thought");
+      }
+    } else if (type === "assistant" || type === "user") {
+      const content = object(message.message).content;
+      for (const raw of Array.isArray(content) ? content : []) {
+        const block = object(raw);
+        if (type === "assistant" && block.type === "text") activity("text");
+        if (type === "assistant" && block.type === "thinking") activity("thought");
+        if (type === "assistant" && block.type === "tool_use" && typeof block.id === "string") activity("tool_started", block.id);
+        if (type === "user" && block.type === "tool_result" && typeof block.tool_use_id === "string") activity("tool_ended", block.tool_use_id);
+      }
+    } else if (type === "tool_progress" && typeof message.tool_use_id === "string") {
+      activity("tool_output", message.tool_use_id);
+    }
+  }
+
+  private observeStart(): void {
+    const turn = this.turn;
+    if (!turn || turn.started) return;
+    turn.started = true;
+    this.emit({ type: "turn_started", native_turn_id: turn.input_id, input_id: turn.input_id });
   }
 
   private request(message: Json): void {

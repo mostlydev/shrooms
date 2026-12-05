@@ -946,14 +946,18 @@ describe("review regressions", () => {
     await server.submit("w1", "work", "start_turn", "review");
     expect(store.latestGeneration("w1")).toMatchObject({
       state: "busy",
+      turn_phase: "model",
+      turn_started_at: "2026-04-01T10:01:00.000Z",
       last_model_activity_at: "2026-04-01T10:01:00.000Z"
     });
-    // A later turn_started for the same turn preserves the initial turn-start timestamp.
+    // The native start confirms activity, without moving the original write time.
     tickMs = Date.parse("2026-04-01T10:03:00.000Z");
     adapter.last.emit({ type: "turn_started", native_turn_id: "turn-1", input_id: "input-1" });
     expect(store.latestGeneration("w1")).toMatchObject({
       state: "busy",
-      last_model_activity_at: "2026-04-01T10:01:00.000Z"
+      turn_phase: "model",
+      turn_started_at: "2026-04-01T10:01:00.000Z",
+      last_model_activity_at: "2026-04-01T10:03:00.000Z"
     });
     tickMs = Date.parse("2026-04-01T10:04:00.000Z");
     adapter.last.emit({ type: "turn_completed", native_turn_id: "turn-1", outcome: "success" });

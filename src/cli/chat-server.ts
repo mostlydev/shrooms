@@ -2,8 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
 import { holdRemedy } from "../server/hold-remedy.js";
-import { snapshotProblem, type ServerDaemonStatus, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
+import { snapshotProblem, type ServerDaemonStatus, type ServerSnapshot, type ServerWorkerStatus, type WorkerTurnStatus } from "../server/snapshot.js";
 import type { GenerationState, HoldReason } from "../server/state.js";
+import { formatWorkerTurn } from "./worker-turn-format.js";
 import { formatDuration, type BusyMemberInfo } from "./chat-format.js";
 import type { NavigatorRoom } from "./room-navigator.js";
 
@@ -50,6 +51,7 @@ export interface HeadlessWorker {
   start_error?: string;
   unrestricted?: boolean;
   busy_since: string | null;
+  turn?: WorkerTurnStatus;
   queued_inputs: number;
   denied_requests: number;
   uncertain_inputs: number;
@@ -179,7 +181,9 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       start_error: worker.start_error,
       ...(worker.start_remedy ? { remedy: worker.start_remedy } : {}),
       unrestricted: worker.unrestricted,
-      busy_since: busy && worker.generation?.ended_at === null ? worker.generation.last_model_activity_at : null,
+      busy_since: busy && worker.generation?.ended_at === null
+        ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,
+      ...(busy && worker.generation?.turn ? { turn: worker.generation.turn } : {}),
       queued_inputs: worker.queued_inputs,
       denied_requests: worker.denied_requests,
       uncertain_inputs: worker.uncertain_inputs
@@ -237,11 +241,12 @@ export function headlessWhoLines(
   now?: Date
 ): string[] {
   return workers.map((worker) => {
-    const stateLabel = now && worker.busy_since && (worker.state === "working" || worker.state === "denying a prompt")
+    const stateLabel = !worker.turn && now && worker.busy_since && (worker.state === "working" || worker.state === "denying a prompt")
       ? `${worker.state} ${formatDuration(now, worker.busy_since)}`
       : worker.state;
     const where = worker.agent_id ? `joined as ${nameOf(worker.agent_id)}` : "not joined";
     const extras = [
+      worker.turn ? (now ? formatWorkerTurn(now, worker.turn) : worker.turn.phase) : "",
       worker.unrestricted ? "unrestricted" : "",
       worker.start_error ?? "",
       worker.queued_inputs ? `${worker.queued_inputs} queued` : "",
