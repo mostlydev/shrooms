@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
-import { holdRemedy } from "../server/hold-remedy.js";
-import { snapshotProblem, type ServerDaemonStatus, type ServerSnapshot, type ServerWorkerStatus, type WorkerTurnStatus } from "../server/snapshot.js";
-import type { GenerationState, HoldReason } from "../server/state.js";
+import { holdRemedy, staleLabel, staleRemedy, type StaleReason } from "../server/hold-remedy.js";
+import { isRunningWorker, snapshotProblem, withRoomStaleness, type ServerDaemonStatus, type ServerSnapshot,
+  type ServerWorkerStatus, type WorkerTurnStatus } from "../server/snapshot.js";
+import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { formatDuration, type BusyMemberInfo } from "./chat-format.js";
 import type { NavigatorRoom } from "./room-navigator.js";
@@ -44,6 +45,12 @@ export interface HeadlessWorker {
   agent_id: string | null;
   state: string;
   held: HoldReason | null;
+  desired?: DesiredState;
+  /** Its folder is gone; any hold it had is kept in `held`. */
+  folder_missing?: boolean;
+  /** Looks abandoned (see hold-remedy.ts); never removed automatically. */
+  stale_reason?: StaleReason | null;
+  hold_boot_count?: number;
   /** The operator has to act: held, signed out, or its server isn't running. */
   blocked: boolean;
   /** The command, or step, that unblocks it. */
@@ -118,9 +125,15 @@ export function unopenedHeadlessRooms(openPaths: ReadonlySet<string>, view: Head
 
 export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStatus):
   Pick<HeadlessWorker, "state" | "held" | "blocked" | "remedy"> {
+  // A stale worker offers its hold's fix and removal as the alternative.
+  const stale = worker.stale_reason
+    ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired, worker.start_remedy) : null;
   if (worker.hold_reason) {
     return { state: `held: ${worker.hold_reason}`, held: worker.hold_reason, blocked: true,
-      remedy: holdRemedy(worker.worker_id, worker.hold_reason) };
+      remedy: stale ?? holdRemedy(worker.worker_id, worker.hold_reason) };
+  }
+  if (worker.folder_missing && worker.desired !== "stopped") {
+    return { state: worker.desired === "paused" ? "paused" : "folder missing", held: null, blocked: worker.desired === "running", remedy: stale };
   }
   if (worker.desired === "paused") return { state: "paused", held: null, blocked: false, remedy: null };
   if (worker.pane_handoff) {
@@ -161,14 +174,23 @@ function joinedMember(worker: ServerWorkerStatus, lookups: HeadlessLookups) {
 export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: HeadlessLookups): HeadlessView {
   if (snapshot.kind === "none") return EMPTY_HEADLESS_VIEW;
   if (snapshot.kind !== "ready") return { workers: [], notice: snapshotProblem(snapshot) };
-  const workers = snapshot.workers.map((worker): HeadlessWorker => {
+  const workers = snapshot.workers.map((read): HeadlessWorker => {
     let member: ReturnType<typeof joinedMember> = null;
-    try { member = joinedMember(worker, lookups); } catch { /* treated as not joined */ }
+    try { member = joinedMember(read, lookups); } catch { /* treated as not joined */ }
     let room: { room_path: string; room_id: string | null };
+    // Whether an open room matches its folder; unknown when the lookup failed.
+    let roomOpen: boolean | null = true;
     if (member) room = { room_path: member.canonical_path, room_id: member.room_id };
     else {
-      try { room = lookups.roomForPath(worker.cwd); } catch { room = { room_path: worker.cwd, room_id: null }; }
+      try {
+        room = lookups.roomForPath(read.cwd);
+        roomOpen = room.room_id !== null;
+      } catch {
+        room = { room_path: read.cwd, room_id: null };
+        roomOpen = null;
+      }
     }
+    const [worker] = withRoomStaleness([read], () => roomOpen);
     const stateInfo = workerState(worker, snapshot.daemon);
     const busy = stateInfo.state === "working" || stateInfo.state === "denying a prompt";
     return {
@@ -178,8 +200,12 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       open_path: worker.cwd,
       agent_id: member?.agent_id ?? null,
       ...stateInfo,
+      desired: worker.desired,
+      folder_missing: worker.folder_missing,
+      stale_reason: worker.stale_reason,
+      hold_boot_count: worker.hold_boot_count,
       start_error: worker.start_error,
-      ...(worker.start_remedy ? { remedy: worker.start_remedy } : {}),
+      ...(worker.start_remedy && !worker.stale_reason ? { remedy: worker.start_remedy } : {}),
       unrestricted: worker.unrestricted,
       busy_since: busy && worker.generation?.ended_at === null
         ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,
@@ -199,8 +225,33 @@ export function workersInRoom(view: HeadlessView, room: { room_id: string | null
     : worker.room_path === room.room_path);
 }
 
-export function headlessCounts(workers: readonly HeadlessWorker[]): { headless: number; blocked: number } {
-  return { headless: workers.length, blocked: workers.filter((worker) => worker.blocked).length };
+export interface HeadlessCounts {
+  /** Workers that should run and can: never held, paused, stopped or missing their folder. */
+  headless: number;
+  blocked: number;
+  held: number;
+  stale: number;
+  missing: number;
+}
+
+export function headlessCounts(workers: readonly HeadlessWorker[]): HeadlessCounts {
+  return {
+    headless: workers.filter((worker) => isRunningWorker({ desired: worker.desired ?? "running", hold_reason: worker.held,
+      folder_missing: worker.folder_missing ?? false })).length,
+    blocked: workers.filter((worker) => worker.blocked).length,
+    held: workers.filter((worker) => worker.held).length,
+    stale: workers.filter((worker) => worker.stale_reason).length,
+    missing: workers.filter((worker) => worker.folder_missing).length
+  };
+}
+
+/** The held, stale and missing counts a room row shows after its running count; empty when none. */
+export function headlessCountParts(counts: Pick<HeadlessCounts, "held" | "stale" | "missing">): string[] {
+  return [
+    ...(counts.held ? [`${counts.held} held`] : []),
+    ...(counts.stale ? [`${counts.stale} stale`] : []),
+    ...(counts.missing ? [`${counts.missing} folder missing`] : [])
+  ];
 }
 
 /**
@@ -247,6 +298,8 @@ export function headlessWhoLines(
     const where = worker.agent_id ? `joined as ${nameOf(worker.agent_id)}` : "not joined";
     const extras = [
       worker.turn ? (now ? formatWorkerTurn(now, worker.turn) : worker.turn.phase) : "",
+      worker.folder_missing && worker.held ? "folder missing" : "",
+      worker.stale_reason ? `stale: ${staleLabel(worker.stale_reason, worker.hold_boot_count)}` : "",
       worker.unrestricted ? "unrestricted" : "",
       worker.start_error ?? "",
       worker.queued_inputs ? `${worker.queued_inputs} queued` : "",

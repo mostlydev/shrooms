@@ -225,6 +225,42 @@ describe("controls", () => {
     expect(await run(["gc"], { "dry-run": true })).toEqual({ workers: [], guardians: [] });
   });
 
+  test("status shows held, stale and folder-missing workers apart from running ones, with each stale worker's choices", async () => {
+    const { cwd, run, runText, store } = setup();
+    const root = path.dirname(cwd);
+    const folder = (name: string) => { const dir = path.join(root, name); fs.mkdirSync(dir); return dir; };
+    const roomless = folder("roomless");
+    const gone = folder("gone");
+    await run(["add", "w-ok"], { harness: "claude", cwd, restricted: true });
+    await run(["add", "w-auth"], { harness: "claude", cwd, restricted: true });
+    await run(["add", "w-gone"], { harness: "claude", cwd: gone, restricted: true });
+    await run(["add", "w-roomless"], { harness: "claude", cwd: roomless, restricted: true });
+    const service = new TalkingStickService({ dataDir: path.join(root, "data") });
+    service.joinPath({ agent_id: "codex:member", context_path: cwd });
+    service.joinPath({ agent_id: "codex:member", context_path: gone });
+    service.close();
+    const db = store();
+    db.hold("w-auth", "auth_required", "t");
+    db.hold("w-gone", "resume_failed", "t");
+    db.hold("w-roomless", "crash_loop", "t");
+    fs.rmSync(gone, { recursive: true });
+
+    const json = await run(["status"]);
+    expect(json.summary).toEqual({ total: 4, running: 1, held: 3, stale: 2, folder_missing: 1, paused: 0, stopped: 0 });
+    const byId = new Map((json.workers as Array<{ worker_id: string }>).map((worker) => [worker.worker_id, worker]));
+    expect(byId.get("w-auth")).toMatchObject({ hold_reason: "auth_required", folder_missing: false, stale: false, stale_reason: null });
+    expect(byId.get("w-gone")).toMatchObject({ hold_reason: "resume_failed", folder_missing: true, stale: true, stale_reason: "folder_missing" });
+    expect(byId.get("w-roomless")).toMatchObject({ hold_reason: "crash_loop", stale: true, stale_reason: "room_missing" });
+
+    const text = await runText(["status"]);
+    expect(text).toContain("Workers: 1 running · 3 held · 2 stale · 1 folder missing");
+    expect(text).toContain("w-gone  claude  running (held: resume_failed)  never started · folder missing · stale\n" +
+      "  next: restore the folder, then tt server restart w-gone --fresh; or remove it: tt server stop w-gone, then tt server remove w-gone");
+    expect(text).toContain("w-roomless  claude  running (held: crash_loop)  never started · stale: no open room\n" +
+      "  next: tt server resume w-roomless; or remove it: tt server stop w-roomless, then tt server remove w-roomless");
+    expect(text).not.toMatch(/w-auth[^\n]*\n  next:/);
+  });
+
   test("status keeps its worker JSON shape and omits the chat process binding", async () => {
     const { cwd, run, runText, store } = setup();
     await run(["add", "w1"], { harness: "claude", cwd, restricted: true });
@@ -233,9 +269,11 @@ describe("controls", () => {
     expect(await run(["status"])).toEqual({
       daemon: "stopped",
       socket_path: null,
+      summary: { total: 1, running: 1, held: 0, stale: 0, folder_missing: 0, paused: 0, stopped: 0 },
       workers: [{
         worker_id: "w1", harness: "claude", cwd, desired: "running", desired_version: 1,
         hold_reason: null, next_start_at: null, queued_inputs: 0, uncertain_inputs: 0, denied_requests: 0,
+        folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
         generation: { generation: 1, state: "idle", pid: 12, session_id: "session", started_at: "started", ended_at: null, last_model_activity_at: null }
       }],
       recent_requests: []
@@ -626,6 +664,11 @@ describe("launchd", () => {
     db.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
     db.addWorker({ worker_id: "w2", harness: "codex", cwd, permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, "human:op", "t");
     db.setDesired("w2", "stopped", "human:op", "t");
+    // A held worker and one whose folder is gone do not start again, so they are not counted.
+    db.addWorker({ worker_id: "w3", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
+    db.hold("w3", "auth_required", "t");
+    db.addWorker({ worker_id: "w4", harness: "claude", cwd: path.join(root, "missing"), permissions: { harness: "claude", mode: "default" },
+      env: [] }, "human:op", "t");
     const stateRoot = serverRootFor(dataDir);
     const paths = serverPaths(stateRoot.dir);
     fs.writeFileSync(paths.lock, JSON.stringify({ pid: 43210, process_started_at: "Sat Nov 28 10:00:00 2026" }));

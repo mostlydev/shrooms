@@ -11,14 +11,13 @@ import { ClaudeAdapter } from "../src/server/adapters/claude.js";
 import { CodexAdapter } from "../src/server/adapters/codex.js";
 import { GrokAdapter } from "../src/server/adapters/grok.js";
 import { BOOT_STAGGER_MS, Server, type ProcessLivenessReader, type ServerOptions } from "../src/server/daemon.js";
-import { holdKind } from "../src/server/hold-remedy.js";
-import { heldWorkerNoticeText } from "../src/server/room-bridge.js";
+import { holdKind, STALE_HOLD_BOOT_COUNT } from "../src/server/hold-remedy.js";
+import { createRoomBridge, heldWorkerNoticeText } from "../src/server/room-bridge.js";
 import { readTurnLog, workerTurnLogPath } from "../src/server/turn-log.js";
-import { TalkingStickService } from "../src/service.js";
-import { createRoomBridge } from "../src/server/room-bridge.js";
-import { readServerWorkers } from "../src/server/snapshot.js";
+import { readServerWorkers, withRoomStaleness, workerTotals } from "../src/server/snapshot.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
-import { headlessWhoLines, routeHeadlessWorkers, workerState } from "../src/cli/chat-server.js";
+import { headlessCounts, headlessWhoLines, routeHeadlessWorkers, workerState } from "../src/cli/chat-server.js";
+import { TalkingStickService, type NativeWakeRequest } from "../src/index.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -172,11 +171,11 @@ function createRestartHarness(options: {
   };
   cleanup.push(() => shutdown());
 
-  const addWorker = (workerId: string, harness: "claude" | "codex" | "grok") => {
+  const addWorker = (workerId: string, harness: "claude" | "codex" | "grok", cwd = project) => {
     const permissions = harness === "codex"
       ? { harness: "codex" as const, sandbox: "workspace-write" as const, approval: "on-request" as const }
       : { harness, mode: "default" as const };
-    store.addWorker({ worker_id: workerId, harness, cwd: project, permissions, env: [] }, OP, now().toISOString());
+    store.addWorker({ worker_id: workerId, harness, cwd, permissions, env: [] }, OP, now().toISOString());
   };
 
   /** Runs ticks advancing the fake clock until no due work or nextStartDelay remains (bounded). */
@@ -656,6 +655,421 @@ describe("G9 Slice 1: simulated restart survival", () => {
 
     expect(h.store.worker("w1")).toMatchObject({ restart_next: 1, fresh_next: 1, hold_reason: null });
     expect(h.store.latestGeneration("w1")?.ended_at).not.toBeNull();
+  });
+});
+
+describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
+  const KEEPER_HOST = "stale-host";
+
+  /** The restart harness plus a room service, its bridge and keepers on codex_queue endpoints. */
+  function withRooms(h: ReturnType<typeof createRestartHarness>) {
+    const dataDir = path.join(h.root, "data");
+    const requests: NativeWakeRequest[] = [];
+    let keeperLiveness: "alive" | "gone" = "alive";
+    const service = new TalkingStickService({ dataDir, hostId: KEEPER_HOST, now: h.now,
+      processLivenessChecker: () => keeperLiveness,
+      nativeWakeTransport: { deliver: (request) => {
+        if (request.transport === "codex_queue" && !request.on_queue?.()) return { outcome: "failed", error: "not_admitted" };
+        requests.push(request);
+        return { outcome: "queued" };
+      } } });
+    cleanup.push(() => service.close());
+    const folder = (name: string) => {
+      const dir = path.join(h.root, name);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+    const room = (dir: string) => service.joinPath({ agent_id: "codex:member", context_path: dir }).room_id;
+    const keeper = (alias: string, rooms: string[]) => {
+      service.registerKeeper({ alias, agent_id: `codex:${alias}`, endpoint: { transport: "codex_queue", address: alias, secret: null,
+        harness_session_id: `harness:${alias}`, host_id: KEEPER_HOST, pid: 4000 + alias.length, process_started_at: "exact start" } });
+      for (const id of rooms) service.setRoomKeeper({ room_id: id, agent_id: OP, alias });
+    };
+    const bridge = createRoomBridge(service, { dataDir, hostId: KEEPER_HOST });
+    const held = (id: string, cwd: string, reason: Parameters<ServerStore["hold"]>[1]) => {
+      h.addWorker(id, "claude", cwd);
+      h.store.hold(id, reason, h.now().toISOString());
+    };
+    const events = (roomId: string) => service.db.prepare<[string], { event_seq: number; payload_json: string }>(
+      "SELECT event_seq, payload_json FROM room_events WHERE room_id = ? AND event_type = 'worker_held' ORDER BY event_seq").all(roomId);
+    return { service, requests, folder, room, keeper, bridge, held, events,
+      setKeeperLiveness: (value: "alive" | "gone") => { keeperLiveness = value; } };
+  }
+
+  test("stale rule: a missing folder with no prior hold is held and stale; a prior hold is kept and both are shown", async () => {
+    const h = createRestartHarness();
+    const gone = path.join(h.root, "gone");
+    const goneHeld = path.join(h.root, "gone-held");
+    fs.mkdirSync(gone);
+    fs.mkdirSync(goneHeld);
+    h.addWorker("w-plain", "claude", gone);
+    h.addWorker("w-auth", "claude", goneHeld);
+    h.store.hold("w-auth", "auth_required", "t");
+    fs.rmSync(gone, { recursive: true });
+    fs.rmSync(goneHeld, { recursive: true });
+
+    const server = h.boot();
+    await server.tick();
+    expect(h.store.worker("w-plain")?.hold_reason).toBe("folder_missing");
+    // A folder that disappears never overwrites the hold the worker already had.
+    expect(h.store.worker("w-auth")?.hold_reason).toBe("auth_required");
+
+    const [auth, plain] = readServerWorkers(h.store.db);
+    expect(plain).toMatchObject({ hold_reason: "folder_missing", folder_missing: true, stale: true, stale_reason: "folder_missing" });
+    expect(auth).toMatchObject({ hold_reason: "auth_required", folder_missing: true, stale: true, stale_reason: "folder_missing" });
+    expect(workerState(auth, "running")).toEqual({ state: "held: auth_required", held: "auth_required", blocked: true,
+      remedy: "restore the folder, then tt server resume w-auth; or remove it: tt server stop w-auth, then tt server remove w-auth" });
+    const view = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: [auth] }, {
+      membersForSession: () => [], memberAlive: () => false, roomForPath: () => ({ room_path: goneHeld, room_id: "room" }) });
+    expect(headlessWhoLines(view.workers, (id) => id)[0]).toBe("w-auth (claude) · held: auth_required · not joined · " +
+      "folder missing · stale: folder missing → restore the folder, then tt server resume w-auth; " +
+      "or remove it: tt server stop w-auth, then tt server remove w-auth");
+  });
+
+  test("stale rule: a held worker with no open room is room_missing; a folder that is gone still takes precedence", () => {
+    const h = createRestartHarness();
+    h.addWorker("w-held", "claude");
+    h.addWorker("w-ok", "codex");
+    h.store.hold("w-held", "resume_failed", "t");
+    const workers = withRoomStaleness(readServerWorkers(h.store.db), () => false);
+    expect(workers.find((w) => w.worker_id === "w-held")).toMatchObject({ stale: true, stale_reason: "room_missing" });
+    // Only a held worker is stale for want of a room.
+    expect(workers.find((w) => w.worker_id === "w-ok")).toMatchObject({ stale: false, stale_reason: null });
+    // An unknown room answer never guesses room_missing.
+    expect(withRoomStaleness(readServerWorkers(h.store.db), () => null).find((w) => w.worker_id === "w-held"))
+      .toMatchObject({ stale: false, stale_reason: null });
+    fs.rmSync(h.project, { recursive: true });
+    expect(withRoomStaleness(readServerWorkers(h.store.db), () => false).find((w) => w.worker_id === "w-held"))
+      .toMatchObject({ hold_reason: "resume_failed", stale_reason: "folder_missing" });
+  });
+
+  test("stale rule: held across STALE_HOLD_BOOT_COUNT startups is stale, and the count resets when the hold clears", async () => {
+    expect(STALE_HOLD_BOOT_COUNT).toBe(2);
+    const h = createRestartHarness();
+    h.addWorker("w1", "claude");
+    h.addWorker("w2", "claude");
+    h.store.hold("w1", "auth_required", "t");
+    h.store.hold("w2", "crash_loop", "t");
+    const status = (id: string) => readServerWorkers(h.store.db).find((w) => w.worker_id === id)!;
+
+    h.boot();
+    expect(status("w1")).toMatchObject({ hold_boot_count: 1, stale: false, stale_reason: null });
+    await h.shutdown();
+    h.boot();
+    expect(status("w1")).toMatchObject({ hold_boot_count: 2, stale: true, stale_reason: "held_across_restarts" });
+    expect(workerState(status("w1"), "running").remedy)
+      .toBe("tt server resume w1; or remove it: tt server stop w1, then tt server remove w1");
+
+    // Resume clears the hold, and the count with it; a new hold starts again from zero.
+    h.store.setDesired("w1", "running", OP, "t", true);
+    expect(h.store.worker("w1")).toMatchObject({ hold_reason: null, hold_boot_count: 0 });
+    // A restart clears it too.
+    h.store.requestRestart("w2", true, OP, "t");
+    expect(h.store.worker("w2")).toMatchObject({ hold_reason: null, hold_boot_count: 0 });
+    h.store.hold("w1", "auth_required", "t");
+    expect(status("w1")).toMatchObject({ hold_boot_count: 0, stale: false });
+    await h.shutdown();
+    h.boot();
+    expect(status("w1")).toMatchObject({ hold_boot_count: 1, stale: false });
+  });
+
+  test("a hold the server releases by itself resets the count: folder restored", async () => {
+    const h = createRestartHarness();
+    const dir = path.join(h.root, "away");
+    h.addWorker("w1", "claude", dir);
+    let server = h.boot();
+    await server.tick();
+    expect(h.store.worker("w1")?.hold_reason).toBe("folder_missing");
+    await h.shutdown();
+    server = h.boot();
+    expect(h.store.worker("w1")?.hold_boot_count).toBe(1);
+    fs.mkdirSync(dir);
+    await server.tick();
+    expect(h.store.worker("w1")).toMatchObject({ hold_reason: null, hold_boot_count: 0 });
+  });
+
+  test("running totals never count held, paused or folder-missing workers", async () => {
+    const h = createRestartHarness();
+    h.addWorker("w-run", "claude");
+    h.addWorker("w-held", "claude");
+    h.addWorker("w-paused", "claude");
+    h.addWorker("w-gone", "claude", path.join(h.root, "missing"));
+    h.store.hold("w-held", "auth_required", "t");
+    h.store.setDesired("w-paused", "paused", OP, "t");
+    const workers = readServerWorkers(h.store.db);
+    expect(workerTotals(workers)).toEqual({ total: 4, running: 1, held: 1, stale: 1, folder_missing: 1, paused: 1, stopped: 0 });
+    const view = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers }, {
+      membersForSession: () => [], memberAlive: () => false, roomForPath: (cwd) => ({ room_path: cwd, room_id: "room" }) });
+    expect(headlessCounts(view.workers)).toEqual({ headless: 1, blocked: 2, held: 1, stale: 1, missing: 1 });
+  });
+
+  test("after a restart each keeper gets one digest for all its held workers; a later hold is announced alone", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b, c, d] = ["a", "b", "c", "d"].map(r.folder);
+    const [roomA, roomB, roomC, roomD] = [a, b, c, d].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    r.keeper("beta", [roomC]);
+    r.held("a-auth", a, "auth_required");
+    r.held("a-fresh", a, "resume_failed");
+    r.held("b-crash", b, "crash_loop");
+    r.held("c-boot", c, "bootstrap_failed");
+    r.held("d-nokeeper", d, "crash_loop");
+    // Its folder vanishes while it is held: the hold stays, the digest says both.
+    const vanishing = r.folder("b/sub");
+    r.held("b-gone", vanishing, "auth_required");
+    fs.rmSync(vanishing, { recursive: true });
+    // Two healthy workers: boot pacing starts them one at a time.
+    h.addWorker("ok-1", "claude", a);
+    h.addWorker("ok-2", "codex", c);
+
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    // Nothing goes out before the first tick has checked folders.
+    expect(await server.noticeHolds()).toBe(0);
+    await server.tick();
+    // ok-2 still waits its turn in the start stagger, so the digest waits too.
+    expect(server.handle("ok-1")).toBeDefined();
+    expect(server.handle("ok-2")).toBeUndefined();
+    expect(await server.noticeHolds()).toBe(0);
+    expect(r.requests).toHaveLength(0);
+    h.advance(BOOT_STAGGER_MS);
+    await h.settle();
+    expect(server.handle("ok-2")).toBeDefined();
+
+    expect(await server.noticeHolds()).toBe(5 + 1);
+    // One message per keeper, each listing every held worker in its rooms.
+    expect(r.requests.map((request) => request.address).sort()).toEqual(["alpha", "beta"]);
+    const alpha = r.requests.find((request) => request.address === "alpha")!.text;
+    for (const id of ["a-auth", "a-fresh", "b-crash", "b-gone"]) expect(alpha).toContain(`- ${id} in `);
+    expect(alpha).not.toContain("c-boot");
+    expect(alpha).toContain("The server restarted with 4 held workers in your rooms.");
+    expect(alpha).toContain("    tt server resume a-auth");
+    expect(alpha).toContain("    tt server restart a-fresh --fresh");
+    expect(alpha).toContain(`- b-gone in ${b} · held: auth_required · folder missing · stale`);
+    expect(alpha).toContain("    restore the folder, then tt server resume b-gone");
+    expect(alpha).toContain("    or remove it: tt server stop b-crash, then tt server remove b-crash");
+    // The summary covers several rooms, so its header names none of them.
+    expect(alpha.split("\n")[0]).toMatch(/^\[talking-stick\] held workers across your rooms · server summary · ack: tt ack \S+$/);
+    // A keeper with one new hold gets that hold's ordinary notice, no summary wrapper.
+    const beta = r.requests.find((request) => request.address === "beta")!.text;
+    expect(beta).toContain(`[talking-stick] room ${c} · ack: tt ack `);
+    expect(beta).toContain("Server worker c-boot is held (bootstrap_failed, never started)");
+    expect(beta).not.toContain("The server restarted with");
+    // Each room keeps only its own workers' lines: nothing names another room or its workers.
+    const own: Record<string, [string, string[]]> = { [roomA]: [a, ["a-auth", "a-fresh"]], [roomB]: [b, ["b-crash", "b-gone"]],
+      [roomC]: [c, ["c-boot"]], [roomD]: [d, ["d-nokeeper"]] };
+    const everyone = Object.values(own).flatMap(([, ids]) => ids);
+    for (const [roomId, [dir, ids]] of Object.entries(own)) {
+      const bodies = r.events(roomId).map((event) => JSON.parse(event.payload_json).body as string);
+      expect(bodies).toHaveLength(ids.length);
+      for (const id of ids) expect(bodies.some((body) => body.startsWith(`Server worker ${id} is held`))).toBe(true);
+      for (const body of bodies) {
+        for (const other of everyone.filter((id) => !ids.includes(id))) expect(body).not.toContain(other);
+        for (const [otherDir] of Object.values(own).filter(([path]) => path !== dir && !path.startsWith(`${dir}/`))) {
+          expect(body).not.toContain(`${otherDir} `);
+        }
+      }
+    }
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM room_events WHERE payload_json LIKE '%The server restarted%'").get())
+      .toEqual({ n: 0 });
+    expect(r.service.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM keeper_worker_notices WHERE digest_seq IS NOT NULL").get()!.n).toBe(5);
+
+    // Later ticks send nothing again.
+    for (let index = 0; index < 3; index++) {
+      await server.tick();
+      expect(await server.noticeHolds()).toBe(0);
+    }
+    expect(r.requests).toHaveLength(2);
+
+    // A hold that happens after boot keeps the per-worker notice.
+    r.held("a-late", a, "crash_loop");
+    expect(await server.noticeHolds()).toBe(1);
+    expect(r.requests).toHaveLength(3);
+    expect(r.requests[2]).toMatchObject({ address: "alpha" });
+    expect(r.requests[2].text).toContain("Server worker a-late is held (crash_loop, never started)");
+  });
+
+  test("a keeper with one held worker at boot gets one worker_held event and one ordinary delivery", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const a = r.folder("a");
+    const roomA = r.room(a);
+    r.keeper("alpha", [roomA]);
+    r.held("w1", a, "crash_loop");
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(1);
+    const events = r.events(roomA);
+    expect(events).toHaveLength(1);
+    expect(r.service.db.prepare("SELECT event_seq, digest_body, status FROM keeper_deliveries").all())
+      .toEqual([{ event_seq: events[0].event_seq, digest_body: null, status: "queued" }]);
+    expect(r.requests).toHaveLength(1);
+    expect(r.requests[0].text).toContain(`#${events[0].event_seq} worker_held server`);
+  });
+
+  test("a hold announced before a restart is in that startup's one summary, without touching its old delivery", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["a", "b"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    r.held("w-old", a, "auth_required");
+    // Announced one by one while the first server runs; the keeper acknowledged it.
+    let server = h.boot({ bridge: r.bridge });
+    expect(await server.noticeHolds()).toBe(1);
+    r.service.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = 'acked'").run();
+    const oldRow = () => r.service.db.prepare("SELECT * FROM keeper_deliveries WHERE event_seq > 0").all();
+    const before = oldRow();
+    expect(before).toHaveLength(1);
+    expect(r.requests).toHaveLength(1);
+
+    const summaries = () => r.service.db.prepare<[], { event_seq: number; digest_boot: string; room_id: string }>(
+      "SELECT event_seq, digest_boot, room_id FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq DESC").all();
+    for (const boot of [1, 2]) {
+      await h.shutdown();
+      server = h.boot({ bridge: r.bridge, bootDigest: true });
+      await server.tick();
+      // The first restart also brings a new hold in another room.
+      if (boot === 1) r.held("w-new", b, "crash_loop");
+      expect(await server.noticeHolds()).toBe(2);
+      expect(r.requests).toHaveLength(1 + boot);
+      const text = r.requests.at(-1)!.text;
+      expect(text).toContain("- w-old in ");
+      expect(text).toContain("- w-new in ");
+      // A second pass and a retry within the same startup add nothing.
+      await server.tick();
+      expect(await server.noticeHolds()).toBe(0);
+      expect(r.bridge.noticeHoldDigest!([], "unused")).toBe(0);
+      expect(r.requests).toHaveLength(1 + boot);
+      expect(summaries()).toHaveLength(boot);
+      // The summary's key is its own, never a room event's, and the old row is untouched.
+      expect(summaries()[0].event_seq).toBeLessThan(0);
+      expect(oldRow()).toEqual(before);
+    }
+    const [second, first] = summaries();
+    expect(second.digest_boot).not.toBe(first.digest_boot);
+    // Each room has only its own worker's line: w-old once, w-new once (it was new only after the first restart).
+    expect(r.events(roomA)).toHaveLength(1);
+    expect(r.events(roomB)).toHaveLength(1);
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries WHERE event_seq > 0").get()).toEqual({ n: 1 });
+  });
+
+  test("a summary too large for one envelope lists whole entries under 16 KiB, counts the rest, and is delivered once", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["räum-ä€", "zimmer-漢字"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    const total = 160;
+    for (let index = 0; index < total; index++) {
+      r.held(`wörker-€-${String(index).padStart(3, "0")}`, index % 2 ? b : a, index % 3 ? "auth_required" : "resume_failed");
+    }
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(total);
+    const [row] = r.service.db.prepare<[], { digest_body: string; status: string }>(
+      "SELECT digest_body, status FROM keeper_deliveries").all();
+    expect(row.status).toBe("queued");
+    expect(Buffer.byteLength(row.digest_body, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    const listed = row.digest_body.split("\n").filter((line) => line.startsWith("- ")).length;
+    expect(listed).toBeGreaterThan(10);
+    expect(listed).toBeLessThan(total);
+    const lines = row.digest_body.split("\n");
+    expect(lines.at(-1)).toBe(`... and ${total - listed} more held workers. Run tt server status for the full list.`);
+    // No entry is cut: every listed worker is followed by both of its choices.
+    for (const [index, line] of lines.entries()) {
+      if (line.startsWith("- ")) expect(lines[index + 2]).toMatch(/^ {4}or remove it: /);
+    }
+    expect(r.requests).toHaveLength(1);
+    expect(Buffer.byteLength(r.requests[0].text, "utf8")).toBeLessThanOrEqual(24 * 1024);
+    expect(r.requests[0].text).toContain("more held workers. Run tt server status for the full list.");
+    // Every worker still has its own line in its own room.
+    expect(r.events(roomA).length + r.events(roomB).length).toBe(total);
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(0);
+    expect(r.requests).toHaveLength(1);
+  });
+
+  test.each(["anchor", "other"] as const)(
+    "deleting the %s room a summary covers voids it; the other room's new hold reaches its keeper once, with no second room line",
+    async (which) => {
+      const h = createRestartHarness();
+      const r = withRooms(h);
+      const [a, b] = ["a", "b"].map(r.folder);
+      const [roomA, roomB] = [a, b].map(r.room);
+      r.keeper("alpha", [roomA, roomB]);
+      r.held("a1", a, "crash_loop");
+      r.held("b1", b, "crash_loop");
+      r.setKeeperLiveness("gone");
+      const server = h.boot({ bridge: r.bridge, bootDigest: true });
+      await server.tick();
+      expect(await server.noticeHolds()).toBe(2);
+      expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 2 });
+      const [gone, kept, keptDir, keptWorker, goneWorker, goneDir] = which === "anchor"
+        ? [roomA, roomB, b, "b1", "a1", a] : [roomB, roomA, a, "a1", "b1", b];
+      (r.service as unknown as { deleteRoom(id: string): void }).deleteRoom(gone);
+      // No coverage row names the deleted room, or speaks for the voided summary at all.
+      expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 0 });
+      r.setKeeperLiveness("alive");
+      h.advance(6 * 60_000);
+      for (let index = 0; index < 2; index++) {
+        await server.tick();
+        expect(await server.noticeHolds()).toBe(0);
+      }
+      expect(r.requests).toHaveLength(1);
+      expect(r.requests[0].text).toContain(`Server worker ${keptWorker} is held (crash_loop, never started) in ${keptDir}`);
+      expect(r.requests[0].text).not.toContain(goneWorker);
+      expect(r.requests[0].text).not.toContain(`${goneDir}.`);
+      expect(r.events(kept)).toHaveLength(1);
+    });
+
+  test("unregistering a keeper deletes its unsent summary and its coverage; no hold is announced again in a room", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const [a, b] = ["a", "b"].map(r.folder);
+    const [roomA, roomB] = [a, b].map(r.room);
+    r.keeper("alpha", [roomA, roomB]);
+    r.held("a1", a, "crash_loop");
+    r.held("b1", b, "crash_loop");
+    r.setKeeperLiveness("gone");
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(2);
+    expect(r.service.unregisterKeeper({ alias: "alpha", agent_id: OP })).toBe(true);
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries").get()).toEqual({ n: 0 });
+    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 0 });
+    expect(await server.noticeHolds()).toBe(0);
+    expect(r.events(roomA)).toHaveLength(1);
+    expect(r.events(roomB)).toHaveLength(1);
+    expect(r.requests).toHaveLength(0);
+  });
+
+  test("a digest for an unreachable keeper is recorded unsent, retried later once, and never replayed", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const a = r.folder("a");
+    const roomA = r.room(a);
+    r.keeper("alpha", [roomA]);
+    r.held("w1", a, "auth_required");
+    r.held("w2", a, "crash_loop");
+    r.setKeeperLiveness("gone");
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(2);
+    expect(r.requests).toHaveLength(0);
+    expect(r.service.db.prepare("SELECT status, error FROM keeper_deliveries").all())
+      .toEqual([{ status: "failed", error: "keeper_process_unverified" }]);
+
+    r.setKeeperLiveness("alive");
+    h.advance(6 * 60_000);
+    expect(await server.noticeHolds()).toBe(0);
+    expect(r.requests).toHaveLength(1);
+    expect(r.requests[0].text).toContain("- w1 in ");
+    expect(r.requests[0].text).toContain("- w2 in ");
+    h.advance(60 * 60_000);
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(0);
+    expect(r.requests).toHaveLength(1);
   });
 });
 

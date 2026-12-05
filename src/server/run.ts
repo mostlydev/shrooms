@@ -145,7 +145,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     };
     const server = new Server({ store, adapters: options.adapters, processLiveness: liveness, requestTick,
       bridge: createRoomBridge(service, { dataDir: options.dataDir }), socketPath: resolvedSocket.socketPath,
-      priorSocketPaths, dataDir: options.dataDir, bootstrap: true,
+      priorSocketPaths, dataDir: options.dataDir, bootstrap: true, bootDigest: true,
       stateDir: workerStateDirectory(root), guardInspector: createSystemProcessInspector({ cacheTtlMs: 0 }) });
     cleanups.push(() => server.shutdown());
     const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));

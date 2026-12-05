@@ -12,6 +12,7 @@ function worker(overrides: Partial<ServerWorkerStatus> = {}): ServerWorkerStatus
     next_start_at: null,
     generation: { generation: 2, state: "idle", pid: 10, session_id: "s1", started_at: "t", ended_at: null, last_model_activity_at: null },
     generation_process_started_at: "start-10", queued_inputs: 0, uncertain_inputs: 0, denied_requests: 0,
+    folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
     ...overrides
   };
 }
@@ -167,7 +168,7 @@ describe("what chat shows", () => {
       "w2 (codex) · ready · joined as name(codex:abc) · 1 uncertain",
       "w3 (antigravity) · working 4m · joined as name(antigravity:xyz) · 2 queued"
     ]);
-    expect(headlessCounts([view({ blocked: true }), view({})])).toEqual({ headless: 2, blocked: 1 });
+    expect(headlessCounts([view({ blocked: true }), view({})])).toEqual({ headless: 2, blocked: 1, held: 0, stale: 0, missing: 0 });
   });
 
   test("routes busy_since and queued_inputs into headlessBusyMembers", () => {

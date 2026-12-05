@@ -765,6 +765,607 @@ describe("Keeper in-place reattach on restart", () => {
     expect(deliveries).toHaveLength(2);
   });
 
+  test("a post-boot digest produced while the keeper is down arrives once when it reattaches in place", async () => {
+    const dir = makeTempDir("tt-reattach-digest-");
+    const dataDir = path.join(dir, "data");
+    const workspace = path.join(dir, "repo");
+    const claudeDir = path.join(dir, "claude-config");
+    fs.mkdirSync(workspace, { recursive: true });
+    const [pid1, pid2] = [3101, 3102];
+    const [start1, start2] = ["2026-12-05T08:00:00.000Z", "2026-12-05T08:05:00.000Z"];
+    const [sock1, sock2] = [path.join(dir, "3101.sock"), path.join(dir, "3102.sock")];
+    const sessionId = "keeper-digest-1";
+    const agentId = "claude:keeper03";
+    const livePids = new Map<number, ProcessInspection>([[pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" }]]);
+    const deliveries: NativeWakeRequest[] = [];
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        const live = pid ? livePids.get(pid) : undefined;
+        return live && live.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      nativeWakeTransport: { deliver: (request) => {
+        if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
+        deliveries.push(request);
+        return { outcome: "queued" };
+      } }
+    });
+    cleanup.push(() => service.close());
+    const roomId = service.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
+    const endpoint = (address: string, secret: string, pid: number, started: string) => ({ transport: "claude_inbox" as const,
+      address, secret, harness_session_id: `harness:${sessionId}`, host_id: HOST, pid, process_started_at: started });
+    service.registerKeeper({ alias: "digest-keeper", agent_id: agentId, endpoint: endpoint(sock1, "tok-1", pid1, start1) });
+    service.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "digest-keeper" });
+
+    // Two workers held from before the restart; the keeper's process is gone.
+    const pre = new ServerStore(serverDatabasePath(dataDir));
+    for (const id of ["w-a", "w-b"]) {
+      pre.addWorker({ worker_id: id, harness: "claude", cwd: workspace, permissions: { harness: "claude", mode: "default" }, env: [] },
+        OPERATOR, start1);
+      pre.hold(id, id === "w-a" ? "auth_required" : "resume_failed", start1);
+    }
+    pre.close();
+    livePids.delete(pid1);
+
+    let workerPid = 9300;
+    const sim = startSimulatedServer(dataDir, service, new ScriptedAdapter("claude", () => ++workerPid), { bootDigest: true });
+    await sim.server.tick();
+    expect(await sim.server.noticeHolds()).toBe(2);
+    expect(deliveries).toHaveLength(0);
+    expect(service.db.prepare("SELECT status, error FROM keeper_deliveries").all())
+      .toEqual([{ status: "failed", error: "keeper_process_unverified" }]);
+
+    // The resumed keeper registers again and is reattached in place.
+    livePids.set(pid2, { pid: pid2, ppid: 1, startTime: start2, command: "claude" });
+    writeClaudeSessionFile(claudeDir, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) + 500 });
+    const result = service.registerKeeper({ alias: "digest-keeper", agent_id: agentId, endpoint: endpoint(sock2, "tok-2", pid2, start2) });
+    expect(result.reattached).toBe(true);
+    await new TalkingStickCommands(service).flushWakes(undefined, agentId);
+
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({ address: sock2, secret: "tok-2" });
+    expect(deliveries[0].text).toContain("- w-a in ");
+    expect(deliveries[0].text).toContain("- w-b in ");
+    expect(deliveries[0].text).toContain("tt server restart w-b --fresh");
+    expect(deliveries[0].text.split("\n")[0]).toMatch(/^\[talking-stick\] held workers across your rooms · server summary · ack: tt ack \S+$/);
+    // The summary is its own delivery, acknowledged once like any other.
+    const token = /ack: tt ack (\S+)/.exec(deliveries[0].text)![1];
+    const ack = () => service.acknowledgeNativeDelivery({ agent_id: agentId, token, harness_session_id: `harness:${sessionId}`, host_id: HOST });
+    expect(ack()).toMatchObject({ status: "acknowledged" });
+    expect(ack()).toMatchObject({ status: "already_acknowledged" });
+    expect(service.db.prepare<[], { event_seq: number }>("SELECT event_seq FROM keeper_deliveries").get()!.event_seq).toBeLessThan(0);
+
+    for (let index = 0; index < 3; index++) {
+      await sim.server.tick();
+      await sim.server.noticeHolds();
+    }
+    expect(deliveries).toHaveLength(1);
+  });
+
+  /**
+   * A reattachable Claude keeper ("first") for rooms r1 and r2 and a Codex
+   * keeper ("second"), over one service; servers are started and stopped by
+   * hand, so each start is a new server startup.
+   */
+  function summaryFixture(prefix: string) {
+    const dir = makeTempDir(prefix);
+    const dataDir = path.join(dir, "data");
+    const claudeDir = path.join(dir, "claude-config");
+    const r1Dir = path.join(dir, "r1");
+    const r2Dir = path.join(dir, "r2");
+    fs.mkdirSync(r1Dir, { recursive: true });
+    fs.mkdirSync(r2Dir, { recursive: true });
+    const [pid1, pid2, codexPid] = [3201, 3202, 3203];
+    const [start1, start2] = ["2026-12-05T09:00:00.000Z", "2026-12-05T09:05:00.000Z"];
+    const [sock1, sock2] = [path.join(dir, "3201.sock"), path.join(dir, "3202.sock")];
+    const sessionId = "keeper-summary-1";
+    const agentId = "claude:keeper04";
+    const livePids = new Map<number, ProcessInspection>([
+      [pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" }],
+      [codexPid, { pid: codexPid, ppid: 1, startTime: start1, command: "codex" }]
+    ]);
+    const deliveries: NativeWakeRequest[] = [];
+    const beforeSend: Array<() => void | Promise<void>> = [];
+    const whileWriting: Array<() => void | Promise<void>> = [];
+    const outcomes: NativeWakeResult[] = [];
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        const live = pid ? livePids.get(pid) : undefined;
+        return live && live.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      nativeWakeTransport: { deliver: async (request) => {
+        // A test can act between the claim and the pre-write check, as another process would.
+        const hook = beforeSend.shift();
+        if (hook) await hook();
+        if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
+        if (request.on_queue && !request.on_queue()) return { outcome: "failed", error: "not_admitted" };
+        // Past the pre-write check: the bytes are on their way, whatever happens next.
+        const writing = whileWriting.shift();
+        if (writing) await writing();
+        deliveries.push(request);
+        return outcomes.shift() ?? { outcome: "queued" };
+      } }
+    });
+    cleanup.push(() => service.close());
+    const r1 = service.joinPath({ agent_id: MEMBER, context_path: r1Dir }).room_id;
+    const r2 = service.joinPath({ agent_id: MEMBER, context_path: r2Dir }).room_id;
+    const claudeEndpoint = (address: string, secret: string, pid: number, started: string) => ({ transport: "claude_inbox" as const,
+      address, secret, harness_session_id: `harness:${sessionId}`, host_id: HOST, pid, process_started_at: started });
+    service.registerKeeper({ alias: "first", agent_id: agentId, endpoint: claudeEndpoint(sock1, "tok-1", pid1, start1) });
+    service.registerKeeper({ alias: "second", agent_id: "codex:second", endpoint: { transport: "codex_queue", address: "second",
+      secret: null, harness_session_id: "harness:second", host_id: HOST, pid: codexPid, process_started_at: start1 } });
+    for (const room of [r1, r2]) service.setRoomKeeper({ room_id: room, agent_id: OPERATOR, alias: "first" });
+    const store = new ServerStore(serverDatabasePath(dataDir));
+    cleanup.push(() => store.close());
+    const held = (id: string, cwd: string, reason: "auth_required" | "crash_loop") => {
+      store.addWorker({ worker_id: id, harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, start1);
+      store.hold(id, reason, start1);
+    };
+    let workerPid = 9400;
+    let running: { server: Server; store: ServerStore; stop: () => Promise<void> } | null = null;
+    const boot = async (bootDigest = true) => {
+      await running?.stop();
+      running = startSimulatedServer(dataDir, service, new ScriptedAdapter("claude", () => ++workerPid), { bootDigest });
+      await running.server.tick();
+      return running.server;
+    };
+    const keeperDown = () => livePids.delete(pid1);
+    const keeperUp = () => livePids.set(pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" });
+    const reattach = async () => {
+      livePids.set(pid2, { pid: pid2, ppid: 1, startTime: start2, command: "claude" });
+      writeClaudeSessionFile(claudeDir, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) + 500 });
+      expect(service.registerKeeper({ alias: "first", agent_id: agentId, endpoint: claudeEndpoint(sock2, "tok-2", pid2, start2) }).reattached)
+        .toBe(true);
+      await new TalkingStickCommands(service).flushWakes(undefined, agentId);
+    };
+    // Another session approved for alias "first": the same inbox, a new Codex incarnation at address "third".
+    const takeover = () => {
+      livePids.set(3204, { pid: 3204, ppid: 1, startTime: start1, command: "codex" });
+      return service.prepareKeeperTakeover({ alias: "first", agent_id: "codex:third", endpoint: { transport: "codex_queue",
+        address: "third", secret: null, harness_session_id: "harness:third", host_id: HOST, pid: 3204, process_started_at: start1 } })
+        .commit();
+    };
+    const to = (address: string) => deliveries.filter((request) => request.address === address).map((request) => request.text);
+    const toFirst = () => [...to(sock1), ...to(sock2)];
+    const summary = () => service.db.prepare<[], { event_seq: number; token: string; digest_boot: string; status: string;
+      error: string | null }>("SELECT event_seq, token, digest_boot, status, error FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq")
+      .all()[0];
+    const deleteRoom = (room: string) => (service as unknown as { writeTransaction<T>(fn: () => T): T; deleteRoom(id: string): void })
+      .writeTransaction(() => (service as unknown as { deleteRoom(id: string): void }).deleteRoom(room));
+    const ack = (token: string) => service.acknowledgeNativeDelivery({ agent_id: agentId, token,
+      harness_session_id: `harness:${sessionId}`, host_id: HOST });
+    /** Ordinary keeper deliveries: a room event's own delivery, never a summary. */
+    const ordinary = () => service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NULL").all();
+    return { service, store, r1, r2, r1Dir, r2Dir, held, boot, keeperDown, keeperUp, reattach, deliveries, toFirst, beforeSend,
+      whileWriting, outcomes, ack, ordinary, summary, deleteRoom, takeover, toSecond: () => to("second"), toThird: () => to("third"),
+      current: () => running! };
+  }
+
+  test("a newer startup retires an earlier summary that never left: only the current one is delivered, once", async () => {
+    const f = summaryFixture("tt-summary-retire-");
+    // Startup 0: two holds, keeper reachable; its summary is delivered and acknowledged.
+    f.held("w0a", f.r1Dir, "crash_loop");
+    f.held("w0b", f.r2Dir, "crash_loop");
+    let server = await f.boot(false);
+    await f.boot();
+    server = f.current().server;
+    expect(await server.noticeHolds()).toBe(2);
+    expect(f.toFirst()).toHaveLength(1);
+    f.service.db.prepare("UPDATE keeper_deliveries SET acknowledged_at = 'acked' WHERE digest_body IS NOT NULL").run();
+    const sent = f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE acknowledged_at IS NOT NULL").all();
+    const rows = () => f.service.db.prepare<[], { event_seq: number; token: string; digest_boot: string; status: string; error: string | null }>(
+      "SELECT event_seq, token, digest_boot, status, error FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq").all();
+
+    // Startup A: keeper unreachable, two fresh holds; A's summary is recorded unsent.
+    f.keeperDown();
+    f.held("wa1", f.r1Dir, "auth_required");
+    f.held("wa2", f.r2Dir, "auth_required");
+    server = await f.boot();
+    expect(await server.noticeHolds()).toBe(4);
+    const summaryA = rows()[0];
+    expect(summaryA).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+
+    // Startup B, still unreachable: A's summary is retired before anything else runs.
+    server = await f.boot();
+    expect(rows().find((row) => row.event_seq === summaryA.event_seq)).toMatchObject({ status: "failed", error: "superseded" });
+    expect(await server.noticeHolds()).toBe(4);
+    // Its coverage record is kept unchanged; it is unsendable because its startup is not the current one.
+    expect(f.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms WHERE event_seq = ?").get(summaryA.event_seq))
+      .toEqual({ n: 2 });
+    const summaryB = rows()[0];
+    expect(summaryB.digest_boot).not.toBe(summaryA.digest_boot);
+    // Neither timed retry path can bring A back, however long ago it was tried.
+    f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z' WHERE acknowledged_at IS NULL").run();
+    expect(f.service.rearmHoldDigests(summaryA.digest_boot)).toBe(0);
+    expect(f.service.rearmWorkerHoldDelivery({ worker_id: "wa1", generation: 0, hold_reason: "auth_required" })).toBe(false);
+
+    await f.reattach();
+    for (let index = 0; index < 3; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    const delivered = f.toFirst().slice(1);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toContain(`ack: tt ack ${summaryB.token}`);
+    expect(delivered[0]).not.toContain(summaryA.token);
+    expect(rows().find((row) => row.event_seq === summaryA.event_seq)).toMatchObject({ status: "failed", error: "superseded" });
+    expect(f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE acknowledged_at IS NOT NULL").all()).toEqual(sent);
+  });
+
+  test("both retry paths in one startup send a summary once", async () => {
+    const f = summaryFixture("tt-summary-once-");
+    f.held("w1", f.r1Dir, "crash_loop");
+    f.held("w2", f.r2Dir, "crash_loop");
+    f.keeperDown();
+    const server = await f.boot();
+    expect(await server.noticeHolds()).toBe(2);
+    f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z'").run();
+    await f.reattach();
+    // The timed retry and a second re-arm after the reattach both run; nothing is sent twice.
+    await server.noticeHolds();
+    f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z'").run();
+    await server.noticeHolds();
+    expect(f.toFirst()).toHaveLength(1);
+  });
+
+  test.each([
+    ["reassigned", "both holds fresh"],
+    ["cleared", "both holds fresh"],
+    ["deleted", "both holds fresh"],
+    ["reassigned", "r2 announced before the restart"],
+    ["deleted", "r2 announced before the restart"],
+    ["reassigned", "both announced before the restart"]
+  ] as const)("a summary whose second room is %s before delivery never names it to the first keeper (%s)", async (change, history) => {
+    const f = summaryFixture("tt-summary-scope-");
+    if (history !== "both holds fresh") {
+      // The first server announces these one by one while the keeper is reachable.
+      f.held("w2", f.r2Dir, "crash_loop");
+      if (history === "both announced before the restart") f.held("w1", f.r1Dir, "crash_loop");
+      const first = await f.boot(false);
+      expect(await first.noticeHolds()).toBe(history === "both announced before the restart" ? 2 : 1);
+      f.deliveries.length = 0;
+    }
+    if (history !== "both announced before the restart") f.held("w1", f.r1Dir, "crash_loop");
+    if (history === "both holds fresh") f.held("w2", f.r2Dir, "crash_loop");
+    f.keeperDown();
+    const server = await f.boot();
+    expect(await server.noticeHolds()).toBe(2);
+    const covered = f.service.db.prepare<[], { room_id: string }>("SELECT room_id FROM keeper_digest_rooms").all()
+      .map((row) => row.room_id);
+    expect(covered.sort()).toEqual([f.r1, f.r2].sort());
+    const linesBefore = (room: string) => f.service.db.prepare<[string], { n: number }>(
+      "SELECT COUNT(*) AS n FROM room_events WHERE room_id = ? AND event_type = 'worker_held'").get(room)!.n;
+    const r1Lines = linesBefore(f.r1);
+
+    if (change === "deleted") f.deleteRoom(f.r2);
+    else f.service.setRoomKeeper({ room_id: f.r2, agent_id: OPERATOR, alias: change === "reassigned" ? "second" : null });
+    for (let index = 0; index < 2; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    await f.reattach();
+    for (let index = 0; index < 3; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    const first = f.toFirst();
+    for (const text of first) {
+      expect(text).not.toMatch(/\bw2\b/);
+      expect(text).not.toContain(f.r2Dir);
+    }
+    // A hold that was new at this startup reaches each room's current keeper once, as an ordinary notice;
+    // a hold announced before the restart is not announced again.
+    const w1Fresh = history !== "both announced before the restart";
+    const w2Fresh = history === "both holds fresh";
+    expect(first).toHaveLength(w1Fresh ? 1 : 0);
+    if (w1Fresh) expect(first[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+    const second = f.toSecond();
+    if (change === "reassigned" && w2Fresh) {
+      expect(second).toHaveLength(1);
+      expect(second[0]).toContain("Server worker w2 is held (crash_loop, never started)");
+      expect(second[0]).not.toMatch(/\bw1\b/);
+    } else {
+      expect(second).toEqual([]);
+    }
+    // No room got a second line for the same hold.
+    expect(linesBefore(f.r1)).toBe(r1Lines);
+    if (change !== "deleted") expect(linesBefore(f.r2)).toBe(1);
+    expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+  });
+
+  describe("deleting a covered room never queues a second notice for a summary that left, may have left, or is not current", () => {
+    /** Two fresh holds, w1 in r1 (the anchor) and w2 in r2, in one summary for the first keeper. */
+    async function twoRoomSummary(prefix: string, keeperUp = true) {
+      const f = summaryFixture(prefix);
+      f.held("w1", f.r1Dir, "crash_loop");
+      f.held("w2", f.r2Dir, "crash_loop");
+      if (!keeperUp) f.keeperDown();
+      const server = await f.boot();
+      return { f, server };
+    }
+    const settleAll = async (f: ReturnType<typeof summaryFixture>, server: Server) => {
+      for (let index = 0; index < 3; index++) {
+        await server.tick();
+        await server.noticeHolds();
+      }
+      await new TalkingStickCommands(f.service).flushWakes();
+    };
+    const sentRows = (f: ReturnType<typeof summaryFixture>) =>
+      f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NOT NULL AND status IN ('queued', 'woken', 'ambiguous') ORDER BY event_seq").all();
+
+    test.each([["acknowledged", true], ["queued", false]] as const)("a summary delivered and %s", async (_label, acknowledge) => {
+      const { f, server } = await twoRoomSummary("tt-summary-del-sent-");
+      expect(await server.noticeHolds()).toBe(2);
+      expect(f.toFirst()).toHaveLength(1);
+      if (acknowledge) expect(f.ack(f.summary().token)).toMatchObject({ status: "acknowledged" });
+      const before = sentRows(f);
+      expect(before).toHaveLength(1);
+      f.deleteRoom(f.r2);
+      await settleAll(f, server);
+      expect(f.ordinary()).toEqual([]);
+      expect(sentRows(f)).toEqual(before);
+      expect(f.toFirst()).toHaveLength(1);
+    });
+
+    test.each(["sent", "uncertain", "not written"] as const)("a summary being sent when the room is deleted, then %s", async (ending) => {
+      const { f, server } = await twoRoomSummary("tt-summary-del-flight-");
+      let ordinaryAtDeletion: unknown[] | null = null;
+      const deleteNow = () => {
+        expect(f.summary().status).toBe("dispatching");
+        f.deleteRoom(f.r2);
+        ordinaryAtDeletion = f.ordinary();
+      };
+      if (ending === "not written") f.beforeSend.push(deleteNow);
+      else {
+        f.whileWriting.push(deleteNow);
+        if (ending === "uncertain") f.outcomes.push({ outcome: "ambiguous" });
+      }
+      expect(await server.noticeHolds()).toBe(2);
+      // The room deletion itself never releases a summary that is being sent.
+      expect(ordinaryAtDeletion).toEqual([]);
+      const settled = f.summary();
+      expect(settled.status).toBe(ending === "sent" ? "queued" : ending === "uncertain" ? "ambiguous" : "failed");
+      const before = sentRows(f);
+      await settleAll(f, server);
+      expect(sentRows(f)).toEqual(before);
+      if (ending === "not written") {
+        // Only a summary that definitely never left is voided, by the sweep, and w1's new hold goes out once on its own.
+        expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+        expect(f.ordinary()).toHaveLength(1);
+        expect(f.toFirst()).toHaveLength(1);
+        expect(f.toFirst()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+        expect(f.toFirst()[0]).not.toMatch(/\bw2\b/);
+        expect(f.toFirst()[0]).not.toContain(f.r2Dir);
+      } else {
+        expect(f.ordinary()).toEqual([]);
+        expect(f.toFirst()).toHaveLength(1);
+      }
+    });
+
+    type Change = "deleted" | "reassigned" | "cleared";
+    const changeSecondRoom = (f: ReturnType<typeof summaryFixture>, change: Change) => {
+      if (change === "deleted") f.deleteRoom(f.r2);
+      else f.service.setRoomKeeper({ room_id: f.r2, agent_id: OPERATOR, alias: change === "reassigned" ? "second" : null });
+    };
+    const summaryRow = (f: ReturnType<typeof summaryFixture>) =>
+      f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NOT NULL ORDER BY event_seq").all();
+
+    test.each((["sent", "uncertain", "not written"] as const).flatMap((ending) =>
+      (["deleted", "reassigned", "cleared"] as const).map((change) => [ending, change] as const)))(
+      "a keeper takeover while a summary is being sent (%s) keeps its holds unreleased when the second room is then %s",
+      async (ending, change) => {
+        const { f, server } = await twoRoomSummary("tt-summary-takeover-flight-");
+        const takeNow = () => {
+          expect(f.summary().status).toBe("dispatching");
+          f.takeover();
+        };
+        // "not written": the takeover lands after the claim but before the pre-write check, so no byte goes out.
+        if (ending === "not written") f.beforeSend.push(takeNow);
+        else {
+          f.whileWriting.push(takeNow);
+          if (ending === "uncertain") f.outcomes.push({ outcome: "ambiguous" });
+        }
+        expect(await server.noticeHolds()).toBe(2);
+        expect(f.toFirst()).toHaveLength(ending === "not written" ? 0 : 1);
+        // The takeover's failure stands; the transport's own result never overwrites it.
+        expect(f.summary()).toMatchObject({ status: "failed", error: "keeper_changed_in_flight" });
+        const settled = summaryRow(f);
+
+        changeSecondRoom(f, change);
+        await settleAll(f, server);
+        // Neither timed retry path brings it back, however long ago it was tried.
+        f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z' WHERE digest_body IS NOT NULL").run();
+        expect(f.service.rearmHoldDigests(f.summary().digest_boot)).toBe(0);
+        expect(f.service.rearmWorkerHoldDelivery({ worker_id: "w1", generation: 0, hold_reason: "crash_loop" })).toBe(false);
+        f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = ? WHERE digest_body IS NOT NULL")
+          .run((settled[0] as { attempted_at: string | null }).attempted_at);
+        await settleAll(f, server);
+
+        expect(f.ordinary()).toEqual([]);
+        expect(summaryRow(f)).toEqual(settled);
+        expect(f.toFirst()).toHaveLength(ending === "not written" ? 0 : 1);
+        expect(f.toThird()).toEqual([]);
+        expect(f.toSecond()).toEqual([]);
+      });
+
+    test.each(["deleted", "reassigned", "cleared"] as const)(
+      "a keeper takeover while a summary is still pending, then the second room is %s: its new holds go out once as ordinary notices",
+      async (change) => {
+        const { f, server } = await twoRoomSummary("tt-summary-takeover-pending-", false);
+        expect(await server.noticeHolds()).toBe(2);
+        expect(f.summary()).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+        // The timed retry re-arms it; the keeper is still down, so it waits in the queue, never dispatched.
+        f.service.db.prepare("UPDATE keeper_deliveries SET attempted_at = '2000-01-01T00:00:00.000Z' WHERE digest_body IS NOT NULL").run();
+        expect(f.service.rearmHoldDigests(f.summary().digest_boot)).toBe(1);
+        expect(f.summary()).toMatchObject({ status: "pending", error: null });
+        f.takeover();
+        expect(f.summary()).toMatchObject({ status: "failed", error: "keeper_changed" });
+
+        changeSecondRoom(f, change);
+        // Deleting the room voids it at once; a keeper change is caught by the server's next sweep.
+        if (change === "deleted") expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+        await settleAll(f, server);
+        await settleAll(f, server);
+        expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+        expect(f.toFirst()).toEqual([]);
+        // w1's hold reaches r1's keeper (the inbox's new session) once, on its own.
+        expect(f.toThird()).toHaveLength(1);
+        expect(f.toThird()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+        expect(f.toThird()[0]).not.toMatch(/\bw2\b/);
+        expect(f.toThird()[0]).not.toContain(f.r2Dir);
+        if (change === "reassigned") {
+          expect(f.toSecond()).toHaveLength(1);
+          expect(f.toSecond()[0]).toContain("Server worker w2 is held (crash_loop, never started)");
+        } else {
+          expect(f.toSecond()).toEqual([]);
+        }
+        expect(f.ordinary()).toHaveLength(change === "reassigned" ? 2 : 1);
+      });
+
+    test.each(["unsent and superseded", "sent"] as const)("a summary from an earlier startup, %s", async (history) => {
+      const { f } = await twoRoomSummary("tt-summary-del-old-", history === "sent");
+      let server = f.current().server;
+      expect(await server.noticeHolds()).toBe(2);
+      const earlier = f.summary();
+      server = await f.boot();
+      expect(await server.noticeHolds()).toBe(2);
+      if (history === "unsent and superseded") {
+        expect(f.service.db.prepare("SELECT status, error FROM keeper_deliveries WHERE event_seq = ?").get(earlier.event_seq))
+          .toEqual({ status: "failed", error: "superseded" });
+      }
+      const before = sentRows(f);
+      const sentCount = f.toFirst().length;
+      f.deleteRoom(f.r2);
+      await settleAll(f, server);
+      expect(f.ordinary()).toEqual([]);
+      expect(sentRows(f)).toEqual(before);
+      expect(f.toFirst()).toHaveLength(sentCount);
+    });
+
+    test("a current summary that definitely never left: the remaining room's new hold reaches its keeper once, and nothing names the deleted room", async () => {
+      const { f, server } = await twoRoomSummary("tt-summary-del-unsent-", false);
+      expect(await server.noticeHolds()).toBe(2);
+      f.deleteRoom(f.r2);
+      expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+      expect(f.ordinary()).toHaveLength(1);
+      await f.reattach();
+      await settleAll(f, server);
+      expect(f.toFirst()).toHaveLength(1);
+      expect(f.toFirst()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+      expect(f.toFirst()[0]).not.toMatch(/\bw2\b/);
+      expect(f.toFirst()[0]).not.toContain(f.r2Dir);
+      expect(f.ordinary()).toHaveLength(1);
+    });
+  });
+
+  // Every way a summary might go out is checked against the one rule.
+  const SEND_PATHS = ["claim", "pre-write", "timed retry", "per-worker re-arm", "reattach re-arm"] as const;
+  const BREAKS = ["earlier startup", "reassigned", "cleared", "deleted"] as const;
+  test.each(SEND_PATHS.flatMap((path) => BREAKS.map((change) => [path, change] as const)))(
+    "%s never sends a summary that is unsendable because of: %s", async (sendPath, change) => {
+      const f = summaryFixture("tt-summary-rule-");
+      f.held("w1", f.r1Dir, "crash_loop");
+      f.held("w2", f.r2Dir, "crash_loop");
+      f.keeperDown();
+      const server = await f.boot();
+      expect(await server.noticeHolds()).toBe(2);
+      const summary = f.summary();
+      expect(summary).toMatchObject({ status: "failed", error: "keeper_process_unverified" });
+      // A real pre-write connect failure is on record, long enough ago for any timed retry.
+      f.service.db.prepare(`UPDATE keeper_deliveries SET error = 'native_wake_failed', error_detail = 'connect:ECONNREFUSED',
+        attempted_at = '2000-01-01T00:00:00.000Z' WHERE event_seq = ?`).run(summary.event_seq);
+      const breakIt = () => {
+        if (change === "earlier startup") f.service.beginHoldDigestStartup("a-later-startup");
+        else if (change === "deleted") f.deleteRoom(f.r2);
+        else f.service.setRoomKeeper({ room_id: f.r2, agent_id: OPERATOR, alias: change === "reassigned" ? "second" : null });
+      };
+      const flush = () => new TalkingStickCommands(f.service).flushWakes();
+      if (sendPath === "pre-write") {
+        // Sendable when claimed; broken before the bytes would go out.
+        f.keeperUp();
+        f.service.db.prepare("UPDATE keeper_deliveries SET status = 'pending' WHERE event_seq = ?").run(summary.event_seq);
+        f.beforeSend.push(breakIt);
+        await flush();
+      } else {
+        breakIt();
+        if (sendPath === "claim") {
+          f.keeperUp();
+          f.service.db.prepare("UPDATE keeper_deliveries SET status = 'pending' WHERE event_seq = ?").run(summary.event_seq);
+          await flush();
+        } else if (sendPath === "timed retry") {
+          f.keeperUp();
+          expect(f.service.rearmHoldDigests(summary.digest_boot)).toBe(0);
+          await flush();
+        } else if (sendPath === "per-worker re-arm") {
+          f.keeperUp();
+          expect(f.service.rearmWorkerHoldDelivery({ worker_id: "w1", generation: 0, hold_reason: "crash_loop" })).toBe(false);
+          await flush();
+        } else {
+          await f.reattach();
+        }
+      }
+      expect(f.deliveries.filter((request) => request.text.includes(summary.token))).toEqual([]);
+      for (const request of f.deliveries) {
+        expect(request.text).not.toMatch(/\bw2\b/);
+        expect(request.text).not.toContain(f.r2Dir);
+      }
+    });
+
+  test("a summary still being sent when the next startup begins is stopped before it is written; only the new one arrives", async () => {
+    const f = summaryFixture("tt-summary-late-");
+    f.held("w1", f.r1Dir, "crash_loop");
+    f.held("w2", f.r2Dir, "crash_loop");
+    let server = await f.boot();
+    let release!: () => void;
+    let entered!: () => void;
+    const inFlight = new Promise<void>((resolve) => { entered = resolve; });
+    f.beforeSend.push(() => { entered(); return new Promise<void>((resolve) => { release = resolve; }); });
+    const sending = server.noticeHolds();
+    await inFlight;
+    const summaryA = f.summary();
+    expect(summaryA.status).toBe("dispatching");
+    // Startup B begins while A's send waits; then A's send tries to write.
+    server = await f.boot();
+    release();
+    await sending;
+    expect(f.deliveries.filter((request) => request.text.includes(summaryA.token))).toEqual([]);
+    expect(await server.noticeHolds()).toBe(2);
+    for (let index = 0; index < 2; index++) {
+      await server.tick();
+      await server.noticeHolds();
+    }
+    expect(f.toFirst()).toHaveLength(1);
+    expect(f.toFirst()[0]).not.toContain(summaryA.token);
+    expect(f.toFirst()[0]).toContain("- w1 in ");
+  });
+
+  test("a summary whose coverage record is removed by hand is never sent", async () => {
+    const f = summaryFixture("tt-summary-nocover-");
+    f.held("w1", f.r1Dir, "crash_loop");
+    f.held("w2", f.r2Dir, "crash_loop");
+    f.keeperDown();
+    const server = await f.boot();
+    expect(await server.noticeHolds()).toBe(2);
+    const summary = f.summary();
+    f.service.db.prepare("DELETE FROM keeper_digest_rooms").run();
+    await f.reattach();
+    f.service.db.prepare("UPDATE keeper_deliveries SET status = 'pending' WHERE event_seq = ?").run(summary.event_seq);
+    await new TalkingStickCommands(f.service).flushWakes();
+    expect(f.deliveries.filter((request) => request.text.includes(summary.token))).toEqual([]);
+    expect(f.summary()).toMatchObject({ status: "failed", error: "digest_ineligible" });
+  });
+
   test("fails closed when prior PID is alive or unknown, when allow_reattach is false, for different sessions, and for codex_queue", () => {
     const dir = makeTempDir("tt-reattach-fail-closed-");
     const claudeDir = path.join(dir, "claude-config");
@@ -1186,7 +1787,10 @@ describe("Unreachable keeper visibility in CLI and chat UI", () => {
         rooms_open: 0,
         agents_live: 0,
         workers: 0,
+        workers_running: 0,
         workers_held: 0,
+        workers_stale: 0,
+        workers_folder_missing: 0,
         open_set_goals: 0,
         open_goals: 0,
         open_blockers: 0

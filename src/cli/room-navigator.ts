@@ -14,9 +14,13 @@ export interface NavigatorRoom extends TreeRoom {
   consoles: number;
   active: boolean;
   last_activity_at: string;
-  /** Server workers in this room, and how many of them are blocked. */
+  /** Server workers in this room that should run and can, and how many are blocked. */
   headless?: number;
   blocked?: number;
+  /** Held, stale and folder-missing workers here, counted apart from `headless`. */
+  held?: number;
+  stale?: number;
+  missing?: number;
   open_blockers?: number;
   lifecycle?: "closing" | "stopping" | "down";
   move?: "moving" | "moved" | "destination";
@@ -348,7 +352,10 @@ export class RoomNavigator {
 
     const countLabel = (n: number, singular: string, plural: string) => `${n} ${n === 1 ? singular : plural}`;
     const formatRoomDetails = (room: NavigatorRoom, roomPath: string): string => {
-      const headless = room.headless ? ` · ${room.headless} headless${room.blocked ? warn(` · ${room.blocked} blocked`) : ""}` : "";
+      // Running workers, then held, stale and folder-missing ones, each counted on its own.
+      const held = [room.held ? `${room.held} held` : "", room.stale ? `${room.stale} stale` : "",
+        room.missing ? `${room.missing} folder missing` : ""].filter(Boolean).map((part) => warn(` · ${part}`)).join("");
+      const headless = `${room.headless ? ` · ${room.headless} headless` : ""}${held}${room.headless || held ? room.blocked ? warn(` · ${room.blocked} blocked`) : "" : ""}`;
       const blockers = room.open_blockers ? warn(` · ${room.open_blockers} blocker${room.open_blockers === 1 ? "" : "s"}`) : "";
       const state = room.move ?? room.lifecycle;
       const lifecycle = state ? warn(` · ${state}`) : "";

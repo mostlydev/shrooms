@@ -44,7 +44,7 @@ import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-statu
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
 import { createKeeperPicker, keeperListLines, keeperPickerKey, refreshKeeperPicker, renderKeeperPicker, type KeeperPicker } from "./keeper-picker.js";
 import {
-  EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
+  EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCountParts, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
 import { createDeclaredRoom, formatReconfirmed } from "./room-admin.js";
@@ -537,7 +537,8 @@ export async function runChatSession(
       const where = path.relative(consoleState.anchor, room.canonical_path) || ".";
       const counts = headlessCounts(headlessInRoom(room));
       const blockers = blockerCount(room.room_id);
-      const extra = `${blockers ? ` · ${blockers} blocker${blockers === 1 ? "" : "s"}` : ""}${counts.headless ? ` · ${counts.headless} headless` : ""}${counts.blocked ? ` · ${counts.blocked} blocked` : ""}`;
+      const extra = `${blockers ? ` · ${blockers} blocker${blockers === 1 ? "" : "s"}` : ""}${counts.headless ? ` · ${counts.headless} headless` : ""}` +
+        `${headlessCountParts(counts).map((part) => ` · ${part}`).join("")}${counts.blocked ? ` · ${counts.blocked} blocked` : ""}`;
       return { name: allNames.get(room.room_id) ?? roomShortName(room), description: `${where} · ${agents} agent${agents === 1 ? "" : "s"}${extra}` };
     }).sort((left, right) => left.name.localeCompare(right.name));
     for (const room of listed) {
@@ -595,7 +596,8 @@ export async function runChatSession(
       const consoles = members.length - agents;
       const counts = headlessCounts(headlessInRoom(room));
       return { id: room.room_id, path: room.canonical_path, name: roomShortName(room), agents, consoles,
-        active: Boolean(room.lifecycle || room.move) || members.length > 0 || counts.headless > 0 || blockerCount(room.room_id) > 0,
+        active: Boolean(room.lifecycle || room.move) || members.length > 0 || counts.headless > 0 || counts.held > 0 ||
+          counts.missing > 0 || blockerCount(room.room_id) > 0,
         lifecycle: room.lifecycle, move: room.move, ...counts,
         open_blockers: blockerCount(room.room_id),
         last_activity_at: runtime.commands.getRoomActivity({ room_id: room.room_id }).last_event_at ?? "",
@@ -2362,7 +2364,9 @@ export async function runChatSession(
             ]), ""]
           : [];
         print([...setLines, "Active rooms on this host:", ...treeRooms().filter(room => room.active).map(room => {
-          const headlessNote = room.headless ? ` · ${room.headless} headless${room.blocked ? ` · ${room.blocked} blocked` : ""}` : "";
+          const parts = [...(room.headless ? [`${room.headless} headless`] : []), ...headlessCountParts({ held: room.held ?? 0,
+            stale: room.stale ?? 0, missing: room.missing ?? 0 }), ...(room.blocked ? [`${room.blocked} blocked`] : [])];
+          const headlessNote = parts.map((part) => ` · ${part}`).join("");
           return room.open === false
             ? `  #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  not open${headlessNote} · /go ${sanitizeChatText(room.open_path ?? room.path)}`
             : `${room.id === roomId ? "*" : " "} #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  ${room.agents} agents · ${room.consoles} consoles${headlessNote}${room.unread ? ` · ${room.unread} for you` : ""} · ${room.id}`;

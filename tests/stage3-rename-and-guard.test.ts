@@ -225,7 +225,8 @@ describe("room commands under a home too deep for the server's sockets", () => {
     const server = run(["server", "status", "--json"]);
     expect(server.stderr).toBe("");
     expect(server.status).toBe(0);
-    expect(JSON.parse(server.stdout)).toEqual({ daemon: "stopped", socket_path: null, workers: [], recent_requests: [] });
+    expect(JSON.parse(server.stdout)).toEqual({ daemon: "stopped", socket_path: null,
+      summary: { total: 0, running: 0, held: 0, stale: 0, folder_missing: 0, paused: 0, stopped: 0 }, workers: [], recent_requests: [] });
   });
 
   test("the roster reads as no service, so a down preview finds nothing to wait for", () => {

@@ -387,7 +387,9 @@ describe("read-only server snapshots", () => {
         worker_id: "w1", harness: "claude", cwd, desired: "running", desired_version: 1, hold_reason: "deny_undelivered",
         hold_kind: "operator", next_start_at: null, generation: { generation: 2, state: "busy", pid: 11, session_id: "latest",
           started_at: "generation start", ended_at: null, last_model_activity_at: null },
-        generation_process_started_at: "process start", queued_inputs: 0, uncertain_inputs: 1, denied_requests: 1
+        generation_process_started_at: "process start", queued_inputs: 0, uncertain_inputs: 1, denied_requests: 1,
+        // This fixture never creates the worker's folder.
+        folder_missing: true, hold_boot_count: 0, stale: true, stale_reason: "folder_missing"
       }]
     });
     store.updateGeneration("w1", 2, { last_model_activity_at: "2026-04-01T10:00:00.000Z" });
@@ -485,7 +487,8 @@ describe("tt server migrate", () => {
   test("status, a removed control or an unknown action with no state at all creates nothing", async () => {
     const { dataDir, env } = dirs();
     const run = cli(dataDir, env);
-    expect(await run(["status"])).toEqual({ daemon: "stopped", socket_path: null, workers: [], recent_requests: [] });
+    expect(await run(["status"])).toEqual({ daemon: "stopped", socket_path: null,
+      summary: { total: 0, running: 0, held: 0, stale: 0, folder_missing: 0, paused: 0, stopped: 0 }, workers: [], recent_requests: [] });
     for (const args of [["approve", "a1"], ["deny", "a1"], ["interrupt", "w1"], ["reconcile", "b1"], ["frobnicate"]]) {
       await expect(run(args)).rejects.toThrow();
     }
