@@ -871,6 +871,8 @@ describe("Keeper in-place reattach on restart", () => {
     ]);
     const deliveries: NativeWakeRequest[] = [];
     const beforeSend: Array<() => void | Promise<void>> = [];
+    const whileWriting: Array<() => void | Promise<void>> = [];
+    const outcomes: NativeWakeResult[] = [];
     const service = new TalkingStickService({
       dataDir,
       hostId: HOST,
@@ -888,8 +890,11 @@ describe("Keeper in-place reattach on restart", () => {
         if (hook) await hook();
         if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
         if (request.on_queue && !request.on_queue()) return { outcome: "failed", error: "not_admitted" };
+        // Past the pre-write check: the bytes are on their way, whatever happens next.
+        const writing = whileWriting.shift();
+        if (writing) await writing();
         deliveries.push(request);
-        return { outcome: "queued" };
+        return outcomes.shift() ?? { outcome: "queued" };
       } }
     });
     cleanup.push(() => service.close());
@@ -931,8 +936,12 @@ describe("Keeper in-place reattach on restart", () => {
       .all()[0];
     const deleteRoom = (room: string) => (service as unknown as { writeTransaction<T>(fn: () => T): T; deleteRoom(id: string): void })
       .writeTransaction(() => (service as unknown as { deleteRoom(id: string): void }).deleteRoom(room));
+    const ack = (token: string) => service.acknowledgeNativeDelivery({ agent_id: agentId, token,
+      harness_session_id: `harness:${sessionId}`, host_id: HOST });
+    /** Ordinary keeper deliveries: a room event's own delivery, never a summary. */
+    const ordinary = () => service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NULL").all();
     return { service, store, r1, r2, r1Dir, r2Dir, held, boot, keeperDown, keeperUp, reattach, deliveries, toFirst, beforeSend,
-      summary, deleteRoom, toSecond: () => to("second"), current: () => running! };
+      whileWriting, outcomes, ack, ordinary, summary, deleteRoom, toSecond: () => to("second"), current: () => running! };
   }
 
   test("a newer startup retires an earlier summary that never left: only the current one is delivered, once", async () => {
@@ -1065,6 +1074,111 @@ describe("Keeper in-place reattach on restart", () => {
     expect(linesBefore(f.r1)).toBe(r1Lines);
     if (change !== "deleted") expect(linesBefore(f.r2)).toBe(1);
     expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+  });
+
+  describe("deleting a covered room never queues a second notice for a summary that left, may have left, or is not current", () => {
+    /** Two fresh holds, w1 in r1 (the anchor) and w2 in r2, in one summary for the first keeper. */
+    async function twoRoomSummary(prefix: string, keeperUp = true) {
+      const f = summaryFixture(prefix);
+      f.held("w1", f.r1Dir, "crash_loop");
+      f.held("w2", f.r2Dir, "crash_loop");
+      if (!keeperUp) f.keeperDown();
+      const server = await f.boot();
+      return { f, server };
+    }
+    const settleAll = async (f: ReturnType<typeof summaryFixture>, server: Server) => {
+      for (let index = 0; index < 3; index++) {
+        await server.tick();
+        await server.noticeHolds();
+      }
+      await new TalkingStickCommands(f.service).flushWakes();
+    };
+    const sentRows = (f: ReturnType<typeof summaryFixture>) =>
+      f.service.db.prepare("SELECT * FROM keeper_deliveries WHERE digest_body IS NOT NULL AND status IN ('queued', 'woken', 'ambiguous') ORDER BY event_seq").all();
+
+    test.each([["acknowledged", true], ["queued", false]] as const)("a summary delivered and %s", async (_label, acknowledge) => {
+      const { f, server } = await twoRoomSummary("tt-summary-del-sent-");
+      expect(await server.noticeHolds()).toBe(2);
+      expect(f.toFirst()).toHaveLength(1);
+      if (acknowledge) expect(f.ack(f.summary().token)).toMatchObject({ status: "acknowledged" });
+      const before = sentRows(f);
+      expect(before).toHaveLength(1);
+      f.deleteRoom(f.r2);
+      await settleAll(f, server);
+      expect(f.ordinary()).toEqual([]);
+      expect(sentRows(f)).toEqual(before);
+      expect(f.toFirst()).toHaveLength(1);
+    });
+
+    test.each(["sent", "uncertain", "not written"] as const)("a summary being sent when the room is deleted, then %s", async (ending) => {
+      const { f, server } = await twoRoomSummary("tt-summary-del-flight-");
+      let ordinaryAtDeletion: unknown[] | null = null;
+      const deleteNow = () => {
+        expect(f.summary().status).toBe("dispatching");
+        f.deleteRoom(f.r2);
+        ordinaryAtDeletion = f.ordinary();
+      };
+      if (ending === "not written") f.beforeSend.push(deleteNow);
+      else {
+        f.whileWriting.push(deleteNow);
+        if (ending === "uncertain") f.outcomes.push({ outcome: "ambiguous" });
+      }
+      expect(await server.noticeHolds()).toBe(2);
+      // The room deletion itself never releases a summary that is being sent.
+      expect(ordinaryAtDeletion).toEqual([]);
+      const settled = f.summary();
+      expect(settled.status).toBe(ending === "sent" ? "queued" : ending === "uncertain" ? "ambiguous" : "failed");
+      const before = sentRows(f);
+      await settleAll(f, server);
+      expect(sentRows(f)).toEqual(before);
+      if (ending === "not written") {
+        // Only a summary that definitely never left is voided, by the sweep, and w1's new hold goes out once on its own.
+        expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+        expect(f.ordinary()).toHaveLength(1);
+        expect(f.toFirst()).toHaveLength(1);
+        expect(f.toFirst()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+        expect(f.toFirst()[0]).not.toContain("w2");
+        expect(f.toFirst()[0]).not.toContain(f.r2Dir);
+      } else {
+        expect(f.ordinary()).toEqual([]);
+        expect(f.toFirst()).toHaveLength(1);
+      }
+    });
+
+    test.each(["unsent and superseded", "sent"] as const)("a summary from an earlier startup, %s", async (history) => {
+      const { f } = await twoRoomSummary("tt-summary-del-old-", history === "sent");
+      let server = f.current().server;
+      expect(await server.noticeHolds()).toBe(2);
+      const earlier = f.summary();
+      server = await f.boot();
+      expect(await server.noticeHolds()).toBe(2);
+      if (history === "unsent and superseded") {
+        expect(f.service.db.prepare("SELECT status, error FROM keeper_deliveries WHERE event_seq = ?").get(earlier.event_seq))
+          .toEqual({ status: "failed", error: "superseded" });
+      }
+      const before = sentRows(f);
+      const sentCount = f.toFirst().length;
+      f.deleteRoom(f.r2);
+      await settleAll(f, server);
+      expect(f.ordinary()).toEqual([]);
+      expect(sentRows(f)).toEqual(before);
+      expect(f.toFirst()).toHaveLength(sentCount);
+    });
+
+    test("a current summary that definitely never left: the remaining room's new hold reaches its keeper once, and nothing names the deleted room", async () => {
+      const { f, server } = await twoRoomSummary("tt-summary-del-unsent-", false);
+      expect(await server.noticeHolds()).toBe(2);
+      f.deleteRoom(f.r2);
+      expect(f.summary()).toMatchObject({ status: "failed", error: "digest_invalid" });
+      expect(f.ordinary()).toHaveLength(1);
+      await f.reattach();
+      await settleAll(f, server);
+      expect(f.toFirst()).toHaveLength(1);
+      expect(f.toFirst()[0]).toContain("Server worker w1 is held (crash_loop, never started)");
+      expect(f.toFirst()[0]).not.toContain("w2");
+      expect(f.toFirst()[0]).not.toContain(f.r2Dir);
+      expect(f.ordinary()).toHaveLength(1);
+    });
   });
 
   // Every way a summary might go out is checked against the one rule.

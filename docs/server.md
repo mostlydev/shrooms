@@ -708,9 +708,14 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
     the summary is marked `digest_invalid`. The holds it was first to announce then get an
     ordinary notice, on their existing room event, for each room's current keeper; nothing
     new is written to a room, and holds announced before the restart are not announced again.
-    Deleting a room voids every summary that covers it and removes their coverage records in
-    the same transaction, so no record names a deleted room. A keeper never hears about a room
-    it no longer keeps.
+    Holds are released only when that same step moves a summary of the current startup that
+    definitely never left (pending, or failed before any write) to `digest_invalid`; a summary
+    that was sent, may have been sent, is being sent, or belongs to an earlier startup releases
+    nothing, so no hold is announced twice. Deleting a room removes the coverage record of every
+    summary that covers it, in the same transaction, so none of them can be sent again and no
+    record names a deleted room. A summary being sent at that moment is stopped by the pre-write
+    check; if it settles as not written, the next notice pass voids it and releases its holds.
+    A keeper never hears about a room it no longer keeps.
   - If the keeper is unregistered, its summaries and their coverage go with it; the holds stay
     recorded in their rooms and are not announced again.
   - Holds in a room without a keeper, or in no room, take the per-worker path above. A hold

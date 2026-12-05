@@ -328,6 +328,20 @@ function keeperDeliverySendable(d: string): string {
         WHERE c.event_seq = ${d}.event_seq AND (p.room_id IS NULL OR k.inbox_id IS NOT ${d}.inbox_id))))))`;
 }
 
+/**
+ * The gate for voiding a summary and releasing its holds: a summary of the
+ * current startup that definitely never left (pending, or failed before any
+ * write, never acknowledged; never queued, woken, ambiguous or dispatching)
+ * and that the send rule now refuses.
+ */
+function keeperDigestInvalidatable(d: string): string {
+  return `${d}.digest_body IS NOT NULL AND ${d}.acknowledged_at IS NULL
+    AND EXISTS (SELECT 1 FROM keeper_digest_epoch e WHERE e.boot = ${d}.digest_boot)
+    AND (${d}.status = 'pending' OR (${d}.status = 'failed' AND (${d}.error IN ('keeper_process_unverified',
+      'native_wake_unavailable', 'keeper_changed', 'digest_ineligible') OR ${d}.error_detail LIKE 'connect:%')))
+    AND NOT ${keeperDeliverySendable(d)}`;
+}
+
 /** A keeper delivery that definitely never left and, by the one rule, may be tried again. */
 function keeperDeliveryRetryable(d: string): string {
   return `${d}.status = 'failed' AND ${d}.acknowledged_at IS NULL
@@ -6034,28 +6048,30 @@ export class TalkingStickService {
    * written to a room. Holds announced before the restart are left as they are.
    */
   invalidateHoldDigests(): number {
-    const candidates = `d.digest_body IS NOT NULL AND d.acknowledged_at IS NULL
-      AND EXISTS (SELECT 1 FROM keeper_digest_epoch e WHERE e.boot = d.digest_boot)
-      AND (d.status = 'pending' OR (d.status = 'failed' AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable',
-        'keeper_changed', 'digest_ineligible') OR d.error_detail LIKE 'connect:%')))
-      AND NOT ${keeperDeliverySendable("d")}`;
-    if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${candidates}`).get()) return 0;
-    return this.writeTransaction(() => {
-      const rows = this.db.prepare<[], { event_seq: number }>(`SELECT d.event_seq FROM keeper_deliveries d WHERE ${candidates}`).all();
-      for (const { event_seq } of rows) this.invalidateHoldDigest(event_seq);
-      return rows.length;
-    });
+    if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${keeperDigestInvalidatable("d")}`).get()) return 0;
+    return this.writeTransaction(() => this.db.prepare<[], { event_seq: number }>(
+      `SELECT d.event_seq FROM keeper_deliveries d WHERE ${keeperDigestInvalidatable("d")}`).all()
+      .filter(({ event_seq }) => this.invalidateHoldDigest(event_seq)).length);
   }
 
-  private invalidateHoldDigest(eventSeq: number): void {
-    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'digest_invalid', error_detail = NULL
-      WHERE event_seq = ? AND acknowledged_at IS NULL AND status IN ('pending', 'failed')`).run(eventSeq);
+  /**
+   * The only way a summary's holds are released to ordinary notices: this
+   * call itself must move the row to `digest_invalid` under the shared gate
+   * (keeperDigestInvalidatable). A summary that was sent, may have been sent,
+   * is being sent, or belongs to an earlier startup changes nothing here.
+   * Must run inside a write transaction. True when it released.
+   */
+  private invalidateHoldDigest(eventSeq: number): boolean {
+    const moved = this.db.prepare(`UPDATE keeper_deliveries AS d SET status = 'failed', error = 'digest_invalid', error_detail = NULL
+      WHERE d.event_seq = ? AND ${keeperDigestInvalidatable("d")}`).run(eventSeq).changes;
+    if (moved !== 1) return false;
     const released = this.db.prepare<[number], { room_id: string; event_seq: number }>(
       "SELECT room_id, event_seq FROM keeper_worker_notices WHERE digest_seq = ?").all(eventSeq);
     this.db.prepare("UPDATE keeper_worker_notices SET digest_seq = NULL WHERE digest_seq = ?").run(eventSeq);
     for (const notice of released) {
       if (this.getRoomRow(notice.room_id)) this.queueKeeperEvent(notice.room_id, notice.event_seq, WORKER_HOLD_ACTOR);
     }
+    return true;
   }
 
   /**
@@ -6068,7 +6084,9 @@ export class TalkingStickService {
     const covering = this.db.prepare<[string], { event_seq: number }>(
       "SELECT DISTINCT event_seq FROM keeper_digest_rooms WHERE room_id = ?").all(roomId);
     for (const { event_seq } of covering) {
+      // Every covering summary loses its coverage, so none is ever sendable again, whatever its state.
       this.db.prepare("DELETE FROM keeper_digest_rooms WHERE event_seq = ?").run(event_seq);
+      // Only a current, definitely unsent one is released now; one being sent is left to the sweep once it settles.
       this.invalidateHoldDigest(event_seq);
     }
   }
