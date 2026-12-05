@@ -296,6 +296,16 @@
     return article;
   }
 
+  function selectedTarget(room) {
+    const options = new Set(["room"]);
+    for (const agent of agentsIn(room)) options.add(`member:${agent.id}`);
+    for (const keeper of state.keepers.values()) if (keeper && keeper.alias) options.add(`keeper:${keeper.alias}`);
+    const target = state.composeTarget || "room";
+    if (options.has(target)) return target;
+    state.composeTarget = "room";
+    return "room";
+  }
+
   function composeKey(room, target) {
     const chosen = target || "room";
     if (chosen.startsWith("keeper:")) return chosen;
@@ -332,7 +342,7 @@
   function renderCompose(room) {
     const section = document.createElement("section");
     section.appendChild(text("h2", "", "Message"));
-    const target = state.composeTarget || "room";
+    const target = selectedTarget(room);
     const key = composeKey(room, target);
     const actionName = composeAction(target);
     const entry = enabled(actionName);
@@ -348,14 +358,10 @@
       if (option.value === target) item.selected = true;
       select.appendChild(item);
     }
-    if (!options.some(option => option.value === target)) select.value = "room";
-    else select.value = target;
+    select.value = target;
     select.addEventListener("change", () => {
       state.composeTarget = select.value;
-      const chosen = select.value;
-      const roomId = room.id;
       render();
-      void openThread(chosen, roomId);
     });
     section.appendChild(select);
 
@@ -375,7 +381,7 @@
 
     const list = document.createElement("ul");
     list.className = "thread";
-    const items = threadFor(select.value || target, room);
+    const items = threadFor(target, room);
     if (items.length === 0) list.appendChild(text("li", "muted", "No replies yet."));
     for (const item of items) {
       const row = document.createElement("li");
@@ -392,6 +398,16 @@
     return section;
   }
 
+  let shownThread = "";
+
+  function ensureThread(room) {
+    const target = selectedTarget(room);
+    const mark = target.startsWith("keeper:") ? target : `room:${room.id}`;
+    if (shownThread === mark) return;
+    shownThread = mark;
+    void openThread(target, room.id);
+  }
+
   async function openThread(target, roomId) {
     try {
       if (target && target.startsWith("keeper:")) {
@@ -405,7 +421,7 @@
   }
 
   async function sendCompose(room) {
-    const target = state.composeTarget || "room";
+    const target = selectedTarget(room);
     const key = composeKey(room, target);
     const name = composeAction(target);
     const entry = enabled(name);
@@ -494,6 +510,7 @@
       return;
     }
     pageEl.appendChild(renderRoom(room));
+    ensureThread(room);
     const outside = state.needs.filter(need => need.room_id !== room.id);
     if (outside.length > 0) {
       const aside = document.createElement("section");

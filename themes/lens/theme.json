@@ -4,7 +4,7 @@
   "api": 1,
   "entry": "index.html",
   "uses": {
-    "data": ["needs", "rooms", "keepers", "messages", "keeper_messages"],
+    "data": ["needs", "rooms", "keepers", "messages"],
     "actions": []
   },
   "optional": {

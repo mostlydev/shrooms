@@ -25,7 +25,7 @@ test("lens is a built-in text theme and serves only its own assets", () => {
     title: "Lens",
     api: 1,
     entry: "index.html",
-    uses: { data: ["needs", "rooms", "keepers", "messages", "keeper_messages"], actions: [] }
+    uses: { data: ["needs", "rooms", "keepers", "messages"], actions: [] }
   });
   expect(discoverBuiltinThemes().map(item => item.manifest.name)).toEqual(["basic", "lens"]);
   for (const asset of ["index.html", "style.css", "app.js", "labels.js"]) {
@@ -150,6 +150,9 @@ test("lens renders one label per room and keeps actions disabled until the share
   };
   let painted!: () => void;
   const paintedP = new Promise<void>(resolve => { painted = resolve; });
+  let historyReady!: () => void;
+  const historyP = new Promise<void>(resolve => { historyReady = resolve; });
+  const historyUrls: string[] = [];
   let releaseStream!: () => void;
   const streamP = new Promise<void>(resolve => { releaseStream = resolve; });
   let updated!: () => void;
@@ -190,6 +193,19 @@ test("lens renders one label per room and keeps actions disabled until the share
           }
         };
       }
+      if (url.includes("/messages")) {
+        historyUrls.push(url);
+        const body = url.includes("/rooms/r2/")
+          ? [{ seq: 1, from: "codex:bbbb2222", body: "beta history" }]
+          : [{ seq: 3, from: "codex:nothexone", body: "earlier reply" }];
+        return {
+          ok: true,
+          json: async () => {
+            queueMicrotask(historyReady);
+            return { messages: body };
+          }
+        };
+      }
       throw new Error(url);
     }
   });
@@ -198,7 +214,22 @@ test("lens renders one label per room and keeps actions disabled until the share
   vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
   await paintedP;
+  await historyP;
+  expect(historyUrls.some(url => url.includes("/api/v1/rooms/r1/messages"))).toBe(true);
   const before = String(ids.page.textContent);
+  expect(before).toContain("earlier reply");
+  expect(before).not.toContain("No replies yet");
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const nextRoom = String(ids.page.textContent);
+  expect(nextRoom).toContain("beta history");
+  expect(nextRoom).not.toContain("earlier reply");
+  expect(nextRoom).not.toContain("codex:bbbb2222");
+  expect(historyUrls.some(url => url.includes("/api/v1/rooms/r2/messages"))).toBe(true);
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(String(ids.page.textContent)).toContain("earlier reply");
+  expect(String(ids.page.textContent)).not.toContain("beta history");
   expect(before).toContain("codex nothexo · idle");
   expect(before).toContain("codex nothext");
   expect(before).toContain("codex nothexo · alpha is held: auth_required");
@@ -321,6 +352,12 @@ test("lens renders one label per room and keeps actions disabled until the share
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(draftBox().value).toBe("edited while sending");
   const link = context.lensConnection as {
+    state: {
+      composeTarget: string;
+      drafts: Record<string, string>;
+      rooms: Map<string, { agents: Array<{ id: string }> }>;
+      keepers: Map<string, unknown>;
+    };
     messages: (roomId: string) => unknown[];
     keeperMessages?: (alias: string) => unknown[];
     stop: () => void;
@@ -343,5 +380,95 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(keeperView).toContain("#2 reply · operator");
   expect(keeperView).toContain("keeper reply");
   expect(keeperView).not.toContain("human:operator:chat:1234abcd");
+
+  choose("room");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "refused" }, request_id: "req-refused" });
+  await typeAndSend("only draft");
+  expect(draftBox().value).toBe("only draft");
+  expect(String(ids.page.textContent)).toContain("refused");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "held" }, request_id: "req-held" });
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("only draft");
+  expect(String(ids.page.textContent)).toContain("held");
+
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, retry: true, request_id: "req-retry", code: "unreachable", message: "unreachable" };
+  };
+  await typeAndSend("retry me");
+  expect(calls.at(-1)?.options).toEqual({});
+  const retried = draftBox();
+  retried.value = "retry me edited";
+  (retried.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.at(-1)?.args).toEqual({ room_id: "r1", body: "retry me edited" });
+  expect(calls.at(-1)?.options).toEqual({});
+  choose("member:codex:nothextwo");
+  await typeAndSend("retry me edited");
+  expect(calls.at(-1)?.args).toEqual({ room_id: "r1", body: "retry me edited", to_agent_id: "codex:nothextwo" });
+  expect(calls.at(-1)?.options).toEqual({});
+
+  choose("room");
+  let finishLate: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishLate = resolve; });
+  };
+  const lateDraft = draftBox();
+  lateDraft.value = "room one pending";
+  (lateDraft.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  const during = draftBox();
+  during.value = "typed during send";
+  (during.listeners as { input: () => void }).input();
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(String(ids.page.textContent)).not.toContain("typed during send");
+  const betaDraft = draftBox();
+  betaDraft.value = "beta pending";
+  (betaDraft.listeners as { input: () => void }).input();
+  finishLate({ ok: true, result: { delivery_status: "delivered" }, request_id: "req-late" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("beta pending");
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("typed during send");
+  expect(String(ids.page.textContent)).not.toContain("beta pending");
+
+  const view = link.state;
+  view.composeTarget = "member:codex:nothexone";
+  const alpha = view.rooms.get("r1");
+  if (!alpha) throw new Error("room r1 missing");
+  alpha.agents = alpha.agents.filter(agent => agent.id !== "codex:nothexone");
+  view.drafts["r1:room"] = "still for the room";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(view.composeTarget).toBe("room");
+  expect(controls("select")[0]?.value).toBe("room");
+  expect(String(controls("select")[0]?.textContent)).not.toContain("codex:nothexone");
+  expect(draftBox().value).toBe("still for the room");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "queued" }, request_id: "req-visible" };
+  };
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.at(-1)).toEqual({
+    name: "room.message",
+    args: { room_id: "r1", body: "still for the room" },
+    options: {}
+  });
+
+  view.composeTarget = "keeper:gone";
+  view.keepers.delete("keeper-a");
+  view.drafts["r1:room"] = "after the keeper left";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(view.composeTarget).toBe("room");
+  expect(controls("select")[0]?.value).toBe("room");
+  expect(String(controls("select")[0]?.textContent)).not.toContain("keeper-a");
+  expect(draftBox().value).toBe("after the keeper left");
   link.stop();
 });
