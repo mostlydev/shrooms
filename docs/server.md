@@ -694,19 +694,25 @@ histories intact but cannot run this new adapter. Preserve CODEX_HOME when retai
   - It is a keeper delivery like any other: when the keeper is unreachable it is recorded as
     definitely unsent, tried again after five minutes during the same startup, delivered once
     when the keeper reattaches in place, and acknowledged with `tt ack` once.
-  - A new startup first retires every earlier summary that never left: it stays in
-    `keeper_deliveries` as `failed` with error `superseded`, so neither the timed retry nor a
-    reattach can send it, and its holds stay reserved because the new summary covers them.
-    Summaries that were sent, and their acknowledgement tokens, are left alone.
-  - `keeper_digest_rooms` records exactly which rooms each summary covers, written with it and
-    removed with it (and when a covered room is deleted). A summary is sent only while its
-    keeper still keeps every one of those rooms. If any of them is reassigned or loses its
-    keeper first, the summary is never sent (`digest_reissued`), and the server writes a new
-    summary for each affected room's current keeper from the holds still there, once, without
-    announcing anything in a room again. A keeper never hears about a room it no longer keeps.
-  - If a summary that never left is deleted, because the room it is kept against was deleted or
-    its keeper was unregistered, the holds it first announced lose their reservation and are
-    announced one by one on the next pass.
+  - One rule decides whether a summary may be sent, checked when a delivery is claimed, again
+    just before it is written, and in every retry and re-arm: (1) it belongs to the current
+    server startup, recorded in the room database (`keeper_digest_epoch`) by the server before
+    it sends any notice, and (2) every room in its coverage record (`keeper_digest_rooms`,
+    written with the summary and never changed) still exists and still names its keeper. A
+    summary with no coverage record is never sent. Nothing else about the row can make it
+    sendable, so a summary from an earlier startup, even one still being sent when the server
+    restarts, never reaches the keeper; the new startup's summary covers the same holds.
+    Earlier unsent summaries are also marked `superseded` for anyone reading the table. Sent
+    and acknowledged summaries, and their tokens, are left alone.
+  - If a room that an unsent summary covers is reassigned, loses its keeper, or is deleted,
+    the summary is marked `digest_invalid`. The holds it was first to announce then get an
+    ordinary notice, on their existing room event, for each room's current keeper; nothing
+    new is written to a room, and holds announced before the restart are not announced again.
+    Deleting a room voids every summary that covers it and removes their coverage records in
+    the same transaction, so no record names a deleted room. A keeper never hears about a room
+    it no longer keeps.
+  - If the keeper is unregistered, its summaries and their coverage go with it; the holds stay
+    recorded in their rooms and are not announced again.
   - Holds in a room without a keeper, or in no room, take the per-worker path above. A hold
     that happens later gets its own notice as before.
 - **When a generation ends**, its written inputs become `uncertain`, any request still pending

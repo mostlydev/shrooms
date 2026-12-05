@@ -65,10 +65,10 @@ export interface RoomBridge {
   noticeHoldDigest?(input: HeldWorkerDigestEntry[], bootId: string): number;
   /** Re-arms that startup's summaries that definitely never reached their keeper. */
   rearmHoldDigest?(bootId: string): number;
-  /** Writes again, for the current keepers, this startup's summaries cancelled because a covered room changed keeper. */
-  reissueHoldDigests?(input: HeldWorkerDigestEntry[], bootId: string): number;
-  /** At a new startup, retires every earlier summary that never left, so nothing can send it. */
-  retireHoldDigests?(bootId: string): number;
+  /** Releases this startup's unsent summaries that can no longer be sent, so their new holds reach each room's current keeper. */
+  invalidateHoldDigests?(): number;
+  /** Records the server's new startup before any notice; earlier summaries become unsendable at once. */
+  beginHoldDigestStartup?(bootId: string): number;
   /** Dispatches held-worker notices still waiting for their keeper. */
   flushHoldNotices?(): Promise<void>;
 }
@@ -283,11 +283,8 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
         (group) => heldWorkerDigestText(group));
     },
     rearmHoldDigest(bootId) { return service.rearmHoldDigests(bootId); },
-    reissueHoldDigests(entries, bootId) {
-      return service.reissueHoldDigests(entries.map((entry) => ({ ...entry, body: heldWorkerNoticeText(entry) })), bootId,
-        (group) => heldWorkerDigestText(group));
-    },
-    retireHoldDigests(bootId) { return service.retireHoldDigests(bootId); },
+    invalidateHoldDigests() { return service.invalidateHoldDigests(); },
+    beginHoldDigestStartup(bootId) { return service.beginHoldDigestStartup(bootId); },
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
     }

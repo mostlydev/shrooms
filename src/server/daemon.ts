@@ -192,8 +192,8 @@ export class Server {
   private ticksSinceStartup = 0;
   /** This startup's identity: each keeper gets at most one summary per value. */
   private bootId = "";
-  /** Earlier startups' unsent summaries are still to be retired. */
-  private retirePending = false;
+  /** This startup is still to be recorded in the room database for keeper summaries. */
+  private startupPending = false;
 
   constructor(options: ServerOptions) {
     this.store = options.store;
@@ -276,9 +276,9 @@ export class Server {
     this.ticksSinceStartup = 0;
     // Its own random id, so the ids that inputs and approvals draw from newId are unchanged.
     this.bootId = randomUUID();
-    // Retired before anything of this startup can re-arm or flush; retried by the next notice pass if the room database is busy.
-    this.retirePending = this.bootDigestPending && Boolean(this.bridge?.retireHoldDigests);
-    this.retireDigests();
+    // Recorded before anything of this startup can re-arm or flush; retried by the next notice pass if the room database is busy.
+    this.startupPending = this.bootDigestPending && Boolean(this.bridge?.beginHoldDigestStartup);
+    this.recordStartup();
     this.bootDigestDeadline = this.now().getTime() + this.bootDigestMaxWaitMs;
   }
 
@@ -316,8 +316,8 @@ export class Server {
     if (!this.bridge?.noticeHold) return 0;
     let announced = 0;
     let failure: unknown;
-    this.retireDigests();
-    if (this.retirePending) throw new ServerError("Earlier startups' unsent summaries could not be retired yet.");
+    this.recordStartup();
+    if (this.startupPending) throw new ServerError("This startup could not be recorded for keeper summaries yet.");
     if (this.bootDigestPending) {
       // Until boot settles, every hold waits for the digest, so a keeper is
       // not sent one notice per worker for what one restart left behind.
@@ -336,9 +336,9 @@ export class Server {
         throw failure;
       }
     }
-    if (this.bridge.reissueHoldDigests) {
+    if (this.bridge.invalidateHoldDigests) {
       try {
-        announced += this.bridge.reissueHoldDigests(this.digestEntries(), this.bootId);
+        this.bridge.invalidateHoldDigests();
       } catch (error) {
         failure ??= error;
       }
@@ -366,11 +366,11 @@ export class Server {
     return announced;
   }
 
-  private retireDigests(): void {
-    if (!this.retirePending) return;
+  private recordStartup(): void {
+    if (!this.startupPending) return;
     try {
-      this.bridge?.retireHoldDigests?.(this.bootId);
-      this.retirePending = false;
+      this.bridge?.beginHoldDigestStartup?.(this.bootId);
+      this.startupPending = false;
     } catch { /* a busy room database: the next notice pass retries */ }
   }
 

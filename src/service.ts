@@ -306,6 +306,35 @@ interface KeeperInboxRow {
   proof_root?: string | null;
 }
 
+/**
+ * The one rule for whether a keeper delivery may be sent, as SQL over the
+ * delivery row aliased `d`. A row without a startup id is an ordinary notice
+ * and keeps the ordinary rules. A boot summary (or a startup's single-hold
+ * notice) is sendable only while (1) its startup is the current one in
+ * keeper_digest_epoch and, for a summary, (2) it has a coverage record and
+ * every covered room still exists and still designates its keeper inbox.
+ * Nothing else about the row (error, error_detail) can make it sendable.
+ * keeperDigestSendable() runs this same fragment for one row; every claim,
+ * pre-write check, timed retry and re-arm goes through one or the other.
+ */
+function keeperDeliverySendable(d: string): string {
+  return `(${d}.digest_boot IS NULL OR (
+    EXISTS (SELECT 1 FROM keeper_digest_epoch e WHERE e.boot = ${d}.digest_boot)
+    AND (${d}.digest_body IS NULL OR (
+      EXISTS (SELECT 1 FROM keeper_digest_rooms c WHERE c.event_seq = ${d}.event_seq)
+      AND NOT EXISTS (SELECT 1 FROM keeper_digest_rooms c
+        LEFT JOIN path_rooms p ON p.room_id = c.room_id
+        LEFT JOIN room_keepers k ON k.room_id = c.room_id
+        WHERE c.event_seq = ${d}.event_seq AND (p.room_id IS NULL OR k.inbox_id IS NOT ${d}.inbox_id))))))`;
+}
+
+/** A keeper delivery that definitely never left and, by the one rule, may be tried again. */
+function keeperDeliveryRetryable(d: string): string {
+  return `${d}.status = 'failed' AND ${d}.acknowledged_at IS NULL
+    AND (${d}.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR ${d}.error_detail LIKE 'connect:%')
+    AND ${keeperDeliverySendable(d)}`;
+}
+
 /** One held worker a post-boot summary may list; `body` is its own room line. */
 interface HeldDigestEntry { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string }
 
@@ -5346,9 +5375,7 @@ export class TalkingStickService {
     this.db.prepare(`UPDATE keeper_deliveries AS d
       SET status = 'pending', error = NULL, error_detail = NULL
       WHERE d.inbox_id = ?
-        AND d.status = 'failed'
-        AND d.acknowledged_at IS NULL
-        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+        AND ${keeperDeliveryRetryable("d")}
         AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
       .run(existing.inbox_id);
     const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
@@ -5973,73 +6000,87 @@ export class TalkingStickService {
    */
   recordWorkerHoldDigests<T extends HeldDigestEntry>(entries: readonly T[], bootId: string,
     format: (group: Array<T & { room_path: string; room_open: boolean }>) => string): number {
-    return this.writeTransaction(() => this.writeHoldDigests(entries, bootId, format, null));
+    return this.writeTransaction(() => this.writeHoldDigests(entries, bootId, format));
+  }
+
+  /** The one rule (keeperDeliverySendable) for one delivery row, read now. */
+  private keeperDigestSendable(eventSeq: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE d.event_seq = ? AND ${keeperDeliverySendable("d")}`)
+      .get(eventSeq));
   }
 
   /**
-   * A summary of this startup that has not left, and whose keeper no longer
-   * keeps every room it covers (anchor included), is never sent: it is marked
-   * `digest_reissued` and written again, once, for those rooms' current
-   * keepers from the holds still there. Holds it first reserved now point at
-   * the new summary, so nothing is announced again one by one.
+   * The server's new startup, written before it sends any notice. From this
+   * moment every summary of an earlier startup is unsendable by rule; those
+   * that never left are also marked `superseded` for anyone reading the
+   * table. Sent and acknowledged rows are left exactly as they are.
    */
-  reissueHoldDigests<T extends HeldDigestEntry>(entries: readonly T[], bootId: string,
-    format: (group: Array<T & { room_path: string; room_open: boolean }>) => string): number {
-    const unsent = `digest_body IS NOT NULL AND acknowledged_at IS NULL AND (digest_boot = ? OR digest_boot LIKE ? || ':%')
-      AND (status = 'pending' OR (status = 'failed' AND (error IN ('keeper_changed', 'keeper_process_unverified', 'native_wake_unavailable')
-        OR error_detail LIKE 'connect:%')))`;
-    const stale = () => this.db.prepare<[string, string], KeeperDeliveryRow & { error: string | null }>(
-      `SELECT * FROM keeper_deliveries WHERE ${unsent} ORDER BY event_seq DESC`).all(bootId, bootId)
-      .filter((row) => row.error === "keeper_changed" || this.designatedKeeper(row.room_id)?.inbox_id !== row.inbox_id ||
-        !this.digestScopeHolds(row));
-    if (!stale().length) return 0;
+  beginHoldDigestStartup(bootId: string): number {
     return this.writeTransaction(() => {
-      let covered = 0;
-      for (const { event_seq } of stale()) {
-        const rooms = new Set(this.db.prepare<[number], { room_id: string }>(
-          "SELECT room_id FROM keeper_digest_rooms WHERE event_seq = ?").all(event_seq).map((row) => row.room_id));
-        this.db.prepare("UPDATE keeper_deliveries SET status = 'failed', error = 'digest_reissued' WHERE event_seq = ?").run(event_seq);
-        this.db.prepare("DELETE FROM keeper_digest_rooms WHERE event_seq = ?").run(event_seq);
-        covered += this.writeHoldDigests(entries, `${bootId}:${event_seq}`, format, rooms, event_seq);
-      }
-      return covered;
-    });
-  }
-
-  /**
-   * A newer startup retires every earlier summary that never left, so no
-   * retry, re-arm or reattach can send it: it stays as `failed` with error
-   * `superseded`, its reservations kept (the new summary covers those holds).
-   * Sent and acknowledged summaries, and their tokens, are left as they are.
-   */
-  retireHoldDigests(bootId: string): number {
-    return this.writeTransaction(() => {
-      const retired = this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'superseded'
-        WHERE digest_boot IS NOT NULL AND digest_boot != ? AND digest_boot NOT LIKE ? || ':%' AND acknowledged_at IS NULL
+      this.db.prepare(`INSERT INTO keeper_digest_epoch (id, boot) VALUES (1, ?)
+        ON CONFLICT (id) DO UPDATE SET boot = excluded.boot`).run(bootId);
+      return this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'superseded', error_detail = NULL
+        WHERE digest_boot IS NOT NULL AND digest_boot != ? AND acknowledged_at IS NULL
           AND (status = 'pending' OR (status = 'failed' AND (error IN ('keeper_process_unverified', 'native_wake_unavailable')
-            OR error_detail LIKE 'connect:%')))`).run(bootId, bootId).changes;
-      this.db.prepare(`DELETE FROM keeper_digest_rooms WHERE event_seq IN (SELECT event_seq FROM keeper_deliveries
-        WHERE error IN ('superseded', 'digest_reissued'))`).run();
-      return retired;
+            OR error_detail LIKE 'connect:%')))`).run(bootId).changes;
     });
   }
 
-  /** Every room a summary covers is still kept by the inbox it is addressed to. */
-  private digestScopeHolds(row: Pick<KeeperDeliveryRow, "event_seq" | "inbox_id" | "digest_body">): boolean {
-    if (!row.digest_body) return true;
-    return this.db.prepare<[number], { room_id: string }>("SELECT room_id FROM keeper_digest_rooms WHERE event_seq = ?")
-      .all(row.event_seq).every(({ room_id }) => this.designatedKeeper(room_id)?.inbox_id === row.inbox_id);
+  /**
+   * An unsent summary of the current startup that can no longer be sent (a
+   * covered room reassigned, cleared or deleted) is marked `digest_invalid`,
+   * and the holds it was first to announce get ordinary deliveries on their
+   * own existing room events, for each room's current keeper. Nothing new is
+   * written to a room. Holds announced before the restart are left as they are.
+   */
+  invalidateHoldDigests(): number {
+    const candidates = `d.digest_body IS NOT NULL AND d.acknowledged_at IS NULL
+      AND EXISTS (SELECT 1 FROM keeper_digest_epoch e WHERE e.boot = d.digest_boot)
+      AND (d.status = 'pending' OR (d.status = 'failed' AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable',
+        'keeper_changed', 'digest_ineligible') OR d.error_detail LIKE 'connect:%')))
+      AND NOT ${keeperDeliverySendable("d")}`;
+    if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${candidates}`).get()) return 0;
+    return this.writeTransaction(() => {
+      const rows = this.db.prepare<[], { event_seq: number }>(`SELECT d.event_seq FROM keeper_deliveries d WHERE ${candidates}`).all();
+      for (const { event_seq } of rows) this.invalidateHoldDigest(event_seq);
+      return rows.length;
+    });
+  }
+
+  private invalidateHoldDigest(eventSeq: number): void {
+    this.db.prepare(`UPDATE keeper_deliveries SET status = 'failed', error = 'digest_invalid', error_detail = NULL
+      WHERE event_seq = ? AND acknowledged_at IS NULL AND status IN ('pending', 'failed')`).run(eventSeq);
+    const released = this.db.prepare<[number], { room_id: string; event_seq: number }>(
+      "SELECT room_id, event_seq FROM keeper_worker_notices WHERE digest_seq = ?").all(eventSeq);
+    this.db.prepare("UPDATE keeper_worker_notices SET digest_seq = NULL WHERE digest_seq = ?").run(eventSeq);
+    for (const notice of released) {
+      if (this.getRoomRow(notice.room_id)) this.queueKeeperEvent(notice.room_id, notice.event_seq, WORKER_HOLD_ACTOR);
+    }
+  }
+
+  /**
+   * Before a room is deleted: every summary that covers it can no longer be
+   * sent. Its holds in other rooms are released to their keepers, and its
+   * whole coverage record goes, in the same transaction, so no row naming the
+   * room is left and the summary fails the rule by having no coverage.
+   */
+  private invalidateDigestsCovering(roomId: string): void {
+    const covering = this.db.prepare<[string], { event_seq: number }>(
+      "SELECT DISTINCT event_seq FROM keeper_digest_rooms WHERE room_id = ?").all(roomId);
+    for (const { event_seq } of covering) {
+      this.db.prepare("DELETE FROM keeper_digest_rooms WHERE event_seq = ?").run(event_seq);
+      this.invalidateHoldDigest(event_seq);
+    }
   }
 
   private writeHoldDigests<T extends HeldDigestEntry>(entries: readonly T[], bootKey: string,
-    format: (group: Array<T & { room_path: string; room_open: boolean }>) => string, onlyRooms: ReadonlySet<string> | null,
-    replaces?: number): number {
+    format: (group: Array<T & { room_path: string; room_open: boolean }>) => string): number {
     const reserved = this.db.prepare("SELECT 1 FROM keeper_worker_notices WHERE worker_id = ? AND generation = ? AND hold_reason = ?");
     const summarized = this.db.prepare("SELECT 1 FROM keeper_deliveries WHERE inbox_id = ? AND digest_boot = ?");
     const groups = new Map<string, Array<{ entry: T; room: PathRoomRow; fresh: boolean }>>();
     for (const entry of entries) {
       const room = this.workerRoom(entry.cwd);
-      if (!room || (onlyRooms && !onlyRooms.has(room.room_id))) continue;
+      if (!room) continue;
       const inbox = this.designatedKeeper(room.room_id);
       if (!inbox || summarized.get(inbox.inbox_id, bootKey)) continue;
       const fresh = !reserved.get(entry.worker_id, entry.generation, entry.hold_reason);
@@ -6061,10 +6102,6 @@ export class TalkingStickService {
           seqs.get(entry.worker_id)!, timestamp, key);
       }
       const rooms = [...new Set(items.map(({ room }) => room.room_id))];
-      if (replaces !== undefined) {
-        const repoint = this.db.prepare("UPDATE keeper_worker_notices SET digest_seq = ? WHERE digest_seq = ? AND room_id = ?");
-        for (const roomId of rooms) repoint.run(key, replaces, roomId);
-      }
       const body = single ? null
         : format(items.map(({ entry, room }) => ({ ...entry, room_path: room.canonical_path, room_open: room.state !== "closed" })));
       this.queueKeeperEvent(items[0].room.room_id, key, WORKER_HOLD_ACTOR, body, bootKey);
@@ -6087,13 +6124,12 @@ export class TalkingStickService {
   /** Re-arms this startup's summaries that definitely never left, on the same schedule as held-worker notices. */
   rearmHoldDigests(bootId: string): number {
     const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
-    const eligible = `(d.digest_boot = ? OR d.digest_boot LIKE ? || ':%') AND d.status = 'failed' AND d.acknowledged_at IS NULL
-        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+    const eligible = `d.digest_boot = ? AND ${keeperDeliveryRetryable("d")}
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
         AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
-    if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${eligible}`).get(bootId, bootId, cutoff)) return 0;
+    if (!this.db.prepare(`SELECT 1 FROM keeper_deliveries d WHERE ${eligible}`).get(bootId, cutoff)) return 0;
     return this.writeTransaction(() => this.db.prepare(`UPDATE keeper_deliveries AS d
-      SET status = 'pending', error = NULL, error_detail = NULL WHERE ${eligible}`).run(bootId, bootId, cutoff).changes);
+      SET status = 'pending', error = NULL, error_detail = NULL WHERE ${eligible}`).run(bootId, cutoff).changes);
   }
 
   /**
@@ -6108,8 +6144,7 @@ export class TalkingStickService {
     const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
     // One predicate for the cheap read and for the write, so a row that turned
     // into a refusal, or whose keeper changed, between the two is left alone.
-    const eligible = `d.status = 'failed' AND d.acknowledged_at IS NULL
-        AND (d.error IN ('keeper_process_unverified', 'native_wake_unavailable') OR d.error_detail LIKE 'connect:%')
+    const eligible = `${keeperDeliveryRetryable("d")}
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
         AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
     const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
@@ -6162,9 +6197,9 @@ export class TalkingStickService {
     const rearmIfReattached = (claimedInbox: KeeperInboxRow): boolean => {
       const current = this.designatedKeeper(row.room_id);
       if (!this.isReattachedSameInbox(current, claimedInbox)) return false;
-      const rearmed = this.db.prepare(`UPDATE keeper_deliveries
+      const rearmed = this.db.prepare(`UPDATE keeper_deliveries AS d
         SET status = 'pending', error = NULL, error_detail = NULL, attempted_at = ?
-        WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+        WHERE d.event_seq = ? AND d.status = 'dispatching' AND d.acknowledged_at IS NULL AND ${keeperDeliverySendable("d")}`)
         .run(this.now().toISOString(), row.event_seq);
       if (rearmed.changes > 0) this.wakeRooms.add(row.room_id);
       return rearmed.changes > 0;
@@ -6178,9 +6213,12 @@ export class TalkingStickService {
       // A summary has no room event of its own; its text is on the row.
       const stored = row.digest_body ? null : this.getEventBySeq(row.event_seq);
       // A summary goes only while its keeper still keeps every room it covers.
-      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || (!row.digest_body && (!stored || stored.room_id !== row.room_id)) ||
-          !this.digestScopeHolds(row)) {
+      if (!inbox || inbox.inbox_id !== row.inbox_id || !room || (!row.digest_body && (!stored || stored.room_id !== row.room_id))) {
         finish({ outcome: "failed", error: "keeper_changed" });
+        return null;
+      }
+      if (!this.keeperDigestSendable(row.event_seq)) {
+        finish({ outcome: "failed", error: "digest_ineligible" });
         return null;
       }
       if (!this.keeperAlive(inbox)) {
@@ -6210,8 +6248,13 @@ export class TalkingStickService {
       try {
         return this.writeTransaction(() => {
           const current = this.designatedKeeper(row.room_id);
-          if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox) &&
-              this.digestScopeHolds(row)) return true;
+          // The one rule again, just before the bytes go out: a newer startup or a changed room stops it here.
+          if (!this.keeperDigestSendable(row.event_seq)) {
+            finish({ outcome: "failed", error: "digest_ineligible" });
+            settledInCanSend = true;
+            return false;
+          }
+          if (current?.inbox_id === row.inbox_id && this.sameKeeperIncarnation(current, claimed.inbox)) return true;
           // Checked before any byte is written: if the same inbox reattached in place,
           // re-arm for the new incarnation instead of stranding or fencing it.
           if (rearmIfReattached(claimed.inbox)) {
@@ -9832,6 +9875,7 @@ export class TalkingStickService {
   }
 
   private deleteRoom(roomId: string): void {
+    this.invalidateDigestsCovering(roomId);
     this.markManagedDeparture(roomId, null, "room_removed", this.now().toISOString());
     this.db.prepare("DELETE FROM visitor_reply_deliveries WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM visitor_replies WHERE request_id IN (SELECT request_id FROM visitor_requests WHERE room_id = ?)").run(roomId);

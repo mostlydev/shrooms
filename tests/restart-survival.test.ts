@@ -986,49 +986,40 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     expect(r.requests).toHaveLength(1);
   });
 
-  test("a summary that never left is dropped with its anchor room; the other rooms' holds are then announced one by one", async () => {
-    const h = createRestartHarness();
-    const r = withRooms(h);
-    const [a, b] = ["a", "b"].map(r.folder);
-    const [roomA, roomB] = [a, b].map(r.room);
-    r.keeper("alpha", [roomA, roomB]);
-    r.held("a1", a, "crash_loop");
-    r.held("b1", b, "crash_loop");
-    r.setKeeperLiveness("gone");
-    const server = h.boot({ bridge: r.bridge, bootDigest: true });
-    await server.tick();
-    expect(await server.noticeHolds()).toBe(2);
-    expect(r.service.db.prepare("SELECT room_id, status, error FROM keeper_deliveries").all())
-      .toEqual([{ room_id: roomA, status: "failed", error: "keeper_process_unverified" }]);
-    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 2 });
-    (r.service as unknown as { deleteRoom(id: string): void }).deleteRoom(roomA);
-    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries").get()).toEqual({ n: 0 });
-    expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 0 });
-    r.setKeeperLiveness("alive");
-    expect(await server.noticeHolds()).toBe(1);
-    expect(r.requests).toHaveLength(1);
-    expect(r.requests[0].text).toContain("Server worker b1 is held (crash_loop, never started)");
-    expect(r.events(roomB)).toHaveLength(2);
-    expect(await server.noticeHolds()).toBe(0);
-  });
+  test.each(["anchor", "other"] as const)(
+    "deleting the %s room a summary covers voids it; the other room's new hold reaches its keeper once, with no second room line",
+    async (which) => {
+      const h = createRestartHarness();
+      const r = withRooms(h);
+      const [a, b] = ["a", "b"].map(r.folder);
+      const [roomA, roomB] = [a, b].map(r.room);
+      r.keeper("alpha", [roomA, roomB]);
+      r.held("a1", a, "crash_loop");
+      r.held("b1", b, "crash_loop");
+      r.setKeeperLiveness("gone");
+      const server = h.boot({ bridge: r.bridge, bootDigest: true });
+      await server.tick();
+      expect(await server.noticeHolds()).toBe(2);
+      expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 2 });
+      const [gone, kept, keptDir, keptWorker, goneWorker, goneDir] = which === "anchor"
+        ? [roomA, roomB, b, "b1", "a1", a] : [roomB, roomA, a, "a1", "b1", b];
+      (r.service as unknown as { deleteRoom(id: string): void }).deleteRoom(gone);
+      // No coverage row names the deleted room, or speaks for the voided summary at all.
+      expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 0 });
+      r.setKeeperLiveness("alive");
+      h.advance(6 * 60_000);
+      for (let index = 0; index < 2; index++) {
+        await server.tick();
+        expect(await server.noticeHolds()).toBe(0);
+      }
+      expect(r.requests).toHaveLength(1);
+      expect(r.requests[0].text).toContain(`Server worker ${keptWorker} is held (crash_loop, never started) in ${keptDir}`);
+      expect(r.requests[0].text).not.toContain(goneWorker);
+      expect(r.requests[0].text).not.toContain(`${goneDir}.`);
+      expect(r.events(kept)).toHaveLength(1);
+    });
 
-  test("deleting a covered room that is not the anchor drops it from the summary's covered rooms", async () => {
-    const h = createRestartHarness();
-    const r = withRooms(h);
-    const [a, b] = ["a", "b"].map(r.folder);
-    const [roomA, roomB] = [a, b].map(r.room);
-    r.keeper("alpha", [roomA, roomB]);
-    r.held("a1", a, "crash_loop");
-    r.held("b1", b, "crash_loop");
-    r.setKeeperLiveness("gone");
-    const server = h.boot({ bridge: r.bridge, bootDigest: true });
-    await server.tick();
-    expect(await server.noticeHolds()).toBe(2);
-    (r.service as unknown as { deleteRoom(id: string): void }).deleteRoom(roomB);
-    expect(r.service.db.prepare("SELECT room_id FROM keeper_digest_rooms").all()).toEqual([{ room_id: roomA }]);
-  });
-
-  test("unregistering a keeper deletes its unsent summary, and its holds are then recorded one by one in their rooms", async () => {
+  test("unregistering a keeper deletes its unsent summary and its coverage; no hold is announced again in a room", async () => {
     const h = createRestartHarness();
     const r = withRooms(h);
     const [a, b] = ["a", "b"].map(r.folder);
@@ -1043,11 +1034,10 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     expect(r.service.unregisterKeeper({ alias: "alpha", agent_id: OP })).toBe(true);
     expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_deliveries").get()).toEqual({ n: 0 });
     expect(r.service.db.prepare("SELECT COUNT(*) AS n FROM keeper_digest_rooms").get()).toEqual({ n: 0 });
-    expect(await server.noticeHolds()).toBe(2);
-    expect(r.events(roomA)).toHaveLength(2);
-    expect(r.events(roomB)).toHaveLength(2);
-    expect(r.requests).toHaveLength(0);
     expect(await server.noticeHolds()).toBe(0);
+    expect(r.events(roomA)).toHaveLength(1);
+    expect(r.events(roomB)).toHaveLength(1);
+    expect(r.requests).toHaveLength(0);
   });
 
   test("a digest for an unreachable keeper is recorded unsent, retried later once, and never replayed", async () => {
