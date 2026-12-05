@@ -90,7 +90,7 @@ echo
 
 cat <<'TEXT'
 What to look for:
-  - rooms status flux: rooms in saved order api, ops, docs; summary "2/3 rooms open · 1 agent live · 1 worker held · 1 open blocker".
+  - rooms status flux: rooms in saved order api, ops, docs; summary "2/3 rooms open · 1 agent live · 0 workers running · 1 held · 1 open blocker".
     api shows stick claude:try-api, G1 and B1; ops shows ops-claude "held: crash_loop" with "fix: tt server resume ops-claude"
     and ops-codex "desired stopped"; docs shows "not open yet". rooms set show flux ends with "Live view: rooms status flux".
   - In tt chat, type /set: the "Set flux" panel opens with a blank row above it (also on a narrow terminal), one row per room,

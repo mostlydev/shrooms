@@ -765,6 +765,81 @@ describe("Keeper in-place reattach on restart", () => {
     expect(deliveries).toHaveLength(2);
   });
 
+  test("a post-boot digest produced while the keeper is down arrives once when it reattaches in place", async () => {
+    const dir = makeTempDir("tt-reattach-digest-");
+    const dataDir = path.join(dir, "data");
+    const workspace = path.join(dir, "repo");
+    const claudeDir = path.join(dir, "claude-config");
+    fs.mkdirSync(workspace, { recursive: true });
+    const [pid1, pid2] = [3101, 3102];
+    const [start1, start2] = ["2026-12-05T08:00:00.000Z", "2026-12-05T08:05:00.000Z"];
+    const [sock1, sock2] = [path.join(dir, "3101.sock"), path.join(dir, "3102.sock")];
+    const sessionId = "keeper-digest-1";
+    const agentId = "claude:keeper03";
+    const livePids = new Map<number, ProcessInspection>([[pid1, { pid: pid1, ppid: 1, startTime: start1, command: "claude" }]]);
+    const deliveries: NativeWakeRequest[] = [];
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        const live = pid ? livePids.get(pid) : undefined;
+        return live && live.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer({ claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(livePids) }),
+      nativeWakeTransport: { deliver: (request) => {
+        if (request.can_send && !request.can_send()) return { outcome: "failed", error: "not_admitted" };
+        deliveries.push(request);
+        return { outcome: "queued" };
+      } }
+    });
+    cleanup.push(() => service.close());
+    const roomId = service.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
+    const endpoint = (address: string, secret: string, pid: number, started: string) => ({ transport: "claude_inbox" as const,
+      address, secret, harness_session_id: `harness:${sessionId}`, host_id: HOST, pid, process_started_at: started });
+    service.registerKeeper({ alias: "digest-keeper", agent_id: agentId, endpoint: endpoint(sock1, "tok-1", pid1, start1) });
+    service.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "digest-keeper" });
+
+    // Two workers held from before the restart; the keeper's process is gone.
+    const pre = new ServerStore(serverDatabasePath(dataDir));
+    for (const id of ["w-a", "w-b"]) {
+      pre.addWorker({ worker_id: id, harness: "claude", cwd: workspace, permissions: { harness: "claude", mode: "default" }, env: [] },
+        OPERATOR, start1);
+      pre.hold(id, id === "w-a" ? "auth_required" : "resume_failed", start1);
+    }
+    pre.close();
+    livePids.delete(pid1);
+
+    let workerPid = 9300;
+    const sim = startSimulatedServer(dataDir, service, new ScriptedAdapter("claude", () => ++workerPid), { bootDigest: true });
+    await sim.server.tick();
+    expect(await sim.server.noticeHolds()).toBe(2);
+    expect(deliveries).toHaveLength(0);
+    expect(service.db.prepare("SELECT status, error FROM keeper_deliveries").all())
+      .toEqual([{ status: "failed", error: "keeper_process_unverified" }]);
+
+    // The resumed keeper registers again and is reattached in place.
+    livePids.set(pid2, { pid: pid2, ppid: 1, startTime: start2, command: "claude" });
+    writeClaudeSessionFile(claudeDir, pid2, { pid: pid2, sessionId, messagingSocketPath: sock2, startedAt: Date.parse(start2) + 500 });
+    const result = service.registerKeeper({ alias: "digest-keeper", agent_id: agentId, endpoint: endpoint(sock2, "tok-2", pid2, start2) });
+    expect(result.reattached).toBe(true);
+    await new TalkingStickCommands(service).flushWakes(undefined, agentId);
+
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0]).toMatchObject({ address: sock2, secret: "tok-2" });
+    expect(deliveries[0].text).toContain("- w-a in ");
+    expect(deliveries[0].text).toContain("- w-b in ");
+    expect(deliveries[0].text).toContain("tt server restart w-b --fresh");
+
+    for (let index = 0; index < 3; index++) {
+      await sim.server.tick();
+      await sim.server.noticeHolds();
+    }
+    expect(deliveries).toHaveLength(1);
+  });
+
   test("fails closed when prior PID is alive or unknown, when allow_reattach is false, for different sessions, and for codex_queue", () => {
     const dir = makeTempDir("tt-reattach-fail-closed-");
     const claudeDir = path.join(dir, "claude-config");
@@ -1186,7 +1261,10 @@ describe("Unreachable keeper visibility in CLI and chat UI", () => {
         rooms_open: 0,
         agents_live: 0,
         workers: 0,
+        workers_running: 0,
         workers_held: 0,
+        workers_stale: 0,
+        workers_folder_missing: 0,
         open_set_goals: 0,
         open_goals: 0,
         open_blockers: 0

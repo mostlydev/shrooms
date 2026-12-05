@@ -5931,12 +5931,60 @@ export class TalkingStickService {
   }
 
   /**
+   * The post-boot digest: for each designated keeper, one room event listing
+   * every held worker in its rooms, and one keeper delivery for it. Each
+   * worker still gets its own room event, so each room keeps its record, and
+   * its (worker, generation, reason) is reserved against that event with the
+   * digest's sequence, so no later pass sends it again on its own. Everything
+   * commits in one transaction, or nothing does. Workers whose room has no
+   * keeper, or who have no room, are left for recordWorkerHold.
+   */
+  recordWorkerHoldDigests<T extends { worker_id: string; generation: number; hold_reason: string; cwd: string; body: string }>(
+    entries: readonly T[], format: (group: Array<T & { room_path: string; room_open: boolean }>) => string): number {
+    const reserved = this.db.prepare("SELECT 1 FROM keeper_worker_notices WHERE worker_id = ? AND generation = ? AND hold_reason = ?");
+    return this.writeTransaction(() => {
+      const groups = new Map<string, Array<{ entry: T; room: PathRoomRow }>>();
+      for (const entry of entries) {
+        if (reserved.get(entry.worker_id, entry.generation, entry.hold_reason)) continue;
+        const room = this.workerRoom(entry.cwd);
+        const inbox = room ? this.designatedKeeper(room.room_id) : undefined;
+        if (!room || !inbox) continue;
+        groups.set(inbox.inbox_id, [...(groups.get(inbox.inbox_id) ?? []), { entry, room }]);
+      }
+      let covered = 0;
+      const timestamp = this.now().toISOString();
+      for (const items of groups.values()) {
+        items.sort((a, b) => a.room.canonical_path.localeCompare(b.room.canonical_path) || a.entry.worker_id.localeCompare(b.entry.worker_id));
+        const seqs = items.map(({ entry, room }) => {
+          const seq = this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "worker_held",
+            from_agent_id: WORKER_HOLD_ACTOR, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+            payload: { body: entry.body, delivery_hint: "normal" } });
+          this.db.prepare(`INSERT INTO keeper_worker_notices (worker_id, generation, hold_reason, room_id, event_seq, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)`).run(entry.worker_id, entry.generation, entry.hold_reason, room.room_id, seq, timestamp);
+          return seq;
+        });
+        // The digest lives in the first of the keeper's rooms; its delivery is the keeper's one message.
+        const anchor = items[0].room;
+        const body = format(items.map(({ entry, room }) => ({ ...entry, room_path: room.canonical_path, room_open: room.state !== "closed" })));
+        const digestSeq = this.appendEvent({ room_id: anchor.room_id, turn_id: anchor.turn_id, event_type: "worker_held",
+          from_agent_id: WORKER_HOLD_ACTOR, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+          payload: { body, delivery_hint: "normal" } });
+        const link = this.db.prepare("UPDATE keeper_worker_notices SET digest_seq = ? WHERE event_seq = ?");
+        for (const seq of seqs) link.run(digestSeq, seq);
+        this.queueKeeperEvent(anchor.room_id, digestSeq, WORKER_HOLD_ACTOR);
+        covered += items.length;
+      }
+      return covered;
+    });
+  }
+
+  /**
    * Puts a held-worker notice back in the keeper's queue when its last attempt
    * definitely never left: the keeper's process could not be verified, there
    * was no transport, or the connection failed before any write. It keeps the
    * same event and delivery token, waits between attempts, and only applies
    * while the same keeper still tends the room. A send that may have arrived
-   * is never repeated.
+   * is never repeated. A hold announced in a digest re-arms that digest.
    */
   rearmWorkerHoldDelivery(input: { worker_id: string; generation: number; hold_reason: string }): boolean {
     const cutoff = new Date(this.now().getTime() - WORKER_HOLD_RETRY_MS).toISOString();
@@ -5947,7 +5995,7 @@ export class TalkingStickService {
         AND (d.attempted_at IS NULL OR d.attempted_at <= ?)
         AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`;
     const due = this.db.prepare<[string, number, string, string], { event_seq: number }>(`SELECT d.event_seq
-      FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = n.event_seq
+      FROM keeper_worker_notices n JOIN keeper_deliveries d ON d.event_seq = COALESCE(n.digest_seq, n.event_seq)
       WHERE n.worker_id = ? AND n.generation = ? AND n.hold_reason = ? AND ${eligible}`)
       .get(input.worker_id, input.generation, input.hold_reason, cutoff);
     if (!due) return false;
@@ -5964,7 +6012,8 @@ export class TalkingStickService {
   /** Rooms with a held-worker notice still waiting for its keeper delivery. */
   pendingWorkerHoldRooms(): string[] {
     return this.db.prepare<[], { room_id: string }>(`SELECT DISTINCT d.room_id FROM keeper_deliveries d
-      JOIN keeper_worker_notices n ON n.event_seq = d.event_seq WHERE d.status = 'pending'`).all().map(row => row.room_id);
+      JOIN keeper_worker_notices n ON d.event_seq = COALESCE(n.digest_seq, n.event_seq)
+      WHERE d.status = 'pending'`).all().map(row => row.room_id);
   }
 
   /** The room `tt join` from a worker's folder would use; a missing folder still matches its own room. */

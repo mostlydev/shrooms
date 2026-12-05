@@ -7,7 +7,7 @@ import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, Tr
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
-import type { RoomBridge } from "./room-bridge.js";
+import type { HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
@@ -43,6 +43,12 @@ export const START_RETRY_MAX_MS = 16_000;
 export const HISTORY_PRUNE_INTERVAL_MS = 60 * 60_000;
 /** Batches one history pass may run; a longer backlog continues on the next tick. */
 export const HISTORY_PRUNE_BATCHES = 10;
+/**
+ * The longest the post-boot digest waits for paced boot starts to settle.
+ * Past it, the digest goes with the holds known so far and later ones are
+ * announced one by one.
+ */
+export const BOOT_DIGEST_MAX_WAIT_MS = 5 * 60_000;
 
 type PriorGenerationHold = "prior_generation_alive" | "prior_generation_unknown";
 
@@ -81,6 +87,13 @@ export interface ServerOptions {
   startRetryMaxMs?: number;
   /** Jitter source in [0, 1) for transient startup retry backoff; Math.random by default. */
   retryJitter?: () => number;
+  /**
+   * Explicit opt-in for the production daemon: holds found after startup go
+   * to each room's keeper as one digest per keeper instead of one notice per worker.
+   */
+  bootDigest?: boolean;
+  /** How long that digest may wait for boot starts; BOOT_DIGEST_MAX_WAIT_MS by default. */
+  bootDigestMaxWaitMs?: number;
 }
 
 function hashToken(token: string): string {
@@ -171,6 +184,12 @@ export class Server {
   /** The first pass runs on the first tick after startup reconciliation. */
   private nextHistoryPruneAt = 0;
   private readonly pendingStarts = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  /** Whether the post-boot digest is still owed, and until when it may wait for boot starts. */
+  private bootDigestPending: boolean;
+  private bootDigestDeadline = 0;
+  private readonly bootDigestMaxWaitMs: number;
+  /** Ticks finished since startup reconciliation; the digest waits for the first one's folder checks. */
+  private ticksSinceStartup = 0;
 
   constructor(options: ServerOptions) {
     this.store = options.store;
@@ -193,6 +212,8 @@ export class Server {
     this.startRetryBaseMs = Math.max(0, options.startRetryBaseMs ?? START_RETRY_BASE_MS);
     this.startRetryMaxMs = Math.max(this.startRetryBaseMs, options.startRetryMaxMs ?? START_RETRY_MAX_MS);
     this.retryJitter = options.retryJitter ?? Math.random;
+    this.bootDigestPending = options.bootDigest ?? false;
+    this.bootDigestMaxWaitMs = Math.max(0, options.bootDigestMaxWaitMs ?? BOOT_DIGEST_MAX_WAIT_MS);
   }
 
   private at(): string {
@@ -211,6 +232,9 @@ export class Server {
    * before the first tick.
    */
   reconcileStartup(): void {
+    // Counted before this startup sets any hold of its own: only a hold that
+    // was already there has lasted across a restart.
+    this.store.countHeldStartup();
     this.refreshPriorGenerations("gone_at_startup");
     // A daemon crash must not silently lose enrolment between reserving it
     // and writing it, or replay a possibly accepted bootstrap prompt.
@@ -245,6 +269,8 @@ export class Server {
     }
     this.store.pruneOrphanedWorkerRecords();
     this.reconciled = true;
+    this.ticksSinceStartup = 0;
+    this.bootDigestDeadline = this.now().getTime() + this.bootDigestMaxWaitMs;
   }
 
   /** Each worker is reconciled independently and boundedly: one hung handshake freezes no other. */
@@ -256,6 +282,7 @@ export class Server {
     this.scheduleStarts();
     await Promise.allSettled(this.store.workers().map((worker) => bounded(this.reconcileWorker(worker), this.tickWaitMs)));
     if (!this.shuttingDown) this.reapGuards();
+    this.ticksSinceStartup++;
     return this.nextStartDelay();
   }
 
@@ -280,18 +307,29 @@ export class Server {
     if (!this.bridge?.noticeHold) return 0;
     let announced = 0;
     let failure: unknown;
-    for (const worker of this.store.heldWorkers()) {
-      let cwd: string;
-      try {
-        cwd = (JSON.parse(worker.spec_json) as WorkerSpec).cwd;
-      } catch {
-        continue;
+    if (this.bootDigestPending) {
+      // Until boot settles, every hold waits for the digest, so a keeper is
+      // not sent one notice per worker for what one restart left behind.
+      if (!this.bootSettled()) return 0;
+      if (this.bridge.noticeHoldDigest) {
+        try {
+          announced += this.bridge.noticeHoldDigest(this.heldNotices().map(({ notice, worker }) => ({ ...notice,
+            folder_missing: this.folderMissing(worker), hold_boot_count: worker.hold_boot_count,
+            desired: worker.desired })));
+        } catch (error) {
+          // The digests commit together or not at all; the next pass tries again.
+          failure ??= error;
+        }
       }
+      if (failure === undefined) this.bootDigestPending = false;
+      else {
+        try { await this.bridge.flushHoldNotices?.(); } catch { /* the first failure is reported */ }
+        throw failure;
+      }
+    }
+    for (const { notice } of this.heldNotices()) {
       try {
-        const latest = this.store.latestGeneration(worker.worker_id);
-        const rpc = latest && latest.generation === worker.generation ? parseExitRpc(latest.exit_json) : undefined;
-        if (this.bridge.noticeHold({ worker_id: worker.worker_id, generation: worker.generation,
-          hold_reason: worker.hold_reason, cwd, ...(rpc ? { rpc } : {}) })) announced++;
+        if (this.bridge.noticeHold(notice)) announced++;
       } catch (error) {
         failure ??= error;
       }
@@ -303,6 +341,38 @@ export class Server {
     }
     if (failure !== undefined) throw failure;
     return announced;
+  }
+
+  /** Every held worker that needs someone, as the notice the room gets for it. */
+  private heldNotices(): Array<{ notice: HeldWorkerNotice; worker: WorkerRow }> {
+    const notices: Array<{ notice: HeldWorkerNotice; worker: WorkerRow }> = [];
+    for (const worker of this.store.heldWorkers()) {
+      let cwd: string;
+      try {
+        cwd = (JSON.parse(worker.spec_json) as WorkerSpec).cwd;
+      } catch {
+        continue;
+      }
+      const latest = this.store.latestGeneration(worker.worker_id);
+      const rpc = latest && latest.generation === worker.generation ? parseExitRpc(latest.exit_json) : undefined;
+      notices.push({ worker, notice: { worker_id: worker.worker_id, generation: worker.generation,
+        hold_reason: worker.hold_reason, cwd, ...(rpc ? { rpc } : {}) } });
+    }
+    return notices;
+  }
+
+  /**
+   * Boot has settled once the first tick checked every folder and each worker
+   * that should run is running or held, or once the digest has waited long
+   * enough. Slice-one pacing starts one worker at a time, a few seconds apart,
+   * so a worker that is merely waiting its turn is not yet a hold to report.
+   */
+  private bootSettled(): boolean {
+    if (this.ticksSinceStartup < 1) return false;
+    if (this.now().getTime() >= this.bootDigestDeadline) return true;
+    if (this.starting.size || this.pendingStarts.size || this.startRetries.size) return false;
+    return this.store.workers().every((worker) => worker.desired !== "running" || worker.hold_reason !== null ||
+      this.handles.has(worker.worker_id));
   }
 
   /** Close unowned generations only after proving their exact process has exited. */

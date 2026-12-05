@@ -1,8 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
+import { resolveDatabasePath } from "../db.js";
+import { resolveContextPath, roomCandidatePaths } from "../path-resolution.js";
 import { parseExitRpc, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
 import { readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
-import { holdKind } from "./hold-remedy.js";
+import { holdKind, staleReason, type StaleReason } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
@@ -16,6 +20,7 @@ interface WorkerStatusRow {
   hold_reason: HoldReason | null;
   next_start_at: string | null;
   restart_next: number;
+  hold_boot_count: number;
   stop_reason: string | null;
   pane_handoff_json: string | null;
   generation: number | null;
@@ -40,11 +45,21 @@ export function hasUnrestrictedPermissions(permissions?: WorkerPermissions): boo
   return permissions.mode === "bypassPermissions";
 }
 
+/** A worker's folder is gone, as the server decides when it holds one for it. */
+export function folderMissing(cwd: string | undefined): boolean {
+  return !cwd || !fs.existsSync(cwd);
+}
+
 export function readServerWorkers(db: SqliteDatabase) {
+  // A reader can be newer than the server that last opened this database;
+  // until that server migrates it, nobody has counted held startups.
+  const bootCount = db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('workers')").all()
+    .some((column) => column.name === "hold_boot_count") ? "w.hold_boot_count" : "0";
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
     SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
+           ${bootCount} AS hold_boot_count,
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
            g.started_at, g.ended_at, g.last_model_activity_at,
            g.exit_json,
@@ -104,6 +119,9 @@ export function readServerWorkers(db: SqliteDatabase) {
     // A handoff in flight for this worker's latest generation holds its seat.
     const handoff = parsePaneHandoff(row.pane_handoff_json);
     const paneHandoff = holdsSeat(handoff) && handoff!.generation === row.generation ? handoff! : null;
+    const missing = folderMissing(spec.cwd);
+    // Without the room database, room_missing is left to withRoomStaleness.
+    const stale = staleReason({ hold_reason: effectiveHold, folder_missing: missing, hold_boot_count: row.hold_boot_count });
     return {
       worker_id: row.worker_id,
       harness: spec.harness,
@@ -113,6 +131,12 @@ export function readServerWorkers(db: SqliteDatabase) {
       desired_version: row.desired_version,
       hold_reason: effectiveHold,
       ...(effectiveHold ? { hold_kind: holdKind(effectiveHold) } : {}),
+      /** The folder is gone, whatever hold the worker had before; that hold is kept and shown too. */
+      folder_missing: missing,
+      /** Server startups it has stayed held across. */
+      hold_boot_count: effectiveHold ? row.hold_boot_count : 0,
+      stale: stale !== null,
+      stale_reason: stale as StaleReason | null,
       ...(row.stop_reason ? { stop_reason: row.stop_reason } : {}),
       ...(paneHandoff ? { pane_handoff: { state: paneHandoff.state, room_id: paneHandoff.room_id,
         pane_id: paneHandoff.pane_id ?? null, at: paneHandoff.at } } : {}),
@@ -140,6 +164,80 @@ export function readServerWorkers(db: SqliteDatabase) {
 }
 
 export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number];
+
+/** Whether an open room matches a folder: null when that can't be told. */
+export type RoomPresence = (cwd: string) => boolean | null;
+
+/**
+ * Adds room_missing, which needs the room database, to workers read from the
+ * server database alone. A folder that is gone keeps precedence.
+ */
+export function withRoomStaleness<T extends Pick<ServerWorkerStatus, "hold_reason" | "folder_missing" | "hold_boot_count" |
+  "stale" | "stale_reason" | "cwd">>(workers: readonly T[], roomOpen: RoomPresence): T[] {
+  return workers.map((worker) => {
+    if (!worker.hold_reason || worker.folder_missing) return worker;
+    let open: boolean | null = null;
+    try { open = roomOpen(worker.cwd); } catch { open = null; }
+    const reason = staleReason(worker, open);
+    return { ...worker, stale: reason !== null, stale_reason: reason };
+  });
+}
+
+/**
+ * Read-only room presence straight from the room database, for readers that
+ * have no room service: the deepest room on the folder's path, as join uses,
+ * open unless it is closed. Null for every folder when there is no database.
+ */
+export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; close(): void } {
+  const dbPath = resolveDatabasePath({ dataDir });
+  let db: SqliteDatabase | null = null;
+  try {
+    if (fs.existsSync(dbPath)) db = openSqlite(dbPath, { readonly: true, timeout: 1_000 });
+  } catch {
+    db = null;
+  }
+  const roomOpen: RoomPresence = (cwd) => {
+    if (!db) return null;
+    let candidates = [path.resolve(cwd)];
+    try { candidates = [...new Set([path.resolve(cwd), ...roomCandidatePaths(resolveContextPath(cwd))])]; }
+    catch { /* a missing folder still matches a room at its own path */ }
+    const rows = db.prepare<string[], { canonical_path: string; state: string }>(
+      `SELECT canonical_path, state FROM path_rooms WHERE canonical_path IN (${candidates.map(() => "?").join(", ")})`).all(...candidates);
+    const byPath = new Map(rows.map((row) => [row.canonical_path, row]));
+    // Candidates come deepest first, as the room service searches them.
+    const deepest = candidates.map((candidate) => byPath.get(candidate)).find(Boolean);
+    return Boolean(deepest && deepest.state !== "closed");
+  };
+  return { roomOpen, close: () => { if (db?.open) db.close(); } };
+}
+
+export interface WorkerTotals {
+  total: number;
+  /** Should be running and can: not held, paused, stopped or missing its folder. */
+  running: number;
+  held: number;
+  stale: number;
+  folder_missing: number;
+  paused: number;
+  stopped: number;
+}
+
+/** Running never counts a held, paused, stopped or folder-missing worker. */
+export function isRunningWorker(worker: Pick<ServerWorkerStatus, "desired" | "hold_reason" | "folder_missing">): boolean {
+  return worker.desired === "running" && !worker.hold_reason && !worker.folder_missing;
+}
+
+export function workerTotals(workers: ReadonlyArray<Pick<ServerWorkerStatus, "desired" | "hold_reason" | "folder_missing" | "stale">>): WorkerTotals {
+  return {
+    total: workers.length,
+    running: workers.filter(isRunningWorker).length,
+    held: workers.filter((worker) => worker.hold_reason).length,
+    stale: workers.filter((worker) => worker.stale).length,
+    folder_missing: workers.filter((worker) => worker.folder_missing).length,
+    paused: workers.filter((worker) => worker.desired === "paused").length,
+    stopped: workers.filter((worker) => worker.desired === "stopped").length
+  };
+}
 export type ServerDaemonStatus = "running" | "stopped" | "unknown";
 export type ServerSnapshot =
   | { kind: "none" }

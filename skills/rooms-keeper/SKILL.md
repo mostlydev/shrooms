@@ -133,6 +133,8 @@ rooms server logs [--lines N]                    # read recent server logs
 
 When a headless worker enters a held state (`bootstrap_failed`, `wrong_auth_mode`, `resume_failed`, `crash_loop`, `folder_missing`), the room records a `worker_held` event and notifies the designated keeper once with the worker name, reason, and clearing command.
 
+After a server restart you get one held-worker **digest** instead of one notice per worker: every held worker in your rooms, its room, its hold, whether its folder is missing or it is `stale` (`folder_missing`, `room_missing`, or `held_across_restarts`), and the operator's choices (`tt server resume <worker>`; restore the folder, then resume; `tt server restart <worker> --fresh`; `tt server stop <worker>`, then `tt server remove <worker>`). Relay it to the operator and ask which choice they want. Never stop, remove, resume or restart a worker on your own, and never remove one unless the operator says so. A stale worker is only a suggestion to review: nothing is removed automatically. A digest that could not reach you while your session was down arrives once when you re-register.
+
 ## Status: what is a room doing?
 
 1. `rooms room list --all --json`. Match what the user said against each room's `name` or the end of its `canonical_path`; if several match, ask which. A room appears while an agent or console is in it, or while it has open goals or open blockers. For a saved set, run `rooms status <set> --json` for a single read-only view across all its rooms.

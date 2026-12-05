@@ -969,6 +969,12 @@ const migrations: Migration[] = [
     id: 55,
     name: "keeper_proof_root",
     up: `ALTER TABLE keeper_inboxes ADD COLUMN proof_root TEXT;`
+  }, {
+    id: 56,
+    name: "keeper_worker_notice_digest",
+    // A hold announced in a post-boot digest keeps its own room event; its
+    // keeper delivery is the digest's, so a retry resends the one digest.
+    up: `ALTER TABLE keeper_worker_notices ADD COLUMN digest_seq INTEGER;`
   }
 ];
 

@@ -4,8 +4,8 @@ import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
 import type { RoomSet } from "../room-sets.js";
 import { roomResolver, workerBelongsToRoom } from "../seat-census.js";
-import { holdKind, holdRemedy, type HoldKind } from "../server/hold-remedy.js";
-import { snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
+import { holdKind, holdRemedy, staleLabel, staleRemedy, type HoldKind, type StaleReason } from "../server/hold-remedy.js";
+import { isRunningWorker, snapshotProblem, withRoomStaleness, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
 import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
 import { HUMAN_CHAT_SESSION_KIND, type PathRoom, type RoomBlocker, type RoomGoal, type RoomMember, type SetGoalRollup, type SetGoalWithRollup, type SetKeeperState } from "../types.js";
 import { workerState } from "./chat-server.js";
@@ -38,6 +38,11 @@ export interface SetStatusWorker {
   state: string;
   hold_reason: HoldReason | null;
   hold_kind?: HoldKind;
+  /** Its folder is gone; a hold it already had stays in hold_reason. */
+  folder_missing: boolean;
+  stale: boolean;
+  stale_reason: StaleReason | null;
+  hold_boot_count: number;
   /** The one command (or step) that clears its hold, else null. */
   remedy: string | null;
   start_error?: string;
@@ -74,7 +79,11 @@ export interface SetStatusView {
     rooms_open: number;
     agents_live: number;
     workers: number | null;
+    /** Should run and can: never held, paused, stopped or missing its folder. */
+    workers_running: number | null;
     workers_held: number | null;
+    workers_stale: number | null;
+    workers_folder_missing: number | null;
     open_set_goals: number;
     open_goals: number;
     open_blockers: number;
@@ -89,7 +98,8 @@ export interface SetStatusReader {
   setGoals?(setName: string): SetGoalWithRollup[];
   setKeeper?(setName: string): SetKeeperState | null;
   blockers(roomId: string): RoomBlocker[];
-  peekRoomPath(cwd: string): { room_path: string };
+  /** `room` is the open room there, null when none is open, absent when the reader can't tell. */
+  peekRoomPath(cwd: string): { room_path: string; room?: unknown };
 }
 
 export function setStatusReader(commands: TalkingStickCommands): SetStatusReader {
@@ -143,7 +153,12 @@ function workerView(worker: ServerWorkerStatus, daemon: Extract<ServerSnapshot, 
     state: shown.state,
     hold_reason: worker.hold_reason,
     ...(worker.hold_reason ? { hold_kind: holdKind(worker.hold_reason) } : {}),
-    remedy: worker.hold_reason ? holdRemedy(worker.worker_id, worker.hold_reason) : shown.remedy,
+    folder_missing: worker.folder_missing,
+    stale: worker.stale,
+    stale_reason: worker.stale_reason,
+    hold_boot_count: worker.hold_boot_count,
+    remedy: worker.stale_reason ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired)
+      : worker.hold_reason ? holdRemedy(worker.worker_id, worker.hold_reason) : shown.remedy,
     ...(worker.start_error ? { start_error: worker.start_error } : {}),
     ...(worker.start_remedy ? { start_remedy: worker.start_remedy } : {})
   };
@@ -152,7 +167,13 @@ function workerView(worker: ServerWorkerStatus, daemon: Extract<ServerSnapshot, 
 export function readSetStatus(reader: SetStatusReader, set: RoomSet, snapshot: ServerSnapshot): SetStatusView {
   const rooms = reader.listRooms();
   const resolveRoom = roomResolver(reader.peekRoomPath);
-  const workers = snapshot.kind === "ready" ? snapshot.workers : snapshot.kind === "none" ? [] : null;
+  // Room presence comes from the same room lookup; a reader that can't tell leaves it unknown.
+  const roomOpen = (cwd: string): boolean | null => {
+    const peek = reader.peekRoomPath(cwd);
+    return "room" in peek && peek.room !== undefined ? peek.room !== null : null;
+  };
+  const workers = snapshot.kind === "ready" ? withRoomStaleness(snapshot.workers, roomOpen)
+    : snapshot.kind === "none" ? [] : null;
   const daemon = snapshot.kind === "ready" ? snapshot.daemon : "stopped";
   const views = [...set.members].sort((a, b) => a.position - b.position).map((member): SetStatusRoom => {
     const folderExists = isDirectory(member.canonical_path);
@@ -197,7 +218,10 @@ export function readSetStatus(reader: SetStatusReader, set: RoomSet, snapshot: S
       rooms_open: views.filter((room) => room.state === "open").length,
       agents_live: sum((room) => room.members.filter((member) => member.live && member.kind === "agent").length),
       workers: workers === null ? null : sum((room) => room.workers!.length),
+      workers_running: workers === null ? null : sum((room) => room.workers!.filter(isRunningWorker).length),
       workers_held: workers === null ? null : sum((room) => room.workers!.filter((worker) => worker.hold_reason).length),
+      workers_stale: workers === null ? null : sum((room) => room.workers!.filter((worker) => worker.stale).length),
+      workers_folder_missing: workers === null ? null : sum((room) => room.workers!.filter((worker) => worker.folder_missing).length),
       open_set_goals: setGoals.length,
       open_goals: sum((room) => room.goals.length),
       open_blockers: sum((room) => room.blockers.length)
@@ -231,10 +255,15 @@ export function setStatusSummaryLine(view: SetStatusView, compact = false): stri
   const s = view.summary;
   if (compact) {
     // At narrow widths the SG lines sit directly below the header; omit the set-goal count so nothing clips to a stray digit.
-    return `${s.rooms_open}/${s.rooms_total} open · ${s.agents_live} live · ${s.workers_held ?? "?"} held · ${plural(s.open_blockers, "blocker")}`;
+    const stale = s.workers_stale ? ` · ${s.workers_stale} stale` : "";
+    return `${s.rooms_open}/${s.rooms_total} open · ${s.agents_live} live · ${s.workers_held ?? "?"} held${stale} · ${plural(s.open_blockers, "blocker")}`;
   }
   const setGoalsSuffix = s.open_set_goals > 0 ? ` · ${plural(s.open_set_goals, "set goal")}` : "";
-  const held = s.workers_held === null ? "workers unknown" : `${plural(s.workers_held, "worker")} held`;
+  // Running never counts held, paused or folder-missing workers; stale and missing are shown on their own.
+  const held = s.workers_held === null ? "workers unknown"
+    : [`${plural(s.workers_running ?? 0, "worker")} running`, `${s.workers_held} held`,
+      ...(s.workers_stale ? [`${s.workers_stale} stale`] : []),
+      ...(s.workers_folder_missing ? [`${s.workers_folder_missing} folder missing`] : [])].join(" · ");
   return `${s.rooms_open}/${s.rooms_total} rooms open · ${plural(s.agents_live, "agent")} live · ${held} · ${plural(s.open_blockers, "open blocker")}${setGoalsSuffix}`;
 }
 
@@ -265,7 +294,9 @@ export function memberLabel(member: SetStatusMember): string {
 export function workerLabel(worker: SetStatusWorker): string {
   const generation = worker.generation === null ? "no generation"
     : `gen ${worker.generation} ${worker.generation_state}${worker.generation_ended ? " (ended)" : ""}`;
-  return `${worker.worker_id} (${worker.harness}) · desired ${worker.desired} · ${generation} · ${worker.state}`;
+  const extras = [...(worker.folder_missing && worker.hold_reason ? ["folder missing"] : []),
+    ...(worker.stale_reason ? [`stale: ${staleLabel(worker.stale_reason, worker.hold_boot_count)}`] : [])];
+  return [`${worker.worker_id} (${worker.harness}) · desired ${worker.desired} · ${generation} · ${worker.state}`, ...extras].join(" · ");
 }
 
 /**

@@ -23,6 +23,11 @@ changes will be called out under **Breaking changes**.
   - Reattach preserves `inbox_id`, room and saved-set designations, and pending deliveries, immediately re-arming and flushing only definitely-unsent deliveries (`pending`, `keeper_process_unverified`, `native_wake_unavailable`, and pre-connect `connect:*` failures, including late-settling pre-write failures on an in-flight old-incarnation dispatch) without replaying uncertain or sent deliveries.
   - Fixed `deriveCommandLabel` to recognize macOS Claude Desktop's bundled Claude Code binary path (`.../Library/Application Support/Claude/.../claude.app/Contents/MacOS/claude`).
   - Surfaced unreachable keepers and reattach guidance in `tt keeper list`, `tt keeper show`, `tt status`, `tt chat /keeper`, and `tt chat /set`.
+- Held workers left behind by a restart are easier to see and act on:
+  - Every worker reports `folder_missing` alongside its existing hold, so a worker held for `auth_required` or `resume_failed` whose folder then disappears shows both, in `tt server status`, `tt status <set>`, chat `/who` and chat `/set`. The server still never replaces an existing hold with `folder_missing`.
+  - Workers report `stale` and `stale_reason` (`folder_missing`, then `room_missing` for a held worker with no open room, then `held_across_restarts` after `STALE_HOLD_BOOT_COUNT` = 2 server startups held), each with its choices: restore the folder then `tt server resume`, the hold's own command, or `tt server stop` then `tt server remove`. Nothing is removed automatically.
+  - Running totals in `tt server status`, `tt status <set>`, chat `/set`, chat `/rooms` and the install preview no longer count held, paused or folder-missing workers; held, stale and folder-missing counts are shown on their own.
+  - After a server start, each designated keeper gets one digest of every held worker in its rooms once boot starts settle, instead of one notice per worker. The digest goes through the keeper delivery queue, so a keeper that is down receives it once when it reattaches.
 
 ## [0.47.0] — 2026-11-30
 

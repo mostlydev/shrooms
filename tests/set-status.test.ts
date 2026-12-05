@@ -142,6 +142,20 @@ function seedOpsWorkers(f: Fixture): void {
   });
 }
 
+/** ops gains a running worker and a held one whose folder is gone; docs, whose room is not open, a held one. */
+function seedStaleWorkers(f: Fixture): void {
+  const gone = path.join(f.ops, "gone");
+  fs.mkdirSync(gone);
+  withStore(f, (store) => {
+    addWorker(store, "ops-ok", f.ops);
+    addWorker(store, "ops-gone", gone);
+    store.hold("ops-gone", "auth_required", AT);
+    addWorker(store, "docs-held", f.docs);
+    store.hold("docs-held", "crash_loop", AT);
+  });
+  fs.rmSync(gone, { recursive: true });
+}
+
 const runStatus = (f: Fixture, args: string[]) => withEnv(f.env, () =>
   capture(() => handleHealthCommand(f.runtime, parseCommand(["status", ...args, "--agent", "human:test"]))));
 
@@ -187,10 +201,11 @@ describe("rooms status <set>", () => {
     ]);
     expect(docs).toMatchObject({ folder_exists: true, members: [], goals: [], blockers: [], workers: [] });
     expect(view.workers_problem).toBeNull();
-    expect(view.summary).toEqual({ rooms_total: 3, rooms_open: 2, agents_live: 1, workers: 2, workers_held: 1, open_set_goals: 0, open_goals: 1, open_blockers: 1 });
+    expect(view.summary).toEqual({ rooms_total: 3, rooms_open: 2, agents_live: 1, workers: 2, workers_running: 0, workers_held: 1,
+      workers_stale: 0, workers_folder_missing: 0, open_set_goals: 0, open_goals: 1, open_blockers: 1 });
 
     const text = await runStatus(f, ["flux", "--text"]);
-    expect(text).toContain("Set flux · 2/3 rooms open · 1 agent live · 1 worker held · 1 open blocker");
+    expect(text).toContain("Set flux · 2/3 rooms open · 1 agent live · 0 workers running · 1 held · 1 open blocker");
     expect(text).toContain(`1. api  ${f.api}\n   room: ${apiRoom} · open\n   stick: claude:fixture`);
     expect(text).toContain("     G1 · Ship the set view");
     expect(text).toContain("     B1 · Sort held workers first? Second line.");
@@ -359,6 +374,41 @@ describe("chat /set panel", () => {
     return { f, view, ...rooms };
   }
 
+  test("held, stale and folder-missing workers are counted apart from running ones in text, JSON and the /set panel", async () => {
+    const f = createFixture();
+    await seedFlux(f);
+    seedStaleWorkers(f);
+
+    const view = await statusJson(f, ["flux"]);
+    expect(view.summary).toMatchObject({ workers: 3, workers_running: 1, workers_held: 2, workers_stale: 2, workers_folder_missing: 1 });
+    const [, ops, docs] = view.rooms;
+    expect(ops.workers).toEqual([
+      expect.objectContaining({ worker_id: "ops-gone", hold_reason: "auth_required", folder_missing: true, stale: true,
+        stale_reason: "folder_missing",
+        remedy: "restore the folder, then tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone" }),
+      expect.objectContaining({ worker_id: "ops-ok", hold_reason: null, folder_missing: false, stale: false })
+    ]);
+    // The docs room is not open, so its held worker has no open room.
+    expect(docs.workers).toEqual([expect.objectContaining({ worker_id: "docs-held", stale_reason: "room_missing",
+      remedy: "tt server resume docs-held; or remove it: tt server stop docs-held, then tt server remove docs-held" })]);
+
+    const text = await runStatus(f, ["flux", "--text"]);
+    expect(text).toContain("Set flux · 2/3 rooms open · 1 agent live · 1 worker running · 2 held · 2 stale · 1 folder missing · 1 open blocker");
+    expect(text).toContain("     ops-gone (claude) · desired running · no generation · held: auth_required · folder missing · stale: folder missing\n" +
+      "       fix: restore the folder, then tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone");
+    expect(text).toContain("     docs-held (claude) · desired running · no generation · held: crash_loop · stale: no open room");
+
+    const panel: SetPanel = { mode: "view", view, selected: 1, notice: null, picked: false };
+    const lines = renderSetPanel(panel, 30, 200, plainContext);
+    expect(lines[0]).toBe("Set flux · 2/3 rooms open · 1 agent live · 1 worker running · 2 held · 2 stale · 1 folder missing · 1 open blocker");
+    expect(lines).toContain("› 2. ops · open · 1 held · 1 stale · 1 folder missing · stick nobody · 0 live · 2 workers");
+    expect(lines).toContain("     ! ops-gone (claude) held: auth_required · folder missing → restore the folder, then tt server resume ops-gone; " +
+      "or remove it: tt server stop ops-gone, then tt server remove ops-gone");
+    expect(lines).toContain("     ! docs-held (claude) held: crash_loop · stale: no open room → tt server resume docs-held; " +
+      "or remove it: tt server stop docs-held, then tt server remove docs-held");
+    expect(renderSetPanel(panel, 30, 54, plainContext)[0]).toBe("Set flux · 2/3 open · 1 live · 2 held · 2 stale · 1 blocker");
+  });
+
   test("one selectable row per room; Enter switches to an open room and opens a not-open one by path", async () => {
     const f = createFixture();
     const { apiRoom, opsRoom } = await seedFlux(f);
@@ -368,7 +418,7 @@ describe("chat /set panel", () => {
     const panel: SetPanel = { mode: "view", view, selected: 0, notice: null, picked: false };
 
     const lines = renderSetPanel(panel, 20, 99, plainContext);
-    expect(lines[0]).toBe("Set flux · 2/3 rooms open · 1 agent live · 1 worker held · 1 open blocker");
+    expect(lines[0]).toBe("Set flux · 2/3 rooms open · 1 agent live · 0 workers running · 1 held · 1 open blocker");
     expect(lines.filter((line) => /^[› ] \d\. /.test(line))).toEqual([
       "› 1. api · open · 1 blocker · 1 goal · stick claude:fixture · 1 live",
       "  2. ops · open · 1 held · stick nobody · 0 live · 2 workers",
@@ -464,7 +514,7 @@ describe("chat /set panel", () => {
     setPanelKey(panel, "down");
     expect(setPanelKey(panel, "enter")).toEqual({ kind: "show", name: "ops" });
     const picked: SetPanel = { mode: "view", view: { kind: "set_status", set: "ops", set_goals: [], rooms: [], workers_problem: null,
-      summary: { rooms_total: 0, rooms_open: 0, agents_live: 0, workers: 0, workers_held: 0, open_set_goals: 0, open_goals: 0, open_blockers: 0 } },
+      summary: { rooms_total: 0, rooms_open: 0, agents_live: 0, workers: 0, workers_running: 0, workers_held: 0, workers_stale: 0, workers_folder_missing: 0, open_set_goals: 0, open_goals: 0, open_blockers: 0 } },
     selected: 0, notice: null, picked: true };
     expect(setPanelKey(picked, "escape")).toEqual({ kind: "back" });
   });
@@ -494,6 +544,25 @@ describe("chat /set panel", () => {
     });
     return transcript;
   }
+
+  test("chat /set and /who show the original hold beside a missing folder, stale states and their choices", async () => {
+    const f = createFixture();
+    await seedFlux(f);
+    seedStaleWorkers(f);
+    const set = await chatTranscript(f, f.api, "/set flux\n/quit\n");
+    expect(set).toContain("Set flux · 2/3 rooms open · 1 agent live · 1 worker running · 2 held · 2 stale · 1 folder missing · 1 open blocker");
+    expect(set).toContain("ops-gone (claude) · desired running · no generation · held: auth_required · folder missing · stale: folder missing");
+    expect(set).toContain("docs-held (claude) · desired running · no generation · held: crash_loop · stale: no open room");
+    const who = await chatTranscript(f, f.ops, "/who\n/quit\n");
+    expect(who).toContain("ops-gone (claude) · held: auth_required · not joined · folder missing · stale: folder missing → " +
+      "restore the folder, then tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone");
+    expect(who).toContain("ops-ok (claude) · ");
+    const rooms = await chatTranscript(f, f.api, "/rooms\n/quit\n");
+    // /rooms counts running workers apart from held, stale and folder-missing ones.
+    expect(rooms).toMatch(/#docs .* not open · 1 held · 1 stale · 1 blocked ·/);
+    expect(rooms).toMatch(/1 held · 1 stale · 1 folder missing · 1 blocked ·/);
+    expect(rooms).toMatch(/#ops .* not open · 1 headless · 1 blocked ·/);
+  });
 
   test("without a terminal, /set prints the view, lists several sets, or says how to save one", async () => {
     const f = createFixture();
