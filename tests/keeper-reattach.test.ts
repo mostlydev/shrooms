@@ -1761,6 +1761,7 @@ describe("Keeper inbox anchored to the desktop app above its session process", (
     const livenessOverride = new Map<number, "gone" | "unknown">();
     const inspector = fakeInspector(processes);
     const ancestryCalls: KeeperAnchorAncestryInput[] = [];
+    const duringAncestry: Array<() => void> = [];
     const ancestry = createDefaultKeeperAnchorAncestryChecker({ platform: "darwin", inspector });
     const proofOptions = { env: {}, passwdHomeDir: home, platform: "darwin" as const, inspector };
 
@@ -1778,7 +1779,9 @@ describe("Keeper inbox anchored to the desktop app above its session process", (
       keeperProofRootCapturer: createDefaultKeeperProofRootCapturer(proofOptions),
       keeperAnchorAncestry: (input) => {
         ancestryCalls.push(input);
-        return ancestry(input);
+        const result = ancestry(input);
+        for (const hook of duringAncestry.splice(0)) hook();
+        return result;
       }
     });
     cleanup.push(() => service.close());
@@ -1819,7 +1822,8 @@ describe("Keeper inbox anchored to the desktop app above its session process", (
       expect(() => resolve(caller)).toThrow("No blocker was resolved");
       expect(row()).toMatchObject({ pid: APP, process_started_at: APP_START });
     };
-    return { service, roomId, sock, otherSock, claudeDir, processes, livenessOverride, ancestryCalls, legacyEndpoint,
+    return { service, roomId, workspace, sock, otherSock, claudeDir, processes, livenessOverride, ancestryCalls,
+      duringAncestry, legacyEndpoint,
       row, callerAt, resolve, refused, session: callerAt(SESSION, SESSION_START) };
   }
 
@@ -1859,6 +1863,73 @@ describe("Keeper inbox anchored to the desktop app above its session process", (
     expect(result).toMatchObject({ alias: "desk-keeper", reachable: true, reattached: true });
     expect(f.row()).toEqual({ ...before, pid: SESSION, process_started_at: SESSION_START, secret: "tok-desk-2" });
     expect(f.resolve(f.session)).toBe(true);
+  });
+
+  test("a row replaced while the proof ran is neither authorised nor moved, even with the app anchor unchanged", () => {
+    const f = desktopFixture();
+    const replacement = { agent_id: "claude:desk0002", harness_session_id: "harness:other-sess", address: f.otherSock, secret: "tok-other" };
+    const fields = () => f.service.db.prepare<[string], typeof replacement & { pid: number; process_started_at: string }>(
+      `SELECT agent_id, harness_session_id, address, secret, pid, process_started_at FROM keeper_inboxes WHERE alias = ?`
+    ).get("desk-keeper")!;
+    // A takeover keeps inbox_id; under the same desktop app it also keeps the stored pid and start time.
+    const replace = (field: keyof typeof replacement) => () => {
+      f.service.db.prepare(`UPDATE keeper_inboxes SET ${field} = ? WHERE alias = 'desk-keeper'`).run(replacement[field]);
+    };
+
+    // Outside any write transaction: the path that reads a worker's room for a keeper.
+    f.duringAncestry.push(replace("agent_id"), replace("harness_session_id"), replace("address"), replace("secret"));
+    expect(f.service.verifiedWorkerRoom(f.workspace, f.session)).toBeNull();
+    expect(fields()).toEqual({ ...replacement, pid: APP, process_started_at: APP_START });
+
+    // Each bound field on its own is enough to refuse the move.
+    for (const field of ["agent_id", "harness_session_id", "address", "secret"] as const) {
+      const g = desktopFixture();
+      g.duringAncestry.push(() => {
+        g.service.db.prepare(`UPDATE keeper_inboxes SET ${field} = ? WHERE alias = 'desk-keeper'`).run(replacement[field]);
+      });
+      expect(g.service.verifiedWorkerRoom(g.workspace, g.session), field).toBeNull();
+      expect(g.row(), field).toMatchObject({ pid: APP, process_started_at: APP_START });
+    }
+
+    // Untouched, the same read path verifies and moves the anchor.
+    const h = desktopFixture();
+    expect(h.service.verifiedWorkerRoom(h.workspace, h.session)).toBe(h.roomId);
+    expect(h.row()).toMatchObject({ pid: SESSION, process_started_at: SESSION_START });
+  });
+
+  test("the move re-arms notices that definitely never left, and nothing else", () => {
+    const f = desktopFixture();
+    const bodies = ["never sent", "never connected", "ambiguous", "queued", "acked"];
+    // A room holds at most three open blockers; opening and withdrawing gives two notices each.
+    for (const body of bodies.slice(0, 3)) {
+      const blocker = f.service.addBlocker({ room_id: f.roomId, agent_id: MEMBER, body });
+      if (body !== "ambiguous") f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: blocker.blocker_id, reason: "done" });
+    }
+    const seqs = f.service.db.prepare<[], { event_seq: number }>(
+      "SELECT event_seq FROM keeper_deliveries ORDER BY event_seq"
+    ).all().map(entry => entry.event_seq);
+    expect(seqs).toHaveLength(bodies.length);
+    const set = (seq: number, sql: string) =>
+      f.service.db.prepare(`UPDATE keeper_deliveries SET ${sql} WHERE event_seq = ?`).run(seq);
+    set(seqs[0]!, "status = 'failed', error = 'native_wake_unavailable'");
+    set(seqs[1]!, "status = 'failed', error = 'send_failed', error_detail = 'connect:ECONNREFUSED'");
+    set(seqs[2]!, "status = 'ambiguous', error = 'send_failed', error_detail = 'write:EPIPE'");
+    set(seqs[3]!, "status = 'queued'");
+    set(seqs[4]!, "status = 'failed', error = 'native_wake_unavailable', acknowledged_at = '2026-12-01T08:10:00.000Z'");
+    const statuses = () => f.service.db.prepare<[], { status: string }>(
+      "SELECT status FROM keeper_deliveries ORDER BY event_seq"
+    ).all().map(entry => entry.status);
+
+    expect(f.service.verifiedWorkerRoom(f.workspace, f.session)).toBe(f.roomId);
+    expect(f.row()).toMatchObject({ pid: SESSION, process_started_at: SESSION_START });
+    expect(statuses()).toEqual(["pending", "pending", "ambiguous", "queued", "failed"]);
+
+    // Registering the now-exact endpoint changes nothing further.
+    f.service.registerKeeper({
+      alias: "desk-keeper", agent_id: AGENT,
+      endpoint: { ...f.legacyEndpoint, pid: SESSION, process_started_at: SESSION_START }
+    });
+    expect(statuses()).toEqual(["pending", "pending", "ambiguous", "queued", "failed"]);
   });
 
   test("an explicit agent override still needs operator approval", () => {

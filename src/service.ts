@@ -5469,14 +5469,23 @@ export class TalkingStickService {
     })) {
       return false;
     }
-    // Compare-and-set, so a concurrent register or takeover of this inbox is never overwritten.
-    const moved = this.db.prepare(`UPDATE keeper_inboxes SET pid = ?, process_started_at = ?
-      WHERE inbox_id = ? AND pid = ? AND process_started_at = ?`)
-      .run(pid, startedAt, inbox.inbox_id, inbox.pid, inbox.process_started_at).changes === 1;
-    if (!moved) return false;
-    inbox.pid = pid;
-    inbox.process_started_at = startedAt;
-    return true;
+    // The checks above can run outside the write lock. Move the anchor only if the row still is
+    // exactly the one they were made against: a takeover keeps inbox_id and may keep the pid.
+    const move = (): boolean => {
+      const moved = this.db.prepare(`UPDATE keeper_inboxes SET pid = ?, process_started_at = ?
+        WHERE inbox_id = ? AND alias = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ?
+          AND pid = ? AND process_started_at = ? AND transport = ? AND address = ? AND secret = ?
+          AND proof_root IS ?`)
+        .run(pid, startedAt, inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id, inbox.host_id,
+          inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret,
+          inbox.proof_root ?? null).changes === 1;
+      if (!moved) return false;
+      inbox.pid = pid;
+      inbox.process_started_at = startedAt;
+      this.rearmUnsentKeeperDeliveries(inbox.inbox_id);
+      return true;
+    };
+    return this.db.inTransaction ? move() : this.writeTransaction(move);
   }
 
   private requireNoKeeperInbox(roomId: string, agentId: string, metadata: RequiredProcessMetadata): void {
@@ -5572,21 +5581,7 @@ export class TalkingStickService {
       candidate.secret,
       existing.inbox_id
     );
-    // Re-arm only deliveries that definitely never reached the old process; never replay
-    // dispatching, queued, woken, ambiguous, acknowledged, or post-write failures.
-    this.db.prepare(`UPDATE keeper_deliveries AS d
-      SET status = 'pending', error = NULL, error_detail = NULL
-      WHERE d.inbox_id = ?
-        AND ${keeperDeliveryRetryable("d")}
-        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
-      .run(existing.inbox_id);
-    const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
-      FROM keeper_deliveries d
-      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
-      WHERE d.inbox_id = ? AND d.status = 'pending'`).all(existing.inbox_id);
-    for (const row of pendingRooms) {
-      this.wakeRooms.add(row.room_id);
-    }
+    this.rearmUnsentKeeperDeliveries(existing.inbox_id);
     const updated: KeeperInboxRow = {
       ...existing,
       pid: candidate.pid,
@@ -5595,6 +5590,26 @@ export class TalkingStickService {
       secret: candidate.secret
     };
     return { ...this.publicKeeper(updated), reattached: true };
+  }
+
+  /**
+   * Re-arms only deliveries that definitely never reached the old process; never replays
+   * dispatching, queued, woken, ambiguous, acknowledged, or post-write failures.
+   */
+  private rearmUnsentKeeperDeliveries(inboxId: string): void {
+    this.db.prepare(`UPDATE keeper_deliveries AS d
+      SET status = 'pending', error = NULL, error_detail = NULL
+      WHERE d.inbox_id = ?
+        AND ${keeperDeliveryRetryable("d")}
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
+      .run(inboxId);
+    const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
+      FROM keeper_deliveries d
+      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
+      WHERE d.inbox_id = ? AND d.status = 'pending'`).all(inboxId);
+    for (const row of pendingRooms) {
+      this.wakeRooms.add(row.room_id);
+    }
   }
 
   private captureKeeperProofRoot(inbox: KeeperInboxRow): string | null {
