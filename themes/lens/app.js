@@ -100,9 +100,16 @@
     return null;
   }
 
+  function actionFlightKey(name, input) {
+    const source = input || {};
+    return [name, source.room_id, source.blocker_id, source.goal_id, source.worker_id, source.to_agent_id, source.alias]
+      .map(part => part == null ? "" : String(part)).join(":");
+  }
+
   async function postAction(name, input, confirmText) {
     const entry = enabled(name);
-    if (!entry || state.posting) return;
+    const key = actionFlightKey(name, input);
+    if (!entry || state.flights[key]) return;
     const args = labels.actionArgs(name, input);
     if (!args) {
       statusEl.textContent = "That action is missing a field.";
@@ -111,15 +118,25 @@
     const portal = portalApi();
     if (!portal) return;
     if (entry.confirm && !window.confirm(confirmText)) return;
-    state.posting = true;
+    const retry = state.retries[key];
+    const options = {};
+    if (entry.confirm) options.confirmed = true;
+    if (retry && retry.args === JSON.stringify(args)) options.requestId = retry.requestId;
+    state.flights[key] = true;
     statusEl.textContent = "Sending…";
+    render();
     try {
-      await portal.act(name, args, entry.confirm ? { confirmed: true } : {});
-      statusEl.textContent = "Live";
+      const answer = await portal.act(name, args, options);
+      if (answer && answer.retry && answer.request_id) state.retries[key] = { args: JSON.stringify(args), requestId: answer.request_id };
+      else delete state.retries[key];
+      statusEl.textContent = answer && answer.ok
+        ? ((answer.result && answer.result.delivery_status) || "Live")
+        : ((answer && (answer.message || answer.code)) || "unknown");
     } catch (error) {
       statusEl.textContent = error.message;
     } finally {
-      state.posting = false;
+      delete state.flights[key];
+      render();
     }
   }
 
@@ -141,6 +158,7 @@
     for (const name of names) {
       const entry = enabled(name);
       const known = inputFor(need, name);
+      const flightKey = actionFlightKey(name, { ...known, room_id: need.room_id });
       if (!entry || !known) {
         const button = document.createElement("button");
         button.type = "button";
@@ -156,6 +174,7 @@
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = name;
+        button.disabled = Boolean(state.flights[flightKey]);
         button.addEventListener("click", () => {
           void postAction(name, { ...known, body: body.value }, `${name} for ${subject}?`);
         });
@@ -170,6 +189,7 @@
         const button = document.createElement("button");
         button.type = "button";
         button.textContent = name;
+        button.disabled = Boolean(state.flights[flightKey]);
         button.addEventListener("click", () => {
           void postAction(name, { ...known, status: status.value, evidence: evidence.value }, `${name} for ${subject}?`);
         });
@@ -181,6 +201,7 @@
       const button = document.createElement("button");
       button.type = "button";
       button.textContent = name;
+      button.disabled = Boolean(state.flights[flightKey]);
       button.addEventListener("click", () => {
         void postAction(name, known, `${name} for ${subject}?`);
       });
@@ -275,6 +296,12 @@
     return article;
   }
 
+  function composeKey(room, target) {
+    const chosen = target || "room";
+    if (chosen.startsWith("keeper:")) return chosen;
+    return `${room.id}:${chosen}`;
+  }
+
   function composeAction(target) {
     return target && target.startsWith("keeper:") ? "keeper.message" : "room.message";
   }
@@ -306,6 +333,7 @@
     const section = document.createElement("section");
     section.appendChild(text("h2", "", "Message"));
     const target = state.composeTarget || "room";
+    const key = composeKey(room, target);
     const actionName = composeAction(target);
     const entry = enabled(actionName);
     const select = document.createElement("select");
@@ -324,24 +352,26 @@
     else select.value = target;
     select.addEventListener("change", () => {
       state.composeTarget = select.value;
-      state.composeStatus = "";
-      void openThread(select.value, room.id);
+      const chosen = select.value;
+      const roomId = room.id;
+      render();
+      void openThread(chosen, roomId);
     });
     section.appendChild(select);
 
     const draft = field("textarea", "composer", "Message");
-    draft.value = state.composeDraft || "";
-    draft.addEventListener("input", () => { state.composeDraft = draft.value; });
+    draft.value = state.drafts[key] || "";
+    draft.addEventListener("input", () => { state.drafts[key] = draft.value; });
     section.appendChild(draft);
 
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "Send";
-    button.disabled = !entry || state.posting;
+    button.disabled = !entry || Boolean(state.flights[key]);
     if (!entry) button.title = `${actionName} is not in this portal's action catalogue.`;
     button.addEventListener("click", () => { void sendCompose(room); });
     section.appendChild(button);
-    if (state.composeStatus) section.appendChild(text("p", "muted", state.composeStatus));
+    if (state.statuses[key]) section.appendChild(text("p", "muted", state.statuses[key]));
 
     const list = document.createElement("ul");
     list.className = "thread";
@@ -376,11 +406,13 @@
 
   async function sendCompose(room) {
     const target = state.composeTarget || "room";
+    const key = composeKey(room, target);
     const name = composeAction(target);
     const entry = enabled(name);
     const portal = portalApi();
-    if (!entry || !portal || state.posting) return;
-    const args = labels.actionArgs(name, composeArgs(target, room, state.composeDraft || ""));
+    if (!entry || !portal || state.flights[key]) return;
+    const body = state.drafts[key] || "";
+    const args = labels.actionArgs(name, composeArgs(target, room, body));
     if (!args) {
       statusEl.textContent = "That action is missing a field.";
       return;
@@ -389,22 +421,27 @@
       ? target.slice("keeper:".length)
       : target.startsWith("member:") ? memberName({ id: target.slice("member:".length) }, room) : "the room";
     if (entry.confirm && !window.confirm(`Send ${name} to ${subject}?`)) return;
-    state.posting = true;
-    statusEl.textContent = "Sending…";
+    const retry = state.retries[key];
     const options = {};
     if (entry.confirm) options.confirmed = true;
-    if (state.composeRequestId) options.requestId = state.composeRequestId;
+    if (retry && retry.body === body) options.requestId = retry.requestId;
+    state.flights[key] = true;
+    statusEl.textContent = "Sending…";
+    render();
     const answer = await portal.act(name, args, options);
-    state.posting = false;
+    delete state.flights[key];
+    const unchanged = (state.drafts[key] || "") === body;
     if (answer && answer.ok) {
-      state.composeDraft = "";
-      state.composeRequestId = null;
-      state.composeStatus = (answer.result && answer.result.delivery_status) || "sent";
+      const delivery = answer.result && answer.result.delivery_status;
+      state.statuses[key] = delivery || "sent";
+      delete state.retries[key];
+      if (unchanged && delivery === "delivered") delete state.drafts[key];
     } else {
-      state.composeRequestId = answer && answer.retry ? answer.request_id : null;
-      state.composeStatus = (answer && (answer.message || answer.code)) || "unknown";
+      state.statuses[key] = (answer && (answer.message || answer.code)) || "unknown";
+      if (answer && answer.retry && answer.request_id) state.retries[key] = { body, requestId: answer.request_id };
+      else delete state.retries[key];
     }
-    statusEl.textContent = state.composeStatus;
+    statusEl.textContent = state.statuses[key];
     render();
   }
 
@@ -501,10 +538,10 @@
   const state = connection.state;
   state.roomId = null;
   state.standing = false;
-  state.posting = false;
   state.composeTarget = "room";
-  state.composeDraft = "";
-  state.composeStatus = "";
-  state.composeRequestId = null;
+  state.drafts = {};
+  state.statuses = {};
+  state.flights = {};
+  state.retries = {};
   globalThis.lensConnection = connection;
 })();

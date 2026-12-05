@@ -283,6 +283,11 @@ test("lens renders one label per room and keeps actions disabled until the share
   }]);
   expect(String(ids.page.textContent)).not.toContain("note for the room");
   expect(String(ids.page.textContent)).toContain("queued");
+  expect(draftBox().value).toBe("note for the room");
+  choose("keeper:keeper-a");
+  expect(draftBox().value).toBe("");
+  choose("room");
+  expect(draftBox().value).toBe("note for the room");
   choose("member:codex:nothexone");
   await typeAndSend("note for one member");
   expect(calls[1]).toEqual({
@@ -298,6 +303,23 @@ test("lens renders one label per room and keeps actions disabled until the share
     options: {}
   });
   expect(String(ids.page.textContent)).not.toContain("note for the keeper");
+  choose("room");
+  let finishFlight: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishFlight = resolve; });
+  };
+  const sent = calls.length;
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  expect(calls.length).toBe(sent + 1);
+  const edited = draftBox();
+  edited.value = "edited while sending";
+  (edited.listeners as { input: () => void }).input();
+  finishFlight({ ok: true, result: { delivery_status: "delivered" }, request_id: "req-2" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("edited while sending");
   const link = context.lensConnection as {
     messages: (roomId: string) => unknown[];
     keeperMessages?: (alias: string) => unknown[];
