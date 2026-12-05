@@ -1480,7 +1480,14 @@ export class Server {
       }
       case "activity": {
         const turn = this.turnObservation.get(workerId);
-        if (!turn || turn.nativeId !== event.native_turn_id) break;
+        if (!turn) break;
+        if (turn.nativeId === null) {
+          // Pre-content session metadata refreshes activity time without binding
+          // a native turn id or polluting the private turn log.
+          if (event.kind !== "session_update") break;
+        } else if (turn.nativeId !== event.native_turn_id) {
+          break;
+        }
         turn.activity(event.kind, event.activity_id, at, event.detail?.tool?.slice(0, 160));
         if (event.kind !== "session_update") this.logTurn(workerId, event.kind, at, event.detail);
         this.observeTurn(workerId, generation, at, turn);
@@ -1530,10 +1537,12 @@ export class Server {
         }
         void this.deliverAnswer(handle, approvalId, event.native_request_id, "deny", DENY_NOTE).then((answer) => {
           inFlight.delete(event.native_request_id);
-          if (turn && this.handles.get(workerId) === handle && this.turnObservation.get(workerId) === turn) {
+          if (turn && this.handles.get(workerId) === handle && this.turnObservation.get(workerId) === turn &&
+              turn.hasPermission(event.native_request_id)) {
+            const resolvedAt = this.at();
             turn.activity("permission_resolved", event.native_request_id);
-            this.logTurn(workerId, "permission_resolved", this.at());
-            this.observeTurn(workerId, generation, this.at(), turn);
+            this.logTurn(workerId, "permission_resolved", resolvedAt);
+            this.observeTurn(workerId, generation, resolvedAt, turn);
           }
           // Undelivered, the worker may still be waiting on the prompt: it is
           // held and stopped, its turn left uncertain, and nothing is resent.
@@ -1565,6 +1574,14 @@ export class Server {
         if (pending && this.store.settleApproval(pending.approval_id, "expired", "harness", at)) {
           this.store.recordAnswer(pending.approval_id, "failed");
           if (this.reportedState.get(workerId) === "awaiting_approval") report(this.activeTurn.has(workerId) ? "busy" : "idle");
+        }
+        const turn = this.turnObservation.get(workerId);
+        if (turn) {
+          if (turn.hasPermission(event.native_request_id)) {
+            turn.activity("permission_resolved", event.native_request_id);
+            this.logTurn(workerId, "permission_resolved", at);
+          }
+          this.observeTurn(workerId, generation, at, turn);
         }
         break;
       }

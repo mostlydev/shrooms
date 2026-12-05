@@ -289,7 +289,9 @@ class ClaudeHandle implements WorkerHandle {
     }
     const turn = this.turn;
     if (!turn) return;
+    let emitted = false;
     const activity = (kind: TurnActivity, id?: unknown, tool?: unknown, text?: unknown) => {
+      emitted = true;
       this.emit({ type: "activity", native_turn_id: turn.input_id, kind,
         activity_id: typeof id === "string" ? id : undefined, detail: turnDetail(tool, text) });
     };
@@ -307,6 +309,7 @@ class ClaudeHandle implements WorkerHandle {
           activity("thought", undefined, undefined, delta.thinking);
         }
       }
+      if (!emitted) activity("session_update");
     } else if (type === "assistant" || type === "user") {
       const content = object(message.message).content;
       for (const raw of Array.isArray(content) ? content : []) {
@@ -322,8 +325,12 @@ class ClaudeHandle implements WorkerHandle {
         turn.streamedText = false;
         turn.streamedThought = false;
       }
-    } else if (type === "tool_progress" && typeof message.tool_use_id === "string") {
-      activity("tool_output", message.tool_use_id, message.tool_name, message.output);
+      if (!emitted) activity("session_update");
+    } else if (type === "tool_progress") {
+      if (typeof message.tool_use_id === "string") activity("tool_output", message.tool_use_id, message.tool_name, message.output);
+      else activity("session_update");
+    } else if (!init) {
+      activity("session_update");
     }
   }
 
@@ -340,6 +347,9 @@ class ClaudeHandle implements WorkerHandle {
     if (!id) return;
     if (request.subtype !== "can_use_tool") {
       // Only permission prompts are supported; anything else is refused at once.
+      if (this.turn && (message.session_id === undefined || message.session_id === this.session)) {
+        this.emit({ type: "activity", native_turn_id: this.turn.input_id, kind: "session_update" });
+      }
       this.emit({ type: "request_refused", method: String(request.subtype ?? "unknown") });
       void this.child?.write(JSON.stringify({ type: "control_response",
         response: { subtype: "error", request_id: id, error: "This managed adapter does not support that request." } })).catch(() => {});
@@ -352,6 +362,9 @@ class ClaudeHandle implements WorkerHandle {
     const detail = approvalDetail({ tool_name: tool, input });
     if (detail === null) {
       // Too large to review whole, so it is never put to a human.
+      if (this.turn && (message.session_id === undefined || message.session_id === this.session)) {
+        this.emit({ type: "activity", native_turn_id: this.turn.input_id, kind: "session_update" });
+      }
       this.emit({ type: "request_refused", method: "can_use_tool" });
       void this.child?.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id,
         response: { behavior: "deny", message: "This request is too large for the operator to review." } } })).catch(() => {});

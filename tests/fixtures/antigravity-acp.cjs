@@ -28,7 +28,9 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       break;
     case "session/prompt": {
       pending = message.id;
-      send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk" } } });
+      if (message.params.prompt[0].text !== "wait-silent") {
+        send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk" } } });
+      }
       if (portalFixture) {
         try {
           const complete = portalFixture.handlePrompt(message.params.prompt[0].text, sessionId, update =>
@@ -56,6 +58,7 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
           send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "plan", entries: [] } } });
           break;
         case "wait":
+        case "wait-silent":
           break;
         case "permission":
         case "oversized permission":

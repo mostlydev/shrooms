@@ -109,9 +109,12 @@ export class AcpWorkerHandle implements WorkerHandle {
       const update = acpObject(params.update);
       const kind = update.sessionUpdate;
       const turn = this.turn;
-      if (params.sessionId !== this.session || !turn || typeof kind !== "string") return;
-      // Metadata must not prove a turn started. Once it did, updates are live activity.
-      if (!TURN_UPDATES.has(kind) && !turn.started) return;
+      if (params.sessionId !== this.session || !turn) return;
+      // Metadata must not prove a turn started, yet it still proves the session is alive.
+      if (typeof kind !== "string" || (!TURN_UPDATES.has(kind) && !turn.started)) {
+        this.emit({ type: "activity", native_turn_id: turn.id, kind: "session_update" });
+        return;
+      }
       this.started(turn);
       const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
       const activity = kind === "agent_message_chunk" ? "text" : kind === "agent_thought_chunk" ? "thought" :
@@ -130,7 +133,12 @@ export class AcpWorkerHandle implements WorkerHandle {
       this.emit({ type: "activity", native_turn_id: turn.id, kind: activity, activity_id: id, detail });
       return;
     }
-    if (typeof message.id !== "number" && typeof message.id !== "string") return;
+    if (typeof message.id !== "number" && typeof message.id !== "string") {
+      if (params.sessionId === this.session && this.turn) {
+        this.emit({ type: "activity", native_turn_id: this.turn.id, kind: "session_update" });
+      }
+      return;
+    }
     if (message.method === "session/request_permission" && params.sessionId === this.session && this.turn) {
       this.started(this.turn);
       const key = JSON.stringify(message.id);
@@ -140,6 +148,7 @@ export class AcpWorkerHandle implements WorkerHandle {
       }
       const detail = approvalDetail(params);
       if (!detail) {
+        this.emit({ type: "activity", native_turn_id: this.turn.id, kind: "session_update" });
         this.emit({ type: "request_refused", method: message.method });
         void this.cancelPermission(message.id).catch(() => this.fail({ type: "protocol_error" }));
         return;
@@ -166,6 +175,9 @@ export class AcpWorkerHandle implements WorkerHandle {
       this.requested.set(key, message.id);
       this.emit({ type: "approval_requested", native_request_id: key, tool, summary, detail });
       return;
+    }
+    if (params.sessionId === this.session && this.turn) {
+      this.emit({ type: "activity", native_turn_id: this.turn.id, kind: "session_update" });
     }
     this.emit({ type: "request_refused", method: message.method });
     void this.respond({ id: message.id, error: { code: -32601, message: "Method not available." } })

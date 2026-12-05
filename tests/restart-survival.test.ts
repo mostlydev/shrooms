@@ -1157,3 +1157,62 @@ test("G11 S2 appends turn output only to the private log across worker generatio
   next.emit({ type: "turn_started", native_turn_id: "native-3" });
   expect(fs.readFileSync(log, "utf8")).not.toContain(marker);
 });
+
+test("G11 S4a refreshes last_model_activity_at on pre-turn metadata and native approval_resolved while keeping unscoped refusals audit-only", async () => {
+  const h = createRestartHarness();
+  const id = "w-activity";
+  h.addWorker(id, "codex");
+  const server = h.boot({ stateDir: h.root });
+  await h.settle();
+  const handle = h.adapters.codex.handles.get(id)!;
+  const log = workerTurnLogPath(h.root, id);
+  const current = () => readServerWorkers(h.store.db, h.now().getTime())[0].generation?.turn;
+
+  let releaseAnswer!: () => void;
+  handle.answerApproval = () => new Promise<void>(resolve => { releaseAnswer = resolve; });
+
+  const t0 = h.now().toISOString();
+  await server.submit(id, "hello", "start_turn", "operator");
+  expect(current()).toEqual({ phase: "model", started_at: t0, last_event_at: t0 });
+
+  // Before turn_started binds a native turn id, session_update advances activity without logging.
+  h.advance(10_000);
+  const t1 = h.now().toISOString();
+  handle.emit({ type: "activity", native_turn_id: "pending-id", kind: "session_update" });
+  expect(current()).toEqual({ phase: "model", started_at: t0, last_event_at: t1 });
+  expect(readTurnLog(log)?.events.map(e => e.kind)).toEqual(["turn_started"]);
+
+  // Non-session_update activity cannot sneak in before turn_started.
+  h.advance(5_000);
+  handle.emit({ type: "activity", native_turn_id: "pending-id", kind: "text", detail: { text: "ignored" } });
+  expect(current()?.last_event_at).toBe(t1);
+
+  const t2 = h.now().toISOString();
+  handle.emit({ type: "turn_started", native_turn_id: "turn-1" });
+  expect(current()).toEqual({ phase: "model", started_at: t0, last_event_at: t2 });
+
+  // Native approval_resolved clears the permission phase, updates activity time, and logs once even if answerApproval settles later.
+  h.advance(5_000);
+  handle.emit({ type: "approval_requested", native_request_id: "req-1", tool: "shell", summary: "run ls", detail: "{}" });
+  expect(current()?.phase).toBe("permission");
+
+  h.advance(7_000);
+  const t3 = h.now().toISOString();
+  handle.emit({ type: "approval_resolved", native_request_id: "req-1" });
+  expect(current()).toEqual({ phase: "model", started_at: t0, last_event_at: t3 });
+
+  h.advance(3_000);
+  releaseAnswer();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(readTurnLog(log)?.events.filter(e => e.kind === "permission_resolved")).toHaveLength(1);
+
+  // Unscoped refusal audits (e.g. foreign-thread or late refusals) keep auditing without masking a stalled turn.
+  h.advance(4_000);
+  handle.emit({ type: "approval_refused", native_request_id: "req-2", tool: "shell", summary: "run rm", detail: "{}" });
+  expect(current()?.last_event_at).toBe(t3);
+
+  h.advance(6_000);
+  handle.emit({ type: "request_refused", method: "fs/readTextFile" });
+  expect(current()?.last_event_at).toBe(t3);
+  expect(h.store.auditRows(id).some(row => row.action === "native_request_refused")).toBe(true);
+});

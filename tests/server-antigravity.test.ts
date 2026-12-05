@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, expect, test, vi } from "vitest";
 import type { WorkerEvent, WorkerSpec } from "../src/server/adapter.js";
 import { AcpRpc } from "../src/server/adapters/acp-rpc.js";
+import { AcpWorkerHandle } from "../src/server/adapters/acp-worker.js";
 import { AntigravityAdapter } from "../src/server/adapters/antigravity.js";
 
 import { routeHeadlessWorkers, headlessWhoLines } from "../src/cli/chat-server.js";
@@ -13,6 +14,7 @@ import { Server } from "../src/server/daemon.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
 import { readServerWorkers } from "../src/server/snapshot.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { readTurnLog, workerTurnLogPath } from "../src/server/turn-log.js";
 import { TalkingStickService } from "../src/service.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
@@ -243,4 +245,93 @@ posix("reports unconfirmed when ACP session/cancel does not settle session/promp
   expect(await handle.submit({ input_id: "hung", text: "wait", mode: "start_turn" })).toBe("written");
   expect(await handle.interrupt("hung")).toBe("unconfirmed");
   expect(f.events.some(event => event.type === "turn_completed")).toBe(false);
+});
+
+posix("advances last_model_activity_at on pre-turn ACP updates, tool output, and unknown notifications without forging turn start", async () => {
+  const { root, spec, adapter } = fixture();
+  let now = Date.parse("2026-12-05T10:00:00Z");
+  const clock = () => new Date(now);
+  const at = () => clock().toISOString();
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const store = new ServerStore(serverDatabasePath(path.join(root, "server")));
+  cleanup.push(() => store.close());
+  const server = new Server({ store, adapters: { antigravity: adapter }, stateDir, now: clock, processLiveness: () => "alive" });
+  cleanup.push(() => server.shutdown());
+
+  store.addWorker(spec, "human:operator", at());
+  server.reconcileStartup();
+  await server.tick();
+  await expect.poll(() => store.latestGeneration(spec.worker_id)?.state).toBe("idle");
+  const handle = server.handle(spec.worker_id) as AcpWorkerHandle;
+  const sessionId = handle.sessionId()!;
+  const send = (body: Record<string, unknown>) => handle.receive(JSON.stringify({ jsonrpc: "2.0", ...body }));
+  const turn = () => readServerWorkers(store.db, now)[0].generation?.turn;
+
+  const t0 = at();
+  const submitted = await server.submit(spec.worker_id, "wait-silent", "start_turn", "operator");
+  expect(submitted.outcome).toBe("written");
+  expect(turn()).toEqual({ phase: "model", started_at: t0, last_event_at: t0 });
+  expect(store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(submitted.input_id)).toEqual({ state: "written" });
+
+  // Pre-content ACP metadata and extension notifications advance last_model_activity_at
+  // without marking the input accepted or polluting the private turn log.
+  now += 15_000;
+  const t1 = at();
+  send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "usage_update", tokens: 120 } } });
+  expect(turn()).toEqual({ phase: "model", started_at: t0, last_event_at: t1 });
+  expect(store.latestGeneration(spec.worker_id)?.last_model_activity_at).toBe(t1);
+  expect(store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(submitted.input_id)).toEqual({ state: "written" });
+
+  now += 5_000;
+  const t1b = at();
+  send({ method: "session/status", params: { sessionId, status: "thinking" } });
+  expect(turn()).toEqual({ phase: "model", started_at: t0, last_event_at: t1b });
+  expect(readTurnLog(workerTurnLogPath(stateDir, spec.worker_id))?.events.map(event => event.kind)).toEqual(["turn_started"]);
+
+  // Foreign session notifications and foreign-session server requests never advance this worker's activity clock.
+  now += 10_000;
+  send({ method: "session/update", params: { sessionId: "foreign-session", update: { sessionUpdate: "usage_update" } } });
+  send({ method: "session/status", params: { sessionId: "foreign-session", status: "thinking" } });
+  send({ id: 88, method: "fs/readTextFile", params: { sessionId: "foreign-session", path: "secret" } });
+  expect(turn()?.last_event_at).toBe(t1b);
+
+  // Same-session refused requests during the active turn do refresh activity time without forging turn start.
+  now += 2_000;
+  const t1c = at();
+  send({ id: 89, method: "fs/readTextFile", params: { sessionId, path: "secret" } });
+  expect(turn()?.last_event_at).toBe(t1c);
+  expect(store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(submitted.input_id)).toEqual({ state: "written" });
+
+  // Starting a tool marks the turn accepted and anchors tool_started_at.
+  now += 5_000;
+  const t2 = at();
+  send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call",
+    toolCallId: "cmd-1", title: "npm run typecheck", status: "in_progress" } } });
+  expect(store.db.prepare("SELECT state FROM inputs WHERE input_id = ?").get(submitted.input_id)).toEqual({ state: "accepted" });
+  expect(turn()).toEqual({ phase: "tool", started_at: t0, last_event_at: t2, tool_started_at: t2 });
+
+  // Streaming tool output and unshaped updates advance last_event_at while keeping tool_started_at anchored.
+  now += 60_000;
+  const t3 = at();
+  send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update",
+    toolCallId: "cmd-1", status: "in_progress", content: ["checking..."] } } });
+  expect(turn()).toEqual({ phase: "tool", started_at: t0, last_event_at: t3, tool_started_at: t2 });
+
+  now += 30_000;
+  const t4 = at();
+  send({ method: "session/update", params: { sessionId, update: { custom: true } } });
+  expect(turn()).toEqual({ phase: "tool", started_at: t0, last_event_at: t4, tool_started_at: t2 });
+
+  now += 5_000;
+  const view = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: readServerWorkers(store.db, now) }, {
+    membersForSession: () => [], memberAlive: () => false, roomForPath: room_path => ({ room_path, room_id: null })
+  });
+  expect(headlessWhoLines(view.workers, String, clock())[0]).toContain("tool 1m · turn 2m · last event 5s ago");
+
+  const t5 = at();
+  send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call_update",
+    toolCallId: "cmd-1", status: "completed", rawOutput: "ok" } } });
+  expect(turn()).toEqual({ phase: "model", started_at: t0, last_event_at: t5 });
+  expect(await handle.interrupt(submitted.input_id)).toBe("interrupted");
 });

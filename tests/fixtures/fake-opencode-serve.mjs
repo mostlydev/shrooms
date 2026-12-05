@@ -130,6 +130,16 @@ const server = http.createServer((request, response) => {
           emit("session.tool.progress", { ...item, metadata: { output: "private-output" } });
           emit("session.tool.success", { ...item, content: ["private-result"] });
         }
+        if (text === "activity-extra") {
+          sessions.set("ses_foreign", { id: "ses_foreign" });
+          emit("session.status", { sessionID: "ses_other", status: "busy" });
+          emit("permission.asked", { id: "per_foreign_act", sessionID: "ses_foreign", action: "bash", resources: ["ls"], message: "Foreign" });
+          emit("session.tool.input.started", { sessionID, id: "tool-2", name: "bash" });
+          emit("session.tool.input.delta", { sessionID, id: "tool-2", delta: "echo hi" });
+          emit("session.status", { sessionID, status: "running" });
+          emit("session.tool.progress", { sessionID, metadata: { output: "missing-id" } });
+          emit("permission.asked", { id: "per_huge_act", sessionID, action: "bash", resources: ["ls"], message: "x".repeat(140 * 1024) });
+        }
         if (text.includes("child-ask")) {
           sessions.set("ses_grandchild", { id: "ses_grandchild", parentID: "ses_child" });
           sessions.set("ses_child", { id: "ses_child", parentID: sessionID });

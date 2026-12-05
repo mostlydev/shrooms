@@ -317,3 +317,25 @@ test("selects turn detail without forwarding foreign frames", async () => {
   expect(activity.every(event => Object.keys(event).every(key =>
     ["type", "kind", "native_turn_id", "activity_id", "detail"].includes(key)))).toBe(true);
 });
+
+test("reports session_update for non-tool notifications, thread-scoped updates, and missing-id tool deltas during a turn", async () => {
+  const f = fixture();
+  const handle = await f.start();
+  const { events } = f;
+  await handle.submit({ input_id: "i-extra", text: "activity-extra", mode: "start_turn" });
+  await until(() => events.some(event => event.type === "turn_completed"));
+  const activity = events.filter(event => event.type === "activity");
+  expect(activity.map(event => [event.kind, event.native_turn_id, event.activity_id])).toEqual([
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined],
+    ["session_update", "turn-1", undefined]
+  ]);
+  expect(activity.every(event => event.detail === undefined)).toBe(true);
+  expect(JSON.stringify(activity)).not.toContain("phantom-tool");
+  expect(JSON.stringify(activity)).not.toContain("unattributed-secret");
+  expect(events.filter(event => event.type === "request_refused")).toHaveLength(3);
+});

@@ -63,6 +63,19 @@ input.on("line", line => {
       notify("item/commandExecution/outputDelta", { turnId: id, itemId: item.id, delta: "private-output" });
       notify("item/completed", { turnId: id, item });
       complete("completed");
+    } else if (text === "activity-extra") {
+      notify("turn/diff/updated", { turnId: "foreign", diff: "ignore" });
+      output({ method: "thread/tokenUsage/updated", params: { threadId: "other-thread" } });
+      notify("item/started", { turnId: id, item: { type: "agentMessage", id: "msg-1" } });
+      notify("turn/diff/updated", { turnId: id, diff: "+1" });
+      notify("thread/tokenUsage/updated", { tokenUsage: { total: 10 } });
+      notify("item/commandExecution/outputDelta", { itemId: "phantom-tool", delta: "unattributed-secret" });
+      notify("item/commandExecution/outputDelta", { turnId: id, delta: "no-item-id" });
+      notify("error", { turnId: id, error: { message: "transient retry" }, willRetry: true });
+      output({ id: 701, method: "item/tool/requestUserInput", params: { threadId: thread, turnId: id } });
+      output({ id: 702, method: "item/tool/requestUserInput", params: { threadId: "other-thread" } });
+      output({ id: 703, method: "item/tool/requestUserInput", params: { threadId: thread, turnId: "foreign" } });
+      complete("completed");
     } else if (text === "two-approvals") {
       for (const id of [1, 2]) {
         pendingPair.add(id);
