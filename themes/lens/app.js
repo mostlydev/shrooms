@@ -475,29 +475,43 @@
   }
 
   function settleWaiting(room, target, key) {
-    const waiting = state.statuses[key];
-    const posted = waiting === "Posted · waiting for delivery";
-    const sent = waiting === "Sent · waiting for delivery";
-    if (!posted && !sent) return;
     const mark = state.awaiting[key];
-    if (!mark || typeof mark.seq !== "number") return;
+    if (!mark) return;
     const items = threadFor(target, room);
-    let echoed = false;
+    if (mark.kind === "room") {
+      // The row with this event_seq acknowledges the post. A newer room row is not delivery.
+      if (state.statuses[key] !== "Posted · queued at send") return;
+      let seen = false;
+      for (const item of items) {
+        if (item && item.seq === mark.seq) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) return;
+      state.statuses[key] = "Posted";
+      delete state.awaiting[key];
+      if (statusEl.textContent === "Posted · queued at send") statusEl.textContent = "Posted";
+      return;
+    }
+    if (mark.kind !== "keeper" || state.statuses[key] !== "Sent · waiting for delivery") return;
+    const inbox = keeperInbox(mark.alias);
+    if (!inbox) return;
+    let replied = false;
     for (const item of items) {
-      if (item && typeof item.seq === "number" && item.seq > mark.seq) {
-        echoed = true;
+      if (item && item.direction === "reply" && item.request_id === mark.requestId && item.inbox === inbox) {
+        replied = true;
         break;
       }
     }
-    if (!echoed) return;
-    const next = posted ? "Posted" : "Sent";
-    state.statuses[key] = next;
+    if (!replied) return;
+    state.statuses[key] = "Sent";
     delete state.awaiting[key];
-    if (statusEl.textContent === waiting) statusEl.textContent = next;
+    if (statusEl.textContent === "Sent · waiting for delivery") statusEl.textContent = "Sent";
   }
 
   function postedStatus(target, delivery) {
-    if (delivery === "queued") return "Posted · waiting for delivery";
+    if (delivery === "queued") return "Posted · queued at send";
     if (delivery === "held") return "Posted · delivery held";
     if (delivery === "refused") {
       return target === "room" ? "Posted · no recipient was woken" : "Posted · recipient not woken";
@@ -541,6 +555,7 @@
     const unchanged = (state.drafts[key] || "") === body;
     const delivery = answer && answer.result && answer.result.delivery_status;
     const eventSeq = answer && answer.result ? answer.result.event_seq : undefined;
+    const keeperRequest = answer && answer.result ? answer.result.request_id : undefined;
     if (answer && answer.ok && name === "room.message") {
       delete state.retries[key];
       if (typeof eventSeq !== "number") {
@@ -549,7 +564,8 @@
         state.statuses[key] = postedStatus(target, delivery);
         if (delivery === "queued") {
           state.accepted[key] = body;
-          if (typeof eventSeq === "number") state.awaiting[key] = { seq: eventSeq };
+          if (typeof eventSeq === "number") state.awaiting[key] = { kind: "room", seq: eventSeq };
+          else delete state.awaiting[key];
         } else if (state.accepted[key] === body) delete state.accepted[key];
         if (unchanged) delete state.drafts[key];
       }
@@ -561,7 +577,10 @@
         state.statuses[key] = delivery === "queued" ? "Sent · waiting for delivery" : "Sent";
         if (delivery === "queued") {
           state.accepted[key] = body;
-          if (typeof eventSeq === "number") state.awaiting[key] = { seq: eventSeq };
+          const alias = target.slice("keeper:".length);
+          if (typeof keeperRequest === "string" && keeperRequest) {
+            state.awaiting[key] = { kind: "keeper", requestId: keeperRequest, alias };
+          } else delete state.awaiting[key];
         } else if (state.accepted[key] === body) delete state.accepted[key];
         if (unchanged) delete state.drafts[key];
       }
