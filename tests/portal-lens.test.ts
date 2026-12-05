@@ -315,6 +315,10 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(String(ids.page.textContent)).not.toContain("note for the room");
   expect(String(ids.page.textContent)).toContain("queued");
   expect(draftBox().value).toBe("note for the room");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls).toHaveLength(1);
   choose("keeper:keeper-a");
   expect(draftBox().value).toBe("");
   choose("room");
@@ -334,7 +338,15 @@ test("lens renders one label per room and keeps actions disabled until the share
     options: {}
   });
   expect(String(ids.page.textContent)).not.toContain("note for the keeper");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls).toHaveLength(3);
   choose("room");
+  const again = draftBox();
+  again.value = "second room note";
+  (again.listeners as { input: () => void }).input();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(false);
   let finishFlight: (value: unknown) => void = () => {};
   portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
     calls.push({ name, args, options });
@@ -356,7 +368,7 @@ test("lens renders one label per room and keeps actions disabled until the share
       composeTarget: string;
       drafts: Record<string, string>;
       rooms: Map<string, { agents: Array<{ id: string }> }>;
-      keepers: Map<string, unknown>;
+      keepers: Map<string, { alias?: string; inbox?: string }>;
     };
     messages: (roomId: string) => unknown[];
     keeperMessages?: (alias: string) => unknown[];
@@ -460,6 +472,27 @@ test("lens renders one label per room and keeps actions disabled until the share
     args: { room_id: "r1", body: "still for the room" },
     options: {}
   });
+
+  const keeper = view.keepers.get("keeper-a");
+  if (!keeper) throw new Error("keeper missing");
+  keeper.inbox = "inbox-a";
+  view.composeTarget = "keeper:keeper-a";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, retry: true, request_id: "req-inbox", code: "unreachable", message: "unreachable" };
+  };
+  await typeAndSend("alias draft");
+  expect(calls.at(-1)?.options).toEqual({});
+  keeper.inbox = "inbox-b";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(view.composeTarget).toBe("keeper:keeper-a");
+  expect(draftBox().value).toBe("");
+  await typeAndSend("alias draft");
+  expect(calls.at(-1)?.args).toEqual({ alias: "keeper-a", body: "alias draft" });
+  expect(calls.at(-1)?.options).toEqual({});
 
   view.composeTarget = "keeper:gone";
   view.keepers.delete("keeper-a");

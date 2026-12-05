@@ -306,9 +306,20 @@
     return "room";
   }
 
+  function keeperInbox(alias) {
+    for (const keeper of state.keepers.values()) {
+      if (keeper && keeper.alias === alias && typeof keeper.inbox === "string" && keeper.inbox) return keeper.inbox;
+    }
+    return "";
+  }
+
   function composeKey(room, target) {
     const chosen = target || "room";
-    if (chosen.startsWith("keeper:")) return chosen;
+    if (chosen.startsWith("keeper:")) {
+      const alias = chosen.slice("keeper:".length);
+      const inbox = keeperInbox(alias);
+      return inbox ? `${chosen}:${inbox}` : chosen;
+    }
     return `${room.id}:${chosen}`;
   }
 
@@ -367,14 +378,21 @@
 
     const draft = field("textarea", "composer", "Message");
     draft.value = state.drafts[key] || "";
-    draft.addEventListener("input", () => { state.drafts[key] = draft.value; });
     section.appendChild(draft);
 
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "Send";
-    button.disabled = !entry || Boolean(state.flights[key]);
+    const sameQueued = () => state.accepted[key] === (state.drafts[key] || "");
+    button.disabled = !entry || Boolean(state.flights[key]) || sameQueued();
     if (!entry) button.title = `${actionName} is not in this portal's action catalogue.`;
+    else if (sameQueued()) button.title = "This text is already queued.";
+    draft.addEventListener("input", () => {
+      state.drafts[key] = draft.value;
+      button.disabled = !entry || Boolean(state.flights[key]) || state.accepted[key] === draft.value;
+      if (entry && state.accepted[key] === draft.value) button.title = "This text is already queued.";
+      else if (entry) button.title = "";
+    });
     button.addEventListener("click", () => { void sendCompose(room); });
     section.appendChild(button);
     if (state.statuses[key]) section.appendChild(text("p", "muted", state.statuses[key]));
@@ -428,6 +446,7 @@
     const portal = portalApi();
     if (!entry || !portal || state.flights[key]) return;
     const body = state.drafts[key] || "";
+    if (state.accepted[key] === body) return;
     const args = labels.actionArgs(name, composeArgs(target, room, body));
     if (!args) {
       statusEl.textContent = "That action is missing a field.";
@@ -451,7 +470,11 @@
       const delivery = answer.result && answer.result.delivery_status;
       state.statuses[key] = delivery || "sent";
       delete state.retries[key];
-      if (unchanged && delivery === "delivered") delete state.drafts[key];
+      if (unchanged && delivery === "queued") state.accepted[key] = body;
+      if (unchanged && delivery === "delivered") {
+        delete state.drafts[key];
+        if (state.accepted[key] === body) delete state.accepted[key];
+      }
     } else {
       state.statuses[key] = (answer && (answer.message || answer.code)) || "unknown";
       if (answer && answer.retry && answer.request_id) state.retries[key] = { body, requestId: answer.request_id };
@@ -560,5 +583,6 @@
   state.statuses = {};
   state.flights = {};
   state.retries = {};
+  state.accepted = {};
   globalThis.lensConnection = connection;
 })();
