@@ -4314,12 +4314,10 @@ export class TalkingStickService {
   }
 
   /**
-   * Re-arms server endpoints whose delivery failed before any write (definite
-   * socket-connect failure such as ENOENT/ECONNREFUSED during a /tmp reap
-   * window) and flushes them while the listener is healthy. Also picks up any
-   * connect-failed endpoint already marked wake_pending = 1 from an earlier
-   * interrupted flush. Permanent server refusals and post-write ambiguous
-   * attempts are never retried here.
+   * Flushes unattempted server wakes (including unread work queued when a
+   * resumed session rebinds to a new generation) while the listener is healthy.
+   * Also retries definite pre-write socket-connect failures. Permanent server
+   * refusals and post-write ambiguous attempts are never retried here.
    */
   async flushServerWakes(socketPath: string): Promise<number> {
     const targets = this.writeTransaction(() => {
@@ -4342,11 +4340,13 @@ export class TalkingStickService {
         FROM member_wake_endpoints e
         WHERE e.transport = 'server' AND e.host_id = ?
           AND substr(e.address, 1, length(?) + 1) = ? || '#'
-          AND e.last_status = 'failed' AND e.awaiting_wait = 0 AND e.wake_pending = 1
-          AND e.last_error_detail LIKE 'connect:%'
+          AND e.awaiting_wait = 0 AND e.wake_pending = 1
           AND EXISTS (
             SELECT 1 FROM native_event_receipts n
             WHERE n.room_id = e.room_id AND n.agent_id = e.agent_id AND n.consumed_at IS NULL
+              AND ((e.last_status IS NULL AND e.last_attempt_at IS NULL AND e.batch_id IS NULL
+                AND ${UNFENCED_WAKE_RECEIPT})
+                OR (e.last_status = 'failed' AND e.last_error_detail LIKE 'connect:%'))
           )
       `).all(this.hostId, socketPath, socketPath);
     });

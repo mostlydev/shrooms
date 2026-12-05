@@ -455,7 +455,7 @@ describe("intake bind-private-rename and reap protection", () => {
     // Permanent refusal (no connect:* detail) must NOT be retried by flushServerWakes.
     service.db.prepare(`UPDATE member_wake_endpoints
       SET last_status = 'failed', last_error = 'wake_delivery_failed', last_error_detail = NULL,
-          awaiting_wait = 0, wake_pending = 0
+          awaiting_wait = 0, wake_pending = 1
       WHERE room_id = ? AND agent_id = 'claude:w1' AND transport = 'server'`).run(joined.room_id);
     expect(await service.flushServerWakes(liveSocket)).toBe(0);
 

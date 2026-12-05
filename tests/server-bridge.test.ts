@@ -176,8 +176,35 @@ describe("crashes", () => {
     expect(second.submitted[0].text).toContain(`#${seq} `);
   });
 
+  test("the daemon wake sweep delivers an unwritten input after a same-session restart without a new room write", async () => {
+    const { service, store, adapter, workerJoins, startWorker, direct, batches, server, advance, socketPath } = await setup();
+    const first = await startWorker();
+    workerJoins(first);
+    first.emit({ type: "turn_started", native_turn_id: "locked" });
+    const seq = await direct("waiting while a tool is stuck");
+    expect(store.waitingWorkerInputs("w1", 1).count).toBe(1);
+    expect(first.submitted).toEqual([]);
+    expect(batches()).toEqual([expect.objectContaining({ delivery_mode: null })]);
+
+    store.requestRestart("w1", false, OP, new Date().toISOString());
+    await server.tick();
+    advance(BOOT_STAGGER_MS + 1);
+    await server.tick();
+    const second = adapter.last;
+    expect(second.generation).toBe(2);
+    expect(second.spec.resume_session_id).toBe("native-1");
+    workerJoins(second);
+    expect(second.submitted).toEqual([]);
+    expect(await service.flushServerWakes(socketPath)).toBe(1);
+    await until(() => second.submitted.length === 1);
+    expect(second.submitted[0].text).toContain(`#${seq} `);
+    expect(second.submitted[0].text).toContain("waiting while a tool is stuck");
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+    expect(second.submitted).toHaveLength(1);
+  });
+
   test("after the write: uncertain, fenced, and never offered to the next generation", async () => {
-    const { service, store, adapter, workerJoins, startWorker, direct, batches, server, advance } = await setup();
+    const { service, store, adapter, workerJoins, startWorker, direct, batches, server, advance, socketPath } = await setup();
     const first = await startWorker();
     workerJoins(first);
     first.submitOutcome = "written";
@@ -189,7 +216,8 @@ describe("crashes", () => {
     await server.tick();
     const second = adapter.last;
     workerJoins(second);
-    await service.flushWakes();
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+    expect(second.submitted).toEqual([]);
     const later = await direct("new work");
     await until(() => second.submitted.length === 1);
     expect(second.submitted[0].text).toContain(`#${later} `);
