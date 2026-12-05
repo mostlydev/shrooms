@@ -60,15 +60,6 @@
     return room && Array.isArray(room.agents) ? room.agents : [];
   }
 
-  function peersFor(need) {
-    return agentsIn(state.rooms.get(need && need.room_id));
-  }
-
-  function roomName(roomId) {
-    const room = state.rooms.get(roomId);
-    return room && room.name ? room.name : null;
-  }
-
   function orderedRooms() {
     const ids = labels.roomsInNeed(state.needs);
     for (const room of state.rooms.values()) {
@@ -93,10 +84,35 @@
     render();
   }
 
+  function portalNames() {
+    const portal = globalThis.RoomsPortal;
+    if (!portal || typeof portal.memberLabel !== "function" || typeof portal.memberDetail !== "function" || typeof portal.needText !== "function") {
+      return null;
+    }
+    return portal;
+  }
+
   function portalApi() {
     const portal = globalThis.RoomsPortal;
     if (!portal || typeof portal.actions !== "function" || typeof portal.act !== "function") return null;
     return portal;
+  }
+
+  function memberName(agent, room) {
+    const portal = portalNames();
+    return portal ? portal.memberLabel(agent, room) : (agent && agent.id) || "unknown";
+  }
+
+  function namedSubject(need) {
+    const room = state.rooms.get(need && need.room_id);
+    const agent = agentsIn(room).find(item => item && (item.id === need.subject_id || item.worker_id === need.subject_id));
+    return agent ? memberName(agent, room) : (need && need.subject_id) || "unknown";
+  }
+
+  function needSentence(need) {
+    const portal = portalNames();
+    if (!portal) return (need && (need.summary || need.id)) || "unknown";
+    return portal.needText(need, { rooms: state.rooms });
   }
 
   function enabled(name) {
@@ -165,7 +181,7 @@
         row.appendChild(button);
         continue;
       }
-      const subject = labels.subjectLabel(need.subject_id, peersFor(need));
+      const subject = namedSubject(need);
       if (name === "blocker.answer") {
         const body = field("textarea", "composer", "Answer");
         const button = document.createElement("button");
@@ -204,11 +220,10 @@
     return row;
   }
 
-  function renderNeed(need, spanning) {
+  function renderNeed(need) {
     const item = document.createElement("li");
     const known = ["blocker", "held_worker", "reconfirm", "lost_agent"];
-    const agents = peersFor(need);
-    const line = labels.needLine(need, agents, spanning ? roomName(need.room_id) : null);
+    const line = needSentence(need);
     const title = text("div", "need", line);
     if (!known.includes(need.kind)) title.classList.add("unknown");
     item.appendChild(title);
@@ -234,7 +249,7 @@
     const list = document.createElement("ul");
     list.className = "needs";
     if (needs.length === 0) list.appendChild(text("li", "muted", "Nothing in this room needs an answer."));
-    for (const need of needs) list.appendChild(renderNeed(need, false));
+    for (const need of needs) list.appendChild(renderNeed(need));
     article.appendChild(list);
 
     article.appendChild(text("h2", "", "Here"));
@@ -244,8 +259,8 @@
     if (members.length === 0) agents.appendChild(text("li", "muted", "No agents."));
     for (const agent of members) {
       const item = document.createElement("li");
-      const label = text("span", "", labels.memberLabel(agent, members));
-      label.title = agent.id;
+      const label = text("span", "", memberName(agent, room));
+      label.title = portalNames() ? portalNames().memberDetail(agent) : agent.id;
       const agentState = safeEnum(agent.state, KNOWN_AGENT_STATES);
       const mark = text("span", agentState === "unknown" ? "unknown" : "muted", ` · ${agentState}`);
       item.appendChild(label);
@@ -313,7 +328,7 @@
     if (spanning.length > 0) {
       section.appendChild(text("h2", "", "No open room"));
       const list = document.createElement("ul");
-      for (const need of spanning) list.appendChild(renderNeed(need, true));
+      for (const need of spanning) list.appendChild(renderNeed(need));
       section.appendChild(list);
     }
     section.appendChild(text("h2", "", "Rooms"));
@@ -325,7 +340,7 @@
       button.type = "button";
       const roomNeeds = state.needs.filter(need => need.room_id === room.id);
       const lead = roomNeeds[0]
-        ? labels.needLine(roomNeeds[0], agentsIn(room), null)
+        ? needSentence(roomNeeds[0])
         : (safeEnum(room.state, KNOWN_ROOM_STATES) === "unknown" ? "unknown" : "Nothing needs an answer");
       button.textContent = `${room.name || room.id} · ${lead}`;
       button.addEventListener("click", () => {
@@ -360,7 +375,7 @@
       const aside = document.createElement("section");
       aside.appendChild(text("h2", "", "Also"));
       const list = document.createElement("ul");
-      for (const need of outside) list.appendChild(renderNeed(need, true));
+      for (const need of outside) list.appendChild(renderNeed(need));
       aside.appendChild(list);
       pageEl.appendChild(aside);
     }

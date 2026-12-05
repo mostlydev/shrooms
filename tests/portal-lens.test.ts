@@ -10,8 +10,6 @@ function lensLabels() {
   const context = vm.createContext({});
   vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
   return context.lensLabels as {
-    memberLabel: (agent: { id: string; harness?: string }, peers: Array<{ id: string; harness?: string }>) => string;
-    needLine: (need: { kind: string; subject_id: string; summary?: string; hold?: { reason?: string; folder_missing?: boolean; stale?: string } }, agents: Array<{ id: string; harness?: string }>, roomName?: string | null) => string;
     queueLine: (agent: { queued?: { count?: number; oldest_at?: string } }, now?: number) => string | null;
     roomsInNeed: (needs: Array<{ room_id: string | null }>) => string[];
     catalogueEntry: (name: string, catalogue: unknown[], declared?: string[]) => { name: string; confirm: boolean } | null;
@@ -38,6 +36,8 @@ test("lens is a built-in text theme and serves only its own assets", () => {
   const page = fs.readFileSync(path.join(themeDir, "index.html"), "utf8");
   const script = fs.readFileSync(path.join(themeDir, "app.js"), "utf8");
   const style = fs.readFileSync(path.join(themeDir, "style.css"), "utf8");
+  expect(page).toContain('src="/portal.js"');
+  expect(script).not.toMatch(/function memberLabel|function needLine|hexTail/);
   expect(page).not.toMatch(/https?:\/\//);
   expect(script).not.toMatch(/https?:\/\//);
   expect(style).toContain("prefers-reduced-motion");
@@ -45,35 +45,12 @@ test("lens is a built-in text theme and serves only its own assets", () => {
   expect(`${page}\n${script}\n${style}`).not.toMatch(/Ridge|quiet room|invented/i);
 });
 
-test("lens labels members by harness and composes needs without invented names", () => {
+test("lens keeps queue text and action args, and leaves naming to the shared client", () => {
   const labels = lensLabels();
-  const grok = { id: "grok:e1821d6c", harness: "grok" };
-  const other = { id: "grok:e182aaaa", harness: "grok" };
-  const claude = { id: "claude:0b9e74c4", harness: "claude" };
-  expect(labels.memberLabel(grok, [grok, claude])).toBe("grok");
-  expect(labels.memberLabel(grok, [grok, other])).toBe("grok e1821");
-  expect(labels.memberLabel(other, [grok, other])).toBe("grok e182a");
-  expect(labels.memberLabel({ id: "human:operator:chat:abc", harness: "human" }, [])).toBe("operator");
   const at = Date.parse("2026-12-05T12:00:00.000Z");
   expect(labels.queueLine({}, at)).toBeNull();
   expect(labels.queueLine({ queued: { count: 0, oldest_at: "2026-12-05T11:00:00.000Z" } }, at)).toBeNull();
   expect(labels.queueLine({ queued: { count: 2, oldest_at: "2026-12-05T11:55:00.000Z" } }, at)).toBe("2 waiting · oldest 5m");
-  expect(labels.memberLabel(grok, [grok])).not.toBe(grok.id);
-
-  const agents = [grok, claude];
-  expect(labels.needLine({
-    kind: "blocker", subject_id: "B1", summary: "made-up sentence"
-  }, agents, "shrooms")).toBe("Blocker · B1 · shrooms");
-  expect(labels.needLine({
-    kind: "lost_agent", subject_id: grok.id, summary: "made-up sentence"
-  }, agents, null)).toBe("Lost · grok");
-  expect(labels.needLine({
-    kind: "held_worker", subject_id: "try-gone", summary: "made-up sentence",
-    hold: { reason: "auth_required", folder_missing: true, stale: "folder_missing" }
-  }, agents, null)).toBe("Held worker · try-gone · auth_required · folder missing");
-  expect(labels.needLine({
-    kind: "future_kind", subject_id: "x", summary: "Server worker is held"
-  }, agents, null)).toBe("Server worker is held");
 
   expect(labels.roomsInNeed([
     { room_id: "b" },
@@ -153,11 +130,16 @@ test("lens renders one label per room and keeps actions disabled until the share
     api: 1, launch: "launch-1", rev: 3,
     needs: [
       { id: "n1", kind: "blocker", room_id: "r1", subject_id: "B1", summary: "unused", actions: ["blocker.answer", "worker.remove"] },
+      {
+        id: "n3", kind: "held_worker", room_id: "r1", subject_id: "try-watch", summary: "try-watch is held",
+        hold: { reason: "auth_required" }, actions: []
+      },
       { id: "n2", kind: "lost_agent", room_id: "r2", subject_id: "codex:bbbb2222", summary: "unused", actions: [] }
     ],
     rooms: [
       { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null, agents: [
-        { id: "codex:aaaa1111", harness: "codex", state: "idle" }
+        { id: "codex:nothexone", harness: "antigravity", state: "idle", worker_id: "try-watch" },
+        { id: "codex:nothextwo", harness: "codex", state: "idle" }
       ] },
       { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null, agents: [
         { id: "codex:bbbb2222", harness: "codex", state: "working" }
@@ -172,7 +154,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   let updated!: () => void;
   const updatedP = new Promise<void>(resolve => { updated = resolve; });
   const context = vm.createContext({
-    URLSearchParams, TextDecoder, console,
+    URLSearchParams, TextDecoder, console, setTimeout,
     lensSingleStream: true,
     sessionStorage: { getItem: () => "token" },
     document: {
@@ -211,24 +193,42 @@ test("lens renders one label per room and keeps actions disabled until the share
       throw new Error(url);
     }
   });
+  Object.assign(context, { globalThis: context });
+  vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
   await paintedP;
   const before = String(ids.page.textContent);
-  expect(before).toContain("codex · idle");
-  expect(before).toContain("Lost · codex · beta");
+  expect(before).toContain("codex nothexo · idle");
+  expect(before).toContain("codex nothext");
+  expect(before).toContain("codex nothexo · alpha is held: auth_required");
+  expect(before).toContain("codex · beta is lost");
+  expect(before).not.toContain("try-watch");
+  expect(before).not.toContain("antigravity");
   expect(before).not.toMatch(/codex [0-9a-f]/);
+  const titles: string[] = [];
+  const walkTitles = (node: Record<string, unknown>) => {
+    if (typeof node.title === "string" && node.title) titles.push(node.title);
+    for (const child of node.children as Array<Record<string, unknown>>) walkTitles(child);
+  };
+  walkTitles(ids.page);
+  expect(titles).toContain("codex:nothexone");
+  expect(titles).toContain("codex:nothextwo");
+  expect(before).not.toContain("codex:nothexone");
+  expect(before).not.toContain("codex:bbbb2222");
   const answer = () => buttons().find(button => button.textContent === "blocker.answer");
   const remove = () => buttons().find(button => button.textContent === "worker.remove");
   expect(answer()?.disabled).toBe(true);
   expect(remove()?.disabled).toBe(true);
-  context.RoomsPortal = {
-    actions: () => [{ name: "blocker.answer", confirm: false }],
-    act: async () => ({ ok: true })
-  };
+  const portal = context.RoomsPortal as { actions?: () => unknown; act?: () => Promise<unknown> };
+  portal.actions = () => [{ name: "blocker.answer", confirm: false }];
+  portal.act = async () => ({ ok: true });
   releaseStream();
   await updatedP;
   expect(answer()?.disabled).toBe(false);
   expect(remove()?.disabled).toBe(true);
-  expect(String(ids.page.textContent)).not.toMatch(/codex [0-9a-f]/);
+  const after = String(ids.page.textContent);
+  expect(after).not.toMatch(/codex [0-9a-f]/);
+  expect(after).toContain("codex · beta is lost");
+  expect(after).not.toContain("try-watch");
 });
