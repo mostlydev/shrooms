@@ -447,6 +447,15 @@
     }
   }
 
+  function postedStatus(target, delivery) {
+    if (delivery === "queued") return "Posted · waiting for delivery";
+    if (delivery === "held") return "Posted · delivery held";
+    if (delivery === "refused") {
+      return target === "room" ? "Posted · no recipient was woken" : "Posted · recipient not woken";
+    }
+    return "Posted";
+  }
+
   async function sendCompose(room) {
     const target = selectedTarget(room);
     const key = composeKey(room, target);
@@ -475,10 +484,21 @@
     const answer = await portal.act(name, args, options);
     delete state.flights[key];
     const unchanged = (state.drafts[key] || "") === body;
-    if (answer && answer.ok) {
-      const delivery = answer.result && answer.result.delivery_status;
+    const delivery = answer && answer.result && answer.result.delivery_status;
+    const posted = Boolean(answer && answer.ok && name === "room.message" && answer.result && answer.result.event_seq != null);
+    if (posted) {
       delete state.retries[key];
-      if (delivery === "held" || delivery === "refused") state.statuses[key] = `${delivery} — not sent`;
+      state.statuses[key] = postedStatus(target, delivery);
+      if (unchanged) {
+        delete state.drafts[key];
+        if (state.accepted[key] === body) delete state.accepted[key];
+      }
+    } else if (answer && answer.ok) {
+      delete state.retries[key];
+      if (name === "keeper.message" && delivery === "refused") state.statuses[key] = "Refused — it did not go out";
+      else if (name === "keeper.message" && delivery === "held") {
+        state.statuses[key] = "Held — unconfirmed. Check the conversation before sending again.";
+      } else if (delivery === "held" || delivery === "refused") state.statuses[key] = `${delivery} — not sent`;
       else state.statuses[key] = delivery || "sent";
       if (unchanged && delivery === "queued") state.accepted[key] = body;
       if (unchanged && delivery === "delivered") {
@@ -487,7 +507,7 @@
       }
     } else if (answer && answer.code === "retry_expired") {
       delete state.retries[key];
-      state.statuses[key] = "Nothing was sent. Check the conversation before sending again.";
+      state.statuses[key] = "The retry was not sent. Check the conversation before sending again.";
     } else {
       state.statuses[key] = (answer && (answer.message || answer.code)) || "unknown";
       if (answer && answer.retry && answer.request_id) state.retries[key] = { body, requestId: answer.request_id };

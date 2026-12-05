@@ -411,6 +411,52 @@ test("lens renders one label per room and keeps actions disabled until the share
 
   portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
     calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "held", event_seq: 40 }, request_id: "req-posted-held" };
+  };
+  await typeAndSend("posted held");
+  expect(draftBox().value).toBe("");
+  expect(String(ids.page.textContent)).toContain("Posted · delivery held");
+  expect(String(ids.page.textContent)).not.toContain("not sent");
+  const postedHeld = calls.length;
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.length).toBe(postedHeld);
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "refused", event_seq: 41 }, request_id: "req-posted-room" };
+  };
+  await typeAndSend("posted to the room");
+  expect(draftBox().value).toBe("");
+  expect(String(ids.page.textContent)).toContain("Posted · no recipient was woken");
+  choose("member:codex:nothexone");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "refused", event_seq: 42 }, request_id: "req-posted-member" };
+  };
+  await typeAndSend("posted to one member");
+  expect(draftBox().value).toBe("");
+  expect(String(ids.page.textContent)).toContain("Posted · recipient not woken");
+  choose("keeper:keeper-a");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "refused" }, request_id: "req-keeper-refused" };
+  };
+  await typeAndSend("keeper stayed");
+  expect(draftBox().value).toBe("keeper stayed");
+  expect(String(ids.page.textContent)).toContain("Refused — it did not go out");
+  expect(String(ids.page.textContent)).not.toContain("Posted");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "held" }, request_id: "req-keeper-held" };
+  };
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("keeper stayed");
+  expect(String(ids.page.textContent)).toContain("Held — unconfirmed.");
+  choose("room");
+
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
     return { ok: false, retry: true, request_id: "req-retry", code: "unreachable", message: "unreachable" };
   };
   await typeAndSend("retry me");
