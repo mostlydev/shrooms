@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 
 type Json = Record<string, unknown>;
@@ -15,7 +15,18 @@ function object(value: unknown): Json {
 function nativeKey(id: string | number): string { return `${typeof id === "number" ? "n" : "s"}:${id}`; }
 
 class RpcError extends Error {
-  constructor(message: string, readonly unsent = false, readonly code?: number, readonly auth = false) { super(message); }
+  readonly phase: "unsent" | "uncertain" | "rejected";
+  constructor(
+    message: string,
+    readonly unsent = false,
+    readonly code?: number,
+    readonly auth = false,
+    readonly method?: string,
+    phase?: "unsent" | "uncertain" | "rejected"
+  ) {
+    super(message);
+    this.phase = phase ?? (unsent ? "unsent" : "uncertain");
+  }
 }
 
 function authenticationError(value: unknown): boolean {
@@ -26,7 +37,7 @@ function authenticationError(value: unknown): boolean {
 class Rpc {
   process: ManagedProcess | null = null;
   private id = 0;
-  private pending = new Map<number, { resolve(value: Json): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
+  private pending = new Map<number, { method: string; resolve(value: Json): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   constructor(private notify: (message: Json) => void) {}
   receive(line: string): void {
     let message: Json;
@@ -41,22 +52,23 @@ class Rpc {
       // Do not retain a raw server error: it can contain user or auth data.
       pending.reject(new RpcError("Codex rejected the protocol request.",
         code === -32600 || code === -32601 || code === -32602, typeof code === "number" ? code : undefined,
-        authenticationError(message.error)));
+        authenticationError(message.error), pending.method, "rejected"));
     } else if (message.result !== undefined) pending.resolve(object(message.result));
-    else pending.reject(new RpcError("Codex returned an invalid response."));
+    else pending.reject(new RpcError("Codex returned an invalid response.", false, undefined, false, pending.method, "rejected"));
   }
   request(method: string, params: Json, timeoutMs: number, written?: () => void): Promise<Json> {
-    if (!this.process?.alive()) return Promise.reject(new RpcError("Codex is not connected.", true));
-    if (this.pending.size >= 64) return Promise.reject(new RpcError("Codex has too many pending requests.", true));
+    if (!this.process?.alive()) return Promise.reject(new RpcError("Codex is not connected.", true, undefined, false, method, "unsent"));
+    if (this.pending.size >= 64) return Promise.reject(new RpcError("Codex has too many pending requests.", true, undefined, false, method, "unsent"));
     const id = ++this.id;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new RpcError("Codex request is unconfirmed.")); }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      const timer = setTimeout(() => { this.pending.delete(id); reject(new RpcError("Codex request is unconfirmed.", false, undefined, false, method, "uncertain")); }, timeoutMs);
+      this.pending.set(id, { method, resolve, reject, timer });
       this.process!.write(JSON.stringify({ id, method, params })).then(written, (error) => {
         const pending = this.pending.get(id);
         if (!pending) return;
         clearTimeout(timer); this.pending.delete(id);
-        reject(new RpcError("Codex write is unconfirmed.", error instanceof UnsentInputError));
+        const unsent = error instanceof UnsentInputError;
+        reject(new RpcError("Codex write is unconfirmed.", unsent, undefined, false, method, unsent ? "unsent" : "uncertain"));
       });
     });
   }
@@ -64,7 +76,10 @@ class Rpc {
     return this.process?.write(JSON.stringify(message)) ?? Promise.reject(new UnsentInputError("Codex is not connected."));
   }
   close(): void {
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(new RpcError("Codex connection ended.")); }
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(new RpcError("Codex connection ended.", false, undefined, false, pending.method, "uncertain"));
+    }
     this.pending.clear();
   }
 }
@@ -155,6 +170,15 @@ export class CodexAdapter implements HarnessAdapter {
     } catch (error) {
       await handle.stop(100).catch(() => {});
       evidence?.clear();
+      if (error instanceof RpcError) {
+        if (error.auth) throw new AuthModeError("auth_required", "Sign in to Codex before starting this worker.");
+        if (error.phase === "uncertain" && !signal?.aborted) {
+          throw new TransientStartError("start_timeout", error.message, { method: error.method, phase: error.phase });
+        }
+        if (error.phase === "rejected") {
+          throw new StartProtocolError(error.message, { method: error.method, code: error.code, phase: error.phase });
+        }
+      }
       throw error;
     }
   }

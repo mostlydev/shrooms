@@ -154,11 +154,15 @@ held:
 |---|---|
 | `auth_required` | Sign in with your subscription. For a held Claude worker, run `tt server resume <worker>`. A waiting Codex worker rechecks the login itself. |
 | `wrong_auth_mode` | Check the harness home and sign in with a supported subscription. Then resume the worker. |
+| `auth_check_failed` | Transient hold: the subscription status check could not complete after bounded retries (never started without confirmation). Run `tt server resume <worker>` to retry with the same conversation. |
+| `start_timeout` | Transient hold: the startup handshake went unconfirmed after bounded retries. Run `tt server resume <worker>` to retry with the same conversation. |
 | `deny_undelivered` | Check `tt server approvals` and `tt server logs`, then resume the worker. |
 | `start_failed` | If the executable could not be found, correct PATH or re-add the worker with an explicit executable (see below). |
 | `crash_loop` | Check `tt server logs`, fix the cause, then resume the worker. |
-| `resume_failed` | Use `tt server restart <worker> --fresh` to start a new conversation. |
+| `resume_failed` | The harness rejected resuming the recorded conversation (or a live reconnect failed). Starting fresh drops saved conversation context: use `tt server restart <worker> --fresh` when you want a new conversation. |
 | `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. |
+
+At startup the daemon serializes worker launches one at a time (including auth checks) and spaces subsequent due workers apart so a machine reboot does not stampede harnesses. Transient startup timeouts and uncompleted auth probes retry boundedly with backoff and jitter inside the same generation after confirming any spawned child has exited; definite auth failures (`auth_required`, parsed `wrong_auth_mode`) and explicit protocol resume rejections are never retried automatically.
 
 A restricted worker's permission prompts are denied automatically and recorded. See
 [Permissions and environment](#permissions-and-environment) for worker settings, and

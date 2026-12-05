@@ -74,6 +74,71 @@ export class AuthModeError extends Error {
   }
 }
 
+export type TransientStartKind = "auth_probe_failed" | "start_timeout";
+
+export interface SanitizedRpcFailure {
+  method?: string;
+  code?: number;
+  phase?: "unsent" | "uncertain" | "rejected";
+}
+
+/** Keeps only safe method characters before recording RPC context in SQLite or UI. */
+export function sanitizeRpcMethod(method: string | undefined): string | undefined {
+  if (!method) return undefined;
+  const cleaned = method.replace(/[^A-Za-z0-9/._-]/g, "?").slice(0, 80);
+  return cleaned || undefined;
+}
+
+/** Extracts only sanitized (method, code, phase) metadata — never raw error payloads. */
+export function sanitizeRpcFailure(rpc?: SanitizedRpcFailure | null): SanitizedRpcFailure | undefined {
+  if (!rpc) return undefined;
+  const out: SanitizedRpcFailure = {};
+  const method = sanitizeRpcMethod(rpc.method);
+  if (method) out.method = method;
+  if (typeof rpc.code === "number" && Number.isFinite(rpc.code) && Number.isInteger(rpc.code)) out.code = rpc.code;
+  if (rpc.phase === "unsent" || rpc.phase === "uncertain" || rpc.phase === "rejected") out.phase = rpc.phase;
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** Reads sanitized RPC failure metadata from a stored generation exit_json string. */
+export function parseExitRpc(exitJson: string | null | undefined): SanitizedRpcFailure | undefined {
+  if (!exitJson) return undefined;
+  try {
+    const parsed = JSON.parse(exitJson) as { rpc?: SanitizedRpcFailure };
+    return parsed && typeof parsed === "object" ? sanitizeRpcFailure(parsed.rpc) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Startup failed for a likely transient reason (auth probe timed out or could
+ * not complete, or startup handshake went unconfirmed). The daemon may retry
+ * boundedly inside the same generation after confirming any child is gone.
+ */
+export class TransientStartError extends Error {
+  readonly rpc?: SanitizedRpcFailure;
+  constructor(readonly kind: TransientStartKind, message: string, rpc?: SanitizedRpcFailure) {
+    super(message);
+    this.name = "TransientStartError";
+    this.rpc = sanitizeRpcFailure(rpc);
+  }
+}
+
+/**
+ * Startup was explicitly rejected by the harness protocol (for example, a
+ * JSON-RPC error on initialize or thread/resume). Never retried automatically;
+ * carries only sanitized (method, code, phase) metadata.
+ */
+export class StartProtocolError extends Error {
+  readonly rpc: SanitizedRpcFailure;
+  constructor(message: string, rpc: SanitizedRpcFailure) {
+    super(message);
+    this.name = "StartProtocolError";
+    this.rpc = sanitizeRpcFailure(rpc) ?? {};
+  }
+}
+
 export type InputMode = "start_turn" | "steer";
 
 /**

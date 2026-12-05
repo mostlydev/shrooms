@@ -385,7 +385,7 @@ describe("read-only server snapshots", () => {
     expect(readServerSnapshot(dataDir, { env })).toEqual({
       kind: "ready", daemon: "stopped", workers: [{
         worker_id: "w1", harness: "claude", cwd, desired: "running", desired_version: 1, hold_reason: "deny_undelivered",
-        next_start_at: null, generation: { generation: 2, state: "busy", pid: 11, session_id: "latest",
+        hold_kind: "operator", next_start_at: null, generation: { generation: 2, state: "busy", pid: 11, session_id: "latest",
           started_at: "generation start", ended_at: null, last_model_activity_at: null },
         generation_process_started_at: "process start", queued_inputs: 0, uncertain_inputs: 1, denied_requests: 1
       }]

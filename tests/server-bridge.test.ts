@@ -722,9 +722,11 @@ describe("headless membership cleanup", () => {
   });
 
   test("stops every generation that shares a process group once each has left", async () => {
-    const { service, store, server, adapter, roomId, project } = await setup({ gcClock: true });
+    const { service, store, server, adapter, roomId, project, advance } = await setup({ gcClock: true });
     store.addWorker({ worker_id: "w2", harness: "claude", cwd: project,
       permissions: { harness: "claude", mode: "default" }, env: [] }, OP, "t");
+    await server.tick();
+    advance(BOOT_STAGGER_MS);
     await server.tick();
     const [first, second] = adapter.handles;
     expect(adapter.handles).toHaveLength(2);
@@ -756,6 +758,8 @@ describe("headless membership cleanup", () => {
     const { service, store, server, adapter, roomId, project, advance } = await setup({ gcClock: true });
     store.addWorker({ worker_id: "w2", harness: "claude", cwd: project,
       permissions: { harness: "claude", mode: "default" }, env: [] }, OP, "t");
+    await server.tick();
+    advance(BOOT_STAGGER_MS);
     await server.tick();
     const enrolled = adapter.handles.find(handle => handle.spec.worker_id === "w1");
     const pending = adapter.handles.find(handle => handle.spec.worker_id === "w2");
@@ -798,9 +802,11 @@ describe("headless membership cleanup", () => {
   });
 
   test("a shared stop refuses when sibling identity changes before commit", async () => {
-    const { store, server, adapter, project } = await setup({ gcClock: true });
+    const { store, server, adapter, project, advance } = await setup({ gcClock: true });
     store.addWorker({ worker_id: "w2", harness: "claude", cwd: project,
       permissions: { harness: "claude", mode: "default" }, env: [] }, OP, "t");
+    await server.tick();
+    advance(BOOT_STAGGER_MS);
     await server.tick();
     const first = adapter.handles.find(handle => handle.spec.worker_id === "w1")!;
     const second = adapter.handles.find(handle => handle.spec.worker_id === "w2")!;
@@ -913,16 +919,22 @@ describe("boot queue", () => {
     permissions: { harness: "claude", mode: "default" }, env: []
   });
 
-  test("starts two desired-running workers and staggers the rest", async () => {
+  test("starts one desired-running worker at a time and staggers the rest", async () => {
     const { store, server, project, advance } = await setup();
     for (const id of ["w2", "w3", "w4"]) store.addWorker(specFor(project, id), OP, "t");
     const startedAt = Date.parse("2026-10-26T09:00:00.000Z");
     expect(await server.tick()).toBe(BOOT_STAGGER_MS);
-    expect(["w1", "w2"].map(id => server.handle(id)?.generation)).toEqual([1, 1]);
+    expect(server.handle("w1")?.generation).toBe(1);
+    expect(server.handle("w2")).toBeUndefined();
     expect(server.handle("w3")).toBeUndefined();
     expect(server.handle("w4")).toBeUndefined();
-    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS).toISOString());
-    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 2).toISOString());
+    expect(store.worker("w2")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS).toISOString());
+    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 2).toISOString());
+    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 3).toISOString());
+    advance(BOOT_STAGGER_MS);
+    expect(await server.tick()).toBe(BOOT_STAGGER_MS);
+    expect(server.handle("w2")?.generation).toBe(1);
+    expect(server.handle("w3")).toBeUndefined();
     advance(BOOT_STAGGER_MS);
     expect(await server.tick()).toBe(BOOT_STAGGER_MS);
     expect(server.handle("w3")?.generation).toBe(1);
@@ -981,13 +993,14 @@ describe("boot queue", () => {
     const { store, server, project, advance } = await setup();
     for (const id of ["w2", "w3", "w4"]) store.addWorker(specFor(project, id), OP, "t");
     await server.tick();
-    expect(["w1", "w2"].every(id => server.handle(id)?.generation === 1)).toBe(true);
+    expect(server.handle("w1")?.generation).toBe(1);
+    expect(server.handle("w2")).toBeUndefined();
     advance(9_000);
     await server.tick();
-    expect(server.handle("w3")?.generation).toBe(1);
-    expect(server.handle("w4")).toBeUndefined();
+    expect(server.handle("w2")?.generation).toBe(1);
+    expect(server.handle("w3")).toBeUndefined();
     const startedAt = Date.parse("2026-10-26T09:00:00.000Z");
-    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + 9_000 + BOOT_STAGGER_MS).toISOString());
+    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + 9_000 + BOOT_STAGGER_MS).toISOString());
   });
 
   test("a tick just before the next deadline keeps three seconds after the worker it starts", async () => {
@@ -995,33 +1008,34 @@ describe("boot queue", () => {
     for (const id of ["w2", "w3", "w4"]) store.addWorker(specFor(project, id), OP, "t");
     const startedAt = Date.parse("2026-10-26T09:00:00.000Z");
     await server.tick();
-    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS).toISOString());
-    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 2).toISOString());
+    expect(store.worker("w2")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS).toISOString());
+    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + BOOT_STAGGER_MS * 2).toISOString());
     advance(5_900);
     expect(await server.tick()).toBe(BOOT_STAGGER_MS);
-    expect(server.handle("w3")?.generation).toBe(1);
-    expect(server.handle("w4")).toBeUndefined();
-    expect(store.worker("w4")?.next_start_at).toBe(new Date(startedAt + 5_900 + BOOT_STAGGER_MS).toISOString());
+    expect(server.handle("w2")?.generation).toBe(1);
+    expect(server.handle("w3")).toBeUndefined();
+    expect(store.worker("w3")?.next_start_at).toBe(new Date(startedAt + 5_900 + BOOT_STAGGER_MS).toISOString());
   });
 
-  test("a start already in flight counts once toward the boot cap", async () => {
-    const { store, server, adapter, project } = await setup();
+  test("a start already in flight occupies the serialized boot slot until it finishes", async () => {
+    const { store, server, adapter, project, advance } = await setup();
     let release = () => {};
     adapter.holdStart = new Promise<void>(resolve => { release = resolve; });
     const first = server.tick();
     await until(() => store.latestGeneration("w1")?.state === "starting");
     store.addWorker(specFor(project, "w2"), OP, "t");
     const second = server.tick();
-    await until(() => store.latestGeneration("w2")?.state === "starting");
+    expect(await second).toBe(BOOT_STAGGER_MS);
+    expect(store.latestGeneration("w2")).toBeNull();
     release();
     await first;
-    await second;
+    advance(BOOT_STAGGER_MS);
+    await server.tick();
     expect(server.handle("w1")?.generation).toBe(1);
     expect(server.handle("w2")?.generation).toBe(1);
-    expect(store.worker("w2")?.next_start_at).toBeNull();
   });
 
-  test.each([false, true])("keeps the two-handshake cap with a bounded tick wait (%s)", async (boundedWait) => {
+  test.each([false, true])("keeps the one-handshake cap with a bounded tick wait (%s)", async (boundedWait) => {
     const { store, server, adapter, project, advance } = await setup({ tickWaitMs: boundedWait ? 20 : undefined });
     let release = () => {};
     adapter.holdStart = new Promise<void>(resolve => { release = resolve; });
@@ -1030,29 +1044,35 @@ describe("boot queue", () => {
     const first = server.tick();
     let late: Promise<number | null> | undefined;
     try {
-      await until(() => store.latestGeneration("w1")?.state === "starting" && store.latestGeneration("w2")?.state === "starting");
+      await until(() => store.latestGeneration("w1")?.state === "starting");
+      expect(store.latestGeneration("w2")).toBeNull();
       if (boundedWait) expect(await first).toBe(BOOT_STAGGER_MS);
       advance(BOOT_STAGGER_MS);
       late = server.tick();
-      expect(store.latestGeneration("w3")).toBeNull();
+      expect(store.latestGeneration("w2")).toBeNull();
       expect(await late).toBe(BOOT_STAGGER_MS);
-      expect(store.worker("w3")?.next_start_at).toBe("2026-10-26T09:00:06.000Z");
+      expect(store.worker("w2")?.next_start_at).toBe("2026-10-26T09:00:06.000Z");
     } finally {
       release();
       await first;
       await late;
     }
-    await until(() => !!server.handle("w1") && !!server.handle("w2"));
+    await until(() => !!server.handle("w1"));
+    advance(BOOT_STAGGER_MS);
+    await server.tick();
+    await until(() => server.handle("w2")?.generation === 1);
     advance(BOOT_STAGGER_MS);
     await server.tick();
     await until(() => server.handle("w3")?.generation === 1);
   });
 
   test("a missing folder does not stop a worker sharing a process group with a live checkout", async () => {
-    const { store, server, adapter, project } = await setup();
+    const { store, server, adapter, project, advance } = await setup();
     const other = path.join(path.dirname(project), "other");
     fs.mkdirSync(other);
     store.addWorker(specFor(other, "w2"), OP, "t");
+    await server.tick();
+    advance(BOOT_STAGGER_MS);
     await server.tick();
     const first = adapter.handles.find(handle => handle.spec.worker_id === "w1")!;
     const second = adapter.handles.find(handle => handle.spec.worker_id === "w2")!;
@@ -1072,10 +1092,12 @@ describe("boot queue", () => {
   });
 
   test("both workers sharing a process group can stop when both folders disappear", async () => {
-    const { store, server, adapter, project } = await setup();
+    const { store, server, adapter, project, advance } = await setup();
     const other = path.join(path.dirname(project), "other");
     fs.mkdirSync(other);
     store.addWorker(specFor(other, "w2"), OP, "t");
+    await server.tick();
+    advance(BOOT_STAGGER_MS);
     await server.tick();
     const handles = [...adapter.handles];
     expect(handles).toHaveLength(2);

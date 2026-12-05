@@ -67,7 +67,7 @@ describe("starting a Claude worker", () => {
 
   test.each([
     ["api-key", "wrong_auth_mode"], ["key-helper", "wrong_auth_mode"], ["bedrock", "wrong_auth_mode"], ["new-method", "wrong_auth_mode"],
-    ["auth-garbage", "wrong_auth_mode"], ["logged-out", "auth_required"]
+    ["logged-out", "auth_required"]
   ] as const)("a start without a subscription login (%s) is refused before the worker runs", async (mode, reason) => {
     const f = fixture(mode);
     await expect(f.start()).rejects.toMatchObject({ name: "AuthModeError", reason });
@@ -75,9 +75,9 @@ describe("starting a Claude worker", () => {
     expect(f.lines()).toEqual([]);
   });
 
-  test.each(["status-error", "status-killed"])("a failing status command (%s) authorizes nothing, whatever it printed", async (mode) => {
+  test.each(["auth-garbage", "status-error", "status-killed"])("a failing or unreadable status command (%s) authorizes nothing, whatever it printed", async (mode) => {
     const f = fixture(mode);
-    await expect(f.start()).rejects.toMatchObject({ name: "AuthModeError", reason: "wrong_auth_mode" });
+    await expect(f.start()).rejects.toMatchObject({ name: "TransientStartError", kind: "auth_probe_failed" });
     expect(f.lines()).toEqual([]);
   });
 

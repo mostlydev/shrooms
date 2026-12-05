@@ -9,7 +9,7 @@ import { TalkingStickService } from "../src/index.js";
 import { ServerStore } from "../src/server/state.js";
 import { launchAgentPath, launchAgentPlist, installLaunchAgent, parseLaunchAgentPlist, serverProgram, uninstallLaunchAgent } from "../src/server/launchd.js";
 import { createFileLog, rotateLog, runServer, serverPaths, systemProcessLiveness, LOG_ROTATE_BYTES } from "../src/server/run.js";
-import { readServerOwnerLock } from "../src/server/daemon.js";
+import { BOOT_STAGGER_MS, readServerOwnerLock } from "../src/server/daemon.js";
 import { resolveBindSocketPath } from "../src/server/socket-path.js";
 import { FakeAdapter } from "./fixtures/server-fake.js";
 import { prepareServerRoot, serverRootFor } from "../src/server/root.js";
@@ -849,7 +849,8 @@ test("every worker gets the server's data directory; only prompt-capable ones ge
   const running = runServer({ dataDir, adapters: { claude: prompt, grok: silent }, signal: controller.signal, tickIntervalMs: 20,
     log: () => {}, processLiveness: () => "alive" });
   try {
-    const deadline = Date.now() + 3_000;
+    // Serialized boot pacing (BOOT_START_CAP = 1) staggers the second worker by BOOT_STAGGER_MS.
+    const deadline = Date.now() + BOOT_STAGGER_MS + 3_000;
     while ((!prompt.handles.length || !silent.handles.length) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
     expect(prompt.last.spec.server_env).toMatchObject({ TALKING_STICK_DATA_DIR: dataDir });
     expect(prompt.last.spec.server_env?.TT_SERVER_TOKEN).toBeTruthy();

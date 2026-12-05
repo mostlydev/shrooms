@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createProcessEvidence } from "../../server-process-evidence.js";
-import { AuthModeError, WorkerExecutableError, type Capabilities, type HarnessAdapter,
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter,
   type SpawnedProcess, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, workerEnvironment } from "./process.js";
 import { AcpError } from "./acp-rpc.js";
@@ -82,8 +82,14 @@ export class GrokAdapter implements HarnessAdapter {
     } catch (error) {
       await handle.stop(100).catch(() => {});
       evidence?.clear();
-      if (error instanceof AcpError && error.auth) {
-        throw new AuthModeError("auth_required", "Sign in to Grok before starting this worker.");
+      if (error instanceof AcpError) {
+        if (error.auth) throw new AuthModeError("auth_required", "Sign in to Grok before starting this worker.");
+        if (error.phase === "uncertain" && !signal?.aborted) {
+          throw new TransientStartError("start_timeout", error.message, { method: error.method, phase: error.phase });
+        }
+        if (error.phase === "rejected") {
+          throw new StartProtocolError(error.message, { method: error.method, code: error.code, phase: error.phase });
+        }
       }
       throw error;
     }

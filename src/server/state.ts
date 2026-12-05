@@ -13,7 +13,7 @@ import type { InputMode, InputOutcome, WorkerSpec } from "./adapter.js";
 export type DesiredState = "running" | "paused" | "stopped";
 
 export type GenerationState =
-  | "starting" | "idle" | "busy" | "awaiting_approval" | "awaiting_input"
+  | "starting" | "retrying" | "idle" | "busy" | "awaiting_approval" | "awaiting_input"
   | "disconnected" | "unknown" | "auth_required" | "wrong_auth_mode" | "dead";
 
 export type HoldReason =
@@ -21,6 +21,8 @@ export type HoldReason =
   | "resume_failed" | "overflow" | "start_failed" | "executable_ready" | "protocol_error" | "bootstrap_failed"
   /** Not on a subscription login: not signed in, or signed in with an API key or another provider. */
   | "auth_required" | "wrong_auth_mode"
+  /** Transient startup retries exhausted: auth probe could not complete, or startup handshake timed out. */
+  | "auth_check_failed" | "start_timeout"
   /** A permission prompt's denial couldn't be delivered, so the worker may still be waiting on it. */
   | "deny_undelivered"
   /** Recorded by an earlier version's human gate; a resume clears it like any other hold. */

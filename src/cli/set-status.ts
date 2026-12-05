@@ -4,7 +4,7 @@ import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
 import type { RoomSet } from "../room-sets.js";
 import { roomResolver, workerBelongsToRoom } from "../seat-census.js";
-import { holdRemedy } from "../server/hold-remedy.js";
+import { holdKind, holdRemedy, type HoldKind } from "../server/hold-remedy.js";
 import { snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "../server/snapshot.js";
 import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
 import { HUMAN_CHAT_SESSION_KIND, type PathRoom, type RoomBlocker, type RoomGoal, type RoomMember, type SetGoalRollup, type SetGoalWithRollup, type SetKeeperState } from "../types.js";
@@ -37,6 +37,7 @@ export interface SetStatusWorker {
   /** What chat's /who shows for it, e.g. `held: crash_loop`, `stopped`, `exited`. */
   state: string;
   hold_reason: HoldReason | null;
+  hold_kind?: HoldKind;
   /** The one command (or step) that clears its hold, else null. */
   remedy: string | null;
   start_error?: string;
@@ -141,6 +142,7 @@ function workerView(worker: ServerWorkerStatus, daemon: Extract<ServerSnapshot, 
     generation_ended: Boolean(worker.generation && worker.generation.ended_at !== null),
     state: shown.state,
     hold_reason: worker.hold_reason,
+    ...(worker.hold_reason ? { hold_kind: holdKind(worker.hold_reason) } : {}),
     remedy: worker.hold_reason ? holdRemedy(worker.worker_id, worker.hold_reason) : shown.remedy,
     ...(worker.start_error ? { start_error: worker.start_error } : {}),
     ...(worker.start_remedy ? { start_remedy: worker.start_remedy } : {})

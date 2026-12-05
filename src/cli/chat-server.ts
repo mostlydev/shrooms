@@ -15,6 +15,7 @@ export { holdRemedy };
 
 const GENERATION_LABELS: Record<GenerationState, string> = {
   starting: "starting",
+  retrying: "retrying",
   idle: "ready",
   busy: "working",
   awaiting_approval: "denying a prompt",

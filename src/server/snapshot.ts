@@ -1,7 +1,8 @@
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
-import type { WorkerPermissions, WorkerSpec } from "./adapter.js";
+import { parseExitRpc, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
 import { readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
+import { holdKind } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
@@ -69,11 +70,37 @@ export function readServerWorkers(db: SqliteDatabase) {
   `).all();
   return rows.map((row) => {
     const spec = JSON.parse(row.spec_json) as WorkerSpec;
-    const executableEnv = row.hold_reason === "start_failed" || row.hold_reason === "crash_loop"
+    const effectiveHold = row.stop_reason ? null : row.hold_reason;
+    const executableEnv = effectiveHold === "start_failed" || effectiveHold === "crash_loop"
       ? executableFailure(spec.harness, row.exit_json, row.pid) : undefined;
     const executable = spec.harness === "antigravity" ? "agy" : spec.harness;
     const pinnedPath = executableEnv && spec.env?.some(ref =>
       ref.name === executableEnv || (ref.name === "PATH" && ref.from === "literal"));
+    const exitRpc = parseExitRpc(row.exit_json);
+    const rpcSummary = exitRpc
+      ? [exitRpc.method, exitRpc.code !== undefined ? `code ${exitRpc.code}` : null].filter(Boolean).join(", ")
+      : "";
+    const holdDetails: { start_error?: string; start_remedy?: string } = {};
+    if (executableEnv) {
+      holdDetails.start_error = `Cannot resolve the ${spec.harness} executable (${executableEnv}).`;
+      holdDetails.start_remedy = pinnedPath
+        ? `Run tt server stop ${row.worker_id}, then tt server remove ${row.worker_id}. Re-add it with --env ${executableEnv}=literal:/absolute/executable.`
+        : `Run tt server install (macOS) or tt server run from a shell with ${executable} on PATH, then tt server resume ${row.worker_id}.`;
+    } else if (effectiveHold === "executable_ready") {
+      holdDetails.start_remedy = `Executable found at server startup. Run tt server resume ${row.worker_id}.`;
+    } else if (effectiveHold === "auth_check_failed") {
+      holdDetails.start_error = "Subscription auth check could not complete after retries.";
+      holdDetails.start_remedy = `Run tt server resume ${row.worker_id} to retry with the same conversation.`;
+    } else if (effectiveHold === "start_timeout") {
+      holdDetails.start_error = `Startup handshake timed out after retries${exitRpc?.method ? ` (${exitRpc.method})` : ""}.`;
+      holdDetails.start_remedy = `Run tt server resume ${row.worker_id} to retry with the same conversation.`;
+    } else if (effectiveHold === "resume_failed" && rpcSummary) {
+      holdDetails.start_error = `Resume rejected (${rpcSummary}).`;
+      holdDetails.start_remedy = `Run tt server restart ${row.worker_id} --fresh (starts a new conversation and drops saved session context).`;
+    } else if (effectiveHold === "protocol_error" && rpcSummary) {
+      holdDetails.start_error = `Startup protocol request rejected (${rpcSummary}).`;
+      holdDetails.start_remedy = `Check tt server status and logs; saved conversation is preserved.`;
+    }
     // A handoff in flight for this worker's latest generation holds its seat.
     const handoff = parsePaneHandoff(row.pane_handoff_json);
     const paneHandoff = holdsSeat(handoff) && handoff!.generation === row.generation ? handoff! : null;
@@ -84,7 +111,8 @@ export function readServerWorkers(db: SqliteDatabase) {
       cwd: spec.cwd,
       desired: row.desired,
       desired_version: row.desired_version,
-      hold_reason: row.stop_reason ? null : row.hold_reason,
+      hold_reason: effectiveHold,
+      ...(effectiveHold ? { hold_kind: holdKind(effectiveHold) } : {}),
       ...(row.stop_reason ? { stop_reason: row.stop_reason } : {}),
       ...(paneHandoff ? { pane_handoff: { state: paneHandoff.state, room_id: paneHandoff.room_id,
         pane_id: paneHandoff.pane_id ?? null, at: paneHandoff.at } } : {}),
@@ -101,15 +129,8 @@ export function readServerWorkers(db: SqliteDatabase) {
         ended_at: row.ended_at,
         last_model_activity_at: row.last_model_activity_at
       },
-      ...(executableEnv ? {
-        start_error: `Cannot resolve the ${spec.harness} executable (${executableEnv}).`,
-        start_remedy: pinnedPath
-          ? `Run tt server stop ${row.worker_id}, then tt server remove ${row.worker_id}. Re-add it with --env ${executableEnv}=literal:/absolute/executable.`
-          : `Run tt server install (macOS) or tt server run from a shell with ${executable} on PATH, then tt server resume ${row.worker_id}.`
-      } : {}),
-      ...(row.hold_reason === "executable_ready" ? {
-        start_remedy: `Executable found at server startup. Run tt server resume ${row.worker_id}.`
-      } : {}),
+      ...(effectiveHold && exitRpc ? { start_rpc: exitRpc } : {}),
+      ...holdDetails,
       generation_process_started_at: row.process_started_at,
       queued_inputs: row.queued_inputs,
       uncertain_inputs: row.uncertain_inputs,
