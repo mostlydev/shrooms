@@ -1,0 +1,750 @@
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { expect, test } from "vitest";
+import { discoverBuiltinThemes, loadPortalTheme, resolveThemeAsset } from "../src/portal/theme.js";
+
+const themeDir = path.resolve("themes/lens");
+
+function lensLabels() {
+  const context = vm.createContext({});
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  return context.lensLabels as {
+    queueLine: (agent: { queued?: { count?: number; oldest_at?: string } }, now?: number) => string | null;
+    roomsInNeed: (needs: Array<{ room_id: string | null }>) => string[];
+    catalogueEntry: (name: string, catalogue: unknown[], declared?: string[]) => { name: string; confirm: boolean } | null;
+    actionArgs: (name: string, input: Record<string, unknown>) => Record<string, unknown> | null;
+    actionRequest: (name: string, input: Record<string, unknown>, requestId: string, confirm: boolean) => Record<string, unknown> | null;
+  };
+}
+
+test("lens is a built-in text theme and serves only its own assets", () => {
+  const theme = loadPortalTheme(themeDir);
+  expect(theme.manifest).toMatchObject({
+    name: "lens",
+    title: "Lens",
+    api: 1,
+    entry: "index.html",
+    uses: { data: ["needs", "rooms", "keepers", "messages"], actions: [] },
+    optional: { data: ["keeper_messages"] }
+  });
+  expect(discoverBuiltinThemes().map(item => item.manifest.name)).toEqual(["basic", "lens", "orrery"]);
+  for (const asset of ["index.html", "style.css", "app.js", "labels.js"]) {
+    const resolved = resolveThemeAsset(theme, `/${asset}`);
+    expect(resolved.ok).toBe(true);
+  }
+  expect(resolveThemeAsset(theme, "/theme.json").ok).toBe(false);
+  const page = fs.readFileSync(path.join(themeDir, "index.html"), "utf8");
+  const script = fs.readFileSync(path.join(themeDir, "app.js"), "utf8");
+  const style = fs.readFileSync(path.join(themeDir, "style.css"), "utf8");
+  expect(page).toContain('src="/portal.js"');
+  expect(script).toContain("RoomsPortal.connect");
+  expect(script).not.toMatch(/function memberLabel|function needLine|hexTail|followStream|applyEnvelope|state\.rev = envelope/);
+  expect(page).not.toMatch(/https?:\/\//);
+  expect(script).not.toMatch(/https?:\/\//);
+  expect(style).toContain("prefers-reduced-motion");
+  expect(style).toContain("prefers-color-scheme");
+  expect(`${page}\n${script}\n${style}`).not.toMatch(/Ridge|quiet room|invented/i);
+});
+
+test("lens keeps queue text and action args, and leaves naming to the shared client", () => {
+  const labels = lensLabels();
+  const at = Date.parse("2026-12-05T12:00:00.000Z");
+  expect(labels.queueLine({}, at)).toBeNull();
+  expect(labels.queueLine({ queued: { count: 0, oldest_at: "2026-12-05T11:00:00.000Z" } }, at)).toBeNull();
+  expect(labels.queueLine({ queued: { count: 2, oldest_at: "2026-12-05T11:55:00.000Z" } }, at)).toBe("2 waiting · oldest 5m");
+
+  expect(labels.roomsInNeed([
+    { room_id: "b" },
+    { room_id: null },
+    { room_id: "a" },
+    { room_id: "b" }
+  ])).toEqual(["b", "a"]);
+
+  const declared = ["keeper.assign", "worker.restart", "blocker.answer", "room.message"];
+  expect(labels.catalogueEntry("keeper.assign", [], declared)).toBeNull();
+  expect(labels.catalogueEntry("worker.restart", [{ name: "worker.restart", confirm: true }], declared)).toEqual({
+    name: "worker.restart", confirm: true
+  });
+  expect(labels.catalogueEntry("keeper.assign", ["keeper.assign"], declared)).toBeNull();
+  expect(labels.catalogueEntry("keeper.assign", [{ name: "keeper.assign", confirm: false }], [])).toBeNull();
+
+  expect(labels.actionRequest("blocker.answer", {
+    room_id: "room-1", blocker_id: "B1", body: "Yes"
+  }, "req-1", false)).toEqual({
+    request_id: "req-1",
+    args: { room_id: "room-1", blocker_id: "B1", body: "Yes" }
+  });
+  expect(labels.actionRequest("room.message", {
+    room_id: "room-1", body: "Hello"
+  }, "req-2", false)).toEqual({
+    request_id: "req-2",
+    args: { room_id: "room-1", body: "Hello" }
+  });
+  expect(labels.actionRequest("keeper.assign", { room_id: "room-1", alias: null }, "req-3", false)).toEqual({
+    request_id: "req-3",
+    args: { room_id: "room-1", alias: null }
+  });
+  expect(labels.actionRequest("worker.restart", { worker_id: "try-gone" }, "req-4", true)).toEqual({
+    request_id: "req-4",
+    confirmed: true,
+    args: { worker_id: "try-gone" }
+  });
+  expect(labels.actionArgs("blocker.answer", { room_id: "room-1", blocker_id: "B1", body: "" })).toBeNull();
+});
+
+test("lens renders one label per room and keeps actions disabled until the shared client lists them", async () => {
+  function create(tag: string) {
+    const node: Record<string, unknown> = {
+      tag, children: [] as unknown[], className: "", classes: new Set<string>(), attrs: {},
+      hidden: false, disabled: false, title: "", type: "", value: "", id: "", _text: ""
+    };
+    node.classList = { add(name: string) { (node.classes as Set<string>).add(name); } };
+    node.setAttribute = (key: string, value: string) => { (node.attrs as Record<string, string>)[key] = value; };
+    node.getAttribute = (key: string) => (node.attrs as Record<string, string>)[key];
+    node.focus = () => { activeElement = node; };
+    node.selectionStart = 0;
+    node.selectionEnd = 0;
+    node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
+    node.addEventListener = (type: string, fn: () => void) => { (node.listeners as Record<string, () => void>)[type] = fn; };
+    node.listeners = {};
+    Object.defineProperty(node, "textContent", {
+      get() {
+        const children = node.children as Array<{ textContent: string }>;
+        return children.length ? children.map(child => child.textContent).join("") : String(node._text);
+      },
+      set(value: string) {
+        node._text = String(value);
+        node.children = [];
+      }
+    });
+    return node;
+  }
+  let activeElement: Record<string, unknown> | null = null;
+  const ids: Record<string, ReturnType<typeof create>> = {
+    standing: create("p"), status: create("p"), step: create("button"), stand: create("button"), page: create("main")
+  };
+  const mutedLines = () => {
+    const found: string[] = [];
+    const walk = (node: Record<string, unknown>) => {
+      if (node.className === "muted") found.push(String(node.textContent));
+      for (const child of node.children as Array<Record<string, unknown>>) walk(child);
+    };
+    walk(ids.page);
+    return found;
+  };
+  const buttons = () => {
+    const found: Array<Record<string, unknown>> = [];
+    const walk = (node: Record<string, unknown>) => {
+      if (node.tag === "button") found.push(node);
+      for (const child of node.children as Array<Record<string, unknown>>) walk(child);
+    };
+    walk(ids.page);
+    return found;
+  };
+  const snapshot = {
+    api: 1, launch: "launch-1", rev: 3,
+    needs: [
+      { id: "n1", kind: "blocker", room_id: "r1", subject_id: "B1", summary: "unused", actions: ["blocker.answer", "worker.remove"] },
+      {
+        id: "n3", kind: "held_worker", room_id: "r1", subject_id: "try-watch", summary: "try-watch is held",
+        hold: { reason: "auth_required" }, actions: []
+      },
+      { id: "n2", kind: "lost_agent", room_id: "r2", subject_id: "codex:bbbb2222", summary: "unused", actions: [] }
+    ],
+    rooms: [
+      { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null, agents: [
+        { id: "codex:nothexone", harness: "antigravity", state: "idle", worker_id: "try-watch" },
+        { id: "codex:nothextwo", harness: "codex", state: "idle" }
+      ] },
+      { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null, agents: [
+        { id: "codex:bbbb2222", harness: "codex", state: "working" }
+      ] }
+    ],
+    keepers: [{ alias: "keeper-a", harness: "claude", reachable: true, rooms: ["r1"] }]
+  };
+  let painted!: () => void;
+  const paintedP = new Promise<void>(resolve => { painted = resolve; });
+  let historyReady!: () => void;
+  const historyP = new Promise<void>(resolve => { historyReady = resolve; });
+  const historyUrls: string[] = [];
+  let releaseStream!: () => void;
+  const streamP = new Promise<void>(resolve => { releaseStream = resolve; });
+  let updated!: () => void;
+  const updatedP = new Promise<void>(resolve => { updated = resolve; });
+  const context = vm.createContext({
+    URLSearchParams, TextDecoder, console, setTimeout,
+    sessionStorage: { getItem: () => "token" },
+    document: {
+      get activeElement() { return activeElement; },
+      getElementById: (id: string) => ids[id] ?? null,
+      createElement: create
+    },
+    fetch: async (url: string) => {
+      if (url.includes("/snapshot")) {
+        return {
+          ok: true,
+          json: async () => {
+            setTimeout(painted, 0);
+            return snapshot;
+          }
+        };
+      }
+      if (url.includes("/events")) {
+        await streamP;
+        const frame = `data: ${JSON.stringify({ api: 1, kind: "needs", rev: 4, payload: snapshot.needs })}\n\n`;
+        const bytes = new TextEncoder().encode(frame);
+        const queued: Uint8Array[] = [];
+        let wake: (() => void) | null = null;
+        let opened = false;
+        (context as { deliverFrame?: (envelope: unknown) => void }).deliverFrame = (envelope: unknown) => {
+          queued.push(new TextEncoder().encode(`data: ${JSON.stringify(envelope)}\n\n`));
+          if (wake) {
+            const resolve = wake;
+            wake = null;
+            resolve();
+          }
+        };
+        return {
+          ok: true,
+          body: {
+            getReader: () => ({
+              async read() {
+                if (!opened) {
+                  opened = true;
+                  return { done: false, value: bytes };
+                }
+                while (queued.length === 0) {
+                  if (updated) {
+                    const notify = updated;
+                    updated = undefined as unknown as () => void;
+                    queueMicrotask(notify);
+                  }
+                  await new Promise<void>(resolve => { wake = resolve; });
+                }
+                return { done: false, value: queued.shift() };
+              }
+            })
+          }
+        };
+      }
+      if (url.includes("/keepers/") && url.includes("/messages")) {
+        historyUrls.push(url);
+        return {
+          ok: true,
+          json: async () => ({
+            messages: [{
+              seq: 4, direction: "question", from: "human:operator:chat:1234abcd",
+              body: "settled question", delivery: "refused"
+            }]
+          })
+        };
+      }
+      if (url.includes("/messages")) {
+        historyUrls.push(url);
+        const body = url.includes("/rooms/r2/")
+          ? [{ seq: 1, from: "codex:bbbb2222", body: "beta history" }]
+          : [{ seq: 3, from: "codex:nothexone", body: "earlier reply" }];
+        return {
+          ok: true,
+          json: async () => {
+            queueMicrotask(historyReady);
+            return { messages: body };
+          }
+        };
+      }
+      throw new Error(url);
+    }
+  });
+  Object.assign(context, { globalThis: context });
+  vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+  await paintedP;
+  await historyP;
+  expect(historyUrls.some(url => url.includes("/api/v1/rooms/r1/messages"))).toBe(true);
+  const before = String(ids.page.textContent);
+  expect(before).toContain("earlier reply");
+  expect(before).not.toContain("No replies yet");
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const nextRoom = String(ids.page.textContent);
+  expect(nextRoom).toContain("beta history");
+  expect(nextRoom).not.toContain("earlier reply");
+  expect(nextRoom).not.toContain("codex:bbbb2222");
+  expect(historyUrls.some(url => url.includes("/api/v1/rooms/r2/messages"))).toBe(true);
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(String(ids.page.textContent)).toContain("earlier reply");
+  expect(String(ids.page.textContent)).not.toContain("beta history");
+  expect(before).toContain("codex nothexo · idle");
+  expect(before).toContain("codex nothext");
+  expect(before).toContain("codex nothexo · alpha is held: auth_required");
+  expect(before).toContain("codex · beta is lost");
+  expect(before).not.toContain("try-watch");
+  expect(before).not.toContain("antigravity");
+  expect(before).not.toMatch(/codex [0-9a-f]/);
+  const titles: string[] = [];
+  const walkTitles = (node: Record<string, unknown>) => {
+    if (typeof node.title === "string" && node.title) titles.push(node.title);
+    for (const child of node.children as Array<Record<string, unknown>>) walkTitles(child);
+  };
+  walkTitles(ids.page);
+  expect(titles).toContain("codex:nothexone");
+  expect(titles).toContain("codex:nothextwo");
+  expect(before).not.toContain("codex:nothexone");
+  expect(before).not.toContain("codex:bbbb2222");
+  const answer = () => buttons().find(button => button.textContent === "blocker.answer");
+  const remove = () => buttons().find(button => button.textContent === "worker.remove");
+  expect(answer()?.disabled).toBe(true);
+  expect(remove()?.disabled).toBe(true);
+  const controls = (tag: string) => {
+    const found: Array<Record<string, unknown>> = [];
+    const walk = (node: Record<string, unknown>) => {
+      if (node.tag === tag) found.push(node);
+      for (const child of node.children as Array<Record<string, unknown>>) walk(child);
+    };
+    walk(ids.page);
+    return found;
+  };
+  expect(controls("select").length).toBe(1);
+  expect(String(ids.page.textContent)).toContain("Room");
+  expect(String(ids.page.textContent)).toContain("keeper-a");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  const portal = context.RoomsPortal as {
+    actions?: () => Array<{ name: string; confirm: boolean }>;
+    act?: (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => Promise<unknown>;
+  };
+  portal.actions = () => [
+    { name: "blocker.answer", confirm: false },
+    { name: "room.message", confirm: false },
+    { name: "keeper.message", confirm: false }
+  ];
+  portal.act = async () => ({ ok: true });
+  releaseStream();
+  await updatedP;
+  expect(answer()?.disabled).toBe(false);
+  expect(remove()?.disabled).toBe(true);
+  const after = String(ids.page.textContent);
+  expect(after).not.toMatch(/codex [0-9a-f]/);
+  expect(after).toContain("codex · beta is lost");
+  expect(after).not.toContain("try-watch");
+  const calls: Array<{ name: string; args: Record<string, unknown>; options: Record<string, unknown> }> = [];
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "queued" }, request_id: "req-1" };
+  };
+  const draftBox = () => {
+    const box = controls("textarea").find(node => typeof (node.listeners as { input?: unknown }).input === "function");
+    if (!box) throw new Error("compose draft missing");
+    return box;
+  };
+  const choose = (value: string) => {
+    const select = controls("select")[0];
+    select.value = value;
+    (select.listeners as { change: () => void }).change();
+  };
+  const typing = draftBox();
+  typing.value = "hello";
+  (typing.listeners as { input: () => void }).input();
+  typing.selectionStart = 2;
+  typing.selectionEnd = 2;
+  (typing.focus as () => void)();
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "needs", rev: 5, payload: snapshot.needs
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const focused = (context.document as { activeElement: Record<string, unknown> }).activeElement;
+  expect((focused.getAttribute as (name: string) => string)("aria-label")).toBe("Message");
+  expect(focused.value).toBe("hello");
+  expect(focused.selectionStart).toBe(2);
+  focused.value = "heXllo";
+  (focused.listeners as { input: () => void }).input();
+  expect(draftBox().value).toBe("heXllo");
+  const typeAndSend = async (body: string) => {
+    const draft = draftBox();
+    draft.value = body;
+    (draft.listeners as { input: () => void }).input();
+    const send = buttons().find(button => button.textContent === "Send");
+    expect(send?.disabled).toBe(false);
+    (send?.listeners as { click: () => void }).click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  await typeAndSend("note for the room");
+  expect(calls).toEqual([{
+    name: "room.message",
+    args: { room_id: "r1", body: "note for the room" },
+    options: {}
+  }]);
+  expect(String(ids.page.textContent)).not.toContain("note for the room");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
+  expect(draftBox().value).toBe("note for the room");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(false);
+  choose("keeper:keeper-a");
+  expect(draftBox().value).toBe("");
+  choose("room");
+  expect(draftBox().value).toBe("note for the room");
+  choose("member:codex:nothexone");
+  await typeAndSend("note for one member");
+  expect(calls[1]).toEqual({
+    name: "room.message",
+    args: { room_id: "r1", body: "note for one member", to_agent_id: "codex:nothexone" },
+    options: {}
+  });
+  choose("keeper:keeper-a");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(mutedLines()).toContain("#4 question · operator · refused");
+  expect(String(ids.page.textContent)).toContain("settled question");
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  expect(buttons().find(button => button.textContent === "Send")?.title).toBe("This keeper has no inbox.");
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls).toHaveLength(2);
+  const gated = (context.lensConnection as { state: { keepers: Map<string, { inbox?: string }> } }).state.keepers.get("keeper-a");
+  if (!gated) throw new Error("keeper missing");
+  gated.inbox = "inbox-a";
+  choose("keeper:keeper-a");
+  await typeAndSend("note for the keeper");
+  expect(calls[2]).toEqual({
+    name: "keeper.message",
+    args: { alias: "keeper-a", body: "note for the keeper" },
+    options: {}
+  });
+  expect(String(ids.page.textContent)).not.toContain("note for the keeper");
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+  expect(draftBox().value).toBe("");
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "keeper_message", rev: 6,
+    payload: {
+      alias: "keeper-a",
+      message: {
+        seq: 7, direction: "question", from: "human:operator:chat:1234abcd",
+        body: "streamed question", delivery: null, inbox: "inbox-a"
+      }
+    }
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const streamed = mutedLines().find(line => line.includes("streamed question") || line.includes("#7"));
+  expect(streamed).toBe("#7 question · operator");
+  expect(String(ids.page.textContent)).toContain("streamed question");
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls).toHaveLength(3);
+  const keeperDraft = draftBox();
+  keeperDraft.value = "inbox words";
+  (keeperDraft.listeners as { input: () => void }).input();
+  (keeperDraft.focus as () => void)();
+  const inboxId = (keeperDraft.getAttribute as (name: string) => string)("data-focus-id");
+  gated.inbox = "inbox-next";
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "needs", rev: 7, payload: snapshot.needs
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const replaced = draftBox();
+  expect((replaced.getAttribute as (name: string) => string)("data-focus-id")).not.toBe(inboxId);
+  expect((context.document as { activeElement: unknown }).activeElement).not.toBe(replaced);
+  gated.inbox = "inbox-a";
+  const lensState = (context.lensConnection as {
+    state: { keepers: Map<string, { alias: string; inbox?: string }>; drafts: Record<string, string> };
+  }).state;
+  lensState.keepers.set("keeper-b", { alias: "keeper-b", inbox: "inbox-b" });
+  choose("keeper:keeper-b");
+  const privateDraft = draftBox();
+  privateDraft.value = "private words";
+  (privateDraft.listeners as { input: () => void }).input();
+  (privateDraft.focus as () => void)();
+  const privateId = (privateDraft.getAttribute as (name: string) => string)("data-focus-id");
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "removed", rev: 8, payload: { kind: "keeper", id: "keeper-b" }
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const roomDraft = draftBox();
+  expect((roomDraft.getAttribute as (name: string) => string)("data-focus-id")).not.toBe(privateId);
+  expect((context.document as { activeElement: unknown }).activeElement).not.toBe(roomDraft);
+  expect(roomDraft.value).not.toBe("private words");
+  expect(lensState.drafts[privateId]).toBe("private words");
+  choose("room");
+  const again = draftBox();
+  again.value = "second room note";
+  (again.listeners as { input: () => void }).input();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(false);
+  let finishFlight: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishFlight = resolve; });
+  };
+  const sent = calls.length;
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  expect(calls.length).toBe(sent + 1);
+  const edited = draftBox();
+  edited.value = "edited while sending";
+  (edited.listeners as { input: () => void }).input();
+  finishFlight({ ok: true, result: { delivery_status: "delivered" }, request_id: "req-2" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("edited while sending");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
+  const link = context.lensConnection as {
+    state: {
+      composeTarget: string;
+      drafts: Record<string, string>;
+      rooms: Map<string, { agents: Array<{ id: string }> }>;
+      keepers: Map<string, { alias?: string; inbox?: string }>;
+    };
+    messages: (roomId: string) => unknown[];
+    keeperMessages?: (alias: string) => unknown[];
+    closeKeeperMessages?: (alias: string) => void;
+    stop: () => void;
+  };
+  link.messages = () => [{ seq: 8, from: "human:operator:chat:1234abcd", body: "room reply" }];
+  link.keeperMessages = () => [
+    { seq: 5, direction: "question", from: "human:operator:chat:1234abcd", body: "open question", delivery: null },
+    { seq: 4, direction: "question", from: "human:operator:chat:1234abcd", body: "settled question", delivery: "refused" },
+    { seq: 2, alias: "keeper-a", direction: "reply", from: "human:operator:chat:1234abcd", body: "keeper reply", delivery: "delivered" }
+  ];
+  choose("room");
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  const roomView = String(ids.page.textContent);
+  expect(roomView).toContain("#8 operator");
+  expect(roomView).toContain("room reply");
+  expect(roomView).not.toContain("human:operator:chat:1234abcd");
+  const closed: string[] = [];
+  link.closeKeeperMessages = (alias: string) => { closed.push(alias); };
+  choose("keeper:keeper-a");
+  expect(closed).toEqual([]);
+  link.state.keepers.set("keeper-b", { alias: "keeper-b", inbox: "inbox-b" });
+  choose("keeper:keeper-b");
+  expect(closed).toEqual(["keeper-a"]);
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(closed).toEqual(["keeper-a", "keeper-b"]);
+  (ids.stand.listeners as { click: () => void }).click();
+  const keeperView = String(ids.page.textContent);
+  expect(keeperView).toContain("#2 reply · operator");
+  expect(mutedLines()).toContain("#5 question · operator");
+  expect(mutedLines()).toContain("#4 question · operator · refused");
+  expect(mutedLines()).not.toContain("#2 reply · operator · delivered");
+  expect(keeperView).toContain("keeper reply");
+  expect(keeperView).not.toContain("human:operator:chat:1234abcd");
+
+  choose("room");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "refused" }, request_id: "req-refused" });
+  await typeAndSend("only draft");
+  expect(draftBox().value).toBe("only draft");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
+  portal.act = async () => ({ ok: true, result: { delivery_status: "held" }, request_id: "req-held" });
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("only draft");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the room before sending again");
+
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "held", event_seq: 40 }, request_id: "req-posted-held" };
+  };
+  await typeAndSend("posted held");
+  expect(draftBox().value).toBe("");
+  expect(String(ids.page.textContent)).toContain("Posted · delivery held");
+  expect(String(ids.page.textContent)).not.toContain("not sent");
+  const postedHeld = calls.length;
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.length).toBe(postedHeld);
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "refused", event_seq: 41 }, request_id: "req-posted-room" };
+  };
+  await typeAndSend("posted to the room");
+  expect(draftBox().value).toBe("");
+  expect(String(ids.page.textContent)).toContain("Posted · no recipient was woken");
+  choose("member:codex:nothexone");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "refused", event_seq: 42 }, request_id: "req-posted-member" };
+  };
+  await typeAndSend("posted to one member");
+  expect(draftBox().value).toBe("");
+  expect(String(ids.page.textContent)).toContain("Posted · recipient not woken");
+  choose("keeper:keeper-a");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "refused" }, request_id: "req-keeper-refused" };
+  };
+  await typeAndSend("keeper stayed");
+  expect(draftBox().value).toBe("keeper stayed");
+  expect(String(ids.page.textContent)).toContain("Not sent: the keeper could not be reached");
+  expect(String(ids.page.textContent)).not.toContain("Posted");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "held" }, request_id: "req-keeper-held" };
+  };
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("keeper stayed");
+  expect(String(ids.page.textContent)).toContain("Not confirmed: check the conversation before sending again");
+  choose("room");
+
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, retry: true, request_id: "req-retry", code: "unreachable", message: "unreachable" };
+  };
+  await typeAndSend("retry me");
+  expect(calls.at(-1)?.options).toEqual({});
+  const retried = draftBox();
+  retried.value = "retry me edited";
+  (retried.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.at(-1)?.args).toEqual({ room_id: "r1", body: "retry me edited" });
+  expect(calls.at(-1)?.options).toEqual({});
+  choose("member:codex:nothextwo");
+  await typeAndSend("retry me edited");
+  expect(calls.at(-1)?.args).toEqual({ room_id: "r1", body: "retry me edited", to_agent_id: "codex:nothextwo" });
+  expect(calls.at(-1)?.options).toEqual({});
+
+  choose("room");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, code: "uncertain", retry: true, request_id: "req-uncertain", message: "uncertain" };
+  };
+  await typeAndSend("uncertain draft");
+  expect(draftBox().value).toBe("uncertain draft");
+  await typeAndSend("uncertain draft");
+  expect(calls.at(-1)?.options).toEqual({ requestId: "req-uncertain" });
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, code: "retry_expired" };
+  };
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.at(-1)?.options).toEqual({ requestId: "req-uncertain" });
+  expect(draftBox().value).toBe("uncertain draft");
+  expect(String(ids.page.textContent)).toContain("Check the conversation before sending again.");
+  await typeAndSend("uncertain draft");
+  expect(calls.at(-1)?.options).toEqual({});
+
+  choose("room");
+  let finishLate: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishLate = resolve; });
+  };
+  const lateDraft = draftBox();
+  lateDraft.value = "room one pending";
+  (lateDraft.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  const during = draftBox();
+  during.value = "typed during send";
+  (during.listeners as { input: () => void }).input();
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(String(ids.page.textContent)).not.toContain("typed during send");
+  const betaDraft = draftBox();
+  betaDraft.value = "beta pending";
+  (betaDraft.listeners as { input: () => void }).input();
+  finishLate({ ok: true, result: { delivery_status: "delivered" }, request_id: "req-late" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("beta pending");
+  (ids.step.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("typed during send");
+  expect(String(ids.page.textContent)).not.toContain("beta pending");
+
+  const view = link.state;
+  view.composeTarget = "member:codex:nothexone";
+  const alpha = view.rooms.get("r1");
+  if (!alpha) throw new Error("room r1 missing");
+  alpha.agents = alpha.agents.filter(agent => agent.id !== "codex:nothexone");
+  view.drafts["r1:room"] = "still for the room";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(view.composeTarget).toBe("room");
+  expect(controls("select")[0]?.value).toBe("room");
+  expect(String(controls("select")[0]?.textContent)).not.toContain("codex:nothexone");
+  expect(draftBox().value).toBe("still for the room");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "queued" }, request_id: "req-visible" };
+  };
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.at(-1)).toEqual({
+    name: "room.message",
+    args: { room_id: "r1", body: "still for the room" },
+    options: {}
+  });
+
+  const keeper = view.keepers.get("keeper-a");
+  if (!keeper) throw new Error("keeper missing");
+  keeper.inbox = "inbox-a";
+  view.composeTarget = "keeper:keeper-a";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: false, retry: true, request_id: "req-inbox", code: "unreachable", message: "unreachable" };
+  };
+  await typeAndSend("alias draft");
+  expect(calls.at(-1)?.options).toEqual({});
+  keeper.inbox = "inbox-b";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(view.composeTarget).toBe("keeper:keeper-a");
+  expect(draftBox().value).toBe("");
+  await typeAndSend("alias draft");
+  expect(calls.at(-1)?.args).toEqual({ alias: "keeper-a", body: "alias draft" });
+  expect(calls.at(-1)?.options).toEqual({});
+  let finishKeeper: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishKeeper = resolve; });
+  };
+  const pendingKeeper = draftBox();
+  pendingKeeper.value = "keeper pending";
+  (pendingKeeper.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  const editedKeeper = draftBox();
+  editedKeeper.value = "keeper pending edited";
+  (editedKeeper.listeners as { input: () => void }).input();
+  finishKeeper({ ok: true, result: { delivery_status: "queued" }, request_id: "req-keeper-queued" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("keeper pending edited");
+  expect(String(ids.page.textContent)).toContain("Sent · waiting for delivery");
+
+  view.composeTarget = "keeper:gone";
+  view.keepers.delete("keeper-a");
+  view.drafts["r1:room"] = "after the keeper left";
+  (ids.stand.listeners as { click: () => void }).click();
+  (ids.stand.listeners as { click: () => void }).click();
+  expect(view.composeTarget).toBe("room");
+  expect(controls("select")[0]?.value).toBe("room");
+  expect(String(controls("select")[0]?.textContent)).not.toContain("keeper-a");
+  expect(draftBox().value).toBe("after the keeper left");
+
+  choose("room");
+  let finishQueued: (value: unknown) => void = () => {};
+  portal.act = (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return new Promise(resolve => { finishQueued = resolve; });
+  };
+  const queuedDraft = draftBox();
+  queuedDraft.value = "queued once";
+  (queuedDraft.listeners as { input: () => void }).input();
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  const duringQueue = draftBox();
+  duringQueue.value = "queued once more";
+  (duringQueue.listeners as { input: () => void }).input();
+  finishQueued({ ok: true, result: { delivery_status: "queued", event_seq: 9 }, request_id: "req-queued-edit" });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(draftBox().value).toBe("queued once more");
+  const restored = draftBox();
+  restored.value = "queued once";
+  (restored.listeners as { input: () => void }).input();
+  expect(buttons().find(button => button.textContent === "Send")?.disabled).toBe(true);
+  const beforeRestore = calls.length;
+  (buttons().find(button => button.textContent === "Send")?.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.length).toBe(beforeRestore);
+  link.stop();
+});
