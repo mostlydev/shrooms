@@ -184,6 +184,9 @@ export async function openKeeper(
   for (const flag of ["in", "set", "agent"]) {
     if (hasOption(parsed, flag)) throw new Error(`keeper open takes no --${flag}. Designate the keeper with keeper set once it has registered.`);
   }
+  for (const flag of parsed.options.keys()) {
+    if (!["harness", "print", "json", "text"].includes(flag)) throw new Error(`Unknown option --${flag}.\n${KEEPER_USAGE}`);
+  }
   if (parsed.options.get("harness") === true) throw new Error("--harness needs claude or codex.");
   const plan = planKeeperOpen({
     alias, harness: getStringOption(parsed, "harness"), dataDir: resolveDataDir(),

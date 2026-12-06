@@ -110,6 +110,18 @@ describe("opening the keeper session", () => {
     expect(open).not.toHaveBeenCalled();
     expect(fs.existsSync(f.folder)).toBe(false);
 
+    // A link under the folder's name could lead into a room; a file there is no folder at all.
+    const elsewhere = path.join(f.root, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    fs.mkdirSync(path.dirname(f.folder), { recursive: true });
+    fs.symlinkSync(elsewhere, f.folder);
+    expect(await openKeeperSession(planned, { ...desktop, open })).toEqual({ opened: false, reason: `${f.folder} is not a plain folder` });
+    fs.unlinkSync(f.folder);
+    fs.writeFileSync(f.folder, "");
+    expect(await openKeeperSession(planned, { ...desktop, open })).toEqual({ opened: false, reason: `${f.folder} is not a plain folder` });
+    fs.unlinkSync(f.folder);
+    expect(open).not.toHaveBeenCalled();
+
     const refused = await openKeeperSession(planned, { ...desktop, open: async () => { throw new Error("LSOpenURLsWithRole() failed"); } });
     expect(refused).toEqual({ opened: false, reason: "the Claude desktop app did not accept the link" });
     expect(keeperOpenLines(planned, refused)).toEqual([
@@ -159,6 +171,12 @@ describe("rooms keeper open", () => {
     await expect(openKeeper(f.runtime, parseCommand(["keeper", "open", "lead", "--in", "x"]), "lead", [], { ...shell, open }))
       .rejects.toThrow(/takes no --in/);
     await expect(handleKeeperCommand(f.runtime, parseCommand(["keeper", "open"]))).rejects.toThrow(/tt keeper open <alias>/);
+    for (const extra of [["--model", "opus"], ["--folder", "/tmp/x"], ["--no-open"]]) {
+      await expect(openKeeper(f.runtime, parseCommand(["keeper", "open", "lead", ...extra]), "lead", [], { ...shell, open }))
+        .rejects.toThrow(`Unknown option ${extra[0]}.`);
+    }
+    await expect(openKeeper(f.runtime, parseCommand(["keeper", "open", "lead", "--harness"]), "lead", [], { ...shell, open }))
+      .rejects.toThrow(/--harness needs claude or codex/);
 
     const printed = JSON.parse(await capture(() => openKeeper(f.runtime, parseCommand(["keeper", "open", "lead", "--print", "--json"]), "lead", [],
       { insideHarness: () => true, open })));

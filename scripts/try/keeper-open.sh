@@ -46,6 +46,7 @@ refused "keeper alias of up to 48" 'a&q=x' --print
 refused "no keeper inbox yet" probe-keeper --harness agy --print
 refused "Choose one of claude, codex" probe-keeper --harness grok --print
 refused "takes no --in" probe-keeper --in "$TRY_ROOM" --print
+refused "Unknown option --folder" probe-keeper --folder /tmp/elsewhere --print
 
 node --input-type=module - <<'JS'
 import path from "node:path";

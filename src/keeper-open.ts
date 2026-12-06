@@ -103,7 +103,11 @@ export function planKeeperOpen(input: {
 export type KeeperOpenOutcome = { opened: true } | { opened: false; reason: string };
 export type KeeperLinkOpener = (url: string) => Promise<void>;
 
-const systemOpener: KeeperLinkOpener = async url => { await execFileAsync("/usr/bin/open", [url]); };
+/** A launcher that does not answer is given up on, and the caller shows the line to paste. */
+const OPEN_TIMEOUT_MS = 10_000;
+const systemOpener: KeeperLinkOpener = async url => {
+  await execFileAsync("/usr/bin/open", [url], { timeout: OPEN_TIMEOUT_MS });
+};
 
 /**
  * Opens the planned link in the desktop app. Desktop links are a macOS
@@ -131,7 +135,12 @@ export async function openKeeperSession(plan: KeeperOpenPlan, options: {
     return { opened: false, reason: "no local macOS desktop session for this user" };
   }
   try {
-    fs.mkdirSync(plan.folder, { recursive: true, mode: 0o700 });
+    // A link or a file under the folder's name could put the session somewhere else, such as inside a room.
+    const existing = fs.lstatSync(plan.folder, { throwIfNoEntry: false });
+    if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+      return { opened: false, reason: `${plan.folder} is not a plain folder` };
+    }
+    if (!existing) fs.mkdirSync(plan.folder, { recursive: true, mode: 0o700 });
   } catch (error) {
     return { opened: false, reason: `could not create ${plan.folder}: ${error instanceof Error ? error.message : String(error)}` };
   }
