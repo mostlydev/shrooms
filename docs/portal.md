@@ -31,19 +31,23 @@ It does not start the server or install anything.
 
 ### Orrery (default)
 
-![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member, and the side sheet with the room's blocker, held worker, keeper and members](images/portal-orrery-room.png)
+![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member, and the side sheet with room needs, the latest messages and the composer](images/portal-orrery-room.png)
 
 - **Rings are keepers.** Each room sits on the ring of the keeper that tends it. Rooms without one share the **No keeper** ring.
 - **Circles are rooms.** The number is the member count. A red badge counts open blockers; an amber badge counts held workers.
 - **Click a room** to see its members. A line joins the room to the member holding the talking stick.
-  A side sheet shows the room's keeper, blockers, goals, recent messages, and a message box.
+  Click a member circle to address it. The side sheet shows the room's keeper, any needs, and
+  the conversation with the composer below. Open the goals count to see only open goals.
+- **The conversation opens at the newest message.** Scroll up to read without losing your place.
+  **New messages ↓** jumps to the latest, as does sending a message.
 - **Click a keeper's name** to see its rooms and your private conversation with it.
 - **Escape** or **All rooms** goes back.
 - **Right-click** a room, member, or keeper for its actions. On touch, press and hold.
   On a keyboard, use the Menu key or Shift+F10. The **⋯** button in the sheet opens the same menu.
 - **Drag a room** onto another keeper's ring to hand it to that keeper.
 
-Below 900 pixels wide, Orrery becomes a plain list.
+Below 900 pixels wide, Orrery becomes a plain list. The room sheet includes a Members list
+and **+ Add member** because the member orbit is hidden.
 
 ### Lens
 
@@ -86,7 +90,7 @@ A short line beside Send says whether the recipient was woken.
 ## Add a member
 
 1. Open the room.
-2. In Orrery, click the dashed **+** beside the members, or **+ Add member** in the sheet. In Lens, use the **Add:** line.
+2. In Orrery, click the dashed **+** beside the members. On a narrow screen, use **+ Add member** in the sheet instead. In Lens, use the **Add:** line.
 3. Tick **Restricted** if the agent should refuse tool requests that need approval. Otherwise it gets full access.
 4. Choose the agent.
 
@@ -110,7 +114,7 @@ If the app cannot be opened, the panel shows the line to paste into a session yo
 **Start over** stops waiting for a keeper; it does not close a session that already opened.
 The same thing from a terminal: `rooms keeper open <name>`.
 
-To change a room's keeper later, open the room. In Orrery, use **Change keeper** or drag the room onto another ring.
+To change a room's keeper later, open the room. In Orrery, choose **Change keeper** in the room's **⋯** menu or drag the room onto another ring.
 In Lens, click a keeper's name under **Keeper**.
 **Unassign** in a keeper's menu takes a room away from it and leaves the keeper registered.
 
@@ -136,6 +140,7 @@ Archived rooms are listed under **Archived (n)**. Joining or starting an archive
 | **Remove from room** | The menu of an agent you started in your own terminal | Takes it out of the room. Its terminal stays open. Click twice to confirm. |
 
 A worker's menu shows **Stop** while it runs and **Remove** once it has stopped.
+In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 
 To empty a room before archiving or deleting it: stop each worker, then remove it.
 

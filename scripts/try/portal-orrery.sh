@@ -122,6 +122,16 @@ try {
   service.joinPath({ context_path: gamma, agent_id: "claude:7c7c7c7c", process_metadata: member("claude", "orrery-lost", procs.lost) });
 
   if (process.env.PORTAL_ORRERY_DENSE === "1") {
+    // A busy history exercises the chat sheet without a real harness.
+    for (let i = 1; i <= 24; i++) {
+      service.sendMessage({ room_id: alphaRoom, agent_id: i % 2 ? "claude:1a2b3c4d" : "claude:1a2b9f00",
+        body: i === 24 ? "Latest update: the sample passed and is ready to review." :
+          `Sample update ${i}: reviewed the output and noted the next check.` });
+    }
+    const complete = service.addGoal({ room_id: alphaRoom, agent_id: "claude:1a2b3c4d",
+      brief: "Prepare the sample", completion_criterion: "The inputs are ready" });
+    service.closeGoal({ room_id: alphaRoom, agent_id: "claude:1a2b3c4d", goal_id: complete.goal_id,
+      status: "done", evidence: "Fixture inputs are ready." });
     // Fill the orbit below the top-left controls, with 15 active rooms in all.
     for (let i = 1; i <= 12; i++) {
       const folder = path.join(process.env.TRY_WORK, `fixture-room-${String(i).padStart(2, "0")}`);
@@ -170,6 +180,12 @@ open behind it. The + has no tooltip while the panel is open.
 Open Archived instead, then right-click a room. The drawer and context menu
 must receive clicks above any room caps, orbit labels or rings behind them.
 Below 900px, check the two controls stay in the list and can still be used.
+At 1280px, open "room": the latest sample update is visible at the bottom
+without scrolling. Only the orbit has Add member. Scroll up and send a test
+message, then check that the sheet returns to the bottom. Open "1 open goal":
+"Prepare the sample" is not listed. Below 900px the Members list and Add
+member button remain. Tab to the orbit + or a member circle and press Enter
+in the wide layout to open the picker or select that member as recipient.
 TEXT
 else
 cat <<'TEXT'
@@ -192,16 +208,17 @@ What to look for:
     does not offer stays disabled. Restart, pause, stop and remove ask before they run.
   - Click "room" (or Tab to it and press Enter): members around a core, a spoke from the core to "claude 1a2b3"
     (the stick holder), "claude 1a2b9", and "codex" with an amber ring, a dotted outer ring and
-    "stale: held across 2 restarts". The sheet shows the keeper "desk", an enabled "Change keeper" list
-    (desk, spare, none) with Assign, the blocker raised by "codex" with Answer, the members, the goal and two
-    messages labelled "claude 1a2b3" and "claude 1a2b9". The compose "To" list holds the room, each member and
+    "stale: held across 2 restarts". The sheet shows the keeper link "desk", the blocker raised by "codex"
+    with Answer, the "1 open goal" toggle and two messages labelled "claude 1a2b3" and "claude 1a2b9".
+    Change keeper is in the room menu. The compose "To" list holds the room, each member and
     "Keeper · desk"; Send is enabled.
   - Escape, "All rooms" or a click on the dimmed backdrop returns to the fleet with focus back on the room.
   - beta: "grok" has a broken red ring and "folder missing"; its detail says the folder is gone.
   - Click "desk" or "spare" on its ring (or the keeper name in the sheet): the keeper view lists its rooms,
     its reachability and a "Conversation" section ("No messages with this keeper yet." at first), and compose
     targets only that keeper.
-  - Below 900px wide: a plain list of keepers and rooms; opening a room shows the sheet full width.
+  - Below 900px wide: a plain list of keepers and rooms; opening a room shows the sheet full width with
+    the Members list and Add member button.
 
 Steps to try by hand:
   1. Open "room", keep "To" on "Room · room", type a short message and press Send. Send reads "Sending…" and
