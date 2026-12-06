@@ -18,10 +18,11 @@ From the portal, in both themes: add a member to a room from a plus, archive and
 
 | | |
 |---|---|
-| Action | `room.invite {room_id, harness}`, level confirm. Same planner and checks as `rooms invite <harness> --in <room> --headless --restricted`. |
+| Action | `room.invite {room_id, harness}`, level confirm. Same planner and checks as `rooms invite <harness> --in <room> --headless`. |
 | Refusals | Those of `rooms invite`: the room is closing, down or closed, or that harness is already in the room. Seat and room state are checked again when the action commits. |
-| Scope | Headless, **restricted** permissions, default model. The CLI's headless default is unrestricted; the portal does not inherit that unless the operator decides otherwise. Choosing a model belongs to G14. |
-| Confirm | Picking a harness and then pressing a named Start button is the confirmation; there is no second dialog. The list says whether Start creates a new worker or resumes a stopped one for that seat. |
+| Scope | Headless, default model. Choosing a model belongs to G14. |
+| Permissions | An operator decision (4 below). `rooms invite --headless` starts workers unrestricted: they approve their own tool use with the operator's access. A restricted headless worker refuses anything its harness would ask about, so it can only do what its settings already allow. The mockups show restricted; either way the Start step states the mode. |
+| Confirm | Picking a harness and then pressing a named Start button is the confirmation; there is no second dialog. That step shows the room, the harness, the permission mode, and whether Start creates a new worker or resumes a stopped one for that seat. |
 | Not from the portal | Installing or setting up the server service. `rooms invite --headless` can set the service up, which on macOS runs `launchctl`; the portal action skips that step and, when the server is not running, gives the terminal command. |
 | Picker data | The snapshot says, per room and harness, whether it can be added and if not why (already here, seat taken, harness not installed), so the list disables a choice with its reason before any request is sent. |
 
@@ -52,7 +53,7 @@ Archiving does not exist today, so this adds one room flag.
 
 - **Action.** `room.delete {room_id, name}`, level confirm. The server compares `name` with the room's current name, so a stale page cannot delete a different room.
 - **When allowed.** The same refusals as today's `retireUnoccupiedRoom`, which `tt room remove` already uses: no members, no open blockers, no open goals, no shutdown or move in progress. In addition, no server worker record routes to the room, stopped ones included.
-- **Stopped workers.** A room that was headless keeps its stopped workers after `rooms down`, so this case is common. Deleting a room is a room-database operation; it does not remove a worker's saved session or journal, and the confirm's promise covers room history only. So delete never removes workers on its own. The Room section lists each stopped worker with its own confirmed "Remove worker" (a new `worker.remove {worker_id}` action, same as `rooms server remove`); Delete becomes available when none is left. Running, paused or held workers must be stopped first.
+- **Stopped workers.** A room that was headless keeps its stopped workers after `rooms down`, so this case is common. Deleting a room is a room-database operation; it does not remove a worker's saved session or journal, and the confirm's promise covers room history only. So delete never removes workers on its own. The Room section lists each stopped worker with its own confirmed "Remove worker" (a `worker.remove {worker_id}` action, same as `rooms server remove`; the Orrery manifest already names it, the catalogue does not offer it yet); Delete becomes available when none is left. Running, paused or held workers must be stopped first.
 - **Not the same as `tt room remove`.** That command also deletes the room's declaration file. `rooms delete` and `room.delete` leave it.
 - **At commit.** The delete takes the room's lifecycle lock and checks the name and that the room is still empty before removing anything.
 - **Confirm.** Title and button name the room. Body: "Its messages, notes, goals and blockers are removed from this machine. This cannot be undone. Files and branches in <folder> are not touched." It offers "Archive instead". Focus starts on Cancel.
@@ -77,8 +78,8 @@ Today a `bootstrap_failed` hold always reads "Next: `tt server restart <id> --fr
 - **Why it is wrong today.** Three places treat a down room as open: the presence read checks only that the room is not closed, worker routing treats any room id as an open room, and the needs builder emits held-worker needs without looking at the room's state.
 - **When offered.** `room.up` is offered only for a room that is down. A room that is closing, stopping or moving refuses it.
 - **Action.** `room.up {room_id}`, level normal. It uses the existing headless planner and launch interlock with their folder, seat, daemon, harness and login checks. It never runs a shell and never installs or sets up a service; when a shared safe start is not available, the control shows the terminal command instead.
-- **What it restarts.** Bringing a room up is not "restart fresh". It reopens the room and reuses saved sessions where that is safe. It retries only `bootstrap_failed` holds that began while the room was down. A worker held for its own reason, such as a login or folder-trust hold, keeps that hold and its remedy once the room is open.
-- **Fresh sessions stay explicit.** A `bootstrap_failed` hold that cannot be tied to the room being down, or any case that needs a new conversation, keeps a separate confirmed action. Bringing a room up never discards a session or replays uncertain input.
+- **What it restarts.** Bringing a room up is not "restart fresh". It reopens the room and resumes, in the same session, a worker held with `bootstrap_failed` whose bootstrap turn finished but could not enrol because the room was down. Resuming lets it enrol without losing its conversation. A worker held for its own reason, such as a login, a failed resume or a missing folder, keeps that hold and its remedy once the room is open.
+- **Fresh sessions stay explicit.** A bootstrap that was rejected or whose outcome is uncertain, or any case that needs a new conversation, keeps a separate confirmed action. Bringing a room up never discards a session or replays uncertain input.
 - **New behaviour.** Today `rooms up` only prints the remedy for a worker that is already held, so recording why a hold happened and retrying room-caused holds is new for the CLI too.
 
 ## Chat parity
@@ -91,4 +92,4 @@ Today a `bootstrap_failed` hold always reads "Next: `tt server restart <id> --fr
 1. Plus placement: 1a on the orbit with a sheet fallback, or 1b a bar at the bottom.
 2. Archive rule: only agent-free rooms without open blockers.
 3. Keeper start: guided paste in G17, pane spawn with G14.
-4. Members added from the portal start restricted. Say so if the portal should match the CLI's unrestricted default.
+4. Permissions for members added from the portal: unrestricted, matching `rooms invite --headless` and stated in the Start step; or restricted, where the member refuses anything its harness would ask about.
