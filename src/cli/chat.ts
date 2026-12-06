@@ -211,6 +211,8 @@ export interface ChatSessionOptions {
   profile_notices?: boolean;
   /** Apply profile cleanup only in a console launched by the operator. */
   profile_gc_apply?: boolean;
+  /** Manage rooms only in a console launched by the operator. */
+  room_management?: boolean;
   input: Readable;
   output: Writable;
   terminal: boolean;
@@ -304,6 +306,7 @@ export async function handleChatCommand(
     color: terminal && !process.env.NO_COLOR,
     profile_notices: terminal && !shouldUseJson(parsed) && operator,
     profile_gc_apply: operator,
+    room_management: operator,
     theme_source: themeSource,
     history: parseOptionalInteger(parsed, "history") ?? DEFAULT_HISTORY,
     show_turn_events: hasOption(parsed, "events"),
@@ -664,7 +667,7 @@ export async function runChatSession(
   const chatActions: { current?: PortalActions } = {};
   let managementBusy = false;
   const managementAllowed = new Set(["room.archive", "room.restore", "room.delete", "worker.stop", "worker.remove", "member.remove", "keeper.unassign"]);
-  const isManagementOperator = () => selfId.startsWith("human:") && runningInsideHarness() === null;
+  const isManagementOperator = () => selfId.startsWith("human:") && (options.room_management ?? (runningInsideHarness() === null));
   const closeChatManagement = () => { chatManagement = null; editor?.setModal(null); redraw(); };
   const runChatManagement = async (item: ChatManagementItem, confirmed: boolean) => {
     if (managementBusy) return;

@@ -4251,7 +4251,7 @@ test("chat shows the reconfirm count and c confirms the selected blocker without
   }
 });
 
-test("chat archives and restores without reopening on list, then confirms deletion in place", async () => {
+test.each([true, false])("chat room management (operator: %s) gates archive, restore and delete", async (operator) => {
   const { root, service } = setupService({ observerLiveness: "alive" });
   vi.stubEnv("TALKING_STICK_DATA_DIR", path.join(root, ".state"));
   vi.stubEnv("TT_SERVER_STATE_DIR", path.join(root, "server"));
@@ -4266,10 +4266,15 @@ test("chat archives and restores without reopening on list, then confirms deleti
   output.on("data", chunk => { out += chunk.toString(); });
   const session = runChatConsole({
     runtime: { commands: new TalkingStickCommands(service), close() {} }, identity: observerIdentity(), room_id: beta.room_id,
-    context_path: betaPath, input, output, terminal: true, inline: true, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    context_path: betaPath, input, output, room_management: operator, terminal: true, inline: true, color: false, history: 0, show_turn_events: false, poll_ms: 5
   });
   try {
     input.write(`/archive ${alpha.room_id}\r`);
+    if (!operator) {
+      await until(() => out.includes("Open chat from the operator's shell to manage rooms."));
+      expect(state(alpha.room_id)?.archived_at).toBeNull();
+      return;
+    }
     await until(() => Boolean(state(alpha.room_id)?.archived_at));
     input.write("/rooms\r");
     await until(() => out.includes("Archived (1)"));

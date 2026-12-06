@@ -1293,6 +1293,7 @@
     toggle.setAttribute("aria-expanded", ui.archiveOpen ? "true" : "false");
     toggle.addEventListener("click", function () {
       ui.archiveOpen = !ui.archiveOpen;
+      if (ui.archiveOpen) ui.keeperOpen = false;
       render();
       focusKey("archive:toggle");
     });
@@ -1326,6 +1327,7 @@
     place(plus, area.x + 18, area.y + 18);
     plus.addEventListener("click", function () {
       ui.keeperOpen = !ui.keeperOpen;
+      if (ui.keeperOpen) ui.archiveOpen = false;
       render();
       focusKey(ui.keeperOpen ? "keeper-open:name" : "keeper-plus");
     });
@@ -2250,11 +2252,13 @@
       if (typeof event.preventDefault === "function") event.preventDefault();
       return;
     }
-    if (ui.keeperOpen && !ui.roomId && !ui.keeperAlias) {
+    if ((ui.archiveOpen || ui.keeperOpen) && !ui.roomId && !ui.keeperAlias) {
       if (typeof event.preventDefault === "function") event.preventDefault();
+      var panelToggle = ui.archiveOpen ? "archive:toggle" : "keeper-plus";
+      ui.archiveOpen = false;
       ui.keeperOpen = false;
       render();
-      focusKey("keeper-plus");
+      focusKey(panelToggle);
       return;
     }
     if (ui.roomId || ui.keeperAlias) {

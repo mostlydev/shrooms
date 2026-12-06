@@ -1621,6 +1621,37 @@ test("the keeper plus starts a keeper by name, waits for it to register and then
   expect(findAll(view.roots(), hasClass("keeper-open-rooms"))).toHaveLength(0);
 });
 
+test("the archive drawer and keeper panel are mutually exclusive and Escape returns focus", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), {
+    keeper_menu: KEEPER_MENU,
+    archived_rooms: [{ id: "room-archived", name: "gamma", management_menu: [] }]
+  });
+  const view = await loadTheme({ snapshot });
+  const archive = () => view.byKey("archive:toggle")!;
+  const keeper = () => view.byKey("keeper-plus")!;
+  const panels = (name: string) => findAll(view.roots(), hasClass(name));
+
+  await view.click(keeper());
+  expect(panels("keeper-open-panel")).toHaveLength(1);
+  await view.click(archive());
+  expect(panels("keeper-open-panel")).toHaveLength(0);
+  expect(panels("archive-panel")).toHaveLength(1);
+
+  await view.click(keeper());
+  expect(panels("archive-panel")).toHaveLength(0);
+  expect(panels("keeper-open-panel")).toHaveLength(1);
+  await view.click(archive());
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  expect(panels("archive-panel")).toHaveLength(0);
+  expect(archive().attributes.get("aria-expanded")).toBe("false");
+  expect(view.dom.document.activeElement).toBe(archive());
+});
+
+test("the archive drawer enters the room list flow at the same breakpoint as the keeper panel", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/@media \(max-width: 899px\) \{[\s\S]*?\.keeper-plus, \.keeper-open-panel, \.archive-box \{ position: static !important; \}/);
+});
+
 test("an uncertain keeper.open repeats only the same request, and start over releases the name", async () => {
   const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: KEEPER_MENU });
   const requests: unknown[][] = [];
