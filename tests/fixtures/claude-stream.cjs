@@ -46,6 +46,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     }
     if (message.request.subtype === "remote_control") {
       if (mode === "remote-silent") return;
+      // An answer that names the request but not what became of it.
+      if (mode === "remote-unknown") return out({ type: "control_response", response: { request_id: message.request_id } });
+      // A turn the server never sent, seen only as its init and a permission prompt so far.
+      if (mode === "remote-init-only" || mode === "remote-prompt-only") {
+        out({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
+          response: { session_url: "https://remote.example/code/remote_fixture_1", bridge_session_id: "remote_fixture_1" } } });
+        if (mode === "remote-init-only") out({ type: "system", subtype: "init", session_id: session, apiKeySource: "none" });
+        else out({ type: "control_request", request_id: "remote-perm", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "touch y" } } });
+        return;
+      }
       if (mode === "remote-refused") return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "not available" } });
       const id = mode === "remote-garbled" ? "not an id" : message.request.reattach_session_id ?? "remote_fixture_1";
       out({ type: "control_response", response: { subtype: "success", request_id: message.request_id,

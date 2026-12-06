@@ -378,6 +378,8 @@ describe("a keeper session", () => {
     const unreadable = await garbled.remoteControl!({ enabled: true }).catch((error: unknown) => error);
     expect(unreadable).not.toBeInstanceOf(RemoteControlRefused);
     expect((unreadable as Error).message).toBe("Claude did not name a Remote Control session.");
+    const unknown = await fixture("remote-unknown", keeper).start();
+    expect(await unknown.remoteControl!({ enabled: true }).catch((error: unknown) => error)).not.toBeInstanceOf(RemoteControlRefused);
     const silent = await fixture("remote-silent", keeper).start();
     const lost = await silent.remoteControl!({ enabled: true }).catch((error: unknown) => error);
     expect(lost).toBeInstanceOf(Error);
@@ -400,6 +402,15 @@ describe("a keeper session", () => {
     expect(f.events.filter((event) => event.type === "approval_requested").map((event) => event.native_request_id)).toEqual(["remote-perm"]);
     expect(f.events).toContainEqual({ type: "approval_resolved", native_request_id: "remote-perm" });
     await expect(handle.submit({ input_id: "i2", text: "notice", mode: "start_turn" })).resolves.not.toBe("rejected");
+  });
+
+  test.each(["remote-init-only", "remote-prompt-only"])("refuses server input once a turn it did not send has begun (%s)", async (mode) => {
+    const f = fixture(mode, keeper);
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(handle.submit({ input_id: "i1", text: "notice", mode: "start_turn" })).resolves.toBe("rejected");
+    expect(f.lines().filter((line) => line.type === "user")).toEqual([]);
   });
 
   test("settles approvals and reports a sign-in failure from a result with no turn output before it", async () => {

@@ -35,6 +35,8 @@ const GENERATION_LABELS: Record<GenerationState, string> = {
 export interface HeadlessWorker {
   worker_id: string;
   harness: string;
+  /** The alias of a keeper the server runs. It belongs to no room: /keeper list shows it, not a room's workers. */
+  keeper?: string;
   /** The room it joined, else the room a join from its exact cwd would use: the room's keyed identity. */
   room_path: string;
   /**
@@ -121,7 +123,7 @@ export function createHeadlessLookups(commands: TalkingStickCommands, routeTtlMs
 export function unopenedHeadlessRooms(openPaths: ReadonlySet<string>, view: HeadlessView): NavigatorRoom[] {
   const waiting = new Map<string, HeadlessWorker[]>();
   for (const worker of view.workers) {
-    if (worker.room_id || openPaths.has(worker.room_path)) continue;
+    if (worker.keeper || worker.room_id || openPaths.has(worker.room_path)) continue;
     waiting.set(worker.room_path, [...(waiting.get(worker.room_path) ?? []), worker]);
   }
   return [...waiting].map(([roomPath, workers]) => ({
@@ -183,8 +185,7 @@ function joinedMember(worker: ServerWorkerStatus, lookups: HeadlessLookups) {
 export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: HeadlessLookups): HeadlessView {
   if (snapshot.kind === "none") return EMPTY_HEADLESS_VIEW;
   if (snapshot.kind !== "ready") return { workers: [], notice: snapshotProblem(snapshot) };
-  // A keeper the server runs belongs to no room: /keeper list shows it, not a room's worker list.
-  const workers = snapshot.workers.filter(read => !read.keeper).map((read): HeadlessWorker => {
+  const workers = snapshot.workers.map((read): HeadlessWorker => {
     let member: ReturnType<typeof joinedMember> = null;
     try { member = joinedMember(read, lookups); } catch { /* treated as not joined */ }
     let room: { room_path: string; room_id: string | null };
@@ -206,6 +207,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
     return {
       worker_id: worker.worker_id,
       harness: worker.harness,
+      ...(worker.keeper ? { keeper: worker.keeper } : {}),
       ...room,
       open_path: worker.cwd,
       agent_id: member?.agent_id ?? null,
@@ -238,9 +240,9 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
 
 /** Workers in a room: by its id when the room is open, else by its path. */
 export function workersInRoom(view: HeadlessView, room: { room_id: string | null; room_path: string }): HeadlessWorker[] {
-  return view.workers.filter((worker) => room.room_id && worker.room_id
+  return view.workers.filter((worker) => !worker.keeper && (room.room_id && worker.room_id
     ? worker.room_id === room.room_id
-    : worker.room_path === room.room_path);
+    : worker.room_path === room.room_path));
 }
 
 export interface HeadlessCounts {

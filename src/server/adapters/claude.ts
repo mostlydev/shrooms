@@ -275,10 +275,14 @@ class ClaudeHandle implements WorkerHandle {
       this.controls.delete(id);
       // A raw error can carry user or auth data; keep only its kind.
       if (response.subtype === "success") waiter.resolve({ subtype: "success", ...object(response.response) });
-      else waiter.reject(new ControlError("Claude rejected the control request.", "rejected", waiter.method));
+      else if (response.subtype === "error") waiter.reject(new ControlError("Claude rejected the control request.", "rejected", waiter.method));
+      // An answer of no known kind proves neither outcome.
+      else waiter.reject(new ControlError("Claude's answer to the control request is unreadable.", "uncertain", waiter.method));
       return;
     }
     if (type === "control_request") {
+      // A permission prompt with no server input open belongs to a turn Claude started itself.
+      if (object(message.request).subtype === "can_use_tool" && !this.turn) this.foreignTurn = true;
       if (object(message.request).subtype === "can_use_tool") this.observeStart();
       this.request(message);
       return;
@@ -304,8 +308,9 @@ class ClaudeHandle implements WorkerHandle {
       this.finish(message);
       return;
     }
-    // Model output with no server input open is a turn Claude started itself.
-    if (!this.turn && (type === "assistant" || type === "stream_event") &&
+    // A turn that starts or produces output with no server input open is one Claude started itself:
+    // its init comes before any model output, so it already counts.
+    if (!this.turn && (init || type === "assistant" || type === "stream_event") &&
         (message.session_id === undefined || message.session_id === this.session)) this.foreignTurn = true;
     if (message.session_id !== undefined && message.session_id !== this.session) return;
     if (type === "system" || type === "assistant" || type === "user" || type === "stream_event" || type === "tool_progress") {

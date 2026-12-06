@@ -51,9 +51,9 @@ export interface RoomBridge {
   isEnrolled(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }): boolean;
   /** Whether a keeper the server runs has registered its inbox from this native session. */
-  keeperRegistered?(input: { alias: string; session_id: string; pid: number }): boolean;
+  keeperRegistered?(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean;
   /** Removes the inbox a stopped server-run keeper registered, unless the alias has moved to another session. */
-  unregisterKeeper?(input: { alias: string; session_id: string; pids: readonly number[] }): boolean;
+  unregisterKeeper?(input: { alias: string; processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }> }): boolean;
   /**
    * Holds the room write lock from the enrollment read through `stop`.
    * A join commits before that read, or after the timeout, never between them.

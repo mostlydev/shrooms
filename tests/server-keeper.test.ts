@@ -12,7 +12,8 @@ import type { RoomBridge } from "../src/server/room-bridge.js";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
-const REGISTER_LINE = "Use the rooms-keeper skill. Run: rooms keeper register night-desk";
+const REGISTER_LINE = "Use the rooms-keeper skill. Run this one command exactly as written, on its own, with nothing added before or after it: " +
+  "rooms keeper register night-desk";
 
 function setup(options: { remote_control?: boolean } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-server-keeper-"));
@@ -21,13 +22,14 @@ function setup(options: { remote_control?: boolean } = {}) {
   cleanup.push(() => store.close());
   const adapter = new FakeAdapter("claude");
   const registered = new Set<string>();
-  const unregistered: Array<{ alias: string; session_id: string; pids: readonly number[] }> = [];
+  const unregistered: Array<Parameters<NonNullable<RoomBridge["unregisterKeeper"]>>[0]> = [];
   const bridge: RoomBridge = { fence() {}, recover: () => ({ recovered: [], refused: [] }),
     sessionStarted() {}, lostSessions: () => [], isEnrolled: () => false,
-    keeperRegistered: ({ alias, session_id, pid }) => registered.has(`${alias}:${session_id}:${pid}`),
+    keeperRegistered: ({ alias, session_id, pid, process_started_at }) => registered.has(`${alias}:${session_id}:${pid}:${process_started_at}`),
     unregisterKeeper: (input) => {
       unregistered.push(input);
-      const mine = [...registered].filter((entry) => input.pids.some((pid) => entry === `${input.alias}:${input.session_id}:${pid}`));
+      const mine = [...registered].filter((entry) => input.processes.some((process) =>
+        entry === `${input.alias}:${process.session_id}:${process.pid}:${process.process_started_at}`));
       for (const entry of mine) registered.delete(entry);
       return mine.length > 0;
     } };
@@ -42,7 +44,7 @@ function setup(options: { remote_control?: boolean } = {}) {
   /** Ends the registration turn the way the real session does once the command has run. */
   const finishRegistration = (ok = true) => {
     const input = adapter.last.submitted[adapter.last.submitted.length - 1];
-    if (ok) registered.add(`night-desk:${adapter.last.sessionId()}:${adapter.last.pid}`);
+    if (ok) registered.add(`night-desk:${adapter.last.sessionId()}:${adapter.last.pid}:${adapter.last.processStartedAt}`);
     adapter.last.emit({ type: "turn_started", native_turn_id: `turn-${input.input_id}`, input_id: input.input_id });
     adapter.last.emit({ type: "turn_completed", native_turn_id: `turn-${input.input_id}`, outcome: "success" });
   };
@@ -150,7 +152,8 @@ describe("a keeper the server runs", () => {
     await server.tick();
     await server.tick();
     expect(adapter.last.stopped).toBe(true);
-    expect(unregistered).toEqual([{ alias: "night-desk", session_id: "native-keeper", pids: [adapter.handles[0].pid] }]);
+    expect(unregistered).toEqual([{ alias: "night-desk", processes: [
+      { session_id: "native-keeper", pid: adapter.handles[0].pid, process_started_at: adapter.handles[0].processStartedAt }] }]);
     expect(registered.size).toBe(0);
     expect(store.worker("keeper-night-desk")).toBeNull();
     expect(store.keeperSession("keeper-night-desk")).toBeNull();

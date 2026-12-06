@@ -2,10 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { ProtocolError } from "./errors.js";
 import { keeperOpenAlias, planKeeperOpen } from "./keeper-open.js";
-import type { WorkerSpec } from "./server/adapter.js";
+import type { Harness, WorkerSpec } from "./server/adapter.js";
 import { preflightWorkerExecutable } from "./server/executable.js";
 import { prepareServerRoot } from "./server/root.js";
-import { readServerSnapshot } from "./server/snapshot.js";
+import { hasUnrestrictedPermissions, readServerSnapshot } from "./server/snapshot.js";
 import { ServerStore, serverDatabasePath, type HoldReason } from "./server/state.js";
 import { requestWorkerControl } from "./server/worker-control.js";
 import { openSqlite } from "./sqlite.js";
@@ -24,6 +24,7 @@ export function serverKeeperWorkerId(alias: string): string {
 
 export interface ServerKeeper {
   alias: string;
+  harness: Harness;
   worker_id: string;
   desired: "running" | "paused" | "stopped";
   hold_reason: HoldReason | null;
@@ -49,8 +50,8 @@ function view(row: KeeperRow): ServerKeeper | null {
   const remote = !spec.keeper.remote_control ? "off"
     : !answered ? "pending" : row.remote_error ? "unavailable" : row.remote_url ? "on" : "pending";
   return {
-    alias: spec.keeper.alias, worker_id: row.worker_id, desired: row.desired, hold_reason: row.hold_reason, state: row.state,
-    restricted: !(spec.permissions.harness === "claude" && spec.permissions.mode === "bypassPermissions"),
+    alias: spec.keeper.alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, hold_reason: row.hold_reason, state: row.state,
+    restricted: !hasUnrestrictedPermissions(spec.permissions),
     remote, remote_url: remote === "on" ? row.remote_url : null
   };
 }
@@ -112,6 +113,8 @@ function ensureFolder(folder: string): void {
 export interface StartServerKeeperInput {
   alias: string;
   actor: string;
+  /** Which harness runs it. Only Claude Code can be started this way for now. */
+  harness?: Harness;
   /** Lets the keeper use tools without asking. The default declines anything but room commands and reads. */
   full?: boolean;
   /** False starts it without the harness's remote access. */
@@ -132,6 +135,10 @@ export interface StartServerKeeperInput {
 export function startServerKeeper(dataDir: string, input: StartServerKeeperInput): { status: "started" | "resumed" | "running"; keeper: ServerKeeper } {
   const env = input.env ?? process.env;
   const alias = keeperOpenAlias(input.alias);
+  if ((input.harness ?? "claude") !== "claude") {
+    throw new ProtocolError("invalid_input",
+      `The server can start a Claude keeper only. For ${input.harness}, open a session yourself: rooms keeper open ${alias} --harness ${input.harness}.`);
+  }
   if (alias.length > MAX_ALIAS) {
     throw new ProtocolError("invalid_input", `A server-run keeper's name holds up to ${MAX_ALIAS} characters.`);
   }

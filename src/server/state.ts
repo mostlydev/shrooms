@@ -422,10 +422,11 @@ export class ServerStore {
     });
   }
 
-  /** Every process the server has started for this worker. */
-  generationPids(workerId: string): number[] {
-    return this.db.prepare<[string], { pid: number }>("SELECT pid FROM generations WHERE worker_id = ? AND pid IS NOT NULL")
-      .all(workerId).map(row => row.pid);
+  /** Every process the server has started for this worker, each with the session it ran. */
+  generationProcesses(workerId: string): Array<{ session_id: string; pid: number; process_started_at: string }> {
+    return this.db.prepare<[string], { session_id: string; pid: number; process_started_at: string }>(
+      `SELECT session_id, pid, process_started_at FROM generations
+       WHERE worker_id = ? AND pid IS NOT NULL AND session_id IS NOT NULL AND process_started_at IS NOT NULL`).all(workerId);
   }
 
   keeperSession(workerId: string): KeeperSessionRow | null {

@@ -67,7 +67,7 @@ describe("starting a keeper on the server", () => {
     const f = setup();
     const result = f.start("Night-Desk");
     expect(result.status).toBe("started");
-    expect(result.keeper).toEqual({ alias: "night-desk", worker_id: "keeper-night-desk", desired: "running", hold_reason: null,
+    expect(result.keeper).toEqual({ alias: "night-desk", harness: "claude", worker_id: "keeper-night-desk", desired: "running", hold_reason: null,
       state: null, restricted: true, remote: "pending", remote_url: null });
     const folder = path.join(f.home, ".local", "share", "rooms-keepers");
     expect(f.spec("night-desk")).toEqual({ worker_id: "keeper-night-desk", harness: "claude", cwd: folder,
@@ -97,6 +97,9 @@ describe("starting a keeper on the server", () => {
     expect(() => f.start("lead", { registration: { reachable: true } })).toThrow("already registered and reachable");
     expect(() => f.start("lead", { registration: { reachable: false } })).toThrow("rooms keeper unregister lead");
     expect(() => f.start("no spaces")).toThrow();
+    expect(() => f.start("lead", { harness: "codex" })).toThrow("rooms keeper open lead --harness codex");
+    expect(f.start("claude-named", { harness: "claude" }).keeper.harness).toBe("claude");
+    f.store.removeWorker("keeper-claude-named");
     expect(() => f.start("k".repeat(42))).toThrow("holds up to 41 characters");
     expect(() => f.start("lead", { roomCovers: () => true })).toThrow();
     expect(() => f.start("lead", { env: { ...f.env, PATH: path.join(f.root, "empty") } })).toThrow();

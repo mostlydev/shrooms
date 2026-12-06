@@ -12,7 +12,7 @@ import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } fr
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
-import { keeperOpenLine } from "../keeper-open.js";
+import { keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
@@ -1186,9 +1186,8 @@ export class Server {
         const current = this.store.worker(workerId);
         if (!current || current.desired !== "stopped" || current.desired_version !== worker.desired_version ||
             this.store.liveGenerations().some(row => row.worker_id === workerId)) return false;
-        const session = this.store.latestGeneration(workerId)?.session_id ?? null;
-        const pids = this.store.generationPids(workerId);
-        if (session && pids.length) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, session_id: session, pids });
+        const processes = this.store.generationProcesses(workerId);
+        if (processes.length) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, processes });
         this.store.removeWorker(workerId);
         this.store.audit(this.at(), "server", "keeper_retired", null, { worker_id: workerId, alias: keeper.alias });
         return true;
@@ -1635,12 +1634,13 @@ export class Server {
       if (!this.bootstrap || !this.bridge?.keeperRegistered || !session || !worker || this.shuttingDown ||
           this.stopping.has(workerId) || this.probeUnknown.has(workerId) || worker.desired !== "running" ||
           worker.hold_reason || this.reportedState.get(workerId) !== "idle" ||
-          this.bridge.keeperRegistered({ alias: keeper.alias, session_id: session, pid: handle.pid })) return;
+          this.bridge.keeperRegistered({ alias: keeper.alias, session_id: session, pid: handle.pid,
+            process_started_at: handle.processStartedAt })) return;
       const inputId = this.newId();
       // Each new process has a new inbox, so every generation registers again.
       // Registering twice from one session is harmless, so a failed attempt may be repeated by the next generation.
       if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceAny: true })) return;
-      void this.dispatchInput(handle, workerId, inputId, keeperOpenLine(keeper.alias), "start_turn").then((result) => {
+      void this.dispatchInput(handle, workerId, inputId, keeperServerLine(keeper.alias), "start_turn").then((result) => {
         if (result.outcome === "uncertain" || result.outcome === "rejected") this.store.hold(workerId, "bootstrap_failed", this.at());
       }).catch(() => {
         if (this.store.db.open) this.store.hold(workerId, "bootstrap_failed", this.at());
@@ -1674,7 +1674,8 @@ export class Server {
     const keeper = (JSON.parse(worker.spec_json) as WorkerSpec).keeper;
     if (keeper) {
       const session = handle.sessionId();
-      return Boolean(session && this.bridge?.keeperRegistered?.({ alias: keeper.alias, session_id: session, pid: handle.pid }));
+      return Boolean(session && this.bridge?.keeperRegistered?.({ alias: keeper.alias, session_id: session, pid: handle.pid,
+        process_started_at: handle.processStartedAt }));
     }
     // A native tool can join before its endpoint is available. Try the same
     // authenticated rebind used for restarts before deciding it has no room.
