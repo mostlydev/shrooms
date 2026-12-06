@@ -237,7 +237,8 @@ export async function serverKeeper(
   }
   const keeper = action === "stop" ? stopServerKeeper(dataDir, { alias, actor }) : restartServerKeeper(dataDir, { alias, actor });
   printResult(parsed, { status: action === "stop" ? "stopping" : "restarting", keeper }, () => action === "stop"
-    ? `Keeper ${keeper.alias} is stopping. The server unregisters its inbox once its session has ended.`
+    ? `Keeper ${keeper.alias} is stopping. The server unregisters its inbox once its session has ended.` +
+      (keeper.remote === "off" ? "" : `\nIts "keeper ${keeper.alias}" entry stays in Claude's session list until you archive it there.`)
     : `Keeper ${keeper.alias} restarts in the same session; rooms keeper list shows it when it is back.`);
 }
 

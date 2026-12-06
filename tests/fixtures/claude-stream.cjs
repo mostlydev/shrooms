@@ -52,9 +52,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       // Someone typing into the remote entry starts a turn the server never sent.
       if (mode === "remote-turn") {
         out({ type: "assistant", session_id: session, message: { content: [{ type: "text", text: "typed remotely" }] } });
+        out({ type: "control_request", request_id: "remote-perm", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "touch y" } } });
         const gate = setInterval(() => {
           if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;
           clearInterval(gate);
+          if (process.env.FIXTURE_REMOTE_TURN_END === "signed-out") {
+            return out({ type: "result", subtype: "error_during_execution", is_error: true, session_id: session, result: "Invalid API key · Please run /login" });
+          }
           out({ type: "result", subtype: "success", is_error: false, session_id: session });
         }, 10);
         gate.unref();

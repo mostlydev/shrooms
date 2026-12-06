@@ -218,7 +218,8 @@ export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & 
 
 export function withDownRoomRecovery(workers: readonly ServerWorkerStatus[], downRoom: (cwd: string) => { id: string; at: string | null } | null): ServerWorkerStatus[] {
   return workers.map(worker => {
-    if (worker.desired !== "running" || !worker.hold_reason || worker.folder_missing) return worker;
+    // A keeper belongs to no room, so no room going down explains its hold.
+    if (worker.keeper || worker.desired !== "running" || !worker.hold_reason || worker.folder_missing) return worker;
     let room: ReturnType<typeof downRoom> = null;
     try { room = downRoom(worker.cwd); } catch { /* no room data available */ }
     return room ? { ...worker, down_room_id: room.id,

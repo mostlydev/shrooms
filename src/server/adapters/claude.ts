@@ -290,7 +290,16 @@ class ClaudeHandle implements WorkerHandle {
     }
     if (type === "result") {
       // The end of a turn the server did not send belongs to no server input.
-      if (this.foreignTurn) { this.foreignTurn = false; return; }
+      if (this.foreignTurn) {
+        this.foreignTurn = false;
+        // Approvals it ended with were settled by the harness, and a sign-in failure still holds the worker.
+        for (const id of this.pendingApprovals.keys()) this.emit({ type: "approval_resolved", native_request_id: id });
+        this.pendingApprovals.clear();
+        if ((message.subtype !== "success" || message.is_error === true) && authenticationError(message.result ?? message.errors)) {
+          this.emit({ type: "state", state: "auth_required" });
+        }
+        return;
+      }
       this.finish(message);
       return;
     }

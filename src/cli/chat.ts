@@ -2374,7 +2374,8 @@ export async function runChatSession(
                 `Then /keeper set ${sanitizeChatText(result.keeper.alias)} gives it this room.`].join("\n"));
             } else if (verb === "stop") {
               const keeper = stopServerKeeper(resolveDataDir(), { alias, actor: selfId });
-              print(`Keeper ${sanitizeChatText(keeper.alias)} is stopping. The server unregisters its inbox once its session has ended.`);
+              print(`Keeper ${sanitizeChatText(keeper.alias)} is stopping. The server unregisters its inbox once its session has ended.` +
+                (keeper.remote === "off" ? "" : `\nIts "keeper ${sanitizeChatText(keeper.alias)}" entry stays in Claude's session list until you archive it there.`));
             } else {
               const keeper = restartServerKeeper(resolveDataDir(), { alias, actor: selfId });
               print(`Keeper ${sanitizeChatText(keeper.alias)} restarts in the same session; /keeper list shows it when it is back.`);

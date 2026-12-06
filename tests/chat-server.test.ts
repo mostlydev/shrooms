@@ -111,6 +111,12 @@ describe("routing headless workers to rooms", () => {
     expect(notJoined.workers[0]).toMatchObject({ room_path: "/repo", room_id: "root", agent_id: null });
   });
 
+  test("a keeper the server runs is no room's worker", () => {
+    const view = routeHeadlessWorkers({ kind: "ready", daemon: "running",
+      workers: [worker(), { ...worker(), worker_id: "keeper-lead", keeper: "lead" }] }, lookups());
+    expect(view.workers.map((entry) => entry.worker_id)).toEqual([worker().worker_id]);
+  });
+
   test("a reused session id, an ended generation or a departed member never claims a peer", () => {
     const snapshot = (overrides: Partial<ServerWorkerStatus>) =>
       ({ kind: "ready" as const, daemon: "running" as const, workers: [worker(overrides)] });

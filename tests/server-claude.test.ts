@@ -389,6 +389,21 @@ describe("a keeper session", () => {
     fs.writeFileSync(gate, "");
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(f.events.filter((event) => event.type === "turn_completed")).toEqual([]);
+    // The approval that turn asked for is reported, and settled when the turn ends.
+    expect(f.events.filter((event) => event.type === "approval_requested").map((event) => event.native_request_id)).toEqual(["remote-perm"]);
+    expect(f.events).toContainEqual({ type: "approval_resolved", native_request_id: "remote-perm" });
     await expect(handle.submit({ input_id: "i2", text: "notice", mode: "start_turn" })).resolves.not.toBe("rejected");
+  });
+
+  test("reports a sign-in failure that ends a turn the server did not send", async () => {
+    const gate = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tt-claude-gate-")), "go");
+    cleanup.push(() => fs.rmSync(path.dirname(gate), { recursive: true, force: true }));
+    fs.writeFileSync(gate, "");
+    const f = fixture("remote-turn", { ...keeper, env: [{ name: "FIXTURE_MODE", from: "literal", value: "remote-turn" },
+      { name: "FIXTURE_STEER_GATE", from: "literal", value: gate }, { name: "FIXTURE_REMOTE_TURN_END", from: "literal", value: "signed-out" }] });
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await until(() => f.events.some((event) => event.type === "state" && event.state === "auth_required"));
+    expect(f.events.filter((event) => event.type === "turn_completed")).toEqual([]);
   });
 });

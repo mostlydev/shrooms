@@ -160,6 +160,7 @@ describe("rooms keeper start, stop and list", () => {
     expect(listed).toMatchObject({ keepers: [], starting: [{ alias: "lead", worker_id: "keeper-lead" }] });
     const stopped = await cli(f, () => serverKeeper(f.runtime, parseCommand(["keeper", "stop", "lead", "--text"]), "stop", "lead", [], shell));
     expect(stopped).toContain("Keeper lead is stopping.");
+    expect(stopped).toContain('Its "keeper lead" entry stays in Claude\'s session list until you archive it there.');
   });
 
   test("marks a registered keeper the server runs", async () => {

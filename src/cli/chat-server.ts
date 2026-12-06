@@ -183,7 +183,8 @@ function joinedMember(worker: ServerWorkerStatus, lookups: HeadlessLookups) {
 export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: HeadlessLookups): HeadlessView {
   if (snapshot.kind === "none") return EMPTY_HEADLESS_VIEW;
   if (snapshot.kind !== "ready") return { workers: [], notice: snapshotProblem(snapshot) };
-  const workers = snapshot.workers.map((read): HeadlessWorker => {
+  // A keeper the server runs belongs to no room: /keeper list shows it, not a room's worker list.
+  const workers = snapshot.workers.filter(read => !read.keeper).map((read): HeadlessWorker => {
     let member: ReturnType<typeof joinedMember> = null;
     try { member = joinedMember(read, lookups); } catch { /* treated as not joined */ }
     let room: { room_path: string; room_id: string | null };
