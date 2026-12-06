@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- `tt keeper start <alias>` starts a keeper on the rooms server: a headless Claude Code session that registers itself, with nothing to type. The server restarts it in the same session, and `tt keeper restart <alias>` and `tt keeper stop <alias>` restart it or end it and remove its inbox. It is restricted by default (it runs `rooms` commands and reads files; other tool requests are declined and listed by `tt server approvals`); `--full` lets it use tools without asking. The session appears in Claude's session list on your other devices as `keeper <alias>` through Remote Control, and `tt keeper list` shows `server-run` with the link; `--no-remote` leaves that off. In chat, use `/keeper start <alias>`, `/keeper stop <alias>` and `/keeper restart <alias>`. `tt keeper open` and the portal's desktop route are unchanged.
+
 ## [0.50.0] — 2026-12-06
 
 Full notes: [`docs/releases/0.50.0.md`](docs/releases/0.50.0.md).
