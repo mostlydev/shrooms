@@ -23,15 +23,15 @@ Bring a down room back up from the portal without discarding a worker’s saved 
 
 ### Fixed
 
-- A worker held after completing its startup prompt in a down room now offers **Bring room up** in the portal. The action reopens the room and retries the same session instead of starting fresh. The terminal equivalents are `tt room up <worker>` and chat `/up <worker>`; unrelated holds keep their own remedy and uncertain startup prompts are not replayed.
+- A worker held after completing its startup prompt in a down room now offers **Bring room up** in the portal. The action reopens the room and retries the same session instead of starting fresh. The terminal equivalents are `tt room up <worker>` and `/up <worker>` in that room’s chat; unrelated holds keep their own remedy and uncertain startup prompts are not replayed.
 - A keeper registered from the Claude desktop app with 0.47.0 or earlier keeps its keeper rights after updating. In 0.48.0 such a keeper could still receive room notices but could not resolve blockers, close goals or register again, because its inbox was tied to the desktop app's process and not the session's. The inbox now moves to the session's process on the session's next keeper call or `rooms keeper register <alias>`, once the service confirms the session record and process ancestry. Keepers registered from Claude Code in a terminal are unaffected. ([#428](https://github.com/mostlydev/shrooms/issues/428))
 
 ### Upgrading
 
 - Run `rooms update` for an installed copy. For a source build, check out the release tag, install dependencies, and run `npm run build`. The updated commands and server apply schema updates automatically when they open their databases.
-- If you run headless workers, restart the rooms server once on the updated build. Use `rooms server install` for the macOS launchd service, or stop and relaunch a manually started `rooms server run`. Workers set to run resume their saved sessions where possible. The update itself does not bring down rooms up.
-- Reopen any existing `rooms chat` and `rooms portal` processes to load the new controls. The portal offers **Bring room up** for eligible holds. This release does not add portal steering or the planned room-management menus.
-- An affected Claude Desktop keeper can make a keeper call or run `rooms keeper register <alias>` again from the original session. The inbox is preserved when the proof checks match. See [keeper reattachment](docs/reference.md#observing-rooms-from-outside).
+- If you run headless workers, restart the rooms server once on the updated build. Use `rooms server install` for the macOS launchd service, or stop and relaunch a manually started `rooms server run`. Workers set to run resume their saved sessions where possible, and held workers stay held. The update itself does not bring down rooms up.
+- Reopen any existing `rooms chat` and `rooms portal` processes to load the new controls. The portal offers **Bring room up** for eligible holds. Custom themes can opt in to the confirmed `room.up` action. This release does not add portal steering or the planned room-management menus.
+- An affected Claude Desktop keeper can make a keeper call or run `rooms keeper register <alias>` again from the original session. The inbox is preserved when the proof checks match. See [keeper reattachment](docs/reference.md#designated-keepers).
 
 ## [0.48.0] — 2026-12-05
 
