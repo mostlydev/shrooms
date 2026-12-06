@@ -12,6 +12,7 @@ export interface NavigatorRoom extends TreeRoom {
   id: string;
   name: string;
   consoles: number;
+  recovery_workers?: string[];
   active: boolean;
   last_activity_at: string;
   /** Server workers in this room that should run and can, and how many are blocked. */
@@ -362,7 +363,8 @@ export class RoomNavigator {
       const counts = room.open === false
         ? ` · not open${headless}${fs.existsSync(room.open_path ?? room.path) ? "" : " (unavailable)"}`
         : `${roomPath === this.current ? " *" : ""} · ${countLabel(room.agents, "agent", "agents")} · ${countLabel(room.consoles, "console", "consoles")}${headless}${room.unread ? ` · ${room.unread} for you` : ""}${fs.existsSync(room.path) ? "" : " (unavailable)"}${room.last_activity_at ? ` · ${formatRelativeTime(room.last_activity_at)}` : " · no events"}`;
-      return `${lifecycle}${blockers}${counts}`;
+      const recovery = room.recovery_workers?.map(worker => ` · Bring room up: /up ${safe(worker)}`).join("") ?? "";
+      return `${lifecycle}${blockers}${counts}${recovery}`;
     };
 
     const lines = rows.slice(start, start + capacity).map(entry => {

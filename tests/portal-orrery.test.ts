@@ -53,7 +53,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "worker.pause", "worker.stop", "worker.remove"
+    "worker.resume", "worker.restart", "room.up", "worker.pause", "worker.stop", "worker.remove"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
 });

@@ -62,6 +62,8 @@
       case "goal.close":
         if (!["done", "failed", "withdrawn"].includes(source.status) || !source.evidence) return null;
         return { room_id, goal_id: source.goal_id, status: source.status, evidence: source.evidence };
+      case "room.up":
+        return room_id && source.worker_id ? { room_id, worker_id: source.worker_id } : null;
       case "worker.resume":
       case "worker.restart":
       case "worker.pause":

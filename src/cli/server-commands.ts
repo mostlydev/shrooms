@@ -1,3 +1,5 @@
+import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
+import { withDownRoomRecovery } from "../server/snapshot.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -505,8 +507,8 @@ function describeStatus(store: ServerStore, dataDir: string) {
   const rooms = readRoomPresence(dataDir);
   let workers: Array<Omit<ServerWorkerStatus, "generation_process_started_at">>;
   try {
-    workers = withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen)
-      .map(({ generation_process_started_at: _startedAt, ...worker }) => worker);
+    workers = withDownRoomRecovery(withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen), rooms.downRoom)
+      .map(({ generation_process_started_at: _startedAt, bootstrap_hold_at: _heldAt, ...worker }) => worker);
   } finally {
     rooms.close();
   }
@@ -1134,7 +1136,8 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
-          ...(w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired)}`] : [])]);
+          ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :
+            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired)}`] : [])]);
         const lines = [
           ...(socketPath ? [`Socket: ${socketPath}`] : []),
           ...(status.workers.length ? [workerTotalsLine(status.summary)] : []),

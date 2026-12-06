@@ -1,3 +1,4 @@
+import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
 import { resolveDatabasePath } from "./db.js";
@@ -45,6 +46,7 @@ interface PortalNeed {
   informational: boolean;
   /** Held-worker entries only. */
   hold?: PortalHold;
+  room_down?: true;
 }
 
 /** Explicitly read-only: no schema migration, profile setup, presence or wake dispatch. */
@@ -234,13 +236,17 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): Po
     }
     const hold = holdView(worker);
     if (!hold || !cannotRun(worker)) continue;
-    const action = worker.held ? holdAction(worker.held) : null;
+    const room = rooms.find(entry => entry.id === worker.room_id);
+    const down = room?.state === "down" && !worker.folder_missing;
+    const recoverable = down && worker.down_room_id === room.id && worker.can_bring_room_up;
+    const action = down ? (recoverable ? "room.up" : null) : worker.held ? holdAction(worker.held) : null;
     holds.push({
       id: `held_worker:${worker.worker_id}`, kind: "held_worker", room_id: worker.room_id, subject_id: worker.worker_id,
-      summary: `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
+      ...(down ? { room_down: true as const } : {}),
+      summary: down ? `${room.name} is down, so ${worker.worker_id} cannot start.` : `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
         ...(hold.folder_missing ? ["missing its folder"] : [])].join(" and ")}`,
       // The ordinary remedy first; removal is offered only for a stale worker.
-      actions: [...(action ? [action] : []), ...(hold.stale ? ["worker.remove"] : [])], informational: false, hold
+      actions: [...(action ? [action] : []), ...(hold.stale && !down ? ["worker.remove"] : [])], informational: false, hold
     });
   }
   // Most pressing first: folder missing, other stale, plain holds. The sort is stable within each.
@@ -290,7 +296,11 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         id: worker.worker_id, harness: worker.harness, room_id: routedWorker?.room_id ?? null,
         agent_id: routedWorker?.agent_id ?? null, desired: worker.desired, hold_reason: worker.hold_reason,
         hold: holdView(routedWorker),
-        remedy: routedWorker?.remedy ?? worker.start_remedy ?? null,
+        remedy: !worker.folder_missing && worker.hold_reason && rooms.some(room => room.id === routedWorker?.room_id && room.state === "down")
+          ? routedWorker?.can_bring_room_up
+            ? `${DOWN_ROOM_WORKER_REASON} Bring room up: ${downRoomRecoveryCommand(worker.worker_id)}`
+            : DOWN_ROOM_WORKER_REASON
+          : routedWorker?.remedy ?? worker.start_remedy ?? null,
         generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs
       };
     }),

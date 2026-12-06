@@ -92,6 +92,7 @@
   }
 
   function effectLabel(name, need) {
+    if (name === "room.up") return "Bring room up";
     const verb = {
       "worker.restart": "Restart",
       "worker.resume": "Resume",
@@ -104,6 +105,7 @@
   }
 
   function inputFor(need, name) {
+    if (name === "room.up") return need.room_id ? { room_id: need.room_id, worker_id: need.subject_id } : null;
     if (name === "blocker.answer") return { room_id: need.room_id, blocker_id: need.subject_id };
     if (name === "goal.confirm" || name === "goal.close") return { room_id: need.room_id, goal_id: need.subject_id };
     if (name === "worker.resume" || name === "worker.restart" || name === "worker.pause" || name === "worker.stop") {

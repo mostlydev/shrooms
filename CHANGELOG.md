@@ -17,6 +17,8 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- A worker held after completing its startup prompt in a down room now offers **Bring room up** in the portal. The action reopens the room and retries the same session instead of starting fresh. The terminal equivalents are `tt room up <worker>` and chat `/up <worker>`; uncertain startup prompts are not replayed.
+
 - A keeper registered from the Claude desktop app with 0.47.0 or earlier keeps its keeper rights after updating. In 0.48.0 such a keeper could still receive room notices but could not resolve blockers, close goals or register again, because its inbox was tied to the desktop app's process and not the session's. The inbox now moves to the session's process on the session's next keeper call or `rooms keeper register <alias>`, once the service confirms the session record and process ancestry. Keepers registered from Claude Code in a terminal are unaffected. ([#428](https://github.com/mostlydev/shrooms/issues/428))
 
 ## [0.48.0] — 2026-12-05
