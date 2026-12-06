@@ -1800,6 +1800,15 @@ test("fleet panel close buttons restore focus and outside click preserves a draf
   await view.click(archive());
   outside();
   expect(archive().attributes.get("aria-expanded")).toBe("false");
+
+  // The fleet is still usable beside a wide keeper sheet. Escape dismisses
+  // its popover first, without closing the keeper sheet behind it.
+  await view.click(view.byKey("orbit:keeper-one")!);
+  await view.click(keeper());
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  expect(keeper().attributes.get("aria-expanded")).toBe("false");
+  expect(view.dom.byId.get("sheet")?.hidden).toBe(false);
+  expect(view.dom.document.activeElement).toBe(keeper());
 });
 
 test("the archive drawer enters the room list flow at the same breakpoint as the keeper panel", () => {

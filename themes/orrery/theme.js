@@ -2441,7 +2441,7 @@
       if (typeof event.preventDefault === "function") event.preventDefault();
       return;
     }
-    if ((ui.archiveOpen || ui.keeperOpen) && !ui.roomId && !ui.keeperAlias) {
+    if ((ui.archiveOpen || ui.keeperOpen) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissFleetPanel(true);
       return;
