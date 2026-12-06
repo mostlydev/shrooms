@@ -158,7 +158,11 @@ test("lens renders one label per room and keeps actions disabled until the share
       { id: "n4", kind: "held_worker", room_id: "r1", subject_id: "fixture-alpha", summary: "unused", actions: ["worker.restart"] }
     ],
     rooms: [
-      { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null, agents: [
+      { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null,
+        menu: [{ action: "room.invite", choices: [
+          { label: "grok", args: { harness: "grok" }, enabled: true, reason: null },
+          { label: "codex", args: { harness: "codex" }, enabled: false, reason: "Seat occupied" }
+        ] }], agents: [
         { id: "codex:nothexone", harness: "antigravity", state: "idle", worker_id: "try-watch" },
         { id: "codex:nothextwo", harness: "codex", state: "idle" }
       ] },
@@ -305,6 +309,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(answer()?.disabled).toBe(true);
   expect(remove()?.disabled).toBe(true);
   expect(restart()?.disabled).toBe(true);
+  expect(buttons().find(button => button.textContent === "grok")?.disabled).toBe(true);
   expect(String(ids.page.textContent)).not.toContain("worker.restart");
   const controls = (tag: string) => {
     const found: Array<Record<string, unknown>> = [];
@@ -327,7 +332,8 @@ test("lens renders one label per room and keeps actions disabled until the share
     { name: "blocker.answer", confirm: false },
     { name: "room.message", confirm: false },
     { name: "keeper.message", confirm: false },
-    { name: "worker.restart", confirm: true }
+    { name: "worker.restart", confirm: true },
+    { name: "room.invite", confirm: false }
   ];
   portal.act = async () => ({ ok: true });
   releaseStream();
@@ -350,6 +356,19 @@ test("lens renders one label per room and keeps actions disabled until the share
     calls.push({ name, args, options });
     return { ok: true, result: { delivery_status: "queued" }, request_id: "req-1" };
   };
+  const toggle = controls("input").find(node => node.type === "checkbox")!;
+  expect(toggle.checked).toBe(false);
+  expect(String(ids.page.textContent)).toContain("Full access");
+  expect(String(ids.page.textContent)).toContain("Add:");
+  expect(buttons().find(button => button.textContent === "codex · Seat occupied")?.disabled).toBe(true);
+  toggle.checked = true;
+  (toggle.listeners as { change: () => void }).change();
+  const invite = buttons().find(button => button.textContent === "grok")!;
+  expect(invite.disabled).toBe(false);
+  (invite.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.shift()).toEqual({ name: "room.invite", args: { room_id: "r1", harness: "grok", restricted: true }, options: {} });
+  expect(prompts).toEqual(["Restart fixture-alpha?"]);
   const draftBox = () => {
     const box = controls("textarea").find(node => typeof (node.listeners as { input?: unknown }).input === "function");
     if (!box) throw new Error("compose draft missing");

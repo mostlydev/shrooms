@@ -180,7 +180,24 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
 | `worker.resume` | resumes a held or paused worker | `rooms server resume` | normal |
 | `worker.restart`, `worker.pause`, `worker.stop` | as named | `rooms server …` | confirm |
+| `room.invite` | adds a headless member to an existing room on the running server | `rooms invite <harness> --headless` | normal |
 | `room.up` | reopens a down room and retries one verified bootstrap hold in the same session | `tt room up <worker>` | confirm |
+
+For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
+button on narrow screens. Lens shows **Add:** below the member list. The
+picker defaults to Full access, like the CLI. Turn on Restricted before
+choosing a harness to refuse tool requests that require approval. Choosing an
+enabled harness starts a headless worker with no extra confirmation. This can
+spend tokens and run tools. A stopped seat, if reused, starts a new session as
+with `rooms invite --headless`. Use Resume instead to keep a held worker's
+session. The portal does not install or start the server service.
+
+Theme authors can read `room.menu` for the `room.invite` entry. Its choices
+carry `args` (room and harness), a label, an enabled flag and a reason when
+unavailable. The POST accepts `room_id`, `harness` and optional boolean
+`restricted`. Availability is advisory. The action checks the room, server
+and seat again before adding a worker. Success reports the invitation, not a
+completed join. The new member appears on the live stream when it joins.
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
 - **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias}` (null clears), `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), and `{worker_id}` for each worker action.

@@ -92,3 +92,7 @@ li { margin: 0.35rem 0; }
 .unknown { border-bottom: 1px dashed var(--mark); }
 
 .detail { color: var(--muted); font-size: 0.95rem; }
+
+.invite-picker { display: grid; gap: 0.5rem; }
+.invite-mode, .invite-choices { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.invite-note { margin: 0; opacity: 0.85; }

@@ -982,3 +982,21 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
     transition: none !important;
   }
 }
+
+/* Add member is a vacant satellite, not a live agent. */
+.invite-orb {
+  width: var(--sat-d);
+  height: var(--sat-d);
+  display: grid;
+  place-items: center;
+  border: 1px dashed var(--text-3);
+  border-radius: 50%;
+  color: var(--text);
+  font-size: 1.6rem;
+}
+.invite-orb:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.invite-orb:hover { border-color: var(--accent); }
+.invite-sheet-toggle { margin-bottom: 0.5rem; }
+.invite-picker { display: grid; gap: 0.5rem; margin-bottom: 0.75rem; }
+.invite-mode, .invite-choices { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.invite-note { margin: 0; color: var(--text-2); font-size: 0.85rem; }

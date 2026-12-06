@@ -53,7 +53,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "room.up", "worker.pause", "worker.stop", "worker.remove"
+    "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
 });
@@ -1472,4 +1472,35 @@ test("focus layout keeps the core and members finite and inside the area", async
       }
     }
   }
+});
+
+test("the orbit plus and sheet open the same invite picker, with full access default", async () => {
+  const snapshot = fixtureSnapshot();
+  const menu = [{ action: "room.invite", choices: [
+    { label: "agy", args: { harness: "antigravity" }, enabled: true, reason: null },
+    { label: "Claude", args: { harness: "claude" }, enabled: false, reason: "Seat occupied" }
+  ] }];
+  for (const room of snapshot.rooms) Object.assign(room, { menu });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.invite", confirm: false }],
+    confirm: () => { throw Error("Invite should not ask separately"); },
+    act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
+  await view.click(view.byKey("room:room-a")!);
+  expect(view.byKey("invite-orbit")?._text).toBe("+");
+  expect(view.byKey("invite:mode")).toBeUndefined();
+  await view.click(view.byKey("invite-orbit")!);
+  expect(view.byKey("invite:harness:claude")?.disabled).toBe(true);
+  expect(view.byKey("invite:harness:claude")?._text).toContain("Seat occupied");
+  await view.click(view.byKey("invite:harness:antigravity")!);
+  expect(requests).toEqual([["room.invite", { room_id: "room-a", harness: "antigravity", restricted: false }, {}]]);
+  await view.click(view.byKey("invite-sheet")!);
+  expect(view.byKey("invite:mode")).toBeUndefined();
+  await view.click(view.byKey("back")!);
+  await view.click(view.byKey("room:room-b")!);
+  await view.click(view.byKey("invite-sheet")!);
+  const mode = view.byKey("invite:mode")!;
+  Object.assign(mode, { checked: true });
+  for (const fn of mode.listeners.change ?? []) fn({});
+  await view.click(view.byKey("invite:harness:antigravity")!);
+  expect(requests[1]).toEqual(["room.invite", { room_id: "room-b", harness: "antigravity", restricted: true }, {}]);
 });

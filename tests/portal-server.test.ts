@@ -11,6 +11,8 @@ import type { PortalStreamEnvelope } from "../src/portal/stream.js";
 import { loadPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
 import { prepareServerRoot } from "../src/server/root.js";
+import { getCurrentProcessStartedAt } from "../src/process-utils.js";
+
 import { serverPaths } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 
@@ -1082,4 +1084,62 @@ test("basic theme merges in-flight room messages by seq without dropping live SS
     "#3 claude live during fetch"
   ]);
   pushSseChunk!(null);
+});
+
+test.skipIf(process.platform === "win32")("invites an exact room seat through the headless path, with no service setup", async () => {
+  const { dataDir, service, root, homeDir, makeRoomDir } = makeFixture();
+  const bin = path.join(root, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  vi.stubEnv("PATH", bin + path.delimiter + process.env.PATH);
+  const skill = path.join(homeDir, ".gemini", "config", "skills", "rooms");
+  fs.mkdirSync(skill, { recursive: true });
+  fs.writeFileSync(path.join(skill, "SKILL.md"), "# Scratch skill\n");
+  const a = service.openRoom({ context_path: makeRoomDir("alpha") });
+  const b = service.openRoom({ context_path: makeRoomDir("beta") });
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const post = (request_id: string, args: Record<string, unknown>) => rawRequest(portal.port, {
+    method: "POST", path: "/api/v1/actions/room.invite",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id, args })
+  });
+  const args = { room_id: a.room_id, harness: "antigravity" };
+  expect(JSON.parse((await post("offline", args)).body)).toMatchObject({ ok: false, code: "server_not_running" });
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => store.close());
+  const lock = JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() });
+  fs.writeFileSync(paths.lock, lock);
+  const choices = async (roomId: string) => {
+    const reply = await rawRequest(portal.port, { path: "/api/v1/snapshot",
+      headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+    return JSON.parse(reply.body).rooms.find((room: { id: string }) => room.id === roomId).menu[0].choices;
+  };
+  expect(await choices(a.room_id)).toContainEqual(expect.objectContaining({
+    args, label: "agy", enabled: true, reason: null
+  }));
+  expect((await post("bad-mode", { ...args, restricted: "false" })).status).toBe(400);
+  expect((await post("bad-shape", { ...args, cwd: "/other" })).status).toBe(400);
+  expect((await post("bad-harness", { ...args, harness: "shell" })).status).toBe(400);
+  expect((await post("missing", { ...args, room_id: "not-a-room" })).status).toBe(404);
+  const [first, repeat, duplicate] = await Promise.all([
+    post("one", args), post("one", args), post("different", args)
+  ]);
+  expect(first.status, first.body).toBe(200);
+  expect(repeat.body).toBe(first.body);
+  expect(JSON.parse(duplicate.body)).toMatchObject({ ok: false, code: "seat_occupied" });
+  const started = JSON.parse(first.body).result;
+  expect(started).toMatchObject({ room_id: a.room_id, restricted: false, worker_action: "added" });
+  expect(JSON.parse(store.worker(started.worker_id)!.spec_json)).toMatchObject({
+    cwd: a.canonical_path, permissions: { harness: "antigravity", mode: "bypassPermissions" }
+  });
+  expect(await choices(a.room_id)).toContainEqual(expect.objectContaining({ args, enabled: false, reason: "Seat occupied" }));
+  const second = await post("restricted", { ...args, room_id: b.room_id, restricted: true });
+  expect(second.status, second.body).toBe(200);
+  expect(JSON.parse(store.worker(JSON.parse(second.body).result.worker_id)!.spec_json)).toMatchObject({
+    cwd: b.canonical_path, permissions: { harness: "antigravity", mode: "default" }
+  });
+  expect(service.getRecentRoomEvents({ room_id: a.room_id, event_types: ["invite"], limit: 10 })).toHaveLength(1);
+  expect(fs.readFileSync(paths.lock, "utf8")).toBe(lock);
+  expect(fs.existsSync(path.join(homeDir, "Library", "LaunchAgents"))).toBe(false);
 });

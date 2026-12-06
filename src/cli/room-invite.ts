@@ -18,6 +18,7 @@ import {
   type RoomResolver
 } from "../seat-census.js";
 import { resolveDataDir } from "../config.js";
+import { ProtocolError } from "../errors.js";
 import {
   ensureFolderTrust,
   renderFolderTrustPreviewLines,
@@ -27,10 +28,11 @@ import {
 } from "../folder-trust.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { parseOpenCodeModelRef } from "../server/adapters/opencode-gate.js";
-import type { ProcessLivenessReader } from "../server/daemon.js";
+import { resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { systemLaunchctl, type LaunchctlRunner } from "../server/launchd.js";
 import { inspectServerState, prepareServerRoot } from "../server/root.js";
-import { serverPaths } from "../server/run.js";
+import { serverPaths, systemProcessLiveness } from "../server/run.js";
+import { sendIntakePoke } from "../server/intake.js";
 import {
   readServerWorkers,
   type ServerSnapshot,
@@ -363,12 +365,12 @@ function knownSeatWorkers(snapshot: ServerSnapshot): ServerWorkerStatus[] {
   return roster.workers;
 }
 
-function inviteRoomResolver(runtime: Runtime): RoomResolver {
+function inviteRoomResolver(runtime: Pick<Runtime, "commands">): RoomResolver {
   return roomResolver((dir) => runtime.commands.peekRoomForPath({ context_path: dir }));
 }
 
 async function inviteHeadless(
-  runtime: Runtime,
+  runtime: Pick<Runtime, "commands">,
   room: PathRoom,
   harness: LaunchAgent,
   identity: DerivedIdentity,
@@ -381,6 +383,7 @@ async function inviteHeadless(
     autoHeadless: boolean;
     dataDir: string;
     skipService?: boolean;
+    beforeWrite?: () => void;
     openRoomOnCommit?: () => PathRoom;
     reservedWorkerNames?: Set<string>;
     options: InviteCommandOptions;
@@ -410,7 +413,9 @@ async function inviteHeadless(
 
   const availability = checkHeadlessAgentAvailability(harness, workerEnv, options.homeDir, platform);
   if (!availability.ok) {
-    throw new Error(`Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`);
+    const message = `Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`;
+    if (context.beforeWrite) throw new ProtocolError("harness_unavailable", message);
+    throw new Error(message);
   }
 
   const resolveRoom = inviteRoomResolver(runtime);
@@ -477,6 +482,7 @@ async function inviteHeadless(
   let resolvedRoomId = room.room_id;
   let created: ReturnType<Runtime["commands"]["createRoomInvite"]>;
   try {
+    context.beforeWrite?.();
     const store = new ServerStore(serverPaths(root.dir).database);
     try {
       const at = new Date().toISOString();
@@ -600,6 +606,57 @@ async function inviteHeadless(
     next_steps: buildNextSteps(service)
   };
   return result;
+}
+
+/** The portal may use an existing daemon, never set one up or open or retarget a room. */
+export async function inviteHeadlessFromPortal(
+  commands: Runtime["commands"], dataDir: string, identity: DerivedIdentity,
+  input: { room_id: string; harness: LaunchAgent; restricted: boolean },
+  options: InviteCommandOptions = {}
+): Promise<InviteHeadlessResult> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") throw new ProtocolError("harness_unavailable", "Headless workers are not supported on Windows.");
+  const checkRoom = () => {
+    const admitted = commands.assertRoomAdmission(input.room_id);
+    const listed = commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === input.room_id);
+    if (!listed || listed.move === "moving" || listed.move === "moved") {
+      throw new ProtocolError("room_moving", "The room is moving.");
+    }
+    if (!fs.statSync(admitted.canonical_path, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new ProtocolError("folder_missing", "The room folder is missing.");
+    }
+    return admitted;
+  };
+  const checkServer = () => {
+    const snapshot = readSeatSnapshot(dataDir, { env, liveness: options.liveness });
+    if (snapshot.kind !== "ready" || snapshot.daemon !== "running") {
+      throw new ProtocolError("server_not_running", "Start the server from the terminal before adding members.");
+    }
+  };
+  const room = checkRoom();
+  checkServer();
+  try {
+    const result = await inviteHeadless({ commands }, room, input.harness, identity, {
+      env, platform, dataDir, restricted: input.restricted, preview: false, model: undefined,
+      autoHeadless: false, skipService: true, options,
+      beforeWrite: () => {
+        const current = checkRoom();
+        if (current.canonical_path !== room.canonical_path) throw new ProtocolError("room_moving", "The room moved.");
+        checkServer();
+      }
+    });
+    // The invite is durable. A failed poke must not turn it into a failed invite.
+    try {
+      const { root } = inspectServerState(dataDir, env);
+      const socket = resolveLiveServerSocket(serverPaths(root.dir), options.liveness ?? systemProcessLiveness());
+      if (socket) await sendIntakePoke(socket);
+    } catch { /* the existing daemon will reconcile on its next tick */ }
+    return result;
+  } catch (error) {
+    if (error instanceof SeatOccupiedError) throw new ProtocolError("seat_occupied", error.message);
+    throw error;
+  }
 }
 
 async function invitePane(
