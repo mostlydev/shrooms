@@ -229,14 +229,14 @@ export async function handleUpCommand(
     remedy: "Clear TT_ROOM in this pane before using other room commands."
   };
   const resolvedRoom = pinnedRoom ??
-    pickDeepestRoom(runtime.commands.listRooms({ context_path: canonicalPath }).rooms);
+    pickDeepestRoom(runtime.commands.listRooms({ context_path: canonicalPath, include_archived: true }).rooms);
   // Lock and record follow the room, not the cwd, so two worktrees launching
   // into one room serialize. A room opened below keeps this same path.
   const roomKey = resolvedRoom?.canonical_path ?? resolved.room_path;
   const dataDir = resolveDataDir({ env });
   const caller = deriveCliIdentity(parsed);
   const actor = caller.agent_id;
-  if (!preview && resolvedRoom?.lifecycle) {
+  if (!preview && (resolvedRoom?.lifecycle || resolvedRoom?.archived_at)) {
     const unlock = acquireLaunchLock(dataDir, roomKey);
     try { runtime.commands.activateRoom(resolvedRoom.room_id, actor, caller.process_metadata); }
     finally { unlock(); }
@@ -349,10 +349,10 @@ export async function handleUpCommand(
       return plan;
     };
     let targetRoomId = resolvedRoom?.room_id ??
-      (!preview ? pickDeepestRoom(runtime.commands.listRooms({ context_path: canonicalPath, read_only: true }).rooms)?.room_id ?? null : null);
+      (!preview ? pickDeepestRoom(runtime.commands.listRooms({ context_path: canonicalPath, read_only: true, include_archived: true }).rooms)?.room_id ?? null : null);
     if (!preview && targetRoomId) {
-      const current = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id === targetRoomId);
-      if (current?.lifecycle) runtime.commands.activateRoom(targetRoomId, actor, caller.process_metadata);
+      const current = runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms.find(room => room.room_id === targetRoomId);
+      if (current?.lifecycle || current?.archived_at) runtime.commands.activateRoom(targetRoomId, actor, caller.process_metadata);
     }
     let plan = planFor(targetRoomId);
     // A room that does not exist yet is opened only under the lock, after the

@@ -62,6 +62,7 @@ export interface JoinPathCommandInput {
   recover?: boolean;
   /** Only set for an explicit join from an unmanaged session. */
   reopen_down?: boolean;
+  reopen_archived?: boolean;
   resume_if_idle?: boolean;
   recovery_credentials?: Record<string, string>;
   invite_id?: string;
@@ -389,6 +390,11 @@ export class TalkingStickCommands {
   claimRoomDownStop(...args: Parameters<TalkingStickService["claimRoomDownStop"]>) { return this.service.claimRoomDownStop(...args); }
   recordRoomDownStop(...args: Parameters<TalkingStickService["recordRoomDownStop"]>) { return this.service.recordRoomDownStop(...args); }
   finishRoomDown(...args: Parameters<TalkingStickService["finishRoomDown"]>) { return this.service.finishRoomDown(...args); }
+  setRoomArchived(identity: DerivedIdentity,
+    input: Omit<Parameters<TalkingStickService["setRoomArchived"]>[0], "agent_id" | "process_metadata">) {
+    return this.service.setRoomArchived({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
   activateRoom(...args: Parameters<TalkingStickService["activateRoom"]>) { return this.service.activateRoom(...args); }
 
   retireUnoccupiedRoom(input: Parameters<TalkingStickService["retireUnoccupiedRoom"]>[0]): { retired: boolean } {
@@ -456,6 +462,7 @@ export class TalkingStickCommands {
       ...(input.recover ? { recover: true, recovery_credentials: input.recovery_credentials } : {}),
       ...(input.invite_id ? { invite_id: input.invite_id } : {}),
       ...(input.reopen_down ? { reopen_down: true } : {}),
+      ...(input.reopen_archived ? { reopen_archived: true } : {}),
       ...(input.resume_if_idle ? { resume_if_idle: true } : {})
     });
   }

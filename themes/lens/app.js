@@ -166,6 +166,7 @@
     row.className = "actions";
     const names = Array.isArray(need.actions) ? need.actions : [];
     if (names.length === 0) {
+      if (need.remedy === "room.delete") return row;
       row.appendChild(text("span", "muted", "No action from here."));
       return row;
     }
@@ -363,11 +364,11 @@
     else clear.addEventListener("click", () => {
       void postAction("keeper.assign", { room_id: room.id, alias: null }, "Clear the keeper?");
     });
-    if (room.keeper) keeperRow.appendChild(clear);
-    article.appendChild(keeperRow);
     const assignedKeeper = state.keepers.get(room.keeper);
-    if (assignedKeeper) appendManagement(article, "keeper:" + assignedKeeper.alias,
-      (assignedKeeper.menu || []).filter(item => item.args.room_id === room.id));
+    const unassign = (assignedKeeper?.menu || []).filter(item => item.args.room_id === room.id);
+    if (room.keeper && !unassign.length) keeperRow.appendChild(clear);
+    article.appendChild(keeperRow);
+    if (unassign.length) appendManagement(article, "keeper:" + assignedKeeper.alias, unassign);
     const newKeeper = newKeeperLine();
     if (newKeeper) article.appendChild(newKeeper);
 
@@ -716,6 +717,16 @@
       rooms.appendChild(item);
     }
     section.appendChild(rooms);
+    if (state.archived_rooms.length) {
+      section.appendChild(text("h2", "", `Archived (${state.archived_rooms.length})`));
+      const archived = document.createElement("ul");
+      for (const room of state.archived_rooms) {
+        const item = text("li", "", room.name);
+        appendManagement(item, "archived:" + room.id, room.management_menu);
+        archived.appendChild(item);
+      }
+      section.appendChild(archived);
+    }
     const keepers = Array.from(state.keepers.values()).filter(keeper => (keeper.menu || []).length);
     if (keepers.length) {
       section.appendChild(text("h2", "", "Keepers"));

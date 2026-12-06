@@ -1,3 +1,5 @@
+import type { DerivedIdentity } from "../identity.js";
+import { changeRoomArchive } from "../room-archive.js";
 import { retirePortalRoom } from "./room-management.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
 import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
@@ -21,6 +23,8 @@ const actionInfo = {
   "room.message": false,
   "room.up": true,
   "room.delete": true,
+  "room.archive": false,
+  "room.restore": false,
   "room.invite": false,
   "keeper.message": false,
   "keeper.assign": false,
@@ -52,6 +56,7 @@ type ActionInput =
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
   | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string } }
   | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
+  | { name: "room.archive" | "room.restore"; args: { room_id: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string } }
@@ -109,6 +114,12 @@ function parseRequest(name: ActionName, value: unknown): Request {
         throw new ProtocolError("invalid_input", "Choose a supported harness and a boolean restricted mode.");
       }
       input = { name, args: { room_id: scope(args), harness, restricted: args.restricted === true } };
+      break;
+    }
+    case "room.archive":
+    case "room.restore": {
+      const args = object(root.args, ["room_id"]);
+      input = { name, args: { room_id: scope(args) } };
       break;
     }
     case "room.delete": {
@@ -210,7 +221,6 @@ const MAX_REQUESTS = 1024;
 const OBSERVER_IDLE_MS = 10 * 60_000;
 
 export class PortalActions {
-  private readonly operator = deriveHumanCliIdentity();
   private readonly observer = createChatIdentity();
   private readonly requests = new Map<string, { fingerprint: string; result: Promise<PortalActionReply>; expires: number }>();
   private readonly rooms = new Map<string, number>();
@@ -221,7 +231,8 @@ export class PortalActions {
 
   constructor(private readonly dataDir: string, private readonly declared: ReadonlySet<string>,
     private readonly now: () => number = Date.now, private readonly idleMs = OBSERVER_IDLE_MS,
-    private readonly openKeeper: typeof openKeeperSession = openKeeperSession) {}
+    private readonly openKeeper: typeof openKeeperSession = openKeeperSession,
+    private readonly operator: DerivedIdentity = deriveHumanCliIdentity()) {}
 
   async run(name: string, value: unknown): Promise<PortalActionReply> {
     if (this.closed) return actionFailure(503, "portal_closed", "Portal is shutting down.");
@@ -305,6 +316,11 @@ export class PortalActions {
       const { room_id, harness, worker_id, worker_action, restricted, event_seq } =
         await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args);
       return { room_id, harness, worker_id, worker_action, restricted, event_seq };
+    }
+    if (input.name === "room.archive" || input.name === "room.restore") {
+      const room = changeRoomArchive(this.roomCommands(), this.dataDir, this.operator, {
+        room_id: input.args.room_id, archived: input.name === "room.archive" });
+      return { room_id: room.room_id, archived_at: room.archived_at ?? null };
     }
     if (input.name === "room.delete") {
       return retirePortalRoom(this.roomCommands(), this.dataDir, input.args);

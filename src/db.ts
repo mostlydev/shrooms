@@ -1022,6 +1022,10 @@ const migrations: Migration[] = [
     CREATE INDEX keeper_conversations_inbox ON keeper_conversation_messages (inbox_id, seq);
     CREATE UNIQUE INDEX keeper_conversations_question ON keeper_conversation_messages (request_id)
       WHERE direction = 'question';`
+  }, {
+    id: 58,
+    name: "room_archive",
+    up: "ALTER TABLE path_rooms ADD COLUMN archived_at TEXT;"
   }
 ];
 

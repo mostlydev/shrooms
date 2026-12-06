@@ -33,6 +33,8 @@ To bring a down room back up when a worker completed its startup prompt while th
 
 To move a room to another Git checkout with shared history, run `rooms move <new-path> --in <room> [--print] [--timeout D]` (also `rooms room move`). It shuts down the source, carries the room declaration, logbook, and keeper designation, and starts the verified roster in the destination; repeating the same command resumes an interrupted move.
 
+Archive unused rooms with `rooms archive <room>` and restore with `rooms restore <room>`. Use `rooms room list --archived` to see them. Archive keeps history, open goals and the keeper designation, but hides the room from active listings and silences keeper notices until restore. Stop members and resolve open blockers first. A room with a running, paused or held worker cannot be archived. In chat, `/rooms` has an Archived group, and `m` opens the selected room's actions.
+
 To remove a declared room's `.talking-stick/room.toml` and delete its room history, run `rooms room remove [path]`. It refuses while any agent, open goal, open blocker, or active move remains.
 
 ## Speak for the operator in a room

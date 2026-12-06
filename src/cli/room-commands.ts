@@ -73,14 +73,16 @@ export function handleJoinCommand(
   const identity = deriveCliIdentity(parsed);
   const explicit = selectedRoom(runtime, parsed, process.env, { reopen: true });
   const inviteId = process.env.TT_INVITE_ID?.trim() || undefined;
+  const interactive = !process.env.TT_SERVER_ENDPOINT && !process.env.TT_SERVER_TOKEN &&
+    !process.env.TT_SERVER_PROCESS_FILE;
   // Only this explicit join may restore a membership the harness lost.
   const joined = runtime.commands.joinPath(identity, {
     context_path: contextPath,
     room_id: explicit?.room_id,
     force_new: parsed.options.has("force-new"),
     recover: true,
-    reopen_down: !process.env.TT_SERVER_ENDPOINT && !process.env.TT_SERVER_TOKEN &&
-      !process.env.TT_SERVER_PROCESS_FILE,
+    reopen_down: interactive,
+    reopen_archived: interactive,
     resume_if_idle: detectsIdleResume(),
     recovery_credentials: cachedRecoveryCredentials(identity),
     ...(inviteId ? { invite_id: inviteId } : {})

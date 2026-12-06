@@ -47,6 +47,9 @@ tt set list | show <name> | remove <name> [--json]        # list, inspect, or re
 tt liaison set <agent> | clear [--in ROOM]                # pin or clear the member answering room-wide outside questions
 tt keeper list [--json]                                   # every keeper inbox: live or UNREACHABLE, last ack, rooms and sets it keeps
 tt keeper register <alias> | unregister <alias>           # register or remove a native keeper inbox outside rooms
+tt archive <room>                             # hide an unused room without deleting it
+tt restore <room>                             # restore the exact archived room
+tt room list --archived                       # list archived rooms
 tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open a desktop session ready to register as that keeper
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
@@ -1108,6 +1111,10 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/keeper message <alias> <text>`, `/keeper messages <alias>` | Send or read a private keeper conversation, separate from room messages |
 | `/handoff [clear]` | Read or clear the active room handoff |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
+| `/archive [room]` | Archive an unused room without removing history or keeper assignment |
+| `/restore [room]` | Restore an archived room, or choose from the archive |
+| `/delete [room]` | Open Delete for the named room; confirm the name and loss of history in place |
+| `/who actions [member-or-worker]` | Open the room's member and worker actions |
 | `/keeper [list\|set [alias]\|clear]` | Show this room's keeper. `list` prints every registered inbox. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |

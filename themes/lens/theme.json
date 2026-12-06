@@ -25,6 +25,8 @@
       "worker.stop",
       "worker.remove",
       "room.delete",
+      "room.archive",
+      "room.restore",
       "member.remove",
       "keeper.unassign"
     ]

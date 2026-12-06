@@ -99,6 +99,8 @@ export interface PathRoom {
   updated_at: string;
   lifecycle?: RoomDownPhase;
   move?: "moving" | "moved" | "destination";
+  /** Archived rooms keep their identity and history. */
+  archived_at?: string | null;
 }
 
 export interface RoomMember {
@@ -159,6 +161,8 @@ export type EventType =
   | "room_down_cancelled"
   | "room_down"
   | "room_reopened"
+  | "room_archived"
+  | "room_restored"
   | "room_resumed"
   | "room_handoff_saved"
   | "room_moved"
@@ -268,6 +272,8 @@ export interface JoinPathInput {
   recover?: boolean;
   /** Only set for an explicit join from an unmanaged session. */
   reopen_down?: boolean;
+  /** A direct interactive join may restore a room; background joins must not. */
+  reopen_archived?: boolean;
   /** Check for a live room resuming when the caller explicitly enters it. */
   resume_if_idle?: boolean;
   /** Credentials from earlier joins, by room id. */
@@ -1123,6 +1129,7 @@ export interface WaitForEventsResult {
 
 export interface ListRoomsInput {
   context_path?: string;
+  include_archived?: boolean;
   read_only?: boolean;
 }
 

@@ -1,3 +1,5 @@
+import { changeRoomArchive } from "../src/room-archive.js";
+import { deriveHumanCliIdentity } from "../src/identity.js";
 import { PortalStream, type PortalStreamEnvelope } from "../src/portal/stream.js";
 import { TalkingStickCommands } from "../src/commands.js";
 import { retirePortalRoom } from "../src/portal/room-management.js";
@@ -440,4 +442,27 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
   expect(retirePortalRoom(commands, dataDir, scope)).toMatchObject({ retired: true });
   expect(service.listRooms({ read_only: true }).rooms).toHaveLength(0);
   expect(fs.existsSync(path.join(cwd, "package.json"))).toBe(true);
+});
+
+
+test("archive is reversible, hides retained history, and refuses background joins", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const cwd = makeRoomFolder("alpha");
+  const actor = deriveHumanCliIdentity();
+  const commands = new TalkingStickCommands(service);
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:worker", process_metadata: member("worker", 300) });
+  const setArchive = (archived: boolean) => changeRoomArchive(commands, dataDir, actor, { room_id: room.room_id, archived });
+  expect(() => setArchive(true)).toThrow(/remove members/);
+  const goal = service.addGoal({ room_id: room.room_id, agent_id: "claude:worker", brief: "Keep history", completion_criterion: "Retained" });
+  const blocker = service.addBlocker({ room_id: room.room_id, agent_id: "claude:worker", body: "Need help" });
+  service.leaveRoom({ room_id: room.room_id, agent_id: "claude:worker" });
+  expect(() => setArchive(true)).toThrow(/open blockers/);
+  await commands.sendMessageAndWake(actor, { room_id: room.room_id, resolves: blocker.blocker_id, body: "Proceed" });
+  expect(setArchive(true).archived_at).toBe(AT);
+  expect(service.listRooms({ read_only: true }).rooms).toEqual([]);
+  expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toMatchObject([{ room_id: room.room_id, archived_at: AT }]);
+  expect(service.listGoals({ room_id: room.room_id })).toMatchObject([{ goal_id: goal.goal_id, status: "open" }]);
+  expect(() => service.joinPath({ context_path: cwd, agent_id: "claude:background" })).toThrow(/archived/i);
+  expect(service.joinPath({ context_path: cwd, agent_id: "claude:explicit", reopen_archived: true }).room_id).toBe(room.room_id);
+  expect(service.listRooms({ read_only: true }).rooms).toMatchObject([{ room_id: room.room_id, archived_at: null }]);
 });

@@ -371,6 +371,27 @@ enrollment behind after Remove. That enrollment does not block explicit
 Delete once the portal confirms the exact process is gone and no worker
 records still route to the room.
 
+Archive is reversible and does not ask for confirmation. The room leaves the
+active fleet and appears under **Archived**. The server refuses archive while
+members, open blockers, a shutdown or move in progress, or running, paused
+or held workers remain. A stopped, unheld worker record may remain. Archive
+keeps the room's history, open goals and keeper assignment, stops its keeper
+notices while archived, and exempts it from idle-room expiry. Restore from the
+Archived group, run `rooms restore <room>`, or explicitly join or bring up the
+room. Read-only views and background workers do not restore it.
+
+To rehearse archive and restore, use
+`scripts/try-pr <PR>@<full-SHA> portal-archive --no-chat`. Use Lens with
+`PORTAL_E2E_THEME=lens`. With `PORTAL_MANAGEMENT_VERIFY=1` the scenario
+checks the real scratch portal and daemon, consumes the private launch file
+and exits without a browser.
+
+For the terminal menus, use
+`scripts/try-pr <PR>@<full-SHA> room-archive` in a terminal. In chat,
+`/rooms` has a separate Archived group, `m` opens the selected room's
+actions, `/who actions` shows member and worker actions, and
+`/keeper actions` offers Unassign for the current room.
+
 To rehearse this flow without touching live rooms, run
 `scripts/try-pr <PR>@<full-SHA> portal-management --no-chat`. Set
 `PORTAL_E2E_THEME=lens` to rehearse the same actions in Lens. Set

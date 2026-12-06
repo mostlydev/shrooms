@@ -154,7 +154,7 @@
     if (!need) return "";
     var room = lookup(state && state.rooms, need.room_id);
     if (need.kind === "lost_agent" && need.subject_id) {
-      return memberLabelAcrossRooms(need.subject_id, room) + " is lost";
+      return need.remedy === "room.delete" ? text(need.summary) : memberLabelAcrossRooms(need.subject_id, room) + " is lost";
     }
     if (need.room_down) return text(need.summary);
     if (need.kind === "held_worker") {
@@ -209,7 +209,7 @@
 
   function emptyState() {
     return {
-      launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), keepers: new Map(), workers: new Map(),
+      launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
       sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       keeper_arrivals: new Map(), keeper_dropped: new Set()
     };
@@ -246,6 +246,7 @@
     state.rev = snapshot.rev || 0;
     state.operator = snapshot.operator || null;
     state.needs = snapshot.needs || [];
+    state.archived_rooms = Array.isArray(snapshot.archived_rooms) ? snapshot.archived_rooms : [];
     state.rooms = new Map((snapshot.rooms || []).map(function (room) { return [room.id, room]; }));
     var keepers = new Map((snapshot.keepers || []).map(function (keeper) { return [keeper.alias, keeper]; }));
     Array.from(state.keeper_messages.keys()).concat(Array.from(state.keeper_arrivals.keys())).forEach(function (alias) {
@@ -290,6 +291,9 @@
     switch (envelope.kind) {
       case "room":
         if (payload && payload.id) state.rooms.set(payload.id, payload);
+        break;
+      case "archived_rooms":
+        state.archived_rooms = Array.isArray(payload) ? payload : [];
         break;
       case "keeper":
         if (payload && payload.alias) {
