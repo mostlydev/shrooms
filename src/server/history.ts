@@ -82,11 +82,14 @@ const RULES: Record<ServerHistoryTable, string> = {
   // Beyond the newest rows, each row a decision reads stays whatever its age:
   // a worker's latest pane handoff (`rooms up --panes` restores from it) and
   // the membership stop of its latest generation (a resume after a room
-  // departure must be fresh). This pass's own records are not history: they
+  // departure must be fresh), and the newest hold per still-held worker (for
+  // down-room recovery). This pass's own records are not history: they
   // are trimmed apart, to a cap of their own, and never counted.
   audit: `SELECT a.id, a.worker_id FROM audit a WHERE a.action != '${HISTORY_PRUNED_ACTION}'
       AND a.id < (SELECT id FROM audit WHERE action != '${HISTORY_PRUNED_ACTION}' ORDER BY id DESC LIMIT 1 OFFSET ${AUDIT_ROWS_KEPT - 1})
       AND a.id NOT IN (SELECT MAX(id) FROM audit WHERE action = '${PANE_HANDOFF_ACTION}' AND worker_id IS NOT NULL GROUP BY worker_id)
+      AND a.id NOT IN (SELECT MAX(h.id) FROM audit h JOIN workers w ON w.worker_id = h.worker_id
+        WHERE h.action = 'hold' AND w.hold_reason IS NOT NULL GROUP BY h.worker_id)
       AND a.id NOT IN (SELECT MAX(s.id) FROM audit s
         JOIN (SELECT worker_id, MAX(generation) AS generation FROM generations GROUP BY worker_id) lg ON lg.worker_id = s.worker_id
         WHERE s.action = 'membership_stop' AND json_extract(s.detail, '$.generation') = lg.generation

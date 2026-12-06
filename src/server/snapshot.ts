@@ -1,3 +1,5 @@
+import { RoomDownStore } from "../room-down.js";
+import { completedBootstrapHoldAt, heldSinceRoomDown, isDownRoomRecovery } from "./down-room-recovery.js";
 import fs from "node:fs";
 import path from "node:path";
 import { openSqlite, type SqliteDatabase } from "../sqlite.js";
@@ -192,6 +194,10 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       },
       ...(effectiveHold && exitRpc ? { start_rpc: exitRpc } : {}),
       ...holdDetails,
+      ...(effectiveHold === "bootstrap_failed" ? (() => {
+        try { return { bootstrap_hold_at: completedBootstrapHoldAt(db, row.worker_id, row.session_id) }; }
+        catch { return {}; } // Older read-only server state may not have bootstrap_sessions.
+      })() : {}),
       generation_process_started_at: row.process_started_at,
       queued_inputs: row.queued_inputs,
       waiting_steers: row.waiting_steers,
@@ -206,7 +212,19 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   });
 }
 
-export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number];
+export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & { down_room_id?: string; can_bring_room_up?: true };
+
+export function withDownRoomRecovery(workers: readonly ServerWorkerStatus[], downRoom: (cwd: string) => { id: string; at: string | null } | null): ServerWorkerStatus[] {
+  return workers.map(worker => {
+    if (worker.desired !== "running" || !worker.hold_reason || worker.folder_missing) return worker;
+    let room: ReturnType<typeof downRoom> = null;
+    try { room = downRoom(worker.cwd); } catch { /* no room data available */ }
+    return room ? { ...worker, down_room_id: room.id,
+      ...(isDownRoomRecovery(worker.hold_reason, worker.desired, worker.folder_missing) && !worker.restart_pending &&
+           heldSinceRoomDown(worker.bootstrap_hold_at, room.at) ? { can_bring_room_up: true as const } : {})
+    } : worker;
+  });
+}
 
 /** Whether an open room matches a folder: null when that can't be told. */
 export type RoomPresence = (cwd: string) => boolean | null;
@@ -231,7 +249,7 @@ export function withRoomStaleness<T extends Pick<ServerWorkerStatus, "hold_reaso
  * have no room service: the deepest room on the folder's path, as join uses,
  * open unless it is closed. Null for every folder when there is no database.
  */
-export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; close(): void } {
+export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; downRoom(cwd: string): { id: string; at: string | null } | null; close(): void } {
   const dbPath = resolveDatabasePath({ dataDir });
   let db: SqliteDatabase | null = null;
   try {
@@ -239,19 +257,30 @@ export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; clo
   } catch {
     db = null;
   }
-  const roomOpen: RoomPresence = (cwd) => {
+  const deepestRoom = (cwd: string) => {
     if (!db) return null;
     let candidates = [path.resolve(cwd)];
     try { candidates = [...new Set([path.resolve(cwd), ...roomCandidatePaths(resolveContextPath(cwd))])]; }
     catch { /* a missing folder still matches a room at its own path */ }
-    const rows = db.prepare<string[], { canonical_path: string; state: string }>(
-      `SELECT canonical_path, state FROM path_rooms WHERE canonical_path IN (${candidates.map(() => "?").join(", ")})`).all(...candidates);
+    const rows = db.prepare<string[], { canonical_path: string; state: string; room_id: string }>(
+      `SELECT room_id, canonical_path, state FROM path_rooms WHERE canonical_path IN (${candidates.map(() => "?").join(", ")})`).all(...candidates);
     const byPath = new Map(rows.map((row) => [row.canonical_path, row]));
     // Candidates come deepest first, as the room service searches them.
-    const deepest = candidates.map((candidate) => byPath.get(candidate)).find(Boolean);
-    return Boolean(deepest && deepest.state !== "closed");
+    return candidates.map((candidate) => byPath.get(candidate)).find(Boolean);
   };
-  return { roomOpen, close: () => { if (db?.open) db.close(); } };
+  return {
+    roomOpen: cwd => {
+      const room = deepestRoom(cwd);
+      return db ? Boolean(room && room.state !== "closed") : null;
+    },
+    downRoom: cwd => {
+      const room = deepestRoom(cwd);
+      if (!db || !room || room.state === "closed" ||
+          db.prepare("SELECT 1 FROM room_moves WHERE source_room_id = ? AND completed_at IS NULL").get(room.room_id)) return null;
+      const progress = new RoomDownStore(db).progress(room.room_id);
+      return progress?.phase === "down" ? { id: room.room_id, at: progress.started_at } : null;
+    },
+    close: () => { if (db?.open) db.close(); } };
 }
 
 export interface WorkerTotals {
@@ -333,6 +362,10 @@ export function readServerSnapshot(dataDir: string, options: {
     }
   } catch {
     return { kind: "unavailable", reason: "database" };
+  }
+  if (workers.some(worker => worker.desired === "running" && worker.hold_reason && !worker.folder_missing)) {
+    const rooms = readRoomPresence(dataDir);
+    try { workers = withDownRoomRecovery(workers, rooms.downRoom); } finally { rooms.close(); }
   }
   return { kind: "ready", daemon: readServerDaemonStatus(paths.lock, options.liveness), workers };
 }

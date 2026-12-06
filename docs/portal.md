@@ -180,6 +180,7 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
 | `worker.resume` | resumes a held or paused worker | `rooms server resume` | normal |
 | `worker.restart`, `worker.pause`, `worker.stop` | as named | `rooms server …` | confirm |
+| `room.up` | reopens a down room and retries one verified bootstrap hold in the same session | `tt room up <worker>` | confirm |
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
 - **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias}` (null clears), `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), and `{worker_id}` for each worker action.
@@ -355,3 +356,5 @@ release approval are still separate steps.
 - **Browser behaviour of the private launch page.** Opening a local file that then loads a 127.0.0.1 address should work in current browsers, but it has not been tried. If a browser blocks it, the fallback is a one-time address that is exchanged for the token on first load.
 - **The observer membership.** It makes the portal visible in each room it writes to. If that is unwanted, the alternative is a new non-member way for the operator to send a message, which is a change to the room rules and bigger than it sounds.
 - **Whether themes will really share one contract.** The mockups were drawn against invented data. P4 and P5 are the proof; if the second theme forces changes to the model, the contract was drawn too narrowly and should be widened then, before a third theme exists.
+
+When a worker completed its startup prompt but could not join because its room was down, the needs list offers **Bring room up**. Confirm to reopen the room and queue a restart of that worker in the same session. The portal does not install a service, start a fresh conversation, or retry a rejected or uncertain startup prompt. In a terminal run `tt room up <worker>`, or open the room in chat and run `/up <worker>`.

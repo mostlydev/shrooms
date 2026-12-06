@@ -156,6 +156,7 @@
     if (need.kind === "lost_agent" && need.subject_id) {
       return memberLabelAcrossRooms(need.subject_id, room) + " is lost";
     }
+    if (need.room_down) return text(need.summary);
     if (need.kind === "held_worker") {
       // A worker that is a member of its room is named as that member, which
       // needs only the room. Otherwise the workers section names it, when the

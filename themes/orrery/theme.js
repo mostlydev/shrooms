@@ -34,6 +34,7 @@
     "keeper.assign": "Assign",
     "worker.resume": "Resume",
     "worker.restart": "Restart…",
+    "room.up": "Bring room up",
     "worker.pause": "Pause…",
     "worker.stop": "Stop…",
     "worker.remove": "Remove…",
@@ -41,7 +42,7 @@
   };
   // The catalogue's own "confirm" decides; this list only adds caution, never removes it.
   var ALWAYS_CONFIRM = {
-    "worker.restart": true, "worker.pause": true, "worker.stop": true, "worker.remove": true, "worker.interrupt": true
+    "room.up": true, "worker.restart": true, "worker.pause": true, "worker.stop": true, "worker.remove": true, "worker.interrupt": true
   };
   // Actions that need words from the operator open an inline field instead of acting on one click.
   var NEEDS_TEXT = { "blocker.answer": true, "goal.close": true };
@@ -520,6 +521,8 @@
   function needArgs(need, name) {
     var subject = str(need.subject_id);
     if (!subject) return null;
+    if (name === "room.up") return need.room_id && need.kind === "held_worker"
+      ? { room_id: need.room_id, worker_id: subject } : null;
     if (name.indexOf("worker.") === 0) return WORKER_NEED_KINDS[need.kind] ? workerArgs(subject) : null;
     if (name === "goal.confirm") return need.room_id ? goalConfirmArgs(need.room_id, subject) : null;
     if (name === "blocker.confirm") return need.room_id ? blockerConfirmArgs(need.room_id, subject) : null;

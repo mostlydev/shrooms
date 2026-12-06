@@ -19,6 +19,7 @@
       "goal.close",
       "worker.resume",
       "worker.restart",
+      "room.up",
       "worker.pause",
       "worker.stop",
       "worker.remove"

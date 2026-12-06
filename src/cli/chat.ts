@@ -1,3 +1,4 @@
+import { bringWorkerRoomUp } from "../server/down-room-recovery.js";
 import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
 import { formatProfileGc } from "./gc.js";
@@ -584,11 +585,13 @@ export async function runChatSession(
         member.process_liveness !== "gone" && (member.status === "active" || member.process_liveness === "alive"));
       const agents = members.filter(member => member.session_kind !== HUMAN_CHAT_SESSION_KIND).length;
       const consoles = members.length - agents;
-      const counts = headlessCounts(headlessInRoom(room));
+      const workers = headlessInRoom(room);
+      const counts = headlessCounts(workers);
+      const recovery_workers = workers.filter(worker => worker.can_bring_room_up && worker.down_room_id === room.room_id).map(worker => worker.worker_id);
       return { id: room.room_id, path: room.canonical_path, name: roomShortName(room), agents, consoles,
         active: Boolean(room.lifecycle || room.move) || members.length > 0 || counts.headless > 0 || counts.held > 0 ||
           counts.missing > 0 || blockerCount(room.room_id) > 0,
-        lifecycle: room.lifecycle, move: room.move, ...counts,
+        lifecycle: room.lifecycle, move: room.move, recovery_workers, ...counts,
         open_blockers: blockerCount(room.room_id),
         last_activity_at: runtime.commands.getRoomActivity({ room_id: room.room_id }).last_event_at ?? "",
         unread: room.room_id === roomId ? 0 : personalUnread(room.room_id) };
@@ -2313,7 +2316,21 @@ export async function runChatSession(
         return;
       }
       case "up": {
-        if (args.trim()) { print("Usage: /up"); return; }
+        if (args.trim()) {
+          const workerId = args.trim();
+          void bringWorkerRoomUp(runtime.commands, resolveDataDir(), {
+            worker_id: workerId, expected_room_id: roomId, actor: selfId, process_metadata: identity.process_metadata
+          }).then(result => {
+            if (closed) return;
+            print(`Room reopened. Same-session restart queued for ${sanitizeChatText(result.worker_id)}.`);
+            refreshHeadless(true);
+            refreshMembers();
+            redraw();
+          }).catch(error => {
+            if (!closed) print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          });
+          return;
+        }
         if (!roomDownStatusLine(runtime.commands.getRoomDown(roomId))) {
           print("Room is already open.");
           return;
@@ -2443,7 +2460,7 @@ export async function runChatSession(
           const headlessNote = parts.map((part) => ` · ${part}`).join("");
           return room.open === false
             ? `  #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  not open${headlessNote} · /go ${sanitizeChatText(room.open_path ?? room.path)}`
-            : `${room.id === roomId ? "*" : " "} #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  ${room.agents} agents · ${room.consoles} consoles${headlessNote}${room.unread ? ` · ${room.unread} for you` : ""} · ${room.id}`;
+            : `${room.id === roomId ? "*" : " "} #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  ${room.agents} agents · ${room.consoles} consoles${headlessNote}${room.recovery_workers?.map(worker => ` · Bring room up: /up ${sanitizeChatText(worker)}`).join("") ?? ""}${room.unread ? ` · ${room.unread} for you` : ""} · ${room.id}`;
         }), ...(headless.notice ? [sanitizeChatText(headless.notice)] : []),
           "Open with /rooms <room-id>. /go stays within this repository."].join("\n"));
         return;

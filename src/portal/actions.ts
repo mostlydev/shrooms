@@ -1,3 +1,6 @@
+import { bringWorkerRoomUp, DOWN_ROOM_WORKER_REASON } from "../server/down-room-recovery.js";
+import { folderMissing } from "../server/snapshot.js";
+import type { WorkerSpec } from "../server/adapter.js";
 import { createHash } from "node:crypto";
 import { TalkingStickCommands } from "../commands.js";
 import { isProtocolError, isSqliteBusy, ProtocolError } from "../errors.js";
@@ -12,6 +15,7 @@ import { createSystemWakeTransport } from "../wake.js";
 const actionInfo = {
   "blocker.answer": false,
   "room.message": false,
+  "room.up": true,
   "keeper.message": false,
   "keeper.assign": false,
   "goal.confirm": false,
@@ -37,6 +41,7 @@ type Request = { requestId: string; confirmed: boolean; input: ActionInput };
 type ActionInput =
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
   | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string } }
+  | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
@@ -79,6 +84,13 @@ function parseRequest(name: ActionName, value: unknown): Request {
       const args = object(root.args, ["room_id", "body", "to_agent_id"]);
       input = { name, args: { room_id: scope(args), body: string(args, "body", 4096),
         ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }) } };
+      break;
+    }
+    case "room.up": {
+      const args = object(root.args, ["room_id", "worker_id"]);
+      const workerId = string(args, "worker_id", 48);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(workerId)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
+      input = { name, args: { room_id: scope(args), worker_id: workerId } };
       break;
     }
     case "keeper.message": {
@@ -220,13 +232,25 @@ export class PortalActions {
   }
 
   private async execute(input: ActionInput): Promise<unknown> {
+    if (input.name === "room.up") {
+      return bringWorkerRoomUp(this.roomCommands(), this.dataDir, { worker_id: input.args.worker_id,
+        expected_room_id: input.args.room_id, actor: this.operator.agent_id, at: new Date(this.now()).toISOString() });
+    }
     if ("worker_id" in input.args) {
       const store = new ServerStore(serverDatabasePath(prepareServerRoot(this.dataDir).dir));
       try {
         const { worker_id } = input.args;
-        if (!store.worker(worker_id)) throw new ProtocolError("invalid_input", `No worker named ${worker_id}.`);
+        const current = store.worker(worker_id);
+        if (!current) throw new ProtocolError("invalid_input", `No worker named ${worker_id}.`);
         const action = input.name === "worker.resume" ? "resume" : input.name === "worker.restart" ? "restart" :
           input.name === "worker.pause" ? "pause" : "stop";
+        if ((action === "restart" || action === "resume") && current.hold_reason) {
+          const cwd = (JSON.parse(current.spec_json) as WorkerSpec).cwd;
+          const room = this.roomCommands().peekRoomForPath({ context_path: cwd }).room;
+          if (room?.lifecycle === "down" && !folderMissing(cwd)) {
+            throw new ProtocolError("room_down", `${DOWN_ROOM_WORKER_REASON} Bring the room up first.`);
+          }
+        }
         const worker = requestWorkerControl(store, action, worker_id, this.operator.agent_id, new Date(this.now()).toISOString());
         return { worker_id, desired: worker.desired, desired_version: worker.desired_version, restart_pending: Boolean(worker.restart_next) };
       } finally { store.close(); }

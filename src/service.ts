@@ -4718,9 +4718,13 @@ export class TalkingStickService {
     });
   }
 
-  activateRoom(roomId: string, actor: string, processMetadata?: ProcessMetadata): void {
+  activateRoom(roomId: string, actor: string, processMetadata?: ProcessMetadata, expectedDownAttempt?: string): void {
     this.writeTransaction(() => {
       const phase = this.roomDown.phase(roomId);
+      if (expectedDownAttempt !== undefined &&
+          (phase !== "down" || this.roomDown.progress(roomId)?.attempt_id !== expectedDownAttempt)) {
+        throw new ProtocolError("stale_down_attempt", "The room is no longer down for that shutdown attempt.");
+      }
       if (!phase) return;
       const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
       this.reopenRoomLocked(this.requireRoom(roomId), actor, undefined, keeperAlias);

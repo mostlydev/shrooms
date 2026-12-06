@@ -1,3 +1,6 @@
+import { resolveDataDir } from "../config.js";
+import { bringWorkerRoomUp, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
+import { readServerSnapshot } from "../server/snapshot.js";
 import { compactOpenItems, reconfirmLabel } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { ProtocolError } from "../errors.js";
@@ -42,6 +45,13 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
     case "ensure": return ensureRoom(runtime, parsed, target);
     case "list": return hasOption(parsed, "all") ? listHostRooms(runtime, parsed) : listRooms(runtime, parsed, target);
     case "move": return handleRoomMove(runtime, parsed, target, () => briefTarget(runtime, parsed, undefined, true));
+    case "up": {
+      if (!target || rest.length || hasOption(parsed, "agent")) throw new Error("Usage: tt room up <held-worker> (no --agent)");
+      const actor = deriveCliIdentity(parsed);
+      return bringWorkerRoomUp(runtime.commands, resolveDataDir(), {
+        worker_id: target, actor: actor.agent_id, process_metadata: actor.process_metadata
+      }).then(result => printResult(parsed, result, () => `Room reopened. Same-session restart queued for ${result.worker_id}.`));
+    }
     case "down": return handleRoomDown(runtime, parsed, () => briefTarget(runtime, parsed, target, hasOption(parsed, "print")));
     case "brief": return briefRoom(runtime, parsed, target);
     case "adopt": return adoptRoom(runtime, parsed, target);
@@ -53,7 +63,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
         () => briefTarget(runtime, parsed, undefined)
       );
     default:
-      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\n${ROOM_MOVE_USAGE}`);
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
   }
 }
 
@@ -544,6 +554,7 @@ interface RoomListing {
   /** Live agents (not chat consoles), so a harness knows who works where. */
   agents: string[];
   keeper: RoomKeeperSummary | null;
+  next_steps?: string[];
 }
 
 type ListedLostMember = Pick<LostMember, "agent_id" | "harness_name" | "process_kind" | "process_liveness" | "hook_reason" | "lost_at"> &
@@ -581,12 +592,27 @@ function excerpt(text: string): string {
   return flat.length > HANDOFF_EXCERPT_CHARS ? `${flat.slice(0, HANDOFF_EXCERPT_CHARS - 1)}…` : flat;
 }
 
+function roomRecoverySteps(rooms: readonly PathRoom[]): Map<string, string[]> {
+  const next = new Map<string, string[]>();
+  if (!rooms.some(room => room.lifecycle === "down")) return next;
+  const snapshot = readServerSnapshot(resolveDataDir());
+  if (snapshot.kind !== "ready") return next;
+  for (const worker of snapshot.workers) {
+    if (!worker.down_room_id || !worker.can_bring_room_up) continue;
+    const command = downRoomRecoveryCommand(worker.worker_id);
+    next.set(worker.down_room_id, [...(next.get(worker.down_room_id) ?? []), `Bring room up: ${command}`]);
+  }
+  return next;
+}
+
 // Every room on this host with someone in it, newest activity first, for an
 // observer outside any repository. Reads only: it never joins a room.
 function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
   const counts = new Map(runtime.commands.getBlockerCounts().map(row => [row.room_id, row.count]));
   const goalCounts = new Map(runtime.commands.getGoalCounts().map(row => [row.room_id, row.count]));
-  const rooms = runtime.commands.listRooms({}).rooms
+  const candidates = runtime.commands.listRooms({}).rooms;
+  const next = roomRecoverySteps(candidates);
+  const rooms = candidates
     .filter((room) => room.state !== "closed")
     .map((room) => {
       const members = liveMembers(runtime, room.room_id);
@@ -599,6 +625,7 @@ function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
         canonical_path: room.canonical_path,
         state: room.state,
         lifecycle: room.lifecycle,
+        ...(next.has(room.room_id) ? { next_steps: next.get(room.room_id) } : {}),
         owner: room.owner,
         open_blockers: counts.get(room.room_id) ?? 0,
         open_goals: goalCounts.get(room.room_id) ?? 0,
@@ -629,6 +656,7 @@ function listHostRooms(runtime: Runtime, parsed: ParsedCommand): void {
         .filter(Boolean).join(", ");
       const lines = [`#${room.name}  ${who}${room.owner ? `  stick=${room.owner}${room.state === "stale_owner" ? " (stale)" : ""}` : ""}  ${room.lifecycle ? `${room.lifecycle} · ` : ""}active ${formatRelativeTime(room.last_activity_at)}`,
         `  ${room.canonical_path}  ${room.room_id}`];
+      for (const step of room.next_steps ?? []) lines.push(`  ${step}`);
       lines.push(...formatLostMembers(room.lost_members).map((line) => `  ${line}`));
       if (room.keeper) lines.push(`  ${formatKeeper(room.keeper)}`);
       if (room.open_goals) lines.push(`  ${room.open_goals} open goal${room.open_goals === 1 ? "" : "s"}`);
@@ -873,6 +901,7 @@ function listRooms(runtime: Runtime, parsed: ParsedCommand, target: string | und
     const clash = open.some((other) => other !== room && other.canonical_path !== anchor && roomShortName(other) === base);
     names.set(room.room_id, clash ? path.relative(anchor, room.canonical_path).split(path.sep).join("/") : base);
   }
+  const next = roomRecoverySteps(open);
   const rooms: RoomListing[] = open.map((room) => ({
     name: names.get(room.room_id)!,
     room_id: room.room_id,
@@ -882,6 +911,7 @@ function listRooms(runtime: Runtime, parsed: ParsedCommand, target: string | und
     kind: room.canonical_path === anchor ? "root" as const
       : fs.existsSync(declarationFile(room.canonical_path)) ? "declared" as const : "legacy" as const,
     current: room.room_id === currentId,
+    ...(next.has(room.room_id) ? { next_steps: next.get(room.room_id) } : {}),
     keeper: runtime.commands.getRoomKeeper(room.room_id),
     agents: liveMembers(runtime, room.room_id)
       .filter((member) => member.session_kind !== HUMAN_CHAT_SESSION_KIND)
@@ -889,7 +919,7 @@ function listRooms(runtime: Runtime, parsed: ParsedCommand, target: string | und
   }));
   printResult(parsed, { anchor, rooms }, () => rooms.length === 0
     ? `No rooms under ${anchor}.`
-    : rooms.map((room) => `${room.current ? "*" : " "} #${room.name}  ${room.kind}  ${room.agents.join(", ") || "no agents"}${room.owner ? `  stick=${room.owner}` : ""}${room.keeper ? `  keeper ${room.keeper.alias}` : ""}  ${room.canonical_path}  ${room.room_id}`).join("\n"));
+    : rooms.map((room) => `${room.current ? "*" : " "} #${room.name}  ${room.kind}  ${room.agents.join(", ") || "no agents"}${room.owner ? `  stick=${room.owner}` : ""}${room.keeper ? `  keeper ${room.keeper.alias}` : ""}  ${room.canonical_path}  ${room.room_id}${room.next_steps ? ` · down · ${room.next_steps.join(" · ")}` : ""}`).join("\n"));
 }
 
 // Declare an existing legacy room's directory and key the room to it, keeping
