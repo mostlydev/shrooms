@@ -42,6 +42,8 @@ To remove a declared room's `.talking-stick/room.toml` and delete its room histo
 ```sh
 rooms keeper list --json                         # every registered inbox: reachable, last ack, rooms and sets it keeps
 rooms keeper open <alias> [--harness claude|codex] [--print] # operator shell only (refused in agent sessions unless --print): open a desktop keeper session
+rooms keeper start <alias> [--restricted|--full] [--no-remote] # operator shell only: start a Claude keeper on the rooms server; it registers itself
+rooms keeper stop <alias> | restart <alias>      # operator shell only: stop a server-run keeper and remove its inbox, or restart it in the same session
 rooms keeper register <alias>                    # register this session's native inbox outside rooms
 rooms keeper unregister <alias>                  # clear the inbox, its room designations, and its saved-set approvals
 rooms keeper set <alias> --in <room>             # designate (or request local browser approval for) one room

@@ -63,6 +63,16 @@ export function keeperOpenLine(alias: string): string {
   return `Use the rooms-keeper skill. Run: rooms keeper register ${keeperOpenAlias(alias)}`;
 }
 
+/**
+ * The line the server sends a keeper it runs. A restricted keeper is allowed
+ * the bare command only, so the line asks for exactly that: a chained or
+ * path-qualified variant would be declined and leave it unregistered.
+ */
+export function keeperServerLine(alias: string): string {
+  const command = `rooms keeper register ${keeperOpenAlias(alias)}`;
+  return `Use the rooms-keeper skill. Run this one command exactly as written, on its own, with nothing added before or after it: ${command}`;
+}
+
 export function keeperOpenUrl(harness: KeeperOpenHarness, alias: string, folder: string): string {
   const line = encodeURIComponent(keeperOpenLine(alias));
   const dir = encodeURIComponent(folder);

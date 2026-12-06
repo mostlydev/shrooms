@@ -1,0 +1,249 @@
+import fs from "node:fs";
+import path from "node:path";
+import { ProtocolError } from "./errors.js";
+import { keeperOpenAlias, planKeeperOpen } from "./keeper-open.js";
+import type { Harness, WorkerSpec } from "./server/adapter.js";
+import { preflightWorkerExecutable } from "./server/executable.js";
+import { prepareServerRoot } from "./server/root.js";
+import { hasUnrestrictedPermissions, readServerSnapshot } from "./server/snapshot.js";
+import { ServerStore, serverDatabasePath, type HoldReason } from "./server/state.js";
+import { requestWorkerControl } from "./server/worker-control.js";
+import { openSqlite } from "./sqlite.js";
+
+// Keepers the rooms server starts and keeps alive. Each is a server worker
+// whose spec names a keeper alias: the session joins no room and registers its
+// own keeper inbox. The CLI, chat and portal all change them through here.
+
+const WORKER_PREFIX = "keeper-";
+/** A worker name holds 48 characters, the prefix included. */
+const MAX_ALIAS = 48 - WORKER_PREFIX.length;
+
+export function serverKeeperWorkerId(alias: string): string {
+  return WORKER_PREFIX + keeperOpenAlias(alias);
+}
+
+export interface ServerKeeper {
+  alias: string;
+  harness: Harness;
+  worker_id: string;
+  desired: "running" | "paused" | "stopped";
+  hold_reason: HoldReason | null;
+  /** The running generation's state, or null when none runs. */
+  state: string | null;
+  restricted: boolean;
+  /** on: the link opens it. off: not asked for. unavailable: asked for and refused. pending: not answered yet. */
+  remote: "on" | "off" | "unavailable" | "pending";
+  remote_url: string | null;
+}
+
+interface KeeperRow {
+  worker_id: string; spec_json: string; desired: ServerKeeper["desired"]; hold_reason: HoldReason | null;
+  state: string | null; generation: number | null; remote_url: string | null; remote_error: string | null; remote_generation: number | null;
+}
+
+function view(row: KeeperRow): ServerKeeper | null {
+  let spec: WorkerSpec;
+  try { spec = JSON.parse(row.spec_json) as WorkerSpec; } catch { return null; }
+  if (!spec.keeper) return null;
+  // Only what the running generation reported counts: an earlier one's entry is kept just to be reattached.
+  const answered = row.desired === "running" && row.generation !== null && row.remote_generation === row.generation;
+  const remote = !spec.keeper.remote_control ? "off"
+    : !answered ? "pending" : row.remote_error ? "unavailable" : row.remote_url ? "on" : "pending";
+  return {
+    alias: spec.keeper.alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, hold_reason: row.hold_reason, state: row.state,
+    restricted: !hasUnrestrictedPermissions(spec.permissions),
+    remote, remote_url: remote === "on" ? row.remote_url : null
+  };
+}
+
+const KEEPER_ROWS = `SELECT w.worker_id, w.spec_json, w.desired, w.hold_reason, k.remote_url, k.remote_error,
+  k.generation AS remote_generation, g.state, g.generation
+  FROM workers w LEFT JOIN keeper_sessions k ON k.worker_id = w.worker_id
+  LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.ended_at IS NULL
+    AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = w.worker_id)
+  WHERE w.worker_id LIKE 'keeper-%' ORDER BY w.worker_id`;
+
+/** Every keeper the server runs. Read-only: it creates no server state and answers nothing when there is none. */
+export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = process.env): ServerKeeper[] {
+  let database: string;
+  try {
+    const snapshot = readServerSnapshot(dataDir, { env });
+    if (snapshot.kind !== "ready") return [];
+    database = serverDatabasePath(prepareServerRoot(dataDir, env).dir);
+  } catch {
+    return [];
+  }
+  try {
+    const db = openSqlite(database, { readonly: true, timeout: 25 });
+    try {
+      return db.prepare<[], KeeperRow>(KEEPER_ROWS).all().map(view).filter((keeper): keeper is ServerKeeper => keeper !== null);
+    } finally {
+      db.close();
+    }
+  } catch {
+    // A server database from before keepers has no keeper table.
+    return [];
+  }
+}
+
+function openStore(dataDir: string, env: NodeJS.ProcessEnv): ServerStore {
+  const snapshot = readServerSnapshot(dataDir, { env });
+  if (snapshot.kind !== "ready" || snapshot.daemon !== "running") {
+    throw new ProtocolError("server_not_running",
+      "The rooms server is not running, so it cannot keep a keeper alive. Start it with `rooms server run` " +
+      "(`rooms up --headless` starts it on macOS), or open a desktop keeper with `rooms keeper open <name>`.");
+  }
+  return new ServerStore(serverDatabasePath(prepareServerRoot(dataDir, env).dir));
+}
+
+function current(store: ServerStore, alias: string): ServerKeeper | null {
+  const row = store.db.prepare<[string], KeeperRow>(KEEPER_ROWS.replace("WHERE w.worker_id LIKE 'keeper-%'", "WHERE w.worker_id = ?"))
+    .get(serverKeeperWorkerId(alias));
+  return row ? view(row) : null;
+}
+
+function ensureFolder(folder: string): void {
+  const existing = fs.lstatSync(folder, { throwIfNoEntry: false });
+  if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    throw new ProtocolError("invalid_input", `The keepers folder ${folder} is not a plain directory. Remove it and try again.`);
+  }
+  if (!existing) fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+}
+
+export interface StartServerKeeperInput {
+  alias: string;
+  actor: string;
+  /** Which harness runs it. Only Claude Code can be started this way for now. */
+  harness?: Harness;
+  /** Lets the keeper use tools without asking. The default declines anything but room commands and reads. */
+  full?: boolean;
+  /** False starts it without the harness's remote access. */
+  remote?: boolean;
+  /** The alias's registered inbox, if any: whether its session is alive. */
+  registration: { reachable: boolean } | null;
+  roomCovers: (folder: string) => boolean;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  now?: () => string;
+}
+
+/**
+ * Starts a keeper the server keeps alive, or continues one it already has.
+ * An alias some other live session holds is refused. One whose record the
+ * server still has is taken up again in its own session.
+ */
+export function startServerKeeper(dataDir: string, input: StartServerKeeperInput): { status: "started" | "resumed" | "running"; keeper: ServerKeeper } {
+  const env = input.env ?? process.env;
+  const alias = keeperOpenAlias(input.alias);
+  if ((input.harness ?? "claude") !== "claude") {
+    throw new ProtocolError("invalid_input",
+      `The server can start a Claude keeper only. For ${input.harness}, open a session yourself: rooms keeper open ${alias} --harness ${input.harness}.`);
+  }
+  if (alias.length > MAX_ALIAS) {
+    throw new ProtocolError("invalid_input", `A server-run keeper's name holds up to ${MAX_ALIAS} characters.`);
+  }
+  const at = (input.now ?? (() => new Date().toISOString()))();
+  const store = openStore(dataDir, env);
+  try {
+    // One write from the check to the change, so the server cannot retire the record in between.
+    return store.transaction(() => startInStore(store, dataDir, input, env, alias, at));
+  } finally {
+    store.close();
+  }
+}
+
+function startInStore(store: ServerStore, dataDir: string, input: StartServerKeeperInput, env: NodeJS.ProcessEnv,
+  alias: string, at: string): { status: "started" | "resumed" | "running"; keeper: ServerKeeper } {
+  {
+    const workerId = serverKeeperWorkerId(alias);
+    const existing = current(store, alias);
+    if (existing) {
+      if (existing.desired === "stopped") {
+        throw new ProtocolError("target_active", `Keeper ${alias} is still stopping. Try again in a few seconds.`);
+      }
+      if (existing.desired === "running" && !existing.hold_reason) return { status: "running", keeper: existing };
+      // Paused or held: the same session and remote entry continue.
+      requestWorkerControl(store, "resume", workerId, input.actor, at);
+      return { status: "resumed", keeper: current(store, alias)! };
+    }
+    if (store.worker(workerId)) {
+      throw new ProtocolError("invalid_input", `A worker named ${workerId} already exists and is not a keeper. Choose another name.`);
+    }
+    if (input.registration) {
+      throw new ProtocolError("keeper_alias_in_use", input.registration.reachable
+        ? `A keeper named ${alias} is already registered and reachable. Choose another name.`
+        : `A keeper named ${alias} is registered to a session that is not running. Reopen that session, ` +
+          `or remove it with rooms keeper unregister ${alias}, then start again.`);
+    }
+    const plan = planKeeperOpen({ alias, harness: "claude", dataDir, homeDir: input.homeDir, aliasTaken: () => false, roomCovers: input.roomCovers });
+    // A rehearsal keeps its keeper sessions out of the real keepers folder.
+    const override = env.TT_KEEPERS_DIR?.trim();
+    const folder = override ? path.resolve(override) : plan.folder;
+    if (override && input.roomCovers(folder)) {
+      throw new ProtocolError("invalid_input", `The keepers folder ${folder} is inside a room. A keeper session cannot start there.`);
+    }
+    ensureFolder(folder);
+    const spec: WorkerSpec = {
+      worker_id: workerId, harness: "claude", cwd: fs.realpathSync(folder),
+      permissions: { harness: "claude", mode: input.full ? "bypassPermissions" : "default" },
+      env: env.PATH ? [{ name: "PATH", from: "literal", value: env.PATH }] : [],
+      keeper: { alias, remote_control: input.remote !== false }
+    };
+    preflightWorkerExecutable(spec);
+    store.addWorker(spec, input.actor, at);
+    return { status: "started", keeper: current(store, alias)! };
+  }
+}
+
+function existingKeeper(store: ServerStore, alias: string): ServerKeeper {
+  const keeper = current(store, alias);
+  if (!keeper) {
+    throw new ProtocolError("unknown_target",
+      `The server runs no keeper named ${keeperOpenAlias(alias)}. \`rooms keeper list\` shows every keeper; a desktop keeper is stopped by closing its session.`);
+  }
+  return keeper;
+}
+
+/** Asks the server to stop a keeper. Once its process is gone the server unregisters its inbox and forgets it. */
+export function stopServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string }): ServerKeeper {
+  const store = openStore(dataDir, input.env ?? process.env);
+  try {
+    return store.transaction(() => {
+      const keeper = existingKeeper(store, input.alias);
+      requestWorkerControl(store, "stop", keeper.worker_id, input.actor, (input.now ?? (() => new Date().toISOString()))());
+      return { ...keeper, desired: "stopped" as const };
+    });
+  } finally {
+    store.close();
+  }
+}
+
+/** Restarts a keeper in the same session, so its conversation and remote entry continue. */
+export function restartServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string }): ServerKeeper {
+  const store = openStore(dataDir, input.env ?? process.env);
+  try {
+    return store.transaction(() => {
+      const keeper = existingKeeper(store, input.alias);
+      // A keeper being stopped is about to be forgotten; bringing it back here would race that.
+      if (keeper.desired === "stopped") {
+        throw new ProtocolError("target_active", `Keeper ${keeper.alias} is stopping. Start it again with rooms keeper start ${keeper.alias} once it is gone.`);
+      }
+      const at = (input.now ?? (() => new Date().toISOString()))();
+      if (keeper.desired !== "running" || keeper.hold_reason) requestWorkerControl(store, "resume", keeper.worker_id, input.actor, at);
+      else requestWorkerControl(store, "restart", keeper.worker_id, input.actor, at);
+      return current(store, input.alias)!;
+    });
+  } finally {
+    store.close();
+  }
+}
+
+/** One line of status for a keeper the server runs. */
+export function serverKeeperLine(keeper: ServerKeeper): string {
+  const state = keeper.desired === "stopped" ? "stopping"
+    : keeper.hold_reason ? `held: ${keeper.hold_reason}` : keeper.desired === "paused" ? "paused" : keeper.state ?? "starting";
+  const remote = keeper.remote === "on" ? `Remote Control ${keeper.remote_url}`
+    : keeper.remote === "off" ? "Remote Control off"
+      : keeper.remote === "unavailable" ? "Remote Control unavailable" : "Remote Control pending";
+  return `server-run · ${state} · ${keeper.restricted ? "restricted" : "full access"} · ${remote}`;
+}

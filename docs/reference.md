@@ -51,6 +51,8 @@ tt archive <room>                             # hide an unused room without dele
 tt restore <room>                             # restore the exact archived room
 tt room list --archived                       # list archived rooms
 tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open a desktop session ready to register as that keeper
+tt keeper start <alias> [--restricted|--full] [--no-remote] # operator shell: start a Claude keeper on the server; it registers itself
+tt keeper stop <alias> | restart <alias>                  # operator shell: stop a server-run keeper and remove its inbox, or restart it in the same session
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
@@ -534,7 +536,47 @@ outside all rooms:
 tt keeper register launch-manager
 ```
 
-The operator can start that session from a shell on macOS:
+The server can start and keep that session for you. Nothing has to be typed
+into it:
+
+```sh
+tt keeper start launch-manager     # a headless Claude Code session, kept alive by the rooms server
+tt keeper list                     # shows it as "server-run", with its Remote Control link
+tt keeper restart launch-manager   # same session, same conversation
+tt keeper stop launch-manager      # ends the session and removes its inbox
+```
+
+`tt keeper start` needs the rooms server running (`tt server run`; on macOS
+`tt up --headless` starts it). The server starts a Claude Code session in
+`~/.local/share/rooms-keepers`, sends it the registration line, and restarts
+it in the same session if it exits or the server restarts. The session joins
+no room. It runs on the operator's Claude subscription login and uses tokens
+whenever it handles a notice or a message.
+
+- **Access.** By default the keeper is restricted: it runs `rooms` and `tt`
+  commands and reads files without asking, and every other tool request is
+  declined and listed by `tt server approvals`. `--full` lets it use tools
+  without asking, with your account's access.
+- **Remote Control.** The session appears in Claude's session list on your
+  other devices as `keeper <alias>`, and `tt keeper list` prints its link. A
+  restart keeps the same entry. If Remote Control cannot be turned on, the
+  keeper still runs and the list says `Remote Control unavailable`.
+  `--no-remote` starts it without Remote Control.
+- **Names.** The command refuses a name that another session has registered.
+  For one whose session is gone, reopen that session or run
+  `tt keeper unregister <alias>` first. Starting a name the server already
+  runs continues that keeper if it was held or paused.
+- **Holds.** A keeper that cannot sign in or register is held like any worker
+  and shows in `tt server status` as `keeper-<alias>`. Fix the cause, then run
+  `tt keeper start <alias>` or `tt keeper restart <alias>`.
+- **Stop.** `tt keeper stop` ends the process, unregisters the inbox with its
+  room designations, and removes the server's record. The Remote Control entry
+  stays in Claude's session list until you archive it there.
+
+These commands run from an operator shell, not from an agent session. Only
+Claude Code can be started this way; use `tt keeper open` for Codex.
+
+The operator can also open a desktop session from a shell on macOS:
 
 ```sh
 tt keeper open launch-manager                 # Claude desktop app
@@ -1119,7 +1161,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/restore [room]` | Restore an archived room, or choose from the archive |
 | `/delete [room]` | Open Delete for the named room; confirm the name and loss of history in place |
 | `/who actions [member-or-worker]` | Open the room's member and worker actions |
-| `/keeper [list\|set [alias]\|clear]` | Show this room's keeper. `list` prints every registered inbox. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
+| `/keeper [list\|set [alias]\|clear\|start <alias>\|stop <alias>\|restart <alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, and `restart` restarts it in the same session. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |

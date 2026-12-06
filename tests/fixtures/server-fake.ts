@@ -44,6 +44,14 @@ export class FakeHandle implements WorkerHandle {
     return "interrupted";
   }
   async answerApproval(id: string, decision: "allow" | "deny"): Promise<void> { this.answers.push({ id, decision }); }
+  /** What each remote-control request was asked, and how the next ones answer. */
+  readonly remoteCalls: Array<{ enabled: boolean; name?: string; reattach_session_id?: string }> = [];
+  remote: (input: { reattach_session_id?: string }) => Promise<{ remote_session_id: string; url: string } | null> =
+    async () => ({ remote_session_id: `remote-${this.pid}`, url: `https://remote.example/${this.pid}` });
+  async remoteControl(input: { enabled: boolean; name?: string; reattach_session_id?: string }): Promise<{ remote_session_id: string; url: string } | null> {
+    this.remoteCalls.push(input);
+    return this.remote(input);
+  }
   async probe(): Promise<"alive" | "gone" | "unknown"> { return this.liveness; }
   async stop(): Promise<void> {
     this.stopped = true;
@@ -61,6 +69,8 @@ export class FakeAdapter implements HarnessAdapter {
   failStartWith: ((spec: WorkerSpec) => Error | null) | null = null;
   /** Resolves a start only when the test releases it. */
   holdStart: Promise<void> | null = null;
+  /** Applied to each new handle before start resolves. */
+  prepare: ((handle: FakeHandle) => void) | null = null;
   private nextPid = 1000;
 
   constructor(harness: Harness = "claude") {
@@ -87,6 +97,7 @@ export class FakeAdapter implements HarnessAdapter {
     const failure = this.failStartWith?.(spec);
     if (failure) throw failure;
     const handle = new FakeHandle(spec, generation, pid);
+    this.prepare?.(handle);
     this.handles.push(handle);
     return handle;
   }

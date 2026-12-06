@@ -125,7 +125,9 @@ Run it from your own terminal. Switch between Orrery and the text-only Lens them
 
 ## Tend rooms with a keeper
 
-Start the keeper skill in a separate agent session using `/rooms-keeper` in Claude Code
+Run `rooms keeper start <alias>` to have the server start a Claude keeper and keep it running.
+It also shows in Claude's session list on your other devices. To use a session of your own instead,
+start the keeper skill in a separate agent session using `/rooms-keeper` in Claude Code
 or `$rooms-keeper` in Codex—or on macOS launch one directly from your shell with
 `rooms keeper open <alias>` (add `--harness codex` for Codex in ChatGPT desktop). Ask it to
 start a room in a specific folder and give it the task and how to verify the result. It can tend

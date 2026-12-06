@@ -5743,6 +5743,42 @@ export class TalkingStickService {
   }
 
   /**
+   * Whether this alias is registered by this exact process of this native
+   * session. A resumed session keeps its id, so the process is what tells one
+   * start's registration from an earlier one's.
+   */
+  keeperRegisteredTo(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean {
+    const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+    return Boolean(inbox && this.serverKeeperProcess(inbox, [input]) && this.keeperAlive(inbox));
+  }
+
+  /** Whether one of these local Claude processes, each paired with its own session, made this registration. */
+  private serverKeeperProcess(inbox: KeeperInboxRow,
+    processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): boolean {
+    if (inbox.host_id !== this.hostId || inbox.transport !== "claude_inbox") return false;
+    const started = inbox.process_started_at.trim();
+    return processes.some(process => inbox.harness_session_id === `harness:${process.session_id}` &&
+      inbox.pid === process.pid && started !== "" && started === process.process_started_at.trim());
+  }
+
+  /**
+   * Removes the inbox a keeper the server ran registered for itself, once the
+   * server has stopped it. Nothing is removed when the alias now belongs to
+   * another session.
+   */
+  unregisterServerKeeper(input: {
+    alias: string; processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>;
+  }): boolean {
+    return this.writeTransaction(() => {
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+      // Only a registration made by one of the server's own processes, under that process's session, is the server's to remove.
+      if (!inbox || !this.serverKeeperProcess(inbox, input.processes)) return false;
+      this.deleteKeeperInbox(inbox, WORKER_HOLD_ACTOR);
+      return true;
+    });
+  }
+
+  /**
    * Removes the inbox an operator picked from a list, and only that one: the list
    * may be old by the time they confirm. Nothing is removed when the alias now
    * belongs to another registration or was transferred to another session, or

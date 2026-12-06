@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
-  headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines, holdRemedy, routeHeadlessWorkers, workerState, workersInRoom,
+  headlessBusyMembers, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines, holdRemedy, routeHeadlessWorkers, unopenedHeadlessRooms, workerState, workersInRoom,
   type HeadlessLookups, type HeadlessWorker
 } from "../src/cli/chat-server.js";
 import type { ServerWorkerStatus } from "../src/server/snapshot.js";
@@ -109,6 +109,18 @@ describe("routing headless workers to rooms", () => {
 
     const notJoined = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: [worker()] }, lookups());
     expect(notJoined.workers[0]).toMatchObject({ room_path: "/repo", room_id: "root", agent_id: null });
+  });
+
+  test("a keeper the server runs is no room's worker", () => {
+    const keepers = "/home/op/.local/share/rooms-keepers";
+    const view = routeHeadlessWorkers({ kind: "ready", daemon: "running",
+      workers: [worker(), { ...worker(), worker_id: "keeper-lead", keeper: "lead", cwd: keepers }] },
+      lookups({ roomForPath: (cwd) => cwd === keepers ? { room_path: keepers, room_id: null } : { room_path: "/repo", room_id: "root" } }));
+    // It stays in the view, so a held keeper still reaches the operator, but it opens no room and is no room's worker.
+    expect(view.workers.find((entry) => entry.worker_id === "keeper-lead")).toMatchObject({ keeper: "lead", room_id: null });
+    expect(unopenedHeadlessRooms(new Set(), view)).toEqual([]);
+    expect(workersInRoom(view, { room_id: null, room_path: keepers })).toEqual([]);
+    expect(workersInRoom(view, { room_id: "root", room_path: "/repo" }).map((entry) => entry.worker_id)).toEqual([worker().worker_id]);
   });
 
   test("a reused session id, an ended generation or a departed member never claims a peer", () => {

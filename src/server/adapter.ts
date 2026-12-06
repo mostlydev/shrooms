@@ -42,6 +42,12 @@ export interface WorkerSpec {
   resume_session_id?: string;
   env: EnvReference[];
   /**
+   * Marks a keeper the server runs: an outside session that joins no room and
+   * registers its own keeper inbox under this alias. It gets no server
+   * endpoint, so it is reached through its harness inbox like any keeper.
+   */
+  keeper?: { alias: string; remote_control: boolean };
+  /**
    * Set by the server for one start and never stored: the server's
    * TALKING_STICK_DATA_DIR, and for workers that can take a prompt their
    * server endpoint and delivery token. Adapters build the child's
@@ -141,6 +147,18 @@ export class StartProtocolError extends Error {
   }
 }
 
+/**
+ * The harness answered that remote access cannot be turned on as asked, for
+ * example because the earlier entry can no longer be attached. A timeout or
+ * an unreadable answer is not this: the request may still have taken effect.
+ */
+export class RemoteControlRefused extends Error {
+  constructor(message = "The harness refused remote access.") {
+    super(message);
+    this.name = "RemoteControlRefused";
+  }
+}
+
 export type InputMode = "start_turn" | "steer";
 
 /**
@@ -202,11 +220,21 @@ export interface WorkerHandle {
    * It rejects when the harness no longer has that request pending.
    */
   answerApproval(nativeRequestId: string, decision: "allow" | "deny", note?: string): Promise<void>;
+  /**
+   * Turns the harness's own remote access for this session on or off, where it
+   * has one. Resolves with the remote entry, or null when it was turned off.
+   * Rejects when the harness refused or did not answer.
+   */
+  /** Rejects with RemoteControlRefused only on the harness's own refusal; any other failure leaves the outcome unknown. */
+  remoteControl?(input: { enabled: boolean; name?: string; reattach_session_id?: string }): Promise<RemoteControlEntry | null>;
   /** A non-model liveness check: the process, and a protocol ping where one exists. */
   probe(): Promise<"alive" | "gone" | "unknown">;
   /** Stdin EOF, then the process group, then SIGKILL after the grace. */
   stop(graceMs: number): Promise<void>;
 }
+
+/** The harness's remote entry for one session: its stable id and the page that opens it. */
+export interface RemoteControlEntry { remote_session_id: string; url: string }
 
 /** The child's exact identity, reported the moment it exists. */
 export interface SpawnedProcess {

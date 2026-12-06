@@ -557,3 +557,47 @@ test("an operator or verified keeper can confirm a blocker without joining", () 
       blocker: expect.objectContaining({ blocker_id: second.blocker_id, status: "confirmed" }) }));
   expect(f.service.getRoomState({ room_id: f.roomId }).members.map(member => member.agent_id)).toEqual([MEMBER]);
 });
+
+test("a server-run keeper counts as registered only for the exact local Claude process, and only its own registration is removed", () => {
+  const f = setup();
+  const own = { session_id: "alpha", pid: 4301, process_started_at: "Mon Mar  1 12:00:00 2026" };
+  const claude = (overrides: Partial<VisitorReturnAddressInput> = {}) => f.service.registerKeeper({ alias: "alpha", agent_id: ALPHA,
+    endpoint: { transport: "claude_inbox", address: "/tmp/fixture.sock", secret: "fixture", harness_session_id: "harness:alpha", host_id: HOST,
+      pid: own.pid, process_started_at: ` ${own.process_started_at} `, ...overrides } });
+  const registered = (process = own) => f.service.keeperRegisteredTo({ alias: "Alpha", ...process });
+  const removed = (processes = [own]) => f.service.unregisterServerKeeper({ alias: "alpha", processes });
+  const reset = () => f.service.unregisterKeeper({ alias: "alpha", agent_id: OPERATOR });
+
+  claude();
+  expect(registered()).toBe(true);
+  // The same resumed session in another process, or the same pid started at another time, has not registered.
+  expect(registered({ ...own, pid: own.pid + 1 })).toBe(false);
+  expect(registered({ ...own, process_started_at: "Mon Mar  1 12:00:01 2026" })).toBe(false);
+  expect(registered({ ...own, session_id: "other" })).toBe(false);
+  f.gone.add("harness:alpha");
+  expect(registered()).toBe(false);
+  f.gone.clear();
+
+  // Not the server's to remove: another session, a reused pid, a process paired with another session.
+  expect(removed([{ ...own, session_id: "other" }])).toBe(false);
+  expect(removed([{ ...own, process_started_at: "Mon Mar  1 12:00:01 2026" }])).toBe(false);
+  expect(removed([{ ...own, pid: own.pid + 1 }, { ...own, session_id: "earlier" }])).toBe(false);
+  expect(f.service.listKeepers().map((keeper) => keeper.alias)).toEqual(["alpha"]);
+
+  // The same session and pid on another host, or over another transport, is someone else's registration.
+  f.service.db.prepare("UPDATE keeper_inboxes SET host_id = 'other-host' WHERE alias = 'alpha'").run();
+  expect(registered()).toBe(false);
+  expect(removed()).toBe(false);
+  f.service.db.prepare("UPDATE keeper_inboxes SET host_id = ? WHERE alias = 'alpha'").run(HOST);
+  reset();
+  f.register("alpha", ALPHA);
+  expect(removed([{ session_id: "alpha", pid: f.endpoint("alpha").pid!, process_started_at: "exact start" }])).toBe(false);
+  expect(f.service.listKeepers().map((keeper) => keeper.alias)).toEqual(["alpha"]);
+
+  reset();
+  claude();
+  f.designate("alpha");
+  expect(removed([{ ...own, pid: own.pid + 1 }, own])).toBe(true);
+  expect(f.service.listKeepers()).toEqual([]);
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
+});

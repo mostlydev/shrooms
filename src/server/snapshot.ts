@@ -166,6 +166,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       harness: spec.harness,
       ...(hasUnrestrictedPermissions(spec.permissions) ? { unrestricted: true as const } : {}),
       cwd: spec.cwd,
+      ...(spec.keeper ? { keeper: spec.keeper.alias } : {}),
       desired: row.desired,
       desired_version: row.desired_version,
       hold_reason: effectiveHold,
@@ -217,7 +218,8 @@ export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & 
 
 export function withDownRoomRecovery(workers: readonly ServerWorkerStatus[], downRoom: (cwd: string) => { id: string; at: string | null } | null): ServerWorkerStatus[] {
   return workers.map(worker => {
-    if (worker.desired !== "running" || !worker.hold_reason || worker.folder_missing) return worker;
+    // A keeper belongs to no room, so no room going down explains its hold.
+    if (worker.keeper || worker.desired !== "running" || !worker.hold_reason || worker.folder_missing) return worker;
     let room: ReturnType<typeof downRoom> = null;
     try { room = downRoom(worker.cwd); } catch { /* no room data available */ }
     return room ? { ...worker, down_room_id: room.id,
@@ -235,9 +237,10 @@ export type RoomPresence = (cwd: string) => boolean | null;
  * server database alone. A folder that is gone keeps precedence.
  */
 export function withRoomStaleness<T extends Pick<ServerWorkerStatus, "hold_reason" | "folder_missing" | "hold_boot_count" |
-  "stale" | "stale_reason" | "cwd">>(workers: readonly T[], roomOpen: RoomPresence): T[] {
+  "stale" | "stale_reason" | "cwd"> & { keeper?: string }>(workers: readonly T[], roomOpen: RoomPresence): T[] {
   return workers.map((worker) => {
-    if (!worker.hold_reason || worker.folder_missing) return worker;
+    // A keeper belongs to no room, so a missing room says nothing about it.
+    if (!worker.hold_reason || worker.folder_missing || worker.keeper) return worker;
     let open: boolean | null = null;
     try { open = roomOpen(worker.cwd); } catch { open = null; }
     const reason = staleReason(worker, open);

@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { ClaudeAdapter, resolveClaudeExecutable, type ClaudeAdapterOptions } from "../src/server/adapters/claude.js";
-import type { WorkerEvent, WorkerHandle, WorkerSpec } from "../src/server/adapter.js";
+import { RemoteControlRefused, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../src/server/adapter.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 
@@ -337,4 +337,100 @@ test("reports session_update for non-delta stream, system, and assembled assista
     ["session_update", "i-extra", undefined]
   ]);
   expect(activity.filter(event => event.kind === "session_update").every(event => event.detail === undefined)).toBe(true);
+});
+
+describe("a keeper session", () => {
+  const keeper = { keeper: { alias: "night-desk", remote_control: true } };
+
+  test("pre-approves rooms commands and reading only while restricted", async () => {
+    const restricted = fixture("", keeper);
+    await restricted.start();
+    const argv = restricted.lines()[0].argv as string[];
+    const at = argv.indexOf("--allowedTools");
+    expect(argv.slice(at + 1, at + 6)).toEqual(["Bash(rooms:*)", "Bash(tt:*)", "Read", "Glob", "Grep"]);
+    const full = fixture("", { ...keeper, permissions: { harness: "claude", mode: "bypassPermissions" } });
+    await full.start();
+    expect(full.lines()[0].argv).not.toContain("--allowedTools");
+    const worker = fixture();
+    await worker.start();
+    expect(worker.lines()[0].argv).not.toContain("--allowedTools");
+  });
+
+  test("turns remote access on under its name and reattaches an earlier entry", async () => {
+    const f = fixture("", keeper);
+    const handle = await f.start();
+    await expect(handle.remoteControl!({ enabled: true, name: "keeper night-desk" }))
+      .resolves.toEqual({ remote_session_id: "remote_fixture_1", url: "https://remote.example/code/remote_fixture_1" });
+    await expect(handle.remoteControl!({ enabled: true, name: "keeper night-desk", reattach_session_id: "remote_earlier" }))
+      .resolves.toEqual({ remote_session_id: "remote_earlier", url: "https://remote.example/code/remote_earlier" });
+    const requests = f.lines().filter((line) => line.request?.subtype === "remote_control").map((line) => line.request);
+    expect(requests).toEqual([
+      { subtype: "remote_control", enabled: true, keep_session_on_exit: true, name: "keeper night-desk" },
+      { subtype: "remote_control", enabled: true, keep_session_on_exit: true, name: "keeper night-desk", reattach_session_id: "remote_earlier" }]);
+    await expect(handle.remoteControl!({ enabled: false })).resolves.toBeNull();
+  });
+
+  test("rejects a refusal and an answer that names no usable entry", async () => {
+    // Only Claude's own refusal says the request did not take effect.
+    const refused = await fixture("remote-refused", keeper).start();
+    await expect(refused.remoteControl!({ enabled: true })).rejects.toBeInstanceOf(RemoteControlRefused);
+    const garbled = await fixture("remote-garbled", keeper).start();
+    const unreadable = await garbled.remoteControl!({ enabled: true }).catch((error: unknown) => error);
+    expect(unreadable).not.toBeInstanceOf(RemoteControlRefused);
+    expect((unreadable as Error).message).toBe("Claude did not name a Remote Control session.");
+    const unknown = await fixture("remote-unknown", keeper).start();
+    expect(await unknown.remoteControl!({ enabled: true }).catch((error: unknown) => error)).not.toBeInstanceOf(RemoteControlRefused);
+    const silent = await fixture("remote-silent", keeper).start();
+    const lost = await silent.remoteControl!({ enabled: true }).catch((error: unknown) => error);
+    expect(lost).toBeInstanceOf(Error);
+    expect(lost).not.toBeInstanceOf(RemoteControlRefused);
+  });
+
+  test("refuses server input while a turn typed into the remote entry runs, and takes it afterwards", async () => {
+    const gate = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tt-claude-gate-")), "go");
+    cleanup.push(() => fs.rmSync(path.dirname(gate), { recursive: true, force: true }));
+    const f = fixture("remote-turn", { ...keeper, env: [{ name: "FIXTURE_MODE", from: "literal", value: "remote-turn" },
+      { name: "FIXTURE_STEER_GATE", from: "literal", value: gate }] });
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(handle.submit({ input_id: "i1", text: "notice", mode: "start_turn" })).resolves.toBe("rejected");
+    fs.writeFileSync(gate, "");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(f.events.filter((event) => event.type === "turn_completed")).toEqual([]);
+    // The approval that turn asked for is reported, and settled when the turn ends.
+    expect(f.events.filter((event) => event.type === "approval_requested").map((event) => event.native_request_id)).toEqual(["remote-perm"]);
+    expect(f.events).toContainEqual({ type: "approval_resolved", native_request_id: "remote-perm" });
+    await expect(handle.submit({ input_id: "i2", text: "notice", mode: "start_turn" })).resolves.not.toBe("rejected");
+  });
+
+  test.each(["remote-init-only", "remote-prompt-only"])("refuses server input once a turn it did not send has begun (%s)", async (mode) => {
+    const f = fixture(mode, keeper);
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await expect(handle.submit({ input_id: "i1", text: "notice", mode: "start_turn" })).resolves.toBe("rejected");
+    expect(f.lines().filter((line) => line.type === "user")).toEqual([]);
+  });
+
+  test("settles approvals and reports a sign-in failure from a result with no turn output before it", async () => {
+    const f = fixture("remote-result-only", keeper);
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await until(() => f.events.some((event) => event.type === "state" && event.state === "auth_required"));
+    expect(f.events).toContainEqual({ type: "approval_resolved", native_request_id: "remote-perm" });
+    expect(f.events.filter((event) => event.type === "turn_completed" || event.type === "turn_started")).toEqual([]);
+  });
+
+  test("reports a sign-in failure that ends a turn the server did not send", async () => {
+    const gate = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "tt-claude-gate-")), "go");
+    cleanup.push(() => fs.rmSync(path.dirname(gate), { recursive: true, force: true }));
+    fs.writeFileSync(gate, "");
+    const f = fixture("remote-turn", { ...keeper, env: [{ name: "FIXTURE_MODE", from: "literal", value: "remote-turn" },
+      { name: "FIXTURE_STEER_GATE", from: "literal", value: gate }, { name: "FIXTURE_REMOTE_TURN_END", from: "literal", value: "signed-out" }] });
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await until(() => f.events.some((event) => event.type === "state" && event.state === "auth_required"));
+    expect(f.events.filter((event) => event.type === "turn_completed")).toEqual([]);
+  });
 });

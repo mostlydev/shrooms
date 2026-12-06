@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type SpawnedProcess,
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, RemoteControlRefused, type RemoteControlEntry, type SpawnedProcess,
   type TurnActivity, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
@@ -93,6 +93,8 @@ export function resolveClaudeExecutable(env: NodeJS.ProcessEnv): string {
   throw new WorkerExecutableError("CLAUDE_EXECUTABLE", "Cannot find the Claude Code executable. Set an explicit CLAUDE_EXECUTABLE environment reference to its absolute path.");
 }
 
+export const KEEPER_ALLOWED_TOOLS = ["Bash(rooms:*)", "Bash(tt:*)", "Read", "Glob", "Grep"];
+
 export class ClaudeAdapter implements HarnessAdapter {
   readonly harness = "claude" as const;
   constructor(private readonly options: ClaudeAdapterOptions = {}) {}
@@ -137,6 +139,8 @@ export class ClaudeAdapter implements HarnessAdapter {
     const args = [...(this.options.argsPrefix ?? []), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
       "--verbose", "--include-partial-messages", "--setting-sources", "user,project,local", "--permission-mode", spec.permissions.mode,
       "--permission-prompt-tool", "stdio", ...(spec.model ? ["--model", spec.model] : []),
+      // A restricted keeper runs room commands and reads without asking; the server declines anything else.
+      ...(spec.keeper && spec.permissions.mode === "default" ? ["--allowedTools", ...KEEPER_ALLOWED_TOOLS] : []),
       ...(spec.resume_session_id ? ["--resume", session] : ["--session-id", session])];
     const handle = new ClaudeHandle(spec, generation, session, this.options);
     try {
@@ -186,6 +190,8 @@ class ClaudeHandle implements WorkerHandle {
   private overflowed = false;
   /** Set once Claude names a session other than this worker's: nothing it says is used after that. */
   private faulted = false;
+  /** A turn Claude runs that the server did not send, such as one typed through Remote Control. */
+  private foreignTurn = false;
   readonly generation: number;
 
   constructor(private readonly spec: WorkerSpec, generation: number, private readonly session: string,
@@ -269,10 +275,14 @@ class ClaudeHandle implements WorkerHandle {
       this.controls.delete(id);
       // A raw error can carry user or auth data; keep only its kind.
       if (response.subtype === "success") waiter.resolve({ subtype: "success", ...object(response.response) });
-      else waiter.reject(new ControlError("Claude rejected the control request.", "rejected", waiter.method));
+      else if (response.subtype === "error") waiter.reject(new ControlError("Claude rejected the control request.", "rejected", waiter.method));
+      // An answer of no known kind proves neither outcome.
+      else waiter.reject(new ControlError("Claude's answer to the control request is unreadable.", "uncertain", waiter.method));
       return;
     }
     if (type === "control_request") {
+      // A permission prompt with no server input open belongs to a turn Claude started itself.
+      if (object(message.request).subtype === "can_use_tool" && !this.turn) this.foreignTurn = true;
       if (object(message.request).subtype === "can_use_tool") this.observeStart();
       this.request(message);
       return;
@@ -282,7 +292,26 @@ class ClaudeHandle implements WorkerHandle {
       if (id && this.pendingApprovals.delete(id)) this.emit({ type: "approval_resolved", native_request_id: id });
       return;
     }
-    if (type === "result") { this.finish(message); return; }
+    if (type === "result") {
+      // The end of a turn the server did not send belongs to no server input.
+      // So does a result with no server input open, even when none of that turn's output was seen.
+      if (this.foreignTurn || !this.turn) {
+        this.foreignTurn = false;
+        // Approvals it ended with were settled by the harness, and a sign-in failure still holds the worker.
+        for (const id of this.pendingApprovals.keys()) this.emit({ type: "approval_resolved", native_request_id: id });
+        this.pendingApprovals.clear();
+        if ((message.subtype !== "success" || message.is_error === true) && authenticationError(message.result ?? message.errors)) {
+          this.emit({ type: "state", state: "auth_required" });
+        }
+        return;
+      }
+      this.finish(message);
+      return;
+    }
+    // A turn that starts or produces output with no server input open is one Claude started itself:
+    // its init comes before any model output, so it already counts.
+    if (!this.turn && (init || type === "assistant" || type === "stream_event") &&
+        (message.session_id === undefined || message.session_id === this.session)) this.foreignTurn = true;
     if (message.session_id !== undefined && message.session_id !== this.session) return;
     if (type === "system" || type === "assistant" || type === "user" || type === "stream_event" || type === "tool_progress") {
       this.observeStart();
@@ -402,7 +431,8 @@ class ClaudeHandle implements WorkerHandle {
   async submit(input: { input_id: string; text: string; mode: InputMode }): Promise<InputOutcome> {
     // A message sent while Claude is busy would wait for its own turn, so a
     // steer is refused, and so is a second turn while one runs.
-    if (this.closed || input.mode === "steer" || this.turn) return "rejected";
+    // While Claude runs a turn of its own, a written input would be mistaken for it.
+    if (this.closed || input.mode === "steer" || this.turn || this.foreignTurn) return "rejected";
     this.turn = { input_id: input.input_id, started: false, interruptRequested: false };
     try {
       await this.child!.write(JSON.stringify({ type: "user", message: { role: "user", content: input.text } }));
@@ -451,6 +481,23 @@ class ClaudeHandle implements WorkerHandle {
     await this.child!.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id,
       response: decision === "allow" ? { behavior: "allow", updatedInput: input }
         : { behavior: "deny", message: note ?? "Denied by the operator." } } }));
+  }
+
+  async remoteControl(input: { enabled: boolean; name?: string; reattach_session_id?: string }): Promise<RemoteControlEntry | null> {
+    const response = await this.control({ subtype: "remote_control", enabled: input.enabled,
+      ...(input.enabled ? { keep_session_on_exit: true, ...(input.name ? { name: input.name } : {}),
+        ...(input.reattach_session_id ? { reattach_session_id: input.reattach_session_id } : {}) } : {}) },
+      this.options.requestTimeoutMs ?? 10_000).catch((error) => {
+      // Only Claude's own error answer is a refusal; a lost or late answer may still have taken effect.
+      throw error instanceof ControlError && error.phase === "rejected" ? new RemoteControlRefused() : error;
+    });
+    if (!input.enabled) return null;
+    const id = response.bridge_session_id;
+    const url = response.session_url;
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id) || typeof url !== "string" || !/^https:\/\/[^\s]{1,512}$/.test(url)) {
+      throw new ControlError("Claude did not name a Remote Control session.", "uncertain", "remote_control");
+    }
+    return { remote_session_id: id, url };
   }
 
   async probe(): Promise<"alive" | "gone" | "unknown"> {

@@ -1,0 +1,207 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { Server } from "../src/server/daemon.js";
+import { RemoteControlRefused, type WorkerSpec } from "../src/server/adapter.js";
+import { readServerWorkers } from "../src/server/snapshot.js";
+import { FakeAdapter } from "./fixtures/server-fake.js";
+import type { RoomBridge } from "../src/server/room-bridge.js";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+
+const REGISTER_LINE = "Use the rooms-keeper skill. Run this one command exactly as written, on its own, with nothing added before or after it: " +
+  "rooms keeper register night-desk";
+
+function setup(options: { remote_control?: boolean } = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-server-keeper-"));
+  const store = new ServerStore(serverDatabasePath(dataDir));
+  cleanup.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  cleanup.push(() => store.close());
+  const adapter = new FakeAdapter("claude");
+  const registered = new Set<string>();
+  const unregistered: Array<Parameters<NonNullable<RoomBridge["unregisterKeeper"]>>[0]> = [];
+  const bridge: RoomBridge = { fence() {}, recover: () => ({ recovered: [], refused: [] }),
+    sessionStarted() {}, lostSessions: () => [], isEnrolled: () => false,
+    keeperRegistered: ({ alias, session_id, pid, process_started_at }) => registered.has(`${alias}:${session_id}:${pid}:${process_started_at}`),
+    unregisterKeeper: (input) => {
+      unregistered.push(input);
+      const mine = [...registered].filter((entry) => input.processes.some((process) =>
+        entry === `${input.alias}:${process.session_id}:${process.pid}:${process.process_started_at}`));
+      for (const entry of mine) registered.delete(entry);
+      return mine.length > 0;
+    } };
+  const make = () => new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+    bridge, socketPath: "/tmp/keeper.sock", bootstrap: true, dataDir });
+  const spec: WorkerSpec = { worker_id: "keeper-night-desk", harness: "claude", cwd: dataDir,
+    permissions: { harness: "claude", mode: "default" }, env: [{ name: "PATH", from: "inherit" }],
+    resume_session_id: "native-keeper", keeper: { alias: "night-desk", remote_control: options.remote_control ?? true } };
+  store.addWorker(spec, "human:op", "t");
+  const server = make();
+  server.reconcileStartup();
+  /** Ends the registration turn the way the real session does once the command has run. */
+  const finishRegistration = (ok = true) => {
+    const input = adapter.last.submitted[adapter.last.submitted.length - 1];
+    if (ok) registered.add(`night-desk:${adapter.last.sessionId()}:${adapter.last.pid}:${adapter.last.processStartedAt}`);
+    adapter.last.emit({ type: "turn_started", native_turn_id: `turn-${input.input_id}`, input_id: input.input_id });
+    adapter.last.emit({ type: "turn_completed", native_turn_id: `turn-${input.input_id}`, outcome: "success" });
+  };
+  return { dataDir, store, adapter, server, make, registered, unregistered, finishRegistration };
+}
+
+describe("a keeper the server runs", () => {
+  test("starts outside every room, turns remote access on and registers itself", async () => {
+    const { store, adapter, server, finishRegistration } = setup();
+    await server.tick();
+    const handle = adapter.last;
+    expect(handle.spec.server_env?.TT_SERVER_ENDPOINT).toBeUndefined();
+    expect(handle.spec.server_env?.TT_SERVER_TOKEN).toBeUndefined();
+    expect(handle.remoteCalls).toEqual([{ enabled: true, name: "keeper night-desk" }]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ alias: "night-desk",
+      remote_session_id: `remote-${handle.pid}`, remote_url: `https://remote.example/${handle.pid}`, remote_error: null, generation: 1 });
+    expect(handle.submitted.map((input) => input.text)).toEqual([REGISTER_LINE]);
+    finishRegistration();
+    await server.tick();
+    expect(handle.submitted).toHaveLength(1);
+    expect(store.worker("keeper-night-desk")).toMatchObject({ desired: "running", hold_reason: null });
+    const [status] = readServerWorkers(store.db);
+    expect(status).toMatchObject({ keeper: "night-desk" });
+    expect(JSON.stringify(status)).not.toContain("no open room");
+  });
+
+  test("is held when its registration turn ends without a registration", async () => {
+    const { store, server, finishRegistration } = setup();
+    await server.tick();
+    finishRegistration(false);
+    expect(store.worker("keeper-night-desk")?.hold_reason).toBe("bootstrap_failed");
+  });
+
+  test("keeps the same remote entry and registers again after its process is replaced", async () => {
+    const { store, adapter, server, finishRegistration, registered } = setup();
+    await server.tick();
+    finishRegistration();
+    const first = adapter.last;
+    // The earlier process's registration stays on record: the resumed session has the same id,
+    // and only the process tells the two apart.
+    expect(registered.size).toBe(1);
+    first.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(adapter.last.remoteCalls).toEqual([{ enabled: true, name: "keeper night-desk", reattach_session_id: `remote-${first.pid}` }]);
+    expect(adapter.last.submitted.map((input) => input.text)).toEqual([REGISTER_LINE]);
+    expect(store.keeperSession("keeper-night-desk")?.generation).toBe(2);
+  });
+
+  test("sends its registration again after a server stop interrupted the first attempt", async () => {
+    const { store, adapter, server, make } = setup();
+    await server.tick();
+    expect(adapter.last.submitted).toHaveLength(1);
+    // The turn never completes: the process ends with the registration unconfirmed.
+    adapter.last.emit({ type: "exited", code: 143, signal: null });
+    expect(store.worker("keeper-night-desk")?.hold_reason).toBeNull();
+    const next = make();
+    next.reconcileStartup();
+    expect(store.worker("keeper-night-desk")?.hold_reason).toBeNull();
+    store.setNextStart("keeper-night-desk", null);
+    await next.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(adapter.last.submitted.map((input) => input.text)).toEqual([REGISTER_LINE]);
+  });
+
+  test("asks for a new remote entry when the earlier one cannot be reattached, and runs without one when that fails too", async () => {
+    const { store, adapter, server, finishRegistration } = setup();
+    await server.tick();
+    finishRegistration();
+    const first = adapter.last;
+    adapter.prepare = (handle) => {
+      handle.remote = async (input) => {
+        if (input.reattach_session_id) throw new RemoteControlRefused();
+        return { remote_session_id: "remote-new", url: "https://remote.example/new" };
+      };
+    };
+    first.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.last.remoteCalls.map((call) => call.reattach_session_id)).toEqual([`remote-${first.pid}`, undefined]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_session_id: "remote-new", remote_error: null });
+    adapter.prepare = (handle) => { handle.remote = async () => { throw new Error("off"); }; };
+    adapter.last.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.handles).toHaveLength(3);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_error: "unavailable", generation: 3 });
+    expect(store.worker("keeper-night-desk")).toMatchObject({ desired: "running", hold_reason: null });
+  });
+
+  test("leaves remote access off when started without it", async () => {
+    const { store, adapter, server } = setup({ remote_control: false });
+    await server.tick();
+    expect(adapter.last.remoteCalls).toEqual([]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_session_id: null, remote_error: null });
+    expect(adapter.last.submitted.map((input) => input.text)).toEqual([REGISTER_LINE]);
+  });
+
+  test("is unregistered and forgotten once stopped", async () => {
+    const { store, adapter, server, finishRegistration, registered, unregistered } = setup();
+    await server.tick();
+    finishRegistration();
+    store.setDesired("keeper-night-desk", "stopped", "human:op", "t");
+    await server.tick();
+    await server.tick();
+    expect(adapter.last.stopped).toBe(true);
+    expect(unregistered).toEqual([{ alias: "night-desk", processes: [
+      { session_id: "native-keeper", pid: adapter.handles[0].pid, process_started_at: adapter.handles[0].processStartedAt }] }]);
+    expect(registered.size).toBe(0);
+    expect(store.worker("keeper-night-desk")).toBeNull();
+    expect(store.keeperSession("keeper-night-desk")).toBeNull();
+    expect(store.db.prepare("SELECT action FROM audit WHERE action = 'keeper_retired'").all()).toHaveLength(1);
+  });
+
+  test("keeps the saved remote entry and asks for no second one when the answer to a reattach is lost", async () => {
+    const { store, adapter, server, finishRegistration } = setup();
+    await server.tick();
+    finishRegistration();
+    const first = adapter.last;
+    adapter.prepare = (handle) => { handle.remote = async () => { throw new Error("no answer"); }; };
+    first.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.last.remoteCalls).toEqual([{ enabled: true, name: "keeper night-desk", reattach_session_id: `remote-${first.pid}` }]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_session_id: `remote-${first.pid}`, remote_error: "unavailable", generation: 2 });
+    // The next start still reattaches the entry it had.
+    adapter.prepare = null;
+    adapter.last.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.last.remoteCalls[0].reattach_session_id).toBe(`remote-${first.pid}`);
+  });
+
+  test("is not forgotten when it was started again while being stopped", async () => {
+    const { store, adapter, server, finishRegistration, registered, unregistered } = setup();
+    await server.tick();
+    finishRegistration();
+    store.setDesired("keeper-night-desk", "stopped", "human:op", "t");
+    // The operator's start lands after the tick read the stopped record and before it retires the keeper.
+    const worker = store.worker("keeper-night-desk")!;
+    store.setDesired("keeper-night-desk", "running", "human:op", "t", true);
+    await (server as unknown as { reconcileWorker(row: typeof worker): Promise<void> }).reconcileWorker(worker);
+    expect(adapter.last.stopped).toBe(true);
+    expect(store.worker("keeper-night-desk")?.desired).toBe("running");
+    expect(unregistered).toEqual([]);
+    expect(registered.size).toBe(1);
+  });
+
+  test("keeps its record while paused", async () => {
+    const { store, server, finishRegistration, unregistered } = setup();
+    await server.tick();
+    finishRegistration();
+    store.setDesired("keeper-night-desk", "paused", "human:op", "t");
+    await server.tick();
+    await server.tick();
+    expect(store.worker("keeper-night-desk")?.desired).toBe("paused");
+    expect(unregistered).toEqual([]);
+  });
+});
