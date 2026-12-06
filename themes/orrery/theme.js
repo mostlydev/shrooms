@@ -1318,6 +1318,29 @@
     renderArchive(area);
   }
 
+  function dismissFleetPanel(returnFocus) {
+    if (!ui.archiveOpen && !ui.keeperOpen) return;
+    var opener = ui.archiveOpen ? "archive:toggle" : "keeper-plus";
+    ui.archiveOpen = false;
+    ui.keeperOpen = false;
+    render();
+    if (returnFocus) focusKey(opener);
+  }
+
+  function fleetPanelHeader(id, title) {
+    var header = el("div", "fleet-panel-head");
+    var heading = el("h3", "fleet-panel-title", title);
+    heading.id = id + "-title";
+    header.appendChild(heading);
+    var close = el("button", "fleet-panel-close", "×");
+    close.type = "button";
+    close.setAttribute("aria-label", "Close " + title);
+    keep(close, id + ":close");
+    close.addEventListener("click", function () { dismissFleetPanel(true); });
+    header.appendChild(close);
+    return header;
+  }
+
   function renderArchive(area) {
     var archived = list(data.archived_rooms);
     if (!archived.length) return;
@@ -1326,24 +1349,31 @@
     var toggle = el("button", "pill-btn", "Archived (" + archived.length + ")");
     toggle.type = "button";
     toggle.setAttribute("aria-expanded", ui.archiveOpen ? "true" : "false");
+    toggle.setAttribute("aria-controls", "archive-panel");
     toggle.addEventListener("click", function () {
-      ui.archiveOpen = !ui.archiveOpen;
-      if (ui.archiveOpen) ui.keeperOpen = false;
+      if (ui.archiveOpen) { dismissFleetPanel(true); return; }
+      ui.archiveOpen = true;
+      ui.keeperOpen = false;
       render();
       focusKey("archive:toggle");
     });
     keep(toggle, "archive:toggle");
     box.appendChild(toggle);
     if (ui.archiveOpen) {
-      var panel = el("ul", "archive-panel");
+      var panel = el("section", "archive-panel");
+      panel.id = "archive-panel";
+      panel.setAttribute("aria-labelledby", "archive-panel-title");
+      panel.appendChild(fleetPanelHeader("archive-panel", "Archived rooms"));
+      var rows = el("ul", "archive-rows");
       archived.forEach(function (room) {
         var row = el("li", "archive-row", room.name);
         if (!ui.archiveViews.has(room.id)) ui.archiveViews.set(room.id, {});
         var actions = Portal.managementActions(room.management_menu, ui.archiveViews.get(room.id), render,
           function (node, key) { keep(node, "archive:" + room.id + ":" + key); });
         if (actions) row.appendChild(actions);
-        panel.appendChild(row);
+        rows.appendChild(row);
       });
+      panel.appendChild(rows);
       box.appendChild(panel);
     }
     stageEl.appendChild(box);
@@ -1361,18 +1391,19 @@
     keep(plus, "keeper-plus");
     place(plus, area.x + 18, area.y + 18);
     plus.addEventListener("click", function () {
-      ui.keeperOpen = !ui.keeperOpen;
-      if (ui.keeperOpen) ui.archiveOpen = false;
+      if (ui.keeperOpen) { dismissFleetPanel(true); return; }
+      ui.keeperOpen = true;
+      ui.archiveOpen = false;
       render();
-      focusKey(ui.keeperOpen ? "keeper-open:name" : "keeper-plus");
+      focusKey("keeper-open:name");
     });
     stageEl.appendChild(plus);
     if (!ui.keeperOpen) return;
     var panel = el("section", "keeper-open-panel");
     panel.id = "keeper-open-panel";
-    panel.setAttribute("aria-label", "New keeper");
+    panel.setAttribute("aria-labelledby", "keeper-open-panel-title");
     place(panel, area.x + 18, area.y + 72);
-    panel.appendChild(el("h3", "keeper-open-title", "New keeper"));
+    panel.appendChild(fleetPanelHeader("keeper-open-panel", "New keeper"));
     panel.appendChild(Portal.keeperOpenPicker(data, ui.keeperOpenView, rooms, render, function (node, key) {
       keep(node, "keeper-open:" + key);
     }));
@@ -2392,6 +2423,14 @@
     managementBox.hidden = true;
     renderManagementNotice();
   });
+  // Use click rather than pointerdown: a redraw on pointerdown would
+  // replace the room cap (or other control) before its own click can run.
+  doc.addEventListener("click", function (event) {
+    if ((!ui.archiveOpen && !ui.keeperOpen) || ui.dragging ||
+        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box")) return;
+    if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
+    dismissFleetPanel(false);
+  });
   doc.addEventListener("keydown", function (event) {
     if (event.key !== "Escape" || ui.dragging) return;
     if (ui.manage) {
@@ -2404,11 +2443,7 @@
     }
     if ((ui.archiveOpen || ui.keeperOpen) && !ui.roomId && !ui.keeperAlias) {
       if (typeof event.preventDefault === "function") event.preventDefault();
-      var panelToggle = ui.archiveOpen ? "archive:toggle" : "keeper-plus";
-      ui.archiveOpen = false;
-      ui.keeperOpen = false;
-      render();
-      focusKey(panelToggle);
+      dismissFleetPanel(true);
       return;
     }
     if (ui.roomId || ui.keeperAlias) {

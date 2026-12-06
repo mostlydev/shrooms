@@ -1762,6 +1762,46 @@ test("fleet controls layer above dragging caps inside the stage", () => {
   expect(css).toContain(".keeper-plus, .keeper-open-panel, .archive-box { z-index: var(--fleet-control-z); }");
 });
 
+test("fleet panel close buttons restore focus and outside click preserves a draft", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), {
+    keeper_menu: KEEPER_MENU,
+    archived_rooms: [{ id: "room-archived", name: "gamma", management_menu: [] }]
+  });
+  const view = await loadTheme({ snapshot });
+  const keeper = () => view.byKey("keeper-plus")!;
+  const archive = () => view.byKey("archive:toggle")!;
+  const outside = () => {
+    for (const fn of view.dom.documentListeners.click ?? []) fn({ target: { closest: () => null } });
+  };
+  await view.click(keeper());
+  const field = view.byKey("keeper-open:name")!;
+  field.value = "draft-keeper";
+  for (const fn of field.listeners.input ?? []) fn({});
+  outside();
+  expect(keeper().attributes.get("aria-expanded")).toBe("true");
+  expect(field.value).toBe("draft-keeper");
+  await view.click(view.byKey("keeper-open-panel:close")!);
+  expect(keeper().attributes.get("aria-expanded")).toBe("false");
+  expect(view.dom.document.activeElement).toBe(keeper());
+
+  await view.click(keeper());
+  const reopened = view.byKey("keeper-open:name")!;
+  expect(reopened.value).toBe("draft-keeper");
+  reopened.value = "";
+  for (const fn of reopened.listeners.input ?? []) fn({});
+  outside();
+  expect(keeper().attributes.get("aria-expanded")).toBe("false");
+
+  await view.click(archive());
+  expect(archive().attributes.get("aria-controls")).toBe("archive-panel");
+  await view.click(view.byKey("archive-panel:close")!);
+  expect(archive().attributes.get("aria-expanded")).toBe("false");
+  expect(view.dom.document.activeElement).toBe(archive());
+  await view.click(archive());
+  outside();
+  expect(archive().attributes.get("aria-expanded")).toBe("false");
+});
+
 test("the archive drawer enters the room list flow at the same breakpoint as the keeper panel", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   expect(css).toMatch(/@media \(max-width: 899px\) \{[\s\S]*?\.keeper-plus, \.keeper-open-panel, \.archive-box \{ position: static !important; \}/);
