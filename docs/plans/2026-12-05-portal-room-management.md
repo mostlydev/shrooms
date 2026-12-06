@@ -51,7 +51,7 @@ Every room, member and keeper has one menu. It is the same menu wherever that ob
 | `room.archive`, `room.restore {room_id}` | new `rooms archive`, `rooms restore` | See below. |
 | `room.delete {room_id, name}` | new `rooms delete` | Confirm. Server checks the name. |
 | `worker.interrupt {worker_id}` | `rooms server interrupt` | |
-| `worker.steer {worker_id, text}` | `rooms server steer` | Opens a one-line field. Lands mid-turn on Codex; on other harnesses it interrupts a busy turn first, as the command does. |
+| `worker.steer {worker_id, text}` | `rooms server steer` | Opens a one-line field. Lands mid-turn on Codex. On other harnesses a busy worker takes it at the front of its next turn; the portal never interrupts on its own. Interrupt is its own menu item. |
 | `worker.remove {worker_id}` | `rooms server remove` | Confirm. Erases that worker's saved session. |
 | `member.remove {room_id, agent_id}` | `rooms kick` | Confirm. For members that are not server workers. |
 | `keeper.start {alias}` | none | Returns the line to paste. Refuses a name in use. |
