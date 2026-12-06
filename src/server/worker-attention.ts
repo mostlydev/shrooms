@@ -31,6 +31,28 @@ export function ageMs(at: string | null | undefined, now: number): number {
   return at ? Math.max(0, now - Date.parse(at)) : 0;
 }
 
+/** A tool needs attention only when it has been open AND silent for the threshold. */
+export function longToolOverdue(
+  toolStartedAt: string | null | undefined,
+  lastProgressAt: string | null | undefined,
+  thresholdMs: number | null | undefined,
+  now: number
+): boolean {
+  if (!toolStartedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
+  return ageMs(toolStartedAt, now) >= thresholdMs && ageMs(lastProgressAt, now) >= thresholdMs;
+}
+
+/** Queued input needs attention only when it has waited AND the busy worker has been silent for the threshold. */
+export function queuedInputOverdue(
+  oldestQueuedAt: string | null | undefined,
+  lastProgressAt: string | null | undefined,
+  thresholdMs: number | null | undefined,
+  now: number
+): boolean {
+  if (!oldestQueuedAt || !lastProgressAt || thresholdMs === null || thresholdMs === undefined) return false;
+  return ageMs(oldestQueuedAt, now) >= thresholdMs && ageMs(lastProgressAt, now) >= thresholdMs;
+}
+
 export function durationLabel(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
   const hours = Math.floor(minutes / 60);

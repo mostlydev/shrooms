@@ -64,7 +64,14 @@ input.on("line", line => {
     notify("turn/started", { turn: { id, status: "inProgress" } });
     if (text === "fast") complete("completed");
     reply(m.id, { turn: { id, status: "inProgress" } });
-    if (text === "activity") {
+    if (text === "late-tool-output") {
+      const item = { type: "commandExecution", id: "tool-1", command: "echo 1" };
+      notify("item/started", { turnId: id, item });
+      notify("item/completed", { turnId: id, item });
+      notify("item/commandExecution/outputDelta", { turnId: id, itemId: "tool-1", delta: "late-output" });
+      notify("item/commandExecution/outputDelta", { turnId: id, itemId: "tool-unknown", delta: "unknown-output" });
+      complete("completed");
+    } else if (text === "activity") {
       notify("item/agentMessage/delta", { turnId: "foreign", delta: "private-foreign" });
       notify("item/agentMessage/delta", { turnId: id, delta: "private-text" });
       const item = { type: "commandExecution", id: "tool-1", command: "private-tool" };

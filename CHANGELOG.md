@@ -16,6 +16,10 @@ changes will be called out under **Breaking changes**.
 - `tt keeper open <alias>` starts a keeper from the operator's shell on macOS. It opens a new session in the Claude desktop app, or Codex in the ChatGPT desktop app with `--harness codex`, with the registration line typed in; press Enter there and the session registers itself. The session starts in one fixed keepers folder outside every room. A name already registered is refused, and when the app cannot be opened the command prints the line to paste.
 - Add a headless member in the portal from the plus on the Orrery’s member orbit or the **Add:** line in Lens. Pick a harness with Full access or switch to Restricted first. The picker keeps occupied and unavailable choices visible with a reason. The server must already be running.
 
+### Fixed
+
+- Worker attention notices (`long_tool` and `queued_input`) now require real inactivity (`last_progress_at`) for their threshold and send at most one `long_tool` notice per turn instead of firing per tool ID. Ended tool IDs stay closed when late progress heartbeats arrive, so consecutive short commands no longer appear as a single long-running tool. ([#437](https://github.com/mostlydev/shrooms/issues/437))
+
 ## [0.49.0] — 2026-12-06
 
 Full notes: [`docs/releases/0.49.0.md`](docs/releases/0.49.0.md).

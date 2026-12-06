@@ -9,9 +9,11 @@ interface Turn {
   id: string;
   inputId: string;
   started: boolean;
+  seenTools: Set<string>;
   waiters: Array<(outcome: "success" | "error" | "interrupted") => void>;
 }
 
+const MAX_SEEN_TOOLS = 1024;
 const TURN_UPDATES = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
 export class AcpWorkerHandle implements WorkerHandle {
@@ -117,10 +119,26 @@ export class AcpWorkerHandle implements WorkerHandle {
       }
       this.started(turn);
       const id = typeof update.toolCallId === "string" ? update.toolCallId : undefined;
-      const activity = kind === "agent_message_chunk" ? "text" : kind === "agent_thought_chunk" ? "thought" :
-        kind === "plan" ? "plan" : !id || (kind !== "tool_call" && kind !== "tool_call_update") ? "session_update" :
-          update.status === "completed" || update.status === "failed" || update.status === "cancelled" ? "tool_ended" :
-            kind === "tool_call" ? "tool_started" : "tool_output";
+      let activity: "text" | "thought" | "plan" | "tool_started" | "tool_output" | "tool_ended" | "session_update";
+      if (kind === "agent_message_chunk") activity = "text";
+      else if (kind === "agent_thought_chunk") activity = "thought";
+      else if (kind === "plan") activity = "plan";
+      else if (!id || (kind !== "tool_call" && kind !== "tool_call_update")) activity = "session_update";
+      else {
+        const key = id.slice(0, 512);
+        const terminal = update.status === "completed" || update.status === "failed" || update.status === "cancelled";
+        const seen = turn.seenTools.has(key);
+        if (!seen) {
+          if (turn.seenTools.size >= MAX_SEEN_TOOLS) {
+            const oldest = turn.seenTools.values().next().value;
+            if (oldest !== undefined) turn.seenTools.delete(oldest);
+          }
+          turn.seenTools.add(key);
+        }
+        // Normalize a first non-terminal ACP tool_call_update sighting to tool_started
+        // so TurnObservation never has to open tools from generic tool_output heartbeats.
+        activity = terminal ? "tool_ended" : (kind === "tool_call" || !seen) ? "tool_started" : "tool_output";
+      }
       let detail: ReturnType<typeof turnDetail>;
       if (activity !== "session_update") {
         const content = Array.isArray(update.content) ? update.content.map(value => {
@@ -194,7 +212,7 @@ export class AcpWorkerHandle implements WorkerHandle {
     if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal || this.pendingCancelWrite !== null) {
       return Promise.resolve("rejected");
     }
-    const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false, waiters: [] };
+    const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false, seenTools: new Set(), waiters: [] };
     this.turn = turn;
     return new Promise(resolve => {
       void this.rpc.request("session/prompt", { sessionId: this.session,

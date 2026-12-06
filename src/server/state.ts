@@ -69,6 +69,7 @@ export interface GenerationRow {
   ended_at: string | null;
   exit_json: string | null;
   last_model_activity_at: string | null;
+  last_progress_at: string | null;
   turn_started_at: string | null;
   turn_phase: TurnPhase | null;
   tool_started_at: string | null;
@@ -309,6 +310,9 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   ALTER TABLE control_requests ADD COLUMN delivery_mode TEXT;
   ALTER TABLE control_requests ADD COLUMN input_id TEXT;
   CREATE UNIQUE INDEX control_requests_input ON control_requests(input_id) WHERE input_id IS NOT NULL;`
+}, {
+  id: 11,
+  up: `ALTER TABLE generations ADD COLUMN last_progress_at TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -601,7 +605,7 @@ export class ServerStore {
     return (this.latestGeneration(workerId)?.generation ?? 0) + 1;
   }
 
-  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash">
+  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash">
     & { delivery_token_hash?: string | null }): void {
     this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
       delivery_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.worker_id, row.generation, row.pid, row.process_started_at,
@@ -609,7 +613,7 @@ export class ServerStore {
   }
 
   updateGeneration(workerId: string, generation: number, fields: Partial<Pick<GenerationRow,
-    "session_id" | "state" | "last_model_activity_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid">>): void {
+    "session_id" | "state" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid">>): void {
     const entries = Object.entries(fields);
     if (!entries.length) return;
     this.db.prepare(`UPDATE generations SET ${entries.map(([key]) => `${key} = ?`).join(", ")}
@@ -623,7 +627,7 @@ export class ServerStore {
    */
   endGeneration(workerId: string, generation: number, at: string, exit: unknown): { uncertain: number } {
     return this.transaction(() => {
-      this.db.prepare(`UPDATE generations SET ended_at = ?, state = 'dead', exit_json = ?, turn_started_at = NULL, turn_phase = NULL, tool_started_at = NULL
+      this.db.prepare(`UPDATE generations SET ended_at = ?, state = 'dead', exit_json = ?, turn_started_at = NULL, turn_phase = NULL, tool_started_at = NULL, last_progress_at = NULL
         WHERE worker_id = ? AND generation = ? AND ended_at IS NULL`).run(at, JSON.stringify(exit), workerId, generation);
       // Anything that may have reached the process is uncertain; only input
       // never dispatched is rejected.

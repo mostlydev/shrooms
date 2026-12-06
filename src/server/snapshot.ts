@@ -12,7 +12,7 @@ import { holdKind, staleReason, type StaleReason } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
-import { ageMs } from "./worker-attention.js";
+import { longToolOverdue, queuedInputOverdue } from "./worker-attention.js";
 import { MEMBERSHIP_STOP_REASON_SQL, WAITING_INPUT_FILTER, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
 
 interface WorkerStatusRow {
@@ -34,6 +34,7 @@ interface WorkerStatusRow {
   started_at: string | null;
   ended_at: string | null;
   last_model_activity_at: string | null;
+  last_progress_at: string | null;
   turn_started_at: string | null;
   turn_phase: TurnPhase | null;
   tool_started_at: string | null;
@@ -77,8 +78,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   const turnColumns = columns.has("turn_phase") && columns.has("turn_started_at")
     ? "g.turn_started_at, g.turn_phase" : "NULL AS turn_started_at, NULL AS turn_phase";
   const attentionColumns = columns.has("tool_started_at")
-    ? "g.tool_started_at, g.tool_notice_ms, g.queue_notice_ms"
-    : "NULL AS tool_started_at, NULL AS tool_notice_ms, NULL AS queue_notice_ms";
+    ? `g.tool_started_at, g.tool_notice_ms, g.queue_notice_ms, ${columns.has("last_progress_at") ? "g.last_progress_at" : "g.last_model_activity_at AS last_progress_at"}`
+    : "NULL AS tool_started_at, NULL AS tool_notice_ms, NULL AS queue_notice_ms, NULL AS last_progress_at";
   const steerCount = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all()
     .some(column => column.name === "steer_text")
     ? `(SELECT COUNT(*) FROM control_requests c WHERE c.worker_id = w.worker_id AND c.kind = 'steer'
@@ -202,10 +203,10 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       queued_inputs: row.queued_inputs,
       waiting_steers: row.waiting_steers,
       oldest_queued_at: row.oldest_queued_at,
-      ...(turn && row.tool_started_at && row.tool_notice_ms !== null && ageMs(row.tool_started_at, now) >= row.tool_notice_ms
-        ? { long_tool_at: row.tool_started_at } : {}),
-      ...(turn && row.oldest_queued_at && row.queue_notice_ms !== null && ageMs(row.oldest_queued_at, now) >= row.queue_notice_ms
-        ? { overdue_queue_at: row.oldest_queued_at } : {}),
+      ...(turn && longToolOverdue(row.tool_started_at, row.last_progress_at ?? row.last_model_activity_at, row.tool_notice_ms, now)
+        ? { long_tool_at: row.tool_started_at! } : {}),
+      ...(turn && queuedInputOverdue(row.oldest_queued_at, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
+        ? { overdue_queue_at: row.oldest_queued_at! } : {}),
       uncertain_inputs: row.uncertain_inputs,
       denied_requests: row.denied_requests
     };
