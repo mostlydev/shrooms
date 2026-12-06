@@ -47,6 +47,18 @@ export interface WorkerRow {
   hold_boot_count: number;
 }
 
+export interface KeeperSessionRow {
+  worker_id: string;
+  alias: string;
+  remote_session_id: string | null;
+  remote_url: string | null;
+  /** Why remote access is off for the running generation, when it was asked for. */
+  remote_error: string | null;
+  /** The generation this was recorded for; the entry itself outlives it. */
+  generation: number;
+  updated_at: string;
+}
+
 /** A sibling generation the room already found eligible to stop, fenced by identity and desired version. */
 export interface SharedHostCensus {
   worker_id: string;
@@ -313,6 +325,18 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
 }, {
   id: 11,
   up: `ALTER TABLE generations ADD COLUMN last_progress_at TEXT;`
+}, {
+  // A server-run keeper's remote entry, kept across restarts so the same entry is reattached.
+  id: 12,
+  up: `CREATE TABLE keeper_sessions (
+    worker_id TEXT PRIMARY KEY REFERENCES workers(worker_id) ON DELETE CASCADE,
+    alias TEXT NOT NULL UNIQUE,
+    remote_session_id TEXT,
+    remote_url TEXT,
+    remote_error TEXT,
+    generation INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+  );`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -393,8 +417,33 @@ export class ServerStore {
       this.db.prepare("DELETE FROM approvals WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM control_requests WHERE worker_id = ?").run(workerId);
       this.db.prepare("DELETE FROM audit WHERE worker_id = ?").run(workerId);
+      this.db.prepare("DELETE FROM keeper_sessions WHERE worker_id = ?").run(workerId);
       return removed;
     });
+  }
+
+  keeperSession(workerId: string): KeeperSessionRow | null {
+    return this.db.prepare<[string], KeeperSessionRow>("SELECT * FROM keeper_sessions WHERE worker_id = ?").get(workerId) ?? null;
+  }
+
+  keeperSessions(): KeeperSessionRow[] {
+    return this.db.prepare<[], KeeperSessionRow>("SELECT * FROM keeper_sessions ORDER BY alias").all();
+  }
+
+  /** Records what became of turning remote access on; an error keeps the last known entry for the next reattach. */
+  recordKeeperRemote(workerId: string, alias: string, generation: number, at: string,
+    remote: { remote_session_id: string; remote_url: string } | { remote_error: string } | null): void {
+    this.db.prepare(`INSERT INTO keeper_sessions (worker_id, alias, generation, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(worker_id) DO UPDATE SET generation = excluded.generation, updated_at = excluded.updated_at`)
+      .run(workerId, alias, generation, at);
+    if (remote === null) {
+      this.db.prepare("UPDATE keeper_sessions SET remote_session_id = NULL, remote_url = NULL, remote_error = NULL WHERE worker_id = ?").run(workerId);
+    } else if ("remote_error" in remote) {
+      this.db.prepare("UPDATE keeper_sessions SET remote_error = ? WHERE worker_id = ?").run(remote.remote_error, workerId);
+    } else {
+      this.db.prepare("UPDATE keeper_sessions SET remote_session_id = ?, remote_url = ?, remote_error = NULL WHERE worker_id = ?")
+        .run(remote.remote_session_id, remote.remote_url, workerId);
+    }
   }
 
   /** Sweeps pre-existing worker-owned rows whose worker no longer exists. */
@@ -427,13 +476,21 @@ export class ServerStore {
    * the room, gets a new prompt. An uncertain attempt is never replaced.
    */
   claimBootstrap(workerId: string, sessionId: string, inputId: string, generation: number, at: string,
-    options?: { replaceCompleted?: boolean }): boolean {
+    options?: { replaceCompleted?: boolean; replaceAny?: boolean }): boolean {
     return this.transaction(() => {
       const existing = this.db.prepare<[string, string], { input_id: string }>(
         "SELECT input_id FROM bootstrap_sessions WHERE worker_id = ? AND session_id = ?").get(workerId, sessionId);
       if (existing) {
-        if (!options?.replaceCompleted) return false;
+        if (!options?.replaceCompleted && !options?.replaceAny) return false;
         const prior = this.db.prepare<[string], InputRow>("SELECT * FROM inputs WHERE input_id = ?").get(existing.input_id);
+        // An idempotent prompt may follow any earlier generation's attempt, whatever became of it.
+        if (options.replaceAny && (!prior || prior.generation < generation)) {
+          this.journalInput({ input_id: inputId, worker_id: workerId, generation, mode: "start_turn", source: "bootstrap", created_at: at });
+          this.db.prepare("UPDATE bootstrap_sessions SET input_id = ?, attempted_at = ? WHERE worker_id = ? AND session_id = ?")
+            .run(inputId, at, workerId, sessionId);
+          return true;
+        }
+        if (!options.replaceCompleted) return false;
         // The same generation's idle tick must not send the prompt again just because
         // membership dropped. Only a later generation may replace a completed one.
         if (!prior || prior.state !== "completed" || prior.turn_outcome !== "success" || prior.generation >= generation) return false;

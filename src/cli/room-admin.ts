@@ -27,6 +27,7 @@ import type { Runtime } from "./runtime.js";
 import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
 import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
+import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -103,6 +104,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 
 export const KEEPER_USAGE = [
   "tt keeper list | register <alias> | unregister <alias>",
+  "tt keeper start <alias> [--restricted|--full] [--no-remote] | stop <alias> | restart <alias>",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
@@ -123,11 +125,25 @@ export async function handleKeeperCommand(
     if (hasOption(parsed, "in") || hasOption(parsed, "set")) {
       throw new Error("keeper list shows every inbox with all its rooms and sets; it takes no --in or --set.");
     }
-    const keepers = runtime.commands.listKeepers();
-    printResult(parsed, { keepers }, () => keeperListLines(keepers).join("\n"));
+    const serverRun = new Map(listServerKeepers(resolveDataDir()).map(keeper => [keeper.alias, keeper]));
+    const keepers = runtime.commands.listKeepers().map(keeper => {
+      const server = serverRun.get(keeper.alias);
+      return server ? { ...keeper, server_run: true as const, server } : keeper;
+    });
+    // A keeper the server has started shows here from the start, before its session has registered.
+    const starting = [...serverRun.values()].filter(server => !keepers.some(keeper => keeper.alias === server.alias));
+    printResult(parsed, { keepers, ...(starting.length ? { starting } : {}) }, () => {
+      const lines = keepers.length || !starting.length ? keeperListLines(keepers) : [];
+      const listed = lines.flatMap((line) => {
+        const server = serverRun.get(line.split(" · ", 1)[0]!);
+        return server ? [line, `  ${serverKeeperLine(server)}`] : [line];
+      });
+      return [...listed, ...starting.map(server => `${server.alias} · not registered yet · ${serverKeeperLine(server)}`)].join("\n");
+    });
     return;
   }
   if (action === "open") return openKeeper(runtime, parsed, alias, rest);
+  if (action === "start" || action === "stop" || action === "restart") return serverKeeper(runtime, parsed, action, alias, rest);
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(KEEPER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(KEEPER_USAGE);
   if ((action === "set" || action === "clear") && hasOption(parsed, "agent") && isKnownHarnessCliEnv()) {
@@ -187,6 +203,56 @@ export async function handleKeeperCommand(
       : `  stale: remove with rooms keeper unregister ${inbox.alias}, or run rooms keeper register ${inbox.alias} from the new session`;
     return `${line}\n${hint}`;
   });
+}
+
+/**
+ * `keeper start|stop|restart <alias>`: a keeper the rooms server starts and
+ * keeps alive. Its session registers itself, so nothing has to be typed.
+ */
+export async function serverKeeper(
+  runtime: Runtime, parsed: ParsedCommand, action: "start" | "stop" | "restart", alias: string | undefined, rest: string[],
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
+): Promise<void> {
+  if (!alias || rest.length) throw new Error(KEEPER_USAGE);
+  const allowed = action === "start" ? ["restricted", "full", "no-remote", "json", "text"] : ["json", "text"];
+  for (const flag of parsed.options.keys()) {
+    if (!allowed.includes(flag)) throw new Error(`keeper ${action} takes no --${flag}.\n${KEEPER_USAGE}`);
+  }
+  if (hasOption(parsed, "restricted") && hasOption(parsed, "full")) throw new Error("Choose --restricted or --full, not both.");
+  if (deps.insideHarness()) {
+    throw new Error(`Run rooms keeper ${action} from an operator shell, not inside an agent session.`);
+  }
+  const actor = deriveCliIdentity(parsed).agent_id;
+  const dataDir = resolveDataDir();
+  if (action === "start") {
+    const name = alias.trim().toLowerCase();
+    const registered = runtime.commands.listKeepers().find(keeper => keeper.alias === name);
+    const result = startServerKeeper(dataDir, {
+      alias, actor, full: hasOption(parsed, "full"), remote: !hasOption(parsed, "no-remote"),
+      registration: registered ? { reachable: registered.reachable } : null,
+      roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
+    });
+    printResult(parsed, result, () => serverKeeperStartLines(result.status, result.keeper).join("\n"));
+    return;
+  }
+  const keeper = action === "stop" ? stopServerKeeper(dataDir, { alias, actor }) : restartServerKeeper(dataDir, { alias, actor });
+  printResult(parsed, { status: action === "stop" ? "stopping" : "restarting", keeper }, () => action === "stop"
+    ? `Keeper ${keeper.alias} is stopping. The server unregisters its inbox once its session has ended.`
+    : `Keeper ${keeper.alias} restarts in the same session; rooms keeper list shows it when it is back.`);
+}
+
+export function serverKeeperStartLines(status: "started" | "resumed" | "running", keeper: ServerKeeper): string[] {
+  const head = status === "running" ? `Keeper ${keeper.alias} is already running on the server.`
+    : status === "resumed" ? `Keeper ${keeper.alias} continues in its own session.`
+      : `Keeper ${keeper.alias} is starting on the server. It registers itself within about a minute; rooms keeper list shows it.`;
+  return [
+    head,
+    keeper.restricted
+      ? "It runs rooms commands and reads files on its own. Anything else is declined and listed by rooms server approvals; --full lets it use other tools."
+      : "It uses tools without asking, with your account's access.",
+    ...(keeper.remote === "off" ? [] : keeper.remote === "on" ? [`Remote Control: ${keeper.remote_url}`]
+      : ["It appears in Claude's session list on your other devices as \"keeper " + keeper.alias + "\" once it is up."])
+  ];
 }
 
 /**

@@ -44,6 +44,23 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       if (busy) result("error_during_execution", { terminal_reason: "aborted_streaming" });
       return;
     }
+    if (message.request.subtype === "remote_control") {
+      if (mode === "remote-refused") return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "not available" } });
+      const id = mode === "remote-garbled" ? "not an id" : message.request.reattach_session_id ?? "remote_fixture_1";
+      out({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
+        response: message.request.enabled ? { session_url: `https://remote.example/code/${id}`, bridge_session_id: id } : {} } });
+      // Someone typing into the remote entry starts a turn the server never sent.
+      if (mode === "remote-turn") {
+        out({ type: "assistant", session_id: session, message: { content: [{ type: "text", text: "typed remotely" }] } });
+        const gate = setInterval(() => {
+          if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;
+          clearInterval(gate);
+          out({ type: "result", subtype: "success", is_error: false, session_id: session });
+        }, 10);
+        gate.unref();
+      }
+      return;
+    }
     return;
   }
   if (message.type === "control_response") {

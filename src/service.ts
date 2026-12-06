@@ -5742,6 +5742,26 @@ export class TalkingStickService {
     });
   }
 
+  /** Whether this alias is registered to this native session and that session's process is alive. */
+  keeperRegisteredTo(input: { alias: string; session_id: string }): boolean {
+    const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+    return Boolean(inbox && inbox.harness_session_id === `harness:${input.session_id}` && this.keeperAlive(inbox));
+  }
+
+  /**
+   * Removes the inbox a keeper the server ran registered for itself, once the
+   * server has stopped it. Nothing is removed when the alias now belongs to
+   * another session.
+   */
+  unregisterServerKeeper(input: { alias: string; session_id: string }): boolean {
+    return this.writeTransaction(() => {
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+      if (!inbox || inbox.harness_session_id !== `harness:${input.session_id}`) return false;
+      this.deleteKeeperInbox(inbox, WORKER_HOLD_ACTOR);
+      return true;
+    });
+  }
+
   /**
    * Removes the inbox an operator picked from a list, and only that one: the list
    * may be old by the time they confirm. Nothing is removed when the alias now

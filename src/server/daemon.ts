@@ -3,15 +3,16 @@ import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
-  type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type TransientStartKind,
+  type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, SteerMode, SteerOutcome, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
-import { TurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
+import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
+import { keeperOpenLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
@@ -37,6 +38,8 @@ export const TICK_WAIT_MS = 15_000;
 /** Maximum time a live interrupt or post-interrupt reason write may wait before treating as uncertain. */
 export const CONTROL_TIMEOUT_MS = 15_000;
 export const PROBE_TIMEOUT_MS = 5_000;
+/** How long a keeper's start waits for the harness to turn remote access on. */
+const KEEPER_REMOTE_TIMEOUT_MS = 15_000;
 /** How many desired-running workers a tick may start. Serialized to prevent boot storms. */
 export const BOOT_START_CAP = 1;
 export const BOOT_STAGGER_MS = 3_000;
@@ -286,6 +289,8 @@ export class Server {
       JOIN workers w ON w.worker_id = b.worker_id
       WHERE (i.state != 'completed' OR i.turn_outcome != 'success') AND w.fresh_next = 0
         AND g.generation = (SELECT MAX(generation) FROM generations WHERE worker_id = b.worker_id)`).all()) {
+      // A keeper's registration line is safe to send twice, so its next start sends it again.
+      if (this.keeperSpec(row.worker_id)) continue;
       this.store.hold(row.worker_id, "bootstrap_failed", this.at());
     }
     // Reclassify old pre-spawn failures without silently resuming a held worker.
@@ -1158,6 +1163,37 @@ export class Server {
     this.store.endGeneration(workerId, pending.generation, this.at(), { reason, during: "retry" });
   }
 
+  /**
+   * A stopped keeper leaves nothing behind: once no process of it remains, its
+   * own inbox is unregistered and its record removed. A paused keeper is kept.
+   */
+  private keeperSpec(workerId: string): WorkerSpec["keeper"] | undefined {
+    const worker = this.store.worker(workerId);
+    return worker ? (JSON.parse(worker.spec_json) as WorkerSpec).keeper : undefined;
+  }
+
+  private retireStoppedKeeper(workerId: string): void {
+    const worker = this.store.worker(workerId);
+    if (!worker || worker.desired !== "stopped" || this.handles.has(workerId) || this.starting.has(workerId) ||
+        this.pendingStarts.has(workerId) || this.stopping.has(workerId)) return;
+    const keeper = (JSON.parse(worker.spec_json) as WorkerSpec).keeper;
+    if (!keeper || this.store.liveGenerations().some(row => row.worker_id === workerId)) return;
+    const session = this.store.latestGeneration(workerId)?.session_id ?? null;
+    try {
+      if (session) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, session_id: session });
+    } catch (error) {
+      // The record stays so the next tick tries again; the inbox is never left registered without it.
+      this.store.audit(this.at(), "server", "keeper_unregister_error", workerId, { error: String(error) });
+      return;
+    }
+    this.store.transaction(() => {
+      this.store.removeWorker(workerId);
+      this.store.audit(this.at(), "server", "keeper_retired", null, { worker_id: workerId, alias: keeper.alias });
+    });
+    this.turnLogs.delete(workerId);
+    if (this.stateDir) removeWorkerTurnLog(this.stateDir, workerId);
+  }
+
   private async reconcileWorker(worker: WorkerRow): Promise<void> {
     const handle = this.handles.get(worker.worker_id);
     if (worker.desired === "running" && this.folderMissing(worker)) {
@@ -1175,6 +1211,7 @@ export class Server {
         this.noteOperatorDeparture(worker, handle);
         await this.stopHandle(worker.worker_id, handle);
       }
+      this.retireStoppedKeeper(worker.worker_id);
       return;
     }
     if (handle) {
@@ -1366,7 +1403,8 @@ export class Server {
       // never loses the conversation for the next one.
       generation = this.store.nextGenerationNumber(worker.worker_id);
       // Only a worker that can take a prompt gets a server endpoint.
-      supervised = this.bridge && this.socketPath && adapter.capabilities().prompt
+      // A keeper is not a room worker: it registers its own harness inbox instead.
+      supervised = this.bridge && this.socketPath && adapter.capabilities().prompt && !spec.keeper
         ? { token: randomBytes(24).toString("base64url"), address: `${this.socketPath}#${worker.worker_id}@${generation}` }
         : null;
       this.store.recordGeneration({ worker_id: worker.worker_id, generation, pid: null, process_started_at: null,
@@ -1381,6 +1419,8 @@ export class Server {
         ...(this.stateDir ? { state_dir: this.stateDir } : {}),
         ...(supervised || this.dataDir ? { server_env: {
           ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
+          // A keeper runs rooms commands on its own, so it needs a relocated server state root too.
+          ...(spec.keeper && process.env.TT_SERVER_STATE_DIR ? { TT_SERVER_STATE_DIR: process.env.TT_SERVER_STATE_DIR } : {}),
           ...(supervised ? { TT_SERVER_ENDPOINT: supervised.address, TT_SERVER_TOKEN: supervised.token } : {}) } } : {}) },
         generation, (child) => {
           spawned = child;
@@ -1543,12 +1583,60 @@ export class Server {
       this.recoverMembership(current, handle);
       this.store.updateGeneration(worker.worker_id, generation, { state: this.reportedState.get(worker.worker_id) ?? "idle" });
     }
+    if (spec.keeper) await this.enableKeeperRemote(worker.worker_id, spec.keeper, handle);
     this.bootstrapWorker(handle, worker.worker_id);
+  }
+
+  /**
+   * Turns on the harness's remote access for a keeper before its first prompt,
+   * reattaching the entry an earlier generation had. A keeper without it still
+   * runs: the reason is recorded for status.
+   */
+  private async enableKeeperRemote(workerId: string, keeper: NonNullable<WorkerSpec["keeper"]>, handle: WorkerHandle): Promise<void> {
+    if (!keeper.remote_control) {
+      this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), null);
+      return;
+    }
+    if (!handle.remoteControl) {
+      this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), { remote_error: "unsupported" });
+      return;
+    }
+    const prior = this.store.keeperSession(workerId)?.remote_session_id ?? undefined;
+    const ask = (reattach?: string) => bounded(handle.remoteControl!({ enabled: true, name: `keeper ${keeper.alias}`,
+      ...(reattach ? { reattach_session_id: reattach } : {}) }), KEEPER_REMOTE_TIMEOUT_MS);
+    let entry: RemoteControlEntry | null | undefined;
+    try {
+      entry = await ask(prior);
+    } catch {
+      // The earlier entry may be gone from the account: ask once for a new one.
+      entry = prior ? await ask().catch(() => undefined) : undefined;
+    }
+    if (!this.store.db.open || !this.store.worker(workerId)) return;
+    this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), entry
+      ? { remote_session_id: entry.remote_session_id, remote_url: entry.url } : { remote_error: "unavailable" });
+    this.store.audit(this.at(), "server", entry ? "keeper_remote_on" : "keeper_remote_failed", workerId, { generation: handle.generation });
   }
 
   private bootstrapWorker(handle: WorkerHandle, workerId: string): void {
     const session = handle.sessionId();
     const worker = this.store.worker(workerId);
+    const keeper = worker ? (JSON.parse(worker.spec_json) as WorkerSpec).keeper : undefined;
+    if (keeper) {
+      if (!this.bootstrap || !this.bridge?.keeperRegistered || !session || !worker || this.shuttingDown ||
+          this.stopping.has(workerId) || this.probeUnknown.has(workerId) || worker.desired !== "running" ||
+          worker.hold_reason || this.reportedState.get(workerId) !== "idle" ||
+          this.bridge.keeperRegistered({ alias: keeper.alias, session_id: session })) return;
+      const inputId = this.newId();
+      // Each new process has a new inbox, so every generation registers again.
+      // Registering twice from one session is harmless, so a failed attempt may be repeated by the next generation.
+      if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceAny: true })) return;
+      void this.dispatchInput(handle, workerId, inputId, keeperOpenLine(keeper.alias), "start_turn").then((result) => {
+        if (result.outcome === "uncertain" || result.outcome === "rejected") this.store.hold(workerId, "bootstrap_failed", this.at());
+      }).catch(() => {
+        if (this.store.db.open) this.store.hold(workerId, "bootstrap_failed", this.at());
+      });
+      return;
+    }
     if (!this.bootstrap || !this.bridge || !this.deliveryTokens.has(workerId) || !session || !worker ||
         this.shuttingDown || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
         worker.desired !== "running" || worker.hold_reason || this.reportedState.get(workerId) !== "idle") return;
@@ -1573,6 +1661,11 @@ export class Server {
     if (this.hasEnrolled(workerId, handle)) return true;
     const worker = this.store.worker(workerId);
     if (!worker) return false;
+    const keeper = (JSON.parse(worker.spec_json) as WorkerSpec).keeper;
+    if (keeper) {
+      const session = handle.sessionId();
+      return Boolean(session && this.bridge?.keeperRegistered?.({ alias: keeper.alias, session_id: session }));
+    }
     // A native tool can join before its endpoint is available. Try the same
     // authenticated rebind used for restarts before deciding it has no room.
     this.recoverMembership(worker, handle);
@@ -1833,7 +1926,7 @@ export class Server {
     const { uncertain } = this.store.endGeneration(workerId, handle.generation, this.at(), exit);
     this.store.audit(this.at(), "server", "exit", workerId, { generation: handle.generation, ...exit, uncertain });
     const worker = this.store.worker(workerId);
-    if (!worker?.fresh_next && this.store.db.prepare(`SELECT 1 FROM inputs WHERE worker_id = ? AND generation = ?
+    if (!worker?.fresh_next && !this.keeperSpec(workerId) && this.store.db.prepare(`SELECT 1 FROM inputs WHERE worker_id = ? AND generation = ?
       AND source = 'bootstrap' AND (state != 'completed' OR turn_outcome != 'success')`)
       .get(workerId, handle.generation)) this.store.hold(workerId, "bootstrap_failed", this.at());
     const requested = this.shuttingDown || exit.reason === "stopped" || this.stopping.has(workerId);

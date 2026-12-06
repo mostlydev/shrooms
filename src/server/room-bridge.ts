@@ -50,6 +50,10 @@ export interface RoomBridge {
   forgetGuard?(guard: ManagedGuard): void;
   isEnrolled(input: { harness: Harness; session_id: string | null; pid: number; process_started_at: string;
     endpoint_address: string }): boolean;
+  /** Whether a keeper the server runs has registered its inbox from this native session. */
+  keeperRegistered?(input: { alias: string; session_id: string }): boolean;
+  /** Removes the inbox a stopped server-run keeper registered, unless the alias has moved to another session. */
+  unregisterKeeper?(input: { alias: string; session_id: string }): boolean;
   /**
    * Holds the room write lock from the enrollment read through `stop`.
    * A join commits before that read, or after the timeout, never between them.
@@ -315,6 +319,8 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
             AND transport = 'server' AND address = ? AND host_id = ?`)
             .get(member.room_id, member.agent_id, input.endpoint_address, hostId));
     },
+    keeperRegistered(input) { return service.keeperRegisteredTo(input); },
+    unregisterKeeper(input) { return service.unregisterServerKeeper(input); },
     withUnenrolled(input, stop) {
       return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
     },

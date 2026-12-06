@@ -46,12 +46,13 @@ import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, req
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
+import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 import { createKeeperPicker, keeperListLines, keeperPickerKey, refreshKeeperPicker, renderKeeperPicker, type KeeperPicker } from "./keeper-picker.js";
 import {
   EMPTY_HEADLESS_VIEW, createHeadlessLookups, headlessBusyMembers, headlessCountParts, headlessCounts, headlessMarker, headlessTransitions, headlessWhoLines,
   routeHeadlessWorkers, unopenedHeadlessRooms, workersInRoom, type HeadlessView, type HeadlessWorker
 } from "./chat-server.js";
-import { createDeclaredRoom, formatReconfirmed } from "./room-admin.js";
+import { createDeclaredRoom, formatReconfirmed, serverKeeperStartLines } from "./room-admin.js";
 import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
 import type { LaunchAgent } from "../workspace-launch.js";
 import { resolveChatKick } from "./chat-kick.js";
@@ -2346,7 +2347,41 @@ export async function runChatSession(
           refreshMembers();
           print([describeKeeper(), "Chat privately with /keeper message <alias> <text> or read /keeper messages <alias>."].join("\n"));
         } else if (verb === "list" && !alias) {
-          print(keeperListLines(runtime.commands.listKeepers()).join("\n"));
+          const serverRun = listServerKeepers(resolveDataDir());
+          const registered = runtime.commands.listKeepers();
+          const starting = serverRun.filter(keeper => !registered.some(entry => entry.alias === keeper.alias));
+          print([...keeperListLines(registered),
+            ...serverRun.filter(keeper => !starting.includes(keeper)).map(keeper => `  ${sanitizeChatText(keeper.alias)} · ${sanitizeChatText(serverKeeperLine(keeper))}`),
+            ...starting.map(keeper => `  ${sanitizeChatText(keeper.alias)} · not registered yet · ${sanitizeChatText(serverKeeperLine(keeper))}`)].join("\n"));
+        } else if ((verb === "start" || verb === "stop" || verb === "restart") && alias) {
+          const flags = rest.filter(word => word.startsWith("--"));
+          const allowed = verb === "start" ? ["--restricted", "--full", "--no-remote"] : [];
+          if (rest.length !== flags.length || flags.some(flag => !allowed.includes(flag)) ||
+              (flags.includes("--restricted") && flags.includes("--full"))) {
+            print("Usage: /keeper start <alias> [--restricted|--full] [--no-remote] · /keeper stop <alias> · /keeper restart <alias>");
+            return;
+          }
+          try {
+            if (verb === "start") {
+              const name = alias.trim().toLowerCase();
+              const registered = runtime.commands.listKeepers().find(keeper => keeper.alias === name);
+              const result = startServerKeeper(resolveDataDir(), {
+                alias, actor: selfId, full: flags.includes("--full"), remote: !flags.includes("--no-remote"),
+                registration: registered ? { reachable: registered.reachable } : null,
+                roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
+              });
+              print([...serverKeeperStartLines(result.status, result.keeper).map(sanitizeChatText),
+                `Then /keeper set ${sanitizeChatText(result.keeper.alias)} gives it this room.`].join("\n"));
+            } else if (verb === "stop") {
+              const keeper = stopServerKeeper(resolveDataDir(), { alias, actor: selfId });
+              print(`Keeper ${sanitizeChatText(keeper.alias)} is stopping. The server unregisters its inbox once its session has ended.`);
+            } else {
+              const keeper = restartServerKeeper(resolveDataDir(), { alias, actor: selfId });
+              print(`Keeper ${sanitizeChatText(keeper.alias)} restarts in the same session; /keeper list shows it when it is back.`);
+            }
+          } catch (error) {
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          }
         } else if (verb === "message" && alias && rest.length) {
           const body = args.trim().replace(/^message\s+\S+\s+/, "");
           void runtime.commands.messageKeeper(identity, { alias, body })
@@ -2364,7 +2399,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|set [alias]|clear|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|message <alias> <text>|messages <alias>]");
         }
         return;
       }

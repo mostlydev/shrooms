@@ -4060,6 +4060,47 @@ describe("/keeper list and the /keeper set picker", () => {
     }
   });
 
+  test("/keeper start, list and stop run a keeper on the server, and name the desktop route when it is down", async () => {
+    const { root, service } = keeperRoom();
+    const dataDir = process.env.TALKING_STICK_DATA_DIR!;
+    const paths = serverPaths(prepareServerRoot(dataDir).dir);
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-keeper-bin-"));
+    fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+    const previousPath = process.env.PATH;
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper start lead\r");
+      await until(() => state.out.includes("The rooms server is not running"));
+      expect(state.out).toContain("rooms keeper open <name>");
+      input.write("/keeper start lead --everything\r");
+      await until(() => state.out.includes("Usage: /keeper start <alias> [--restricted|--full] [--no-remote]"));
+
+      new ServerStore(paths.database).close();
+      fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
+      process.env.PATH = [bin, "/usr/bin", "/bin"].join(path.delimiter);
+      input.write("/keeper start lead\r");
+      await until(() => state.out.includes("Keeper lead is starting on the server."));
+      expect(state.out).toContain("Then /keeper set lead gives it this room.");
+      input.write("/keeper list\r");
+      await until(() => state.out.includes("lead · not registered yet · server-run · starting · restricted · Remote Control pending"));
+      input.write("/keeper restart lead\r");
+      await until(() => state.out.includes("Keeper lead restarts in the same session"));
+      input.write("/keeper stop lead\r");
+      await until(() => state.out.includes("Keeper lead is stopping."));
+      input.write("/keeper stop lead-other\r");
+      await until(() => state.out.includes("The server runs no keeper named lead-other"));
+    } finally {
+      process.env.PATH = previousPath;
+      input.write("/quit\r");
+      await session;
+      const store = new ServerStore(paths.database);
+      try { store.removeWorker("keeper-lead"); } finally { store.close(); }
+      fs.rmSync(paths.lock, { force: true });
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
   test("/keeper set opens the picker, ↓ and Enter designate, and u then y unregisters an unreachable inbox", async () => {
     const { root, service, roomId } = keeperRoom();
     const { input, state, session } = startChat(service, root);
