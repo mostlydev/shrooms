@@ -714,7 +714,7 @@
     });
     mode.appendChild(toggle);
     var modeText = doc.createElement("span");
-    modeText.textContent = view.restricted ? "Restricted" : "Full access";
+    modeText.textContent = "Restricted";
     mode.appendChild(modeText);
     picker.appendChild(mode);
     var access = doc.createElement("p");

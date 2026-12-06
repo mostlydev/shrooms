@@ -95,4 +95,6 @@ li { margin: 0.35rem 0; }
 
 .invite-picker { display: grid; gap: 0.5rem; }
 .invite-mode, .invite-choices { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.invite-mode { justify-self: start; flex-wrap: nowrap; }
+.invite-mode input[type="checkbox"] { width: auto; margin: 0; padding: 0; flex: none; }
 .invite-note { margin: 0; opacity: 0.85; }

@@ -63,7 +63,9 @@ done
 cat <<TEXT
 Open the portal launch file below. Two empty rooms, no model/account calls.
 1. Open alpha. Orrery: open the dashed orbit plus (sheet button on narrow
-   layouts). Lens: use the Add: line under Here. Full access is the default.
+   layouts). Lens: use the Add: line under Here, with the checkbox adjacent
+   to its label at the left. Both themes say Restricted whether checked or
+   not. It starts unchecked (full access); the helper explains the mode.
 2. Click agy once. No separate confirm. The panel reports the invite, then agy
    joins live without any reload. Its choice becomes disabled: Seat occupied.
 3. Open beta, turn on Restricted before picking agy, and verify the same live

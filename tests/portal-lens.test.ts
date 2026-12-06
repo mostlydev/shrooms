@@ -358,11 +358,16 @@ test("lens renders one label per room and keeps actions disabled until the share
   };
   const toggle = controls("input").find(node => node.type === "checkbox")!;
   expect(toggle.checked).toBe(false);
-  expect(String(ids.page.textContent)).toContain("Full access");
+  const restrictedLabel = () => controls("label").find(node => node.className === "invite-mode");
+  expect(restrictedLabel()?.textContent).toBe("Restricted");
+  expect((restrictedLabel()?.children as unknown[])[0]).toBe(toggle);
+  expect(String(ids.page.textContent)).toContain("Starts a worker that can spend tokens and run tools.");
   expect(String(ids.page.textContent)).toContain("Add:");
   expect(buttons().find(button => button.textContent === "codex · Seat occupied")?.disabled).toBe(true);
   toggle.checked = true;
   (toggle.listeners as { change: () => void }).change();
+  expect(restrictedLabel()?.textContent).toBe("Restricted");
+  expect(String(ids.page.textContent)).toContain("Tools that need permission are refused.");
   const invite = buttons().find(button => button.textContent === "grok")!;
   expect(invite.disabled).toBe(false);
   (invite.listeners as { click: () => void }).click();
