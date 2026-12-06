@@ -462,6 +462,13 @@
     }
   }
 
+  function storeHandoff(handoff) {
+    var clean = sanitizeHandoff(handoff);
+    if (clean && root.sessionStorage && typeof root.sessionStorage.setItem === "function") {
+      try { root.sessionStorage.setItem(VIEW_KEY, JSON.stringify(clean)); } catch (error) { /* ignore */ }
+    }
+  }
+
   async function switchTheme(name, handoff) {
     if (!session.token) return { ok: false, code: "no_token", message: "The portal is not connected in this tab." };
     if (typeof name !== "string" || !session.themes.some(function (entry) { return entry.name === name; })) {
@@ -480,28 +487,22 @@
       var answer = null;
       try { answer = await response.json(); } catch (error) { answer = null; }
       if (!answer || typeof answer !== "object" || answer.ok !== true) {
-        session.switching = false;
-        finishSwitchWaiters();
-        if (typeof session.checkThemeChanged === "function") await session.checkThemeChanged();
+        if (typeof session.checkThemeChanged === "function") await session.checkThemeChanged(handoff, true);
         return {
           ok: false,
           code: (answer && typeof answer.code === "string" && answer.code) || "switch_failed",
           message: (answer && typeof answer.message === "string" && answer.message) || "Could not switch theme."
         };
       }
-      var clean = sanitizeHandoff(handoff);
-      if (clean && root.sessionStorage && typeof root.sessionStorage.setItem === "function") {
-        try { root.sessionStorage.setItem(VIEW_KEY, JSON.stringify(clean)); } catch (error) { /* ignore */ }
-      }
+      storeHandoff(handoff);
       reloadForThemeChange();
-      session.switching = false;
-      finishSwitchWaiters();
       return answer;
     } catch (error) {
+      if (typeof session.checkThemeChanged === "function") await session.checkThemeChanged(handoff, true);
+      return { ok: false, code: "unreachable", message: "The portal did not answer." };
+    } finally {
       session.switching = false;
       finishSwitchWaiters();
-      if (typeof session.checkThemeChanged === "function") await session.checkThemeChanged();
-      return { ok: false, code: "unreachable", message: "The portal did not answer." };
     }
   }
 
@@ -821,12 +822,13 @@
       return true;
     }
 
-    async function checkThemeChanged() {
-      if (!session.theme || session.switching) return false;
+    async function checkThemeChanged(handoff, allowWhileSwitching) {
+      if (!session.theme || (session.switching && !allowWhileSwitching)) return false;
       try {
         var meta = await get("/api/v1/meta", { skipTheme: true });
         var current = meta && meta.theme && typeof meta.theme.name === "string" ? meta.theme.name : null;
         if (current && current !== session.theme) {
+          if (handoff) storeHandoff(handoff);
           reloadForThemeChange();
           return true;
         }

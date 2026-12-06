@@ -954,19 +954,58 @@ test("stale document boot reloads before rendering snapshot, and initiating tab 
   expect(initTab.client.takeHandoff()).toMatchObject({ roomId: "r1", draft: "keep this draft" });
   initTab.conn.stop();
 
-  // 4. Failed/uncertain POST /api/v1/theme rechecks /api/v1/meta and reloads if the server did switch.
+  // 4. Lost/unreadable POST /api/v1/theme after server committed preserves the one-shot handoff
+  //    and keeps SSE reconnect waiting until recovery completes; a refusal without a switch stores nothing.
   active = "orrery";
+  let resolveLostSwitch: () => void = () => {};
   const failedSwitch = mkHarness({
+    servedTheme: "orrery",
+    metaTheme: () => active,
+    onThemePost: () => new Promise((_resolve, reject) => {
+      resolveLostSwitch = () => reject(new Error("connection reset"));
+    })
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const lostPending = failedSwitch.client.switchTheme("lens", { roomId: "r1", draft: "keep this on lost reply" });
+  active = "lens";
+  failedSwitch.closeStream();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(failedSwitch.replaced).toEqual([]);
+  resolveLostSwitch();
+  expect(await lostPending).toMatchObject({ ok: false, code: "unreachable" });
+  expect(failedSwitch.replaced).toEqual(["/"]);
+  expect(failedSwitch.client.takeHandoff()).toMatchObject({ roomId: "r1", draft: "keep this on lost reply" });
+  expect(failedSwitch.client.takeHandoff()).toBeNull();
+  failedSwitch.conn.stop();
+
+  active = "orrery";
+  const unreadableSwitch = mkHarness({
     servedTheme: "orrery",
     metaTheme: () => active,
     onThemePost: async () => {
       active = "lens";
-      throw new Error("connection reset");
+      return { ok: true, status: 200, json: async () => { throw new Error("truncated body"); } };
     }
   });
   await new Promise(resolve => setImmediate(resolve));
   await new Promise(resolve => setImmediate(resolve));
-  expect(await failedSwitch.client.switchTheme("lens")).toMatchObject({ ok: false, code: "unreachable" });
-  expect(failedSwitch.replaced).toEqual(["/"]);
-  failedSwitch.conn.stop();
+  expect(await unreadableSwitch.client.switchTheme("lens", { roomId: "r1", draft: "keep on bad json" })).toMatchObject({ ok: false, code: "switch_failed" });
+  expect(unreadableSwitch.replaced).toEqual(["/"]);
+  expect(unreadableSwitch.client.takeHandoff()).toMatchObject({ roomId: "r1", draft: "keep on bad json" });
+  expect(unreadableSwitch.client.takeHandoff()).toBeNull();
+  unreadableSwitch.conn.stop();
+
+  active = "orrery";
+  const refusedSwitch = mkHarness({
+    servedTheme: "orrery",
+    metaTheme: () => active,
+    onThemePost: async () => ({ ok: false, status: 403, json: async () => ({ ok: false, code: "switching_disabled", message: "refused" }) })
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(await refusedSwitch.client.switchTheme("lens", { roomId: "r1", draft: "must not persist" })).toMatchObject({ ok: false, code: "switching_disabled" });
+  expect(refusedSwitch.replaced).toEqual([]);
+  expect(refusedSwitch.storage.has("rooms.portal.view")).toBe(false);
+  refusedSwitch.conn.stop();
 });
