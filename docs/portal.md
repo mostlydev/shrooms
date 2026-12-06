@@ -31,7 +31,7 @@ It does not start the server or install anything.
 
 ### Orrery (default)
 
-![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member](images/portal-orrery-room.png)
+![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member, and the side sheet with the room's blocker, held worker, keeper and members](images/portal-orrery-room.png)
 
 - **Rings are keepers.** Each room sits on the ring of the keeper that tends it. Rooms without one share the **No keeper** ring.
 - **Circles are rooms.** The number is the member count. A red badge counts open blockers; an amber badge counts held workers.
@@ -110,7 +110,8 @@ If the app cannot be opened, the panel shows the line to paste into a session yo
 **Start over** stops waiting for a keeper; it does not close a session that already opened.
 The same thing from a terminal: `rooms keeper open <name>`.
 
-To change a room's keeper later, open the room and use **Change keeper**, or drag the room onto another ring.
+To change a room's keeper later, open the room. In Orrery, use **Change keeper** or drag the room onto another ring.
+In Lens, click a keeper's name under **Keeper**.
 **Unassign** in a keeper's menu takes a room away from it and leaves the keeper registered.
 
 ## Archive, restore, or delete a room
@@ -126,15 +127,15 @@ Archived rooms are listed under **Archived (n)**. Joining or starting an archive
 
 ## Stop, restart, or remove a worker
 
-Open the room and use the worker's menu (Orrery) or the line under it (Lens).
+| Action | Where | What it does |
+|---|---|---|
+| **Resume** | On a held worker's line in the needs list | Continues the worker in the same session. |
+| **Restart** | On a **Long tool** or **Waiting input** line in the needs list | Restarts the worker in the same session. Asks first. |
+| **Stop** | The worker's menu (Orrery) or the line under it (Lens) | Ends the worker's process. Click twice to confirm. |
+| **Remove** | Same place, once the worker has stopped | Deletes the stopped worker's record. Click twice to confirm. |
+| **Remove from room** | The menu of an agent you started in your own terminal | Takes it out of the room. Its terminal stays open. Click twice to confirm. |
 
-| Action | What it does |
-|---|---|
-| **Resume** | Continues a held or paused worker in the same session. |
-| **Restart** | Restarts a running worker. Asks first. |
-| **Stop** | Ends the worker's process. Asks first. |
-| **Remove** | Deletes a stopped worker's record. Offered only after Stop has finished. |
-| **Remove from room** | Takes an agent you started in your own terminal out of the room. Its terminal stays open. |
+A worker's menu shows **Stop** while it runs and **Remove** once it has stopped.
 
 To empty a room before archiving or deleting it: stop each worker, then remove it.
 
