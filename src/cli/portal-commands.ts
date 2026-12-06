@@ -9,6 +9,7 @@ import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-mod
 import { createPortalServer } from "../portal/server.js";
 import {
   discoverBuiltinThemes,
+  discoverSwitchableBuiltinThemes,
   formatThemeSummary,
   readLastPortalTheme,
   resolveBuiltinThemeByName,
@@ -154,9 +155,16 @@ export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> 
   }
 
   const theme = selectPortalTheme(dataDir, explicitTheme);
+  const switchableThemes = discoverSwitchableBuiltinThemes();
+  const switchableNames = switchableThemes.map(item => item.manifest.name);
 
   if (printOnly) {
-    printResult(parsed, { theme: theme.manifest }, () => formatThemeSummary(theme));
+    const showsSwitchable = switchableNames.length >= 2 && switchableNames.includes(theme.manifest.name);
+    printResult(
+      parsed,
+      showsSwitchable ? { theme: theme.manifest, switchable: switchableNames } : { theme: theme.manifest },
+      () => formatThemeSummary(theme, showsSwitchable ? switchableNames : [])
+    );
     return;
   }
 
@@ -176,6 +184,7 @@ export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> 
   const handle = await createPortalServer({
     dataDir,
     theme,
+    themes: switchableThemes,
     port: port ?? 0
   });
 

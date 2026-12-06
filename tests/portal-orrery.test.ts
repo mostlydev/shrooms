@@ -392,6 +392,8 @@ type KeeperHistory = (alias: string) => Promise<{ ok: boolean; status: number; j
 async function loadTheme(options: {
   act?: (...args: unknown[]) => unknown; actions?: () => unknown; width?: number; token?: string | null;
   snapshot?: ReturnType<typeof fixtureSnapshot>; confirm?: () => boolean;
+  metaThemes?: Array<{ name: string; title: string }>;
+  initialHandoff?: Record<string, unknown>;
   // Answers GET /api/v1/keepers/<alias>/messages; by default an empty conversation for the keeper's inbox.
   keeperHistory?: KeeperHistory;
   // An older shared client: connect() returns no keeper-thread functions.
@@ -431,7 +433,19 @@ async function loadTheme(options: {
     }
     if (url === "/api/v1/meta") {
       // A catalogue with no actions: tests that act replace act() and actions() themselves.
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, catalogue: { actions: [] }, theme: { name: "orrery" } }) });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({
+          api: 1,
+          catalogue: { actions: [] },
+          theme: { name: "orrery" },
+          themes: options.metaThemes ?? []
+        })
+      });
+    }
+    if (url === "/api/v1/theme") {
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, changed: true, theme: { name: "lens", title: "Lens" } }) });
     }
     const keeperMatch = /^\/api\/v1\/keepers\/([^/?]+)\/messages\?limit=\d+$/.exec(url);
     if (keeperMatch) {
@@ -448,9 +462,18 @@ async function loadTheme(options: {
   // What the theme asked of the connection's keeper threads, in order.
   const threadCalls: string[] = [];
   const windowListeners: Record<string, Array<() => void>> = {};
+  const storage = new Map<string, string>();
+  if (token) storage.set("rooms.portal.token", token);
+  if (options.initialHandoff) storage.set("rooms.portal.view", JSON.stringify(options.initialHandoff));
+  const replaced: string[] = [];
   const sandbox: Record<string, unknown> = {
     document: dom.document,
-    sessionStorage: { getItem: (key: string) => (key === "rooms.portal.token" ? token : null) },
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); }
+    },
+    location: { replace: (url: string) => { replaced.push(url); } },
     fetch,
     URLSearchParams,
     TextDecoder,
@@ -494,7 +517,7 @@ async function loadTheme(options: {
     for (const fn of windowListeners.resize ?? []) fn();
     await sleep(10);
   };
-  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls };
+  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced };
 }
 
 function assertNoFullIdsInText(roots: MockNode[]) {
@@ -1894,4 +1917,73 @@ test("Orrery surfaces a refusal, then closes the context menu on a successful ac
   expect(calls).toBe(2);
   expect(box.hidden).toBe(true);
   expect(status.hidden).toBe(true);
+});
+
+test("Orrery header theme switcher carries open room, member target, and draft across switch and validates restored handoff", async () => {
+  const snapshot = fixtureSnapshot();
+  // Hidden when the server offers no switchable themes.
+  const single = await loadTheme({ snapshot });
+  expect(single.dom.byId.get("theme-switch")!.hidden).toBe(true);
+
+  // Visible with selected state when both built-in themes are offered; clicking Lens saves room + member + draft.
+  const metaThemes = [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }];
+  const view = await loadTheme({
+    snapshot,
+    metaThemes,
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  expect(view.dom.byId.get("theme-switch")!.hidden).toBe(false);
+  expect(view.byKey("theme:orrery")?.attributes.get("aria-pressed")).toBe("true");
+  expect(view.byKey("theme:lens")?.attributes.get("aria-pressed")).toBe("false");
+
+  await view.click(view.byKey("room:room-a")!);
+  await view.click(view.byKey("row:claude:1a2b3c4d")!);
+  view.dom.byId.get("compose-body")!.value = "carry this note";
+  await view.click(view.byKey("theme:lens")!);
+  await sleep(10);
+  expect(view.replaced).toEqual(["/"]);
+  expect(JSON.parse(view.storage.get("rooms.portal.view") ?? "{}")).toMatchObject({
+    roomId: "room-a",
+    memberId: "claude:1a2b3c4d",
+    draft: "carry this note"
+  });
+
+  // Restores room + member + draft from handoff and removes the handoff key.
+  const restored = await loadTheme({
+    snapshot,
+    metaThemes,
+    actions: () => [{ name: "room.message", confirm: false }],
+    initialHandoff: { roomId: "room-a", memberId: "claude:1a2b3c4d", draft: "restored draft" }
+  });
+  expect(restored.storage.has("rooms.portal.view")).toBe(false);
+  expect(restored.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(restored.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+  expect(restored.dom.byId.get("compose-target")!.value).toBe("member:claude:1a2b3c4d");
+  expect(restored.dom.byId.get("compose-body")!.value).toBe("restored draft");
+
+  // Gone/archived room falls back to fleet; changed keeper inbox drops keeper view and never leaks a draft.
+  const goneRoom = await loadTheme({
+    snapshot,
+    metaThemes,
+    initialHandoff: { roomId: "archived-room", draft: "should drop" }
+  });
+  expect(goneRoom.dom.byId.get("sheet")!.hidden).toBe(true);
+
+  const staleKeeper = await loadTheme({
+    snapshot,
+    metaThemes,
+    initialHandoff: { keeperAlias: "desk", keeperInbox: "old-inbox", draft: "private draft" }
+  });
+  expect(staleKeeper.dom.byId.get("sheet")!.hidden).toBe(true);
+
+  // Member gone inside an existing room drops the private draft instead of pasting it into the room box.
+  const goneMember = await loadTheme({
+    snapshot,
+    metaThemes,
+    actions: () => [{ name: "room.message", confirm: false }],
+    initialHandoff: { roomId: "room-a", memberId: "claude:departed", draft: "private to departed" }
+  });
+  expect(goneMember.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+  expect(goneMember.dom.byId.get("compose-target")!.value).toBe("room");
+  expect(goneMember.dom.byId.get("compose-body")!.value).toBe("");
 });

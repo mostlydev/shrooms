@@ -19,7 +19,7 @@ Press Ctrl+C in the terminal to stop it.
 
 | Option | What it does |
 |---|---|
-| `--theme lens` | Use the text-only theme. Your last choice is remembered. |
+| `--theme NAME` | Optional starting theme override (useful for scripts or `basic`). You can switch between Orrery and Lens from inside the portal; your last choice is remembered. |
 | `--themes` | List the built-in themes. |
 | `--no-open` | Print a private launch file instead of opening the browser. Open that file within 60 seconds. |
 | `--port N` | Listen on a port you choose. |
@@ -28,6 +28,8 @@ The portal listens only on `127.0.0.1` and stops when you stop the command.
 It does not start the server or install anything.
 
 ## Two themes
+
+Switch between **Orrery** and **Lens** directly from the portal—using the theme switcher in Orrery's header near **Live**, or the **Theme: Orrery · Lens** line at the bottom of Lens. The portal stays running, your open room carries across, and your choice is remembered for next time.
 
 ### Orrery (default)
 
@@ -51,13 +53,9 @@ and **+ Add member** because the member orbit is hidden.
 
 ### Lens
 
-```sh
-rooms portal --theme lens
-```
-
 ![The Lens theme overview: each room with its most urgent line, action buttons, and the keepers](images/portal-lens.png)
 
-Lens is one column of text. It opens on the first room that needs an answer.
+Lens is one column of text. Switch to it from Orrery's header (or start directly with `rooms portal --theme lens`). It opens on the first room that needs an answer, or on the room you had open when you switched.
 
 - **Next room** moves to the next room that needs you.
 - **How things stand** lists every room and keeper.

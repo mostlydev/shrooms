@@ -691,3 +691,121 @@ test("an open thread is read again after its keeper is replaced or the stream re
   expect(historyReads(f.gets)).toBe(2);
   f.portal.stop();
 });
+
+test("theme switching blocks work in flight, carries bounded handoff once, and reloads other tabs on theme change", async () => {
+  const storage = new Map<string, string>([["rooms.portal.token", "fixture-token"]]);
+  const replaced: string[] = [];
+  let activeMeta = {
+    api: 1,
+    catalogue: META.catalogue,
+    theme: { name: "orrery", uses: { actions: ["room.message"] }, optional: { actions: [] } },
+    themes: [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }]
+  };
+  let closeStream: () => void = () => {};
+  let postAction: ((url: string, init: { headers: Record<string, string>; body: string }) => Promise<unknown>) | null = null;
+  const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const sandbox: Record<string, unknown> = {
+    sessionStorage: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); }
+    },
+    location: { replace: (url: string) => { replaced.push(url); } },
+    crypto: { getRandomValues: (bytes: Uint8Array) => bytes.fill(7) },
+    setTimeout: () => 0,
+    URLSearchParams,
+    TextDecoder,
+    encodeURIComponent,
+    Date: { now: () => 1_000_000 },
+    fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+      if (init.method === "POST") {
+        if (postAction) return postAction(url, { headers: init.headers, body: init.body! });
+        return json(200, { ok: true, theme: { name: "lens", title: "Lens" }, changed: true });
+      }
+      if (url === "/api/v1/snapshot") return json(200, { api: 1, launch: "launch-1", rev: 1, rooms: [], keepers: [], needs: [] });
+      if (url === "/api/v1/meta") return json(200, activeMeta);
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader: () => ({
+            read: () => new Promise(resolve => {
+              closeStream = () => resolve({ done: true });
+            })
+          })
+        }
+      };
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), sandbox);
+  const client = sandbox.RoomsPortal as {
+    connect: (h: { onChange?: () => void }) => { stop: () => void };
+    themes: () => Array<{ name: string; title: string }>;
+    activeTheme: () => string | null;
+    act: (name: string, args: unknown) => Promise<{ ok: boolean; code?: string; request_id?: string }>;
+    dismissRetry: (id?: string) => void;
+    busyReason: () => string;
+    switchTheme: (name: string, handoff?: Record<string, unknown>) => Promise<{ ok: boolean; code?: string }>;
+    takeHandoff: () => Record<string, unknown> | null;
+  };
+  const conn = client.connect({});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(client.activeTheme()).toBe("orrery");
+  expect(client.themes()).toEqual([{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }]);
+
+  // Refuses switching while an action is in flight or has an unconfirmed retry.
+  let resolveAction: (v: unknown) => void = () => {};
+  postAction = () => new Promise(resolve => { resolveAction = resolve; });
+  const pending = client.act("room.message", { room_id: "r1", body: "hi" });
+  expect(client.busyReason()).toMatch(/current action/);
+  expect(await client.switchTheme("lens")).toMatchObject({ ok: false, code: "busy" });
+  resolveAction({ ok: false, status: 500, json: async () => { throw new Error("bad json"); } });
+  const uncertain = await pending;
+  expect(uncertain.code).toBe("uncertain");
+  expect(client.busyReason()).toMatch(/unconfirmed action/);
+  expect(await client.switchTheme("lens")).toMatchObject({ ok: false, code: "busy" });
+  client.dismissRetry(uncertain.request_id);
+  expect(client.busyReason()).toBe("");
+
+  // Switching saves a bounded handoff and reloads "/".
+  postAction = async () => json(200, { ok: true, changed: true, theme: { name: "lens", title: "Lens" } });
+  const longDraft = "x".repeat(5000);
+  expect(await client.switchTheme("lens", { roomId: "r1", memberId: "claude:1", draft: longDraft })).toMatchObject({ ok: true });
+  expect(replaced).toEqual(["/"]);
+  const handoff = client.takeHandoff();
+  expect(handoff).toMatchObject({ roomId: "r1", memberId: "claude:1" });
+  expect(String(handoff?.draft)).toHaveLength(4096);
+  expect(client.takeHandoff()).toBeNull();
+  conn.stop();
+
+  // Second tab: SSE stream closes after switch -> checks /api/v1/meta -> reloads "/".
+  replaced.length = 0;
+  activeMeta = { ...activeMeta, theme: { name: "orrery", uses: { actions: ["room.message"] }, optional: { actions: [] } } };
+  const tab2 = client.connect({});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  activeMeta = { ...activeMeta, theme: { name: "lens", uses: { actions: ["room.message"] }, optional: { actions: [] } } };
+  closeStream?.();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(replaced).toEqual(["/"]);
+  tab2.stop();
+
+  // Stale tab action receives 409 theme_changed -> reloads "/" cleanly.
+  replaced.length = 0;
+  activeMeta = { ...activeMeta, theme: { name: "orrery", uses: { actions: ["room.message"] }, optional: { actions: [] } } };
+  const tab3 = client.connect({});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  let sawThemeHeader = "";
+  postAction = async (_url, init) => {
+    sawThemeHeader = init.headers["X-Portal-Theme"] ?? "";
+    return json(409, { ok: false, code: "theme_changed", theme: "lens", message: "The portal switched to another theme." });
+  };
+  const stale = await client.act("room.message", { room_id: "r1", body: "stale" });
+  expect(sawThemeHeader).toBe("orrery");
+  expect(stale).toMatchObject({ ok: false, code: "theme_changed" });
+  expect(replaced).toEqual(["/"]);
+  tab3.stop();
+});

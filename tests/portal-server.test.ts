@@ -8,7 +8,7 @@ import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
 import type { PortalStreamEnvelope } from "../src/portal/stream.js";
-import { loadPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
+import { loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
 import { prepareServerRoot } from "../src/server/root.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
@@ -870,7 +870,16 @@ test("CLI supports --themes, --print, and refuses to start rooms portal inside a
   expect(listed.themes.map((t: { name: string }) => t.name)).toContain("orrery");
   const beforeDefault = output().length;
   await runCli(["portal", "--print", "--text"]);
-  expect(output().slice(beforeDefault)).toContain("Theme: orrery (Orrery)");
+  const defaultSummary = output().slice(beforeDefault);
+  expect(defaultSummary).toContain("Theme: orrery (Orrery)");
+  expect(defaultSummary).toContain("Switchable in page: orrery, lens");
+  const beforeDefaultJson = output().length;
+  await runCli(["portal", "--theme", "orrery", "--print", "--json"]);
+  expect(JSON.parse(output().slice(beforeDefaultJson))).toMatchObject({
+    theme: { name: "orrery" },
+    switchable: ["orrery", "lens"]
+  });
+  expect(printedJson.switchable).toBeUndefined();
   const rememberedDir = path.join(root, "remembered-data");
   fs.mkdirSync(rememberedDir, { recursive: true });
   fs.writeFileSync(path.join(rememberedDir, "portal-state.json"), JSON.stringify({ theme: "basic" }));
@@ -1293,4 +1302,168 @@ test("room management removes only the selected member or stopped worker and con
   expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === roomId)).toBe(false);
   expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === beta.room_id)).toBe(true);
   expect(fs.readFileSync(path.join(cwd, "package.json"), "utf8")).toBe("{}");
+});
+
+test("in-portal theme switching keeps auth, enforces manifests per active theme, closes SSE streams, and persists the choice", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:fixture" });
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const lens = resolveBuiltinThemeByName("lens");
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, { theme: orrery, themes: [orrery, lens] });
+
+  // Static assets always carry Cache-Control: no-store so "/" never serves a stale theme.
+  for (const assetPath of ["/", "/theme.css", "/portal.js"]) {
+    const res = await rawRequest(portal.port, { path: assetPath, headers: { Host: portal.host } });
+    expect(res.status).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store");
+  }
+
+  // Initial state: orrery active, themes lists [orrery, lens], workers/shared_goals present.
+  const meta1 = await rawRequest(portal.port, { path: "/api/v1/meta", headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  expect(JSON.parse(meta1.body)).toMatchObject({
+    theme: { name: "orrery" },
+    themes: [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }]
+  });
+  const snap1 = await rawRequest(portal.port, { path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  expect(JSON.parse(snap1.body)).toHaveProperty("workers");
+  expect(JSON.parse(snap1.body)).toHaveProperty("shared_goals");
+
+  // Open an SSE stream and verify no-op switch to the active theme keeps it open.
+  let sseClosed = false;
+  const sseReq = await new Promise<http.ClientRequest>((resolve, reject) => {
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port: portal.port,
+      method: "GET",
+      path: "/api/v1/events?after=0",
+      headers: { Host: portal.host, "X-Portal-Token": portal.token }
+    }, res => {
+      res.resume();
+      res.once("end", () => { sseClosed = true; });
+      res.once("close", () => { sseClosed = true; });
+      resolve(req);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  cleanups.push(() => { sseReq.destroy(); });
+  const switchTheme = (body: unknown, extraHeaders: Record<string, string> = {}) => rawRequest(portal.port, {
+    method: "POST",
+    path: "/api/v1/theme",
+    headers: {
+      Host: portal.host,
+      Origin: portal.url,
+      "X-Portal-Token": portal.token,
+      "Content-Type": "application/json",
+      ...extraHeaders
+    },
+    body: JSON.stringify(body)
+  });
+
+  // Origin, auth, and unknown-theme checks.
+  expect((await switchTheme({ theme: "lens" }, { Origin: "http://evil.example" })).status).toBe(403);
+  expect((await switchTheme({ theme: "lens" }, { "X-Portal-Token": "wrong" })).status).toBe(401);
+  expect((await switchTheme({ theme: "basic" }))).toMatchObject({ status: 400 });
+  expect(JSON.parse((await switchTheme({ theme: "orrery" })).body)).toMatchObject({ ok: true, changed: false, theme: { name: "orrery" } });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  expect(sseClosed).toBe(false);
+
+  // Switch to lens: same token, persists choice, closes open SSE stream, serves Lens HTML with no-store.
+  const switched = await switchTheme({ theme: "lens" });
+  expect(switched.status).toBe(200);
+  expect(JSON.parse(switched.body)).toMatchObject({ ok: true, changed: true, theme: { name: "lens", title: "Lens" } });
+  expect(portal.theme).toBe("lens");
+  expect(readLastPortalTheme(dataDir)).toBe("lens");
+  await new Promise(resolve => setTimeout(resolve, 25));
+  expect(sseClosed).toBe(true);
+
+  const lensIndex = await rawRequest(portal.port, { path: "/", headers: { Host: portal.host } });
+  expect(lensIndex.status).toBe(200);
+  expect(lensIndex.headers["cache-control"]).toBe("no-store");
+  expect(lensIndex.body).toContain("<title>Lens</title>");
+
+  // Manifest enforced for lens: workers/shared_goals omitted.
+  const snap2 = await rawRequest(portal.port, { path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  const snap2Body = JSON.parse(snap2.body);
+  expect(snap2Body.workers).toBeUndefined();
+  expect(snap2Body.shared_goals).toBeUndefined();
+
+  // Manifest action enforcement after a switch: switching into a theme without room.message refuses it as undeclared.
+  const readOnlyLens = {
+    ...lens,
+    manifest: { ...lens.manifest, uses: { ...lens.manifest.uses, actions: [] }, optional: { ...lens.manifest.optional, actions: [] } }
+  };
+  const scopedPortal = await startServer(dataDir, { theme: orrery, themes: [orrery, readOnlyLens] });
+  const allowedInOrrery = await rawRequest(scopedPortal.port, {
+    method: "POST",
+    path: "/api/v1/actions/room.message",
+    headers: { Host: scopedPortal.host, Origin: scopedPortal.url, "X-Portal-Token": scopedPortal.token, "Content-Type": "application/json", "X-Portal-Theme": "orrery" },
+    body: JSON.stringify({ request_id: "orrery-ok", args: { room_id: room.room_id, body: "posted from orrery" } })
+  });
+  expect(allowedInOrrery.status).toBe(200);
+  expect((await rawRequest(scopedPortal.port, {
+    method: "POST",
+    path: "/api/v1/theme",
+    headers: { Host: scopedPortal.host, Origin: scopedPortal.url, "X-Portal-Token": scopedPortal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "lens" })
+  })).status).toBe(200);
+  const refusedAfterSwitch = await rawRequest(scopedPortal.port, {
+    method: "POST",
+    path: "/api/v1/actions/room.message",
+    headers: { Host: scopedPortal.host, Origin: scopedPortal.url, "X-Portal-Token": scopedPortal.token, "Content-Type": "application/json", "X-Portal-Theme": "lens" },
+    body: JSON.stringify({ request_id: "lens-denied", args: { room_id: room.room_id, body: "must be refused" } })
+  });
+  expect(refusedAfterSwitch.status).toBe(403);
+  expect(JSON.parse(refusedAfterSwitch.body)).toMatchObject({ ok: false, code: "undeclared_action" });
+
+  // Stale tab sending X-Portal-Theme: orrery gets 409 theme_changed before executing the action.
+  const beforeEvents = service.getRecentRoomEvents({ room_id: room.room_id, event_types: ["message_sent"], limit: 10 }).length;
+  const staleSend = await rawRequest(portal.port, {
+    method: "POST",
+    path: "/api/v1/actions/room.message",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json", "X-Portal-Theme": "orrery" },
+    body: JSON.stringify({ request_id: "stale-msg", args: { room_id: room.room_id, body: "should not post" } })
+  });
+  expect(staleSend.status).toBe(409);
+  expect(JSON.parse(staleSend.body)).toMatchObject({ ok: false, code: "theme_changed", theme: "lens" });
+  expect(service.getRecentRoomEvents({ room_id: room.room_id, event_types: ["message_sent"], limit: 10 })).toHaveLength(beforeEvents);
+
+  // Switching back to orrery restores orrery's data/action manifest and updates portal-state.json.
+  expect((await switchTheme({ theme: "orrery" })).status).toBe(200);
+  expect(readLastPortalTheme(dataDir)).toBe("orrery");
+  const snap3 = await rawRequest(portal.port, { path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  expect(JSON.parse(snap3.body)).toHaveProperty("workers");
+
+  // Starting with --theme basic allows switching out to orrery/lens while refusing actions under basic.
+  const basicPortal = await startServer(dataDir, { theme: basic, themes: [orrery, lens] });
+  const basicAction = await rawRequest(basicPortal.port, {
+    method: "POST",
+    path: "/api/v1/actions/room.message",
+    headers: { Host: basicPortal.host, Origin: basicPortal.url, "X-Portal-Token": basicPortal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: "basic-msg", args: { room_id: room.room_id, body: "blocked" } })
+  });
+  expect(basicAction.status).toBe(403);
+  expect(JSON.parse(basicAction.body)).toMatchObject({ ok: false, code: "undeclared_action" });
+  const basicOut = await rawRequest(basicPortal.port, {
+    method: "POST",
+    path: "/api/v1/theme",
+    headers: { Host: basicPortal.host, Origin: basicPortal.url, "X-Portal-Token": basicPortal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "orrery" })
+  });
+  expect(basicOut.status).toBe(200);
+  expect(basicPortal.theme).toBe("orrery");
+
+  // Single/custom theme run disables switching completely.
+  const singlePortal = await startServer(dataDir, { theme: basic });
+  const singleMeta = await rawRequest(singlePortal.port, { path: "/api/v1/meta", headers: { Host: singlePortal.host, "X-Portal-Token": singlePortal.token } });
+  expect(JSON.parse(singleMeta.body).themes).toEqual([]);
+  const singleSwitch = await rawRequest(singlePortal.port, {
+    method: "POST",
+    path: "/api/v1/theme",
+    headers: { Host: singlePortal.host, Origin: singlePortal.url, "X-Portal-Token": singlePortal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "orrery" })
+  });
+  expect(singleSwitch.status).toBe(403);
+  expect(JSON.parse(singleSwitch.body)).toMatchObject({ ok: false, code: "switching_disabled" });
 });

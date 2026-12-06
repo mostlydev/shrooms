@@ -970,3 +970,110 @@ test("lens marks a switched-off button apart from one that can be pressed", () =
   const css = fs.readFileSync(path.resolve("themes/lens/style.css"), "utf8");
   expect(css).toMatch(/button:disabled\s*\{[^}]*opacity:\s*0\.55;[^}]*border-style:\s*dashed;[^}]*\}/);
 });
+
+test("lens renders the bottom theme switcher, carries the open room and draft, and falls back to How things stand if gone", async () => {
+  const makeNode = (tag: string) => {
+    const node: Record<string, unknown> = {
+      tag, children: [] as unknown[], className: "", attrs: {} as Record<string, string>,
+      hidden: false, disabled: false, title: "", type: "", value: "", id: "", _text: "", listeners: {} as Record<string, () => void>
+    };
+    node.classList = { add(name: string) { node.className = `${String(node.className)} ${name}`.trim(); } };
+    node.setAttribute = (key: string, value: string) => { (node.attrs as Record<string, string>)[key] = value; };
+    node.getAttribute = (key: string) => (node.attrs as Record<string, string>)[key];
+    node.focus = () => {};
+    node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
+    node.addEventListener = (type: string, fn: () => void) => { (node.listeners as Record<string, () => void>)[type] = fn; };
+    Object.defineProperty(node, "textContent", {
+      get() {
+        const kids = node.children as Array<{ textContent: string }>;
+        return kids.length ? kids.map(child => child.textContent).join("") : String(node._text);
+      },
+      set(value: string) {
+        node._text = String(value);
+        node.children = [];
+      }
+    });
+    return node;
+  };
+  const walk = (root: Record<string, unknown>): Array<Record<string, unknown>> =>
+    [root, ...((root.children as Array<Record<string, unknown>>) || []).flatMap(walk)];
+
+  const bootLens = async (handoff: Record<string, unknown> | null, busy = "") => {
+    const ids: Record<string, Record<string, unknown>> = {
+      standing: makeNode("p"),
+      status: makeNode("p"),
+      step: makeNode("button"),
+      stand: makeNode("button"),
+      page: makeNode("main"),
+      "theme-bar": makeNode("footer")
+    };
+    const switched: Array<{ name: string; handoff: unknown }> = [];
+    let emitChange: (next: unknown) => void = () => {};
+    const state = {
+      rooms: new Map([
+        ["room-a", { id: "room-a", name: "alpha", state: "open", keeper: "desk", agents: [{ id: "claude:1a2b", harness: "claude", state: "idle" }] }],
+        ["room-b", { id: "room-b", name: "beta", state: "open", keeper: null, agents: [] }]
+      ]),
+      archived_rooms: [],
+      keepers: new Map([["desk", { alias: "desk", inbox: "inbox-1", reachable: true }]]),
+      needs: [{ id: "b1", kind: "blocker", room_id: "room-a", subject_id: "B1", summary: "Pick one", actions: [] }]
+    };
+    const context = vm.createContext({
+      document: {
+        getElementById: (id: string) => ids[id] ?? null,
+        createElement: makeNode,
+        activeElement: null
+      },
+      window: { confirm: () => true },
+      RoomsPortal: {
+        memberLabel: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
+        memberDetail: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
+        needText: (n: { summary: string }) => n.summary,
+        actions: () => [{ name: "room.message", confirm: false }],
+        act: async () => ({ ok: true }),
+        themes: () => [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }],
+        activeTheme: () => "lens",
+        busyReason: () => busy,
+        takeHandoff: () => handoff,
+        switchTheme: async (name: string, saved: unknown) => {
+          switched.push({ name, handoff: saved });
+          return busy ? { ok: false, code: "busy", message: busy } : { ok: true, changed: true };
+        },
+        connect: (handlers: { onChange: (next: unknown) => void }) => {
+          emitChange = handlers.onChange;
+          return { state, messages: () => [], keeperMessages: () => [], loadMessages: async () => [], loadKeeperMessages: async () => [], closeKeeperMessages: () => {}, stop: () => {} };
+        }
+      },
+      Date, Map, Set, Array, Object, JSON, Promise, String, Number
+    });
+    vm.runInContext(fs.readFileSync(path.join(themeDir, "labels.js"), "utf8"), context);
+    vm.runInContext(fs.readFileSync(path.join(themeDir, "app.js"), "utf8"), context);
+    emitChange(state);
+    await new Promise(resolve => setImmediate(resolve));
+    return { ids, switched, buttons: () => walk(ids["theme-bar"]!).filter(n => n.tag === "button") };
+  };
+
+  // Restores room-b + draft from handoff, displays "Theme: Orrery · Lens" with Lens active, and switches back to Orrery.
+  const first = await bootLens({ roomId: "room-b", draft: "draft from orrery" });
+  expect(first.ids["theme-bar"]!.hidden).toBe(false);
+  expect(String(first.ids["theme-bar"]!.textContent)).toContain("Theme:");
+  expect(String(first.ids["theme-bar"]!.textContent)).toContain("Orrery");
+  expect(String(first.ids["theme-bar"]!.textContent)).toContain("Lens");
+  expect(String(first.ids.page!.textContent)).toContain("beta");
+  const orreryBtn = first.buttons().find(b => b.textContent === "Orrery")!;
+  const lensBtn = first.buttons().find(b => b.textContent === "Lens")!;
+  expect((lensBtn.attrs as Record<string, string>)["aria-pressed"]).toBe("true");
+  expect(lensBtn.className).toBe("on");
+  expect((orreryBtn.attrs as Record<string, string>)["aria-pressed"]).toBe("false");
+  (orreryBtn.listeners as { click: () => void }).click();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(first.switched).toEqual([{ name: "orrery", handoff: { roomId: "room-b", standing: false, draft: "draft from orrery" } }]);
+
+  // Gone/archived room falls back to "How things stand".
+  const gone = await bootLens({ roomId: "archived-room", draft: "drop me" });
+  expect(String(gone.ids.page!.textContent)).toContain("How things stand");
+
+  // Busy guard shows the reason next to the switcher.
+  const busy = await bootLens(null, "Wait for the current action to finish before switching themes.");
+  expect(String(busy.ids["theme-bar"]!.textContent)).toContain("Wait for the current action");
+});

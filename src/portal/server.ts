@@ -16,6 +16,7 @@ import {
   resolvePackageRoot,
   resolveBuiltinThemesDir,
   resolveThemeAsset,
+  saveLastPortalTheme,
   type LoadedPortalTheme
 } from "./theme.js";
 
@@ -43,6 +44,8 @@ const API_CSP = "default-src 'none'; frame-ancestors 'none'";
 export interface PortalServerOptions {
   dataDir: string;
   theme: LoadedPortalTheme;
+  /** Optional list of built-in themes that may be switched in place during this run. */
+  themes?: LoadedPortalTheme[];
   port?: number;
   version?: string;
   launchTtlMs?: number;
@@ -57,6 +60,7 @@ export interface PortalServerHandle {
   readonly launch: string;
   readonly launchFilePath: string;
   readonly token: string;
+  readonly theme: string;
   readonly stream: PortalStream;
   close(): Promise<void>;
 }
@@ -232,16 +236,40 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   const token = randomBytes(32).toString("hex");
   const sharedClient = readSharedClient();
   const launchCode = randomBytes(32).toString("hex");
+  let activeTheme = options.theme;
+  const switchableThemes = new Map<string, LoadedPortalTheme>();
+  for (const candidate of options.themes ?? []) {
+    if (!switchableThemes.has(candidate.manifest.name)) {
+      switchableThemes.set(candidate.manifest.name, candidate);
+    }
+  }
+  const canSwitchThemes =
+    switchableThemes.size >= 2 ||
+    (switchableThemes.size === 1 && !switchableThemes.has(options.theme.manifest.name));
+  const switchableList = canSwitchThemes ? [...switchableThemes.values()] : [];
+  if (!canSwitchThemes) switchableThemes.clear();
+  const allLoadedThemes = [options.theme, ...switchableList];
+  const allowedActionsFor = (theme: LoadedPortalTheme): ReadonlySet<string> =>
+    new Set([...theme.manifest.uses.actions, ...theme.manifest.optional.actions]);
+
   const stream = new PortalStream({
     dataDir: options.dataDir,
     ...options.streamOptions,
-    keeperMessages: options.theme.allowedData.has("keeper_messages")
+    keeperMessages: allLoadedThemes.some(theme => theme.allowedData.has("keeper_messages"))
   });
 
-  const actions = new PortalActions(options.dataDir, new Set([
-    ...options.theme.manifest.uses.actions, ...options.theme.manifest.optional.actions
-  ]));
+  const actions = new PortalActions(options.dataDir, allowedActionsFor(activeTheme));
   const openStreams = new Set<ServerResponse>();
+  const closeOpenStreams = (): void => {
+    for (const response of [...openStreams]) {
+      try {
+        response.end();
+      } catch {
+        // Ignore already-closed responses.
+      }
+    }
+    openStreams.clear();
+  };
   let expectedHost = "";
   let expectedOrigin = "";
   let launchFilePath = "";
@@ -340,10 +368,10 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       return;
     }
 
-    // Action requests require the exact origin. The opaque launch-file exception
-    // applies only to /launch and always requires the short-lived launch code.
-    if (actionName && origin !== expectedOrigin) {
-      sendJson(res, 403, actionFailure(403, "forbidden_origin", "An action requires the portal's exact Origin.").body);
+    // Action and theme-switch requests require the exact origin. The opaque launch-file
+    // exception applies only to /launch and always requires the short-lived launch code.
+    if ((actionName || rawPathname === "/api/v1/theme") && origin !== expectedOrigin) {
+      sendJson(res, 403, actionFailure(403, "forbidden_origin", "This request requires the portal's exact Origin.").body);
       return;
     }
     // Every other route rejects any foreign Origin (including "null").
@@ -365,10 +393,79 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
         return;
       }
 
+      if (rawPathname === "/api/v1/theme") {
+        if (method !== "POST") {
+          sendJson(res, 405, { ok: false, code: "method_not_allowed", message: "Theme switching requires POST." }, { Allow: "POST" });
+          return;
+        }
+        if (!canSwitchThemes) {
+          sendJson(res, 403, { ok: false, code: "switching_disabled", message: "Theme switching is not enabled for this portal run." });
+          return;
+        }
+        if (typeof req.headers["content-type"] !== "string" ||
+            req.headers["content-type"].split(";")[0]?.trim().toLowerCase() !== "application/json") {
+          sendJson(res, 415, { ok: false, code: "unsupported_media_type", message: "A theme switch body must be application/json." });
+          return;
+        }
+        const body = await readBoundedBody(req, MAX_LAUNCH_BODY_BYTES);
+        if (body === null) {
+          sendJson(res, 413, { ok: false, code: "body_too_large", message: "Theme switch payload is too large." });
+          return;
+        }
+        let parsed: unknown;
+        try { parsed = JSON.parse(body); } catch {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: "Invalid JSON body." });
+          return;
+        }
+        const raw = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? parsed as Record<string, unknown> : null;
+        if (!raw || Object.keys(raw).some(key => key !== "theme") || typeof raw.theme !== "string" || !raw.theme.length) {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: "Expected a JSON object with a theme name." });
+          return;
+        }
+        const next = switchableThemes.get(raw.theme);
+        if (!next) {
+          sendJson(res, 400, {
+            ok: false,
+            code: "unknown_theme",
+            message: `Unknown switchable theme "${raw.theme}".`
+          });
+          return;
+        }
+        if (next.manifest.name === activeTheme.manifest.name) {
+          sendJson(res, 200, {
+            ok: true,
+            changed: false,
+            theme: { name: activeTheme.manifest.name, title: activeTheme.manifest.title }
+          });
+          return;
+        }
+        activeTheme = next;
+        saveLastPortalTheme(options.dataDir, activeTheme.manifest.name);
+        // Close existing streams so other open tabs observe the switch and reload cleanly.
+        closeOpenStreams();
+        sendJson(res, 200, {
+          ok: true,
+          changed: true,
+          theme: { name: activeTheme.manifest.name, title: activeTheme.manifest.title }
+        });
+        return;
+      }
+
       if (actionName) {
         const respond = (reply: PortalActionReply) => sendJson(res, reply.status, reply.body);
         if (method !== "POST") {
           sendJson(res, 405, actionFailure(405, "method_not_allowed", "Actions require POST.").body, { Allow: "POST" });
+          return;
+        }
+        const expectedTheme = req.headers["x-portal-theme"];
+        if (typeof expectedTheme === "string" && expectedTheme.length > 0 && expectedTheme !== activeTheme.manifest.name) {
+          sendJson(res, 409, {
+            ok: false,
+            code: "theme_changed",
+            message: "The portal switched to another theme.",
+            theme: activeTheme.manifest.name
+          });
           return;
         }
         if (typeof req.headers["content-type"] !== "string" ||
@@ -386,7 +483,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           respond(actionFailure(400, "invalid_input", "Invalid JSON action body."));
           return;
         }
-        respond(await actions.run(actionName, parsed));
+        respond(await actions.run(actionName, parsed, allowedActionsFor(activeTheme)));
         return;
       }
 
@@ -402,11 +499,15 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           version,
           launch: stream.launch,
           theme: {
-            name: options.theme.manifest.name,
-            title: options.theme.manifest.title,
-            uses: options.theme.manifest.uses,
-            optional: options.theme.manifest.optional
+            name: activeTheme.manifest.name,
+            title: activeTheme.manifest.title,
+            uses: activeTheme.manifest.uses,
+            optional: activeTheme.manifest.optional
           },
+          themes: switchableList.map(theme => ({
+            name: theme.manifest.name,
+            title: theme.manifest.title
+          })),
           catalogue: {
             data: [...PORTAL_DATA_SECTIONS],
             actions: PORTAL_ACTIONS
@@ -416,14 +517,14 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       }
 
       if (rawPathname === "/api/v1/snapshot") {
-        const snapshot = stream.getSnapshot(options.theme.allowedData);
+        const snapshot = stream.getSnapshot(activeTheme.allowedData);
         sendJson(res, 200, snapshot);
         return;
       }
 
       const keeperMessages = /^\/api\/v1\/keepers\/([^/]+)\/messages$/.exec(rawPathname);
       if (keeperMessages) {
-        if (!options.theme.allowedData.has("keeper_messages")) {
+        if (!activeTheme.allowedData.has("keeper_messages")) {
           sendJson(res, 403, { ok: false, code: "undeclared_data", message: "Theme does not declare keeper_messages." });
           return;
         }
@@ -445,7 +546,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
 
       const messagesMatch = /^\/api\/v1\/rooms\/([^/]+)\/messages$/.exec(rawPathname);
       if (messagesMatch) {
-        if (!options.theme.allowedData.has("messages")) {
+        if (!activeTheme.allowedData.has("messages")) {
           sendJson(res, 403, {
             ok: false,
             code: "undeclared_data",
@@ -569,7 +670,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
         unsubscribe = stream.subscribe({
           after,
           launch: launchParam,
-          allowedData: options.theme.allowedData,
+          allowedData: activeTheme.allowedData,
           onEvent: envelope => {
             if (cleanedUp || res.destroyed || res.writableEnded) {
               cleanup();
@@ -613,7 +714,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       return;
     }
 
-    const resolved = resolveThemeAsset(options.theme, rawPathname);
+    const resolved = resolveThemeAsset(activeTheme, rawPathname);
     if (!resolved.ok) {
       sendText(res, resolved.status, resolved.message);
       return;
@@ -698,19 +799,15 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     launch: stream.launch,
     launchFilePath,
     token,
+    get theme(): string {
+      return activeTheme.manifest.name;
+    },
     stream,
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
       expireLaunch();
-      for (const res of [...openStreams]) {
-        try {
-          res.end();
-        } catch {
-          // Ignore already-closed responses.
-        }
-      }
-      openStreams.clear();
+      closeOpenStreams();
       stream.close();
       await new Promise<void>(resolve => {
         server.close(() => resolve());

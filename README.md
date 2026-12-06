@@ -120,7 +120,7 @@ rooms portal
 - Start a new keeper in Claude or Codex desktop.
 - Archive, restore, or delete rooms, and stop or remove workers.
 
-Run it from your own terminal. `rooms portal --theme lens` gives a text-only view.
+Run it from your own terminal. Switch between Orrery and the text-only Lens theme directly inside the portal; your choice is remembered for next time.
 [Portal guide](docs/portal.md)
 
 ## Tend rooms with a keeper

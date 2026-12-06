@@ -262,6 +262,7 @@
   var stageEmptyDetail = byId("stage-empty-detail");
   var focusLayer = byId("focus-layer");
   var statusEl = byId("status");
+  var themeSwitchEl = byId("theme-switch");
   var pulseEl = byId("fleet-pulse");
   var backBtn = byId("back-btn");
   var dockEl = byId("needs");
@@ -299,6 +300,9 @@
     phase: "connecting",
     detail: "",
     loaded: false,
+    handoff: typeof Portal.takeHandoff === "function" ? Portal.takeHandoff() : null,
+    handoffApplied: false,
+    themeError: "",
     roomId: null,
     keeperAlias: null,
     memberId: null,
@@ -682,6 +686,10 @@
       .then(function (answer) {
         answer = answer || {};
         var why = str(answer.message) || str(answer.code) || "no answer";
+        if (answer.code === "theme_changed") {
+          ui.intents.delete(key);
+          return;
+        }
         if (answer.ok === true) {
           // A definite answer ends the intent: nothing about it is offered again.
           ui.intents.delete(key);
@@ -1055,12 +1063,131 @@
     return button;
   }
 
+  function captureThemeHandoff() {
+    var view = composeView();
+    var target = view ? str(ui.targets.get(view)) : "";
+    var draft = composeBody && str(composeBody.value).length > 0 ? str(composeBody.value) : null;
+    if (ui.roomId) {
+      var handoff = { roomId: ui.roomId, standing: false, draft: draft };
+      if (target.indexOf("member:") === 0) handoff.memberId = target.slice(7);
+      else if (ui.memberId) handoff.memberId = ui.memberId;
+      else if (target.indexOf("keeper:") === 0) {
+        var roomKeeper = target.slice(7);
+        handoff.keeperAlias = roomKeeper;
+        handoff.keeperInbox = keeperInbox(roomKeeper) || null;
+      }
+      return handoff;
+    }
+    if (ui.keeperAlias) {
+      return {
+        keeperAlias: ui.keeperAlias,
+        keeperInbox: keeperInbox(ui.keeperAlias) || null,
+        standing: false,
+        draft: draft
+      };
+    }
+    return { standing: true };
+  }
+
+  function applyThemeHandoff() {
+    if (ui.handoffApplied || !ui.loaded) return;
+    ui.handoffApplied = true;
+    var handoff = ui.handoff;
+    ui.handoff = null;
+    if (!handoff) return;
+    if (handoff.roomId && data.rooms.has(handoff.roomId)) {
+      var room = data.rooms.get(handoff.roomId);
+      ui.roomId = handoff.roomId;
+      ui.keeperAlias = null;
+      var chosen = "room";
+      var targetMatched = !handoff.memberId && !handoff.keeperAlias;
+      if (handoff.memberId && list(room.agents).some(function (agent) { return agent.id === handoff.memberId; })) {
+        ui.memberId = handoff.memberId;
+        chosen = "member:" + handoff.memberId;
+        targetMatched = true;
+      } else if (handoff.keeperAlias && room.keeper === handoff.keeperAlias &&
+          handoff.keeperInbox && keeperInbox(handoff.keeperAlias) === handoff.keeperInbox) {
+        ui.memberId = null;
+        chosen = "keeper:" + handoff.keeperAlias;
+        targetMatched = true;
+      } else {
+        ui.memberId = null;
+      }
+      ui.targets.set("room:" + handoff.roomId, chosen);
+      if (handoff.draft && targetMatched) {
+        ui.drafts.set(composeDraftKey("room:" + handoff.roomId, chosen), handoff.draft);
+      }
+      if (!ui.messagesLoaded.has(handoff.roomId) && portal && typeof portal.loadMessages === "function") {
+        portal.loadMessages(handoff.roomId).then(function () {
+          ui.messagesLoaded.add(handoff.roomId);
+          ui.messageErrors.delete(handoff.roomId);
+          scheduleRender();
+        }).catch(function (error) {
+          ui.messageErrors.set(handoff.roomId, str(error && error.message) || "unknown error");
+          scheduleRender();
+        });
+      }
+      return;
+    }
+    if (!handoff.roomId && handoff.keeperAlias && handoff.keeperInbox &&
+        data.keepers.has(handoff.keeperAlias) && keeperInbox(handoff.keeperAlias) === handoff.keeperInbox) {
+      ui.roomId = null;
+      ui.memberId = null;
+      ui.keeperAlias = handoff.keeperAlias;
+      if (handoff.draft) {
+        var viewKey = "keeper:" + handoff.keeperAlias + "|" + handoff.keeperInbox;
+        ui.drafts.set(composeDraftKey(viewKey, "keeper:" + handoff.keeperAlias), handoff.draft);
+      }
+    }
+  }
+
+  function renderThemeSwitch() {
+    if (!themeSwitchEl || typeof Portal.themes !== "function") return;
+    var available = list(Portal.themes());
+    if (available.length < 2) {
+      themeSwitchEl.hidden = true;
+      themeSwitchEl.textContent = "";
+      return;
+    }
+    themeSwitchEl.hidden = false;
+    themeSwitchEl.textContent = "";
+    var current = typeof Portal.activeTheme === "function" ? Portal.activeTheme() : "orrery";
+    var busy = typeof Portal.busyReason === "function" ? Portal.busyReason() : "";
+    available.forEach(function (entry) {
+      var active = entry.name === current;
+      var button = el("button", "theme-switch-btn" + (active ? " is-active" : ""), entry.title);
+      button.type = "button";
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      if (!active && busy) button.title = busy;
+      keep(button, "theme:" + entry.name);
+      button.addEventListener("click", function () {
+        if (active || typeof Portal.switchTheme !== "function") return;
+        ui.themeError = "";
+        Promise.resolve(Portal.switchTheme(entry.name, captureThemeHandoff())).then(function (answer) {
+          if (answer && answer.ok === false) {
+            ui.themeError = str(answer.message) || "Could not switch theme.";
+            render();
+          }
+        });
+      });
+      themeSwitchEl.appendChild(button);
+    });
+    var note = ui.themeError || busy;
+    if (note) {
+      var label = el("span", "theme-switch-note", note);
+      label.setAttribute("role", "status");
+      label.title = note;
+      themeSwitchEl.appendChild(label);
+    }
+  }
+
   function render() {
     // A drag holds pointer capture on its orb: rebuilding the stage now would orphan it.
     if (ui.dragging) {
       ui.renderDeferred = true;
       return;
     }
+    applyThemeHandoff();
     var previous = activeKey();
     var caret = activeCaret();
     keyed = new Map();
@@ -1077,6 +1204,7 @@
     var roomCount = data.rooms.size;
     var keeperCount = data.keepers.size;
     pulseEl.textContent = ui.loaded ? plural(roomCount, "room", "rooms") + " · " + plural(keeperCount, "keeper", "keepers") : "";
+    renderThemeSwitch();
 
     renderNeeds();
     ui.area = freeArea();
