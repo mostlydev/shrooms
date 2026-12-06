@@ -309,6 +309,10 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
   const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
   cleanup.push(() => store.close());
   const later = "2026-12-05T08:01:00.000Z";
+  // Admission was sealed at 08:00; the clean bootstrap failed to enrol
+  // before the other workers finished stopping and the room became down.
+  service.db.prepare("UPDATE room_down_attempts SET ended_at = ? WHERE attempt_id = ?")
+    .run("2026-12-05T08:02:00.000Z", closed.attempt_id);
   function held(worker_id: string, finished: boolean) {
     store.addWorker({ worker_id, cwd: folder, harness: "claude", env: [], permissions: { harness: "claude", mode: "default" } }, OPERATOR, later);
     store.recordGeneration({ worker_id, generation: 1, pid: null, process_started_at: null, pgid: null,
@@ -320,6 +324,10 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
   }
   held("finished", true);
   held("uncertain", false);
+  held("stopped", true);
+  store.setDesired("stopped", "stopped", OPERATOR, later);
+  held("auth", true);
+  store.hold("auth", "auth_check_failed", later);
 
   const view = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(later));
   expect(view().needs).toEqual(expect.arrayContaining([
@@ -332,6 +340,12 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
   await runCli(["room", "list", "--all", "--text"]);
   expect(output().match(/Bring room up: tt room up finished/g)).toHaveLength(2);
   expect(output()).not.toContain("tt room up uncertain");
+  expect(output()).not.toContain("tt room up stopped");
+  expect(output()).not.toContain("tt server resume auth");
+  expect(view().needs.find(need => need.subject_id === "stopped")?.actions ?? []).not.toContain("room.up");
+  await expect(runCli(["room", "up", "stopped", "--text"])).rejects.toThrow(/stopped/i);
+  expect(store.worker("stopped")).toMatchObject({ desired: "stopped", restart_next: 0 });
+  expect(service.getRoomDown(room_id)?.phase).toBe("down");
 
   const actions = new PortalActions(dataDir, new Set(["room.up"]));
   try {
@@ -342,6 +356,7 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
     expect(await run("finished", false)).toMatchObject({ status: 409, body: { code: "confirmation_required" } });
     expect(await run("finished", true, "different-room")).toMatchObject({ status: 409 });
     expect(await run("uncertain", true)).toMatchObject({ status: 409 });
+    expect(await run("stopped", true)).toMatchObject({ status: 409 });
     expect(service.getRoomDown(room_id)?.phase).toBe("down");
     expect(store.worker("finished")).toMatchObject({ hold_reason: "bootstrap_failed", restart_next: 0 });
     expect(await run("finished", true)).toMatchObject({ status: 200, body: { result: { room_id, restart_pending: true } } });
@@ -350,5 +365,14 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
     expect(store.latestGeneration("finished")?.session_id).toBe("finished-saved-session");
     expect(store.worker("uncertain")).toMatchObject({ hold_reason: "bootstrap_failed", restart_next: 0 });
     expect(view().needs.some(need => need.actions.includes("room.up"))).toBe(false);
+
+    const downAgain = service.startRoomDown({ room_id, agent_id: OPERATOR, timeout_ms: 0 });
+    service.prepareRoomDownStops(room_id, OPERATOR, downAgain.attempt_id, []);
+    expect(service.finishRoomDown(room_id, OPERATOR, downAgain.attempt_id).phase).toBe("down");
+    held("cli-finished", true);
+    await runCli(["room", "up", "cli-finished", "--text"]);
+    expect(output()).toContain("Same-session restart queued for cli-finished");
+    expect(service.getRoomDown(room_id)?.phase).toBe("reopened");
+    expect(store.worker("cli-finished")).toMatchObject({ restart_next: 1, fresh_next: 0 });
   } finally { actions.close(); }
 });

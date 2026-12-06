@@ -299,3 +299,23 @@ test("a dry run deletes nothing and counts exactly what full passes then delete"
   expect(Object.keys(census.workers).sort()).toEqual(["w1", "w2"]);
   expect(store.pruneHistory({ dryRun: true }).deleted).toBe(0);
 });
+
+
+test("history pruning keeps only the latest hold for each still-held worker", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-server-hold-history-"));
+  const store = new ServerStore(serverDatabasePath(dataDir));
+  cleanup.push(() => { store.close(); fs.rmSync(dataDir, { recursive: true, force: true }); });
+  store.addWorker(spec("held", dataDir), "human:op", at(0));
+  store.addWorker(spec("released", dataDir), "human:op", at(0));
+  store.hold("held", "bootstrap_failed", at(1));
+  store.hold("held", "bootstrap_failed", at(2));
+  store.hold("released", "bootstrap_failed", at(2));
+  store.releaseHold("released", "bootstrap_failed", at(3));
+  const add = store.db.prepare("INSERT INTO audit (at, actor, action) VALUES (?, 'server', 'tick')");
+  store.transaction(() => {
+    for (let n = 0; n < AUDIT_ROWS_KEPT + 1; n++) add.run(at(4));
+  });
+  store.pruneHistory({ at: at(10) });
+  expect(store.db.prepare("SELECT worker_id, at FROM audit WHERE action = 'hold'").all())
+    .toEqual([{ worker_id: "held", at: at(2) }]);
+});

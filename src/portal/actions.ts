@@ -1,4 +1,5 @@
 import { bringWorkerRoomUp, DOWN_ROOM_WORKER_REASON } from "../server/down-room-recovery.js";
+import { folderMissing } from "../server/snapshot.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { createHash } from "node:crypto";
 import { TalkingStickCommands } from "../commands.js";
@@ -246,7 +247,7 @@ export class PortalActions {
         if ((action === "restart" || action === "resume") && current.hold_reason) {
           const cwd = (JSON.parse(current.spec_json) as WorkerSpec).cwd;
           const room = this.roomCommands().peekRoomForPath({ context_path: cwd }).room;
-          if (room?.lifecycle === "down") {
+          if (room?.lifecycle === "down" && !folderMissing(cwd)) {
             throw new ProtocolError("room_down", `${DOWN_ROOM_WORKER_REASON} Bring the room up first.`);
           }
         }

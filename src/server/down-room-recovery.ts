@@ -14,7 +14,7 @@ import { ServerStore, serverDatabasePath, type DesiredState, type HoldReason } f
 export const DOWN_ROOM_WORKER_REASON = "The room is down, so this worker cannot start.";
 
 export function isDownRoomRecovery(hold: HoldReason | null, desired: DesiredState, folderMissing: boolean): boolean {
-  return hold === "bootstrap_failed" && desired !== "paused" && !folderMissing;
+  return hold === "bootstrap_failed" && desired === "running" && !folderMissing;
 }
 
 /** The latest bootstrap of the saved session completed without enrolling.
@@ -72,12 +72,12 @@ export async function bringWorkerRoomUp(commands: TalkingStickCommands, dataDir:
           throw new ProtocolError("stale_down_attempt", "This worker's room is no longer down or is moving.");
         }
         if (!isDownRoomRecovery(worker.hold_reason, worker.desired, !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())) {
-          throw new ProtocolError("stale_down_attempt", "The worker is no longer held after a failed bootstrap, or its folder is missing.");
+          throw new ProtocolError("stale_down_attempt", "The worker is stopped, paused, no longer held after a failed bootstrap, or its folder is missing.");
         }
         const progress = commands.getRoomDown(room.room_id);
         const session = store.latestGeneration(worker.worker_id)?.session_id ?? null;
         if (!progress || progress.phase !== "down" ||
-            !heldSinceRoomDown(completedBootstrapHoldAt(store.db, worker.worker_id, session), progress.ended_at)) {
+            !heldSinceRoomDown(completedBootstrapHoldAt(store.db, worker.worker_id, session), progress.started_at)) {
           throw new ProtocolError("stale_down_attempt", "A completed bootstrap while the room was down could not be verified. This worker was not restarted.");
         }
         // The store transaction prevents a simultaneous stop/pause from being overwritten.

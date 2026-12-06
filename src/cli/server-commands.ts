@@ -1130,7 +1130,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.stale_reason && w.stale_reason !== "folder_missing" ? ` · stale: ${staleLabel(w.stale_reason, w.hold_boot_count)}` : w.stale ? " · stale" : ""}` +
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
-          `${w.unrestricted ? " · unrestricted" : ""}${w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
+          `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
           `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +

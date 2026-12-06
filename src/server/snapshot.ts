@@ -216,7 +216,7 @@ export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & 
 
 export function withDownRoomRecovery(workers: readonly ServerWorkerStatus[], downRoom: (cwd: string) => { id: string; at: string | null } | null): ServerWorkerStatus[] {
   return workers.map(worker => {
-    if (!worker.hold_reason || worker.folder_missing) return worker;
+    if (worker.desired !== "running" || !worker.hold_reason || worker.folder_missing) return worker;
     let room: ReturnType<typeof downRoom> = null;
     try { room = downRoom(worker.cwd); } catch { /* no room data available */ }
     return room ? { ...worker, down_room_id: room.id,
@@ -278,7 +278,7 @@ export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; dow
       if (!db || !room || room.state === "closed" ||
           db.prepare("SELECT 1 FROM room_moves WHERE source_room_id = ? AND completed_at IS NULL").get(room.room_id)) return null;
       const progress = new RoomDownStore(db).progress(room.room_id);
-      return progress?.phase === "down" ? { id: room.room_id, at: progress.ended_at } : null;
+      return progress?.phase === "down" ? { id: room.room_id, at: progress.started_at } : null;
     },
     close: () => { if (db?.open) db.close(); } };
 }
@@ -363,7 +363,7 @@ export function readServerSnapshot(dataDir: string, options: {
   } catch {
     return { kind: "unavailable", reason: "database" };
   }
-  if (workers.some(worker => worker.hold_reason && !worker.folder_missing)) {
+  if (workers.some(worker => worker.desired === "running" && worker.hold_reason && !worker.folder_missing)) {
     const rooms = readRoomPresence(dataDir);
     try { workers = withDownRoomRecovery(workers, rooms.downRoom); } finally { rooms.close(); }
   }
