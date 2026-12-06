@@ -1,6 +1,6 @@
 # Portal room and keeper management (G17)
 
-**Status:** revised draft for the operator. Nothing here is implemented.
+**Status:** approved by the operator on 2026-12-06 as the design to build. Implementation follows in scoped pull requests; nothing here is implemented yet.
 
 Mockups, static HTML with invented names: [`orrery.html`](portal-room-management/orrery.html) and [`lens.html`](portal-room-management/lens.html). Open them from a checkout.
 
