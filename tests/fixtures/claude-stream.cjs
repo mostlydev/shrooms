@@ -66,6 +66,14 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     gate.unref();
     return;
   }
+  if (mode === "late-tool-progress") {
+    out({ type: "assistant", session_id: session, message: { content: [{ type: "tool_use", id: "tool-1", name: "Bash", input: { command: "echo 1" } }] } });
+    out({ type: "user", session_id: session, message: { content: [{ type: "tool_result", tool_use_id: "tool-1", content: "1" }] } });
+    out({ type: "tool_progress", session_id: session, tool_use_id: "tool-1", tool_name: "Bash", elapsed_time_seconds: 1.5 });
+    out({ type: "assistant", session_id: session, message: { content: [{ type: "tool_use", id: "tool-2", name: "Bash", input: { command: "sleep 999" } }] } });
+    out({ type: "tool_progress", session_id: session, tool_use_id: "tool-unknown", tool_name: "Bash", elapsed_time_seconds: 2.0 });
+    return result("success");
+  }
   if (mode === "activity") {
     const stream = (event, session_id = session) => out({ type: "stream_event", session_id, event });
     stream({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "private-thought" } }, "foreign");

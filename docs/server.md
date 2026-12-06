@@ -173,17 +173,22 @@ Status JSON includes `oldest_queued_at` alongside `queued_inputs`. Written but
 unconfirmed input is not counted as waiting. Uncertain inputs are reported
 separately and are not replayed automatically.
 
-The server posts one notice to the room's designated keeper per overdue tool
-or sustained queue episode while the worker is busy. The portal shows the
-same conditions under needs. Defaults are 30 minutes for a tool and 15 minutes
-for waiting input. Set the server environment variables
-`TT_SERVER_LONG_TOOL_MS` or `TT_SERVER_QUEUED_INPUT_MS` to positive milliseconds
-to change the thresholds. The server checks them on its normal tick.
-A bounded tool title, when supplied by the harness, goes only in the
-designated keeper's delivery. Raw command arguments and tool output are
-not collected by this feature. Nothing stops, restarts, or interrupts a worker
-automatically. If it is stuck, the keeper can recommend
-`tt server restart <worker>` to resume the same native session.
+The server posts at most one `long_tool` notice per turn and one `queued_input`
+notice per sustained queue episode to the room's designated keeper while the
+worker is busy. Both notices and the portal's matching needs require the item's
+age AND real silence (`last_progress_at`) to reach the threshold: heartbeats
+refresh `last_model_activity_at` for liveness without resetting attention
+silence, while real output, tool starts/ends, and model progress reset it.
+Defaults are 30 minutes for a tool and 15 minutes for waiting input. Set the
+server environment variables `TT_SERVER_LONG_TOOL_MS` or
+`TT_SERVER_QUEUED_INPUT_MS` to positive milliseconds to change the thresholds.
+The server checks them on its normal tick. A bounded tool title, when supplied
+by the harness, goes only in the designated keeper's delivery. Raw command
+arguments and tool output are not collected by this feature. Nothing stops,
+restarts, or interrupts a worker automatically. For waiting input, the keeper
+can recommend `tt server steer <worker> "<message>"` or
+`tt server interrupt <worker>` when urgent, or `tt server restart <worker>` if
+stuck to resume the same native session.
 
 ### Running, held and stale workers
 

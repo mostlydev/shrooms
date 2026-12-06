@@ -7,7 +7,7 @@ import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, Tr
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, SteerMode, SteerOutcome, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
-import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, type WorkerAttentionNotice } from "./worker-attention.js";
+import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
@@ -924,19 +924,23 @@ export class Server {
       };
       const turn = this.turnObservation.get(workerId);
       if (busy && turn) {
-        for (const [id, tool] of turn.tools) {
-          const age = ageMs(tool.startedAt, now);
-          if (age < this.toolNoticeMs) continue;
-          deliver({ kind: "long_tool", key: hashToken(JSON.stringify([turn.nativeId, id, tool.startedAt])),
-            started_at: tool.startedAt, age_ms: age, title: tool.label });
+        const oldest = turn.oldestTool;
+        if (oldest && longToolOverdue(oldest.startedAt, turn.lastProgressAt, this.toolNoticeMs, now)) {
+          deliver({
+            kind: "long_tool",
+            key: hashToken(JSON.stringify([turn.startedAt, turn.nativeId])),
+            started_at: oldest.startedAt,
+            age_ms: ageMs(oldest.startedAt, now),
+            title: oldest.label
+          });
         }
       }
       if (!busy && !this.queueEpisodes.has(workerId)) continue;
       const queue = this.store.waitingWorkerInputs(workerId, generation);
       const age = ageMs(queue.oldest_at, now);
-      if (!queue.oldest_at || age < this.queueNoticeMs) {
+      if (!queue.oldest_at) {
         this.queueEpisodes.delete(workerId);
-      } else if (busy) {
+      } else if (busy && turn && queuedInputOverdue(queue.oldest_at, turn.lastProgressAt, this.queueNoticeMs, now)) {
         const previous = this.queueEpisodes.get(workerId);
         const key = previous?.generation === generation ? previous.key : hashToken(queue.oldest_at);
         this.queueEpisodes.set(workerId, { generation, key });
@@ -1605,7 +1609,7 @@ export class Server {
     this.store.updateGeneration(workerId, generation, {
       ...(state ? { state, tool_notice_ms: this.toolNoticeMs, queue_notice_ms: this.queueNoticeMs } : {}),
       turn_started_at: observation.startedAt, turn_phase: observation.phase, last_model_activity_at: at,
-      tool_started_at: observation.toolStartedAt
+      last_progress_at: observation.lastProgressAt, tool_started_at: observation.toolStartedAt
     });
   }
 
@@ -1638,7 +1642,7 @@ export class Server {
     // Events from an older generation never touch the current one.
     if (!handle || handle.generation !== generation) return;
     const at = this.at();
-    const report = (state: GenerationState, fields: Partial<Pick<GenerationRow, "last_model_activity_at" | "turn_started_at" | "turn_phase" | "tool_started_at">> = {}) => {
+    const report = (state: GenerationState, fields: Partial<Pick<GenerationRow, "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at">> = {}) => {
       this.reportedState.set(workerId, state);
       this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
       this.store.updateGeneration(workerId, generation, { state, ...fields });
@@ -1658,6 +1662,7 @@ export class Server {
         if (observed?.nativeId === event.native_turn_id) break;
         const turn = observed?.nativeId === null ? observed : new TurnObservation(at);
         turn.nativeId = event.native_turn_id;
+        turn.markProgress(at);
         if (turn !== observed) this.startTurnLog(workerId, handle, turn.startedAt);
         this.activeTurn.set(workerId, event.native_turn_id);
         this.reportedState.set(workerId, "busy");
@@ -1676,7 +1681,7 @@ export class Server {
         } else if (turn.nativeId !== event.native_turn_id) {
           break;
         }
-        turn.activity(event.kind, event.activity_id, at, event.detail?.tool?.slice(0, 160));
+        turn.activity(event.kind, event.activity_id, at, event.detail?.tool?.slice(0, 160), Boolean(event.detail?.text?.trim()));
         if (event.kind !== "session_update") this.logTurn(workerId, event.kind, at, event.detail);
         this.observeTurn(workerId, generation, at, turn);
         if (event.kind === "permission_resolved") this.drain(workerId);
@@ -1690,7 +1695,7 @@ export class Server {
         this.logTurn(workerId, "turn_completed", at, { text: event.outcome });
         this.turnLogs.delete(workerId);
         this.turnObservation.delete(workerId);
-        report("idle", { last_model_activity_at: at, turn_started_at: null, turn_phase: null, tool_started_at: null });
+        report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
         if (this.store.db.prepare(`SELECT 1 FROM inputs
           WHERE worker_id = ? AND generation = ? AND native_turn_id = ? AND source = 'bootstrap'`)
           .get(workerId, generation, event.native_turn_id) &&
@@ -1720,7 +1725,7 @@ export class Server {
         this.denying.set(key, inFlight);
         const turn = this.turnObservation.get(workerId);
         if (turn) {
-          turn.activity("permission_requested", event.native_request_id);
+          turn.activity("permission_requested", event.native_request_id, at);
           this.logTurn(workerId, "permission_requested", at);
           this.observeTurn(workerId, generation, at, turn);
         }
@@ -1729,7 +1734,7 @@ export class Server {
           if (turn && this.handles.get(workerId) === handle && this.turnObservation.get(workerId) === turn &&
               turn.hasPermission(event.native_request_id)) {
             const resolvedAt = this.at();
-            turn.activity("permission_resolved", event.native_request_id);
+            turn.activity("permission_resolved", event.native_request_id, resolvedAt);
             this.logTurn(workerId, "permission_resolved", resolvedAt);
             this.observeTurn(workerId, generation, resolvedAt, turn);
           }
@@ -1768,7 +1773,7 @@ export class Server {
         const turn = this.turnObservation.get(workerId);
         if (turn) {
           if (turn.hasPermission(event.native_request_id)) {
-            turn.activity("permission_resolved", event.native_request_id);
+            turn.activity("permission_resolved", event.native_request_id, at);
             this.logTurn(workerId, "permission_resolved", at);
           }
           this.observeTurn(workerId, generation, at, turn);

@@ -322,7 +322,9 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
       const duration = durationLabel(input.age_ms);
       const description = input.kind === "long_tool" ? `has been running a tool for ${duration}`
         : `is busy with ${input.count} waiting · oldest ${duration}`;
-      const remedy = `If stuck, run tt server restart ${input.worker_id} (resumes the same session).`;
+      const remedy = input.kind === "long_tool"
+        ? `If stuck, run tt server restart ${input.worker_id} (resumes the same session).`
+        : `Use tt server steer ${input.worker_id} "<message>" or tt server interrupt ${input.worker_id} if urgent, or tt server restart ${input.worker_id} if stuck (resumes the same session).`;
       const body = `Worker ${input.worker_id} ${description}. ${remedy}`;
       const title = input.title && displayText(input.title, 160);
       const dedupe = { worker_id: input.worker_id, generation: input.generation,

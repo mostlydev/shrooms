@@ -38,12 +38,23 @@ try {
   store.recordGeneration({ worker_id: "try-tool", generation: 1, pid: null, pgid: null, process_started_at: null,
     session_id: null, started_at: at(70), state: "busy" });
   store.updateGeneration("try-tool", 1, { turn_phase: "tool", turn_started_at: at(60), tool_started_at: at(48),
-    last_model_activity_at: at(12), tool_notice_ms: 1_800_000, queue_notice_ms: 900_000 });
+    last_model_activity_at: at(1), last_progress_at: at(48), tool_notice_ms: 1_800_000, queue_notice_ms: 900_000 });
   for (const [input_id, age] of [["one", 41], ["two", 36], ["three", 28], ["uncertain", 55]]) {
     store.journalInput({ input_id, worker_id: "try-tool", generation: 1, mode: "start_turn",
       source: "tt_envelope", created_at: at(age) });
   }
   store.updateInput("uncertain", "try-tool", 1, "uncertain", at(2));
+
+  // A second worker with equally old tool and waiting clocks, but recent real progress,
+  // stays visible in status and /who without creating overdue attention needs.
+  store.addWorker({ worker_id: "try-active", harness: "claude", cwd, env: [],
+    permissions: { harness: "claude", mode: "default" } }, "human:fixture-operator", at(70));
+  store.recordGeneration({ worker_id: "try-active", generation: 1, pid: null, pgid: null, process_started_at: null,
+    session_id: null, started_at: at(70), state: "busy" });
+  store.updateGeneration("try-active", 1, { turn_phase: "tool", turn_started_at: at(60), tool_started_at: at(48),
+    last_model_activity_at: at(1), last_progress_at: at(2), tool_notice_ms: 1_800_000, queue_notice_ms: 900_000 });
+  store.journalInput({ input_id: "active-one", worker_id: "try-active", generation: 1, mode: "start_turn",
+    source: "tt_envelope", created_at: at(20) });
 } finally {
   room.close();
   store.close();
@@ -53,9 +64,13 @@ JS
 
 "$TRY_WORK/bin/tt" server status --text
 cat <<'TEXT'
-Expected above and in chat /who: try-tool has tool 48m, 3 waiting with oldest
-41m, and 1 uncertain separately. Times may advance. /snapshot lists two
-attention needs, one for the tool and one for waiting input.
-Fail if uncertain input is included in waiting, either clock is absent, or
-the worker is described as held or restarting. No real server or harness started.
+Expected above and in chat /who:
+- try-tool (silent 48m, recent heartbeat 1m ago): tool 48m, 3 waiting with
+  oldest 41m, and 1 uncertain separately.
+- try-active (progressing 2m ago): tool 48m and 1 waiting with oldest 20m.
+Times may advance. /snapshot lists two attention needs for try-tool (long_tool
+and queued_input) and zero attention needs for try-active.
+Fail if uncertain input is included in waiting, any clock is absent, try-active
+triggers an attention need, try-tool lacks either need, or either worker is
+described as held or restarting. No real server or harness started.
 TEXT

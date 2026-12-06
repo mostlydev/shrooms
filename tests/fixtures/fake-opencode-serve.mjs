@@ -122,6 +122,13 @@ const server = http.createServer((request, response) => {
         emit("session.inbox.delivered", { sessionID, inboxID: id });
         emit("session.execution.started", { sessionID });
         running = sessionID;
+        if (text === "late-tool-progress") {
+          const item = { sessionID, id: "tool-1", assistantMessageID: "msg_1" };
+          emit("session.tool.called", { ...item, input: { command: "echo 1" } });
+          emit("session.tool.success", { ...item, content: ["1"] });
+          emit("session.tool.progress", { ...item, metadata: { output: "late-output" } });
+          emit("session.tool.progress", { sessionID, id: "tool-unknown", assistantMessageID: "msg_1", metadata: { output: "" } });
+        }
         if (text === "activity") {
           const item = { sessionID, id: "tool-1", assistantMessageID: "msg_1" };
           emit("session.reasoning.delta", { sessionID: "ses_other", delta: "private-foreign" });
