@@ -188,7 +188,7 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `room.up` | reopens a down room and retries one verified bootstrap hold in the same session | `tt room up <worker>` | confirm |
 | `room.archive` | hides an unused room from active listings while keeping history, open goals and keeper designation | `rooms archive <room>` | normal |
 | `room.restore` | brings an archived room back to the active fleet | `rooms restore <room>` | normal |
-| `room.delete` | deletes an empty room and its history while leaving folder files untouched | `rooms room remove` (history only) | confirm |
+| `room.delete` | deletes an empty room and its history while leaving folder files untouched | `chat /delete <room>` (unlike `rooms room remove`, keeps `.talking-stick/room.toml`) | confirm |
 
 For **New keeper**, Orrery has a dashed plus at the top left of the map and
 Lens has a **+ New keeper** line under Keeper. Type a name and choose Claude
