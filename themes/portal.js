@@ -1022,8 +1022,17 @@
     row.className = "management-actions";
     var keyOf = function (item) { return item.action + "|" + JSON.stringify(item.args); };
     var eligible = function (item) { return item.enabled === true && available.has(item.action); };
-    if (view.confirm && !items.some(function (item) { return keyOf(item) === view.confirm && eligible(item); })) view.confirm = null;
-    if (view.retry && !items.some(function (item) { return keyOf(item) === view.retry.key && eligible(item); })) view.retry = null;
+    function stillEligible(key) {
+      return items.some(function (item) { return keyOf(item) === key && eligible(item); });
+    }
+    if (view.confirm && !stillEligible(view.confirm)) {
+      view.confirm = null;
+      view.note = "";
+    }
+    if (view.retry && !stillEligible(view.retry.key)) {
+      view.retry = null;
+      view.note = "";
+    }
     items.forEach(function (item) {
       var key = keyOf(item);
       var catalogue = available.get(item.action);

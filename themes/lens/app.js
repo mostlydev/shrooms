@@ -781,6 +781,7 @@
     if (state.standing || !room) {
       closeKeeperThread();
       pageEl.appendChild(renderStand());
+      restoreComposer(place);
       return;
     }
     followThread(room);

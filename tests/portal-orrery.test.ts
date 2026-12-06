@@ -1690,22 +1690,32 @@ test("room context menu consumes snapshot eligibility and confirms deletion in p
   const requests: unknown[][] = [];
   const view = await loadTheme({ snapshot, actions: () => [{ name: "room.delete", confirm: true }],
     confirm: () => { throw new Error("Use the in-place confirmation"); },
-    act: (...call) => { requests.push(call); return { ok: true }; } });
+    act: (...call) => { requests.push(call); return { ok: false, retry: true, request_id: "check-delete" }; } });
   const button = () => view.byKey("manage:room|room-a|room-a:room.delete|" + JSON.stringify(args))!;
   const show = () => view.byKey("room:room-a")!.listeners.contextmenu![0]!({
     clientX: 50, clientY: 60, preventDefault() {}
   });
+  const menu = () => findAll(view.roots(), hasClass("object-menu"))[0]!;
   show();
   expect(button().textContent).toBe("Delete");
   await view.click(button());
   expect(button().textContent).toBe("Delete alpha and its history");
   expect(requests).toHaveLength(0);
+  expect(menu().textContent).toContain("Folder files stay.");
   await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [{ ...item, enabled: false, reason: "1 member" }] });
   expect(button().textContent).toBe("Delete · 1 member");
   expect(button().disabled).toBe(true);
+  expect(menu().textContent).not.toContain("Folder files stay.");
   await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [item] });
   expect(button().textContent).toBe("Delete");
   await view.click(button());
   await view.click(button());
   expect(requests).toEqual([["room.delete", args, { confirmed: true }]]);
+  expect(button().textContent).toBe("Retry Delete");
+  expect(menu().textContent).toContain("retry checks the same request");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [{ ...item, enabled: false, reason: "1 member" }] });
+  expect(button().textContent).toBe("Delete · 1 member");
+  expect(menu().textContent).not.toContain("retry checks the same request");
+  expect(menu().textContent).not.toContain("Dismiss retry");
+  expect(requests).toHaveLength(1);
 });

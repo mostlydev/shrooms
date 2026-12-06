@@ -171,7 +171,9 @@ test("lens renders one label per room and keeps actions disabled until the share
         { id: "codex:nothexone", harness: "antigravity", state: "idle", worker_id: "try-watch" },
         { id: "codex:nothextwo", harness: "codex", state: "idle" }
       ] },
-      { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null, agents: [
+      { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null,
+        management_menu: [{ action: "room.delete", args: { room_id: "r2", name: "beta" },
+          label: "Delete", enabled: true, reason: null, effect: "Delete beta and its history" }], agents: [
         { id: "codex:bbbb2222", harness: "codex", state: "working" }
       ] }
     ],
@@ -945,6 +947,22 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(ids.status.textContent).toBe("Sent · waiting for delivery");
   choose("keeper:keeper-b");
   expect(mutedLines()).toContain("Sent · waiting for delivery");
+  // Redrawing the overview keeps focus on the replacement action, so a
+  // keyboard user can confirm in place even after a stream update.
+  (ids.stand.listeners as { click: () => void }).click();
+  const deleteBeta = buttons().find(button => button.textContent === "Delete")!;
+  (deleteBeta.focus as () => void)();
+  (deleteBeta.listeners as { click: () => void }).click();
+  const confirmBeta = () => buttons().find(button => button.textContent === "Delete beta and its history")!;
+  const beforeUpdate = confirmBeta();
+  expect(beforeUpdate).not.toBe(deleteBeta);
+  expect(activeElement).toBe(beforeUpdate);
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "needs", rev: 20, payload: snapshot.needs
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(confirmBeta()).not.toBe(beforeUpdate);
+  expect(activeElement).toBe(confirmBeta());
   link.stop();
 });
 
