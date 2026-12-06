@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lens mockups: room and keeper management</title>
+<style>
+  :root { --bg:#f4f1ea; --ink:#1c1915; --muted:#5c564c; --line:#d9d1c3; --mark:#6b3a2a; }
+  body { margin:0; padding:28px; background:#e9e4d9; color:var(--ink); font:1.02rem/1.5 "Iowan Old Style",Palatino,"Palatino Linotype",Georgia,serif; }
+  h1 { font-size:1.4rem; margin:0 0 4px; } .lede { color:var(--muted); margin:0 0 24px; max-width:70ch; }
+  .frames { display:grid; grid-template-columns:repeat(auto-fill,minmax(480px,1fr)); gap:22px; }
+  figure { margin:0; background:var(--bg); border:1px solid var(--line); }
+  .page { padding:20px 24px; min-height:230px; }
+  figcaption { padding:9px 24px; border-top:1px solid var(--line); color:var(--muted); font-size:.9rem; }
+  figcaption b { color:var(--ink); }
+  h2 { font-size:.8rem; letter-spacing:.12em; text-transform:uppercase; color:var(--mark); margin:16px 0 6px; font-weight:600; }
+  p { margin:0 0 6px; } .muted { color:var(--muted); } ul { margin:0 0 6px; padding:0; list-style:none; }
+  li { display:flex; gap:8px; align-items:baseline; padding:2px 0; } li .sp { flex:1; }
+  button { font:inherit; font-size:.92rem; color:var(--ink); background:transparent; border:1px solid var(--ink); padding:1px 9px; border-radius:2px; }
+  button.dots { border-color:var(--line); padding:0 7px; } button.danger { border-color:#a3302f; color:#a3302f; }
+  button[disabled] { color:var(--muted); border-color:var(--line); }
+  .title { font-size:1.25rem; margin:0; display:flex; gap:8px; align-items:baseline; }
+  .menu { border:1px solid var(--ink); padding:6px 10px; margin:4px 0 8px 1.2em; display:inline-block; }
+  .menu span { margin-right:12px; } .menu .off { color:var(--muted); }
+  code { font:.85rem ui-monospace,Menlo,monospace; background:rgba(28,25,21,.07); padding:1px 5px; }
+</style>
+</head>
+<body>
+<h1>Lens: room and keeper management</h1>
+<p class="lede">Static mockups, invented names, not wired to the portal. Lens keeps its sentences but shortens them. Every room, member and keeper line ends in a ⋯ button that opens the same actions Orrery puts in its menus.</p>
+<div class="frames">
+
+<figure><div class="page">
+  <p class="title">api-gateway <span class="sp" style="flex:1"></span><button class="dots">⋯</button></p><p class="muted">Open. Kept by north.</p>
+  <h2>Here</h2>
+  <ul>
+    <li>codex holds the stick. <span class="sp"></span><button class="dots">⋯</button></li>
+    <li>claude is working. <span class="sp"></span><button class="dots">⋯</button></li>
+  </ul>
+  <div class="menu"><span><u>Message</u></span><span><u>Interrupt</u></span><span><u>Restart</u></span><span><u>Stop</u></span><span class="off">Remove (stop first)</span></div>
+  <ul><li>agy is idle. <span class="sp"></span><button class="dots">⋯</button></li></ul>
+  <p>Add: <button>grok</button> <button>opencode</button></p>
+</div><figcaption><b>1. Members.</b> The ⋯ on a member opens its actions in place, as one line. "Add" lists only harnesses that can join.</figcaption></figure>
+
+<figure><div class="page">
+  <p class="title">docs-site <span class="sp" style="flex:1"></span><button class="dots">⋯</button></p><p class="muted">Down. Empty.</p>
+  <div class="menu" style="margin-left:0"><span><u>Bring up</u></span><span><u>Archive</u></span><span><button class="danger">Delete docs-site and its history</button></span></div>
+  <h2>Rooms</h2>
+  <ul>
+    <li>api-gateway, 3 members. <span class="sp"></span><button class="dots">⋯</button></li>
+    <li>billing, down. <span class="sp"></span><button class="dots">⋯</button></li>
+  </ul>
+  <h2>Archived</h2>
+  <ul><li>old-spike <span class="sp"></span><button>Restore</button></li></ul>
+</div><figcaption><b>2. Rooms.</b> Archive acts at once. Delete has been pressed once here and now names the room and what goes; a second press deletes. In a room with members, Archive and Delete show greyed with "3 members".</figcaption></figure>
+
+<figure><div class="page">
+  <h2>Keeper</h2>
+  <ul><li>north tends this room. <span class="sp"></span><button class="dots">⋯</button></li></ul>
+  <div class="menu"><span><u>Message</u></span><span><u>Give a room</u></span><span><u>Rooms</u></span></div>
+  <p>New keeper: <code>harbor</code> <button>Copy line</button> <span class="muted">waiting…</span></p>
+  <p class="muted">Paste it into a new Claude session.</p>
+</div><figcaption><b>3. Keepers.</b> The same three actions as the Orrery keeper menu. A new keeper is a name, one line to copy, and a word that changes when it registers.</figcaption></figure>
+
+<figure><div class="page">
+  <h2>Needs</h2>
+  <p><b>billing is down</b>; codex waits. <button>Bring up</button></p>
+</div><figcaption><b>4. Held worker in a down room.</b> One sentence, one button.</figcaption></figure>
+
+</div>
+</body>
+</html>
