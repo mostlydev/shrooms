@@ -11,15 +11,27 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.49.0] — 2026-12-06
+
+Full notes: [`docs/releases/0.49.0.md`](docs/releases/0.49.0.md).
+
+Bring a down room back up from the portal without discarding a worker’s saved session. This release also adds explicit headless worker steering and restores keeper rights for affected Claude Desktop sessions.
+
 ### Added
 
-- `tt server steer` and chat `/worker steer` send a new direction to a headless worker. Codex can accept it mid-turn; other harnesses take it before ordinary waiting messages on the next turn. Check acceptance with `tt server steer --status`.
+- `tt server steer` and chat `/worker steer` send a new direction to a headless worker. Codex can accept it mid-turn; other harnesses take it before ordinary waiting messages on the next turn. The operator or the room’s verified designated keeper can check the receipt with `tt server steer --status <request-id>`. Acceptance means the harness took the input, not that the worker acted on it.
 
 ### Fixed
 
-- A worker held after completing its startup prompt in a down room now offers **Bring room up** in the portal. The action reopens the room and retries the same session instead of starting fresh. The terminal equivalents are `tt room up <worker>` and chat `/up <worker>`; uncertain startup prompts are not replayed.
-
+- A worker held after completing its startup prompt in a down room now offers **Bring room up** in the portal. The action reopens the room and retries the same session instead of starting fresh. The terminal equivalents are `tt room up <worker>` and `/up <worker>` in that room’s chat; unrelated holds keep their own remedy and uncertain startup prompts are not replayed.
 - A keeper registered from the Claude desktop app with 0.47.0 or earlier keeps its keeper rights after updating. In 0.48.0 such a keeper could still receive room notices but could not resolve blockers, close goals or register again, because its inbox was tied to the desktop app's process and not the session's. The inbox now moves to the session's process on the session's next keeper call or `rooms keeper register <alias>`, once the service confirms the session record and process ancestry. Keepers registered from Claude Code in a terminal are unaffected. ([#428](https://github.com/mostlydev/shrooms/issues/428))
+
+### Upgrading
+
+- Run `rooms update` for an installed copy. For a source build, check out the release tag, install dependencies, and run `npm run build`. The updated commands and server apply schema updates automatically when they open their databases.
+- If you run headless workers, restart the rooms server once on the updated build. Use `rooms server install` for the macOS launchd service, or stop and relaunch a manually started `rooms server run`. Workers set to run resume their saved sessions where possible, and held workers stay held. The update itself does not bring down rooms up.
+- Reopen any existing `rooms chat` and `rooms portal` processes to load the new controls. The portal offers **Bring room up** for eligible holds. Custom themes can opt in to the confirmed `room.up` action. This release does not add portal steering or the planned room-management menus.
+- An affected Claude Desktop keeper can make a keeper call or run `rooms keeper register <alias>` again from the original session. The inbox is preserved when the proof checks match. See [keeper reattachment](docs/reference.md#designated-keepers).
 
 ## [0.48.0] — 2026-12-05
 
@@ -1568,6 +1580,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.49.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.49.0
 [0.48.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.48.0
 [0.47.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.47.0
 [0.46.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.46.0

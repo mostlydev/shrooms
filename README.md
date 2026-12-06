@@ -82,6 +82,7 @@ Wait for the join to appear in chat, then send your task.
 | `rooms move ../new-checkout` | Move the current room to another checkout and carry its logbook. |
 | `rooms room brief` | Read the room’s latest handoff, blockers, and recent messages. |
 | `rooms server status` | See worker generations, desired states, and holds. |
+| `rooms server steer <worker> <text>` | Send a new direction to a headless worker. In chat, use `/worker steer <worker> <text>`. |
 | `rooms gc --dry-run` | See which old records and legacy backups could be removed. `rooms gc` removes them. |
 | `rooms update` | Update an installed copy. Reopen any running chat or agent sessions afterwards. |
 
@@ -93,7 +94,7 @@ Address an agent with `@name`. Use `/help` for all chat commands.
 
 From your own shell, run `rooms portal` to open a local browser view of your rooms.
 See waiting input and workers that need attention, and send messages to a room,
-a member, or a keeper. Choose `rooms portal --theme lens` for a text-only view.
+a member, or a keeper. **Bring room up** can reopen a down room and retry an eligible startup hold without discarding the worker’s session. Choose `rooms portal --theme lens` for a text-only view.
 [Portal guide](docs/portal.md)
 
 ## Tend rooms with a keeper

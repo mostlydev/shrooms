@@ -1077,6 +1077,8 @@ it. Scrolling, selection, and copying stay with the terminal.
 | Plain text or `/all <message>` | Broadcast to the room |
 | `@agent <message>` or `/to agent <message>` | Send to every matching ID or display-name prefix, ignoring case. Mention several agents anywhere in the text: `@claude @codex, review this`. `@everyone` (or `@all`) addresses every agent in the room. Leading mentions are stripped from the message; an unknown `@name` blocks the whole send; email addresses and `` `code` `` spans are not mentions |
 | `/interrupt [@agent] <message>`, `!@agent <message>`, or `!@ <message>` | Steer an agent now. A busy Claude Code session gets the prompt at its next tool step and changes course without stopping; Codex steers its active daemon-backed turn, or queues when steering is definitely unavailable. `!@` works anywhere a mention does, and any `!@` makes the whole message an interrupt |
+| `/worker steer <worker> [--interrupt] <text>` | Give a headless worker a new direction. Codex can accept it mid-turn. Otherwise it goes first on the next turn unless you explicitly ask for an interrupt. |
+| `/up <worker>` | From the worker's room, bring it up and retry an eligible startup hold in the same session. |
 | `/who` | Show members, the current stick holder, dormant and lost members that can rejoin, this room's headless workers with their state and fix, and (when down) the stop summary |
 | `/snapshot` | Show a host-wide summary of rooms and what needs attention |
 | `/worker interrupt <worker> [--or-restart] [reason]` | Interrupt the headless worker's current turn while preserving its process and session on confirmation. Only the operator or verified designated keeper may request it |
