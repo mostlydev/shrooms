@@ -97,7 +97,8 @@
   <div class="row"><span>Archive</span><button>Archive</button></div>
   <p class="muted small" style="margin:0 0 6px">Hides it from the fleet. Nothing is removed and it can be restored.</p>
   <div class="row"><span>Delete</span><button disabled>Delete…</button></div>
-  <p class="muted small" style="margin:0">A stopped worker still belongs here: docs-site-agy. Remove it first: <code>rooms server remove docs-site-agy</code></p>
+  <p class="muted small" style="margin:0">A stopped worker still belongs here.</p>
+  <div class="row"><span class="small">docs-site-agy <span class="muted">stopped</span></span><button class="danger">Remove worker…</button></div>
 </div>
 </div><figcaption><b>2. Sheet: add, archive, delete.</b> The same add action for keyboard and narrow screens, and a Room section at the foot of the sheet. A control that cannot run says why in plain words.</figcaption></figure>
 
@@ -153,7 +154,7 @@
 <div class="panel" style="left:262px;top:20px;width:228px">
   <h3>Proposed</h3>
   <div class="need"><b>billing is down</b><br><span class="muted small">codex cannot start until the room is up</span>
-    <p class="small muted" style="margin:6px 0">Next: <code>rooms up --in billing --headless</code></p>
+    <p class="small muted" style="margin:6px 0">Next: <code>rooms up --headless ~/work/billing</code></p>
     <button class="primary">Bring room up</button> <button>Open room</button></div>
   <p class="small muted" style="margin:12px 0 0">No Restart or Resume while the room is down. Bringing it up reuses saved sessions and retries only holds the down room caused; other holds keep their own step.</p>
 </div>

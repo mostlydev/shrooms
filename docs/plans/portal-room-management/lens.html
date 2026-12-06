@@ -46,7 +46,7 @@
     <p>Its messages, notes, goals and blockers are removed from this machine. This cannot be undone. Files and branches in <code>~/work/docs-site</code> are not touched.</p>
     <p><button>Cancel</button> <button>Archive instead</button> <button class="danger">Delete docs-site</button></p>
   </div>
-</div><figcaption><b>2 and 3. Archive and delete.</b> Both sit under "Also" at the foot of the room page. The confirm opens in place, names the room twice and says what is removed and what is not. In a room with agents the two lines read "Shut the room down first" with no button.</figcaption></figure>
+</div><figcaption><b>2 and 3. Archive and delete.</b> Both sit under "Also" at the foot of the room page. The confirm opens in place, names the room twice and says what is removed and what is not. In a room with agents both buttons stay visible but disabled, each followed by its reason, such as "Shut the room down first".</figcaption></figure>
 
 <figure><div class="page">
   <h2>Rooms</h2>
@@ -77,7 +77,7 @@
   <p><s>codex is held in billing: bootstrap failed. Next: tt server restart billing-codex --fresh.</s> <button disabled>Restart</button></p>
   <p class="muted">Proposed:</p>
   <p><b>billing is down, so codex cannot start.</b> Bring the room up to start it. <button>Bring room up</button></p>
-  <p class="muted">Next: <code>rooms up --in billing --headless</code>. Saved sessions are reused; a worker held for its own reason keeps that step.</p>
+  <p class="muted">Next: <code>rooms up --headless ~/work/billing</code>. Saved sessions are reused; a worker held for its own reason keeps that step.</p>
 </div><figcaption><b>5. Held worker in a down room.</b> The sentence gives the cause first and offers the one step that works.</figcaption></figure>
 
 </div>
