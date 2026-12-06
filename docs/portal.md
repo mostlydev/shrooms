@@ -100,17 +100,41 @@ on Linux; `rooms up --headless` starts it on macOS).
 
 ## Start a keeper
 
-A keeper is an agent session that watches several rooms for you. On macOS you can start one from the portal.
+A keeper is an agent session that watches several rooms for you. The portal can start one
+on the rooms server, with nothing to type.
 
 1. In Orrery, click the dashed **+** at the top left. In Lens, click **+ New keeper**.
 2. Type a name: lowercase letters, digits, `-` or `_`.
-3. Choose **Claude desktop** or **Codex desktop**.
-4. The app comes forward on a new session with one line already typed. **Press Enter there.**
-5. Back in the portal, the keeper shows as waiting, then appears by itself. Click a room under **Keep:** to give it that room.
+3. Leave **Full access** unticked for a restricted keeper: it runs `rooms` commands and reads files,
+   and other tool requests are declined. Tick it to let the keeper use tools without asking.
+4. Click **Start**. This runs a headless Claude Code session on the server. It can spend tokens.
+5. The keeper is listed as **not registered yet**, then appears by itself, usually within a minute.
+   Click a room under **Keep:** to give it that room.
+
+A keeper the server runs has a **server-run** line with its state, its access, and Remote Control.
+**Open in Claude** on that line opens the same session in Claude on the web, and the session is in
+Claude's session list on your other devices as `keeper <name>`.
+
+| Action | Where | What it does |
+|---|---|---|
+| **Restart** | The keeper's menu (Orrery) or the line under it (Lens) | Restarts the keeper in the same session. Asks first. It reads **Resume** when the keeper is held or paused. |
+| **Stop** | Same place | Ends the session and removes the keeper's inbox. Asks first. The entry in Claude's session list stays until you archive it there. |
+
+**Start** is greyed out when the server is not running. Start the server in a terminal
+(`rooms server run` on Linux; `rooms up --headless` starts it on macOS), or use a desktop app instead.
+The same thing from a terminal: `rooms keeper start <name>`, `rooms keeper restart <name>` and `rooms keeper stop <name>`.
+
+### Open a keeper in a desktop app instead
+
+On macOS, under **Or open in a desktop app:** in the same panel:
+
+1. Choose **Claude desktop** or **Codex desktop**.
+2. The app comes forward on a new session with one line already typed. **Press Enter there.**
+3. Back in the portal, the keeper shows as waiting, then appears by itself.
 
 If the app cannot be opened, the panel shows the line to paste into a session you start yourself.
-**Start over** stops waiting for a keeper; it does not close a session that already opened.
-The same thing from a terminal: `rooms keeper open <name>`.
+**Start over** stops waiting for a keeper; it does not close a session that already opened
+or stop a keeper already starting on the server. The same thing from a terminal: `rooms keeper open <name>`.
 
 To change a room's keeper later, open the room. In Orrery, choose **Change keeper** in the room's **⋯** menu or drag the room onto another ring.
 In Lens, click a keeper's name under **Keeper**.
@@ -153,9 +177,12 @@ To empty a room before archiving or deleting it: stop each worker, then remove i
 | **Add:** agents are greyed out | The line under them says why: the server is stopped, the seat is taken, or the room is down. |
 | **Archive** or **Delete** is greyed out | The button names what is in the way. Stop and remove workers, and close open blockers and goals. |
 | A new keeper stays "waiting" | Press Enter in the session the app opened. If no session opened, paste the line the panel shows. |
+| A keeper stays "not registered yet" | Its line names the state. If it is held, fix the cause it names (for example, sign in to Claude Code), then **Resume** from its menu. **Stop** removes it. |
+| **Start** in New keeper is greyed out | The rooms server is not running. Start it, or open the keeper in a desktop app. |
+| Remote Control shows "unavailable" | Claude declined Remote Control for this session. The keeper still works; there is no link. |
 | "Not confirmed" after an action | The portal could not tell whether it went through. Check the room, then use **Try again** or **Retry**. |
 | The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. |
 
 What the portal cannot do: answer a worker's permission prompt, change a worker's permissions,
-register a keeper for you, install or update shrooms, or run commands. Use the terminal for those.
+start the rooms server, install or update shrooms, or run commands. Use the terminal for those.
 [Command reference](reference.md)

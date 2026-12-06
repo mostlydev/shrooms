@@ -17,6 +17,7 @@ import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } f
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
+import { restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 
 const actionInfo = {
   "blocker.answer": false,
@@ -29,6 +30,9 @@ const actionInfo = {
   "keeper.message": false,
   "keeper.assign": false,
   "keeper.open": false,
+  "keeper.start": false,
+  "keeper.restart": true,
+  "keeper.stop": true,
   "keeper.unassign": false,
   "member.remove": true,
   "goal.confirm": false,
@@ -62,6 +66,8 @@ type ActionInput =
   | { name: "keeper.message"; args: { alias: string; body: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
+  | { name: "keeper.start"; args: { alias: string; full: boolean } }
+  | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
   | { name: "keeper.unassign"; args: { room_id: string; alias: string } }
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
@@ -173,6 +179,20 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "keeper.open": {
       const args = object(root.args, ["alias", "harness"]);
       input = { name, args: { alias: string(args, "alias", 80), harness: string(args, "harness", 20) } };
+      break;
+    }
+    case "keeper.start": {
+      const args = object(root.args, ["alias", "full"]);
+      if (args.full !== undefined && typeof args.full !== "boolean") {
+        throw new ProtocolError("invalid_input", "When present, full must be true or false.");
+      }
+      input = { name, args: { alias: string(args, "alias", 80), full: args.full === true } };
+      break;
+    }
+    case "keeper.restart":
+    case "keeper.stop": {
+      const args = object(root.args, ["alias"]);
+      input = { name, args: { alias: string(args, "alias", 80) } };
       break;
     }
     case "goal.confirm": {
@@ -399,6 +419,25 @@ export class PortalActions {
           roomCovers: folder => commands.peekRoomForPath({ context_path: folder }).room !== null });
         const outcome = await this.openKeeper(plan);
         return { alias: plan.alias, harness: plan.harness, app: plan.app, line: plan.line, ...outcome };
+      }
+      case "keeper.start": {
+        // The same checks as `rooms keeper start`: the server starts the session and it registers itself.
+        const name = input.args.alias.trim().toLowerCase();
+        const registered = commands.listKeepers().find(keeper => keeper.alias === name);
+        const started = startServerKeeper(this.dataDir, {
+          alias: input.args.alias, actor: this.operator.agent_id, full: input.args.full,
+          registration: registered ? { reachable: registered.reachable } : null,
+          roomCovers: folder => commands.peekRoomForPath({ context_path: folder }).room !== null,
+          now: () => new Date(this.now()).toISOString()
+        });
+        return { alias: started.keeper.alias, harness: started.keeper.harness, status: started.status, restricted: started.keeper.restricted };
+      }
+      case "keeper.restart":
+      case "keeper.stop": {
+        const change = input.name === "keeper.stop" ? stopServerKeeper : restartServerKeeper;
+        const keeper = change(this.dataDir, { alias: input.args.alias, actor: this.operator.agent_id,
+          now: () => new Date(this.now()).toISOString() });
+        return { alias: keeper.alias, desired: keeper.desired };
       }
       case "keeper.unassign": {
         commands.setRoomKeeper(this.operator, { room_id: input.args.room_id, alias: null, expected_alias: input.args.alias });

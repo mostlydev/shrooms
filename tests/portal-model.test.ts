@@ -113,7 +113,10 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
   expect(snapshot).toMatchObject({
     api: 1, launch: null, rev: service.getHostEventCursor(), generated_at: AT, operator: { id: OPERATOR },
     keepers: [{ alias: "desk", harness: "codex", reachable: true, rooms: [room,pendingRoom], sets: ["sample"] }],
-    keeper_menu: [{ action: "keeper.open", label: "New keeper", choices: [
+    starting_keepers: [],
+    keeper_menu: [{ action: "keeper.start", label: "Start", choices: [
+      { args: { harness: "claude" }, label: "Start", enabled: true, reason: null }
+    ] }, { action: "keeper.open", label: "New keeper", choices: [
       { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
       { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
       { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }

@@ -16,6 +16,7 @@ import { agentLabel, checkHeadlessAgentAvailability, matchingServiceSearchPath, 
 import { LAUNCH_AGENTS, type LaunchAgent } from "./workspace-launch.js";
 import { ageMs, durationLabel } from "./server/worker-attention.js";
 import { keeperOpenChoices } from "./keeper-open.js";
+import { listServerKeepers, type ServerKeeper } from "./keeper-server.js";
 
 export const PORTAL_API = 1 as const;
 
@@ -371,7 +372,28 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
 }
 
 /** The CLI cursor is the durable room-event sequence, not a future portal launch revision. */
-export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date, availability: InviteAvailability = new Map()) {
+/** What the portal shows of a keeper the server runs: its state, access, and the link to its remote entry. */
+function serverKeeperView(keeper: ServerKeeper) {
+  return {
+    state: keeper.desired === "stopped" ? "stopping" : keeper.hold_reason ? "held" : keeper.desired === "paused" ? "paused" : keeper.state ?? "starting",
+    hold_reason: keeper.hold_reason, restricted: keeper.restricted, remote: keeper.remote, remote_url: keeper.remote_url
+  };
+}
+
+function serverKeeperMenu(keeper: ServerKeeper): PortalMenuItem[] {
+  const stopping = keeper.desired === "stopped" ? "Stopping" : null;
+  const resume = keeper.desired !== "running" || keeper.hold_reason;
+  return [
+    menuItem("keeper.restart", { alias: keeper.alias }, resume ? "Resume" : "Restart", stopping,
+      resume ? `Resume ${keeper.alias} in its session` : `Restart ${keeper.alias} in the same session`),
+    menuItem("keeper.stop", { alias: keeper.alias }, "Stop", stopping, `Stop ${keeper.alias} and remove its inbox`)
+  ];
+}
+
+export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date,
+  availability: InviteAvailability = new Map(), serverKeepers: readonly ServerKeeper[] = []) {
+  const serverRun = new Map(serverKeepers.map(keeper => [keeper.alias, keeper]));
+  const serverUp = server.kind === "ready" && server.daemon === "running";
   const { rooms, routed } = service ? buildRoomData(service, server, availability) : {
     rooms: [],
     routed: routeHeadlessWorkers(server, {
@@ -408,16 +430,33 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     generated_at: now.toISOString(),
     operator: { id: operatorId },
     needs: buildNeeds(rooms, routed, now, archived),
-    keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => ({
-      alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
-      rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
-      menu: keeper.rooms.flatMap(room => {
-        const visible = rooms.find(entry => entry.id === room.room_id);
-        return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
-          `Unassign ${visible.name}`)] : [];
-      })
-    })),
-    keeper_menu: [{ action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }],
+    keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => {
+      const run = serverRun.get(keeper.alias);
+      return {
+        alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
+        rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
+        ...(run ? { server: serverKeeperView(run) } : {}),
+        menu: [
+          ...keeper.rooms.flatMap(room => {
+            const visible = rooms.find(entry => entry.id === room.room_id);
+            return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
+              `Unassign ${visible.name}`)] : [];
+          }),
+          ...(run ? serverKeeperMenu(run) : [])
+        ]
+      };
+    }),
+    // Keepers the server has started whose sessions have not registered yet: no inbox, so not among `keepers`.
+    starting_keepers: serverKeepers.filter(keeper => !service?.listKeepers().some(entry => entry.alias === keeper.alias))
+      .map(keeper => ({ alias: keeper.alias, harness: keeper.harness, server: serverKeeperView(keeper), menu: serverKeeperMenu(keeper) })),
+    keeper_menu: [
+      // Offered first: the server starts the session and it registers itself. The desktop apps stay as the other way.
+      { action: "keeper.start" as const, label: "Start", choices: [{
+        args: { harness: "claude" }, label: "Start", enabled: serverUp,
+        reason: serverUp ? null : "The rooms server is not running", effect: "Runs Claude Code on the rooms server and registers itself"
+      }] },
+      { action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }
+    ],
     rooms,
     archived_rooms: archivedRooms,
     sets: service?.listRoomSets().map(set => {
@@ -460,5 +499,6 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
 export function readPortalSnapshot(dataDir = resolveDataDir()) {
   const server = readServerSnapshot(dataDir);
   return readPortalProfile(dataDir, service => buildPortalSnapshot(service, server, deriveHumanCliIdentity().agent_id, new Date(),
-    service && process.platform !== "win32" && server.kind === "ready" && server.daemon === "running" ? inviteAvailability(dataDir) : undefined));
+    service && process.platform !== "win32" && server.kind === "ready" && server.daemon === "running" ? inviteAvailability(dataDir) : undefined,
+    listServerKeepers(dataDir)));
 }

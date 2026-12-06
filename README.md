@@ -117,7 +117,7 @@ rooms portal
 - See which rooms are waiting on you, and answer a blocker or resume a held worker in place.
 - Message a room, one member, or a keeper.
 - Add a headless member to a room.
-- Start a new keeper in Claude or Codex desktop.
+- Start a keeper on the rooms server, or open one in Claude or Codex desktop.
 - Archive, restore, or delete rooms, and stop or remove workers.
 
 Run it from your own terminal. Switch between Orrery and the text-only Lens theme directly inside the portal; your choice is remembered for next time.

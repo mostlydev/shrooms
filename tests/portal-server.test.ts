@@ -1195,6 +1195,87 @@ test("keeper.open checks the name like the command, opens nothing itself and ret
   }
 });
 
+test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms server and the snapshot shows it", async () => {
+  const { service, dataDir, homeDir, makeRoomDir } = makeFixture();
+  service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, { theme: { ...basic, manifest: { ...basic.manifest, uses: {
+    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.start", "keeper.restart", "keeper.stop"] } } } });
+  let request = 0;
+  const post = async (name: string, args: unknown, confirmed = false) => {
+    const response = await rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/${name}`,
+      headers: { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url },
+      body: JSON.stringify({ request_id: `keeper-${request++}`, args, ...(confirmed ? { confirmed: true } : {}) }) });
+    return { status: response.status, body: JSON.parse(response.body) };
+  };
+  const snapshot = async () => JSON.parse((await rawRequest(portal.port, { method: "GET", path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } })).body);
+
+  // With no server running there is nothing to keep a keeper alive; the answer names the desktop route.
+  const refused = await post("keeper.start", { alias: "night-keeper" });
+  expect(refused.body).toMatchObject({ ok: false, code: "server_not_running" });
+  expect(refused.body.message).toContain("rooms keeper open <name>");
+  expect((await snapshot()).keeper_menu[0]).toMatchObject({ action: "keeper.start",
+    choices: [{ enabled: false, reason: "The rooms server is not running" }] });
+
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => store.close());
+  fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
+  const bin = path.join(homeDir, "bin");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\n", { mode: 0o755 });
+  vi.stubEnv("PATH", [bin, "/usr/bin", "/bin"].join(path.delimiter));
+
+  for (const args of [{ alias: "a b" }, { alias: "lead", full: "yes" }, { alias: "lead", harness: "codex" }, {}]) {
+    expect(await post("keeper.start", args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
+  }
+  expect(await post("keeper.start", { alias: "Night-Keeper" })).toEqual({ status: 200, body: { ok: true, result: {
+    alias: "night-keeper", harness: "claude", status: "started", restricted: true } } });
+  expect(JSON.parse(store.worker("keeper-night-keeper")!.spec_json)).toMatchObject({
+    cwd: path.join(homeDir, ".local", "share", "rooms-keepers"), permissions: { harness: "claude", mode: "default" },
+    keeper: { alias: "night-keeper", remote_control: true } });
+  expect((await post("keeper.start", { alias: "full-keeper", full: true })).body.result).toMatchObject({ status: "started", restricted: false });
+  store.removeWorker("keeper-full-keeper");
+
+  // Not registered yet: listed apart from the registered keepers, with its own actions.
+  const starting = await snapshot();
+  expect(starting.keepers).toEqual([]);
+  expect(starting.keeper_menu[0].choices[0]).toMatchObject({ enabled: true, reason: null });
+  expect(starting.starting_keepers).toEqual([{ alias: "night-keeper", harness: "claude",
+    server: { state: "starting", hold_reason: null, restricted: true, remote: "pending", remote_url: null },
+    menu: [
+      { action: "keeper.restart", args: { alias: "night-keeper" }, label: "Restart", enabled: true, reason: null, effect: "Restart night-keeper in the same session" },
+      { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Stop", enabled: true, reason: null, effect: "Stop night-keeper and remove its inbox" }
+    ] }]);
+
+  // Registered: the keeper itself carries the server line, the link and the same actions.
+  const registrar = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  try {
+    registrar.registerKeeper({ alias: "night-keeper", agent_id: "claude:night", endpoint: {
+      transport: "codex_queue", address: "night", secret: null, harness_session_id: "harness:night", host_id: HOST,
+      pid: 4242, process_started_at: "exact start" } });
+  } finally { registrar.close(); }
+  store.db.prepare(`INSERT INTO generations (worker_id, generation, state, started_at) VALUES ('keeper-night-keeper', 1, 'idle', ?)`).run(AT);
+  store.recordKeeperRemote("keeper-night-keeper", "night-keeper", 1, AT,
+    { remote_session_id: "entry_1", remote_url: "https://remote.example/code/entry_1" });
+  const registered = await snapshot();
+  expect(registered.starting_keepers).toEqual([]);
+  expect(registered.keepers).toMatchObject([{ alias: "night-keeper",
+    server: { state: "idle", restricted: true, remote: "on", remote_url: "https://remote.example/code/entry_1" },
+    menu: [{ action: "keeper.restart", label: "Restart" }, { action: "keeper.stop", label: "Stop" }] }]);
+
+  // Restart and Stop ask first; a stopping keeper offers neither again.
+  expect((await post("keeper.stop", { alias: "night-keeper" })).body).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect((await post("keeper.restart", { alias: "night-keeper" }, true)).body).toEqual({ ok: true, result: { alias: "night-keeper", desired: "running" } });
+  expect(store.worker("keeper-night-keeper")?.restart_next).toBeTruthy();
+  expect((await post("keeper.stop", { alias: "night-keeper" }, true)).body).toEqual({ ok: true, result: { alias: "night-keeper", desired: "stopped" } });
+  expect((await snapshot()).keepers[0].menu).toMatchObject([
+    { action: "keeper.restart", enabled: false, reason: "Stopping" }, { action: "keeper.stop", enabled: false, reason: "Stopping" }]);
+  expect((await post("keeper.restart", { alias: "night-keeper" }, true)).body).toMatchObject({ ok: false, code: "target_active" });
+  expect((await post("keeper.stop", { alias: "desk" }, true)).body).toMatchObject({ ok: false, code: "unknown_target" });
+});
+
 test("keeper.assign can require a room that still has no keeper and the registration that was shown", async () => {
   const { service, dataDir, makeRoomDir } = makeFixture();
   const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });

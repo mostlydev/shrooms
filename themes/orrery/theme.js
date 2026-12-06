@@ -2488,6 +2488,8 @@
       reachBlock.appendChild(el("p", "reach" + (reach === "reachable" ? "" : " is-offline"),
         reach === "reachable" ? "Reachable" : reach === "unreachable" ? "Unreachable" :
         reach === "not registered" ? "Not registered on this machine" : "Unknown"));
+      var serverLine = keeper ? Portal.serverKeeperLine(keeper, "s-row keeper-server") : null;
+      if (serverLine) reachBlock.appendChild(serverLine);
       var keeperMenu = managementTrigger({ kind: "keeper", id: alias, label: alias });
       if (keeperMenu) reachBlock.appendChild(keeperMenu);
       sheetBody.appendChild(reachBlock);

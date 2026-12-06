@@ -213,6 +213,7 @@
     return {
       launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
       sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
+      starting_keepers: [],
       keeper_arrivals: new Map(), keeper_dropped: new Set()
     };
   }
@@ -256,6 +257,7 @@
     });
     state.keepers = keepers;
     state.keeper_menu = Array.isArray(snapshot.keeper_menu) ? snapshot.keeper_menu : [];
+    state.starting_keepers = Array.isArray(snapshot.starting_keepers) ? snapshot.starting_keepers : [];
     state.workers = new Map((snapshot.workers || []).map(function (worker) { return [worker.id, worker]; }));
     state.sets = snapshot.sets || [];
     state.shared_goals = snapshot.shared_goals || [];
@@ -302,6 +304,12 @@
           // A keeper that is new under its alias, or a different inbox, starts with no conversation.
           if (!sameInbox(state.keepers.get(payload.alias), payload)) dropKeeperConversation(state, payload.alias);
           state.keepers.set(payload.alias, payload);
+        }
+        break;
+      case "keeper_roster":
+        if (payload) {
+          state.keeper_menu = Array.isArray(payload.keeper_menu) ? payload.keeper_menu : [];
+          state.starting_keepers = Array.isArray(payload.starting_keepers) ? payload.starting_keepers : [];
         }
         break;
       case "worker":
@@ -1070,23 +1078,41 @@
     }) || null : null;
   }
 
+  function keeperStartMenu(state) {
+    return state && Array.isArray(state.keeper_menu) ? state.keeper_menu.find(function (entry) {
+      return entry.action === "keeper.start" && Array.isArray(entry.choices);
+    }) || null : null;
+  }
+
   var KEEPER_ALIAS = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
   function hasKeeperNameDraft(view) {
     return !view.intent && typeof view.alias === "string" && view.alias.length > 0;
   }
 
-  // Both themes start a keeper the same way: a name, an app, then the new
-  // keeper waits until its own session registers. The portal opens the session
-  // or hands back the line to paste; it never registers anything itself.
+  // Both themes start a keeper the same way: a name, then Start or an app,
+  // then the new keeper waits until its own session registers. Start has the
+  // rooms server run the session; an app opens a desktop session or hands back
+  // the line to paste. The portal never registers anything itself.
   // One request is outstanding at a time: until it is settled or the operator
   // starts over, the name and the apps are locked, so a second press cannot
   // open a second session. `rooms` are the rooms offered once it has registered.
   function keeperOpenPicker(state, view, rooms, redraw, retainFocus) {
     var menu = keeperOpenMenu(state);
-    if (!menu) return null;
+    var startMenu = keeperStartMenu(state);
+    var starting = Array.isArray(state.starting_keepers) ? state.starting_keepers : [];
+    if (!menu && !startMenu && !starting.length) return null;
     var doc = root.document;
-    var offered = root.RoomsPortal.actions().find(function (action) { return action.name === "keeper.open"; });
+    var catalogue = root.RoomsPortal.actions();
+    var openOffered = catalogue.find(function (action) { return action.name === "keeper.open"; });
+    var startOffered = catalogue.find(function (action) { return action.name === "keeper.start"; });
+    var offered = openOffered || startOffered;
+    // Each way to start one: the server first, then the desktop apps.
+    var ways = (startMenu ? startMenu.choices : []).map(function (choice) {
+      return { key: "server", server: true, harness: choice.args.harness, choice: choice, catalogue: startOffered };
+    }).concat((menu ? menu.choices : []).map(function (choice) {
+      return { key: choice.args.harness, server: false, harness: choice.args.harness, choice: choice, catalogue: openOffered };
+    }));
     var assign = root.RoomsPortal.actions().find(function (action) { return action.name === "keeper.assign"; });
     var intent = view.intent || null;
     // A streamed keeper is the one just asked for only if it is a new
@@ -1139,11 +1165,13 @@
     }
     // Typing never redraws the picker, so the field keeps its caret.
     function refresh() {
-      var blocked = !alias() || Boolean(problem()) || Boolean(view.pending) || !offered || Boolean(offered.confirm);
+      var blocked = !alias() || Boolean(problem()) || Boolean(view.pending) || !offered;
       buttons.forEach(function (entry) {
-        var repeat = Boolean(intent && intent.retry && intent.harness === entry.choice.args.harness);
-        entry.button.disabled = blocked || entry.choice.enabled !== true || Boolean(intent && !repeat);
+        var repeat = Boolean(intent && intent.retry && intent.way === entry.way.key);
+        entry.button.disabled = blocked || !entry.way.catalogue || Boolean(entry.way.catalogue.confirm) ||
+          entry.choice.enabled !== true || Boolean(intent && !repeat);
       });
+      if (full) full.disabled = Boolean(view.pending || intent);
       status.textContent = problem() || view.note || "";
       status.hidden = !status.textContent;
     }
@@ -1153,52 +1181,86 @@
       view.note = "";
       refresh();
     });
-    menu.choices.forEach(function (choice) {
-      var harness = choice.args.harness;
-      var repeat = Boolean(intent && intent.retry && intent.harness === harness);
+    var full = null;
+    var desktopCaption = false;
+    ways.forEach(function (way) {
+      var choice = way.choice;
+      var harness = way.harness;
+      var repeat = Boolean(intent && intent.retry && intent.way === way.key);
+      // The desktop apps are the other way once the server can start one.
+      if (!way.server && !desktopCaption && ways[0].server) { // ways[0] exists: this runs inside the loop over ways
+        desktopCaption = true;
+        var caption = doc.createElement("span");
+        caption.className = "keeper-open-caption";
+        caption.textContent = "Or open in a desktop app:";
+        choices.appendChild(caption);
+      }
       var button = doc.createElement("button");
       button.type = "button";
-      button.className = "pill-btn";
+      button.className = "pill-btn" + (way.server ? " keeper-open-start" : "");
       button.textContent = repeat ? "Retry " + choice.label : choice.reason ? choice.label + " · " + choice.reason : choice.label;
       if (choice.reason || choice.effect) button.title = choice.reason || choice.effect;
-      if (retainFocus) retainFocus(button, "app:" + harness);
+      if (retainFocus) retainFocus(button, way.server ? "start" : "app:" + harness);
       button.addEventListener("click", async function () {
         var held = view.intent || null;
-        // A repeat sends the same name, app and request id, so the portal answers
-        // for the first request and does not open a second session.
-        if (button.disabled || view.pending || (held && !(held.retry && held.harness === harness))) return;
+        // A repeat sends the same name, way and request id, so the portal answers
+        // for the first request and does not start or open a second session.
+        if (button.disabled || view.pending || (held && !(held.retry && held.way === way.key))) return;
         var wanted = held ? held.alias : alias();
+        var wantFull = held ? Boolean(held.full) : Boolean(view.full);
         var options = held ? { requestId: held.id } : undefined;
         view.pending = true;
         view.registered = null;
-        view.note = "Opening " + choice.label + "…";
+        view.note = way.server ? "Starting " + wanted + " on the server…" : "Opening " + choice.label + "…";
         redraw();
         try {
-          var answer = await root.RoomsPortal.act("keeper.open", { alias: wanted, harness: harness }, options);
+          var answer = way.server
+            ? await root.RoomsPortal.act("keeper.start", { alias: wanted, full: wantFull }, options)
+            : await root.RoomsPortal.act("keeper.open", { alias: wanted, harness: harness }, options);
           if (answer.code === "theme_changed") return;
           if (answer.ok && answer.result) {
-            view.intent = { alias: answer.result.alias, harness: harness, id: answer.request_id || null, retry: false,
-              line: answer.result.opened ? null : answer.result.line };
-            view.note = answer.result.opened
-              ? "Press Enter in the new " + answer.result.app + " session"
-              : "Paste this into a new session outside every room";
+            view.intent = { alias: answer.result.alias, harness: harness, way: way.key, full: wantFull, id: answer.request_id || null, retry: false,
+              line: way.server || answer.result.opened ? null : answer.result.line };
+            view.note = way.server ? "Starting on the server · it registers by itself, usually within a minute"
+              : answer.result.opened
+                ? "Press Enter in the new " + answer.result.app + " session"
+                : "Paste this into a new session outside every room";
           } else if (answer.retry && answer.request_id) {
-            view.intent = { alias: wanted, harness: harness, id: answer.request_id, retry: true, line: null };
-            view.note = "Outcome unknown · check the app, then retry the same request or start over";
+            view.intent = { alias: wanted, harness: harness, way: way.key, full: wantFull, id: answer.request_id, retry: true, line: null };
+            view.note = way.server ? "Outcome unknown · retry the same request or start over"
+              : "Outcome unknown · check the app, then retry the same request or start over";
           } else {
             view.intent = null;
             view.note = answer.message || "The keeper could not be started.";
           }
         } catch (error) {
-          view.intent = { alias: wanted, harness: harness, id: null, retry: false, line: null };
-          view.note = "Not confirmed · check whether a session opened, then start over";
+          view.intent = { alias: wanted, harness: harness, way: way.key, full: wantFull, id: null, retry: false, line: null };
+          view.note = way.server ? "Not confirmed · check the keepers below, then start over"
+            : "Not confirmed · check whether a session opened, then start over";
         } finally {
           view.pending = false;
           redraw();
         }
       });
-      buttons.push({ button: button, choice: choice });
+      buttons.push({ button: button, choice: choice, way: way });
       choices.appendChild(button);
+      if (way.server) {
+        // Restricted unless ticked: the keeper runs rooms commands and reads files; anything else is declined.
+        var access = doc.createElement("label");
+        access.className = "keeper-open-access";
+        full = doc.createElement("input");
+        full.type = "checkbox";
+        full.checked = intent ? Boolean(intent.full) : Boolean(view.full);
+        full.addEventListener("change", function () { if (!view.intent) view.full = full.checked; });
+        if (retainFocus) retainFocus(full, "full");
+        full.setAttribute("aria-label", "Full access");
+        access.appendChild(full);
+        var accessText = doc.createElement("span");
+        accessText.textContent = "Full access";
+        access.appendChild(accessText);
+        access.title = "Unticked, the keeper runs rooms commands and reads files, and other tool requests are declined. Ticked, it uses tools without asking.";
+        choices.appendChild(access);
+      }
     });
     picker.appendChild(choices);
     if (intent && intent.line) {
@@ -1226,13 +1288,16 @@
       var waiting = doc.createElement("div");
       waiting.className = "keeper-open-waiting";
       var label = doc.createElement("span");
-      label.textContent = intent.retry ? intent.alias + " · not confirmed" : intent.alias + " · waiting to register";
+      label.textContent = intent.retry ? intent.alias + " · not confirmed"
+        : intent.way === "server" ? intent.alias + " · starting on the server" : intent.alias + " · waiting to register";
       waiting.appendChild(label);
       var over = doc.createElement("button");
       over.type = "button";
       over.className = "pill-btn";
       over.textContent = "Start over";
-      over.title = "Stop waiting for " + intent.alias + ". A session that already opened is not closed.";
+      over.title = intent.way === "server"
+        ? "Stop waiting for " + intent.alias + ". A keeper the server already started keeps running; stop it from the list below."
+        : "Stop waiting for " + intent.alias + ". A session that already opened is not closed.";
       if (retainFocus) retainFocus(over, "start-over");
       over.addEventListener("click", function () {
         if (view.pending || !view.intent) return;
@@ -1281,9 +1346,64 @@
       });
       picker.appendChild(keep);
     }
+    // Keepers the server has started that have not registered yet, each with its own Stop.
+    if (starting.length) {
+      var list = doc.createElement("div");
+      list.className = "keeper-open-starting";
+      view.starting = view.starting || {};
+      starting.forEach(function (keeper) {
+        var row = doc.createElement("div");
+        row.className = "keeper-open-starting-row";
+        var label = doc.createElement("span");
+        label.textContent = keeper.alias + " · not registered yet · " + serverKeeperInfo(keeper).text;
+        row.appendChild(label);
+        var sub = view.starting[keeper.alias] = view.starting[keeper.alias] || {};
+        var actions = managementActions(keeper.menu, sub, redraw, retainFocus ? function (node, key) {
+          retainFocus(node, "starting:" + keeper.alias + ":" + key);
+        } : undefined);
+        if (actions) row.appendChild(actions);
+        list.appendChild(row);
+      });
+      picker.appendChild(list);
+    }
     picker.appendChild(status);
     refresh();
     return picker;
+  }
+
+  // A line about a keeper the rooms server runs, with the link to its Remote
+  // Control entry when it has one. Null for any other keeper.
+  function serverKeeperLine(keeper, className) {
+    var info = serverKeeperInfo(keeper);
+    if (!info) return null;
+    var doc = root.document;
+    var line = doc.createElement("p");
+    line.className = className || "keeper-server";
+    var words = doc.createElement("span");
+    words.textContent = info.url ? info.text + " · " : info.text;
+    line.appendChild(words);
+    if (info.url) {
+      var link = doc.createElement("a");
+      link.href = info.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open in Claude";
+      link.setAttribute("aria-label", "Open " + keeper.alias + " in Claude");
+      line.appendChild(link);
+    }
+    return line;
+  }
+
+  // What to say about a keeper the rooms server runs, and the link that opens
+  // its Remote Control entry when there is one. Null for any other keeper.
+  function serverKeeperInfo(keeper) {
+    var server = keeper && keeper.server;
+    if (!server) return null;
+    var state = server.state === "held" ? "held: " + (server.hold_reason || "unknown") : server.state;
+    var remote = server.remote === "on" ? "Remote Control on" : server.remote === "off" ? "Remote Control off"
+      : server.remote === "unavailable" ? "Remote Control unavailable" : "Remote Control pending";
+    var url = server.remote === "on" && typeof server.remote_url === "string" && /^https:\/\//.test(server.remote_url) ? server.remote_url : null;
+    return { text: "server-run · " + state + " · " + (server.restricted ? "restricted" : "full access") + " · " + remote, url: url };
   }
 
   // The server supplies eligibility, arguments and labels. The catalogue
@@ -1383,6 +1503,8 @@
     connect: connect,
     keeperOpenMenu: keeperOpenMenu,
     keeperOpenPicker: keeperOpenPicker,
+    serverKeeperInfo: serverKeeperInfo,
+    serverKeeperLine: serverKeeperLine,
     hasKeeperNameDraft: hasKeeperNameDraft,
     actions: actions,
     act: act,
