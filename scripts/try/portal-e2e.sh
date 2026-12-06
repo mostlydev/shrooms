@@ -216,6 +216,10 @@ fi
 status=0
 "$rooms_cli" portal --theme "$theme" --no-open &
 portal_pid=$!
+if [ "${PORTAL_E2E_MANAGEMENT:-0}" = 1 ] && [ "${PORTAL_MANAGEMENT_VERIFY:-0}" = 1 ]; then
+  "$node_bin" "$TRY_CLONE/scripts/try/portal-management-check.mjs"
+  exit 0
+fi
 wait "$portal_pid" || status=$?
 portal_pid=""
 case "$status" in 130|143) exit 0 ;; *) exit "$status" ;; esac

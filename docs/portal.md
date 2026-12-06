@@ -365,11 +365,18 @@ Stop ends a headless worker's process. Remove deletes its stopped worker record,
 or removes a pane member from the room without closing the pane. Unassign leaves
 the keeper inbox registered. Delete confirms the room name, removes its room
 history and leaves the folder alone. Delete is unavailable until memberships,
-worker records, open goals and open blockers are cleared.
+worker records, open goals and open blockers are cleared. A room's observer
+does not count as a member for Delete. An ended local worker can leave an
+enrollment behind after Remove. That enrollment does not block explicit
+Delete once the portal confirms the exact process is gone and no worker
+records still route to the room.
 
 To rehearse this flow without touching live rooms, run
 `scripts/try-pr <PR>@<full-SHA> portal-management --no-chat`. Set
-`PORTAL_E2E_THEME=lens` to rehearse the same actions in Lens.
+`PORTAL_E2E_THEME=lens` to rehearse the same actions in Lens. Set
+`PORTAL_MANAGEMENT_VERIFY=1` to check the complete flow through the scratch
+portal and daemon without opening a browser. This mode consumes the launch
+file and exits when the checks finish.
 
 ### Release rehearsal
 

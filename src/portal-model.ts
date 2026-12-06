@@ -241,7 +241,6 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const recordsById = new Map(records.map(worker => [worker.worker_id, worker]));
     const shownWorkers = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
-    const managedAgents = new Set(roomWorkers.flatMap(worker => worker.agent_id ? [worker.agent_id] : []));
     const agentsWithMenus = agents.map(agent => {
       const record = agent.worker_id ? recordsById.get(agent.worker_id) : undefined;
       const member = members.get(agent.id);
@@ -249,7 +248,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         shownWorkers.add(record.worker_id);
         return { ...agent, menu: workerManagementMenu(room.room_id, record) };
       }
-      const menu = member && !managedAgents.has(agent.id)
+      const menu = member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
           "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`)] : [];
       return { ...agent, menu };
@@ -258,7 +257,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       id: worker.worker_id, harness: worker.harness, desired: worker.desired, menu: workerManagementMenu(room.room_id, worker)
     }));
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
-    const deleteReason = service.roomRetirementRefusal(room.room_id) ??
+    const deleteReason = service.roomRetirementRefusal(room.room_id, !workersUnavailable) ??
       (workersUnavailable ? "Worker state unavailable" :
         records.some(worker => worker.desired !== "stopped") ? "Stop workers first" :
           records.length ? "Remove workers first" : null);

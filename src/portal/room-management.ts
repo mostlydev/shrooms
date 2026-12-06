@@ -17,7 +17,7 @@ export function retirePortalRoom(commands: TalkingStickCommands, dataDir: string
       throw new ProtocolError("target_active", "Worker state is unavailable. Check server status before deleting this room.");
     }
     const retire = () => {
-      const { retired } = commands.retireUnoccupiedRoom({ room_id: input.room_id, check: current => {
+      const { retired } = commands.retireUnoccupiedRoom({ room_id: input.room_id, allow_gone_managed: true, check: current => {
         if (current.canonical_path !== room.canonical_path || roomShortName(current) !== input.name) {
           throw new ProtocolError("invalid_input", "The room changed. Check its name before deleting it.");
         }

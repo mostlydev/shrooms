@@ -1719,3 +1719,33 @@ test("room context menu consumes snapshot eligibility and confirms deletion in p
   expect(menu().textContent).not.toContain("Dismiss retry");
   expect(requests).toHaveLength(1);
 });
+
+
+test("Orrery surfaces a refusal, then closes the context menu on a successful action", async () => {
+  const snapshot = fixtureSnapshot();
+  const args = { room_id: "room-a", name: "alpha" };
+  const item = { action: "room.delete", args, label: "Delete", effect: "Delete alpha and its history", enabled: true };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [item] });
+  let calls = 0;
+  const view = await loadTheme({ snapshot, actions: () => [{ name: item.action, confirm: true }],
+    act: () => ++calls === 1 ? { ok: false, message: "A member just joined." } : { ok: true } });
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  const status = findAll(view.roots(), hasClass("management-notice"))[0]!;
+  view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 50, preventDefault() {} });
+  const button = () => view.byKey("manage:room|room-a|room-a:room.delete|" + JSON.stringify(args))!;
+  await view.click(button());
+  await view.click(button());
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain("A member just joined.");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [] });
+  expect(box.hidden).toBe(true);
+  expect(status.hidden).toBe(false);
+  expect(status.textContent).toContain("A member just joined.");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [item] });
+  view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 50, preventDefault() {} });
+  await view.click(button());
+  await view.click(button());
+  expect(calls).toBe(2);
+  expect(box.hidden).toBe(true);
+  expect(status.hidden).toBe(true);
+});

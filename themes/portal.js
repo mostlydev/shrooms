@@ -1013,7 +1013,7 @@
 
   // The server supplies eligibility, arguments and labels. The catalogue
   // supplies the confirmation level. Both themes render and invoke this list.
-  function managementActions(items, view, redraw, retainFocus) {
+  function managementActions(items, view, redraw, retainFocus, settled) {
     var portal = root.RoomsPortal;
     if (!Array.isArray(items) || !items.length || typeof portal.actions !== "function") return null;
     var available = new Map(portal.actions().map(function (entry) { return [entry.name, entry]; }));
@@ -1061,8 +1061,9 @@
         view.pending = true;
         view.note = "";
         redraw();
+        var result;
         try {
-          var result = await portal.act(item.action, item.args, options);
+          result = await portal.act(item.action, item.args, options);
           view.retry = result.retry && result.request_id ? { key: key, id: result.request_id } : null;
           view.note = result.ok ? "" : view.retry ? "Not confirmed · retry checks the same request" :
             result.message || "Action refused";
@@ -1072,6 +1073,7 @@
         } finally {
           view.confirm = null;
           view.pending = false;
+          if (settled) settled(result, view.note);
           redraw();
         }
       });

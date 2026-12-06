@@ -286,6 +286,7 @@
   var data = Portal.emptyState();
   var ui = {
     manage: null,
+    managementNotice: "",
     managementViews: new Map(),
     inviteRoom: null,
     inviteViews: new Map(),
@@ -875,6 +876,15 @@
   managementBox.hidden = true;
   managementBox.setAttribute("aria-label", "Object actions");
   body.appendChild(managementBox);
+  var managementNotice = el("p", "management-notice");
+  managementNotice.setAttribute("role", "status");
+  managementNotice.hidden = true;
+  body.appendChild(managementNotice);
+
+  function renderManagementNotice() {
+    managementNotice.textContent = ui.managementNotice;
+    managementNotice.hidden = !ui.managementNotice || Boolean(ui.manage);
+  }
 
   function managementItems(target) {
     if (target.kind === "keeper") return list(data.keepers.get(target.id)?.menu);
@@ -899,16 +909,26 @@
 
   function renderManagement() {
     managementBox.textContent = "";
-    if (!ui.manage) { managementBox.hidden = true; return; }
+    if (!ui.manage) { managementBox.hidden = true; renderManagementNotice(); return; }
     var target = ui.manage.target;
     var key = managementKey(target);
     var items = managementItems(target);
-    if (!items.length) { closeManagement(); managementBox.hidden = true; return; }
+    var opener = keyed.get(ui.manage.opener);
+    if (!items.length || (ui.manage.opener && !opener)) {
+      closeManagement();
+      managementBox.hidden = true;
+      renderManagementNotice();
+      return;
+    }
     if (!ui.managementViews.has(key)) ui.managementViews.set(key, {});
     managementBox.setAttribute("aria-label", target.label + " actions");
     var actions = Portal.managementActions(items, ui.managementViews.get(key), render, function (node, id) {
       keep(node, "manage:" + key + ":" + id);
+    }, function (result, note) {
+      ui.managementNotice = result?.retry ? "" : note;
+      if (result?.ok && ui.manage && managementKey(ui.manage.target) === key) closeManagement();
     });
+    renderManagementNotice();
     managementBox.hidden = !actions;
     if (!actions) return;
     managementBox.appendChild(actions);
@@ -924,8 +944,11 @@
     var w = root.innerWidth || 800;
     var h = root.innerHeight || 640;
     var rect = typeof managementBox.getBoundingClientRect === "function" && managementBox.getBoundingClientRect();
-    place(managementBox, Math.max(padding, Math.min(ui.manage.x, w - (rect?.width || 240) - padding)),
-      Math.max(padding, Math.min(ui.manage.y, h - (rect?.height || 96) - padding)));
+    var anchor = opener?.getBoundingClientRect?.();
+    var x = anchor ? anchor.left + ui.manage.dx : ui.manage.x;
+    var y = anchor ? anchor.top + ui.manage.dy : ui.manage.y;
+    place(managementBox, Math.max(padding, Math.min(x, w - (rect?.width || 240) - padding)),
+      Math.max(padding, Math.min(y, h - (rect?.height || 96) - padding)));
   }
 
   function wireManagement(node, target) {
@@ -942,8 +965,11 @@
       if (event && typeof event.preventDefault === "function") event.preventDefault();
       var rect = typeof node.getBoundingClientRect === "function" && node.getBoundingClientRect();
       if (ui.manage && managementKey(ui.manage.target) !== managementKey(target)) closeManagement();
-      ui.manage = { target: target, opener: node.getAttribute("data-key"), x: keyboard ? rect?.left || 8 : event.clientX,
-        y: keyboard ? rect?.bottom || 8 : event.clientY };
+      ui.managementNotice = "";
+      var x = keyboard ? rect?.left || 8 : event.clientX;
+      var y = keyboard ? rect?.bottom || 8 : event.clientY;
+      ui.manage = { target: target, opener: node.getAttribute("data-key"), x: x, y: y,
+        dx: x - (rect?.left || 0), dy: y - (rect?.top || 0) };
       // A touch menu can open before the touch ends. Do not rebuild the
       // pressed orb (which may hold pointer capture) just to show the menu.
       renderManagement();
@@ -2179,6 +2205,7 @@
     if (!ui.manage || (managementBox.contains && managementBox.contains(event.target))) return;
     closeManagement();
     managementBox.hidden = true;
+    renderManagementNotice();
   });
   doc.addEventListener("keydown", function (event) {
     if (event.key !== "Escape" || ui.dragging) return;

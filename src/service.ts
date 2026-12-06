@@ -1874,10 +1874,7 @@ export class TalkingStickService {
         if (!target || target.joined_at !== input.unmanaged_joined_at || isObserverMember(target) || target.agent_id.startsWith("human:")) {
           throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
         }
-        if (this.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'server'
-          UNION ALL SELECT 1 FROM managed_room_memberships WHERE room_id = ? AND agent_id = ?
-            AND session_id = ? AND (departure IS NULL OR departure = 'lost') LIMIT 1`).get(
-          input.room_id, target.agent_id, input.room_id, target.agent_id, target.harness_session_id)) {
+        if (this.isManagedRoomMember(target)) {
           throw new ProtocolError("target_active", "Stop the managed worker instead.");
         }
       }
@@ -8502,6 +8499,24 @@ export class TalkingStickService {
     });
   }
 
+  isManagedRoomMember(member: Pick<RoomMember, "room_id" | "agent_id" | "harness_session_id">): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+      UNION ALL SELECT 1 FROM managed_room_memberships WHERE room_id = ? AND agent_id = ?
+        AND session_id = ? AND (departure IS NULL OR departure = 'lost') LIMIT 1`).get(
+      member.room_id, member.agent_id, member.room_id, member.agent_id, member.harness_session_id));
+  }
+
+  /** A stopped child can leave an enrollment row behind after its worker
+   * record is removed. Only explicit portal deletion uses this, and only
+   * while holding the server-side fence that excludes any room worker.
+   * Do not use this as a liveness grace bypass for idle collection or kicks. */
+  private isGoneManagedEnrollment(member: RoomMemberRow): boolean {
+    if (!hasHarnessProcessIdentity(member) || member.harness_host_id !== this.hostId || !member.harness_session_id) return false;
+    const endpoint = this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server");
+    return endpoint?.host_id === this.hostId && endpoint.harness_session_id === member.harness_session_id &&
+      this.getMemberProcessLiveness(member) === "gone";
+  }
+
   /**
    * Delete a room whose declaration is being removed. Refuses while any agent
    * is a member: removing a declaration must not strand a live lease. Chat
@@ -8510,23 +8525,29 @@ export class TalkingStickService {
   retireUnoccupiedRoom(input: {
     room_id: string;
     check?: (room: Pick<PathRoom, "room_id" | "canonical_path">) => void;
+    /** Caller has already excluded every worker record under the server write fence. */
+    allow_gone_managed?: boolean;
   }): { retired: boolean } {
     assertNonEmpty(input.room_id, "room_id");
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room) return { retired: false };
-      this.assertRoomRetirable(room);
+      this.assertRoomRetirable(room, input.allow_gone_managed);
       input.check?.(room);
       this.deleteRoom(room.room_id);
       return { retired: true };
     });
   }
 
-  private assertRoomRetirable(room: PathRoomRow): void {
+  private assertRoomRetirable(room: PathRoomRow, allowGoneManaged = false): void {
     const lifecycle = this.roomDown.phase(room.room_id);
     if (lifecycle === "closing" || lifecycle === "stopping") this.assertRoomAdmission(room.room_id);
-    const agents = this.getMembers(room.room_id).filter((member) => !isObserverMember(member));
-    if (agents.length > 0 || room.owner) {
+    const members = this.getMembers(room.room_id);
+    const ended = new Set(allowGoneManaged ? members.filter(member => this.isGoneManagedEnrollment(member))
+      .map(member => member.agent_id) : []);
+    const agents = members.filter(member => !isObserverMember(member) && !ended.has(member.agent_id));
+    const owner = room.owner && !ended.has(room.owner) ? room.owner : null;
+    if (agents.length > 0 || owner) {
       throw new ProtocolError("target_active",
         `Room ${room.room_id} still has members (${agents.map((member) => member.agent_id).join(", ") || room.owner}). Ask them to leave first.`,
         { supplied: agents.length || 1 });
@@ -8539,9 +8560,9 @@ export class TalkingStickService {
   }
 
   /** Advisory read for management menus. Retirement repeats these checks in its write transaction. */
-  roomRetirementRefusal(roomId: string): string | null {
+  roomRetirementRefusal(roomId: string, allowGoneManaged = false): string | null {
     try {
-      this.assertRoomRetirable(this.requireRoom(roomId));
+      this.assertRoomRetirable(this.requireRoom(roomId), allowGoneManaged);
       return null;
     } catch (error) {
       if (!(error instanceof ProtocolError)) throw error;

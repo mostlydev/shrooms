@@ -1077,3 +1077,21 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   border-radius: .5rem;
   padding: .3rem .5rem;
 }
+
+
+.management-trigger {
+  align-self: flex-start;
+  width: max-content;
+}
+
+.management-notice {
+  position: fixed;
+  z-index: 80;
+  inset: auto 1rem 1rem auto;
+  max-width: min(26rem, calc(100vw - 2rem));
+  padding: .6rem .8rem;
+  color: var(--text);
+  background: var(--bg-b);
+  border: 1px solid currentColor;
+  border-radius: .6rem;
+}
