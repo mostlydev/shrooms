@@ -215,6 +215,9 @@ interface MockNode {
   title: string;
   type: string;
   value: string;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
   selectionStart?: number;
   selectionEnd?: number;
   setSelectionRange?: (start: number, end: number) => void;
@@ -241,6 +244,8 @@ function makeDom() {
     const node: MockNode = {
       tag, ns, id: "", className: "", children: [], attributes: new Map(), listeners: {}, styles: new Map(), _text: "",
       title: "", type: "", value: "", hidden: false, disabled: false, inert: false, namespaceURI: ns,
+      scrollTop: 0, clientHeight: 100,
+      get scrollHeight() { return node.className === "room-messages" ? node.children.length * 70 : 0; },
       get textContent() {
         return node.children.length ? node.children.map(child => child.textContent).join("") : node._text;
       },
@@ -594,21 +599,25 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg-from")).map(node => node._text))
     .toEqual(["claude 1a2b3", `${person} → claude 1a2b9`]);
 
-  // Keeper and compose controls are present but disabled with their reason.
+  // Keeper assignment moved into the room menu; the composer still names the recipients.
+  expect(byKey("keeper-choice")).toBeUndefined();
+  await click(byKey("manage-trigger:room|room-a|room-a")!);
   const keeperSelect = byKey("keeper-choice")!;
   expect(keeperSelect.disabled).toBe(true);
   expect(keeperSelect.children.map(option => option.value)).toEqual(["keeper-one", "keeper-two", ""]);
   expect(byKey("keeper-assign")!.disabled).toBe(true);
+  await click(byKey("manage-trigger:room|room-a|room-a")!);
   expect(dom.byId.get("compose-target")!.children.map(option => option._text))
     .toEqual(["Room · alpha", "agy", "claude 1a2b3", "claude 1a2b9", "codex", "Keeper · keeper-one"]);
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
   expect(dom.byId.get("compose-body")!.disabled).toBe(true);
   expect(dom.byId.get("compose-reason")!._text).toBe("Sending arrives with the next portal update.");
 
-  // Selecting the queued member shows its queue in the detail and targets it.
+  // Selecting the queued member targets it without duplicating its orbit status.
   await click(satellites[2]!);
   expect(dom.byId.get("compose-target")!.value).toBe("member:claude:1a2b9f00");
-  expect(sheetTexts()).toContain("2 waiting · oldest 5m");
+  expect(sheetTexts()).not.toContain("2 waiting · oldest 5m");
+  expect(findAll([dom.byId.get("sheet-body")!], hasClass("member-row"))).toHaveLength(0);
   assertNoFullIdsInText(roots());
 
   // Escape returns to the fleet.
@@ -627,7 +636,7 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(findAll(roots(), hasClass("queued-badge"))).toHaveLength(0);
   expect(findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"))).toHaveLength(0);
   expect(sheetTexts()).toContain("Folder missing: the worker's folder is gone, so it cannot run.");
-  expect(sheetTexts()).toContain("No keeper");
+  expect(dom.byId.get("sheet-sub")!.textContent).toBe("No keeper");
 
   // The keeper view lists that keeper's rooms and targets the keeper.
   await click(byKey("orbit:keeper-one")!);
@@ -688,6 +697,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
 
   // A failed action keeps what was typed and says why.
   answer = { ok: false, code: "goal_not_found", message: "No such goal." };
+  await click(byKey("room-goals")!);
   await click(byKey("open-goal:g-1")!);
   type(byKey("field:goal:g-1")!, "Checks are green");
   const outcome = byKey("field-status:goal:g-1")!;
@@ -700,6 +710,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   answer = { ok: true, result: { event_seq: 7 } };
 
   // Keeper change without dragging.
+  await click(byKey("manage-trigger:room|room-a|room-a")!);
   const select = byKey("keeper-choice")!;
   expect(select.disabled).toBe(false);
   select.value = "keeper-two";
@@ -710,6 +721,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   for (const fn of byKey("keeper-choice")!.listeners.change ?? []) fn();
   await click(byKey("keeper-assign")!);
   expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: null }, { confirmed: false }]);
+  await click(byKey("manage-trigger:room|room-a|room-a")!);
 
   // Messages to the room, to one member and to the keeper; nothing is echoed locally.
   const target = dom.byId.get("compose-target")!;
@@ -746,10 +758,90 @@ test("an age under a minute is shown in seconds, not as 0m", async () => {
   expect(badge.title).toMatch(/^1 waiting · oldest [2-5]\ds$/);
 });
 
+test("room chat opens at the latest, preserves reading position, and jumps on send", async () => {
+  const view = await loadTheme({ actions: () => [{ name: "room.message", confirm: false }],
+    act: () => ({ ok: true, result: { event_seq: 9, delivery_status: "queued" } }) });
+  const thread = () => view.byKey("room-messages")!;
+  const pill = () => view.byKey("new-messages")!;
+  const arrival = (seq: number) => view.pushFrame("message", { room_id: "room-a",
+    message: { ...fixtureMessages()[0], seq, body: "Update " + seq } });
+
+  await view.click(view.byKey("room:room-a")!);
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
+  expect(pill().hidden).toBe(true);
+  await arrival(3);
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
+  expect(pill().hidden).toBe(true);
+
+  thread().scrollTop = 12;
+  await view.resize();
+  expect(thread().scrollTop).toBe(12);
+  expect(pill().hidden).toBe(true);
+  await arrival(4);
+  expect(thread().scrollTop).toBe(12);
+  expect(pill().hidden).toBe(false);
+  await view.click(pill());
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
+  expect(pill().hidden).toBe(true);
+  expect(view.dom.document.activeElement).toBe(thread());
+
+  thread().scrollTop = 8;
+  const body = view.dom.byId.get("compose-body")!;
+  body.value = "A new outgoing message";
+  for (const fn of body.listeners.input ?? []) fn({});
+  for (const fn of view.dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+  await sleep(25);
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
+  expect(thread().textContent).not.toContain("A new outgoing message");
+  await arrival(5);
+  expect(thread().scrollTop).toBe(thread().scrollHeight);
+
+  thread().scrollTop = 0;
+  await arrival(6);
+  expect(pill().hidden).toBe(false);
+  await view.click(view.byKey("back")!);
+  await view.click(view.byKey("room:room-b")!);
+  expect(pill().hidden).toBe(true);
+});
+
+test("the room sheet reveals open goals only and keeps ended workers reachable from its menu", async () => {
+  const snapshot = fixtureSnapshot();
+  const room = snapshot.rooms[0]!;
+  Object.assign(room, { goals: [...room.goals,
+    { ...room.goals[0]!, id: "g-done", status: "done", title: "Completed fixture goal" }] });
+  const args = { room_id: room.id, worker_id: "exited-worker" };
+  Object.assign(room, { management_workers: [{ id: "exited-worker", desired: "stopped", menu: [{
+    action: "worker.remove", args, label: "Remove", enabled: true, effect: "Remove exited-worker"
+  }] }] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "worker.remove", confirm: true }],
+    act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
+  await view.click(view.byKey("room:room-a")!);
+  const sheet = view.dom.byId.get("sheet-body")!;
+  const headerGoals = view.dom.byId.get("sheet-goals")!;
+  expect(view.dom.byId.get("sheet-title")!.title).toBe(room.path);
+  expect(view.dom.byId.get("sheet-sub")!.textContent).not.toContain(room.path);
+  expect(headerGoals.textContent).toBe("1 open goal");
+  expect(sheet.textContent).not.toContain("1 open goal");
+  expect(headerGoals.textContent).not.toContain("Completed fixture goal");
+  await view.click(view.byKey("room-goals")!);
+  expect(headerGoals.textContent).toContain("Ship the sample");
+  expect(headerGoals.textContent).not.toContain("Completed fixture goal");
+  expect(sheet.textContent).not.toContain("exited-worker");
+  await view.click(view.byKey("manage-trigger:room|room-a|room-a")!);
+  await view.click(view.byKey("room-worker:exited-worker")!);
+  const remove = () => view.byKey("manage:worker|room-a|exited-worker:worker.remove|" + JSON.stringify(args))!;
+  await view.click(remove());
+  expect(requests).toHaveLength(0);
+  await view.click(remove());
+  expect(requests).toEqual([["worker.remove", args, { confirmed: true }]]);
+});
+
 test("orrery keeps every action disabled when the portal has act but no catalogue", async () => {
   const { dom, roots, click, byKey } = await loadTheme({ act: () => Promise.resolve({ ok: true }) });
   for (const button of findAll(roots(), node => node.attributes.has("data-action"))) expect(button.disabled).toBe(true);
   await click(byKey("room:room-a")!);
+  await click(byKey("manage-trigger:room|room-a|room-a")!);
   expect(byKey("keeper-choice")!.disabled).toBe(true);
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
   expect(byKey("room:room-a")!.className).not.toContain("is-draggable");
@@ -974,6 +1066,7 @@ test("the compose box gives up the focus when its recipient changes under the op
 test("an assignment is offered again only for the keeper that was asked for", async () => {
   const t = await themeWithActions();
   await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("manage-trigger:room|room-a|room-a")!);
   const choose = (alias: string) => { const select = t.byKey("keeper-choice")!; select.value = alias; t.fire(select, "change"); };
   choose("keeper-two");
   await t.click(t.byKey("keeper-assign")!);
@@ -1494,15 +1587,17 @@ test("the orbit plus and sheet open the same invite picker, with full access def
   expect(view.byKey("invite:harness:claude")?._text).toContain("Seat occupied");
   await view.click(view.byKey("invite:harness:antigravity")!);
   expect(requests).toEqual([["room.invite", { room_id: "room-a", harness: "antigravity", restricted: false }, {}]]);
-  await view.click(view.byKey("invite-sheet")!);
-  expect(view.byKey("invite:mode")).toBeUndefined();
-  await view.click(view.byKey("back")!);
-  await view.click(view.byKey("room:room-b")!);
-  await view.click(view.byKey("invite-sheet")!);
-  const mode = view.byKey("invite:mode")!;
+  expect(view.byKey("invite-sheet")).toBeUndefined();
+  expect(view.byKey("row:agy:1111aaaa")).toBeUndefined();
+  const narrow = await loadTheme({ width: 800, snapshot, actions: () => [{ name: "room.invite", confirm: false }],
+    act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
+  await narrow.click(narrow.byKey("room:room-b")!);
+  expect(narrow.byKey("row:claude:7c7c7c7c")).toBeDefined();
+  await narrow.click(narrow.byKey("invite-sheet")!);
+  const mode = narrow.byKey("invite:mode")!;
   Object.assign(mode, { checked: true });
   for (const fn of mode.listeners.change ?? []) fn({});
-  await view.click(view.byKey("invite:harness:antigravity")!);
+  await narrow.click(narrow.byKey("invite:harness:antigravity")!);
   expect(requests[1]).toEqual(["room.invite", { room_id: "room-b", harness: "antigravity", restricted: true }, {}]);
 });
 
@@ -1648,6 +1743,13 @@ test("the archive drawer and keeper panel are mutually exclusive and Escape retu
   expect(panels("archive-panel")).toHaveLength(0);
   expect(archive().attributes.get("aria-expanded")).toBe("false");
   expect(view.dom.document.activeElement).toBe(archive());
+});
+
+test("narrow room tools do not clip needs cards behind a nested scroller", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const narrow = /@media \(max-width: 899px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] || "";
+  expect(narrow).toMatch(/\.is-room-chat \.sheet-body \{ overflow-y: auto; \}/);
+  expect(narrow).toMatch(/\.room-sheet-tools \{ max-height: none; overflow: visible; \}/);
 });
 
 test("fleet controls layer above dragging caps inside the stage", () => {

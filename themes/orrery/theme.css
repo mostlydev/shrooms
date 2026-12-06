@@ -677,7 +677,7 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   border-radius: 22px;
   box-shadow: var(--shadow-float);
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
   z-index: 30;
   overflow: hidden;
 }
@@ -713,6 +713,67 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   display: flex;
   flex-direction: column;
   gap: 20px;
+}
+
+.sheet-actions { display: flex; gap: 6px; align-items: center; }
+.sheet-sub .keeper-link { font-size: inherit; }
+
+.is-room-chat .sheet-head { padding-bottom: 12px; }
+.is-room-chat .sheet-body { overflow: hidden; gap: 0; padding: 0; }
+.room-sheet-tools {
+  flex: 0 0 auto;
+  max-height: 55%;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 22px;
+  border-bottom: 1px solid var(--glass-edge);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.room-sheet-tools > * { flex: 0 0 auto; }
+.room-sheet-tools .alert { padding: 8px 10px; gap: 5px; }
+.room-sheet-tools .alert-text { font-size: 12px; }
+.room-goals { margin-top: 3px; }
+.room-goal-cards {
+  display: grid;
+  gap: 6px;
+  max-height: min(24vh, 12rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.quiet-goals {
+  border: 0;
+  align-self: flex-start;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.quiet-goals:disabled { color: var(--text-3); cursor: default; }
+.quiet-goals:not(:disabled)::after { content: " ›"; }
+.quiet-goals[aria-expanded="true"]::after { content: " ↓"; }
+.room-thread { flex: 1; min-height: 0; position: relative; }
+.room-messages {
+  height: 100%;
+  overflow-y: auto;
+  overflow-anchor: none;
+  padding: 8px 22px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.room-messages::before { content: ""; margin-top: auto; }
+.room-messages > * { flex: 0 0 auto; }
+.room-messages:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.new-messages {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--text);
+  background: var(--bg-b);
+  box-shadow: var(--shadow-float);
 }
 
 .s-block { display: flex; flex-direction: column; gap: 8px; }
@@ -754,6 +815,7 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 }
 
 .alert.is-held { background: var(--held-soft); border-color: var(--held); }
+.alert.is-attention { background: var(--accent-soft); border-color: var(--glass-edge-hi); }
 .alert-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--blocker); }
 .alert.is-held .alert-head { color: var(--held); }
 .alert-text { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -979,6 +1041,10 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 
   /* Full screen here, so it is opaque: the list behind must not show through. */
   .sheet { position: fixed; inset: 0; width: auto; max-width: none; border-radius: 0; background: var(--bg-a); }
+  .is-room-chat .sheet-body { overflow-y: auto; }
+  /* Keep each card and its actions intact; the sheet can scroll if they need more space. */
+  .room-sheet-tools { max-height: none; overflow: visible; }
+  .room-thread { min-height: 6rem; }
 
   .need { flex-wrap: wrap; }
 }
@@ -1044,6 +1110,8 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   z-index: 80;
   width: max-content;
   max-width: min(21rem, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow: auto;
   padding: .55rem;
   border: 1px solid currentColor;
   border-radius: .6rem;
@@ -1056,6 +1124,10 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   display: grid;
   gap: .35rem;
 }
+
+.room-keeper-controls { margin-top: .45rem; padding-top: .45rem; border-top: 1px solid var(--glass-edge); }
+.room-keeper-controls label { flex-basis: 100%; }
+.room-worker-menu { margin-top: .35rem; display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 
 .management-confirm {
   font-weight: 700;
