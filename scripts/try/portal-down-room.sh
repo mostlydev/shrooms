@@ -17,18 +17,23 @@ if [ "$TRY_ROOM" != "$TRY_WORK/room" ] ||
   exit 1
 fi
 source "$TRY_CLONE/scripts/try-server-scratch.sh"
+# try-pr's mktemp path is logical (/tmp); the fake worker cross-checks
+# its physical cwd, data dir and HOME against its physical scratch root.
+node_bin=$(node -p process.execPath)
+export TRY_WORK="$(cd "$TRY_WORK" && pwd -P)"
+export TRY_ROOM="$TRY_WORK/room" TALKING_STICK_DATA_DIR="$TRY_WORK/data" TT_SERVER_STATE_DIR="$TRY_WORK/server"
+export TRY_CLONE="$(cd "$TRY_CLONE" && pwd -P)"
 unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 export HOME="$TRY_WORK/home"
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
 mkdir -p "$HOME"
 export TT_SERVER_SOCKET_DIR="$TRY_WORK/sockets"
-node_bin=$(node -p process.execPath)
 fake="$TRY_WORK/bin/agy"
 {
   printf '#!/bin/sh\nset -eu\nexport PORTAL_E2E_ROOT="%s" PORTAL_E2E_CLI="%s/dist/cli.js"\n' "$TRY_WORK" "$TRY_CLONE"
   printf 'export TT_SERVER_STATE_DIR="%s/server" PORTAL_E2E_WORKER=alpha FIXTURE_TRACE="%s/agy-trace.log"\n' "$TRY_WORK" "$TRY_WORK"
-  printf 'exec "%s" "%s/tests/fixtures/antigravity-acp.cjs" "$@"\n' "$node_bin" "$TRY_CLONE"
+  printf 'exec "%s" "%s/tests/fixtures/antigravity-acp.cjs" "$@" 2>>"%s/agy-stderr.log"\n' "$node_bin" "$TRY_CLONE" "$TRY_WORK"
 } > "$fake"
 chmod +x "$fake"
 export PATH="$TRY_WORK/bin:/usr/bin:/bin:/usr/sbin:/sbin"

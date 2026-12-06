@@ -1,3 +1,4 @@
+import { PortalStream, type PortalStreamEnvelope } from "../src/portal/stream.js";
 import { PortalActions } from "../src/portal/actions.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -348,6 +349,9 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
   expect(service.getRoomDown(room_id)?.phase).toBe("down");
 
   const actions = new PortalActions(dataDir, new Set(["room.up"]));
+  const stream = new PortalStream({ dataDir });
+  const events: PortalStreamEnvelope[] = [];
+  stream.subscribe({ allowedData: new Set(["needs", "workers"]), onEvent: event => events.push(event) });
   try {
     const run = (worker_id: string, confirmed: boolean, room = room_id) => actions.run("room.up", {
       request_id: [worker_id, String(confirmed), room].join("."), args: { room_id: room, worker_id },
@@ -366,6 +370,22 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
     expect(store.worker("uncertain")).toMatchObject({ hold_reason: "bootstrap_failed", restart_next: 0 });
     expect(view().needs.some(need => need.actions.includes("room.up"))).toBe(false);
 
+    stream.syncNow();
+    const recoveredCursor = service.getHostEventCursor();
+    // A launch can fail after the room reopens. This is a server-state-only
+    // change and must reach an already connected portal without a room event.
+    store.clearRestart("finished");
+    store.hold("finished", "start_timeout", later);
+    expect(service.getHostEventCursor()).toBe(recoveredCursor);
+    events.length = 0;
+    stream.syncNow();
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "needs", payload: expect.arrayContaining([
+        expect.objectContaining({ subject_id: "finished", hold: expect.objectContaining({ reason: "start_timeout" }),
+          actions: ["worker.resume"] })
+      ]) })
+    ]));
+
     const downAgain = service.startRoomDown({ room_id, agent_id: OPERATOR, timeout_ms: 0 });
     service.prepareRoomDownStops(room_id, OPERATOR, downAgain.attempt_id, []);
     expect(service.finishRoomDown(room_id, OPERATOR, downAgain.attempt_id).phase).toBe("down");
@@ -374,5 +394,5 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
     expect(output()).toContain("Same-session restart queued for cli-finished");
     expect(service.getRoomDown(room_id)?.phase).toBe("reopened");
     expect(store.worker("cli-finished")).toMatchObject({ restart_next: 1, fresh_next: 0 });
-  } finally { actions.close(); }
+  } finally { stream.close(); actions.close(); }
 });
