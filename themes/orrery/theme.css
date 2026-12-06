@@ -734,6 +734,14 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .room-sheet-tools > * { flex: 0 0 auto; }
 .room-sheet-tools .alert { padding: 8px 10px; gap: 5px; }
 .room-sheet-tools .alert-text { font-size: 12px; }
+.room-goals { margin-top: 3px; }
+.room-goal-cards {
+  display: grid;
+  gap: 6px;
+  max-height: min(24vh, 12rem);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
 .quiet-goals {
   border: 0;
   align-self: flex-start;
@@ -1033,7 +1041,10 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 
   /* Full screen here, so it is opaque: the list behind must not show through. */
   .sheet { position: fixed; inset: 0; width: auto; max-width: none; border-radius: 0; background: var(--bg-a); }
-  .room-sheet-tools { max-height: 40%; }
+  .is-room-chat .sheet-body { overflow-y: auto; }
+  /* Keep each card and its actions intact; the sheet can scroll if they need more space. */
+  .room-sheet-tools { max-height: none; overflow: visible; }
+  .room-thread { min-height: 6rem; }
 
   .need { flex-wrap: wrap; }
 }

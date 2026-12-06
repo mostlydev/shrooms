@@ -37,7 +37,7 @@ It does not start the server or install anything.
 - **Circles are rooms.** The number is the member count. A red badge counts open blockers; an amber badge counts held workers.
 - **Click a room** to see its members. A line joins the room to the member holding the talking stick.
   Click a member circle to address it. The side sheet shows the room's keeper, any needs, and
-  the conversation with the composer below. Open the goals count to see only open goals.
+  the conversation with the composer below. Open the goals count in the header to see only open goals.
 - **The conversation opens at the newest message.** Scroll up to read without losing your place.
   **New messages ↓** jumps to the latest, as does sending a message.
 - **Click a keeper's name** to see its rooms and your private conversation with it.

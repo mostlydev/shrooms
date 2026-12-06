@@ -273,6 +273,7 @@
   var sheetTitle = byId("sheet-title");
   var sheetSub = byId("sheet-sub");
   var sheetBody = byId("sheet-body");
+  var sheetGoals = byId("sheet-goals");
   var sheetActions = byId("sheet-actions");
   var sheetClose = byId("sheet-close");
   var composeForm = byId("compose");
@@ -1946,6 +1947,10 @@
     });
     section.appendChild(toggle);
     if (!expanded) return section;
+    var cards = el("div", "room-goal-cards");
+    cards.id = "room-goal-cards";
+    toggle.setAttribute("aria-controls", cards.id);
+    section.appendChild(cards);
     shared.forEach(function (goal) {
       var card = el("div", "goal is-shared");
       var top = el("div", "goal-top");
@@ -1954,7 +1959,7 @@
       card.appendChild(top);
       card.appendChild(el("p", "goal-body", str(goal.title)));
       if (goal.done_when) card.appendChild(el("p", "goal-done", "Done when: " + goal.done_when));
-      section.appendChild(card);
+      cards.appendChild(card);
     });
     goals.forEach(function (goal) {
       var card = el("div", "goal");
@@ -1965,7 +1970,7 @@
       card.appendChild(el("p", "goal-body", str(goal.title)));
       if (goal.done_when) card.appendChild(el("p", "goal-done", "Done when: " + goal.done_when));
       goalActions(room, goal, card);
-      section.appendChild(card);
+      cards.appendChild(card);
     });
     return section;
   }
@@ -2276,35 +2281,41 @@
     var currentThread = room && ui.roomThread?.roomId === room.id ? ui.roomThread : null;
     var position = threadPosition(currentThread);
     var toolsScroll = currentThread?.tools?.scrollTop || 0;
+    var sheetScroll = currentThread ? sheetBody.scrollTop : 0;
+    var goalScroll = currentThread ? sheetGoals.querySelector?.(".room-goal-cards")?.scrollTop || 0 : 0;
     sheetEl.hidden = !room && !alias;
     sheetEl.classList.toggle("is-room-chat", Boolean(room));
     sheetBody.textContent = "";
+    sheetGoals.textContent = "";
     sheetActions.textContent = "";
     sheetTitle.title = room ? str(room.path) : "";
     if (room) {
       sheetEl.setAttribute("aria-label", "Room " + str(room.name));
       sheetTitle.textContent = str(room.name) || "room";
       renderRoomKeeper(room);
+      sheetGoals.appendChild(goalsBlock(room));
+      var goalCards = sheetGoals.querySelector?.(".room-goal-cards");
+      if (goalCards) goalCards.scrollTop = goalScroll;
       var menu = managementTrigger({ kind: "room", room: room.id, id: room.id, label: room.name, sheet: true });
       if (menu) sheetActions.appendChild(menu);
       var tools = el("div", "room-sheet-tools");
       var narrow = viewport().w < 900;
       var picker = renderInvitePicker(room);
+      var alerts = alertsBlock(room);
+      if (alerts) tools.appendChild(alerts);
       if (narrow) {
         tools.appendChild(membersBlock(room, picker));
         var selected = list(room.agents).find(function (agent) { return agent.id === ui.memberId; });
         if (selected) tools.appendChild(memberDetailBlock(room, selected));
       }
-      var alerts = alertsBlock(room);
-      if (alerts) tools.appendChild(alerts);
       if (!narrow && picker) tools.appendChild(picker);
-      tools.appendChild(goalsBlock(room));
-      // Keep this region's scroll independent of the conversation on redraw.
-      sheetBody.appendChild(tools);
+      // Wide tools and narrow sheet reading positions are separate from the conversation.
+      if (tools.children.length) sheetBody.appendChild(tools);
       tools.scrollTop = toolsScroll;
       renderRoomThread(room, position);
       ui.roomThread.tools = tools;
       renderCompose(room, null);
+      sheetBody.scrollTop = sheetScroll;
       return;
     }
     ui.roomThread = null;

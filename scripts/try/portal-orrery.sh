@@ -182,9 +182,9 @@ must receive clicks above any room caps, orbit labels or rings behind them.
 Below 900px, check the two controls stay in the list and can still be used.
 At 1280px, open "room": the latest sample update is visible at the bottom
 without scrolling. Only the orbit has Add member. Scroll up and send a test
-message, then check that the sheet returns to the bottom. Open "1 open goal":
-"Prepare the sample" is not listed. Below 900px the Members list and Add
-member button remain. Tab to the orbit + or a member circle and press Enter
+message, then check that the sheet returns to the bottom. Open "1 open goal" in
+the header: "Prepare the sample" is not listed. At 800x800 both needs cards
+and their Answer/Resume buttons are visible, and Members and Add remain. Tab to the orbit + or a member circle and press Enter
 in the wide layout to open the picker or select that member as recipient.
 TEXT
 else

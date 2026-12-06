@@ -818,13 +818,15 @@ test("the room sheet reveals open goals only and keeps ended workers reachable f
     act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
   await view.click(view.byKey("room:room-a")!);
   const sheet = view.dom.byId.get("sheet-body")!;
+  const headerGoals = view.dom.byId.get("sheet-goals")!;
   expect(view.dom.byId.get("sheet-title")!.title).toBe(room.path);
   expect(view.dom.byId.get("sheet-sub")!.textContent).not.toContain(room.path);
-  expect(view.byKey("room-goals")?.textContent).toBe("1 open goal");
-  expect(sheet.textContent).not.toContain("Completed fixture goal");
+  expect(headerGoals.textContent).toBe("1 open goal");
+  expect(sheet.textContent).not.toContain("1 open goal");
+  expect(headerGoals.textContent).not.toContain("Completed fixture goal");
   await view.click(view.byKey("room-goals")!);
-  expect(sheet.textContent).toContain("Ship the sample");
-  expect(sheet.textContent).not.toContain("Completed fixture goal");
+  expect(headerGoals.textContent).toContain("Ship the sample");
+  expect(headerGoals.textContent).not.toContain("Completed fixture goal");
   expect(sheet.textContent).not.toContain("exited-worker");
   await view.click(view.byKey("manage-trigger:room|room-a|room-a")!);
   await view.click(view.byKey("room-worker:exited-worker")!);
@@ -1741,6 +1743,13 @@ test("the archive drawer and keeper panel are mutually exclusive and Escape retu
   expect(panels("archive-panel")).toHaveLength(0);
   expect(archive().attributes.get("aria-expanded")).toBe("false");
   expect(view.dom.document.activeElement).toBe(archive());
+});
+
+test("narrow room tools do not clip needs cards behind a nested scroller", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const narrow = /@media \(max-width: 899px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] || "";
+  expect(narrow).toMatch(/\.is-room-chat \.sheet-body \{ overflow-y: auto; \}/);
+  expect(narrow).toMatch(/\.room-sheet-tools \{ max-height: none; overflow: visible; \}/);
 });
 
 test("fleet controls layer above dragging caps inside the stage", () => {
