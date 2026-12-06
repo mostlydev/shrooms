@@ -47,6 +47,7 @@ tt set list | show <name> | remove <name> [--json]        # list, inspect, or re
 tt liaison set <agent> | clear [--in ROOM]                # pin or clear the member answering room-wide outside questions
 tt keeper list [--json]                                   # every keeper inbox: live or UNREACHABLE, last ack, rooms and sets it keeps
 tt keeper register <alias> | unregister <alias>           # register or remove a native keeper inbox outside rooms
+tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open a desktop session ready to register as that keeper
 tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
@@ -529,6 +530,28 @@ outside all rooms:
 ```sh
 tt keeper register launch-manager
 ```
+
+The operator can start that session from a shell on macOS:
+
+```sh
+tt keeper open launch-manager                 # Claude desktop app
+tt keeper open launch-manager --harness codex # Codex in the ChatGPT desktop app
+```
+
+`tt keeper open` brings the desktop app forward on a new session with the
+registration line typed in and not sent. Press Enter there and the session
+registers its own inbox; nothing is registered until it does. The session
+starts in one fixed folder, `~/.local/share/rooms-keepers`, which is created
+on first use and must stay outside every room. The command refuses a name
+that is already registered, a name that is not a valid alias, and a keepers
+folder that a room covers. It runs from an operator shell only, not from an
+agent session.
+
+When the app cannot be opened (another platform, an SSH session, no desktop
+login, or no app installed for the link), the command prints the line to
+paste into a session you start yourself. `--print` shows the link, the folder
+and the line without opening anything. Antigravity sessions have no keeper
+inbox, so they are not offered.
 
 The operator chooses the inbox for a room and can check or clear that choice:
 

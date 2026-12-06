@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- `tt keeper open <alias>` starts a keeper from the operator's shell on macOS. It opens a new session in the Claude desktop app, or Codex in the ChatGPT desktop app with `--harness codex`, with the registration line typed in; press Enter there and the session registers itself. The session starts in one fixed keepers folder outside every room. A name already registered is refused, and when the app cannot be opened the command prints the line to paste.
+
 ## [0.49.0] — 2026-12-06
 
 Full notes: [`docs/releases/0.49.0.md`](docs/releases/0.49.0.md).
