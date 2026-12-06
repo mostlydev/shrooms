@@ -403,6 +403,11 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(newKeeper().textContent).toBe("+ New keeper");
   expect(controls("input").some(node => node.type === "text")).toBe(false);
   (newKeeper().listeners as { click: () => void }).click();
+  const cancelKeeper = buttons().find(button => button.textContent === "Cancel")!;
+  (cancelKeeper.listeners as { click: () => void }).click();
+  expect((newKeeper().attrs as Record<string, string>)["aria-expanded"]).toBe("false");
+  expect(activeElement).toBe(newKeeper());
+  (newKeeper().listeners as { click: () => void }).click();
   const nameBox = () => controls("input").find(node => node.type === "text")!;
   const app = (label: string) => buttons().find(button => button.textContent === label)!;
   expect(app("Claude desktop").disabled).toBe(true);

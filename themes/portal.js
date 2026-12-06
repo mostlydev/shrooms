@@ -1072,6 +1072,10 @@
 
   var KEEPER_ALIAS = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
+  function hasKeeperNameDraft(view) {
+    return !view.intent && typeof view.alias === "string" && view.alias.length > 0;
+  }
+
   // Both themes start a keeper the same way: a name, an app, then the new
   // keeper waits until its own session registers. The portal opens the session
   // or hands back the line to paste; it never registers anything itself.
@@ -1379,6 +1383,7 @@
     connect: connect,
     keeperOpenMenu: keeperOpenMenu,
     keeperOpenPicker: keeperOpenPicker,
+    hasKeeperNameDraft: hasKeeperNameDraft,
     actions: actions,
     act: act,
     themes: themes,

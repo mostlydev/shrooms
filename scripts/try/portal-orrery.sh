@@ -22,6 +22,9 @@ source "$TRY_CLONE/scripts/try-server-scratch.sh"
 unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
+if [ "${PORTAL_PANEL_E2E:-}" = 1 ]; then
+  export PORTAL_ORRERY_DENSE=1
+fi
 export HOME="$TRY_WORK/home"
 # Keep this rehearsal free of desktop launches even when an app choice is clicked.
 unset TT_DISABLE_KEEPER_OPEN
@@ -171,6 +174,11 @@ try {
 }
 JS
 
+if [ "${PORTAL_PANEL_E2E:-}" = 1 ]; then
+  node "$TRY_CLONE/scripts/try/portal-panel-e2e.mjs"
+  exit
+fi
+
 if [ "${PORTAL_ORRERY_DENSE:-}" = 1 ]; then
   cat <<'TEXT'
 Dense Orrery: 15 active rooms, 2 keepers and 1 archived room. No desktop app opens.
@@ -180,6 +188,9 @@ open behind it. The + has no tooltip while the panel is open.
 Open Archived instead, then right-click a room. The drawer and context menu
 must receive clicks above any room caps, orbit labels or rings behind them.
 Below 900px, check the two controls stay in the list and can still be used.
+Both panels close with ×, the opener, Escape, or a click outside. Outside
+clicks leave New keeper open when its name contains an unsaved draft.
+For an automated browser check, rerun with PORTAL_PANEL_E2E=1 (agent-browser).
 At 1280px, open "room": the latest sample update is visible at the bottom
 without scrolling. Only the orbit has Add member. Scroll up and send a test
 message, then check that the sheet returns to the bottom. Open "1 open goal" in

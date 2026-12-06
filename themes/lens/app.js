@@ -250,6 +250,14 @@
   const keeperOpenView = {};
   let keeperOpenShown = false;
 
+  function setKeeperOpen(shown, returnFocus) {
+    keeperOpenShown = shown;
+    render();
+    if (returnFocus) restoreComposer(shown
+      ? { label: "Keeper name", id: "keeper-open|name" }
+      : { label: "New keeper", id: "keeper-open|toggle" });
+  }
+
   // One line that opens the shared New keeper picker in place.
   function newKeeperLine() {
     const portal = portalApi();
@@ -261,17 +269,23 @@
     toggle.textContent = keeperOpenShown ? "− New keeper" : "+ New keeper";
     toggle.setAttribute("aria-label", "New keeper");
     toggle.setAttribute("aria-expanded", keeperOpenShown ? "true" : "false");
+    toggle.setAttribute("aria-controls", "lens-keeper-open");
     toggle.setAttribute("data-focus-id", "keeper-open|toggle");
-    toggle.addEventListener("click", () => {
-      keeperOpenShown = !keeperOpenShown;
-      render();
-    });
+    toggle.addEventListener("click", () => setKeeperOpen(!keeperOpenShown, true));
     box.appendChild(toggle);
     if (keeperOpenShown) {
-      box.appendChild(portal.keeperOpenPicker(state, keeperOpenView, Array.from(state.rooms.values()), render, (node, key) => {
+      const picker = portal.keeperOpenPicker(state, keeperOpenView, Array.from(state.rooms.values()), render, (node, key) => {
         node.setAttribute("data-focus-id", "keeper-open|" + key);
         if (key !== "name") node.setAttribute("aria-label", node.textContent);
-      }));
+      });
+      picker.id = "lens-keeper-open";
+      const cancel = text("button", "keeper-open-cancel", "Cancel");
+      cancel.type = "button";
+      cancel.setAttribute("aria-label", "Cancel New keeper");
+      cancel.setAttribute("data-focus-id", "keeper-open|cancel");
+      cancel.addEventListener("click", () => setKeeperOpen(false, true));
+      picker.appendChild(cancel);
+      box.appendChild(picker);
     }
     return box;
   }
@@ -935,6 +949,16 @@
     }
     renderThemeBar();
   }
+
+  document.addEventListener?.("click", event => {
+    if (!keeperOpenShown || event.target?.closest?.(".keeper-open-box") || portalApi().hasKeeperNameDraft(keeperOpenView)) return;
+    setKeeperOpen(false, false);
+  });
+  document.addEventListener?.("keydown", event => {
+    if (event.key !== "Escape" || !keeperOpenShown) return;
+    event.preventDefault();
+    setKeeperOpen(false, true);
+  });
 
   stepEl.addEventListener("click", stepRoom);
   standEl.addEventListener("click", () => {
