@@ -686,6 +686,17 @@
       view.note = view.invited.label + " joined";
       view.invited = null;
     }
+    // A later snapshot can make retrying unnecessary or impossible. Clear
+    // the retry fence without asserting that our request created the seat.
+    if (view.retry && !view.pending) {
+      var retryChoice = menu.choices.find(function (choice) { return choice.args.harness === view.retry.harness; });
+      if (!retryChoice || retryChoice.enabled !== true) {
+        view.retry = null;
+        view.note = retryChoice && retryChoice.reason === "Seat occupied"
+          ? retryChoice.label + " seat is occupied · check the member list"
+          : "Invite not confirmed · check the room before trying again";
+      }
+    }
     var picker = doc.createElement("div");
     picker.className = "invite-picker";
     var mode = doc.createElement("label");
@@ -734,7 +745,8 @@
       var detail = choice.reason || choice.effect;
       if (detail) button.title = detail;
       button.addEventListener("click", async function () {
-        if (button.disabled || view.pending || (view.retry && !continuing)) return;
+        if (button.disabled || view.pending || continuing !== Boolean(view.retry && view.retry.harness === harness) ||
+            (view.retry && !continuing)) return;
         var args = { room_id: room.id, harness: harness, restricted: Boolean(view.restricted) };
         var options = continuing ? { requestId: view.retry.id } : {};
         view.pending = true;
@@ -759,6 +771,20 @@
       choices.appendChild(button);
     });
     picker.appendChild(choices);
+    if (view.retry && !view.pending) {
+      var dismiss = doc.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "pill-btn";
+      dismiss.textContent = "Dismiss retry";
+      if (retainFocus) retainFocus(dismiss, "dismiss");
+      dismiss.addEventListener("click", function () {
+        if (!view.retry || view.pending) return;
+        view.retry = null;
+        view.note = "Invite not confirmed · check the room before trying again";
+        redraw();
+      });
+      picker.appendChild(dismiss);
+    }
     var status = doc.createElement("p");
     status.className = "invite-note";
     status.setAttribute("role", "status");

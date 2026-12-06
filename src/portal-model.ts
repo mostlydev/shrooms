@@ -143,9 +143,10 @@ type InviteAvailability = ReadonlyMap<LaunchAgent, string | null>;
 
 // OpenCode's version check launches a short-lived subprocess. Do not repeat it
 // for every room or server-state frame. The action always rechecks before writing.
-let cachedAvailability: { dataDir: string; until: number; values: InviteAvailability } | undefined;
+let cachedAvailability: { key: string; until: number; values: InviteAvailability } | undefined;
 function inviteAvailability(dataDir: string): InviteAvailability {
-  if (cachedAvailability?.dataDir === dataDir && cachedAvailability.until > Date.now()) return cachedAvailability.values;
+  const key = JSON.stringify([dataDir, process.env.PATH, process.env.HOME, process.env.OPENCODE_EXECUTABLE]);
+  if (cachedAvailability?.key === key && cachedAvailability.until > Date.now()) return cachedAvailability.values;
   const { root } = inspectServerState(dataDir);
   const platform = process.platform;
   const servicePath = matchingServiceSearchPath(dataDir, root, platform, undefined);
@@ -155,7 +156,7 @@ function inviteAvailability(dataDir: string): InviteAvailability {
     const check = checkHeadlessAgentAvailability(harness, env, undefined, platform);
     return [harness, check.ok ? null : check.reason] as const;
   }));
-  cachedAvailability = { dataDir, values, until: Date.now() + 30_000 };
+  cachedAvailability = { key, values, until: Date.now() + 30_000 };
   return values;
 }
 
