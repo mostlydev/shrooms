@@ -96,8 +96,9 @@ test("orrery serves every asset with the strict content policy and nothing inlin
     expect(body).not.toMatch(/@import|url\(/);
   }
   const index = await get(portal.port, "/", portal.host);
+  expect(index.body).toContain('data-portal-theme="orrery"');
   expect(index.body).toContain('<script src="/portal.js" defer></script>');
-  expect(index.body).toContain('<script src="/theme.js" defer></script>');
+  expect(index.body).toContain('<script src="/themes/orrery/theme.js" defer></script>');
   // The theme's own script never touches session storage; only the shared client does, for the token.
   expect(fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8")).not.toMatch(/sessionStorage/);
 });

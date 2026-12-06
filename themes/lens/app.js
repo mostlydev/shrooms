@@ -961,6 +961,7 @@
 
   let statusState = null;
   const connection = globalThis.RoomsPortal.connect({
+    theme: "lens",
     onChange(next) {
       loaded = true;
       if (state.roomId && next && next.rooms && !next.rooms.has(state.roomId)) state.roomId = null;

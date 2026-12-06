@@ -809,3 +809,164 @@ test("theme switching blocks work in flight, carries bounded handoff once, and r
   expect(replaced).toEqual(["/"]);
   tab3.stop();
 });
+
+test("stale document boot reloads before rendering snapshot, and initiating tab preserves draft when SSE closes before switch response", async () => {
+  const mkHarness = (opts: {
+    servedTheme?: string;
+    docTheme?: string;
+    metaTheme: () => string;
+    snapshotResponse?: () => unknown;
+    onThemePost?: () => Promise<unknown>;
+  }) => {
+    const storage = new Map<string, string>([["rooms.portal.token", "fixture-token"]]);
+    const replaced: string[] = [];
+    const gets: string[] = [];
+    const posts: string[] = [];
+    const changes: unknown[] = [];
+    const statuses: Array<{ phase: string; detail: string }> = [];
+    let closeStream: () => void = () => {};
+    const json = (status: number, body: unknown, hdrs: Record<string, string> = {}) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k: string) => hdrs[k.toLowerCase()] ?? null },
+      json: async () => body
+    });
+    const sandbox: Record<string, unknown> = {
+      document: opts.docTheme ? { documentElement: { getAttribute: (k: string) => (k === "data-portal-theme" ? opts.docTheme : null) } } : undefined,
+      sessionStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => { storage.set(key, value); },
+        removeItem: (key: string) => { storage.delete(key); }
+      },
+      location: { replace: (url: string) => { replaced.push(url); } },
+      crypto: { getRandomValues: (bytes: Uint8Array) => bytes.fill(3) },
+      setTimeout: () => 0,
+      URLSearchParams,
+      TextDecoder,
+      encodeURIComponent,
+      Date: { now: () => 1_000_000 },
+      fetch: async (url: string, init: { method?: string; headers: Record<string, string>; body?: string }) => {
+        if (init.method === "POST") {
+          posts.push(url);
+          if (url === "/api/v1/theme" && opts.onThemePost) return opts.onThemePost();
+          return json(200, { ok: true, result: { delivery_status: "queued" } });
+        }
+        gets.push(url);
+        if (url === "/api/v1/meta") {
+          const name = opts.metaTheme();
+          return json(200, {
+            api: 1,
+            catalogue: META.catalogue,
+            theme: { name, uses: { actions: ["room.message"] }, optional: { actions: [] } },
+            themes: [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }]
+          }, { "x-portal-theme": name });
+        }
+        if (url === "/api/v1/snapshot") {
+          if (opts.snapshotResponse) return opts.snapshotResponse();
+          return json(200, { api: 1, launch: "launch-1", rev: 1, rooms: [], keepers: [], needs: [] }, { "x-portal-theme": opts.metaTheme() });
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k: string) => (k.toLowerCase() === "x-portal-theme" ? opts.metaTheme() : null) },
+          body: {
+            getReader: () => ({
+              read: () => new Promise(resolve => {
+                closeStream = () => resolve({ done: true });
+              })
+            })
+          }
+        };
+      }
+    };
+    vm.runInNewContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), sandbox);
+    const client = sandbox.RoomsPortal as {
+      connect: (h: { theme?: string; onChange?: (s: unknown) => void; onStatus?: (s: { phase: string; detail: string }) => void }) => { stop: () => void };
+      act: (name: string, args: unknown) => Promise<{ ok: boolean; code?: string }>;
+      switchTheme: (name: string, handoff?: Record<string, unknown>) => Promise<{ ok: boolean; code?: string }>;
+      takeHandoff: () => Record<string, unknown> | null;
+    };
+    const conn = client.connect({
+      ...(opts.servedTheme ? { theme: opts.servedTheme } : {}),
+      onChange: s => changes.push(s),
+      onStatus: s => statuses.push(s)
+    });
+    return { client, conn, storage, replaced, gets, posts, changes, statuses, json, closeStream: () => closeStream() };
+  };
+
+  // 1. Stale Orrery document booting after server switched to Lens reloads immediately, never fetches snapshot/SSE or renders.
+  const staleBoot = mkHarness({ docTheme: "orrery", metaTheme: () => "lens" });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(staleBoot.replaced).toEqual(["/"]);
+  expect(staleBoot.gets).toEqual(["/api/v1/meta"]);
+  expect(staleBoot.changes).toEqual([]);
+  staleBoot.conn.stop();
+
+  // 2. Server switches between /api/v1/meta and /api/v1/snapshot -> 409 theme_changed reloads without rendering or status failed.
+  const midBoot = mkHarness({
+    servedTheme: "orrery",
+    metaTheme: () => "orrery",
+    snapshotResponse: () => ({
+      ok: false,
+      status: 409,
+      headers: { get: (k: string) => (k.toLowerCase() === "x-portal-theme" ? "lens" : null) },
+      json: async () => ({ ok: false, code: "theme_changed", theme: "lens" })
+    })
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(midBoot.replaced).toEqual(["/"]);
+  expect(midBoot.changes).toEqual([]);
+  expect(midBoot.statuses.some(s => s.phase === "failed")).toBe(false);
+  midBoot.conn.stop();
+
+  // 3. Initiating tab: server closes SSE BEFORE POST /api/v1/theme resolves -> no early reload, actions refused while switching,
+  //    handoff draft is written before reload.
+  let active = "orrery";
+  let resolveSwitch: (v: unknown) => void = () => {};
+  const initTab = mkHarness({
+    servedTheme: "orrery",
+    metaTheme: () => active,
+    onThemePost: () => new Promise(resolve => { resolveSwitch = resolve; })
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const switching = initTab.client.switchTheme("lens", { roomId: "r1", draft: "keep this draft" });
+  // Actions cannot start while a theme switch is pending.
+  const blockedAction = await initTab.client.act("room.message", { room_id: "r1", body: "blocked" });
+  expect(blockedAction).toMatchObject({ ok: false, code: "switching" });
+  expect(initTab.posts).toEqual(["/api/v1/theme"]);
+
+  // Server switches and closes SSE before the POST answer arrives.
+  active = "lens";
+  initTab.closeStream();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(initTab.replaced).toEqual([]);
+  expect(initTab.storage.has("rooms.portal.view")).toBe(false);
+
+  // Now the POST answer arrives -> handoff is persisted BEFORE location.replace("/").
+  resolveSwitch(initTab.json(200, { ok: true, changed: true, theme: { name: "lens", title: "Lens" } }));
+  expect(await switching).toMatchObject({ ok: true });
+  expect(initTab.replaced).toEqual(["/"]);
+  expect(initTab.client.takeHandoff()).toMatchObject({ roomId: "r1", draft: "keep this draft" });
+  initTab.conn.stop();
+
+  // 4. Failed/uncertain POST /api/v1/theme rechecks /api/v1/meta and reloads if the server did switch.
+  active = "orrery";
+  const failedSwitch = mkHarness({
+    servedTheme: "orrery",
+    metaTheme: () => active,
+    onThemePost: async () => {
+      active = "lens";
+      throw new Error("connection reset");
+    }
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(await failedSwitch.client.switchTheme("lens")).toMatchObject({ ok: false, code: "unreachable" });
+  expect(failedSwitch.replaced).toEqual(["/"]);
+  failedSwitch.conn.stop();
+});

@@ -1467,3 +1467,91 @@ test("in-portal theme switching keeps auth, enforces manifests per active theme,
   expect(singleSwitch.status).toBe(403);
   expect(JSON.parse(singleSwitch.body)).toMatchObject({ ok: false, code: "switching_disabled" });
 });
+
+test("theme-specific assets stay loadable across switches, GET/SSE are fenced, and interleaved action bodies recheck activeTheme", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:fixture" });
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const lens = resolveBuiltinThemeByName("lens");
+  const portal = await startServer(dataDir, { theme: orrery, themes: [orrery, lens] });
+
+  // Switch to lens, then verify Orrery's theme-scoped assets still resolve (no mid-load 404) while traversal/manifest stay refused.
+  expect((await rawRequest(portal.port, {
+    method: "POST",
+    path: "/api/v1/theme",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "lens" })
+  })).status).toBe(200);
+
+  const orreryScript = await rawRequest(portal.port, { path: "/themes/orrery/theme.js", headers: { Host: portal.host } });
+  expect(orreryScript.status).toBe(200);
+  expect(orreryScript.headers["cache-control"]).toBe("no-store");
+  expect((await rawRequest(portal.port, { path: "/themes/orrery/theme.json", headers: { Host: portal.host } })).status).toBe(403);
+  expect((await rawRequest(portal.port, { path: "/themes/orrery/../lens/app.js", headers: { Host: portal.host } })).status).toBe(403);
+  expect((await rawRequest(portal.port, { path: "/themes/unknown/app.js", headers: { Host: portal.host } })).status).toBe(404);
+
+  // Server fences GET and SSE endpoints against a stale X-Portal-Theme header and stamps active X-Portal-Theme.
+  for (const readPath of ["/api/v1/snapshot", "/api/v1/events?after=0", `/api/v1/rooms/${room.room_id}/messages`, "/api/v1/keepers/desk/messages"]) {
+    const stale = await rawRequest(portal.port, {
+      path: readPath,
+      headers: { Host: portal.host, "X-Portal-Token": portal.token, "X-Portal-Theme": "orrery" }
+    });
+    expect(stale.status, readPath).toBe(409);
+    expect(stale.headers["x-portal-theme"]).toBe("lens");
+    expect(JSON.parse(stale.body)).toMatchObject({ ok: false, code: "theme_changed", theme: "lens" });
+  }
+  const freshSnap = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token, "X-Portal-Theme": "lens" }
+  });
+  expect(freshSnap.status).toBe(200);
+  expect(freshSnap.headers["x-portal-theme"]).toBe("lens");
+
+  // Switch back to orrery, then interleave a theme switch while an action's request body is mid-flight.
+  expect((await rawRequest(portal.port, {
+    method: "POST",
+    path: "/api/v1/theme",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ theme: "orrery" })
+  })).status).toBe(200);
+
+  const payload = JSON.stringify({ request_id: "interleaved-1", args: { room_id: room.room_id, body: "must not post" } });
+  const split = Math.floor(payload.length / 2);
+  const interleavedResponse = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port: portal.port,
+      method: "POST",
+      path: "/api/v1/actions/room.message",
+      headers: {
+        Host: portal.host,
+        Origin: portal.url,
+        "X-Portal-Token": portal.token,
+        "X-Portal-Theme": "orrery",
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(payload))
+      }
+    }, res => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.write(payload.slice(0, split));
+    // Give the server a tick to enter readBoundedBody(), then switch themes before sending the rest of the body.
+    setTimeout(() => {
+      void rawRequest(portal.port, {
+        method: "POST",
+        path: "/api/v1/theme",
+        headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: "lens" })
+      }).then(switched => {
+        expect(switched.status).toBe(200);
+        req.end(payload.slice(split));
+      }, reject);
+    }, 20);
+  });
+  expect(interleavedResponse.status).toBe(409);
+  expect(JSON.parse(interleavedResponse.body)).toMatchObject({ ok: false, code: "theme_changed", theme: "lens" });
+  expect(service.getRecentRoomEvents({ room_id: room.room_id, event_types: ["message_sent"], limit: 10 })).toEqual([]);
+});

@@ -2555,6 +2555,7 @@
   };
 
   var portal = Portal.connect({
+    theme: "orrery",
     onChange: function (next) {
       data = next;
       ui.loaded = true;
