@@ -1185,3 +1185,54 @@ test("keeper.open checks the name like the command, opens nothing itself and ret
     expect(await open(args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   }
 });
+
+test("keeper.assign can require a room that still has no keeper and the registration that was shown", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
+  const registrar = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  const register = (alias: string, session = alias) => registrar.registerKeeper({ alias, agent_id: `codex:${session}`, endpoint: {
+    transport: "codex_queue", address: session, secret: null, harness_session_id: `harness:${session}`, host_id: HOST,
+    pid: 4242, process_started_at: "exact start" } });
+  cleanups.push(() => registrar.close());
+  register("first");
+  register("second");
+  const inbox = (alias: string) => registrar.listKeepers({ conversationTokens: true }).find(keeper => keeper.alias === alias)!.conversation_inbox!;
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, { theme: {
+    ...basic, manifest: { ...basic.manifest, uses: { ...basic.manifest.uses, actions: ["keeper.assign"] } }
+  } });
+  let request = 0;
+  const assign = async (args: unknown) => {
+    const response = await rawRequest(portal.port, { method: "POST", path: "/api/v1/actions/keeper.assign",
+      headers: { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url },
+      body: JSON.stringify({ request_id: `assign-${request++}`, args }) });
+    return { status: response.status, body: JSON.parse(response.body) };
+  };
+  const keeper = () => registrar.getRoomKeeper(room.room_id)?.alias ?? null;
+  const shown = inbox("second");
+
+  // The room gained a keeper after the offer was drawn: the quick assignment leaves it alone.
+  expect((await assign({ room_id: room.room_id, alias: "first" })).status).toBe(200);
+  expect(await assign({ room_id: room.room_id, alias: "second", if_unassigned: true, inbox: shown }))
+    .toMatchObject({ status: 409, body: { ok: false, code: "keeper_changed", message: expect.stringContaining("now kept by first") } });
+  expect(keeper()).toBe("first");
+  // An explicit reassignment still replaces it, and repeating the keeper a room already has is not a conflict.
+  expect((await assign({ room_id: room.room_id, alias: "second" })).status).toBe(200);
+  expect((await assign({ room_id: room.room_id, alias: "second", if_unassigned: true, inbox: shown })).status).toBe(200);
+  expect((await assign({ room_id: room.room_id, alias: null })).status).toBe(200);
+
+  // The name now belongs to a different session: the registration that was shown is gone.
+  registrar.unregisterKeeper({ alias: "second", agent_id: "human:operator" });
+  register("second", "replacement");
+  expect(inbox("second")).not.toBe(shown);
+  expect(await assign({ room_id: room.room_id, alias: "second", if_unassigned: true, inbox: shown }))
+    .toMatchObject({ status: 409, body: { ok: false, code: "keeper_changed" } });
+  expect(keeper()).toBeNull();
+  expect((await assign({ room_id: room.room_id, alias: "second", if_unassigned: true, inbox: inbox("second") })).status).toBe(200);
+  expect(keeper()).toBe("second");
+
+  for (const args of [{ room_id: room.room_id, alias: "second", if_unassigned: false }, { room_id: room.room_id, alias: null, if_unassigned: true },
+    { room_id: room.room_id, alias: null, inbox: shown }, { room_id: room.room_id, alias: "second", inbox: "" }]) {
+    expect(await assign(args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
+  }
+});

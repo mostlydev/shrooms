@@ -190,7 +190,12 @@ desktop or Codex desktop; Antigravity is listed switched off because it has
 no keeper inbox. On macOS the portal brings the app forward on a new session
 with the registration line typed in. Press Enter there. The keeper shows as
 waiting until its own session registers, then appears on its own and the
-panel offers the rooms that have no keeper. Where the app cannot be opened
+panel offers the rooms that have no keeper. One request is outstanding at a
+time: the name and the apps stay locked until the keeper registers or you
+choose **Start over**, and after an answer that could not be read the same
+app button repeats that one request and opens nothing new. A room offered
+there is assigned only if it still has no keeper and the keeper is still the
+registration that was shown. Where the app cannot be opened
 the panel shows the line to paste into a session you start yourself. The
 portal never registers a keeper: `keeper.open {alias, harness}` takes a
 checked name and one of the listed apps, builds its own link to one fixed
@@ -214,7 +219,7 @@ and seat again before adding a worker. Success reports the invitation, not a
 completed join. The new member appears on the live stream when it joins.
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
-- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias}` (null clears), `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), and `{worker_id}` for each worker action.
+- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.open {alias, harness}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), and `{worker_id}` for each worker action.
 - **Message results.** `delivery_status` distinguishes queued, delivered, held and refused. A successful room send with an event sequence was posted regardless of delivery status. Held or refused can mean the recipient was not woken, not that the room message failed. For a private keeper message, refused means it did not go out and held means the outcome is uncertain. Render the operator's own messages and replies from the stream, not local echo. A keeper stream row may have null delivery before the action settles. The action answer gives the initiating tab its delivery result and a later history read includes the settled value.
 - **Private keeper replies.** The native envelope gives the registered session a `tt msg reply` command. The reply must come from that inbox's verified process. In chat, use `/keeper message <alias> <text>` and `/keeper messages <alias>` for the same private conversation. The portal stores both sides separately from room events, and a different harness session taking over the alias does not inherit that conversation.
 - **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.

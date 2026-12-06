@@ -5688,7 +5688,15 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
   }
 
-  setRoomKeeper(input: { room_id: string; agent_id: string; alias: string | null }): RoomKeeperSummary | null {
+  /**
+   * `expected` makes the change conditional, for a caller acting on what it
+   * was shown: `unassigned` refuses a room that has gained another keeper, and
+   * `inbox` refuses an alias that now names a different registration.
+   */
+  setRoomKeeper(input: {
+    room_id: string; agent_id: string; alias: string | null;
+    expected?: { unassigned?: boolean; inbox?: string };
+  }): RoomKeeperSummary | null {
     if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator designates a room's keeper.");
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
@@ -5696,8 +5704,14 @@ export class TalkingStickService {
       const previous = this.designatedKeeper(input.room_id);
       const inbox = input.alias === null ? null : this.keeperInbox(input.alias.trim().toLowerCase());
       if (input.alias !== null && !inbox) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
+      if (inbox && input.expected?.inbox !== undefined && this.keeperConversationInbox(inbox) !== input.expected.inbox) {
+        throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before assigning it.");
+      }
       if (inbox) this.assertKeeperIsNotMember(room.room_id, inbox);
       if (previous?.inbox_id === inbox?.inbox_id) return this.getRoomKeeper(input.room_id);
+      if (input.expected?.unassigned && previous) {
+        throw new ProtocolError("keeper_changed", `This room is now kept by ${previous.alias}. Change its keeper from the room if that is what you want.`);
+      }
       this.setRoomKeeperLocked(room, input.agent_id, inbox ?? null);
       return this.getRoomKeeper(input.room_id);
     });

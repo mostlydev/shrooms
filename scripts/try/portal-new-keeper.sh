@@ -68,6 +68,9 @@ opened and no model or account is used.
 2. Type night-keeper and choose Claude desktop. No separate confirm. The panel
    says to press Enter in the new session and shows "night-keeper · waiting to
    register". With PORTAL_KEEPER_FALLBACK=1 it shows the line to paste instead.
+   The name and every app button are now locked; pressing them does nothing.
+   "Start over" unlocks them without registering anything; choose Claude
+   desktop again to continue.
 3. Stand in for pressing Enter, in another terminal:
      "$scratch/bin/press-enter" night-keeper
    Without a reload the panel says "night-keeper registered", the keeper

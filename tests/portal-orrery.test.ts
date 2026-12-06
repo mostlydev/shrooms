@@ -1582,7 +1582,23 @@ test("the keeper plus starts a keeper by name, waits for it to register and then
   expect(view.byKey("keeper-open:app:antigravity")?.disabled).toBe(true);
 
   await view.click(view.byKey("keeper-open:app:claude")!);
-  expect(requests).toEqual([["keeper.open", { alias: "night-keeper", harness: "claude" }]]);
+  expect(requests).toEqual([["keeper.open", { alias: "night-keeper", harness: "claude" }, undefined]]);
+  // One request is outstanding: the name and every app are locked, so a second press opens nothing.
+  expect(view.byKey("keeper-open:name")?.disabled).toBe(true);
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
+  expect(view.byKey("keeper-open:app:codex")?.disabled).toBe(true);
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  await view.click(view.byKey("keeper-open:app:codex")!);
+  expect(requests).toHaveLength(1);
+  // A keeper under that name from a different app is not the one that was asked for.
+  await view.pushFrame("keeper", { alias: "night-keeper", inbox: "inbox-other", harness: "codex", reachable: true, rooms: [], sets: [] });
+  expect(findAll(view.roots(), hasClass("keeper-open-panel")).flatMap(node => findAll([node], () => true)).map(node => node._text).join("|"))
+    .toContain("night-keeper was registered by another session");
+  expect(findAll(view.roots(), hasClass("keeper-open-rooms"))).toHaveLength(0);
+  await view.pushFrame("removed", { kind: "keeper", id: "night-keeper" });
+  type("night-keeper");
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(requests).toHaveLength(2);
   const panel = () => findAll(view.roots(), hasClass("keeper-open-panel"))[0]!;
   const panelText = () => findAll([panel()], () => true).map(node => node._text).join("|");
   expect(panelText()).toContain("Press Enter in the new Claude session");
@@ -1596,7 +1612,43 @@ test("the keeper plus starts a keeper by name, waits for it to register and then
   const offered = findAll([panel()], hasClass("keeper-open-rooms"))[0]!.children.filter(node => node.tag === "button");
   expect(offered.map(node => node._text)).toEqual([snapshot.rooms[1]!.name]);
   await view.click(offered[0]!);
-  expect(requests[1]).toEqual(["keeper.assign", { room_id: snapshot.rooms[1]!.id, alias: "night-keeper" }]);
+  expect(requests[2]).toEqual(["keeper.assign",
+    { room_id: snapshot.rooms[1]!.id, alias: "night-keeper", if_unassigned: true, inbox: "inbox-night" }]);
+
+  // The offer is for the registration that was shown: a later holder of the name gets no rooms from it.
+  await view.pushFrame("keeper", { alias: "night-keeper", inbox: "inbox-takeover", harness: "claude", reachable: true, rooms: [], sets: [] });
+  expect(findAll(view.roots(), hasClass("keeper-open-rooms"))).toHaveLength(0);
+});
+
+test("an uncertain keeper.open repeats only the same request, and start over releases the name", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: KEEPER_MENU });
+  const requests: unknown[][] = [];
+  let answer: unknown = { ok: false, code: "uncertain", message: "not known", retry: true, request_id: "open-1" };
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "keeper.open", confirm: false }],
+    act: (...args) => { requests.push(args); return answer; } });
+  await view.click(view.byKey("keeper-plus")!);
+  const name = () => view.byKey("keeper-open:name")!;
+  name().value = "lead";
+  for (const fn of name().listeners.input ?? []) fn();
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(view.byKey("keeper-open:app:claude")?._text).toBe("Retry Claude desktop");
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(false);
+  expect(view.byKey("keeper-open:app:codex")?.disabled).toBe(true);
+  expect(name().disabled).toBe(true);
+  await view.click(view.byKey("keeper-open:app:codex")!);
+  expect(requests).toHaveLength(1);
+
+  answer = { ok: true, request_id: "open-1", result: { alias: "lead", harness: "claude", app: "Claude", opened: true, line: "x" } };
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(requests[1]).toEqual(["keeper.open", { alias: "lead", harness: "claude" }, { requestId: "open-1" }]);
+  expect(view.byKey("keeper-open:app:claude")?._text).toBe("Claude desktop");
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
+
+  await view.click(view.byKey("keeper-open:start-over")!);
+  expect(name().disabled).toBe(false);
+  expect(name().value).toBe("lead");
+  expect(view.byKey("keeper-open:app:codex")?.disabled).toBe(false);
+  expect(view.byKey("keeper-open:start-over")).toBeUndefined();
 });
 
 test("when the app cannot be opened the keeper panel shows the line to paste, and a refusal shows its reason", async () => {
@@ -1615,6 +1667,7 @@ test("when the app cannot be opened the keeper panel shows the line to paste, an
   await view.click(view.byKey("keeper-open:app:codex")!);
   expect(text()).toContain("Use the rooms-keeper skill. Run: rooms keeper register lead");
   expect(text()).toContain("Paste this into a new session outside every room");
+  await view.click(view.byKey("keeper-open:start-over")!);
   answer = { ok: false, code: "keeper_alias_in_use", message: "A keeper inbox named lead is already registered." };
   await view.click(view.byKey("keeper-open:app:claude")!);
   expect(text()).toContain("A keeper inbox named lead is already registered.");

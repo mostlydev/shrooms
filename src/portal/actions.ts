@@ -49,7 +49,7 @@ type ActionInput =
   | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string } }
-  | { name: "keeper.assign"; args: { room_id: string; alias: string | null } }
+  | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
@@ -115,8 +115,17 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "keeper.assign": {
-      const args = object(root.args, ["room_id", "alias"]);
-      input = { name, args: { room_id: scope(args), alias: args.alias === null ? null : string(args, "alias") } };
+      const args = object(root.args, ["room_id", "alias", "if_unassigned", "inbox"]);
+      if (args.if_unassigned !== undefined && args.if_unassigned !== true) {
+        throw new ProtocolError("invalid_input", "When present, if_unassigned must be true.");
+      }
+      const alias = args.alias === null ? null : string(args, "alias");
+      if (alias === null && (args.if_unassigned !== undefined || args.inbox !== undefined)) {
+        throw new ProtocolError("invalid_input", "Clearing a keeper takes no if_unassigned or inbox.");
+      }
+      input = { name, args: { room_id: scope(args), alias,
+        ...(args.if_unassigned === true ? { if_unassigned: true as const } : {}),
+        ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox", 128) }) } };
       break;
     }
     case "keeper.open": {
@@ -311,7 +320,10 @@ export class PortalActions {
         return { alias: plan.alias, harness: plan.harness, app: plan.app, line: plan.line, ...outcome };
       }
       case "keeper.assign": {
-        const keeper = commands.setRoomKeeper(this.operator, input.args);
+        const { room_id, alias, if_unassigned, inbox } = input.args;
+        const expected = if_unassigned || inbox !== undefined
+          ? { ...(if_unassigned ? { unassigned: true } : {}), ...(inbox !== undefined ? { inbox } : {}) } : undefined;
+        const keeper = commands.setRoomKeeper(this.operator, { room_id, alias, ...(expected ? { expected } : {}) });
         return { room_id: input.args.room_id, alias: keeper?.alias ?? null };
       }
       case "goal.confirm":
