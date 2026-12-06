@@ -53,7 +53,8 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove"
+    "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
+    "room.delete", "member.remove", "keeper.unassign"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
 });
@@ -478,7 +479,7 @@ async function loadTheme(options: {
   };
   vm.runInContext(fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8"), context);
   await sleep(20);
-  const roots = () => [...dom.byId.values()];
+  const roots = () => [dom.document.body, ...dom.byId.values()];
   const click = async (node: MockNode) => {
     for (const fn of node.listeners.click ?? []) fn({ preventDefault() {} });
     await sleep(20);
@@ -1678,4 +1679,73 @@ test("when the app cannot be opened the keeper panel shows the line to paste, an
   expect(later.byKey("keeper-open:app:claude")?.disabled).toBe(true);
   // A portal that sends no keeper menu shows no plus at all.
   expect((await loadTheme({ snapshot: fixtureSnapshot() })).byKey("keeper-plus")).toBeUndefined();
+});
+
+test("room context menu consumes snapshot eligibility and confirms deletion in place", async () => {
+  const snapshot = fixtureSnapshot();
+  const args = { room_id: "room-a", name: "alpha" };
+  const item = { action: "room.delete", args, label: "Delete", effect: "Delete alpha and its history",
+    enabled: true, reason: null };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [item] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.delete", confirm: true }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: false, retry: true, request_id: "check-delete" }; } });
+  const button = () => view.byKey("manage:room|room-a|room-a:room.delete|" + JSON.stringify(args))!;
+  const show = () => view.byKey("room:room-a")!.listeners.contextmenu![0]!({
+    clientX: 50, clientY: 60, preventDefault() {}
+  });
+  const menu = () => findAll(view.roots(), hasClass("object-menu"))[0]!;
+  show();
+  expect(button().textContent).toBe("Delete");
+  await view.click(button());
+  expect(button().textContent).toBe("Delete alpha and its history");
+  expect(requests).toHaveLength(0);
+  expect(menu().textContent).toContain("Folder files stay.");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [{ ...item, enabled: false, reason: "1 member" }] });
+  expect(button().textContent).toBe("Delete · 1 member");
+  expect(button().disabled).toBe(true);
+  expect(menu().textContent).not.toContain("Folder files stay.");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [item] });
+  expect(button().textContent).toBe("Delete");
+  await view.click(button());
+  await view.click(button());
+  expect(requests).toEqual([["room.delete", args, { confirmed: true }]]);
+  expect(button().textContent).toBe("Retry Delete");
+  expect(menu().textContent).toContain("retry checks the same request");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [{ ...item, enabled: false, reason: "1 member" }] });
+  expect(button().textContent).toBe("Delete · 1 member");
+  expect(menu().textContent).not.toContain("retry checks the same request");
+  expect(menu().textContent).not.toContain("Dismiss retry");
+  expect(requests).toHaveLength(1);
+});
+
+
+test("Orrery surfaces a refusal, then closes the context menu on a successful action", async () => {
+  const snapshot = fixtureSnapshot();
+  const args = { room_id: "room-a", name: "alpha" };
+  const item = { action: "room.delete", args, label: "Delete", effect: "Delete alpha and its history", enabled: true };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [item] });
+  let calls = 0;
+  const view = await loadTheme({ snapshot, actions: () => [{ name: item.action, confirm: true }],
+    act: () => ++calls === 1 ? { ok: false, message: "A member just joined." } : { ok: true } });
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  const status = findAll(view.roots(), hasClass("management-notice"))[0]!;
+  view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 50, preventDefault() {} });
+  const button = () => view.byKey("manage:room|room-a|room-a:room.delete|" + JSON.stringify(args))!;
+  await view.click(button());
+  await view.click(button());
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain("A member just joined.");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [] });
+  expect(box.hidden).toBe(true);
+  expect(status.hidden).toBe(false);
+  expect(status.textContent).toContain("A member just joined.");
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [item] });
+  view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 50, preventDefault() {} });
+  await view.click(button());
+  await view.click(button());
+  expect(calls).toBe(2);
+  expect(box.hidden).toBe(true);
+  expect(status.hidden).toBe(true);
 });

@@ -1,4 +1,6 @@
 import { PortalStream, type PortalStreamEnvelope } from "../src/portal/stream.js";
+import { TalkingStickCommands } from "../src/commands.js";
+import { retirePortalRoom } from "../src/portal/room-management.js";
 import { PortalActions } from "../src/portal/actions.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -240,7 +242,7 @@ test("snapshot covers a profile of hundreds of rooms and an absent profile stays
   expect(fs.existsSync(empty)).toBe(false);
 });
 
-test("reports why a worker cannot run, counts stale and folder-missing apart, and offers removal only when stale", () => {
+test("reports why a worker cannot run, counts stale and folder-missing apart, without offering to remove a running worker", () => {
   const { service, dataDir, makeRoomFolder } = fixture();
   const alpha = makeRoomFolder("alpha");
   const gone = makeRoomFolder("gone");
@@ -287,13 +289,13 @@ test("reports why a worker cannot run, counts stale and folder-missing apart, an
   expect(modelRoom.counts).toMatchObject({ agents: 5, working: 1, held: 4, stale: 5, folder_missing: 3 });
 
   expect(snapshot.needs.map(({ kind, room_id, subject_id, actions, hold }) => ({ kind, room_id, subject_id, actions, stale: hold?.stale ?? null }))).toEqual([
-    { kind: "held_worker", room_id: room, subject_id: "gone-free", actions: ["worker.remove"], stale: "folder_missing" },
-    { kind: "held_worker", room_id: room, subject_id: "gone-held", actions: ["worker.resume", "worker.remove"], stale: "folder_missing" },
-    { kind: "held_worker", room_id: room, subject_id: "unjoined-gone", actions: ["worker.remove"], stale: "folder_missing" },
-    { kind: "held_worker", room_id: room, subject_id: "boots", actions: ["worker.resume", "worker.remove"], stale: "held_across_restarts" },
+    { kind: "held_worker", room_id: room, subject_id: "gone-free", actions: [], stale: "folder_missing" },
+    { kind: "held_worker", room_id: room, subject_id: "gone-held", actions: ["worker.resume"], stale: "folder_missing" },
+    { kind: "held_worker", room_id: room, subject_id: "unjoined-gone", actions: [], stale: "folder_missing" },
+    { kind: "held_worker", room_id: room, subject_id: "boots", actions: ["worker.resume"], stale: "held_across_restarts" },
     // A stale worker with no open room has no room view to appear in, so it must appear here.
-    { kind: "held_worker", room_id: null, subject_id: "roomless", actions: ["worker.resume", "worker.remove"], stale: "room_missing" },
-    { kind: "held_worker", room_id: room, subject_id: "unjoined", actions: ["worker.resume", "worker.remove"], stale: "held_across_restarts" },
+    { kind: "held_worker", room_id: null, subject_id: "roomless", actions: ["worker.resume"], stale: "room_missing" },
+    { kind: "held_worker", room_id: room, subject_id: "unjoined", actions: ["worker.resume"], stale: "held_across_restarts" },
     { kind: "held_worker", room_id: room, subject_id: "plain", actions: ["worker.resume"], stale: null }
   ]);
   expect(snapshot.needs.find(need => need.subject_id === "gone-held")?.summary).toBe("gone-held is held: crash_loop and missing its folder");
@@ -400,4 +402,42 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
     expect(service.getRoomDown(room_id)?.phase).toBe("reopened");
     expect(store.worker("cli-finished")).toMatchObject({ restart_next: 1, fresh_next: 0 });
   } finally { stream.close(); actions.close(); }
+});
+
+
+test("a stopped and removed worker's gone enrollment does not block explicit Portal Delete", () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const cwd = makeRoomFolder("alpha");
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:ended", process_metadata: member("ended", 401) });
+  const scope = { room_id: room.room_id, name: "alpha" };
+  const view = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT)).rooms
+    .find(entry => entry.id === room.room_id)!;
+  // A dead-looking pane, with no trusted managed endpoint, remains a member.
+  expect(view().management_menu[0]).toMatchObject({ enabled: false, reason: "1 member" });
+  service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "claude:ended",
+    transport: "server", address: "/unused.sock#w1@1", secret: "fixture", harness_session_id: "harness:ended", host_id: HOST });
+  service.joinPath({ context_path: cwd, agent_id: "human:fixture:chat:observer",
+    process_metadata: { session_kind: "human_chat" } });
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  store.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] },
+    OPERATOR, AT);
+  store.setDesired("w1", "stopped", OPERATOR, AT);
+  const commands = new TalkingStickCommands(service);
+  expect(view().management_menu[0]).toMatchObject({ enabled: false });
+  expect(() => retirePortalRoom(commands, dataDir, scope)).toThrow(/Remove worker w1/);
+  store.removeWorker("w1");
+  // The stopped child is gone but the daemon does not erase its enrollment.
+  expect(service.getRoomState({ room_id: room.room_id }).members).toHaveLength(2);
+  expect(view().management_menu[0]).toMatchObject({ enabled: true });
+  expect(view().agents.find(agent => agent.id === "claude:ended")).toMatchObject({ state: "lost", menu: [] });
+  const live = service.joinPath({ context_path: cwd, agent_id: "claude:live", process_metadata: member("live", 402) });
+  service.registerNativeWakeEndpoint({ room_id: live.room_id, agent_id: "claude:live",
+    transport: "server", address: "/unused.sock#other@1", secret: "other-fixture", harness_session_id: "harness:live", host_id: HOST });
+  expect(view().management_menu[0]).toMatchObject({ enabled: false, reason: "1 member" });
+  expect(() => retirePortalRoom(commands, dataDir, scope)).toThrow(/still has members/);
+  service.leaveRoom({ room_id: room.room_id, agent_id: "claude:live" });
+  expect(retirePortalRoom(commands, dataDir, scope)).toMatchObject({ retired: true });
+  expect(service.listRooms({ read_only: true }).rooms).toHaveLength(0);
+  expect(fs.existsSync(path.join(cwd, "package.json"))).toBe(true);
 });

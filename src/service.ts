@@ -1870,6 +1870,14 @@ export class TalkingStickService {
 
       const target = this.getMember(input.room_id, input.target_agent_id);
       const lostTarget = target ? null : this.getLostMember(input.room_id, input.target_agent_id);
+      if (input.unmanaged_joined_at !== undefined) {
+        if (!target || target.joined_at !== input.unmanaged_joined_at || isObserverMember(target) || target.agent_id.startsWith("human:")) {
+          throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
+        }
+        if (this.isManagedRoomMember(target)) {
+          throw new ProtocolError("target_active", "Stop the managed worker instead.");
+        }
+      }
       if (input.stop_target) {
         const selected = target ?? (lostTarget ? JSON.parse(lostTarget.member_json) as RoomMemberRow : null);
         if (!selected || Object.entries(input.stop_target).some(([key, value]) => selected[key as keyof RoomMemberRow] !== value)) {
@@ -1938,7 +1946,7 @@ export class TalkingStickService {
       });
 
       const remainingMembers = this.getMembers(input.room_id);
-      if (!input.stop_target && !this.retainLifecycleRoom(room.room_id) && !this.hasRetainedRoomState(room.room_id) &&
+      if (!input.preserve_room && !input.stop_target && !this.retainLifecycleRoom(room.room_id) && !this.hasRetainedRoomState(room.room_id) &&
           !remainingMembers.some(member => this.shouldRetainIdleRoom(member, now)) &&
           !this.hasOpenBlockers(input.room_id) && !this.hasOpenGoals(input.room_id) &&
           !this.hasPendingRoomInvite(input.room_id)) {
@@ -5692,9 +5700,11 @@ export class TalkingStickService {
    * `expected` makes the change conditional, for a caller acting on what it
    * was shown: `unassigned` refuses a room that has gained another keeper, and
    * `inbox` refuses an alias that now names a different registration.
+   * `expected_alias` fences an unassign against a changed designation.
    */
   setRoomKeeper(input: {
     room_id: string; agent_id: string; alias: string | null;
+    expected_alias?: string;
     expected?: { unassigned?: boolean; inbox?: string };
   }): RoomKeeperSummary | null {
     if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator designates a room's keeper.");
@@ -5702,6 +5712,9 @@ export class TalkingStickService {
       const room = this.requireRoom(input.room_id);
       if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot change the keeper of a closed room.");
       const previous = this.designatedKeeper(input.room_id);
+      if (input.expected_alias !== undefined && previous?.alias !== input.expected_alias) {
+        throw new ProtocolError("invalid_input", "The room's keeper changed. Open its menu again.");
+      }
       const inbox = input.alias === null ? null : this.keeperInbox(input.alias.trim().toLowerCase());
       if (input.alias !== null && !inbox) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
       if (inbox && input.expected?.inbox !== undefined && this.keeperConversationInbox(inbox) !== input.expected.inbox) {
@@ -8486,31 +8499,79 @@ export class TalkingStickService {
     });
   }
 
+  isManagedRoomMember(member: Pick<RoomMember, "room_id" | "agent_id" | "harness_session_id">): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+      UNION ALL SELECT 1 FROM managed_room_memberships WHERE room_id = ? AND agent_id = ?
+        AND session_id = ? AND (departure IS NULL OR departure = 'lost') LIMIT 1`).get(
+      member.room_id, member.agent_id, member.room_id, member.agent_id, member.harness_session_id));
+  }
+
+  /** A stopped child can leave an enrollment row behind after its worker
+   * record is removed. Only explicit portal deletion uses this, and only
+   * while holding the server-side fence that excludes any room worker.
+   * Do not use this as a liveness grace bypass for idle collection or kicks. */
+  private isGoneManagedEnrollment(member: RoomMemberRow): boolean {
+    if (!hasHarnessProcessIdentity(member) || member.harness_host_id !== this.hostId || !member.harness_session_id) return false;
+    const endpoint = this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server");
+    return endpoint?.host_id === this.hostId && endpoint.harness_session_id === member.harness_session_id &&
+      this.getMemberProcessLiveness(member) === "gone";
+  }
+
   /**
    * Delete a room whose declaration is being removed. Refuses while any agent
    * is a member: removing a declaration must not strand a live lease. Chat
    * consoles are observers and do not block it.
    */
-  retireUnoccupiedRoom(input: { room_id: string }): { retired: boolean } {
+  retireUnoccupiedRoom(input: {
+    room_id: string;
+    check?: (room: Pick<PathRoom, "room_id" | "canonical_path">) => void;
+    /** Caller has already excluded every worker record under the server write fence. */
+    allow_gone_managed?: boolean;
+  }): { retired: boolean } {
     assertNonEmpty(input.room_id, "room_id");
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room) return { retired: false };
-      const lifecycle = this.roomDown.phase(room.room_id);
-      if (lifecycle === "closing" || lifecycle === "stopping") this.assertRoomAdmission(room.room_id);
-      const agents = this.getMembers(room.room_id).filter((member) => !isObserverMember(member));
-      if (agents.length > 0 || room.owner) {
-        throw new ProtocolError("target_active",
-          `Room ${room.room_id} still has members (${agents.map((member) => member.agent_id).join(", ") || room.owner}). Ask them to leave first.`);
-      }
-      if (this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.");
-      if (this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.");
-      if (this.roomMoves.retainRoom(room.room_id)) {
-        throw new ProtocolError("room_blocked", "Finish the move before removing the room.");
-      }
+      this.assertRoomRetirable(room, input.allow_gone_managed);
+      input.check?.(room);
       this.deleteRoom(room.room_id);
       return { retired: true };
     });
+  }
+
+  private assertRoomRetirable(room: PathRoomRow, allowGoneManaged = false): void {
+    const lifecycle = this.roomDown.phase(room.room_id);
+    if (lifecycle === "closing" || lifecycle === "stopping") this.assertRoomAdmission(room.room_id);
+    const members = this.getMembers(room.room_id);
+    const ended = new Set(allowGoneManaged ? members.filter(member => this.isGoneManagedEnrollment(member))
+      .map(member => member.agent_id) : []);
+    const agents = members.filter(member => !isObserverMember(member) && !ended.has(member.agent_id));
+    const owner = room.owner && !ended.has(room.owner) ? room.owner : null;
+    if (agents.length > 0 || owner) {
+      throw new ProtocolError("target_active",
+        `Room ${room.room_id} still has members (${agents.map((member) => member.agent_id).join(", ") || room.owner}). Ask them to leave first.`,
+        { supplied: agents.length || 1 });
+    }
+    if (this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.", { reason: "Open blockers" });
+    if (this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.", { reason: "Open goals" });
+    if (this.roomMoves.retainRoom(room.room_id)) {
+      throw new ProtocolError("room_blocked", "Finish the move before removing the room.", { reason: "Room moving" });
+    }
+  }
+
+  /** Advisory read for management menus. Retirement repeats these checks in its write transaction. */
+  roomRetirementRefusal(roomId: string, allowGoneManaged = false): string | null {
+    try {
+      this.assertRoomRetirable(this.requireRoom(roomId), allowGoneManaged);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+      if (error.code === "target_active") {
+        const count = error.details.supplied ?? 1;
+        return `${count} ${count === 1 ? "member" : "members"}`;
+      }
+      return error.details.reason ?? (error.code === "room_closing" ? "Room closing" : error.message);
+    }
   }
 
   /**

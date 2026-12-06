@@ -159,6 +159,11 @@ test("lens renders one label per room and keeps actions disabled until the share
     ],
     rooms: [
       { id: "r1", name: "alpha", state: "open", path: "/alpha", keeper: null,
+        management_menu: [{ action: "room.delete", args: { room_id: "r1", name: "alpha" },
+          label: "Delete", enabled: false, reason: "2 members" }],
+        management_workers: [{ id: "fixture-stopped", desired: "stopped",
+          menu: [{ action: "worker.remove", args: { room_id: "r1", worker_id: "fixture-stopped" },
+            label: "Remove", enabled: true, effect: "Remove fixture-stopped" }] }],
         menu: [{ action: "room.invite", choices: [
           { label: "grok", args: { harness: "grok" }, enabled: true, reason: null },
           { label: "codex", args: { harness: "codex" }, enabled: false, reason: "Seat occupied" }
@@ -166,7 +171,9 @@ test("lens renders one label per room and keeps actions disabled until the share
         { id: "codex:nothexone", harness: "antigravity", state: "idle", worker_id: "try-watch" },
         { id: "codex:nothextwo", harness: "codex", state: "idle" }
       ] },
-      { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null, agents: [
+      { id: "r2", name: "beta", state: "open", path: "/beta", keeper: null,
+        management_menu: [{ action: "room.delete", args: { room_id: "r2", name: "beta" },
+          label: "Delete", enabled: true, reason: null, effect: "Delete beta and its history" }], agents: [
         { id: "codex:bbbb2222", harness: "codex", state: "working" }
       ] }
     ],
@@ -339,7 +346,9 @@ test("lens renders one label per room and keeps actions disabled until the share
     { name: "keeper.message", confirm: false },
     { name: "worker.restart", confirm: true },
     { name: "room.invite", confirm: false },
-    { name: "keeper.open", confirm: false }
+    { name: "keeper.open", confirm: false },
+    { name: "room.delete", confirm: true },
+    { name: "worker.remove", confirm: true }
   ];
   portal.act = async () => ({ ok: true });
   releaseStream();
@@ -379,6 +388,15 @@ test("lens renders one label per room and keeps actions disabled until the share
   (invite.listeners as { click: () => void }).click();
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(calls.shift()).toEqual({ name: "room.invite", args: { room_id: "r1", harness: "grok", restricted: true }, options: {} });
+  expect(prompts).toEqual(["Restart fixture-alpha?"]);
+  expect(buttons().find(button => button.textContent === "Delete · 2 members")?.disabled).toBe(true);
+  (buttons().find(button => button.textContent === "Remove")!.listeners as { click: () => void }).click();
+  expect(calls).toHaveLength(0);
+  (buttons().find(button => button.textContent === "Remove fixture-stopped")!.listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.shift()).toEqual({
+    name: "worker.remove", args: { room_id: "r1", worker_id: "fixture-stopped" }, options: { confirmed: true }
+  });
   expect(prompts).toEqual(["Restart fixture-alpha?"]);
   // New keeper is one line until it is opened; the name and the app are all it asks.
   const newKeeper = () => buttons().find(button => (button.attrs as Record<string, string>)["aria-label"] === "New keeper")!;
@@ -929,6 +947,22 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(ids.status.textContent).toBe("Sent · waiting for delivery");
   choose("keeper:keeper-b");
   expect(mutedLines()).toContain("Sent · waiting for delivery");
+  // Redrawing the overview keeps focus on the replacement action, so a
+  // keyboard user can confirm in place even after a stream update.
+  (ids.stand.listeners as { click: () => void }).click();
+  const deleteBeta = buttons().find(button => button.textContent === "Delete")!;
+  (deleteBeta.focus as () => void)();
+  (deleteBeta.listeners as { click: () => void }).click();
+  const confirmBeta = () => buttons().find(button => button.textContent === "Delete beta and its history")!;
+  const beforeUpdate = confirmBeta();
+  expect(beforeUpdate).not.toBe(deleteBeta);
+  expect(activeElement).toBe(beforeUpdate);
+  (context as { deliverFrame: (envelope: unknown) => void }).deliverFrame({
+    api: 1, kind: "needs", rev: 20, payload: snapshot.needs
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(confirmBeta()).not.toBe(beforeUpdate);
+  expect(activeElement).toBe(confirmBeta());
   link.stop();
 });
 

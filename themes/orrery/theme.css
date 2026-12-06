@@ -1033,3 +1033,65 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .invite-picker { display: grid; gap: 0.5rem; margin-bottom: 0.75rem; }
 .invite-mode, .invite-choices { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .invite-note { margin: 0; color: var(--text-2); font-size: 0.85rem; }
+
+.object-menu {
+  position: fixed;
+  z-index: 80;
+  width: max-content;
+  max-width: min(21rem, calc(100vw - 16px));
+  padding: .55rem;
+  border: 1px solid currentColor;
+  border-radius: .6rem;
+  color: var(--text);
+  background: var(--bg-b);
+  box-shadow: 0 8px 28px #0008;
+}
+
+.object-menu .management-actions {
+  display: grid;
+  gap: .35rem;
+}
+
+.management-confirm {
+  font-weight: 700;
+}
+
+.management-note {
+  max-width: 28ch;
+  font-size: .8rem;
+}
+
+.management-member {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+}
+
+.management-member > .member-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.management-member.is-stopped {
+  border: 1px dashed currentColor;
+  border-radius: .5rem;
+  padding: .3rem .5rem;
+}
+
+
+.management-trigger {
+  align-self: flex-start;
+  width: max-content;
+}
+
+.management-notice {
+  position: fixed;
+  z-index: 80;
+  inset: auto 1rem 1rem auto;
+  max-width: min(26rem, calc(100vw - 2rem));
+  padding: .6rem .8rem;
+  color: var(--text);
+  background: var(--bg-b);
+  border: 1px solid currentColor;
+  border-radius: .6rem;
+}

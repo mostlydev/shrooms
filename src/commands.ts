@@ -202,9 +202,7 @@ export class TalkingStickCommands {
     return this.service.unregisterStaleKeeper({ ...input, agent_id: identity.agent_id });
   }
 
-  setRoomKeeper(identity: DerivedIdentity, input: {
-    room_id: string; alias: string | null; expected?: { unassigned?: boolean; inbox?: string };
-  }) {
+  setRoomKeeper(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["setRoomKeeper"]>[0], "agent_id">) {
     return this.service.setRoomKeeper({ ...input, agent_id: identity.agent_id });
   }
 
@@ -393,7 +391,7 @@ export class TalkingStickCommands {
   finishRoomDown(...args: Parameters<TalkingStickService["finishRoomDown"]>) { return this.service.finishRoomDown(...args); }
   activateRoom(...args: Parameters<TalkingStickService["activateRoom"]>) { return this.service.activateRoom(...args); }
 
-  retireUnoccupiedRoom(input: { room_id: string }): { retired: boolean } {
+  retireUnoccupiedRoom(input: Parameters<TalkingStickService["retireUnoccupiedRoom"]>[0]): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);
   }
 
@@ -474,7 +472,7 @@ export class TalkingStickCommands {
 
   kickMember(
     identity: DerivedIdentity,
-    input: KickMemberCommandInput & Pick<KickMemberInput, "stop_target">
+    input: KickMemberCommandInput & Pick<KickMemberInput, "stop_target" | "preserve_room" | "unmanaged_joined_at">
   ): KickMemberResult {
     return this.service.kickMember({
       agent_id: identity.agent_id,
@@ -482,7 +480,9 @@ export class TalkingStickCommands {
       target_agent_id: input.target_agent_id,
       force: input.force,
       reason: input.reason,
-      stop_target: input.stop_target
+      stop_target: input.stop_target,
+      preserve_room: input.preserve_room,
+      unmanaged_joined_at: input.unmanaged_joined_at
     });
   }
 

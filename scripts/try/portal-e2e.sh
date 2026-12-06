@@ -129,6 +129,45 @@ esac
 SH
 chmod +x "$control"
 
+if [ "${PORTAL_E2E_MANAGEMENT:-0}" = 1 ]; then
+  "$rooms_cli" snapshot --json | "$node_bin" -e '
+    let input = "";
+    process.stdin.on("data", chunk => { input += chunk; });
+    process.stdin.on("end", () => {
+      const { rooms, keepers } = JSON.parse(input);
+      const alpha = rooms.find(room => room.name === "alpha");
+      const member = alpha?.agents.find(agent => agent.worker_id === "fixture-alpha");
+      const keeper = keepers.find(entry => entry.alias === "fixture-keeper");
+      if (!alpha?.management_menu.some(item => item.action === "room.delete" && !item.enabled) ||
+          !member?.menu.some(item => item.action === "worker.stop" && item.enabled) ||
+          !keeper?.menu.some(item => item.action === "keeper.unassign" && item.args.room_id === alpha.id)) {
+        console.error("Expected a blocked Delete and enabled Stop and Unassign actions in the scratch snapshot.");
+        process.exitCode = 1;
+      } else {
+        console.log("PASS scratch menu snapshot: Delete blocked, Stop and Unassign offered.");
+      }
+    });'
+  cat <<TEXT
+Disposable room management rehearsal. Two fake workers and one fake keeper.
+1. Orrery: right-click alpha (or long-press on touch); keyboard: Menu or
+   Shift+F10 on the orb. Lens: open alpha and read its action line.
+   Delete is disabled while alpha has a member. Open alpha and find its member.
+2. In Orrery open the member's context menu or use its sheet ⋯. In Lens use
+   the member's action line. Stop asks once in place. Confirm "Stop fixture-alpha".
+   Wait for the daemon tick (up to 60s). The worker remains listed as stopped.
+3. Delete is still disabled. Open the stopped worker's actions. Confirm
+   "Remove fixture-alpha". The room remains on screen; the worker disappears.
+4. Unassign alpha from fixture-keeper. Orrery: the keeper's context menu.
+   Lens: alpha's Keeper section. The keeper inbox and beta assignment stay.
+5. Open alpha's room actions. Select Delete, read the effect and Cancel once.
+   Try again and confirm "Delete alpha and its history". Alpha disappears with
+   no reload. Beta and the fixture-keeper remain. Files are untouched; check
+   that $scratch/room/.talking-stick/room.toml still exists.
+Fail if any action targets beta, deletion cascades into workers or files, or
+the room disappears before the explicit delete confirmation.
+Ctrl+C stops the scratch portal, daemon, workers and fake keeper.
+TEXT
+else
 cat <<TEXT
 REAL scratch daemon, two fake ACP agents, one local fake keeper. No model or login.
 Open the portal launch file printed below in your browser within 60 seconds.
@@ -172,10 +211,15 @@ the waiting count/needs fail to clear on recovery, beta's lifecycle is stale,
 or keeper assignment does not update the room and fleet without a reload.
 Ctrl+C here stops the scratch portal, server and keeper. Never use live paths.
 TEXT
+fi
 
 status=0
 "$rooms_cli" portal --theme "$theme" --no-open &
 portal_pid=$!
+if [ "${PORTAL_E2E_MANAGEMENT:-0}" = 1 ] && [ "${PORTAL_MANAGEMENT_VERIFY:-0}" = 1 ]; then
+  "$node_bin" "$TRY_CLONE/scripts/try/portal-management-check.mjs"
+  exit 0
+fi
 wait "$portal_pid" || status=$?
 portal_pid=""
 case "$status" in 130|143) exit 0 ;; *) exit "$status" ;; esac

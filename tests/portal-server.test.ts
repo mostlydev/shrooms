@@ -1236,3 +1236,61 @@ test("keeper.assign can require a room that still has no keeper and the registra
     expect(await assign(args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   }
 });
+
+test("room management removes only the selected member or stopped worker and confirms exact room deletion", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:fixture" });
+  const beta = service.openRoom({ context_path: makeRoomDir("beta") });
+  const roomId = room.room_id;
+  const registrar = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => registrar.close());
+  for (const alias of ["first", "second"]) registrar.registerKeeper({ alias, agent_id: `codex:${alias}`, endpoint: {
+    transport: "codex_queue", address: alias, secret: null, harness_session_id: `harness:${alias}`,
+    host_id: HOST, pid: 4242, process_started_at: AT
+  } });
+  service.setRoomKeeper({ room_id: roomId, agent_id: "human:operator", alias: "second" });
+  service.setRoomKeeper({ room_id: beta.room_id, agent_id: "human:operator", alias: "second" });
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanups.push(() => store.close());
+  store.addWorker({ worker_id: "w1", harness: "codex", cwd, permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] },
+    "human:operator", AT);
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  let counter = 0;
+  const post = (name: string, args: unknown, confirmed = true) => rawRequest(portal.port, {
+    method: "POST", path: `/api/v1/actions/${name}`,
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: String(++counter), args, ...(confirmed ? { confirmed: true } : {}) })
+  });
+  const member = service.getRoomState({ room_id: roomId }).members.find(item => item.agent_id === "claude:fixture")!;
+  const note = service.addNote({ room_id: roomId, agent_id: member.agent_id, body: "Kept until explicit deletion" });
+  const deletion = { room_id: roomId, name: "alpha" };
+  const removal = { room_id: roomId, worker_id: "w1" };
+  const kick = { room_id: roomId, agent_id: member.agent_id, joined_at: member.joined_at };
+  expect(await post("keeper.unassign", { room_id: roomId, alias: "first" })).toMatchObject({ status: 400 });
+  expect(service.getRoomKeeper(roomId)?.alias).toBe("second");
+  expect(await post("keeper.unassign", { room_id: roomId, alias: "second" }, false)).toMatchObject({ status: 200 });
+  expect(service.getRoomKeeper(roomId)).toBeNull();
+  expect(service.getRoomKeeper(beta.room_id)?.alias).toBe("second");
+  expect(service.listKeepers().map(keeper => keeper.alias)).toContain("second");
+  expect(await post("room.delete", deletion, false)).toMatchObject({ status: 409 });
+  expect(await post("room.delete", deletion)).toMatchObject({ status: 409 });
+  expect(await post("member.remove", { ...kick, joined_at: "prior" })).toMatchObject({ status: 409 });
+  expect(await post("member.remove", kick, false)).toMatchObject({ status: 409 });
+  expect(await post("member.remove", kick)).toMatchObject({ status: 200 });
+  expect(service.getRoomState({ room_id: roomId }).members.some(item => item.agent_id === member.agent_id)).toBe(false);
+  expect(service.listNotes({ room_id: roomId }).notes).toContainEqual(expect.objectContaining({ note_id: note.note_id }));
+  expect(await post("worker.remove", removal)).toMatchObject({ status: 409 });
+  const version = store.worker("w1")!.desired_version;
+  expect(await post("worker.stop", { ...removal, desired_version: version + 1 })).toMatchObject({ status: 409 });
+  expect(await post("worker.stop", { ...removal, room_id: beta.room_id, desired_version: version })).toMatchObject({ status: 409 });
+  expect(await post("worker.stop", { ...removal, desired_version: version })).toMatchObject({ status: 200 });
+  expect(await post("room.delete", deletion)).toMatchObject({ status: 409 });
+  expect(await post("worker.remove", { ...removal, room_id: beta.room_id })).toMatchObject({ status: 400 });
+  expect(await post("worker.remove", removal)).toMatchObject({ status: 200 });
+  expect(await post("room.delete", { ...deletion, name: "other" })).toMatchObject({ status: 400 });
+  expect(await post("room.delete", deletion)).toMatchObject({ status: 200 });
+  expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === roomId)).toBe(false);
+  expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === beta.room_id)).toBe(true);
+  expect(fs.readFileSync(path.join(cwd, "package.json"), "utf8")).toBe("{}");
+});

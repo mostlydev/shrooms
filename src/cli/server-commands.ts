@@ -33,14 +33,13 @@ import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-
 import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
-import { requestWorkerControl } from "../server/worker-control.js";
+import { removeStoppedWorker, requestWorkerControl } from "../server/worker-control.js";
 import { ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
 import { waitingLabel } from "../server/worker-attention.js";
 import { handleServerTurnCommand } from "./server-turn-commands.js";
-import { removeWorkerTurnLog } from "../server/turn-log.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
@@ -1198,16 +1197,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
     }
     if (action === "remove") {
       const workerId = workerArg(parsed);
-      const worker = store.worker(workerId);
-      if (!worker) fail(`No worker named ${workerId}.`);
-      if (worker.desired !== "stopped" || store.liveGenerations().some((row) => row.worker_id === workerId)) {
-        fail(`Stop ${workerId} first; a worker is removed only when nothing of it runs.`);
-      }
-      store.transaction(() => {
-        store.removeWorker(workerId);
-        if (WORKER_ID.test(workerId)) removeWorkerTurnLog(workerStateDirectory(root), workerId);
-        store.audit(now(), actor, "remove", null, { worker_id: workerId });
-      });
+      removeStoppedWorker(store, workerStateDirectory(root), workerId, actor, now());
       printResult(parsed, { status: "removed", worker: workerId }, () => `Removed ${workerId}.`);
       return;
     }
