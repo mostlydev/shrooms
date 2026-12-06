@@ -23,6 +23,9 @@ unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_S
 unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
 export HOME="$TRY_WORK/home"
+# Keep this rehearsal free of desktop launches even when an app choice is clicked.
+unset TT_DISABLE_KEEPER_OPEN
+export TT_KEEPER_OPEN_REHEARSAL=1
 mkdir -p "$HOME"
 
 # Invoke the scratch PR build directly so shell-startup PATH shims cannot shadow it.
@@ -117,6 +120,21 @@ try {
   service.joinPath({ context_path: beta, agent_id: "grok:2222bbbb", process_metadata: member("grok", "orrery-grok", procs.grok) });
   // gamma: no keeper, one member whose process has ended.
   service.joinPath({ context_path: gamma, agent_id: "claude:7c7c7c7c", process_metadata: member("claude", "orrery-lost", procs.lost) });
+
+  if (process.env.PORTAL_ORRERY_DENSE === "1") {
+    // Fill the orbit below the top-left controls, with 15 active rooms in all.
+    for (let i = 1; i <= 12; i++) {
+      const folder = path.join(process.env.TRY_WORK, `fixture-room-${String(i).padStart(2, "0")}`);
+      fs.mkdirSync(folder);
+      const room = service.openRoom({ context_path: folder });
+      if (i <= 8) service.setRoomKeeper({ room_id: room.room_id, agent_id: operator, alias: "desk" });
+      else if (i <= 10) service.setRoomKeeper({ room_id: room.room_id, agent_id: operator, alias: "spare" });
+    }
+    const folder = path.join(process.env.TRY_WORK, "fixture-archived");
+    fs.mkdirSync(folder);
+    const room = service.openRoom({ context_path: folder });
+    service.setRoomArchived({ room_id: room.room_id, agent_id: operator, archived: true });
+  }
 } finally {
   service.close();
 }
@@ -143,6 +161,17 @@ try {
 }
 JS
 
+if [ "${PORTAL_ORRERY_DENSE:-}" = 1 ]; then
+  cat <<'TEXT'
+Dense Orrery: 15 active rooms, 2 keepers and 1 archived room. No desktop app opens.
+At about 1000x800, click + New keeper and click the name field and Codex desktop.
+The field must receive input and the choice must report waiting. No room may
+open behind it. The + has no tooltip while the panel is open.
+Open Archived instead, then right-click a room. The drawer and context menu
+must receive clicks above any room caps, orbit labels or rings behind them.
+Below 900px, check the two controls stay in the list and can still be used.
+TEXT
+else
 cat <<'TEXT'
 The portal starts next without opening a browser (this scenario's HOME is a scratch folder, so a browser
 started from here would have an empty profile). It prints a private launch file: open that file in your own
@@ -196,6 +225,7 @@ Fail if:
     motion on, the browser console reports a blocked script, style or connection, or anything from outside this
     scratch directory appears.
 TEXT
+fi
 
 # Ctrl+C (or a TERM) from the operator is the normal way to finish: clean up and exit 0.
 # A portal that stops on its own with an error makes this scenario fail.
