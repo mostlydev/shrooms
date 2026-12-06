@@ -1938,7 +1938,7 @@ test("Orrery header theme switcher carries open room, member target, and draft a
   expect(view.byKey("theme:lens")?.attributes.get("aria-pressed")).toBe("false");
 
   await view.click(view.byKey("room:room-a")!);
-  await view.click(view.byKey("row:claude:1a2b3c4d")!);
+  await view.click(view.byKey("member:claude:1a2b3c4d")!);
   view.dom.byId.get("compose-body")!.value = "carry this note";
   await view.click(view.byKey("theme:lens")!);
   await sleep(10);
@@ -1987,4 +1987,14 @@ test("Orrery header theme switcher carries open room, member target, and draft a
   expect(goneMember.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
   expect(goneMember.dom.byId.get("compose-target")!.value).toBe("room");
   expect(goneMember.dom.byId.get("compose-body")!.value).toBe("");
+});
+
+test("Orrery header keeps the theme switcher clear of All rooms and fleet pulse when a sheet is open", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.top-bar \{[^}]*flex-wrap: wrap;/);
+  expect(css).toMatch(/\.top-right \{[^}]*flex-shrink: 0;[^}]*margin-left: auto;/);
+  expect(css).toMatch(/\.glass-btn \{[^}]*flex-shrink: 0;[^}]*white-space: nowrap;/);
+  expect(css).toMatch(/\.theme-switch \{[^}]*flex-shrink: 0;/);
+  expect(css).toContain("@media (max-width: 1600px) { body.has-sheet .legend { display: none; } }");
+  expect(css).toContain("@media (max-width: 1140px) { body.has-sheet .brand-sub { display: none; } }");
 });
