@@ -206,6 +206,11 @@ body.has-sheet .top-bar { right: 488px; }
 
 /* ── Fleet stage ──────────────────────────────────────────────────────── */
 .stage {
+  /* Keep fleet stacking local even when the stage becomes a static flex list.
+     Controls must paint above every room and label, including a dragged cap. */
+  --fleet-drag-z: 30;
+  --fleet-control-z: 31;
+  isolation: isolate;
   position: fixed;
   inset: 0;
   overflow: hidden;
@@ -311,7 +316,7 @@ body.is-focused .stage {
 }
 
 .room-orb.is-draggable { cursor: grab; touch-action: none; }
-.room-orb.is-dragging { cursor: grabbing; transition: none; z-index: 30; }
+.room-orb.is-dragging { cursor: grabbing; transition: none; z-index: var(--fleet-drag-z); }
 .room-orb:focus-visible { outline: none; }
 
 .orb-dial {
@@ -999,10 +1004,10 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .invite-orb:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .invite-orb:hover { border-color: var(--accent); }
 .invite-sheet-toggle { margin-bottom: 0.5rem; }
-.keeper-plus { position: absolute; --sat-d: 44px; background: var(--glass); cursor: pointer; z-index: 4; }
+.keeper-plus, .keeper-open-panel, .archive-box { z-index: var(--fleet-control-z); }
+.keeper-plus { position: absolute; --sat-d: 44px; background: var(--glass); cursor: pointer; }
 .keeper-open-panel {
   position: absolute;
-  z-index: 4;
   width: min(320px, calc(100vw - 36px));
   padding: 14px;
   display: grid;
@@ -1097,6 +1102,6 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 }
 
 
-.archive-box { position: absolute; z-index: 5; }
+.archive-box { position: absolute; }
 .archive-panel { list-style: none; padding: .6rem; border: 1px solid var(--glass-edge); border-radius: .6rem; background: var(--bg-b); }
 .archive-row { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }

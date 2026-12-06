@@ -1568,8 +1568,11 @@ test("the keeper plus starts a keeper by name, waits for it to register and then
   const plus = view.byKey("keeper-plus")!;
   expect(plus._text).toBe("+");
   expect(plus.attributes.get("aria-label")).toBe("New keeper");
+  expect(plus.title).toBe("New keeper");
   expect(view.byKey("keeper-open:name")).toBeUndefined();
   await view.click(plus);
+  expect(view.byKey("keeper-plus")?.title).toBeFalsy();
+  expect(view.byKey("keeper-plus")?.attributes.get("aria-label")).toBe("New keeper");
 
   // Nothing can be started without a usable name, and Antigravity never.
   expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
@@ -1645,6 +1648,16 @@ test("the archive drawer and keeper panel are mutually exclusive and Escape retu
   expect(panels("archive-panel")).toHaveLength(0);
   expect(archive().attributes.get("aria-expanded")).toBe("false");
   expect(view.dom.document.activeElement).toBe(archive());
+});
+
+test("fleet controls layer above dragging caps inside the stage", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const stage = /^\.stage \{([^}]+)\}/m.exec(css)?.[1] ?? "";
+  const layer = (name: string) => Number(new RegExp(`--fleet-${name}-z: (\\d+);`).exec(stage)?.[1]);
+  expect(stage).toContain("isolation: isolate");
+  expect(layer("control")).toBeGreaterThan(layer("drag"));
+  expect(css).toMatch(/\.room-orb\.is-dragging \{[^}]+z-index: var\(--fleet-drag-z\)/);
+  expect(css).toContain(".keeper-plus, .keeper-open-panel, .archive-box { z-index: var(--fleet-control-z); }");
 });
 
 test("the archive drawer enters the room list flow at the same breakpoint as the keeper panel", () => {

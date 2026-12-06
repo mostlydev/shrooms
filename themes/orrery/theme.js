@@ -1319,7 +1319,7 @@
     if (typeof Portal.keeperOpenMenu !== "function" || !Portal.keeperOpenMenu(data)) return;
     var plus = el("button", "invite-orb keeper-plus", "+");
     plus.type = "button";
-    plus.title = "New keeper";
+    if (!ui.keeperOpen) plus.title = "New keeper";
     plus.setAttribute("aria-label", "New keeper");
     plus.setAttribute("aria-expanded", ui.keeperOpen ? "true" : "false");
     plus.setAttribute("aria-controls", "keeper-open-panel");
