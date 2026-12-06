@@ -68,6 +68,8 @@ button[aria-current="true"], button.on {
 }
 
 button:disabled, textarea, input { cursor: default; color: var(--muted); }
+/* A choice that is off reads as off: dimmed, with a dashed outline. */
+button:disabled { opacity: 0.55; border-style: dashed; }
 
 textarea, input {
   font: inherit;

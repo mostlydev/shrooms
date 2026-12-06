@@ -931,3 +931,8 @@ test("lens renders one label per room and keeps actions disabled until the share
   expect(mutedLines()).toContain("Sent · waiting for delivery");
   link.stop();
 });
+
+test("lens marks a switched-off button apart from one that can be pressed", () => {
+  const css = fs.readFileSync(path.resolve("themes/lens/style.css"), "utf8");
+  expect(css).toMatch(/button:disabled\s*\{[^}]*opacity:\s*0\.55;[^}]*border-style:\s*dashed;[^}]*\}/);
+});
