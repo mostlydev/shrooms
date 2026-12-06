@@ -24,6 +24,8 @@ import { getStringOption, hasOption, parseOptionalInteger, type ParsedCommand } 
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
 import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
+import { runningInsideHarness } from "../identity.js";
+import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -83,6 +85,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 
 export const KEEPER_USAGE = [
   "tt keeper list | register <alias> | unregister <alias>",
+  "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
   "tt keeper set <alias> --set SET | show --set SET | clear --set SET"
 ].join("\n");
@@ -106,6 +109,7 @@ export async function handleKeeperCommand(
     printResult(parsed, { keepers }, () => keeperListLines(keepers).join("\n"));
     return;
   }
+  if (action === "open") return openKeeper(runtime, parsed, alias, rest);
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(KEEPER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(KEEPER_USAGE);
   if ((action === "set" || action === "clear") && hasOption(parsed, "agent") && isKnownHarnessCliEnv()) {
@@ -165,6 +169,40 @@ export async function handleKeeperCommand(
       : `  stale: remove with rooms keeper unregister ${inbox.alias}, or run rooms keeper register ${inbox.alias} from the new session`;
     return `${line}\n${hint}`;
   });
+}
+
+/**
+ * `keeper open <alias>`: a new desktop session with the registration line
+ * typed in. The session registers itself when the operator presses Enter.
+ */
+export async function openKeeper(
+  runtime: Runtime, parsed: ParsedCommand, alias: string | undefined, rest: string[],
+  deps: { insideHarness: () => boolean; open: typeof openKeeperSession } =
+    { insideHarness: () => runningInsideHarness() !== null, open: openKeeperSession }
+): Promise<void> {
+  if (!alias || rest.length) throw new Error(KEEPER_USAGE);
+  for (const flag of ["in", "set", "agent"]) {
+    if (hasOption(parsed, flag)) throw new Error(`keeper open takes no --${flag}. Designate the keeper with keeper set once it has registered.`);
+  }
+  for (const flag of parsed.options.keys()) {
+    if (!["harness", "print", "json", "text"].includes(flag)) throw new Error(`Unknown option --${flag}.\n${KEEPER_USAGE}`);
+  }
+  if (parsed.options.get("harness") === true) throw new Error("--harness needs claude or codex.");
+  const plan = planKeeperOpen({
+    alias, harness: getStringOption(parsed, "harness"), dataDir: resolveDataDir(),
+    aliasTaken: name => runtime.commands.listKeepers().some(keeper => keeper.alias === name),
+    roomCovers: folder => runtime.commands.peekRoomForPath({ context_path: folder }).room !== null
+  });
+  if (hasOption(parsed, "print")) {
+    printResult(parsed, { ...plan, opened: false }, () =>
+      [`Link: ${plan.url}`, `Folder: ${plan.folder}`, `Line: ${plan.line}`].join("\n"));
+    return;
+  }
+  if (deps.insideHarness()) {
+    throw new Error("Run rooms keeper open from an operator shell, not inside an agent session. Use --print to see the link and the line.");
+  }
+  const outcome = await deps.open(plan);
+  printResult(parsed, { ...plan, ...outcome }, () => keeperOpenLines(plan, outcome).join("\n"));
 }
 
 /** `keeper set|show|clear --set NAME`: one designation and approval for every room of a saved set. */

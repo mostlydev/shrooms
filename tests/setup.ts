@@ -21,6 +21,8 @@ export default function setup() {
   process.env.TT_SERVER_SOCKET_DIR = socketDir;
   process.env.TT_NO_AUTO_UPDATE = "1";
   process.env.TT_DISABLE_KEEPER_PROMPTS = "1";
+  // No test may bring a desktop app forward on the machine that runs the suite.
+  process.env.TT_DISABLE_KEEPER_OPEN = "1";
   process.env.TALKING_STICK_DISABLE_SKILL_SYNC = "1";
   process.env.TT_DISABLE_SERVER_UPGRADE = "1";
   // A test shell inside a harness should not supply live session or config-dir overrides.
