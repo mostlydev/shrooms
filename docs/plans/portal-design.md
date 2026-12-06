@@ -1,5 +1,8 @@
 # The portal: one data, event and action layer, with pluggable themes
 
+This is the design record for the portal: its data model, HTTP API, action catalogue, theme contract and security.
+To use the portal, read the [portal guide](../portal.md).
+
 Status: P1 and P2 implemented. The snapshot model, read-only CLI export, cross-room event follower, chat overview, local loopback HTTP portal (`rooms portal`), live change stream with resume and reset, and theme folder validation are available. The default theme, orrery (P4), is in place with its actions disabled until the action stage. Actions (P3) and a second design theme (P5) are planned. Each stage in the plan below lands as its own pull request and updates this page to say what is built.
 
 ## What it is for
