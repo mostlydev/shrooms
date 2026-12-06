@@ -50,18 +50,18 @@
   <circle cx="304" cy="140" r="15" fill="rgba(110,231,183,.08)" stroke="#6ee7b7" stroke-dasharray="3 4" stroke-width="1.5"/>
   <text x="304" y="146" text-anchor="middle" style="font-size:19px;fill:#6ee7b7">+</text>
 </svg>
-<div class="panel" style="left:330px;top:96px;width:168px">
+<div class="panel" style="left:316px;top:96px;width:188px">
   <h3>Add a member</h3>
   <div class="harness">
-    <span><span class="dot"></span>grok</span><button class="primary">Add</button>
-    <span><span class="dot"></span>opencode</span><button class="primary">Add</button>
+    <span><span class="dot"></span>grok<br><span class="muted small">new worker</span></span><button class="primary">Start grok</button>
+    <span><span class="dot"></span>opencode<br><span class="muted small">resumes stopped seat</span></span><button>Choose</button>
     <span class="muted">claude</span><span class="muted small">already here</span>
     <span class="muted">codex</span><span class="muted small">already here</span>
     <span class="muted">agy</span><span class="muted small">already here</span>
   </div>
-  <p class="muted small" style="margin:10px 0 0">Starts a headless worker with default permissions.</p>
+  <p class="muted small" style="margin:10px 0 0">Headless, restricted permissions.</p>
 </div>
-</div><figcaption><b>1a. Plus on the orbit (recommended).</b> A dashed plus sits in the next free slot of the member ring. It opens a harness list; harnesses already in the room are named and disabled.</figcaption></figure>
+</div><figcaption><b>1a. Plus on the orbit (recommended).</b> A dashed plus sits in the next free slot of the member ring. It opens a harness list; choosing one turns its button into a named Start, which is the confirmation. Harnesses already in the room are named and disabled.</figcaption></figure>
 
 <figure><div class="stage">
 <svg viewBox="0 0 520 440">
@@ -96,8 +96,8 @@
   <p class="small muted" style="margin:0 0 8px">No agents. Last message 9 days ago.</p>
   <div class="row"><span>Archive</span><button>Archive</button></div>
   <p class="muted small" style="margin:0 0 6px">Hides it from the fleet. Nothing is removed and it can be restored.</p>
-  <div class="row"><span>Delete</span><button class="danger">Delete…</button></div>
-  <p class="muted small" style="margin:0">Removes its history from this machine.</p>
+  <div class="row"><span>Delete</span><button disabled>Delete…</button></div>
+  <p class="muted small" style="margin:0">A stopped worker still belongs here: docs-site-agy. Remove it first: <code>rooms server remove docs-site-agy</code></p>
 </div>
 </div><figcaption><b>2. Sheet: add, archive, delete.</b> The same add action for keyboard and narrow screens, and a Room section at the foot of the sheet. A control that cannot run says why in plain words.</figcaption></figure>
 
@@ -155,7 +155,7 @@
   <div class="need"><b>billing is down</b><br><span class="muted small">codex cannot start until the room is up</span>
     <p class="small muted" style="margin:6px 0">Next: <code>rooms up --in billing --headless</code></p>
     <button class="primary">Bring room up</button> <button>Open room</button></div>
-  <p class="small muted" style="margin:12px 0 0">No Restart or Resume button while the room is down. The same words appear in <code>tt server status</code> and chat <code>/who</code>.</p>
+  <p class="small muted" style="margin:12px 0 0">No Restart or Resume while the room is down. Bringing it up reuses saved sessions and retries only holds the down room caused; other holds keep their own step.</p>
 </div>
 </div><figcaption><b>6. Held worker in a down room.</b> The need names the real cause and its one useful step.</figcaption></figure>
 

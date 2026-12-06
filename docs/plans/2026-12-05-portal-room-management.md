@@ -18,9 +18,11 @@ From the portal, in both themes: add a member to a room from a plus, archive and
 
 | | |
 |---|---|
-| Action | `room.invite {room_id, harness}`, level normal. Same as `rooms invite <harness> --in <room> --headless`. |
-| Refusals | Those of `rooms invite`: the room is closing, down or closed, or that harness is already in the room. |
-| Scope | Headless, default permissions, default model. Choosing a model belongs to G14. |
+| Action | `room.invite {room_id, harness}`, level confirm. Same planner and checks as `rooms invite <harness> --in <room> --headless --restricted`. |
+| Refusals | Those of `rooms invite`: the room is closing, down or closed, or that harness is already in the room. Seat and room state are checked again when the action commits. |
+| Scope | Headless, **restricted** permissions, default model. The CLI's headless default is unrestricted; the portal does not inherit that unless the operator decides otherwise. Choosing a model belongs to G14. |
+| Confirm | Picking a harness and then pressing a named Start button is the confirmation; there is no second dialog. The list says whether Start creates a new worker or resumes a stopped one for that seat. |
+| Not from the portal | Installing or setting up the server service. If that is needed the control gives the terminal command. |
 
 **Placement, the decision to make:**
 
@@ -45,9 +47,10 @@ Archiving does not exist today, so this adds one room flag.
 ## 3. Delete a room with no agents
 
 - **Action.** `room.delete {room_id, name}`, level confirm. The server compares `name` with the room's current name, so a stale page cannot delete a different room.
-- **When allowed.** No active members, no console other than the portal's own observer, and no server worker for the folder that is running, starting or held. Stopped workers for the folder are listed in the confirm; whether delete removes them too is a question below.
+- **When allowed.** No active members, no console other than the portal's own observer, and no server worker record that routes to the room, stopped ones included. Deleting a room is a room-database operation; it does not remove a worker's saved session or journal, and the confirm's promise covers room history only. The control names each remaining worker and the command that removes it.
+- **At commit.** The delete takes the room's lifecycle lock and checks the name and that the room is still empty before removing anything.
 - **Confirm.** Title and button name the room. Body: "Its messages, notes, goals and blockers are removed from this machine. This cannot be undone. Files and branches in <folder> are not touched." It offers "Archive instead". Focus starts on Cancel.
-- **Declared rooms.** Deleting does not remove `.talking-stick/room.toml`; a later join there creates a new, empty room. The confirm says so when the folder has a declaration.
+- **Declared rooms.** Deleting does not remove `.talking-stick/room.toml`; a later join or `rooms up` there creates a new, empty room. The confirm says so.
 - **CLI and chat.** `rooms delete <room>` with the same sentence and a typed yes; `/delete` in chat from an archived or agent-free room.
 
 ## 4. Start a keeper
@@ -64,16 +67,14 @@ Today a `bootstrap_failed` hold always reads "Next: `tt server restart <id> --fr
 
 - **Rule.** When a held worker's room is down, the need is about the room: "<room> is down, so <member> cannot start." The step is "Bring room up". Restart and Resume are not offered for that worker while the room is down. This applies to every hold reason, not only `bootstrap_failed`.
 - **Where.** `holdRemedy` and `holdAction` take the room's state, so `tt server status`, chat `/who`, the snapshot's `needs`, and both themes say the same thing.
-- **Action.** `room.up {room_id}`, level normal: reopens the room and queues a fresh session for workers held by it. Today `rooms up` only prints the remedy for a worker that is already held, so this step is new behaviour for `rooms up` as well.
-
-## Questions for the implementer
-
-1. Does deleting a room also remove stopped worker records for its folder, or refuse until they are removed?
-2. Is reopening a room from the portal safe without the operator's shell context that `rooms up` normally has (service install checks, folder trust)?
-3. Should `room.invite` be level confirm because it starts a paid session? The harness list is already a second step, so the draft says normal.
+- **Action.** `room.up {room_id}`, level normal. It uses the existing headless planner and launch interlock with their folder, seat, daemon, harness and login checks. It never runs a shell and never installs or sets up a service; when a shared safe start is not available, the control shows the terminal command instead.
+- **What it restarts.** Bringing a room up is not "restart fresh". It reopens the room and reuses saved sessions where that is safe. It retries only holds known to come from the room being down. A worker held for its own reason, such as a login or folder-trust hold, keeps that hold and its remedy once the room is open.
+- **Fresh sessions stay explicit.** A `bootstrap_failed` hold that cannot be tied to the room being down, or any case that needs a new conversation, keeps a separate confirmed action. Bringing a room up never discards a session or replays uncertain input.
+- **New behaviour.** Today `rooms up` only prints the remedy for a worker that is already held, so recording why a hold happened and retrying room-caused holds is new for the CLI too.
 
 ## Decisions for the operator
 
 1. Plus placement: 1a on the orbit with a sheet fallback, or 1b a bar at the bottom.
 2. Archive rule: only agent-free rooms without open blockers.
 3. Keeper start: guided paste in G17, pane spawn with G14.
+4. Members added from the portal start restricted. Say so if the portal should match the CLI's unrestricted default.
