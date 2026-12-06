@@ -15,14 +15,14 @@ Every room, member and keeper has one menu. It is the same menu wherever that ob
 - **Open it** with right-click, long-press, the object's ⋯ button, or the Menu key or Shift+F10 on a focused object.
 - **Items are catalogue actions.** Each runs the same code and gives the same refusals as its command.
 - **The snapshot supplies the menu.** Each object carries its items, whether each can run, and if not a reason of a few words. Themes and chat only draw it, so they cannot disagree.
-- **An item that cannot run stays, greyed, with its reason:** "3 members", "stop first", "codex only".
+- **An item that cannot run stays, greyed, with its reason:** "3 members", "stop first", "server stopped".
 
 | Object | Items |
 |---|---|
-| Member (headless worker) | Message · Interrupt · Steer (Codex) · Restart · Stop (ends its process) · Start (when stopped) · Remove (when stopped) |
+| Member (headless worker) | Message · Interrupt · Steer… · Restart · Stop (ends its process) · Start (when stopped) · Remove (when stopped) |
 | Member (in a pane) | Message · Remove from room (drops its membership; its process keeps running) |
 | Room | Open · Add member › · Keeper › · Shut down or Bring up · Archive or Restore · Delete |
-| Keeper | Message · Give a room › · Rooms |
+| Keeper | Message · Give a room › · Rooms. Registering and unregistering a keeper stay outside the portal, as today. |
 | Empty fleet space | New keeper · Archived rooms |
 
 ## Confirming
@@ -46,11 +46,12 @@ Every room, member and keeper has one menu. It is the same menu wherever that ob
 | Action | Same as | Notes |
 |---|---|---|
 | `room.invite {room_id, harness, restricted?}` | `rooms invite --headless` | Never sets up the server service; if the server is not running the item is greyed with "server stopped". |
-| `room.down {room_id}` | `rooms down` | Confirm. |
+| `room.down {room_id}` | `rooms down` | Confirm. Starts the shutdown and returns at once; the room shows as closing and the stream carries progress while members park. |
 | `room.up {room_id}` | `rooms up --headless` | Only for a down room. Shares the headless start checks. Resumes, in its own session, a worker whose bootstrap finished but could not enrol while the room was down. Never a fresh restart. |
 | `room.archive`, `room.restore {room_id}` | new `rooms archive`, `rooms restore` | See below. |
 | `room.delete {room_id, name}` | new `rooms delete` | Confirm. Server checks the name. |
 | `worker.interrupt {worker_id}` | `rooms server interrupt` | |
+| `worker.steer {worker_id, text}` | `rooms server steer` | Opens a one-line field. Lands mid-turn on Codex; on other harnesses it interrupts a busy turn first, as the command does. |
 | `worker.remove {worker_id}` | `rooms server remove` | Confirm. Erases that worker's saved session. |
 | `member.remove {room_id, agent_id}` | `rooms kick` | Confirm. For members that are not server workers. |
 | `keeper.start {alias}` | none | Returns the line to paste. Refuses a name in use. |
@@ -70,7 +71,7 @@ Every room, member and keeper has one menu. It is the same menu wherever that ob
 1. **Start a keeper: a pasted line.** Name the keeper, copy one line into a new Claude session, and its orbit turns solid when it registers. Reason: the keepers in use here are desktop-app sessions, which nothing can open from outside, and only a keeper's own session may register its inbox. Opening one in a terminal pane comes with G14.
 2. **New members get full access, with a visible switch to Restricted.** Reason: that is what `rooms invite --headless` does, and a restricted headless worker refuses anything its harness would ask about, so it cannot do ordinary room work.
 
-**Risk to weigh on the second default.** Choosing a harness starts a paid worker at once, with full access unless Restricted was switched on first. The switch sits in the picker, above the click, and shows the current mode.
+**Risk to weigh on the second default.** Choosing a harness starts a paid worker at once, with full access unless Restricted was switched on first. It spends tokens and runs tools until it is stopped. The switch sits in the picker, above the click, and shows the current mode.
 
 ## Chat parity
 
