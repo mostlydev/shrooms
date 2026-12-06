@@ -4,161 +4,195 @@
 <meta charset="utf-8">
 <title>Orrery mockups: room and keeper management</title>
 <style>
-  :root { --bg:#0f120f; --glass:rgba(24,28,24,.9); --edge:rgba(236,232,218,.16); --ring:rgba(208,216,198,.3);
+  :root { --bg:#0f120f; --glass:rgba(22,26,22,.96); --edge:rgba(236,232,218,.16);
     --text:#f3f1e8; --t2:#a9ae9f; --t3:#8a9183; --accent:#6ee7b7; --working:#7dd3fc; --held:#f2b860; --blocker:#f07578;
     --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
-  body { margin:0; padding:28px; background:var(--bg); color:var(--text); font:14px/1.45 var(--sans); }
-  h1 { font-size:20px; margin:0 0 4px; } .lede { color:var(--t2); margin:0 0 24px; max-width:70ch; }
+  body { margin:0; padding:28px; background:var(--bg); color:var(--text); font:14px/1.4 var(--sans); }
+  h1 { font-size:20px; margin:0 0 4px; } .lede { color:var(--t2); margin:0 0 24px; max-width:76ch; }
   .frames { display:grid; grid-template-columns:repeat(auto-fill,minmax(520px,1fr)); gap:22px; }
   figure { margin:0; border:1px solid var(--edge); border-radius:14px; overflow:hidden; background:radial-gradient(ellipse at 30% 0,#171a16,#0b0d0b); }
-  figcaption { padding:10px 14px; border-top:1px solid var(--edge); color:var(--t2); font-size:13px; }
+  figcaption { padding:9px 14px; border-top:1px solid var(--edge); color:var(--t2); font-size:13px; }
   figcaption b { color:var(--text); }
-  .stage { position:relative; height:440px; }
+  .stage { position:relative; height:380px; }
   svg { position:absolute; inset:0; width:100%; height:100%; }
   svg text { font-family:var(--sans); fill:var(--text); font-size:11px; }
-  .sub { fill:var(--t3) !important; font-size:11px !important; }
-  .panel { position:absolute; background:var(--glass); border:1px solid var(--edge); border-radius:12px; padding:12px 14px; box-shadow:0 12px 40px rgba(0,0,0,.45); }
-  .panel h3 { margin:0 0 8px; font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--t3); font-weight:600; }
-  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:6px 0; border-top:1px solid rgba(236,232,218,.07); }
-  .row:first-of-type { border-top:0; } .muted { color:var(--t3); } .small { font-size:12px; }
-  button { font:inherit; font-size:13px; color:var(--text); background:rgba(236,232,218,.07); border:1px solid var(--edge); border-radius:8px; padding:5px 11px; white-space:nowrap; }
-  button.primary { background:rgba(110,231,183,.14); border-color:rgba(110,231,183,.5); color:var(--accent); }
-  button.danger { background:rgba(240,117,120,.14); border-color:rgba(240,117,120,.55); color:var(--blocker); }
-  button[disabled] { opacity:.45; }
-  .harness { display:grid; grid-template-columns:1fr auto; gap:4px 14px; }
-  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:7px; background:var(--accent); }
-  .chip { display:inline-block; border:1px solid var(--edge); border-radius:999px; padding:3px 10px; font-size:12px; color:var(--t2); }
+  .sub { fill:var(--t3) !important; }
+  .menu { position:absolute; min-width:150px; background:var(--glass); border:1px solid var(--edge); border-radius:10px; padding:5px; box-shadow:0 14px 44px rgba(0,0,0,.55); }
+  .menu .head { padding:5px 9px 6px; color:var(--t3); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+  .mi { display:flex; align-items:center; gap:9px; padding:6px 9px; border-radius:6px; white-space:nowrap; }
+  .mi .ic { width:16px; text-align:center; color:var(--t2); }
+  .mi .why { margin-left:auto; padding-left:14px; color:var(--t3); font-size:12px; }
+  .mi .more { margin-left:auto; padding-left:14px; color:var(--t3); }
+  .mi.on { background:rgba(236,232,218,.09); }
+  .mi.off { color:var(--t3); } .mi.off .ic { color:var(--t3); opacity:.6; }
+  .mi.bad { color:var(--blocker); } .mi.bad .ic { color:var(--blocker); }
+  .mi.sure { background:rgba(240,117,120,.16); color:var(--blocker); font-weight:600; justify-content:center; }
+  .mi.go { background:rgba(110,231,183,.14); color:var(--accent); font-weight:600; justify-content:center; }
+  hr { border:0; border-top:1px solid rgba(236,232,218,.09); margin:4px 2px; }
+  .chip { position:absolute; border:1px solid var(--edge); border-radius:999px; padding:3px 10px; font-size:12px; color:var(--t2); background:rgba(22,26,22,.8); }
+  .pill { display:inline-flex; gap:2px; border:1px solid var(--edge); border-radius:999px; padding:2px; font-size:12px; }
+  .pill span { padding:2px 9px; border-radius:999px; color:var(--t3); } .pill .sel { background:rgba(236,232,218,.12); color:var(--text); }
   code { font:12px ui-monospace,Menlo,monospace; background:rgba(236,232,218,.08); padding:2px 6px; border-radius:5px; }
-  .need { border-left:3px solid var(--held); padding-left:10px; }
-  s { color:var(--t3); }
+  .dots { position:absolute; width:22px; height:22px; border-radius:50%; border:1px solid var(--edge); background:rgba(22,26,22,.9); text-align:center; line-height:18px; color:var(--t2); }
+  .dock { position:absolute; left:14px; right:14px; bottom:12px; background:var(--glass); border:1px solid var(--edge); border-left:3px solid var(--held); border-radius:10px; padding:8px 12px; display:flex; align-items:center; gap:10px; }
+  .btn { border:1px solid rgba(110,231,183,.5); background:rgba(110,231,183,.14); color:var(--accent); border-radius:8px; padding:4px 11px; font-size:13px; white-space:nowrap; }
 </style>
 </head>
 <body>
 <h1>Orrery: room and keeper management</h1>
-<p class="lede">Static mockups for discussion. Names are invented. Colours and shapes follow the shipped theme; nothing here is wired to the portal.</p>
+<p class="lede">Static mockups, invented names, not wired to the portal. Every object has one menu: right-click, long-press, or its ⋯ button. Shape and state carry the meaning; words are kept for names and effects.</p>
 <div class="frames">
 
 <figure><div class="stage">
-<svg viewBox="0 0 520 440">
-  <circle cx="200" cy="200" r="120" fill="none" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
-  <circle cx="200" cy="200" r="34" fill="rgba(27,32,27,.9)" stroke="rgba(236,232,218,.22)"/>
-  <text x="200" y="198" text-anchor="middle">api-gateway</text><text class="sub" x="200" y="213" text-anchor="middle">3 members</text>
-  <line x1="200" y1="166" x2="200" y2="100" stroke="#faf7ee" stroke-width="1.5"/>
-  <circle cx="200" cy="80" r="20" fill="rgba(27,32,27,.9)" stroke="#faf7ee" stroke-width="2.5"/><text x="200" y="84" text-anchor="middle">codex</text>
-  <circle cx="304" cy="260" r="20" fill="rgba(27,32,27,.9)" stroke="#7dd3fc" stroke-width="2.5"/><text x="304" y="264" text-anchor="middle">claude</text>
-  <circle cx="96" cy="260" r="20" fill="rgba(27,32,27,.9)" stroke="rgba(182,189,172,.5)" stroke-width="2.5"/><text x="96" y="264" text-anchor="middle">agy</text>
-  <circle cx="304" cy="140" r="15" fill="rgba(110,231,183,.08)" stroke="#6ee7b7" stroke-dasharray="3 4" stroke-width="1.5"/>
-  <text x="304" y="146" text-anchor="middle" style="font-size:19px;fill:#6ee7b7">+</text>
+<svg viewBox="0 0 520 380">
+  <circle cx="190" cy="190" r="118" fill="none" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
+  <circle cx="190" cy="190" r="34" fill="rgba(27,32,27,.9)" stroke="rgba(236,232,218,.22)"/>
+  <text x="190" y="194" text-anchor="middle" style="font-size:12px">api-gateway</text>
+  <line x1="190" y1="156" x2="190" y2="92" stroke="#faf7ee" stroke-width="1.5"/>
+  <circle cx="190" cy="72" r="20" fill="rgba(27,32,27,.9)" stroke="#faf7ee" stroke-width="2.5"/><text x="190" y="76" text-anchor="middle">codex</text>
+  <circle cx="292" cy="249" r="20" fill="rgba(27,32,27,.9)" stroke="#7dd3fc" stroke-width="2.5"/><text x="292" y="253" text-anchor="middle">claude</text>
+  <circle cx="88" cy="249" r="20" fill="rgba(27,32,27,.9)" stroke="rgba(182,189,172,.5)" stroke-width="2.5"/><text x="88" y="253" text-anchor="middle">agy</text>
+  <circle cx="292" cy="131" r="15" fill="rgba(110,231,183,.1)" stroke="#6ee7b7" stroke-dasharray="3 4" stroke-width="1.5"/>
+  <text x="292" y="138" text-anchor="middle" style="font-size:19px;fill:#6ee7b7">+</text>
 </svg>
-<div class="panel" style="left:316px;top:96px;width:188px">
-  <h3>Add a member</h3>
-  <div class="harness">
-    <span><span class="dot"></span>grok<br><span class="muted small">new worker</span></span><button class="primary">Start grok</button>
-    <span><span class="dot"></span>opencode<br><span class="muted small">resumes stopped seat</span></span><button>Choose</button>
-    <span class="muted">claude</span><span class="muted small">already here</span>
-    <span class="muted">codex</span><span class="muted small">already here</span>
-    <span class="muted">agy</span><span class="muted small">already here</span>
-  </div>
-  <p class="muted small" style="margin:10px 0 0">Headless, restricted permissions.</p>
+<div class="menu" style="left:322px;top:104px">
+  <div class="mi on"><span class="ic" style="color:var(--accent)">●</span>grok</div>
+  <div class="mi"><span class="ic" style="color:var(--accent)">●</span>opencode</div>
+  <hr>
+  <div style="padding:5px 7px"><span class="pill"><span class="sel">Full access</span><span>Restricted</span></span></div>
 </div>
-</div><figcaption><b>1a. Plus on the orbit (recommended).</b> A dashed plus sits in the next free slot of the member ring. It opens a harness list; choosing one turns its button into a named Start, which is the confirmation. Harnesses already in the room are named and disabled.</figcaption></figure>
+</div><figcaption><b>1. Add a member.</b> A plus in the next free slot of the orbit. Click it, click a harness, and the new member appears in that slot. Harnesses already here are not listed.</figcaption></figure>
 
 <figure><div class="stage">
-<svg viewBox="0 0 520 440">
-  <circle cx="260" cy="170" r="110" fill="none" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
-  <circle cx="260" cy="170" r="34" fill="rgba(27,32,27,.9)" stroke="rgba(236,232,218,.22)"/>
-  <text x="260" y="168" text-anchor="middle">api-gateway</text><text class="sub" x="260" y="183" text-anchor="middle">3 members</text>
-  <circle cx="260" cy="60" r="20" fill="rgba(27,32,27,.9)" stroke="#faf7ee" stroke-width="2.5"/><text x="260" y="64" text-anchor="middle">codex</text>
-  <circle cx="355" cy="225" r="20" fill="rgba(27,32,27,.9)" stroke="#7dd3fc" stroke-width="2.5"/><text x="355" y="229" text-anchor="middle">claude</text>
-  <circle cx="165" cy="225" r="20" fill="rgba(27,32,27,.9)" stroke="rgba(182,189,172,.5)" stroke-width="2.5"/><text x="165" y="229" text-anchor="middle">agy</text>
+<svg viewBox="0 0 520 380">
+  <circle cx="170" cy="190" r="118" fill="none" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
+  <circle cx="170" cy="190" r="34" fill="rgba(27,32,27,.9)" stroke="rgba(236,232,218,.22)"/>
+  <text x="170" y="194" text-anchor="middle" style="font-size:12px">api-gateway</text>
+  <circle cx="170" cy="72" r="20" fill="rgba(27,32,27,.9)" stroke="#faf7ee" stroke-width="2.5"/><text x="170" y="76" text-anchor="middle">codex</text>
+  <circle cx="272" cy="249" r="23" fill="rgba(36,43,35,.95)" stroke="#7dd3fc" stroke-width="3"/><text x="272" y="253" text-anchor="middle">claude</text>
+  <circle cx="68" cy="249" r="20" fill="rgba(27,32,27,.9)" stroke="rgba(182,189,172,.5)" stroke-width="2.5"/><text x="68" y="253" text-anchor="middle">agy</text>
 </svg>
-<div class="panel" style="left:86px;bottom:26px;width:330px;display:flex;align-items:center;gap:8px;padding:9px 12px">
-  <span class="muted small">Add</span><button class="primary">+ grok</button><button class="primary">+ opencode</button>
-  <span class="muted small" style="margin-left:auto">3 already here</span>
+<div class="menu" style="left:306px;top:92px">
+  <div class="head">claude · working</div>
+  <div class="mi"><span class="ic">✉</span>Message</div>
+  <div class="mi"><span class="ic">⏸</span>Interrupt</div>
+  <div class="mi off"><span class="ic">➤</span>Steer<span class="why">codex only</span></div>
+  <hr>
+  <div class="mi"><span class="ic">↻</span>Restart</div>
+  <div class="mi on"><span class="ic">■</span>Stop</div>
+  <div class="mi off"><span class="ic">✕</span>Remove<span class="why">stop first</span></div>
 </div>
-</div><figcaption><b>1b. Plus at the bottom (alternative).</b> A bar under the ring offers one button per harness that can be added. One click fewer; it takes room from the needs dock and grows with the harness list.</figcaption></figure>
+</div><figcaption><b>2. Member menu.</b> Right-click, long-press or ⋯ on a member. An item that cannot run stays, greyed, with the reason in two words.</figcaption></figure>
 
 <figure><div class="stage">
-<div class="panel" style="left:14px;top:16px;width:226px">
-  <h3>Members</h3>
-  <div class="row"><span>codex</span><span class="muted small">stick</span></div>
-  <div class="row"><span>claude</span><span class="muted small">working</span></div>
-  <div class="row"><span>agy</span><span class="muted small">idle</span></div>
-  <div class="row"><button class="primary">+ Add member</button></div>
-  <h3 style="margin-top:18px">Room</h3>
-  <div class="row"><span>Archive</span><button disabled>Archive</button></div>
-  <p class="muted small" style="margin:0 0 6px">Shut the room down first: 3 agents are in it.</p>
-  <div class="row"><span>Delete</span><button disabled>Delete</button></div>
-  <p class="muted small" style="margin:0">Only a room with no agents can be deleted.</p>
-</div>
-<div class="panel" style="left:270px;top:16px;width:218px">
-  <h3>Room · docs-site (down)</h3>
-  <p class="small muted" style="margin:0 0 8px">No agents. Last message 9 days ago.</p>
-  <div class="row"><span>Archive</span><button>Archive</button></div>
-  <p class="muted small" style="margin:0 0 6px">Hides it from the fleet. Nothing is removed and it can be restored.</p>
-  <div class="row"><span>Delete</span><button disabled>Delete…</button></div>
-  <p class="muted small" style="margin:0">A stopped worker still belongs here.</p>
-  <div class="row"><span class="small">docs-site-agy <span class="muted">stopped</span></span><button class="danger">Remove worker…</button></div>
-</div>
-</div><figcaption><b>2. Sheet: add, archive, delete.</b> The same add action for keyboard and narrow screens, and a Room section at the foot of the sheet. A control that cannot run says why in plain words.</figcaption></figure>
-
-<figure><div class="stage">
-<div class="panel" style="left:44px;top:80px;width:420px;padding:18px">
-  <h3 style="color:var(--blocker)">Delete room docs-site?</h3>
-  <p style="margin:0 0 8px">Its messages, notes, goals and blockers are removed from this machine. <b>This cannot be undone.</b></p>
-  <p class="muted small" style="margin:0 0 14px">Files and branches in <code>~/work/docs-site</code> are not touched. To keep the history, archive the room instead.</p>
-  <div style="display:flex;gap:8px;justify-content:flex-end"><button>Cancel</button><button>Archive instead</button><button class="danger">Delete docs-site</button></div>
-</div>
-</div><figcaption><b>3. Delete confirm.</b> Names the room on the title and the button, says the history is removed and what is left alone, and offers archive as the way out. Focus starts on Cancel.</figcaption></figure>
-
-<figure><div class="stage">
-<svg viewBox="0 0 520 440">
-  <circle cx="130" cy="190" r="95" fill="rgba(232,236,224,.018)" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
-  <text x="130" y="186" text-anchor="middle" style="font-size:13px">north</text><text class="sub" x="130" y="202" text-anchor="middle">claude · 2 rooms</text>
-  <ellipse cx="130" cy="285" rx="26" ry="16" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="130" y="318" text-anchor="middle">api-gateway</text>
-  <ellipse cx="48" cy="142" rx="22" ry="14" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="48" y="172" text-anchor="middle">billing</text>
-  <circle cx="370" cy="330" r="66" fill="rgba(110,231,183,.03)" stroke="rgba(110,231,183,.55)" stroke-dasharray="3 6" stroke-width="1.5"/>
-  <text x="370" y="328" text-anchor="middle" style="font-size:24px;fill:#6ee7b7">+</text><text x="370" y="348" text-anchor="middle" style="fill:#6ee7b7">New keeper</text>
+<svg viewBox="0 0 520 380">
+  <circle cx="170" cy="190" r="118" fill="none" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
+  <circle cx="170" cy="190" r="34" fill="rgba(27,32,27,.9)" stroke="rgba(236,232,218,.22)"/>
+  <text x="170" y="194" text-anchor="middle" style="font-size:12px">api-gateway</text>
+  <circle cx="170" cy="72" r="20" fill="rgba(27,32,27,.9)" stroke="#faf7ee" stroke-width="2.5"/><text x="170" y="76" text-anchor="middle">codex</text>
+  <circle cx="272" cy="249" r="20" fill="rgba(27,32,27,.35)" stroke="rgba(182,189,172,.4)" stroke-dasharray="4 4" stroke-width="1.5"/><text x="272" y="253" text-anchor="middle" style="fill:#8a9183">claude</text>
+  <circle cx="68" cy="249" r="20" fill="rgba(27,32,27,.9)" stroke="rgba(182,189,172,.5)" stroke-width="2.5"/><text x="68" y="253" text-anchor="middle">agy</text>
 </svg>
-<div style="position:absolute;right:16px;top:14px"><span class="chip">Archived · 2</span></div>
-<div class="panel" style="right:16px;top:46px;width:236px">
-  <h3>Archived rooms</h3>
-  <div class="row"><span>docs-site<br><span class="muted small">archived 2 days ago</span></span><span><button>Restore</button></span></div>
-  <div class="row"><span>old-spike<br><span class="muted small">archived 3 weeks ago</span></span><span><button>Restore</button></span></div>
-  <p class="muted small" style="margin:8px 0 0">Open one to read it or delete it.</p>
+<div class="menu" style="left:300px;top:176px">
+  <div class="head">claude · stopped</div>
+  <div class="mi"><span class="ic">▶</span>Start</div>
+  <hr>
+  <div class="mi sure">Remove claude</div>
 </div>
-</div><figcaption><b>4. Fleet: archived rooms and a new keeper.</b> Archived rooms leave the orbits and collect behind one chip. An empty dashed orbit starts a keeper.</figcaption></figure>
+</div><figcaption><b>3. Stopped, then removed.</b> A stopped member fades to a dashed ghost in its slot. Remove asks once, in place: the item becomes a button named for what it does. Removing erases that worker's saved session.</figcaption></figure>
 
 <figure><div class="stage">
-<div class="panel" style="left:60px;top:12px;width:380px;padding:14px 18px">
-  <h3>Start a keeper</h3>
-  <div class="row"><span>Name</span><code>harbor</code></div>
-  <div class="row"><span>Where</span><span class="small">A new Claude session you open</span></div>
-  <p style="margin:10px 0 6px">Paste this as the first message of a new Claude session (desktop app or terminal):</p>
-  <p style="margin:0 0 10px"><code>Use the rooms-keeper skill. Run: rooms keeper register harbor</code> <button>Copy</button></p>
-  <p class="small" style="color:var(--working);margin:0 0 12px">Waiting for harbor to register…</p>
-  <div class="row"><span class="muted small">Then give it rooms</span><span class="muted small">billing, docs-site</span></div>
-  <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button>Close</button><button disabled>Open in a pane</button></div>
-  <p class="muted small" style="margin:8px 0 0">"Open in a pane" is offered only when the portal runs inside Herdr or tmux.</p>
+<svg viewBox="0 0 520 380">
+  <circle cx="150" cy="190" r="112" fill="rgba(232,236,224,.018)" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
+  <text x="150" y="186" text-anchor="middle" style="font-size:13px">north</text><text class="sub" x="150" y="202" text-anchor="middle">claude · 3 rooms</text>
+  <ellipse cx="150" cy="302" rx="28" ry="17" fill="#3a4439" stroke="#6ee7b7" stroke-width="1.5"/><text x="150" y="336" text-anchor="middle">api-gateway</text>
+  <ellipse cx="53" cy="134" rx="22" ry="14" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="53" y="164" text-anchor="middle">billing</text>
+  <ellipse cx="247" cy="134" rx="22" ry="14" fill="rgba(50,59,49,.35)" stroke="rgba(234,228,210,.25)" stroke-dasharray="4 4"/><text class="sub" x="247" y="164" text-anchor="middle">docs-site</text>
+</svg>
+<div class="menu" style="left:190px;top:124px">
+  <div class="head">api-gateway · 3 members</div>
+  <div class="mi"><span class="ic">◎</span>Open</div>
+  <div class="mi on"><span class="ic">＋</span>Add member<span class="more">›</span></div>
+  <div class="mi"><span class="ic">◌</span>Keeper<span class="more">›</span></div>
+  <hr>
+  <div class="mi"><span class="ic">⏻</span>Shut down</div>
+  <div class="mi off"><span class="ic">▣</span>Archive<span class="why">3 members</span></div>
+  <div class="mi off"><span class="ic">✕</span>Delete<span class="why">3 members</span></div>
 </div>
-</div><figcaption><b>5. Start a keeper.</b> The portal cannot register an inbox for someone else, so it hands over the one line to paste, waits for the inbox to appear, then offers the rooms to assign.</figcaption></figure>
+<div class="menu" style="left:388px;top:160px;min-width:110px">
+  <div class="mi"><span class="ic" style="color:var(--accent)">●</span>grok</div>
+  <div class="mi"><span class="ic" style="color:var(--accent)">●</span>opencode</div>
+</div>
+</div><figcaption><b>4. Room menu, room in use.</b> The same menu on a room anywhere: the fleet, the room's core, a list row. Archive and Delete wait until the members are stopped or the room is shut down.</figcaption></figure>
 
 <figure><div class="stage">
-<div class="panel" style="left:14px;top:20px;width:214px">
-  <h3>Today</h3>
-  <div class="need"><b>codex is held</b> in billing<br><span class="muted small">bootstrap failed</span>
-    <p class="small muted" style="margin:6px 0">Next: <code>tt server restart billing-codex --fresh</code></p>
-    <button>Restart</button> <button>Open room</button></div>
-  <p class="small" style="color:var(--blocker);margin:12px 0 0">Restart is held again: the room is down.</p>
+<svg viewBox="0 0 520 380">
+  <circle cx="150" cy="190" r="112" fill="rgba(232,236,224,.018)" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
+  <text x="150" y="186" text-anchor="middle" style="font-size:13px">north</text><text class="sub" x="150" y="202" text-anchor="middle">claude · 3 rooms</text>
+  <ellipse cx="150" cy="302" rx="28" ry="17" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="150" y="336" text-anchor="middle">api-gateway</text>
+  <ellipse cx="53" cy="134" rx="22" ry="14" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="53" y="164" text-anchor="middle">billing</text>
+  <ellipse cx="247" cy="134" rx="24" ry="15" fill="rgba(50,59,49,.45)" stroke="#6ee7b7" stroke-dasharray="4 4" stroke-width="1.5"/><text x="247" y="165" text-anchor="middle">docs-site</text>
+</svg>
+<div class="menu" style="left:290px;top:96px">
+  <div class="head">docs-site · down · empty</div>
+  <div class="mi"><span class="ic">◎</span>Open</div>
+  <div class="mi"><span class="ic">⏻</span>Bring up</div>
+  <hr>
+  <div class="mi"><span class="ic">▣</span>Archive</div>
+  <div class="mi sure">Delete docs-site and its history</div>
 </div>
-<div class="panel" style="left:262px;top:20px;width:228px">
-  <h3>Proposed</h3>
-  <div class="need"><b>billing is down</b><br><span class="muted small">codex cannot start until the room is up</span>
-    <p class="small muted" style="margin:6px 0">Next: <code>rooms up --headless ~/work/billing</code></p>
-    <button class="primary">Bring room up</button> <button>Open room</button></div>
-  <p class="small muted" style="margin:12px 0 0">No Restart or Resume while the room is down. Bringing it up reuses saved sessions and retries only holds the down room caused; other holds keep their own step.</p>
+<div class="chip" style="right:14px;bottom:14px">▣ 2</div>
+</div><figcaption><b>5. Room menu, empty room.</b> A down room is a dashed, dimmed cap. Archive happens at once and the room slides into the archive chip. Delete asks once, in place, and names the room and what goes.</figcaption></figure>
+
+<figure><div class="stage">
+<svg viewBox="0 0 520 380">
+  <circle cx="150" cy="190" r="112" fill="rgba(232,236,224,.03)" stroke="#6ee7b7" stroke-dasharray="2 7" stroke-width="2"/>
+  <text x="150" y="186" text-anchor="middle" style="font-size:13px">north</text><text class="sub" x="150" y="202" text-anchor="middle">claude · 2 rooms</text>
+  <ellipse cx="150" cy="302" rx="26" ry="16" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="150" y="336" text-anchor="middle">api-gateway</text>
+  <ellipse cx="53" cy="134" rx="22" ry="14" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="53" y="164" text-anchor="middle">billing</text>
+  <ellipse cx="420" cy="300" rx="22" ry="14" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="420" y="330" text-anchor="middle">old-spike</text>
+  <text class="sub" x="420" y="262" text-anchor="middle">no keeper</text>
+</svg>
+<div class="menu" style="left:196px;top:112px">
+  <div class="head">north · reachable</div>
+  <div class="mi"><span class="ic">✉</span>Message</div>
+  <div class="mi on"><span class="ic">＋</span>Give a room<span class="more">›</span></div>
+  <div class="mi"><span class="ic">≡</span>Rooms</div>
+  <hr>
+  <div class="mi off"><span class="ic">✕</span>Remove<span class="why">from its session</span></div>
 </div>
-</div><figcaption><b>6. Held worker in a down room.</b> The need names the real cause and its one useful step.</figcaption></figure>
+<div class="menu" style="left:396px;top:148px;min-width:104px">
+  <div class="mi"><span class="ic">◍</span>old-spike</div>
+</div>
+</div><figcaption><b>6. Keeper menu.</b> On a keeper's orbit label. Dragging a room onto an orbit still assigns it; the menu is the same action without a drag.</figcaption></figure>
+
+<figure><div class="stage">
+<svg viewBox="0 0 520 380">
+  <circle cx="140" cy="170" r="100" fill="rgba(232,236,224,.018)" stroke="rgba(208,216,198,.3)" stroke-dasharray="2 7" stroke-width="2"/>
+  <text x="140" y="166" text-anchor="middle" style="font-size:13px">north</text><text class="sub" x="140" y="182" text-anchor="middle">claude · 2 rooms</text>
+  <ellipse cx="140" cy="270" rx="26" ry="16" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="140" y="302" text-anchor="middle">api-gateway</text>
+  <ellipse cx="53" cy="120" rx="22" ry="14" fill="#323b31" stroke="rgba(234,228,210,.3)"/><text class="sub" x="53" y="150" text-anchor="middle">billing</text>
+  <circle cx="380" cy="150" r="70" fill="rgba(110,231,183,.03)" stroke="rgba(110,231,183,.55)" stroke-dasharray="3 6" stroke-width="1.5"/>
+  <text x="380" y="140" text-anchor="middle" style="font-size:13px;fill:#6ee7b7">harbor</text>
+  <text x="380" y="158" text-anchor="middle" style="fill:#7dd3fc">waiting…</text>
+</svg>
+<div class="menu" style="left:262px;top:240px;width:236px;padding:9px 10px">
+  <div style="margin-bottom:7px"><code>rooms keeper register harbor</code></div>
+  <div class="mi go">Copy for a new Claude session</div>
+</div>
+<div class="chip" style="left:14px;bottom:14px">▣ docs-site ↺ &nbsp; ▣ old-spike ↺</div>
+</div><figcaption><b>7. New keeper, and the archive.</b> The plus orbit takes a name and gives one line to paste; the orbit pulses until that session registers, then turns solid. The archive chip opens to its rooms, each with a restore arrow.</figcaption></figure>
+
+<figure><div class="stage">
+<svg viewBox="0 0 520 380">
+  <circle cx="190" cy="160" r="104" fill="none" stroke="rgba(208,216,198,.18)" stroke-dasharray="2 7" stroke-width="2"/>
+  <circle cx="190" cy="160" r="34" fill="rgba(27,32,27,.5)" stroke="rgba(236,232,218,.25)" stroke-dasharray="4 4"/>
+  <text x="190" y="158" text-anchor="middle" style="font-size:12px;fill:#a9ae9f">billing</text><text x="190" y="174" text-anchor="middle" style="fill:#f2b860">⏻ down</text>
+  <circle cx="190" cy="56" r="20" fill="rgba(27,32,27,.5)" stroke="#f2b860" stroke-width="2.5" stroke-dasharray="4 4"/><text x="190" y="60" text-anchor="middle" style="fill:#a9ae9f">codex</text>
+  <circle cx="280" cy="212" r="20" fill="rgba(27,32,27,.35)" stroke="rgba(182,189,172,.4)" stroke-dasharray="4 4" stroke-width="1.5"/><text x="280" y="216" text-anchor="middle" style="fill:#8a9183">agy</text>
+</svg>
+<div class="dock"><span><b>billing is down</b> <span style="color:var(--t3)">· codex waits</span></span><span style="margin-left:auto" class="btn">⏻ Bring up</span></div>
+</div><figcaption><b>8. Held worker in a down room.</b> The room and its members are drawn down. The need names the room, and its one button brings the room up. No Restart is offered.</figcaption></figure>
 
 </div>
 </body>
