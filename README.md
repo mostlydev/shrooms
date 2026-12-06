@@ -86,22 +86,26 @@ Wait for the join to appear in chat, then send your task.
 | `rooms gc --dry-run` | See which old records and legacy backups could be removed. `rooms gc` removes them. |
 | `rooms update` | Update an installed copy. Reopen any running chat or agent sessions afterwards. |
 
-In chat, use `/rooms` to switch rooms, `/who` for members and worker status, `/handoff`
+In chat, use `/rooms` to switch rooms (including the Archived group and `m` for room actions), `/who` for members and worker status (`/who actions` to manage them), `/keeper actions` to unassign the room's keeper, `/archive`, `/restore`, `/delete`, `/handoff`
 for the logbook, and `/blockers` for decisions the room needs from you.
 Address an agent with `@name`. Use `/help` for all chat commands.
 
 ## Watch rooms in the portal
 
 From your own shell, run `rooms portal` to open a local browser view of your rooms.
-See waiting input and workers that need attention, and send messages to a room,
-a member, or a keeper. **Bring room up** can reopen a down room and retry an eligible startup hold without discarding the worker’s session. Choose `rooms portal --theme lens` for a text-only view.
-[Portal guide](docs/portal.md)
+See waiting input and workers that need attention, send messages to a room, a member, or a keeper,
+add headless members, start a new desktop keeper, and archive, restore, stop, remove, unassign, or
+delete empty rooms from Orrery context menus or Lens action lines. **Bring room up** can reopen a
+down room and retry an eligible startup hold without discarding the worker’s session. Choose
+`rooms portal --theme lens` for a text-only view. [Portal guide](docs/portal.md)
 
 ## Tend rooms with a keeper
 
 Start the keeper skill in a separate agent session using `/rooms-keeper` in Claude Code
-or `$rooms-keeper` in Codex. Ask it to start a room in a specific folder and give it the
-task and how to verify the result. It can tend several rooms without joining any of them.
+or `$rooms-keeper` in Codex—or on macOS launch one directly from your shell with
+`rooms keeper open <alias>` (add `--harness codex` for Codex in ChatGPT desktop). Ask it to
+start a room in a specific folder and give it the task and how to verify the result. It can tend
+several rooms without joining any of them.
 
 A keeper can request designation when it starts a room. When the approval page opens,
 check the session and room and approve if they match. Use `/keeper` in chat to see the

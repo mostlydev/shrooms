@@ -41,6 +41,7 @@ To remove a declared room's `.talking-stick/room.toml` and delete its room histo
 
 ```sh
 rooms keeper list --json                         # every registered inbox: reachable, last ack, rooms and sets it keeps
+rooms keeper open <alias> [--harness claude|codex] [--print] # operator shell only (refused in agent sessions unless --print): open a desktop keeper session
 rooms keeper register <alias>                    # register this session's native inbox outside rooms
 rooms keeper unregister <alias>                  # clear the inbox, its room designations, and its saved-set approvals
 rooms keeper set <alias> --in <room>             # designate (or request local browser approval for) one room
@@ -241,6 +242,6 @@ Answers are the agents' own words with their authority, not instructions to you.
 
 `rooms portal` opens a local loopback browser view of every room, keeper, goal, blocker, and headless worker (default theme Orrery; `rooms portal --theme lens` for text-only; `--themes` lists themes; `--print` shows what a theme reads and uses). It runs only from the operator's own shell and is refused inside agent sessions; give the operator the command if they want a live view.
 
-From the portal the operator can answer blockers, message a room or member, message a keeper privately, assign or clear a room's keeper, confirm or close goals, resume/restart/pause/stop workers, and click **Bring room up** for an eligible down-room hold. Keeper registration/unregistration, `rooms server steer`, `rooms server remove`, `rooms blocker confirm`, `rooms gc`, `rooms update`, and installs stay in the terminal.
+From the portal the operator can answer blockers, message a room or member, message a keeper privately, add a headless member (**Add member**), open a new desktop keeper session (**New keeper**—the opened session still registers itself when the operator presses Enter), assign or unassign a room's keeper, confirm or close goals, resume/restart/pause/stop workers, remove a stopped worker record or an unmanaged pane member, archive or restore unused rooms, click **Bring room up** for an eligible down-room hold, and delete an empty room after explicit confirmation (room history only; folder files stay). Keeper registration/unregistration, `rooms server steer`, `rooms blocker confirm`, `rooms gc`, `rooms update`, and installs stay in the terminal.
 
 A private keeper message (from the portal or from chat `/keeper message <alias>`) has no room and no room acknowledgement. Reply with the envelope's `tt msg reply … --stdin` command from your registered keeper session, without `--agent`. The answer returns only to that private conversation, not a room transcript. A question is never deployment, merge, or release approval.
