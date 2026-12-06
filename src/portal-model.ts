@@ -6,7 +6,7 @@ import { deriveHumanCliIdentity } from "./identity.js";
 import { TalkingStickService } from "./service.js";
 import { openSqlite } from "./sqlite.js";
 import { holdAction, type StaleReason } from "./server/hold-remedy.js";
-import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot } from "./server/snapshot.js";
+import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
 import type { GetRoomStateResult, RoomBlocker, RoomGoal, RoomMember } from "./types.js";
@@ -27,6 +27,30 @@ export interface PortalHold {
   folder_missing: boolean;
   stale: StaleReason | null;
   boots_held: number;
+}
+
+interface PortalMenuItem {
+  action: string;
+  args: Record<string, string | number>;
+  label: string;
+  enabled: boolean;
+  reason: string | null;
+  effect?: string;
+}
+
+function menuItem(action: string, args: Record<string, string | number>, label: string,
+  reason: string | null = null, effect?: string): PortalMenuItem {
+  return { action, args, label, enabled: reason === null, reason, ...(effect ? { effect } : {}) };
+}
+
+function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
+  if (worker.desired !== "stopped") {
+    return [menuItem("worker.stop", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version },
+      "Stop", null, `Stop ${worker.worker_id}`)];
+  }
+  const reason = worker.generation?.ended_at === null ? "Still stopping" : null;
+  return [menuItem("worker.remove", { room_id: roomId, worker_id: worker.worker_id }, "Remove", reason,
+    `Remove ${worker.worker_id}`)];
 }
 
 interface PortalAgent {
@@ -212,15 +236,46 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const room = read.room;
     const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
     const roomWorkers = routed.filter(worker => worker.room_id === room.room_id);
+    const records = server.kind === "ready"
+      ? server.workers.filter(worker => workerBelongsToRoom(worker.cwd, room.canonical_path, resolve)) : [];
+    const recordsById = new Map(records.map(worker => [worker.worker_id, worker]));
+    const shownWorkers = new Set<string>();
+    const members = new Map(read.members.map(member => [member.agent_id, member]));
+    const managedAgents = new Set(roomWorkers.flatMap(worker => worker.agent_id ? [worker.agent_id] : []));
+    const agentsWithMenus = agents.map(agent => {
+      const record = agent.worker_id ? recordsById.get(agent.worker_id) : undefined;
+      const member = members.get(agent.id);
+      if (record) {
+        shownWorkers.add(record.worker_id);
+        return { ...agent, menu: workerManagementMenu(room.room_id, record) };
+      }
+      const menu = member && !managedAgents.has(agent.id)
+        ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
+          "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`)] : [];
+      return { ...agent, menu };
+    });
+    const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
+      id: worker.worker_id, harness: worker.harness, desired: worker.desired, menu: workerManagementMenu(room.room_id, worker)
+    }));
+    const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
+    const deleteReason = service.roomRetirementRefusal(room.room_id) ??
+      (workersUnavailable ? "Worker state unavailable" :
+        records.some(worker => worker.desired !== "stopped") ? "Stop workers first" :
+          records.length ? "Remove workers first" : null);
+    const name = roomShortName(room);
+    const deleteItem = menuItem("room.delete", { room_id: room.room_id, name }, "Delete", deleteReason,
+      `Delete ${name} and its history`);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
     const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
     return {
-      id: room.room_id, name: roomShortName(room), path: room.canonical_path, state, room_state: room.state,
-      keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents, goals, blockers,
+      id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
+      keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
+      management_menu: [deleteItem],
+      management_workers: managementWorkers,
       counts: {
         agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
         held: agents.filter(agent => agent.state === "held").length,
@@ -293,8 +348,8 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): Po
       ...(down ? { room_down: true as const } : {}),
       summary: down ? `${room.name} is down, so ${worker.worker_id} cannot start.` : `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
         ...(hold.folder_missing ? ["missing its folder"] : [])].join(" and ")}`,
-      // The ordinary remedy first; removal is offered only for a stale worker.
-      actions: [...(action ? [action] : []), ...(hold.stale && !down ? ["worker.remove"] : [])], informational: false, hold
+      // Removal lives in the worker menu, after the worker has stopped.
+      actions: action ? [action] : [], informational: false, hold
     });
   }
   // Most pressing first: folder missing, other stale, plain holds. The sort is stable within each.
@@ -323,7 +378,12 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     needs: buildNeeds(rooms, routed, now),
     keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => ({
       alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
-      rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets
+      rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
+      menu: keeper.rooms.flatMap(room => {
+        const visible = rooms.find(entry => entry.id === room.room_id);
+        return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
+          `Unassign ${visible.name}`)] : [];
+      })
     })),
     keeper_menu: [{ action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }],
     rooms,

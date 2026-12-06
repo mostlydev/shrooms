@@ -358,6 +358,9 @@ export interface KickMemberInput {
   force?: boolean;
   reason?: string;
   stop_target?: KickMemberProof;
+  /** Portal removal is membership-only and must not retire the room. */
+  preserve_room?: boolean;
+  unmanaged_joined_at?: string;
 }
 
 export interface KickMemberResult {

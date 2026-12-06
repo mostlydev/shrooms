@@ -285,6 +285,8 @@
 
   var data = Portal.emptyState();
   var ui = {
+    manage: null,
+    managementViews: new Map(),
     inviteRoom: null,
     inviteViews: new Map(),
     keeperOpen: false,
@@ -527,6 +529,7 @@
     if (!subject) return null;
     if (name === "room.up") return need.room_id && need.kind === "held_worker"
       ? { room_id: need.room_id, worker_id: subject } : null;
+    if (name === "worker.remove") return null; // Removal needs an exact room and a stopped worker menu.
     if (name.indexOf("worker.") === 0) return WORKER_NEED_KINDS[need.kind] ? workerArgs(subject) : null;
     if (name === "goal.confirm") return need.room_id ? goalConfirmArgs(need.room_id, subject) : null;
     if (name === "blocker.confirm") return need.room_id ? blockerConfirmArgs(need.room_id, subject) : null;
@@ -753,6 +756,7 @@
 
   // ── Navigation ────────────────────────────────────────────────────────
   function openRoom(roomId) {
+    closeManagement();
     ui.inviteRoom = null;
     ui.roomId = roomId;
     ui.keeperAlias = null;
@@ -775,6 +779,7 @@
   }
 
   function openKeeper(alias) {
+    closeManagement();
     ui.inviteRoom = null;
     var from = ui.roomId;
     ui.roomId = null;
@@ -786,6 +791,7 @@
   }
 
   function closeAll() {
+    closeManagement();
     ui.inviteRoom = null;
     var returnKey = ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "orbit:" + ui.keeperAlias : null;
     ui.roomId = null;
@@ -865,6 +871,127 @@
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
   }
 
+  var managementBox = el("section", "object-menu");
+  managementBox.hidden = true;
+  managementBox.setAttribute("aria-label", "Object actions");
+  body.appendChild(managementBox);
+
+  function managementItems(target) {
+    if (target.kind === "keeper") return list(data.keepers.get(target.id)?.menu);
+    var room = roomById(target.room);
+    if (!room) return [];
+    if (target.kind === "room") return list(room.management_menu);
+    var objects = target.kind === "member" ? room.agents : room.management_workers;
+    return list(list(objects).find(function (entry) { return entry.id === target.id; })?.menu);
+  }
+
+  function managementKey(target) {
+    return [target.kind, target.room || "", target.id].join("|");
+  }
+
+  function closeManagement() {
+    if (!ui.manage) return;
+    var key = managementKey(ui.manage.target);
+    var view = ui.managementViews.get(key);
+    if (view && !view.pending && !view.retry) ui.managementViews.delete(key);
+    ui.manage = null;
+  }
+
+  function renderManagement() {
+    managementBox.textContent = "";
+    if (!ui.manage) { managementBox.hidden = true; return; }
+    var target = ui.manage.target;
+    var key = managementKey(target);
+    var items = managementItems(target);
+    if (!items.length) { closeManagement(); managementBox.hidden = true; return; }
+    if (!ui.managementViews.has(key)) ui.managementViews.set(key, {});
+    managementBox.setAttribute("aria-label", target.label + " actions");
+    var actions = Portal.managementActions(items, ui.managementViews.get(key), render, function (node, id) {
+      keep(node, "manage:" + key + ":" + id);
+    });
+    managementBox.hidden = !actions;
+    if (!actions) return;
+    managementBox.appendChild(actions);
+    if (target.kind === "room" && ui.roomId !== target.room && items.some(function (item) {
+      return item.action === "room.delete" && /members?|workers?/.test(item.reason || "");
+    })) {
+      var members = el("button", "pill-btn", "Manage members");
+      members.type = "button";
+      members.addEventListener("click", function () { openRoom(target.room); });
+      managementBox.appendChild(members);
+    }
+    var padding = 8;
+    var w = root.innerWidth || 800;
+    var h = root.innerHeight || 640;
+    var rect = typeof managementBox.getBoundingClientRect === "function" && managementBox.getBoundingClientRect();
+    place(managementBox, Math.max(padding, Math.min(ui.manage.x, w - (rect?.width || 240) - padding)),
+      Math.max(padding, Math.min(ui.manage.y, h - (rect?.height || 96) - padding)));
+  }
+
+  function wireManagement(node, target) {
+    if (typeof Portal.managementActions !== "function" || !managementItems(target).length) return;
+    var timer = null;
+    var press = null;
+    var held = false;
+    function clear() {
+      if (timer !== null) root.clearTimeout(timer);
+      timer = null;
+      press = null;
+    }
+    function show(event, keyboard) {
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      var rect = typeof node.getBoundingClientRect === "function" && node.getBoundingClientRect();
+      if (ui.manage && managementKey(ui.manage.target) !== managementKey(target)) closeManagement();
+      ui.manage = { target: target, opener: node.getAttribute("data-key"), x: keyboard ? rect?.left || 8 : event.clientX,
+        y: keyboard ? rect?.bottom || 8 : event.clientY };
+      // A touch menu can open before the touch ends. Do not rebuild the
+      // pressed orb (which may hold pointer capture) just to show the menu.
+      renderManagement();
+      var first = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
+      if (first && typeof first.focus === "function") first.focus();
+    }
+    node.addEventListener("contextmenu", function (event) {
+      clear();
+      if (event.pointerType === "touch") held = true;
+      show(event, false);
+    });
+    node.addEventListener("keydown", function (event) {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) show(event, true);
+    });
+    node.addEventListener("pointerdown", function (event) {
+      held = false;
+      if (event.pointerType !== "touch" || event.isPrimary === false) return;
+      clear();
+      press = { x: event.clientX, y: event.clientY };
+      timer = root.setTimeout(function () { timer = null; held = true; show(event, false); }, 500);
+    });
+    node.addEventListener("pointermove", function (event) {
+      if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 7) clear();
+    });
+    ["pointerup", "pointercancel", "lostpointercapture", "pointerleave"].forEach(function (name) {
+      node.addEventListener(name, clear);
+    });
+    node.addEventListener("click", function (event) {
+      if (!held) return;
+      held = false;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+    return show;
+  }
+
+  function managementTrigger(target) {
+    var button = el("button", "pill-btn management-trigger", "⋯");
+    button.type = "button";
+    button.title = target.label + " actions";
+    button.setAttribute("aria-label", button.title);
+    keep(button, "manage-trigger:" + managementKey(target));
+    var show = wireManagement(button, target);
+    if (!show) return null;
+    button.addEventListener("click", function (event) { show(event, true); });
+    return button;
+  }
+
   function render() {
     // A drag holds pointer capture on its orb: rebuilding the stage now would orphan it.
     if (ui.dragging) {
@@ -894,6 +1021,7 @@
     renderFocus(ui.area);
     syncKeeperThread();
     renderSheet();
+    renderManagement();
     // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
     if (previous && keyed.get(previous) !== doc.activeElement) {
       focusKey(previous);
@@ -1102,6 +1230,7 @@
         label.setAttribute("aria-label", "Keeper " + orbit.alias + ", " + orbitMeta(orbit) + ". Open keeper view");
         label.addEventListener("click", function () { openKeeper(orbit.alias); });
         keep(label, "orbit:" + orbit.alias);
+        wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
       } else {
         label = el("div", "orbit-label");
       }
@@ -1180,6 +1309,7 @@
    * when the portal can assign keepers; the sheet's "Change keeper" does the same.
    */
   function wireOrb(orb, room, draggable) {
+    wireManagement(orb, { kind: "room", room: room.id, id: room.id, label: room.name });
     var drag = null;
     var swallowClick = false;
     orb.addEventListener("click", function () {
@@ -1333,6 +1463,7 @@
     }
     if (roomState(room) !== "open") status.textContent += " · room " + roomState(room);
     core.appendChild(status);
+    wireManagement(core, { kind: "room", room: room.id, id: room.id, label: room.name });
     focusLayer.appendChild(core);
 
     agents.forEach(function (agent, i) {
@@ -1350,6 +1481,7 @@
       orb.style.setProperty("--sat-d", px(layout.satD));
       place(orb, area.x + spot.x, area.y + spot.y);
       keep(orb, "member:" + agent.id);
+      wireManagement(orb, { kind: "member", room: room.id, id: agent.id, label: label });
       var disc = el("span", "member-disc");
       disc.appendChild(memberRing(agent));
       disc.appendChild(el("span", "member-label", label));
@@ -1639,7 +1771,6 @@
     }
     if (!agents.length) {
       section.appendChild(emptyNote("No agents in this room."));
-      return section;
     }
     var holder = stickHolder(room);
     agents.forEach(function (agent) {
@@ -1660,7 +1791,22 @@
       var note = holder && holder.id === agent.id && state !== "stick" ? "holds the stick" : memberLine(agent);
       row.appendChild(el("span", "row-note", note));
       row.addEventListener("click", function () { selectMember(agent.id); });
-      section.appendChild(row);
+      var target = { kind: "member", room: room.id, id: agent.id, label: Portal.memberLabel(agent, room) };
+      wireManagement(row, target);
+      var line = el("div", "management-member");
+      line.appendChild(row);
+      var trigger = managementTrigger(target);
+      if (trigger) line.appendChild(trigger);
+      section.appendChild(line);
+    });
+    list(room.management_workers).forEach(function (worker) {
+      var line = el("div", "management-member" + (worker.desired === "stopped" ? " is-stopped" : ""));
+      line.appendChild(el("span", "row-state", worker.id + " · " + worker.desired));
+      var target = { kind: "worker", room: room.id, id: worker.id, label: worker.id };
+      wireManagement(line, target);
+      var trigger = managementTrigger(target);
+      if (trigger) line.appendChild(trigger);
+      section.appendChild(line);
     });
     return section;
   }
@@ -1951,6 +2097,8 @@
       var sub = [str(room.path), plural(counts.agents, "member", "members")];
       if (roomState(room) !== "open") sub.push("room " + roomState(room));
       sheetSub.textContent = sub.filter(Boolean).join(" · ");
+      var roomMenu = managementTrigger({ kind: "room", room: room.id, id: room.id, label: room.name });
+      if (roomMenu) sheetBody.appendChild(roomMenu);
       var alerts = alertsBlock(room);
       if (alerts) sheetBody.appendChild(alerts);
       var selected = list(room.agents).filter(function (agent) { return agent.id === ui.memberId; })[0];
@@ -1972,6 +2120,8 @@
       reachBlock.appendChild(el("p", "reach" + (reach === "reachable" ? "" : " is-offline"),
         reach === "reachable" ? "Reachable" : reach === "unreachable" ? "Unreachable" :
         reach === "not registered" ? "Not registered on this machine" : "Unknown"));
+      var keeperMenu = managementTrigger({ kind: "keeper", id: alias, label: alias });
+      if (keeperMenu) reachBlock.appendChild(keeperMenu);
       sheetBody.appendChild(reachBlock);
       sheetBody.appendChild(keeperRoomsBlock(alias));
       sheetBody.appendChild(keeperTalkBlock(alias));
@@ -2025,8 +2175,21 @@
       if (clearDraftIfSent(draftKey, sentText) && ui.composeShown === draftKey) composeBody.value = "";
     });
   });
+  doc.addEventListener("pointerdown", function (event) {
+    if (!ui.manage || (managementBox.contains && managementBox.contains(event.target))) return;
+    closeManagement();
+    managementBox.hidden = true;
+  });
   doc.addEventListener("keydown", function (event) {
     if (event.key !== "Escape" || ui.dragging) return;
+    if (ui.manage) {
+      var opener = ui.manage.opener;
+      closeManagement();
+      renderManagement();
+      if (opener) focusKey(opener);
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      return;
+    }
     if (ui.keeperOpen && !ui.roomId && !ui.keeperAlias) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       ui.keeperOpen = false;

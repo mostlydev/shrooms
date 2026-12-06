@@ -270,6 +270,19 @@
     return box;
   }
 
+  const managementViews = new Map();
+
+  function appendManagement(parent, key, items) {
+    const portal = portalApi();
+    if (!portal || typeof portal.managementActions !== "function" || !Array.isArray(items) || !items.length) return;
+    if (!managementViews.has(key)) managementViews.set(key, {});
+    const row = portal.managementActions(items, managementViews.get(key), render, (node, id) => {
+      const focus = "manage|" + key + "|" + id;
+      node.setAttribute("data-focus-id", focus);
+    });
+    if (row) parent.appendChild(row);
+  }
+
   function renderRoom(room) {
     const article = document.createElement("article");
     const stateName = safeEnum(room.state, KNOWN_ROOM_STATES);
@@ -279,6 +292,7 @@
     const meta = text("p", "muted", stateName === "unknown" ? "unknown" : stateName);
     if (stateName === "unknown") meta.classList.add("unknown");
     article.appendChild(meta);
+    appendManagement(article, "room:" + room.id, room.management_menu);
 
     article.appendChild(text("h2", "", "Needs"));
     const needs = state.needs.filter(need => need.room_id === room.id);
@@ -292,7 +306,7 @@
     const agents = document.createElement("ul");
     agents.className = "agents";
     const members = agentsIn(room);
-    if (members.length === 0) agents.appendChild(text("li", "muted", "No agents."));
+    if (members.length === 0 && !(room.management_workers || []).length) agents.appendChild(text("li", "muted", "No agents."));
     for (const agent of members) {
       const item = document.createElement("li");
       const label = text("span", "", memberName(agent, room));
@@ -303,6 +317,12 @@
       item.appendChild(mark);
       const waiting = labels.queueLine(agent, Date.now());
       if (waiting) item.appendChild(text("span", "muted", ` · ${waiting}`));
+      appendManagement(item, room.id + ":member:" + agent.id, agent.menu);
+      agents.appendChild(item);
+    }
+    for (const worker of room.management_workers || []) {
+      const item = text("li", worker.desired === "stopped" ? "management-stopped" : "", worker.id + " · " + worker.desired);
+      appendManagement(item, room.id + ":worker:" + worker.id, worker.menu);
       agents.appendChild(item);
     }
     article.appendChild(agents);
@@ -343,8 +363,11 @@
     else clear.addEventListener("click", () => {
       void postAction("keeper.assign", { room_id: room.id, alias: null }, "Clear the keeper?");
     });
-    keeperRow.appendChild(clear);
+    if (room.keeper) keeperRow.appendChild(clear);
     article.appendChild(keeperRow);
+    const assignedKeeper = state.keepers.get(room.keeper);
+    if (assignedKeeper) appendManagement(article, "keeper:" + assignedKeeper.alias,
+      (assignedKeeper.menu || []).filter(item => item.args.room_id === room.id));
     const newKeeper = newKeeperLine();
     if (newKeeper) article.appendChild(newKeeper);
 
@@ -689,19 +712,29 @@
         render();
       });
       item.appendChild(button);
+      appendManagement(item, "room:" + room.id, room.management_menu);
       rooms.appendChild(item);
     }
     section.appendChild(rooms);
+    const keepers = Array.from(state.keepers.values()).filter(keeper => (keeper.menu || []).length);
+    if (keepers.length) {
+      section.appendChild(text("h2", "", "Keepers"));
+      for (const keeper of keepers) {
+        const group = text("div", "row", keeper.alias);
+        appendManagement(group, "keeper:" + keeper.alias, keeper.menu);
+        section.appendChild(group);
+      }
+    }
     const newKeeper = newKeeperLine();
     if (newKeeper) section.appendChild(newKeeper);
     return section;
   }
 
-  function labeled(root, label) {
+  function labeled(root, label, id) {
     let found = null;
     const walk = (node) => {
       if (!node || found) return;
-      if (typeof node.getAttribute === "function" && node.getAttribute("aria-label") === label) {
+      if (typeof node.getAttribute === "function" && node.getAttribute("data-focus-id") === id && (id.startsWith("manage|") || node.getAttribute("aria-label") === label)) {
         found = node;
         return;
       }
@@ -716,15 +749,14 @@
     if (!active || typeof active.getAttribute !== "function") return null;
     const label = active.getAttribute("aria-label");
     const id = active.getAttribute("data-focus-id");
-    if (label !== "Message" && label !== "Message target" &&
-        !(id && (id.startsWith("invite|") || id.startsWith("keeper-open|")))) return null;
+    if (label !== "Message" && label !== "Message target" && !(id && (id.startsWith("invite|") || id.startsWith("keeper-open|") || id.startsWith("manage|")))) return null;
     if (!id) return null;
     return { label, id, start: active.selectionStart, end: active.selectionEnd };
   }
 
   function restoreComposer(place) {
     if (!place) return;
-    const node = labeled(pageEl, place.label);
+    const node = labeled(pageEl, place.label, place.id);
     if (!node || typeof node.focus !== "function") return;
     if (typeof node.getAttribute !== "function" || node.getAttribute("data-focus-id") !== place.id) return;
     node.focus();

@@ -1011,12 +1011,89 @@
     return picker;
   }
 
+  // The server supplies eligibility, arguments and labels. The catalogue
+  // supplies the confirmation level. Both themes render and invoke this list.
+  function managementActions(items, view, redraw, retainFocus) {
+    var portal = root.RoomsPortal;
+    if (!Array.isArray(items) || !items.length || typeof portal.actions !== "function") return null;
+    var available = new Map(portal.actions().map(function (entry) { return [entry.name, entry]; }));
+    var doc = root.document;
+    var row = doc.createElement("div");
+    row.className = "management-actions";
+    var keyOf = function (item) { return item.action + "|" + JSON.stringify(item.args); };
+    var eligible = function (item) { return item.enabled === true && available.has(item.action); };
+    if (view.confirm && !items.some(function (item) { return keyOf(item) === view.confirm && eligible(item); })) view.confirm = null;
+    if (view.retry && !items.some(function (item) { return keyOf(item) === view.retry.key && eligible(item); })) view.retry = null;
+    items.forEach(function (item) {
+      var key = keyOf(item);
+      var catalogue = available.get(item.action);
+      var confirmed = view.confirm === key;
+      var retry = view.retry && view.retry.key === key;
+      var button = doc.createElement("button");
+      button.type = "button";
+      button.className = "pill-btn" + (confirmed ? " management-confirm" : "");
+      var reason = item.reason || (!catalogue ? "Unavailable" : "");
+      button.textContent = retry ? "Retry " + item.label : confirmed ? item.effect || item.label :
+        reason ? item.label + " · " + reason : item.label;
+      if (reason) button.title = reason;
+      button.disabled = !eligible(item) || Boolean(view.pending) || Boolean(view.confirm && !confirmed) ||
+        Boolean(view.retry && !retry);
+      if (retainFocus) retainFocus(button, key);
+      button.addEventListener("click", async function () {
+        if (view.pending || button.disabled) return;
+        if (catalogue.confirm && view.confirm !== key && !retry) {
+          view.confirm = key;
+          view.note = item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay." : "";
+          redraw();
+          return;
+        }
+        var options = { confirmed: Boolean(catalogue.confirm) };
+        if (retry) options.requestId = view.retry.id;
+        view.pending = true;
+        view.note = "";
+        redraw();
+        try {
+          var result = await portal.act(item.action, item.args, options);
+          view.retry = result.retry && result.request_id ? { key: key, id: result.request_id } : null;
+          view.note = result.ok ? "" : view.retry ? "Not confirmed · retry checks the same request" :
+            result.message || "Action refused";
+        } catch (e) {
+          view.retry = null;
+          view.note = "Not confirmed · check the current state";
+        } finally {
+          view.confirm = null;
+          view.pending = false;
+          redraw();
+        }
+      });
+      row.appendChild(button);
+    });
+    if ((view.confirm || view.retry) && !view.pending) {
+      var cancel = doc.createElement("button");
+      cancel.type = "button";
+      cancel.className = "pill-btn";
+      cancel.textContent = view.confirm ? "Cancel" : "Dismiss retry";
+      if (retainFocus) retainFocus(cancel, "cancel");
+      cancel.addEventListener("click", function () { view.confirm = view.retry = null; view.note = ""; redraw(); });
+      row.appendChild(cancel);
+    }
+    if (view.note) {
+      var note = doc.createElement("span");
+      note.className = "management-note";
+      note.setAttribute("role", "status");
+      note.textContent = view.note;
+      row.appendChild(note);
+    }
+    return row;
+  }
+
   root.RoomsPortal = {
     connect: connect,
     keeperOpenMenu: keeperOpenMenu,
     keeperOpenPicker: keeperOpenPicker,
     actions: actions,
     act: act,
+    managementActions: managementActions,
     memberInviteMenu: memberInviteMenu,
     memberInvitePicker: memberInvitePicker,
     newRequestId: newRequestId,

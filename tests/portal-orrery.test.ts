@@ -53,7 +53,8 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove"
+    "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
+    "room.delete", "member.remove", "keeper.unassign"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
 });
@@ -478,7 +479,7 @@ async function loadTheme(options: {
   };
   vm.runInContext(fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8"), context);
   await sleep(20);
-  const roots = () => [...dom.byId.values()];
+  const roots = () => [dom.document.body, ...dom.byId.values()];
   const click = async (node: MockNode) => {
     for (const fn of node.listeners.click ?? []) fn({ preventDefault() {} });
     await sleep(20);
@@ -1678,4 +1679,33 @@ test("when the app cannot be opened the keeper panel shows the line to paste, an
   expect(later.byKey("keeper-open:app:claude")?.disabled).toBe(true);
   // A portal that sends no keeper menu shows no plus at all.
   expect((await loadTheme({ snapshot: fixtureSnapshot() })).byKey("keeper-plus")).toBeUndefined();
+});
+
+test("room context menu consumes snapshot eligibility and confirms deletion in place", async () => {
+  const snapshot = fixtureSnapshot();
+  const args = { room_id: "room-a", name: "alpha" };
+  const item = { action: "room.delete", args, label: "Delete", effect: "Delete alpha and its history",
+    enabled: true, reason: null };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [item] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.delete", confirm: true }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: true }; } });
+  const button = () => view.byKey("manage:room|room-a|room-a:room.delete|" + JSON.stringify(args))!;
+  const show = () => view.byKey("room:room-a")!.listeners.contextmenu![0]!({
+    clientX: 50, clientY: 60, preventDefault() {}
+  });
+  show();
+  expect(button().textContent).toBe("Delete");
+  await view.click(button());
+  expect(button().textContent).toBe("Delete alpha and its history");
+  expect(requests).toHaveLength(0);
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [{ ...item, enabled: false, reason: "1 member" }] });
+  expect(button().textContent).toBe("Delete · 1 member");
+  expect(button().disabled).toBe(true);
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [item] });
+  expect(button().textContent).toBe("Delete");
+  await view.click(button());
+  await view.click(button());
+  expect(requests).toEqual([["room.delete", args, { confirmed: true }]]);
 });

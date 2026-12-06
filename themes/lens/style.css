@@ -105,3 +105,24 @@ li { margin: 0.35rem 0; }
 .keeper-open-name { width: min(100%, 22rem); }
 .keeper-open-line code { flex: 1 1 100%; overflow-wrap: anywhere; user-select: all; }
 .keeper-open-note, .keeper-open-waiting { margin: 0; opacity: 0.85; }
+
+.management-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .35rem .5rem;
+  margin-block: .3rem;
+}
+
+.management-confirm {
+  font-weight: 700;
+}
+
+.management-note {
+  flex-basis: 100%;
+}
+
+.management-stopped {
+  border: 1px dashed currentColor;
+  padding-inline: .35rem;
+}

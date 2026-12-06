@@ -22,7 +22,11 @@
       "room.up",
       "room.invite",
       "worker.pause",
-      "worker.stop"
+      "worker.stop",
+      "worker.remove",
+      "room.delete",
+      "member.remove",
+      "keeper.unassign"
     ]
   }
 }

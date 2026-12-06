@@ -1,3 +1,4 @@
+import { retirePortalRoom } from "./room-management.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
 import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
 import { bringWorkerRoomUp, DOWN_ROOM_WORKER_REASON } from "../server/down-room-recovery.js";
@@ -8,9 +9,9 @@ import { TalkingStickCommands } from "../commands.js";
 import { isProtocolError, isSqliteBusy, ProtocolError } from "../errors.js";
 import { createChatIdentity, deriveHumanCliIdentity } from "../identity.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
-import { prepareServerRoot } from "../server/root.js";
+import { inspectServerState, prepareServerRoot, workerStateDirectory } from "../server/root.js";
 import { ServerStore, serverDatabasePath } from "../server/state.js";
-import { requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
+import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
@@ -19,16 +20,20 @@ const actionInfo = {
   "blocker.answer": false,
   "room.message": false,
   "room.up": true,
+  "room.delete": true,
   "room.invite": false,
   "keeper.message": false,
   "keeper.assign": false,
   "keeper.open": false,
+  "keeper.unassign": false,
+  "member.remove": true,
   "goal.confirm": false,
   "goal.close": false,
   "worker.resume": false,
   "worker.restart": true,
   "worker.pause": true,
-  "worker.stop": true
+  "worker.stop": true,
+  "worker.remove": true
 } as const;
 type ActionName = keyof typeof actionInfo;
 
@@ -47,13 +52,17 @@ type ActionInput =
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
   | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string } }
   | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
+  | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
+  | { name: "keeper.unassign"; args: { room_id: string; alias: string } }
+  | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
-  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string } };
+  | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
+  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
 
 function object(value: unknown, allowed: string[]): Args {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -102,6 +111,18 @@ function parseRequest(name: ActionName, value: unknown): Request {
       input = { name, args: { room_id: scope(args), harness, restricted: args.restricted === true } };
       break;
     }
+    case "room.delete": {
+      const args = object(root.args, ["room_id", "name"]);
+      input = { name, args: { room_id: scope(args), name: string(args, "name", 512) } };
+      break;
+    }
+    case "worker.remove": {
+      const args = object(root.args, ["room_id", "worker_id"]);
+      const worker_id = string(args, "worker_id", 48);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
+      input = { name, args: { room_id: scope(args), worker_id } };
+      break;
+    }
     case "room.up": {
       const args = object(root.args, ["room_id", "worker_id"]);
       const workerId = string(args, "worker_id", 48);
@@ -112,6 +133,16 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "keeper.message": {
       const args = object(root.args, ["alias", "body"]);
       input = { name, args: { alias: string(args, "alias", 80), body: string(args, "body", 4096) } };
+      break;
+    }
+    case "keeper.unassign": {
+      const args = object(root.args, ["room_id", "alias"]);
+      input = { name, args: { room_id: scope(args), alias: string(args, "alias", 80) } };
+      break;
+    }
+    case "member.remove": {
+      const args = object(root.args, ["room_id", "agent_id", "joined_at"]);
+      input = { name, args: { room_id: scope(args), agent_id: string(args, "agent_id"), joined_at: string(args, "joined_at", 64) } };
       break;
     }
     case "keeper.assign": {
@@ -147,10 +178,17 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     default: {
-      const args = object(root.args, ["worker_id"]);
+      const args = object(root.args, name === "worker.stop" ? ["worker_id", "room_id", "desired_version"] : ["worker_id"]);
       const id = string(args, "worker_id", 48);
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
-      input = { name, args: { worker_id: id } };
+      let expected: { room_id?: string; desired_version?: number } = {};
+      if (args.room_id !== undefined || args.desired_version !== undefined) {
+        if (typeof args.desired_version !== "number" || !Number.isSafeInteger(args.desired_version) || args.desired_version < 0) {
+          throw new ProtocolError("invalid_input", "An exact worker stop needs a desired version.");
+        }
+        expected = { room_id: scope(args), desired_version: args.desired_version };
+      }
+      input = { name, args: { worker_id: id, ...expected } };
     }
   }
   return { requestId, confirmed, input };
@@ -268,6 +306,23 @@ export class PortalActions {
         await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args);
       return { room_id, harness, worker_id, worker_action, restricted, event_seq };
     }
+    if (input.name === "room.delete") {
+      return retirePortalRoom(this.roomCommands(), this.dataDir, input.args);
+    }
+    if (input.name === "worker.remove") {
+      const root = inspectServerState(this.dataDir);
+      if (root.kind !== "ready") throw new ProtocolError("invalid_input", "Worker state is unavailable.");
+      const store = new ServerStore(serverDatabasePath(root.root.dir));
+      try {
+        const { room_id, worker_id } = input.args;
+        removeStoppedWorker(store, workerStateDirectory(root.root), worker_id, this.operator.agent_id, new Date(this.now()).toISOString(), worker => {
+          const cwd = (JSON.parse(worker.spec_json) as WorkerSpec).cwd;
+          const current = this.roomCommands().peekRoomForPath({ context_path: cwd }).room;
+          if (current?.room_id !== room_id) throw new ProtocolError("invalid_input", "This worker no longer belongs to that room.");
+        });
+        return { worker_id, removed: true };
+      } finally { store.close(); }
+    }
     if (input.name === "room.up") {
       return bringWorkerRoomUp(this.roomCommands(), this.dataDir, { worker_id: input.args.worker_id,
         expected_room_id: input.args.room_id, actor: this.operator.agent_id, at: new Date(this.now()).toISOString() });
@@ -275,7 +330,8 @@ export class PortalActions {
     if ("worker_id" in input.args) {
       const store = new ServerStore(serverDatabasePath(prepareServerRoot(this.dataDir).dir));
       try {
-        const { worker_id } = input.args;
+        const args = input.args;
+        const { worker_id } = args;
         const current = store.worker(worker_id);
         if (!current) throw new ProtocolError("invalid_input", `No worker named ${worker_id}.`);
         const action = input.name === "worker.resume" ? "resume" : input.name === "worker.restart" ? "restart" :
@@ -287,7 +343,16 @@ export class PortalActions {
             throw new ProtocolError("room_down", `${DOWN_ROOM_WORKER_REASON} Bring the room up first.`);
           }
         }
-        const worker = requestWorkerControl(store, action, worker_id, this.operator.agent_id, new Date(this.now()).toISOString());
+        const requestControl = () => requestWorkerControl(store, action, worker_id, this.operator.agent_id, new Date(this.now()).toISOString());
+        const worker = args.room_id === undefined ? requestControl() : store.transaction(() => {
+          const selected = store.worker(worker_id);
+          const cwd = selected ? (JSON.parse(selected.spec_json) as WorkerSpec).cwd : "";
+          const room = cwd ? this.roomCommands().peekRoomForPath({ context_path: cwd }).room : null;
+          if (room?.room_id !== args.room_id || selected?.desired_version !== args.desired_version) {
+            throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
+          }
+          return requestControl();
+        });
         return { worker_id, desired: worker.desired, desired_version: worker.desired_version, restart_pending: Boolean(worker.restart_next) };
       } finally { store.close(); }
     }
@@ -318,6 +383,15 @@ export class PortalActions {
           roomCovers: folder => commands.peekRoomForPath({ context_path: folder }).room !== null });
         const outcome = await this.openKeeper(plan);
         return { alias: plan.alias, harness: plan.harness, app: plan.app, line: plan.line, ...outcome };
+      }
+      case "keeper.unassign": {
+        commands.setRoomKeeper(this.operator, { room_id: input.args.room_id, alias: null, expected_alias: input.args.alias });
+        return { room_id: input.args.room_id, alias: null };
+      }
+      case "member.remove": {
+        this.observeRoom(input.args.room_id, commands);
+        return commands.kickMember(this.observer, { room_id: input.args.room_id, target_agent_id: input.args.agent_id,
+          force: true, preserve_room: true, unmanaged_joined_at: input.args.joined_at });
       }
       case "keeper.assign": {
         const { room_id, alias, if_unassigned, inbox } = input.args;
