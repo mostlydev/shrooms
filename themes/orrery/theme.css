@@ -941,6 +941,8 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 
   body.is-focused .stage { display: none; }
 
+  .keeper-plus, .keeper-open-panel { position: static !important; }
+
   .orbit-group {
     position: static !important;
     width: auto !important;
@@ -997,6 +999,37 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .invite-orb:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .invite-orb:hover { border-color: var(--accent); }
 .invite-sheet-toggle { margin-bottom: 0.5rem; }
+.keeper-plus { position: absolute; --sat-d: 44px; background: var(--glass); cursor: pointer; z-index: 4; }
+.keeper-open-panel {
+  position: absolute;
+  z-index: 4;
+  width: min(320px, calc(100vw - 36px));
+  padding: 14px;
+  display: grid;
+  gap: 10px;
+  border-radius: 14px;
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  box-shadow: var(--shadow-float);
+}
+.keeper-open-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--text); }
+.keeper-open { display: grid; gap: 0.5rem; }
+.keeper-open-name {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-edge-hi);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.keeper-open-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.keeper-open-choices, .keeper-open-rooms, .keeper-open-line, .keeper-open-waiting { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.keeper-open-line code { flex: 1 1 100%; font-size: 12px; color: var(--text); overflow-wrap: anywhere; user-select: all; }
+.keeper-open-note, .keeper-open-waiting, .keeper-open-rooms span { margin: 0; color: var(--text-2); font-size: 0.85rem; }
+.keeper-open-waiting span::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; border: 1px dashed var(--text-3); }
 .invite-picker { display: grid; gap: 0.5rem; margin-bottom: 0.75rem; }
 .invite-mode, .invite-choices { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .invite-note { margin: 0; color: var(--text-2); font-size: 0.85rem; }

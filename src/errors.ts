@@ -4,6 +4,7 @@ export type ProtocolErrorCode =
   | "room_not_found"
   | "keeper_alias_in_use"
   | "keeper_approval_stale"
+  | "keeper_changed"
   | "keeper_registered"
   | "keeper_not_found"
   | "goal_not_found"

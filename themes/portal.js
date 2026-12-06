@@ -210,7 +210,7 @@
   function emptyState() {
     return {
       launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), keepers: new Map(), workers: new Map(),
-      sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(),
+      sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       keeper_arrivals: new Map(), keeper_dropped: new Set()
     };
   }
@@ -252,6 +252,7 @@
       if (!sameInbox(state.keepers.get(alias), keepers.get(alias))) dropKeeperConversation(state, alias);
     });
     state.keepers = keepers;
+    state.keeper_menu = Array.isArray(snapshot.keeper_menu) ? snapshot.keeper_menu : [];
     state.workers = new Map((snapshot.workers || []).map(function (worker) { return [worker.id, worker]; }));
     state.sets = snapshot.sets || [];
     state.shared_goals = snapshot.shared_goals || [];
@@ -794,8 +795,226 @@
     return picker;
   }
 
+  function keeperOpenMenu(state) {
+    return state && Array.isArray(state.keeper_menu) ? state.keeper_menu.find(function (entry) {
+      return entry.action === "keeper.open" && Array.isArray(entry.choices);
+    }) || null : null;
+  }
+
+  var KEEPER_ALIAS = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+  // Both themes start a keeper the same way: a name, an app, then the new
+  // keeper waits until its own session registers. The portal opens the session
+  // or hands back the line to paste; it never registers anything itself.
+  // One request is outstanding at a time: until it is settled or the operator
+  // starts over, the name and the apps are locked, so a second press cannot
+  // open a second session. `rooms` are the rooms offered once it has registered.
+  function keeperOpenPicker(state, view, rooms, redraw, retainFocus) {
+    var menu = keeperOpenMenu(state);
+    if (!menu) return null;
+    var doc = root.document;
+    var offered = root.RoomsPortal.actions().find(function (action) { return action.name === "keeper.open"; });
+    var assign = root.RoomsPortal.actions().find(function (action) { return action.name === "keeper.assign"; });
+    var intent = view.intent || null;
+    // A streamed keeper is the one just asked for only if it is a new
+    // registration under that name from the app that was chosen.
+    if (intent && !view.pending && state.keepers.has(intent.alias)) {
+      var arrived = state.keepers.get(intent.alias);
+      if (arrived.harness === intent.harness && typeof arrived.inbox === "string" && arrived.inbox) {
+        view.registered = { alias: intent.alias, inbox: arrived.inbox };
+        view.note = intent.alias + " registered";
+      } else {
+        view.registered = null;
+        view.note = intent.alias + " was registered by another session · check it before using it";
+      }
+      view.intent = intent = null;
+      view.alias = "";
+    }
+    // The rooms are offered to the registration that was shown, not to a later holder of the name.
+    if (view.registered) {
+      var current = state.keepers.get(view.registered.alias);
+      if (!current || current.inbox !== view.registered.inbox) view.registered = null;
+    }
+    var picker = doc.createElement("div");
+    picker.className = "keeper-open";
+    var name = doc.createElement("input");
+    name.type = "text";
+    name.className = "keeper-open-name";
+    name.placeholder = "keeper name";
+    name.value = intent ? intent.alias : view.alias || "";
+    name.maxLength = 48;
+    name.disabled = Boolean(view.pending || intent);
+    name.setAttribute("aria-label", "Keeper name");
+    name.setAttribute("autocomplete", "off");
+    name.setAttribute("spellcheck", "false");
+    if (retainFocus) retainFocus(name, "name");
+    picker.appendChild(name);
+    var choices = doc.createElement("div");
+    choices.className = "keeper-open-choices";
+    var status = doc.createElement("p");
+    status.className = "keeper-open-note";
+    status.setAttribute("role", "status");
+    var buttons = [];
+    function alias() { return String(name.value || "").trim().toLowerCase(); }
+    function problem() {
+      var value = alias();
+      if (!offered) return "Starting keepers is not available.";
+      if (intent || !value) return "";
+      if (!KEEPER_ALIAS.test(value)) return "Letters, digits, hyphens and underscores only";
+      if (state.keepers.has(value)) return value + " is already registered";
+      return "";
+    }
+    // Typing never redraws the picker, so the field keeps its caret.
+    function refresh() {
+      var blocked = !alias() || Boolean(problem()) || Boolean(view.pending) || !offered || Boolean(offered.confirm);
+      buttons.forEach(function (entry) {
+        var repeat = Boolean(intent && intent.retry && intent.harness === entry.choice.args.harness);
+        entry.button.disabled = blocked || entry.choice.enabled !== true || Boolean(intent && !repeat);
+      });
+      status.textContent = problem() || view.note || "";
+      status.hidden = !status.textContent;
+    }
+    name.addEventListener("input", function () {
+      if (view.intent) return;
+      view.alias = name.value;
+      view.note = "";
+      refresh();
+    });
+    menu.choices.forEach(function (choice) {
+      var harness = choice.args.harness;
+      var repeat = Boolean(intent && intent.retry && intent.harness === harness);
+      var button = doc.createElement("button");
+      button.type = "button";
+      button.className = "pill-btn";
+      button.textContent = repeat ? "Retry " + choice.label : choice.reason ? choice.label + " · " + choice.reason : choice.label;
+      if (choice.reason || choice.effect) button.title = choice.reason || choice.effect;
+      if (retainFocus) retainFocus(button, "app:" + harness);
+      button.addEventListener("click", async function () {
+        var held = view.intent || null;
+        // A repeat sends the same name, app and request id, so the portal answers
+        // for the first request and does not open a second session.
+        if (button.disabled || view.pending || (held && !(held.retry && held.harness === harness))) return;
+        var wanted = held ? held.alias : alias();
+        var options = held ? { requestId: held.id } : undefined;
+        view.pending = true;
+        view.registered = null;
+        view.note = "Opening " + choice.label + "…";
+        redraw();
+        try {
+          var answer = await root.RoomsPortal.act("keeper.open", { alias: wanted, harness: harness }, options);
+          if (answer.ok && answer.result) {
+            view.intent = { alias: answer.result.alias, harness: harness, id: answer.request_id || null, retry: false,
+              line: answer.result.opened ? null : answer.result.line };
+            view.note = answer.result.opened
+              ? "Press Enter in the new " + answer.result.app + " session"
+              : "Paste this into a new session outside every room";
+          } else if (answer.retry && answer.request_id) {
+            view.intent = { alias: wanted, harness: harness, id: answer.request_id, retry: true, line: null };
+            view.note = "Outcome unknown · check the app, then retry the same request or start over";
+          } else {
+            view.intent = null;
+            view.note = answer.message || "The keeper could not be started.";
+          }
+        } catch (error) {
+          view.intent = { alias: wanted, harness: harness, id: null, retry: false, line: null };
+          view.note = "Not confirmed · check whether a session opened, then start over";
+        } finally {
+          view.pending = false;
+          redraw();
+        }
+      });
+      buttons.push({ button: button, choice: choice });
+      choices.appendChild(button);
+    });
+    picker.appendChild(choices);
+    if (intent && intent.line) {
+      var line = doc.createElement("div");
+      line.className = "keeper-open-line";
+      var code = doc.createElement("code");
+      code.textContent = intent.line;
+      line.appendChild(code);
+      var clipboard = root.navigator && root.navigator.clipboard;
+      if (clipboard && typeof clipboard.writeText === "function") {
+        var copy = doc.createElement("button");
+        copy.type = "button";
+        copy.className = "pill-btn";
+        copy.textContent = view.copied === intent.line ? "Copied" : "Copy";
+        if (retainFocus) retainFocus(copy, "copy");
+        copy.addEventListener("click", function () {
+          var text = intent.line;
+          clipboard.writeText(text).then(function () { view.copied = text; redraw(); }, function () {});
+        });
+        line.appendChild(copy);
+      }
+      picker.appendChild(line);
+    }
+    if (intent && !view.pending) {
+      var waiting = doc.createElement("div");
+      waiting.className = "keeper-open-waiting";
+      var label = doc.createElement("span");
+      label.textContent = intent.retry ? intent.alias + " · not confirmed" : intent.alias + " · waiting to register";
+      waiting.appendChild(label);
+      var over = doc.createElement("button");
+      over.type = "button";
+      over.className = "pill-btn";
+      over.textContent = "Start over";
+      over.title = "Stop waiting for " + intent.alias + ". A session that already opened is not closed.";
+      if (retainFocus) retainFocus(over, "start-over");
+      over.addEventListener("click", function () {
+        if (view.pending || !view.intent) return;
+        view.alias = view.intent.alias;
+        view.intent = null;
+        view.note = "";
+        redraw();
+      });
+      waiting.appendChild(over);
+      picker.appendChild(waiting);
+    }
+    var open = view.registered ? (rooms || []).filter(function (room) { return room && !room.keeper; }).slice(0, 8) : [];
+    if (open.length) {
+      var keep = doc.createElement("div");
+      keep.className = "keeper-open-rooms";
+      var caption = doc.createElement("span");
+      caption.textContent = "Keep:";
+      keep.appendChild(caption);
+      open.forEach(function (room) {
+        var pick = doc.createElement("button");
+        pick.type = "button";
+        pick.className = "pill-btn";
+        pick.textContent = room.name || room.id;
+        pick.title = room.path || room.id;
+        pick.disabled = !assign || Boolean(assign.confirm) || Boolean(view.pending);
+        if (retainFocus) retainFocus(pick, "room:" + room.id);
+        pick.addEventListener("click", async function () {
+          if (pick.disabled || view.pending || !view.registered) return;
+          var keeper = view.registered;
+          view.pending = true;
+          redraw();
+          try {
+            // Only a room that still has no keeper, and only the registration that was shown.
+            var answer = await root.RoomsPortal.act("keeper.assign",
+              { room_id: room.id, alias: keeper.alias, if_unassigned: true, inbox: keeper.inbox });
+            view.note = answer.ok ? keeper.alias + " keeps " + (room.name || room.id) : answer.message || "The room was not assigned.";
+          } catch (error) {
+            view.note = "Not confirmed · check the room's keeper before trying again";
+          } finally {
+            view.pending = false;
+            redraw();
+          }
+        });
+        keep.appendChild(pick);
+      });
+      picker.appendChild(keep);
+    }
+    picker.appendChild(status);
+    refresh();
+    return picker;
+  }
+
   root.RoomsPortal = {
     connect: connect,
+    keeperOpenMenu: keeperOpenMenu,
+    keeperOpenPicker: keeperOpenPicker,
     actions: actions,
     act: act,
     memberInviteMenu: memberInviteMenu,

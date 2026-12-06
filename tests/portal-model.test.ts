@@ -109,6 +109,11 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
   expect(snapshot).toMatchObject({
     api: 1, launch: null, rev: service.getHostEventCursor(), generated_at: AT, operator: { id: OPERATOR },
     keepers: [{ alias: "desk", harness: "codex", reachable: true, rooms: [room,pendingRoom], sets: ["sample"] }],
+    keeper_menu: [{ action: "keeper.open", label: "New keeper", choices: [
+      { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
+      { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
+      { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
+    ] }],
     sets: [{ name: "sample", members: [{ path: alpha, room_id: room }, {path: beta, room_id: pendingRoom}],
       keeper_approval: { alias: "desk", status: "approved" } }],
     shared_goals: [{ id: shared.goal_id, title: "Ship both", done_when: "Both green", rooms: [room], closed_goals: 0, total_goals: 1 }],

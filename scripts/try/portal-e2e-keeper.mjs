@@ -17,13 +17,18 @@ const dist = path.join(process.env.TRY_CLONE, "dist");
 const fromDist = file => import(pathToFileURL(path.join(dist, file)).href);
 const { TalkingStickService } = await fromDist("index.js");
 const { deriveHarnessCliIdentity } = await fromDist("identity.js");
-const env = { ...process.env, CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "fixture-portal-keeper" };
+// A scenario may name the keeper and leave its rooms for the operator to assign.
+const alias = process.env.PORTAL_E2E_KEEPER_ALIAS || "fixture-keeper";
+if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(alias)) throw new Error("Invalid scratch keeper alias.");
+const named = alias === "fixture-keeper" ? "keeper" : `keeper-${alias}`;
+const env = { ...process.env, CLAUDECODE: "1",
+  CLAUDE_CODE_SESSION_ID: alias === "fixture-keeper" ? "fixture-portal-keeper" : `fixture-portal-${alias}` };
 const identity = deriveHarnessCliIdentity({ env, parentPid: process.pid });
 if (identity?.process_metadata.harness_pid !== process.pid || !identity.process_metadata.harness_process_started_at) {
   throw new Error("Could not verify the scratch keeper process.");
 }
 const meta = identity.process_metadata;
-const sockPath = path.join(root, "keeper.sock");
+const sockPath = path.join(root, `${named}.sock`);
 const secret = randomBytes(18).toString("hex");
 const service = new TalkingStickService({ dataDir: process.env.TALKING_STICK_DATA_DIR });
 const run = (args, input) => execFileSync(process.execPath, [path.join(dist, "cli.js"), ...args, "--json"], {
@@ -56,16 +61,16 @@ await new Promise((resolve, reject) => {
   listener.once("error", reject);
   listener.listen(sockPath, resolve);
 });
-service.registerKeeper({ alias: "fixture-keeper", agent_id: identity.agent_id, endpoint: {
+service.registerKeeper({ alias, agent_id: identity.agent_id, endpoint: {
   transport: "claude_inbox", address: sockPath, secret, host_id: meta.harness_host_id,
   harness_session_id: meta.harness_session_id, pid: meta.harness_pid, process_started_at: meta.harness_process_started_at
 } });
-for (const dir of ["room", "peer"]) {
+for (const dir of process.env.PORTAL_E2E_KEEPER_UNASSIGNED === "1" ? [] : ["room", "peer"]) {
   const { room } = service.peekRoomForPath({ context_path: path.join(root, dir) });
   if (!room) throw new Error("Scratch room missing.");
-  service.setRoomKeeper({ room_id: room.room_id, alias: "fixture-keeper", agent_id: "human:fixture-operator" });
+  service.setRoomKeeper({ room_id: room.room_id, alias, agent_id: "human:fixture-operator" });
 }
-fs.writeFileSync(path.join(root, "keeper.ready"), "ready\n", { mode: 0o600, flag: "wx" });
+fs.writeFileSync(path.join(root, `${named}.ready`), "ready\n", { mode: 0o600, flag: "wx" });
 const close = () => {
   listener.close();
   service.close();

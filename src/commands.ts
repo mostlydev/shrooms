@@ -202,7 +202,9 @@ export class TalkingStickCommands {
     return this.service.unregisterStaleKeeper({ ...input, agent_id: identity.agent_id });
   }
 
-  setRoomKeeper(identity: DerivedIdentity, input: { room_id: string; alias: string | null }) {
+  setRoomKeeper(identity: DerivedIdentity, input: {
+    room_id: string; alias: string | null; expected?: { unassigned?: boolean; inbox?: string };
+  }) {
     return this.service.setRoomKeeper({ ...input, agent_id: identity.agent_id });
   }
 

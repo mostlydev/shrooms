@@ -15,6 +15,7 @@ import { inspectServerState } from "./server/root.js";
 import { agentLabel, checkHeadlessAgentAvailability, matchingServiceSearchPath, mergeSearchPaths, workerSearchPath } from "./cli/up-headless.js";
 import { LAUNCH_AGENTS, type LaunchAgent } from "./workspace-launch.js";
 import { ageMs, durationLabel } from "./server/worker-attention.js";
+import { keeperOpenChoices } from "./keeper-open.js";
 
 export const PORTAL_API = 1 as const;
 
@@ -324,6 +325,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
       rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets
     })),
+    keeper_menu: [{ action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }],
     rooms,
     sets: service?.listRoomSets().map(set => {
       const approval = service.getSetKeeper(set.name);

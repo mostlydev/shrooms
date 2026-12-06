@@ -98,3 +98,8 @@ li { margin: 0.35rem 0; }
 .invite-mode { justify-self: start; flex-wrap: nowrap; }
 .invite-mode input[type="checkbox"] { width: auto; margin: 0; padding: 0; flex: none; }
 .invite-note { margin: 0; opacity: 0.85; }
+.keeper-open-box, .keeper-open { display: grid; gap: 0.5rem; justify-items: start; }
+.keeper-open-choices, .keeper-open-rooms, .keeper-open-line, .keeper-open-waiting { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.keeper-open-name { width: min(100%, 22rem); }
+.keeper-open-line code { flex: 1 1 100%; overflow-wrap: anywhere; user-select: all; }
+.keeper-open-note, .keeper-open-waiting { margin: 0; opacity: 0.85; }
