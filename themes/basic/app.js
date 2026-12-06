@@ -164,6 +164,7 @@
   }
 
   const portal = portalClient.connect({
+    theme: "basic",
     onChange(next) {
       state = next;
       render();

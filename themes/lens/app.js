@@ -8,6 +8,7 @@
   const stepEl = document.getElementById("step");
   const standEl = document.getElementById("stand");
   const pageEl = document.getElementById("page");
+  const themeBarEl = document.getElementById("theme-bar");
 
   if (!globalThis.RoomsPortal || typeof globalThis.RoomsPortal.connect !== "function") {
     standingEl.textContent = "unknown";
@@ -141,6 +142,10 @@
     render();
     try {
       const answer = await portal.act(name, args, options);
+      if (answer && answer.code === "theme_changed") {
+        delete state.retries[key];
+        return;
+      }
       if (answer && answer.retry && answer.request_id) state.retries[key] = { args: JSON.stringify(args), requestId: answer.request_id };
       else delete state.retries[key];
       releaseStatus(answer && answer.ok
@@ -629,6 +634,10 @@
     render();
     const answer = await portal.act(name, args, options);
     delete state.flights[key];
+    if (answer && answer.code === "theme_changed") {
+      delete state.retries[key];
+      return;
+    }
     const unchanged = (state.drafts[key] || "") === body;
     const delivery = answer && answer.result && answer.result.delivery_status;
     const eventSeq = answer && answer.result ? answer.result.event_seq : undefined;
@@ -778,7 +787,123 @@
     }
   }
 
+  let handoff = typeof globalThis.RoomsPortal.takeHandoff === "function" ? globalThis.RoomsPortal.takeHandoff() : null;
+  let handoffApplied = false;
+  let loaded = false;
+  let themeNote = "";
+
+  function captureThemeHandoff() {
+    if (state.standing || !state.roomId) return { standing: true };
+    const room = state.rooms.get(state.roomId);
+    if (!room) return { standing: true };
+    const target = selectedTarget(room);
+    const key = composeKey(room, target);
+    const draft = state.drafts[key] || null;
+    if (target.startsWith("member:")) {
+      return { roomId: room.id, memberId: target.slice("member:".length), standing: false, draft };
+    }
+    if (target.startsWith("keeper:")) {
+      const alias = target.slice("keeper:".length);
+      return { roomId: room.id, keeperAlias: alias, keeperInbox: keeperInbox(alias) || null, standing: false, draft };
+    }
+    return { roomId: room.id, standing: false, draft };
+  }
+
+  function applyThemeHandoff() {
+    if (handoffApplied || !loaded) return;
+    handoffApplied = true;
+    const saved = handoff;
+    handoff = null;
+    if (!saved) return;
+    if (saved.roomId) {
+      const room = state.rooms.get(saved.roomId);
+      if (!room) {
+        state.standing = true;
+        return;
+      }
+      state.roomId = room.id;
+      state.standing = false;
+      let target = "room";
+      let targetMatched = !saved.memberId && !saved.keeperAlias;
+      if (saved.memberId && agentsIn(room).some(agent => agent && agent.id === saved.memberId)) {
+        target = `member:${saved.memberId}`;
+        targetMatched = true;
+      } else if (saved.keeperAlias && saved.keeperInbox && keeperInbox(saved.keeperAlias) === saved.keeperInbox) {
+        target = `keeper:${saved.keeperAlias}`;
+        targetMatched = true;
+      }
+      state.composeTarget = target;
+      if (saved.draft && targetMatched) state.drafts[composeKey(room, target)] = saved.draft;
+      return;
+    }
+    if (saved.standing) {
+      state.standing = true;
+      return;
+    }
+    if (saved.keeperAlias && saved.keeperInbox && keeperInbox(saved.keeperAlias) === saved.keeperInbox) {
+      const match = Array.from(state.rooms.values()).find(room => room && room.keeper === saved.keeperAlias);
+      if (match) {
+        state.roomId = match.id;
+        state.standing = false;
+        state.composeTarget = `keeper:${saved.keeperAlias}`;
+        if (saved.draft) state.drafts[composeKey(match, state.composeTarget)] = saved.draft;
+        return;
+      }
+      state.standing = true;
+    }
+  }
+
+  function renderThemeBar() {
+    if (!themeBarEl) return;
+    const portal = globalThis.RoomsPortal;
+    if (!portal || typeof portal.themes !== "function") {
+      themeBarEl.hidden = true;
+      themeBarEl.textContent = "";
+      return;
+    }
+    const available = portal.themes();
+    if (!Array.isArray(available) || available.length < 2) {
+      themeBarEl.hidden = true;
+      themeBarEl.textContent = "";
+      return;
+    }
+    themeBarEl.hidden = false;
+    themeBarEl.textContent = "";
+    themeBarEl.appendChild(text("span", "", "Theme:"));
+    const current = typeof portal.activeTheme === "function" ? portal.activeTheme() : "lens";
+    const busy = typeof portal.busyReason === "function" ? portal.busyReason() : "";
+    available.forEach((entry, index) => {
+      if (index > 0) themeBarEl.appendChild(text("span", "muted", "·"));
+      const active = entry.name === current;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = entry.title;
+      if (active) button.className = "on";
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      button.setAttribute("data-focus-id", `theme|${entry.name}`);
+      if (!active && busy) button.title = busy;
+      button.addEventListener("click", () => {
+        if (active || typeof portal.switchTheme !== "function") return;
+        themeNote = "";
+        Promise.resolve(portal.switchTheme(entry.name, captureThemeHandoff())).then(answer => {
+          if (answer && answer.ok === false) {
+            themeNote = answer.message || "Could not switch theme.";
+            render();
+          }
+        });
+      });
+      themeBarEl.appendChild(button);
+    });
+    const note = themeNote || busy;
+    if (note) {
+      const status = text("span", "muted", note);
+      status.setAttribute("role", "status");
+      themeBarEl.appendChild(status);
+    }
+  }
+
   function render() {
+    applyThemeHandoff();
     ensureRoom();
     const needed = labels.roomsInNeed(state.needs);
     standingEl.textContent = needed.length === 0
@@ -792,6 +917,7 @@
     if (state.standing || !room) {
       closeKeeperThread();
       pageEl.appendChild(renderStand());
+      renderThemeBar();
       restoreComposer(place);
       return;
     }
@@ -807,6 +933,7 @@
       aside.appendChild(list);
       pageEl.appendChild(aside);
     }
+    renderThemeBar();
   }
 
   stepEl.addEventListener("click", stepRoom);
@@ -834,7 +961,9 @@
 
   let statusState = null;
   const connection = globalThis.RoomsPortal.connect({
+    theme: "lens",
     onChange(next) {
+      loaded = true;
       if (state.roomId && next && next.rooms && !next.rooms.has(state.roomId)) state.roomId = null;
       render();
     },

@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-portal-theme="orrery">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
   <title>shrooms · Orrery</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/themes/orrery/theme.css">
 </head>
 <body>
   <header class="top-bar">
@@ -26,6 +26,7 @@
       <button class="glass-btn back-pill" id="back-btn" type="button" hidden>← All rooms</button>
     </div>
     <div class="top-right">
+      <div class="theme-switch" id="theme-switch" role="group" aria-label="Theme" hidden></div>
       <p class="status" id="status" role="status" aria-live="polite">Connecting…</p>
       <ul class="legend" aria-label="State key">
         <li><span class="key key-stick" aria-hidden="true"></span>stick</li>
@@ -82,6 +83,6 @@
   </aside>
 
   <script src="/portal.js" defer></script>
-  <script src="/theme.js" defer></script>
+  <script src="/themes/orrery/theme.js" defer></script>
 </body>
 </html>

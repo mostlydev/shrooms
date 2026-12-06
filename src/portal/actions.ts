@@ -234,10 +234,10 @@ export class PortalActions {
     private readonly openKeeper: typeof openKeeperSession = openKeeperSession,
     private readonly operator: DerivedIdentity = deriveHumanCliIdentity()) {}
 
-  async run(name: string, value: unknown): Promise<PortalActionReply> {
+  async run(name: string, value: unknown, allowed: ReadonlySet<string> = this.declared): Promise<PortalActionReply> {
     if (this.closed) return actionFailure(503, "portal_closed", "Portal is shutting down.");
     if (!Object.hasOwn(actionInfo, name)) return actionFailure(404, "action_not_found", "Unknown portal action.");
-    if (!this.declared.has(name)) return actionFailure(403, "undeclared_action", "This theme did not declare the action.");
+    if (!allowed.has(name)) return actionFailure(403, "undeclared_action", "This theme did not declare the action.");
     const action = name as ActionName;
     let request: Request;
     try { request = parseRequest(action, value); } catch (error) { return errorReply(error); }

@@ -10,6 +10,8 @@
   "use strict";
 
   var TOKEN_KEY = "rooms.portal.token";
+  var VIEW_KEY = "rooms.portal.view";
+  var MAX_HANDOFF_DRAFT = 4096;
   var MIN_SUFFIX = 4;
 
   function text(value) {
@@ -347,7 +349,162 @@
   // ── Actions ───────────────────────────────────────────────────────────
   // One page has one connection. It supplies the token and the list of
   // actions the portal offers this theme; until then nothing can be sent.
-  var session = { token: null, offered: [], issued: new Map() };
+  var session = {
+    token: null,
+    theme: null,
+    themes: [],
+    offered: [],
+    issued: new Map(),
+    inFlight: 0,
+    switching: false,
+    switchWaiters: [],
+    checkThemeChanged: null,
+    stopConnection: null
+  };
+
+  function finishSwitchWaiters() {
+    var waiters = session.switchWaiters.splice(0);
+    for (var index = 0; index < waiters.length; index++) waiters[index]();
+  }
+
+  function waitSwitchSettled() {
+    if (!session.switching) return Promise.resolve();
+    return new Promise(function (resolve) { session.switchWaiters.push(resolve); });
+  }
+
+  function readThemes(meta) {
+    var raw = meta && Array.isArray(meta.themes) ? meta.themes : [];
+    var list = [];
+    for (var index = 0; index < raw.length; index++) {
+      var item = raw[index];
+      if (item && typeof item.name === "string" && item.name && typeof item.title === "string" && item.title) {
+        list.push({ name: item.name, title: item.title });
+      }
+    }
+    return list;
+  }
+
+  function themes() {
+    return session.themes.slice();
+  }
+
+  function activeTheme() {
+    return session.theme;
+  }
+
+  function reloadForThemeChange() {
+    if (typeof session.stopConnection === "function") {
+      try { session.stopConnection(); } catch (error) { /* ignore */ }
+    }
+    if (root.location && typeof root.location.replace === "function") {
+      root.location.replace("/");
+    }
+  }
+
+  function pruneIssued() {
+    var now = root.Date.now();
+    session.issued.forEach(function (entry, id) {
+      if (now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
+    });
+  }
+
+  function dismissRetry(requestId) {
+    if (typeof requestId === "string" && requestId) session.issued.delete(requestId);
+  }
+
+  function busyReason() {
+    pruneIssued();
+    if (session.switching) return "Switching theme…";
+    if (session.inFlight > 0) return "Wait for the current action to finish before switching themes.";
+    if (session.issued.size > 0) return "Resolve or dismiss the unconfirmed action before switching themes.";
+    return "";
+  }
+
+  function boundedId(value, max) {
+    return typeof value === "string" && value.length > 0 && value.length <= max ? value : null;
+  }
+
+  function sanitizeHandoff(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    var roomId = boundedId(raw.roomId, 256);
+    var memberId = boundedId(raw.memberId, 256);
+    var keeperAlias = boundedId(raw.keeperAlias, 128);
+    var keeperInbox = boundedId(raw.keeperInbox, 128);
+    var standing = raw.standing === true;
+    var draft = typeof raw.draft === "string" && raw.draft.length > 0
+      ? raw.draft.slice(0, MAX_HANDOFF_DRAFT) : null;
+    if (!roomId && !memberId && !keeperAlias && !standing && !draft) return null;
+    return {
+      roomId: roomId,
+      memberId: memberId,
+      keeperAlias: keeperAlias,
+      keeperInbox: keeperInbox,
+      standing: standing,
+      draft: draft
+    };
+  }
+
+  function takeHandoff() {
+    var storage = root.sessionStorage;
+    if (!storage || typeof storage.getItem !== "function") return null;
+    var raw = null;
+    try {
+      raw = storage.getItem(VIEW_KEY);
+      if (typeof storage.removeItem === "function") storage.removeItem(VIEW_KEY);
+    } catch (error) {
+      return null;
+    }
+    if (!raw) return null;
+    try {
+      return sanitizeHandoff(JSON.parse(raw));
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function storeHandoff(handoff) {
+    var clean = sanitizeHandoff(handoff);
+    if (clean && root.sessionStorage && typeof root.sessionStorage.setItem === "function") {
+      try { root.sessionStorage.setItem(VIEW_KEY, JSON.stringify(clean)); } catch (error) { /* ignore */ }
+    }
+  }
+
+  async function switchTheme(name, handoff) {
+    if (!session.token) return { ok: false, code: "no_token", message: "The portal is not connected in this tab." };
+    if (typeof name !== "string" || !session.themes.some(function (entry) { return entry.name === name; })) {
+      return { ok: false, code: "unknown_theme", message: "That theme is not available." };
+    }
+    if (name === session.theme) return { ok: true, changed: false, theme: { name: name } };
+    var busy = busyReason();
+    if (busy) return { ok: false, code: "busy", message: busy };
+    session.switching = true;
+    try {
+      var response = await root.fetch("/api/v1/theme", {
+        method: "POST",
+        headers: { "X-Portal-Token": session.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: name })
+      });
+      var answer = null;
+      try { answer = await response.json(); } catch (error) { answer = null; }
+      if (!answer || typeof answer !== "object" || answer.ok !== true) {
+        if (typeof session.checkThemeChanged === "function") await session.checkThemeChanged(handoff, true);
+        return {
+          ok: false,
+          code: (answer && typeof answer.code === "string" && answer.code) || "switch_failed",
+          message: (answer && typeof answer.message === "string" && answer.message) || "Could not switch theme."
+        };
+      }
+      storeHandoff(handoff);
+      reloadForThemeChange();
+      return answer;
+    } catch (error) {
+      if (typeof session.checkThemeChanged === "function") await session.checkThemeChanged(handoff, true);
+      return { ok: false, code: "unreachable", message: "The portal did not answer." };
+    } finally {
+      session.switching = false;
+      finishSwitchWaiters();
+    }
+  }
 
   /**
    * How long after its first attempt a request may be sent again under the
@@ -436,13 +593,12 @@
     }
     var offered = offeredAction(name);
     if (!session.token) return refused("no_token", "The portal is not connected in this tab.");
+    if (session.switching) return refused("switching", "Theme switch in progress.");
     if (!offered) return refused("not_offered", "The portal does not offer this action to this theme.");
     if (offered.confirm && !confirmed) return refused("confirmation_required", "Confirm this action before running it.");
 
+    pruneIssued();
     var now = root.Date.now();
-    session.issued.forEach(function (entry, id) {
-      if (now - entry.first > RETRY_WINDOW_MS) session.issued.delete(id);
-    });
     var fingerprint = name + "\n" + JSON.stringify(args || {});
     if (retrying) {
       var issued = session.issued.get(requestId);
@@ -455,15 +611,20 @@
 
     var body = { request_id: requestId, args: args || {} };
     if (confirmed) body.confirmed = true;
+    var headers = { "X-Portal-Token": session.token, "Content-Type": "application/json" };
+    if (session.theme) headers["X-Portal-Theme"] = session.theme;
     var response;
+    session.inFlight += 1;
     try {
       response = await root.fetch("/api/v1/actions/" + encodeURIComponent(name), {
         method: "POST",
-        headers: { "X-Portal-Token": session.token, "Content-Type": "application/json" },
+        headers: headers,
         body: JSON.stringify(body)
       });
     } catch (error) {
       return refused("unreachable", "The portal did not answer. " + text(error && error.message), true);
+    } finally {
+      session.inFlight = Math.max(0, session.inFlight - 1);
     }
     var answer = null;
     try { answer = await response.json(); } catch (error) { answer = null; }
@@ -474,6 +635,9 @@
     // A definite answer ends the intent: its id is not repeated.
     session.issued.delete(requestId);
     answer.request_id = requestId;
+    if (answer.code === "theme_changed") {
+      reloadForThemeChange();
+    }
     return answer;
   }
 
@@ -495,15 +659,61 @@
     var stopped = false;
     var token = null;
     try { token = root.sessionStorage.getItem(TOKEN_KEY); } catch (error) { token = null; }
+    var servedTheme = (handlers && typeof handlers.theme === "string" && handlers.theme) ||
+      (root.document && root.document.documentElement && typeof root.document.documentElement.getAttribute === "function" &&
+        root.document.documentElement.getAttribute("data-portal-theme")) ||
+      null;
     session.token = token;
+    session.theme = servedTheme;
+    session.themes = [];
     session.offered = [];
+    session.inFlight = 0;
+    session.switching = false;
+    session.switchWaiters = [];
+    session.checkThemeChanged = null;
+    session.stopConnection = function () { stopped = true; };
     // Ids issued by an earlier connection are never repeated by this one.
     session.issued.clear();
 
     function status(phase, detail) { onStatus({ phase: phase, detail: detail || "" }); }
 
-    async function get(path) {
-      var response = await root.fetch(path, { headers: { "X-Portal-Token": token } });
+    function apiHeaders(includeTheme) {
+      var headers = { "X-Portal-Token": token };
+      if (includeTheme && session.theme) headers["X-Portal-Theme"] = session.theme;
+      return headers;
+    }
+
+    function responseTheme(response) {
+      if (!response || !response.headers || typeof response.headers.get !== "function") return null;
+      var value = response.headers.get("x-portal-theme");
+      return typeof value === "string" && value ? value : null;
+    }
+
+    function themeMismatchError() {
+      var err = new Error("theme_changed");
+      err.code = "theme_changed";
+      return err;
+    }
+
+    async function get(path, options) {
+      var skipTheme = Boolean(options && options.skipTheme);
+      var response = await root.fetch(path, { headers: apiHeaders(!skipTheme) });
+      if (response.status === 409) {
+        var refusedBody = null;
+        try { refusedBody = await response.json(); } catch (error) { refusedBody = null; }
+        if (refusedBody && refusedBody.code === "theme_changed") {
+          if (!session.switching) reloadForThemeChange();
+          throw themeMismatchError();
+        }
+        throw new Error("HTTP 409");
+      }
+      if (!skipTheme && session.theme) {
+        var headerTheme = responseTheme(response);
+        if (headerTheme && headerTheme !== session.theme) {
+          if (!session.switching) reloadForThemeChange();
+          throw themeMismatchError();
+        }
+      }
       if (!response.ok) throw new Error("HTTP " + response.status);
       return response.json();
     }
@@ -595,12 +805,43 @@
 
     /** What the portal offers this theme. An older portal offers no actions, and that is not an error. */
     async function loadOffer() {
-      try { session.offered = readOffer(await get("/api/v1/meta")); } catch (error) { session.offered = []; }
-      onChange(state);
+      try {
+        var meta = await get("/api/v1/meta", { skipTheme: true });
+        var active = meta && meta.theme && typeof meta.theme.name === "string" ? meta.theme.name : null;
+        if (servedTheme && active && active !== servedTheme) {
+          reloadForThemeChange();
+          return false;
+        }
+        session.offered = readOffer(meta);
+        session.themes = readThemes(meta);
+        if (!servedTheme && active) session.theme = active;
+      } catch (error) {
+        session.offered = [];
+        session.themes = [];
+      }
+      return true;
     }
+
+    async function checkThemeChanged(handoff, allowWhileSwitching) {
+      if (!session.theme || (session.switching && !allowWhileSwitching)) return false;
+      try {
+        var meta = await get("/api/v1/meta", { skipTheme: true });
+        var current = meta && meta.theme && typeof meta.theme.name === "string" ? meta.theme.name : null;
+        if (current && current !== session.theme) {
+          if (handoff) storeHandoff(handoff);
+          reloadForThemeChange();
+          return true;
+        }
+      } catch (error) {
+        // Reconnect loop handles transient failures.
+      }
+      return false;
+    }
+    session.checkThemeChanged = checkThemeChanged;
 
     /** After a reset the stream may have skipped messages, so conversations already opened are read again. */
     async function reload() {
+      if (await checkThemeChanged()) return;
       await loadSnapshot();
       var opened = Array.from(state.messages.keys());
       for (var index = 0; index < opened.length; index++) {
@@ -622,7 +863,18 @@
         try {
           var params = new URLSearchParams({ after: String(state.rev) });
           if (state.launch) params.set("launch", state.launch);
-          var response = await root.fetch("/api/v1/events?" + params.toString(), { headers: { "X-Portal-Token": token } });
+          var response = await root.fetch("/api/v1/events?" + params.toString(), { headers: apiHeaders(true) });
+          if (response.status === 409) {
+            if (!session.switching) reloadForThemeChange();
+            return;
+          }
+          if (session.theme) {
+            var streamTheme = responseTheme(response);
+            if (streamTheme && streamTheme !== session.theme) {
+              if (!session.switching) reloadForThemeChange();
+              return;
+            }
+          }
           if (!response.ok || !response.body) throw new Error("Stream HTTP " + response.status);
           status("live");
           var reader = response.body.getReader();
@@ -648,8 +900,13 @@
             }
           }
         } catch (error) {
-          if (!stopped) status("reconnecting", error && error.message);
+          if (error && error.code === "theme_changed") return;
+          if (!stopped && !session.switching) status("reconnecting", error && error.message);
         }
+        // If this tab is mid-switch, wait for switchTheme() to write handoff and reload
+        // (or settle on failure) rather than racing it with an early reload.
+        if (session.switching) await waitSwitchSettled();
+        if (!stopped && await checkThemeChanged()) return;
         if (!stopped) await new Promise(function (resolve) { root.setTimeout(resolve, retryMs); });
       }
     }
@@ -669,7 +926,13 @@
       return portal;
     }
     status("connecting");
-    loadSnapshot().then(loadOffer).then(follow).catch(function (error) { status("failed", error && error.message); });
+    loadOffer().then(function (matched) {
+      if (!matched || stopped) return;
+      return loadSnapshot().then(follow);
+    }).catch(function (error) {
+      if (error && error.code === "theme_changed") return;
+      if (!stopped) status("failed", error && error.message);
+    });
     return portal;
   }
 
@@ -759,6 +1022,7 @@
         redraw();
         try {
           var answer = await root.RoomsPortal.act("room.invite", args, options);
+          if (answer.code === "theme_changed") return;
           view.invited = answer.ok && answer.result && answer.result.worker_id
             ? { worker: answer.result.worker_id, label: choice.label } : null;
           view.retry = answer.retry && answer.request_id ? { harness: harness, id: answer.request_id } : null;
@@ -784,6 +1048,7 @@
       if (retainFocus) retainFocus(dismiss, "dismiss");
       dismiss.addEventListener("click", function () {
         if (!view.retry || view.pending) return;
+        dismissRetry(view.retry.id);
         view.retry = null;
         view.note = "Invite not confirmed · check the room before trying again";
         redraw();
@@ -906,6 +1171,7 @@
         redraw();
         try {
           var answer = await root.RoomsPortal.act("keeper.open", { alias: wanted, harness: harness }, options);
+          if (answer.code === "theme_changed") return;
           if (answer.ok && answer.result) {
             view.intent = { alias: answer.result.alias, harness: harness, id: answer.request_id || null, retry: false,
               line: answer.result.opened ? null : answer.result.line };
@@ -966,6 +1232,7 @@
       if (retainFocus) retainFocus(over, "start-over");
       over.addEventListener("click", function () {
         if (view.pending || !view.intent) return;
+        dismissRetry(view.intent.id);
         view.alias = view.intent.alias;
         view.intent = null;
         view.note = "";
@@ -1068,6 +1335,7 @@
         var result;
         try {
           result = await portal.act(item.action, item.args, options);
+          if (result && result.code === "theme_changed") return;
           view.retry = result.retry && result.request_id ? { key: key, id: result.request_id } : null;
           view.note = result.ok ? "" : view.retry ? "Not confirmed · retry checks the same request" :
             result.message || "Action refused";
@@ -1089,7 +1357,12 @@
       cancel.className = "pill-btn";
       cancel.textContent = view.confirm ? "Cancel" : "Dismiss retry";
       if (retainFocus) retainFocus(cancel, "cancel");
-      cancel.addEventListener("click", function () { view.confirm = view.retry = null; view.note = ""; redraw(); });
+      cancel.addEventListener("click", function () {
+        if (view.retry) dismissRetry(view.retry.id);
+        view.confirm = view.retry = null;
+        view.note = "";
+        redraw();
+      });
       row.appendChild(cancel);
     }
     if (view.note) {
@@ -1108,6 +1381,12 @@
     keeperOpenPicker: keeperOpenPicker,
     actions: actions,
     act: act,
+    themes: themes,
+    activeTheme: activeTheme,
+    busyReason: busyReason,
+    dismissRetry: dismissRetry,
+    switchTheme: switchTheme,
+    takeHandoff: takeHandoff,
     managementActions: managementActions,
     memberInviteMenu: memberInviteMenu,
     memberInvitePicker: memberInvitePicker,

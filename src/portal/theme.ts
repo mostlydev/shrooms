@@ -339,7 +339,16 @@ export function resolveBuiltinThemeByName(name: string, themesRoot = resolveBuil
   return loadPortalTheme(themeDir);
 }
 
-export function formatThemeSummary(theme: LoadedPortalTheme): string {
+export const SWITCHABLE_BUILTIN_THEME_NAMES = ["orrery", "lens"] as const;
+
+export function discoverSwitchableBuiltinThemes(themesRoot = resolveBuiltinThemesDir()): LoadedPortalTheme[] {
+  const byName = new Map(discoverBuiltinThemes(themesRoot).map(theme => [theme.manifest.name, theme]));
+  return SWITCHABLE_BUILTIN_THEME_NAMES
+    .map(name => byName.get(name))
+    .filter((theme): theme is LoadedPortalTheme => theme !== undefined);
+}
+
+export function formatThemeSummary(theme: LoadedPortalTheme, switchable: readonly string[] = []): string {
   const { manifest } = theme;
   const lines = [
     `Theme: ${manifest.name} (${manifest.title})`,
@@ -353,6 +362,9 @@ export function formatThemeSummary(theme: LoadedPortalTheme): string {
   }
   if (manifest.optional.actions.length > 0) {
     lines.push(`Optional actions: ${manifest.optional.actions.join(", ")}`);
+  }
+  if (switchable.length >= 2) {
+    lines.push(`Switchable in page: ${switchable.join(", ")} (manifest enforced per active theme)`);
   }
   return lines.join("\n");
 }
