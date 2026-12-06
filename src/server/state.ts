@@ -102,7 +102,7 @@ export interface InputRow {
  * completed, rejected and uncertain are final.
  */
 // Written/dispatching inputs are no longer known undelivered, and uncertain is reported separately.
-export const WAITING_INPUT_FILTER = "(source = 'tt_envelope' AND state = 'journalled') OR state = 'queued'";
+export const WAITING_INPUT_FILTER = "source != 'steer' AND ((source = 'tt_envelope' AND state = 'journalled') OR state = 'queued')";
 
 export type InputState = "journalled" | "dispatching" | InputOutcome | "completed";
 
@@ -115,10 +115,13 @@ export function inputAdvances(current: InputState, next: InputState): boolean {
   return INPUT_RANK[next] > INPUT_RANK[current];
 }
 
+export type SteerOutcome = "accepted" | "rejected" | "not_delivered" | "uncertain";
+export type SteerMode = "steered" | "next_turn" | "after_interrupt";
+
 export interface ControlRequestRow {
   request_id: string;
   worker_id: string;
-  kind: "interrupt";
+  kind: "interrupt" | "steer";
   actor: string;
   keeper_alias: string | null;
   reason: string | null;
@@ -129,7 +132,11 @@ export interface ControlRequestRow {
   authorized_is_operator: number;
   authorized_process_json: string | null;
   state: "pending" | "running" | "completed" | "failed";
-  outcome: InterruptOutcome | null;
+  outcome: InterruptOutcome | SteerOutcome | null;
+  steer_text: string | null;
+  interrupt_first: number;
+  delivery_mode: SteerMode | null;
+  input_id: string | null;
   restarted: number;
   generation: number | null;
   native_turn_id: string | null;
@@ -295,6 +302,13 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   up: `ALTER TABLE generations ADD COLUMN tool_started_at TEXT;
   ALTER TABLE generations ADD COLUMN tool_notice_ms INTEGER;
   ALTER TABLE generations ADD COLUMN queue_notice_ms INTEGER;`
+}, {
+  id: 10,
+  up: `ALTER TABLE control_requests ADD COLUMN steer_text TEXT;
+  ALTER TABLE control_requests ADD COLUMN interrupt_first INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE control_requests ADD COLUMN delivery_mode TEXT;
+  ALTER TABLE control_requests ADD COLUMN input_id TEXT;
+  CREATE UNIQUE INDEX control_requests_input ON control_requests(input_id) WHERE input_id IS NOT NULL;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -818,7 +832,9 @@ export class ServerStore {
   createControlRequest(input: {
     request_id: string;
     worker_id: string;
-    kind: "interrupt";
+    kind: "interrupt" | "steer";
+    steer_text?: string;
+    interrupt_first?: boolean;
     actor: string;
     keeper_alias?: string | null;
     reason?: string | null;
@@ -835,8 +851,9 @@ export class ServerStore {
       this.db.prepare(`INSERT INTO control_requests
         (request_id, worker_id, kind, actor, keeper_alias, reason, or_restart,
          authorized_generation, authorized_desired_version, authorized_room_id,
-         authorized_is_operator, authorized_process_json, state, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+         authorized_is_operator, authorized_process_json, state, created_at,
+         steer_text, interrupt_first)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
         .run(
           input.request_id,
           input.worker_id,
@@ -850,7 +867,9 @@ export class ServerStore {
           input.authorized_room_id ?? null,
           input.authorized_is_operator ? 1 : 0,
           input.authorized_process_json ?? null,
-          input.created_at
+          input.created_at,
+          input.steer_text ?? null,
+          input.interrupt_first ? 1 : 0
         );
       return this.controlRequest(input.request_id)!;
     });
@@ -860,6 +879,39 @@ export class ServerStore {
     return this.db.prepare<[string], ControlRequestRow>(
       "SELECT * FROM control_requests WHERE request_id = ?"
     ).get(requestId) ?? null;
+  }
+
+  workerSteers(workerId: string, generation: number): ControlRequestRow[] {
+    return this.db.prepare<[string, number], ControlRequestRow>(`SELECT * FROM control_requests
+      WHERE worker_id = ? AND authorized_generation = ? AND kind = 'steer'
+      AND state IN ('pending', 'running') ORDER BY created_at, rowid`).all(workerId, generation);
+  }
+
+  runningSteers(): ControlRequestRow[] {
+    return this.db.prepare<[], ControlRequestRow>(
+      "SELECT * FROM control_requests WHERE kind = 'steer' AND state = 'running'").all();
+  }
+
+  inputRow(inputId: string, workerId: string, generation: number): InputRow | null {
+    return this.db.prepare<[string, string, number], InputRow>(
+      "SELECT * FROM inputs WHERE input_id = ? AND worker_id = ? AND generation = ?")
+      .get(inputId, workerId, generation) ?? null;
+  }
+
+  steerForInput(inputId: string): ControlRequestRow | null {
+    return this.db.prepare<[string], ControlRequestRow>(
+      "SELECT * FROM control_requests WHERE kind = 'steer' AND input_id = ? AND state = 'running'").get(inputId) ?? null;
+  }
+
+  linkSteerInput(requestId: string, inputId: string, mode: SteerMode): void {
+    this.db.prepare(`UPDATE control_requests SET input_id = ?, delivery_mode = ?
+      WHERE request_id = ? AND kind = 'steer' AND state = 'running'`).run(inputId, mode, requestId);
+  }
+
+  requeueUnwrittenSteer(requestId: string): boolean {
+    return this.db.prepare(`UPDATE control_requests SET state = 'pending', started_at = NULL,
+      input_id = NULL, delivery_mode = 'next_turn' WHERE request_id = ? AND kind = 'steer' AND state = 'running'`)
+      .run(requestId).changes === 1;
   }
 
   pendingControlRequests(): ControlRequestRow[] {
@@ -876,7 +928,7 @@ export class ServerStore {
 
   completeControlRequest(requestId: string, result: {
     state: "completed" | "failed";
-    outcome: InterruptOutcome | null;
+    outcome: InterruptOutcome | SteerOutcome | null;
     restarted?: boolean;
     generation?: number | null;
     native_turn_id?: string | null;
@@ -885,7 +937,7 @@ export class ServerStore {
     finished_at: string;
   }): void {
     this.db.prepare(`UPDATE control_requests
-      SET state = ?, outcome = ?, restarted = ?, generation = ?, native_turn_id = ?, room_event_seq = ?, error = ?, finished_at = ?
+      SET state = ?, outcome = ?, restarted = ?, generation = ?, native_turn_id = ?, room_event_seq = ?, error = ?, finished_at = ?, steer_text = NULL
       WHERE request_id = ? AND state IN ('pending', 'running')`)
       .run(
         result.state,
@@ -902,7 +954,8 @@ export class ServerStore {
 
   failRunningControlRequests(at: string, error = "daemon_restarted"): void {
     this.db.prepare(`UPDATE control_requests
-      SET state = 'failed', outcome = 'unconfirmed', error = ?, finished_at = ?
+      SET state = 'failed', outcome = CASE WHEN kind = 'steer' THEN 'uncertain' ELSE 'unconfirmed' END,
+        error = ?, finished_at = ?, steer_text = NULL
       WHERE state = 'running'`)
       .run(error, at);
   }

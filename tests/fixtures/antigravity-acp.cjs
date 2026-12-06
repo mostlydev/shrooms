@@ -28,6 +28,18 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       break;
     case "session/prompt": {
       pending = message.id;
+      if (process.env.FIXTURE_STEER_GATE && message.params.prompt[0].text.includes("fixture delay acceptance")) {
+        const gate = setInterval(() => {
+          if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;
+          clearInterval(gate);
+          if (pending !== message.id) return;
+          send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk" } } });
+          reply({ stopReason: "end_turn" });
+          pending = undefined;
+        }, 10);
+        gate.unref();
+        break;
+      }
       if (message.params.prompt[0].text !== "wait-silent") {
         send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk" } } });
       }

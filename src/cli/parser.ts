@@ -73,7 +73,7 @@ export function parseCommand(argv: string[]): ParsedCommand {
     }
 
     if (!name && token.startsWith("--")) {
-      index = consumeLongOption(argv, index, options, name);
+      index = consumeLongOption(argv, index, options, name, positionals[0]);
       continue;
     }
 
@@ -87,7 +87,7 @@ export function parseCommand(argv: string[]): ParsedCommand {
       continue;
     }
 
-    index = consumeLongOption(argv, index, options, name);
+    index = consumeLongOption(argv, index, options, name, positionals[0]);
   }
 
   return { name, positionals, options };
@@ -97,7 +97,8 @@ function consumeLongOption(
   argv: string[],
   index: number,
   options: Map<string, string | true>,
-  commandName: string
+  commandName: string,
+  action?: string
 ): number {
   const token = argv[index];
   if (commandName === "up" && token.startsWith("--save=")) {
@@ -123,7 +124,7 @@ function consumeLongOption(
     options.set(key, next);
     return index + 1;
   }
-  if (BOOLEAN_FLAGS.has(key)) {
+  if (BOOLEAN_FLAGS.has(key) && !(key === "wait" && commandName === "server" && action === "steer")) {
     options.set(key, true);
     return index;
   }

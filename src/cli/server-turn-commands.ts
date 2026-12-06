@@ -10,6 +10,7 @@ import { displayText, safeDetail } from "../server/approval-detail.js";
 import type { ProcessLivenessReader } from "../server/daemon.js";
 import { workerStateDirectory, type ServerRoot } from "../server/root.js";
 import { serverPaths, systemProcessLiveness } from "../server/run.js";
+import type { ControlRequestRow } from "../server/state.js";
 import { readServerDaemonStatus, readServerWorkers } from "../server/snapshot.js";
 import { lastTurnTool, readTurnLog, workerTurnLogPath, type TurnLogEvent } from "../server/turn-log.js";
 import { resolveCliIdentity } from "./identity.js";
@@ -91,6 +92,18 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
       const active = running ? snapshot.generation?.turn : undefined;
       const log = readTurnLog(file);
       const lastTool = lastTurnTool(initialRoom === null || initialRoom === log?.header.room_id ? log : null);
+      const steerColumns = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all();
+      const steerReceipts = steerColumns.some(column => column.name === "delivery_mode")
+        ? db.prepare<[string, string | null, string | null], Pick<ControlRequestRow,
+            "request_id" | "state" | "outcome" | "delivery_mode" | "generation" | "native_turn_id" | "error">>(`SELECT
+              request_id, state, outcome, delivery_mode, generation, native_turn_id, error FROM control_requests
+              WHERE kind = 'steer' AND worker_id = ? AND (? IS NULL OR authorized_room_id = ?)
+              ORDER BY created_at DESC, rowid DESC LIMIT 10`).all(worker, initialRoom, initialRoom).map(row => ({
+            request_id: row.request_id,
+            status: row.state === "pending" || row.state === "running" ? "queued" : row.outcome,
+            how: row.delivery_mode, generation: row.generation, native_turn_id: row.native_turn_id, error: row.error
+          }))
+        : [];
       const now = new Date();
       const result = {
         worker_id: worker,
@@ -98,13 +111,18 @@ export async function handleServerTurnCommand(parsed: ParsedCommand, root: Serve
           last_event_age_ms: Math.max(0, now.getTime() - Date.parse(active.last_event_at)) } : null,
         last_tool: lastTool,
         queued_inputs: snapshot.queued_inputs,
+        waiting_steers: snapshot.waiting_steers,
+        steer_receipts: steerReceipts,
         processes: running && snapshot.generation?.ended_at === null
           ? await sampleWorkerProcesses(snapshot.generation.pid, snapshot.generation_process_started_at, check) : null
       };
       printResult(parsed, result, () => [
         `${worker} · ${active ? formatWorkerTurn(now, active) : "no active turn"}`,
         lastTool ? `Last tool: ${displayText(lastTool)}` : "No tool recorded.",
-        `${snapshot.queued_inputs} queued`,
+        `${snapshot.queued_inputs} queued${snapshot.waiting_steers ? ` · ${snapshot.waiting_steers} steer waiting` : ""}`,
+        ...steerReceipts.map(row => `Steer ${displayText(row.request_id, 80)} · ${row.status ?? "unknown"}` +
+          (row.how ? ` · ${row.how.replaceAll("_", " ")}` : "") +
+          (row.error ? ` · ${displayText(row.error, 80).replaceAll("_", " ")}` : "")),
         ...(result.processes ?? []).map(sample => `  pid ${sample.pid} · ${sample.cpu_percent}% CPU`)
       ].join("\n"));
       return;

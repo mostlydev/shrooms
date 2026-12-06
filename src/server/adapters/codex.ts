@@ -137,7 +137,7 @@ export class CodexAdapter implements HarnessAdapter {
   constructor(private readonly options: CodexAdapterOptions = {}) {}
   capabilities(): Capabilities {
     const supported = process.platform !== "win32";
-    return { prompt: supported, resume: supported, interrupt: supported, approvals: supported };
+    return { prompt: supported, steer: supported, resume: supported, interrupt: supported, approvals: supported };
   }
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void,
     signal?: AbortSignal): Promise<WorkerHandle> {

@@ -40,7 +40,7 @@ export class GrokAdapter implements HarnessAdapter {
   constructor(private readonly options: GrokAdapterOptions = {}) {}
   capabilities(): Capabilities {
     const supported = process.platform !== "win32";
-    return { prompt: supported, resume: supported, interrupt: supported, approvals: false };
+    return { prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: false };
   }
 
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void, signal?: AbortSignal): Promise<WorkerHandle> {

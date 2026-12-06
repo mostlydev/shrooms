@@ -99,7 +99,7 @@ export class ClaudeAdapter implements HarnessAdapter {
   capabilities(): Capabilities {
     const supported = process.platform !== "win32";
     // Claude takes no input mid-turn (a message sent while busy waits for its own turn), so prompt but no steer.
-    return { prompt: supported, resume: supported, interrupt: supported, approvals: supported };
+    return { prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: supported };
   }
 
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void, signal?: AbortSignal): Promise<WorkerHandle> {

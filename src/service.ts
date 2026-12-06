@@ -533,6 +533,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "worker_held",
   "worker_attention",
   "worker_interrupted",
+  "worker_steered",
   "pane_handoff",
   "message_sent",
   "room_closing",
@@ -6231,6 +6232,8 @@ export class TalkingStickService {
   recordWorkerInterrupt(input: {
     cwd: string;
     room_id?: string | null;
+    event_type?: "worker_interrupted" | "worker_steered";
+    request_id?: string;
     actor: string;
     keeper_alias?: string | null;
     target_agent_id?: string | null;
@@ -6241,17 +6244,23 @@ export class TalkingStickService {
       : this.workerRoom(input.cwd);
     if (!room) return null;
     return this.writeTransaction(() => {
+      if (input.event_type === "worker_steered" && input.request_id) {
+        const existing = this.db.prepare<[string, string], { event_seq: number }>(`SELECT event_seq FROM room_events
+          WHERE room_id = ? AND event_type = 'worker_steered' AND json_extract(payload_json, '$.request_id') = ?`)
+          .get(room.room_id, input.request_id);
+        if (existing) return { room_id: room.room_id, event_seq: existing.event_seq };
+      }
       const seq = this.appendEvent({
         room_id: room.room_id,
         turn_id: room.turn_id,
-        event_type: "worker_interrupted",
+        event_type: input.event_type ?? "worker_interrupted",
         from_agent_id: input.actor,
         to_agent_id: input.target_agent_id ?? null,
         handoff: null,
         reason: null,
         created_at: this.now().toISOString(),
         keeper_alias: input.keeper_alias ?? undefined,
-        payload: { body: input.body, delivery_hint: "normal" }
+        payload: { body: input.body, delivery_hint: "normal", ...(input.request_id ? { request_id: input.request_id } : {}) }
       });
       return { room_id: room.room_id, event_seq: seq };
     });
@@ -10793,7 +10802,7 @@ export class TalkingStickService {
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
       row.event_type.startsWith("room_") || row.event_type === "keeper_changed" ||
       row.event_type === "worker_held" || row.event_type === "worker_attention" ||
-      row.event_type === "worker_interrupted" || row.event_type === "pane_handoff" ? stored
+      row.event_type === "worker_interrupted" || row.event_type === "worker_steered" || row.event_type === "pane_handoff" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {

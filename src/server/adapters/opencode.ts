@@ -31,7 +31,7 @@ export class OpencodeAdapter implements HarnessAdapter {
 
   capabilities(): Capabilities {
     const supported = process.platform === "darwin" || process.platform === "linux";
-    return { prompt: supported, resume: supported, interrupt: supported, approvals: supported };
+    return { prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: supported };
   }
 
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void, signal?: AbortSignal): Promise<WorkerHandle> {

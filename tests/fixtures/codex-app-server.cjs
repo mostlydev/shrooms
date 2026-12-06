@@ -40,6 +40,15 @@ input.on("line", line => {
     reply(m.id, { thread: { id: thread, status: { type: m.method === "thread/resume" && mode === "unload-stays-unloaded" ? "notLoaded" : "idle" } }, approvalPolicy: mode === "unsafe" ? "never" : m.params.approvalPolicy,
       sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[m.params.sandbox], networkAccess: false,
         writableRoots: m.params.config["sandbox_workspace_write.writable_roots"] || [] } });
+    if (m.method === "thread/start" && mode === "steer-turn-event") {
+      const gate = setInterval(() => {
+        if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;
+        clearInterval(gate);
+        turn = `turn-${++counter}`;
+        notify("turn/started", { turn: { id: turn, status: "inProgress" } });
+      }, 10);
+      gate.unref();
+    }
     if (m.method === "thread/start" && mode === "unsupported") setTimeout(() => output({ id: 9,
       method: "item/tool/requestUserInput", params: { threadId: thread } }), 5);
     return;

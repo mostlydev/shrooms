@@ -283,6 +283,30 @@ or unsupported interrupts never restart the worker unless `--or-restart` is
 passed (which requests a restart on the same session without `--fresh`, only if
 the worker is still on the authorized generation and `desired_version`).
 
+Use `tt server steer <worker> <text>` or `tt server steer <worker> --stdin` to
+give a worker a new direction. In chat use `/worker steer <worker> <text>`.
+The operator or the room's verified designated keeper can steer. The body
+must be non-empty and at most 8 KiB of UTF-8 text. Codex can accept a steer
+into its exact running turn. Other harnesses take it as the first prompt of
+the next turn, before ordinary waiting room inputs. An idle worker starts
+a turn immediately. A steer is not an answer to a permission prompt.
+
+Use `--interrupt` before the chat text or as a CLI option to request a
+confirmed interrupt first. If it is not confirmed, no steer is sent. A
+steer never restarts a worker, carries over to another generation or retries
+an ambiguous write. If a restart is needed, restart or interrupt separately
+and send a new steer once the worker returns.
+
+The command waits briefly (override with `--timeout S`) and returns the delivery
+receipt or a queued request ID. Use `tt server steer --status <request-id>
+[--wait S] [--json]` for the final receipt. Accepted means the harness started
+or joined a turn, not that the worker acted. Waiting steers are counted
+separately in server status, `tt server turn` and chat `/who`. The turn view
+also lists the latest ten receipts without their bodies. The body is cleared
+from the control row when settled. The authorized room gets a
+`worker_steered` event with the outcome and a bounded excerpt that wakes
+nobody. Steer receipts are not visitor replies and do not use `tt room replies`.
+
 ## Upgrade workers from 0.33
 
 For a worker with a Keychain environment reference or model API credentials, record its options.

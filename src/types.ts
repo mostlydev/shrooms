@@ -175,6 +175,7 @@ export type EventType =
   | "worker_held"
   | "worker_attention"
   | "worker_interrupted"
+  | "worker_steered"
   | "pane_handoff"
   | "message_sent";
 

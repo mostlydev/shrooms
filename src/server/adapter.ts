@@ -8,6 +8,8 @@ export type Harness = "claude" | "codex" | "grok" | "antigravity" | "opencode";
 /** What an adapter has proven it can do. False means unavailable, never assumed. */
 export interface Capabilities {
   prompt: boolean;
+  /** A proven native mid-turn input path. Absent means next turn only. */
+  steer?: boolean;
   resume: boolean;
   interrupt: boolean;
   approvals: boolean;

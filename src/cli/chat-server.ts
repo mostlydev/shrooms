@@ -62,6 +62,7 @@ export interface HeadlessWorker {
   busy_since: string | null;
   turn?: WorkerTurnStatus;
   queued_inputs: number;
+  waiting_steers?: number;
   oldest_queued_at?: string | null;
   long_tool_at?: string;
   overdue_queue_at?: string;
@@ -216,6 +217,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
         ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,
       ...(busy && worker.generation?.turn ? { turn: worker.generation.turn } : {}),
       queued_inputs: worker.queued_inputs,
+      waiting_steers: worker.waiting_steers,
       oldest_queued_at: worker.oldest_queued_at ?? null,
       ...(busy && worker.long_tool_at ? { long_tool_at: worker.long_tool_at } : {}),
       ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
@@ -315,6 +317,7 @@ export function headlessWhoLines(
       worker.unrestricted ? "unrestricted" : "",
       worker.start_error ?? "",
       waitingLabel(worker.queued_inputs, worker.oldest_queued_at, now),
+      worker.waiting_steers ? `${worker.waiting_steers} steer waiting` : "",
       worker.denied_requests ? `${worker.denied_requests} denied (tt server approvals)` : "",
       worker.uncertain_inputs ? `${worker.uncertain_inputs} uncertain` : ""
     ].filter(Boolean);

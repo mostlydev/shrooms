@@ -4,7 +4,7 @@ import type { ProcessMetadata } from "../types.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharingGenerations, type ManagedGuard, type WorkerGcTarget } from "./membership-gc.js";
-import type { DesiredState, GenerationRow, HoldReason } from "./state.js";
+import type { DesiredState, GenerationRow, HoldReason, SteerMode, SteerOutcome } from "./state.js";
 import { holdRemedy, removeRemedy, staleLabel, staleReason, type StaleReason } from "./hold-remedy.js";
 import { sanitizeRpcFailure, type Harness, type InterruptOutcome, type SanitizedRpcFailure } from "./adapter.js";
 import { displayText } from "./approval-detail.js";
@@ -79,6 +79,10 @@ export interface RoomBridge {
   flushHoldNotices?(): Promise<void>;
   /** Records one room event for a headless worker interrupt action. */
   recordWorkerInterrupt?(input: WorkerInterruptNotice): { room_id: string; event_seq: number } | null;
+  recordWorkerSteer?(input: {
+    cwd: string; room_id: string | null; actor: string; keeper_alias: string | null; worker_id: string;
+    outcome: SteerOutcome; how: SteerMode | null; text: string | null; request_id: string;
+  }): { room_id: string; event_seq: number } | null;
   /** Revalidates a queued control request's keeper incarnation, room designation, and live native-room scope at dispatch. */
   verifyWorkerOperator?(input: {
     cwd: string;
@@ -352,6 +356,14 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
         actor: input.actor,
         keeper_alias: input.keeper_alias,
         body: workerInterruptNoticeText(input)
+      });
+    },
+    recordWorkerSteer(input) {
+      const who = input.keeper_alias ? `keeper ${input.keeper_alias}` : input.actor;
+      const result = input.outcome === "accepted" ? input.how?.replaceAll("_", " ") ?? "accepted" : input.outcome.replaceAll("_", " ");
+      const text = input.text?.trim() ? `: ${displayText(input.text.trim(), 200)}` : "";
+      return service.recordWorkerInterrupt({
+        ...input, event_type: "worker_steered", body: `${who} steer for ${input.worker_id} · ${result}${text}`
       });
     },
     verifyWorkerOperator(input) {

@@ -5,7 +5,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, WorkerRow } from "./state.js";
+import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, SteerMode, SteerOutcome, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
@@ -164,6 +164,7 @@ export class Server {
   private readonly starting = new Set<string>();
   private readonly stopping = new Set<string>();
   private readonly interrupting = new Set<string>();
+  private readonly promptWriting = new Set<string>();
   /** In-flight background control tasks, at most one per worker. */
   private readonly controlInFlight = new Map<string, Promise<void>>();
   /** Handles with an unsettled timed-out control write; no overlapping writes may start on them. */
@@ -309,6 +310,9 @@ export class Server {
       });
     }
     this.store.pruneOrphanedWorkerRecords();
+    for (const request of this.store.runningSteers()) {
+      this.finishInterruptedSteer(request, "daemon_restarted");
+    }
     this.store.failRunningControlRequests(this.at());
     this.reconciled = true;
     this.ticksSinceStartup = 0;
@@ -341,24 +345,33 @@ export class Server {
    * Requests for distinct workers may run concurrently, while requests targeting the
    * same worker are strictly serialized and never overlap a wedged control write.
    */
-  startControlRequests(): boolean {
+  startControlRequests(onlyWorker?: string): boolean {
     if (this.shuttingDown) return false;
     const pending = this.store.pendingControlRequests();
     if (!pending.length) return false;
     let started = false;
     for (const request of pending) {
       const workerId = request.worker_id;
-      if (this.interrupting.has(workerId) || this.controlInFlight.has(workerId)) continue;
+      if (onlyWorker && workerId !== onlyWorker) continue;
+      if (this.interrupting.has(workerId) || this.controlInFlight.has(workerId) || this.promptWriting.has(workerId)) continue;
+      if (request.kind === "steer" && !this.canDispatchSteer(request)) continue;
       const liveHandle = this.handles.get(workerId);
       if (liveHandle && (this.blockedControlHandles.has(liveHandle) || liveHandle.pendingControlWrite?.())) continue;
       if (!this.store.claimControlRequest(request.request_id, this.at())) continue;
       this.interrupting.add(workerId);
       started = true;
       let task!: Promise<void>;
-      task = this.executeClaimedControlRequest(request).finally(() => {
+      task = this.executeClaimedControlRequest(request).catch(() => {
+        if (!this.store.db.open || request.kind !== "steer") return;
+        const current = this.store.controlRequest(request.request_id);
+        this.finishSteer(request, current?.input_id ? "uncertain" : "not_delivered", {
+          error: "control_failed", showText: false
+        });
+      }).finally(() => {
         if (this.controlInFlight.get(workerId) === task) this.controlInFlight.delete(workerId);
-        if (!this.shuttingDown && this.store.pendingControlRequests().length > 0) {
-          this.requestTick?.();
+        if (!this.shuttingDown) {
+          this.drain(workerId);
+          if (this.store.pendingControlRequests().length > 0) this.requestTick?.();
         }
       });
       this.controlInFlight.set(workerId, task);
@@ -380,10 +393,241 @@ export class Server {
     }
   }
 
+  private revalidateControlAuthority(request: ControlRequestRow, spec: WorkerSpec, handle: WorkerHandle): boolean {
+    if (request.authorized_is_operator === 1) return true;
+    if (!this.bridge?.verifyWorkerOperator || !request.authorized_room_id || !request.authorized_process_json) return false;
+    try {
+      this.bridge.verifyWorkerOperator({
+        cwd: spec.cwd,
+        agent_id: request.actor,
+        is_operator: false,
+        process_metadata: JSON.parse(request.authorized_process_json) as import("../types.js").ProcessMetadata,
+        expected_room_id: request.authorized_room_id,
+        expected_keeper_alias: request.keeper_alias,
+        live_generation: {
+          harness: spec.harness, session_id: handle.sessionId(), pid: handle.pid,
+          process_started_at: handle.processStartedAt
+        }
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private blockControlWrite(workerId: string, handle: WorkerHandle, pending: Promise<unknown>): void {
+    this.blockedControlHandles.add(handle);
+    const settled = () => {
+      const latest = handle.pendingControlWrite?.();
+      if (latest && latest !== pending) {
+        this.blockControlWrite(workerId, handle, latest);
+        return;
+      }
+      this.blockedControlHandles.delete(handle);
+      if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
+    };
+    void pending.then(settled, settled);
+  }
+
+  private async performInterrupt(workerId: string, handle: WorkerHandle, turnId: string | null):
+    Promise<{ outcome: InterruptOutcome; error: string | null }> {
+    const pending = Promise.resolve().then(() => handle.interrupt(turnId ?? undefined));
+    try {
+      const outcome = await boundedControl(pending, this.controlTimeoutMs);
+      if (outcome === CONTROL_TIMEOUT) {
+        this.blockControlWrite(workerId, handle, pending);
+        return { outcome: "unconfirmed", error: "control_timeout" };
+      }
+      const write = handle.pendingControlWrite?.();
+      if (write) this.blockControlWrite(workerId, handle, write);
+      return { outcome, error: null };
+    } catch {
+      const write = handle.pendingControlWrite?.();
+      if (write) this.blockControlWrite(workerId, handle, write);
+      return { outcome: "unconfirmed", error: null };
+    }
+  }
+
+  private steerFenceError(request: ControlRequestRow, worker: WorkerRow | null, handle: WorkerHandle | undefined): string | null {
+    if (worker?.restart_next || (handle && handle.generation !== request.authorized_generation)) return "worker_restarted";
+    if (!worker || worker.desired !== "running" || worker.hold_reason || this.stopping.has(request.worker_id)) return "not_running";
+    if (!handle) return request.authorized_generation === null ? "not_running" : "worker_restarted";
+    if (worker.desired_version !== request.authorized_desired_version) return "not_running";
+    return null;
+  }
+
+  private canDispatchSteer(request: ControlRequestRow): boolean {
+    const worker = this.store.worker(request.worker_id);
+    const handle = this.handles.get(request.worker_id);
+    if (this.steerFenceError(request, worker, handle)) return true;
+    const spec = JSON.parse(worker!.spec_json) as WorkerSpec;
+    if (!this.revalidateControlAuthority(request, spec, handle!)) return true;
+    if (this.probeUnknown.has(request.worker_id) || this.turnObservation.get(request.worker_id)?.phase === "permission") return false;
+    const state = this.reportedState.get(request.worker_id) ?? "idle";
+    if (state === "idle") return true;
+    if (state !== "busy") return false;
+    return request.interrupt_first === 1 || (request.delivery_mode !== "next_turn" &&
+      this.adapters[spec.harness]?.capabilities().steer === true && this.activeTurn.has(request.worker_id));
+  }
+
+  private finishSteer(request: ControlRequestRow, outcome: SteerOutcome, opts: {
+    error?: string | null; nativeTurnId?: string | null; showText?: boolean;
+  } = {}): void {
+    const current = this.store.controlRequest(request.request_id);
+    if (!current || (current.state !== "pending" && current.state !== "running")) return;
+    let eventSeq: number | null = null;
+    const worker = this.store.worker(current.worker_id);
+    const handle = this.handles.get(current.worker_id);
+    if (worker && current.authorized_room_id) {
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      const canShowText = opts.showText !== false && (current.authorized_is_operator === 1 ||
+        (handle && handle.generation === current.authorized_generation && this.revalidateControlAuthority(current, spec, handle)));
+      try {
+        eventSeq = this.bridge?.recordWorkerSteer?.({
+          cwd: spec.cwd, room_id: current.authorized_room_id, actor: current.actor,
+          keeper_alias: current.keeper_alias, worker_id: current.worker_id, outcome, how: current.delivery_mode,
+          request_id: current.request_id, text: canShowText ? current.steer_text : null
+        })?.event_seq ?? null;
+      } catch { /* A room write failure must not change the receipt or replay the steer. */ }
+    }
+    this.store.completeControlRequest(current.request_id, {
+      state: outcome === "accepted" ? "completed" : "failed",
+      outcome, generation: current.authorized_generation, native_turn_id: opts.nativeTurnId ?? null,
+      error: opts.error ?? null, room_event_seq: eventSeq, finished_at: this.at()
+    });
+  }
+
+  private finishInterruptedSteer(request: ControlRequestRow, error: string): void {
+    const input = request.input_id && request.authorized_generation !== null
+      ? this.store.inputRow(request.input_id, request.worker_id, request.authorized_generation) : null;
+    if (input?.state === "accepted" || input?.state === "completed") {
+      this.finishSteer(request, "accepted", { nativeTurnId: input.native_turn_id, showText: false });
+    } else {
+      this.finishSteer(request, request.input_id ? "uncertain" : "not_delivered", { error, showText: false });
+    }
+  }
+
+  private observeSteerInput(workerId: string, generation: number, inputId: string | undefined): void {
+    if (!inputId) return;
+    const request = this.store.steerForInput(inputId);
+    if (request?.worker_id !== workerId || request.authorized_generation !== generation) return;
+    const input = this.store.inputRow(inputId, workerId, generation);
+    if (input?.state === "accepted" || input?.state === "completed") {
+      this.finishSteer(request, "accepted", { nativeTurnId: input.native_turn_id });
+    } else if (input?.state === "uncertain") {
+      this.finishSteer(request, "uncertain", { error: "harness_unconfirmed" });
+    }
+  }
+
+  private async executeSteer(request: ControlRequestRow): Promise<void> {
+    const workerId = request.worker_id;
+    const worker = this.store.worker(workerId);
+    const handle = this.handles.get(workerId);
+    const invalid = this.steerFenceError(request, worker, handle);
+    if (invalid || !worker || !handle || !request.steer_text) {
+      this.finishSteer(request, "not_delivered", { error: invalid ?? "invalid_request", showText: false });
+      return;
+    }
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    const capabilities = this.adapters[spec.harness]?.capabilities();
+    const authorized = () => this.revalidateControlAuthority(request, spec, handle);
+    if (!authorized()) {
+      this.finishSteer(request, "not_delivered", { error: "authorization_revoked", showText: false });
+      return;
+    }
+    if (!capabilities?.prompt) {
+      this.finishSteer(request, "not_delivered", { error: "unsupported" });
+      return;
+    }
+
+    let how: SteerMode = "next_turn";
+    const state = () => this.reportedState.get(workerId) ?? "idle";
+    if (state() === "busy" && request.interrupt_first === 1) {
+      const result = capabilities.interrupt
+        ? await this.performInterrupt(workerId, handle, this.activeTurn.get(workerId) ?? null)
+        : { outcome: "unsupported", error: null };
+      if (result.outcome === "interrupted") {
+        for (const approval of this.store.pendingApprovals()) {
+          if (approval.worker_id === workerId && approval.generation === handle.generation) {
+            this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+          }
+        }
+        how = "after_interrupt";
+        // An ACP turn can report completion before the outstanding write's
+        // callback settles. Keep the control fence through the actual write.
+        const pendingCancel = handle.pendingControlWrite?.();
+        if (pendingCancel) {
+          const settled = await boundedControl(pendingCancel.then(() => true, () => false), this.controlTimeoutMs);
+          if (settled !== true) {
+            this.finishSteer(request, "not_delivered", { error: "interrupt_write_unconfirmed" });
+            return;
+          }
+        }
+      } else if (result.outcome !== "not_busy" || state() !== "idle") {
+        this.finishSteer(request, "not_delivered", { error: result.error ?? `interrupt_${result.outcome}` });
+        return;
+      }
+    } else if (state() === "busy" && capabilities.steer && request.delivery_mode !== "next_turn" && this.activeTurn.has(workerId)) {
+      how = "steered";
+    }
+
+    // Nothing except the exact generation, running state and keeper proof
+    // captured here can authorize the write after an awaited interrupt.
+    const latest = this.store.worker(workerId);
+    const sameHandle = this.handles.get(workerId) === handle;
+    const fenceError = sameHandle ? this.steerFenceError(request, latest, handle) : "worker_restarted";
+    if (this.shuttingDown || fenceError || !authorized()) {
+      this.finishSteer(request, "not_delivered", { error: fenceError ?? (this.shuttingDown ? "daemon_stopping" : "authorization_revoked"),
+        showText: false });
+      return;
+    }
+    const running = how === "steered" ? state() === "busy" && this.activeTurn.has(workerId) : state() === "idle";
+    if (!running || this.probeUnknown.has(workerId) || this.turnObservation.get(workerId)?.phase === "permission" ||
+        this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) {
+      if (request.interrupt_first === 1) this.finishSteer(request, "not_delivered", { error: "worker_not_ready" });
+      else this.store.requeueUnwrittenSteer(request.request_id);
+      return;
+    }
+
+    const mode: InputMode = how === "steered" ? "steer" : "start_turn";
+    const inputId = this.newId();
+    this.store.transaction(() => {
+      this.store.journalInput({ input_id: inputId, worker_id: workerId, generation: handle.generation,
+        mode, source: "steer", created_at: this.at() });
+      this.store.linkSteerInput(request.request_id, inputId, how);
+    });
+    const who = request.keeper_alias ? `keeper ${request.keeper_alias}` : request.actor;
+    const body = request.steer_text.split(/\r\n?|\n/).map(line => `  ${line}`).join("\n");
+    const pending = this.dispatchInput(handle, workerId, inputId, `[talking-stick] Steer from ${who}\n${body}\n[/talking-stick]`, mode);
+    const dispatch = await boundedControl(pending, this.controlTimeoutMs);
+    if (dispatch === CONTROL_TIMEOUT) {
+      this.blockControlWrite(workerId, handle, pending);
+      this.observeSteerInput(workerId, handle.generation, inputId);
+      this.store.updateInput(inputId, workerId, handle.generation, "uncertain", this.at());
+      this.finishSteer(request, "uncertain", { error: "steer_timeout" });
+      return;
+    }
+    this.observeSteerInput(workerId, handle.generation, inputId);
+    if (dispatch.outcome === "rejected") {
+      // The adapter's rejected outcome is definite: no delivery to a turn.
+      // A different eligible turn is the only retry target, never this one.
+      if (how === "steered" && this.store.requeueUnwrittenSteer(request.request_id)) return;
+      this.finishSteer(request, "rejected", { error: "harness_rejected" });
+    } else if (dispatch.outcome === "uncertain") {
+      this.finishSteer(request, "uncertain", { error: "harness_unconfirmed" });
+    }
+    // Written/queued stays running until a linked turn start or input
+    // acknowledgement arrives. That is a receipt, not a retry reservation.
+  }
+
   private async executeClaimedControlRequest(request: ControlRequestRow): Promise<void> {
     const workerId = request.worker_id;
     let shouldDrain = false;
     try {
+      if (request.kind === "steer") {
+        await this.executeSteer(request);
+        return;
+      }
       if (request.kind !== "interrupt") {
         this.store.completeControlRequest(request.request_id, {
           state: "failed", outcome: "unsupported", error: `unknown_kind:${request.kind}`, finished_at: this.at()
@@ -432,32 +676,8 @@ export class Server {
 
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
 
-      const revalidateAuthority = (currentSpec: WorkerSpec, currentHandle: WorkerHandle): boolean => {
-        if (request.authorized_is_operator === 1) return true;
-        if (!this.bridge?.verifyWorkerOperator || !request.authorized_room_id || !request.authorized_process_json) {
-          return false;
-        }
-        try {
-          const processMetadata = JSON.parse(request.authorized_process_json) as import("../types.js").ProcessMetadata;
-          this.bridge.verifyWorkerOperator({
-            cwd: currentSpec.cwd,
-            agent_id: request.actor,
-            is_operator: false,
-            process_metadata: processMetadata,
-            expected_room_id: request.authorized_room_id,
-            expected_keeper_alias: request.keeper_alias,
-            live_generation: {
-              harness: currentSpec.harness,
-              session_id: currentHandle.sessionId(),
-              pid: currentHandle.pid,
-              process_started_at: currentHandle.processStartedAt
-            }
-          });
-          return true;
-        } catch {
-          return false;
-        }
-      };
+      const revalidateAuthority = (currentSpec: WorkerSpec, currentHandle: WorkerHandle): boolean =>
+        this.revalidateControlAuthority(request, currentSpec, currentHandle);
 
       // Revalidate keeper incarnation, room designation, and native room scope at dispatch.
       if (!revalidateAuthority(spec, handle)) {
@@ -484,45 +704,10 @@ export class Server {
         return;
       }
 
-      let outcome: InterruptOutcome;
-      let completionError: string | null = null;
-      if (!this.adapters[spec.harness]?.capabilities().interrupt) {
-        outcome = "unsupported";
-      } else {
-        const interruptPromise = Promise.resolve().then(() => handle.interrupt(activeTurnId ?? undefined));
-        try {
-          const result = await boundedControl(interruptPromise, this.controlTimeoutMs);
-          if (result === CONTROL_TIMEOUT) {
-            outcome = "unconfirmed";
-            completionError = "control_timeout";
-            this.blockedControlHandles.add(handle);
-            void interruptPromise.then(
-              () => {
-                this.blockedControlHandles.delete(handle);
-                if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
-              },
-              () => {
-                this.blockedControlHandles.delete(handle);
-                if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
-              }
-            );
-          } else {
-            outcome = result;
-            const pendingWrite = handle.pendingControlWrite?.() ?? null;
-            if (pendingWrite) {
-              this.blockedControlHandles.add(handle);
-              void pendingWrite.finally(() => {
-                if (!handle.pendingControlWrite?.()) {
-                  this.blockedControlHandles.delete(handle);
-                  if (!this.shuttingDown) { this.drain(workerId); this.requestTick?.(); }
-                }
-              });
-            }
-          }
-        } catch {
-          outcome = "unconfirmed";
-        }
-      }
+      const { outcome, error: interruptError } = this.adapters[spec.harness]?.capabilities().interrupt
+        ? await this.performInterrupt(workerId, handle, activeTurnId)
+        : { outcome: "unsupported" as const, error: null };
+      let completionError: string | null = interruptError;
 
       const stillSameHandle = !this.shuttingDown && this.handles.get(workerId) === handle &&
         handle.generation === request.authorized_generation;
@@ -1464,9 +1649,11 @@ export class Server {
         break;
       case "input":
         this.store.updateInput(event.input_id, workerId, generation, event.outcome, at, event.native_turn_id);
+        this.observeSteerInput(workerId, generation, event.input_id);
         break;
       case "turn_started": {
         if (event.input_id) this.store.updateInput(event.input_id, workerId, generation, "accepted", at, event.native_turn_id);
+        this.observeSteerInput(workerId, generation, event.input_id);
         const observed = this.turnObservation.get(workerId);
         if (observed?.nativeId === event.native_turn_id) break;
         const turn = observed?.nativeId === null ? observed : new TurnObservation(at);
@@ -1476,6 +1663,7 @@ export class Server {
         this.reportedState.set(workerId, "busy");
         this.stateVersion.set(workerId, (this.stateVersion.get(workerId) ?? 0) + 1);
         this.observeTurn(workerId, generation, at, turn, "busy");
+        this.drain(workerId);
         break;
       }
       case "activity": {
@@ -1491,6 +1679,7 @@ export class Server {
         turn.activity(event.kind, event.activity_id, at, event.detail?.tool?.slice(0, 160));
         if (event.kind !== "session_update") this.logTurn(workerId, event.kind, at, event.detail);
         this.observeTurn(workerId, generation, at, turn);
+        if (event.kind === "permission_resolved") this.drain(workerId);
         break;
       }
       case "turn_completed": {
@@ -1546,7 +1735,8 @@ export class Server {
           }
           // Undelivered, the worker may still be waiting on the prompt: it is
           // held and stopped, its turn left uncertain, and nothing is resent.
-          if (answer === "delivered" || this.handles.get(workerId) !== handle) return;
+          if (answer === "delivered") { this.drain(workerId); return; }
+          if (this.handles.get(workerId) !== handle) return;
           this.store.hold(workerId, "deny_undelivered", this.at());
           this.stopHandle(workerId, handle).catch(() => {});
         });
@@ -1583,6 +1773,7 @@ export class Server {
           }
           this.observeTurn(workerId, generation, at, turn);
         }
+        this.drain(workerId);
         break;
       }
       case "state":
@@ -1630,6 +1821,9 @@ export class Server {
     if (delivery?.generation === handle.generation) {
       this.deliveryTokens.delete(workerId);
       this.forgetRoomGeneration(delivery.address, hashToken(delivery.token), workerId);
+    }
+    for (const request of this.store.workerSteers(workerId, handle.generation)) {
+      this.finishInterruptedSteer(request, "worker_restarted");
     }
     const { uncertain } = this.store.endGeneration(workerId, handle.generation, this.at(), exit);
     this.store.audit(this.at(), "server", "exit", workerId, { generation: handle.generation, ...exit, uncertain });
@@ -1694,7 +1888,6 @@ export class Server {
 
   /** Writes journalled envelopes in order, one at a time per worker. */
   private drain(workerId: string): void {
-    if (!this.bridge) return;
     const previous = this.draining.get(workerId) ?? Promise.resolve();
     const next = previous.then(() => this.drainOnce(workerId)).catch(() => {});
     this.draining.set(workerId, next);
@@ -1702,11 +1895,14 @@ export class Server {
 
   private async drainOnce(workerId: string): Promise<void> {
     for (;;) {
+      if (this.startControlRequests(workerId)) return;
       const handle = this.handles.get(workerId);
       const worker = this.store.worker(workerId);
       const token = this.deliveryTokens.get(workerId);
       if (!handle || !worker || !token || token.generation !== handle.generation || !this.bridge) return;
-      if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId) || this.interrupting.has(workerId) || this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) return;
+      if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
+          this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.blockedControlHandles.has(handle) ||
+          handle.pendingControlWrite?.()) return;
       const input = this.store.nextIntake(workerId, handle.generation);
       if (!input) return;
       const text = this.intakeText.get(input.input_id);
@@ -1733,10 +1929,13 @@ export class Server {
       this.store.updateInput(input.input_id, workerId, handle.generation, "dispatching", this.at());
       const version = this.stateVersion.get(workerId) ?? 0;
       let outcome: InputOutcome;
+      this.promptWriting.add(workerId);
       try {
         outcome = await handle.submit({ input_id: input.input_id, text, mode: busy ? "steer" : "start_turn" });
       } catch {
         outcome = "uncertain";
+      } finally {
+        this.promptWriting.delete(workerId);
       }
       this.intakeText.delete(input.input_id);
       this.store.updateInput(input.input_id, workerId, handle.generation, outcome, this.at());
@@ -1799,6 +1998,10 @@ export class Server {
     await bounded(Promise.allSettled([...this.pendingStarts.values()].map((pending) => pending.done)), waitMs);
     for (const workerId of [...this.startRetries.keys()]) this.cancelPendingRetry(workerId, "stopped");
     await Promise.allSettled([...this.handles.entries()].map(([workerId, handle]) => this.stopHandle(workerId, handle)));
+    for (const request of this.store.runningSteers()) this.finishInterruptedSteer(request, "daemon_stopping");
+    for (const request of this.store.pendingControlRequests()) {
+      if (request.kind === "steer") this.finishSteer(request, "not_delivered", { error: "daemon_stopping", showText: false });
+    }
     this.store.failRunningControlRequests(this.at(), "daemon_stopping");
   }
 
@@ -1827,10 +2030,13 @@ export class Server {
     // Recorded before the write, so a crash while writing leaves it uncertain.
     this.store.updateInput(inputId, workerId, generation, "dispatching", this.at());
     let outcome: InputOutcome;
+    this.promptWriting.add(workerId);
     try {
       outcome = await handle.submit({ input_id: inputId, text, mode });
     } catch {
       outcome = "uncertain";
+    } finally {
+      this.promptWriting.delete(workerId);
     }
     this.store.updateInput(inputId, workerId, generation, outcome, this.at());
     if ((outcome === "accepted" || outcome === "written") && mode === "start_turn" && !busy &&
@@ -1840,6 +2046,7 @@ export class Server {
       this.startTurnLog(workerId, handle, at);
       this.observeTurn(workerId, generation, at, undefined, "busy");
     }
+    if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
     return { input_id: inputId, outcome };
   }
 
