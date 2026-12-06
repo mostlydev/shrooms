@@ -1379,7 +1379,18 @@
     return row;
   }
 
+  /** Use the same send path as the button, including the theme's submission guards. */
+  function bindComposerSend(textarea, sendButton) {
+    textarea.addEventListener("keydown", function (event) {
+      if (event.defaultPrevented || event.key !== "Enter" || event.shiftKey || event.altKey ||
+          event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      if (!event.repeat && !sendButton.disabled) sendButton.click();
+    });
+  }
+
   root.RoomsPortal = {
+    bindComposerSend: bindComposerSend,
     connect: connect,
     keeperOpenMenu: keeperOpenMenu,
     keeperOpenPicker: keeperOpenPicker,

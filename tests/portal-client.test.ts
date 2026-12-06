@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 
 interface Member { id: string; harness?: string; worker_id?: string | null }
 interface Room { id: string; name: string; agents: Member[] }
@@ -16,6 +16,10 @@ interface StreamState {
   sets: Array<{ name: string; members?: unknown[] }>; shared_goals: Array<{ id: string; status?: string }>;
 }
 interface Client {
+  bindComposerSend(
+    textarea: { addEventListener(type: "keydown", callback: (event: Record<string, unknown>) => void): void },
+    button: { click(): void; disabled: boolean }
+  ): void;
   memberLabel(member: Member | string, room?: Room | null): string;
   memberLabelAcrossRooms(member: Member | string, room?: Room | null): string;
   memberDetail(member: Member | string): string;
@@ -38,6 +42,29 @@ const agent = (id: string): Member => ({ id, harness: id.split(":", 1)[0]! });
 const room = (name: string, ...ids: string[]): Room => ({ id: `room-${name}`, name, agents: ids.map(agent) });
 const state = (rooms: Room[], workers: Worker[] = []): State => ({
   rooms: new Map(rooms.map(entry => [entry.id, entry])), workers: new Map(workers.map(entry => [entry.id, entry]))
+});
+
+test("composer keyboard sends share the button path and leave newline, IME, and handled keys alone", () => {
+  let onKey!: (event: Record<string, unknown>) => void;
+  const button = { click: vi.fn(), disabled: false };
+  client.bindComposerSend({ addEventListener: (_, fn) => { onKey = fn; } }, button);
+  const press = (init: Record<string, unknown> = {}) => {
+    const preventDefault = vi.fn();
+    onKey({ key: "Enter", ...init, preventDefault });
+    return preventDefault;
+  };
+  for (const modifiers of [{}, { metaKey: true }, { ctrlKey: true }]) {
+    expect(press(modifiers)).toHaveBeenCalledOnce();
+  }
+  expect(button.click).toHaveBeenCalledTimes(3);
+  for (const event of [{ shiftKey: true }, { altKey: true }, { isComposing: true }, { keyCode: 229 },
+    { defaultPrevented: true }, { key: "a" }]) {
+    expect(press(event)).not.toHaveBeenCalled();
+  }
+  expect(press({ repeat: true })).toHaveBeenCalledOnce();
+  button.disabled = true;
+  expect(press()).toHaveBeenCalledOnce();
+  expect(button.click).toHaveBeenCalledTimes(3);
 });
 
 test("a member is named by its harness when it is the only one of that harness in the room", () => {

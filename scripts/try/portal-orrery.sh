@@ -208,7 +208,7 @@ Stop the portal with Ctrl+C.
 Run it as: scripts/try-pr <PR>@<SHA> portal-orrery --no-chat
 
 What to look for:
-  - Header: the mushroom-cap glyph beside "shrooms", "3 rooms · 2 keepers", and "Live".
+  - Header: the mushroom-cap glyph beside "shrooms", "3 rooms · 2 keepers", and "Live". No theme switcher.
   - Fleet: a dotted ring "desk" (codex · 1 room) with the room "room" on it; a dotted amber ring "spare"
     (unreachable · codex · 0 rooms); a dashed "No keeper" ring with beta and gamma. Rooms are domed caps with
     one arc per member. "room" has a red outline, a red "1" badge and an amber "1" badge; beta has an amber badge.
@@ -232,16 +232,16 @@ What to look for:
     the Members list and Add member button.
 
 Steps to try by hand:
-  1. Open "room", keep "To" on "Room · room", type a short message and press Send. Send reads "Sending…" and
-     cannot be clicked twice. The box empties, a line under Send starts with "Posted" (for example
-     "Posted · no recipient was woken" or "Posted · waiting for delivery"), and the message then appears under
+  1. Open "room", keep "To" on "Room · room", type a line, press Shift+Enter, then type a second line.
+     Press Enter to send both lines. Send reads "Sending…" and cannot be clicked twice. The box empties,
+     a line under Send starts with "Posted", and the message then appears under
      "Recent messages" from the stream as yours. Typing in the box again clears the "Posted…" line.
   2. Still in "room", choose "To: claude 1a2b9" (a scratch member with no real harness behind it, so nothing
-     can wake it), type a message and Send. The box empties and the line reads "Posted · recipient not woken".
+     can wake it), type a message and press Cmd+Enter. The box empties and the line reads "Posted · recipient not woken".
      Send says "Send", not "Try again", and the message appears in the room from the stream. If the line
      reads another "Posted…" status instead, note which; the box must still be empty. Sending to "codex"
      (the held worker) may read "Posted · delivery held", also with an empty box.
-  3. Close the room, click "spare" (the unreachable keeper), type a private message and Send. The line reads
+  3. Close the room, click "spare" (the unreachable keeper), type a private message and press Ctrl+Enter. The line reads
      "Not sent: the keeper could not be reached", the words stay in the box, and Send says "Send". If the
      conversation shows your question, its delivery word is "refused".
 Fail if:

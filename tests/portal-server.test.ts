@@ -8,7 +8,7 @@ import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
 import type { PortalStreamEnvelope } from "../src/portal/stream.js";
-import { loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
+import { discoverSwitchableBuiltinThemes, loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
 import { prepareServerRoot } from "../src/server/root.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
@@ -872,13 +872,12 @@ test("CLI supports --themes, --print, and refuses to start rooms portal inside a
   await runCli(["portal", "--print", "--text"]);
   const defaultSummary = output().slice(beforeDefault);
   expect(defaultSummary).toContain("Theme: orrery (Orrery)");
-  expect(defaultSummary).toContain("Switchable in page: orrery, lens");
+  expect(defaultSummary).not.toContain("Switchable in page");
   const beforeDefaultJson = output().length;
   await runCli(["portal", "--theme", "orrery", "--print", "--json"]);
-  expect(JSON.parse(output().slice(beforeDefaultJson))).toMatchObject({
-    theme: { name: "orrery" },
-    switchable: ["orrery", "lens"]
-  });
+  const defaultJson = JSON.parse(output().slice(beforeDefaultJson));
+  expect(defaultJson.theme).toMatchObject({ name: "orrery" });
+  expect(defaultJson.switchable).toBeUndefined();
   expect(printedJson.switchable).toBeUndefined();
   const rememberedDir = path.join(root, "remembered-data");
   fs.mkdirSync(rememberedDir, { recursive: true });
@@ -887,6 +886,13 @@ test("CLI supports --themes, --print, and refuses to start rooms portal inside a
   const beforeRemembered = output().length;
   await runCli(["portal", "--print", "--text"]);
   expect(output().slice(beforeRemembered)).toContain("Theme: basic (Basic)");
+  fs.writeFileSync(path.join(rememberedDir, "portal-state.json"), JSON.stringify({ theme: "lens" }));
+  const beforeShelved = output().length;
+  await runCli(["portal", "--print", "--text"]);
+  expect(output().slice(beforeShelved)).toContain("Theme: orrery (Orrery)");
+  const beforeExplicitLens = output().length;
+  await runCli(["portal", "--theme", "lens", "--print", "--text"]);
+  expect(output().slice(beforeExplicitLens)).toContain("Theme: lens (Lens)");
   vi.stubEnv("TALKING_STICK_DATA_DIR", absentDir);
   expect(fs.existsSync(absentDir)).toBe(false);
 
@@ -1302,6 +1308,21 @@ test("room management removes only the selected member or stopped worker and con
   expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === roomId)).toBe(false);
   expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === beta.room_id)).toBe(true);
   expect(fs.readFileSync(path.join(cwd, "package.json"), "utf8")).toBe("{}");
+});
+
+test("the shipped theme offer shelves Lens and disables the switcher in Orrery", async () => {
+  const { dataDir } = makeFixture();
+  const themes = discoverSwitchableBuiltinThemes();
+  expect(themes.map(theme => theme.manifest.name)).toEqual(["orrery"]);
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery"), themes });
+  const headers = { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" };
+  const meta = await rawRequest(portal.port, { path: "/api/v1/meta", headers });
+  expect(JSON.parse(meta.body)).toMatchObject({ theme: { name: "orrery" }, themes: [] });
+  const response = await rawRequest(portal.port, {
+    method: "POST", path: "/api/v1/theme", headers, body: JSON.stringify({ theme: "lens" })
+  });
+  expect(response.status).toBe(403);
+  expect(JSON.parse(response.body)).toMatchObject({ ok: false, code: "switching_disabled" });
 });
 
 test("in-portal theme switching keeps auth, enforces manifests per active theme, closes SSE streams, and persists the choice", async () => {
