@@ -127,6 +127,72 @@ export function createDefaultKeeperProofRootCapturer(
   };
 }
 
+export interface KeeperAnchorAncestryInput {
+  /** The process the stored keeper inbox is anchored to. */
+  ancestor_pid: number;
+  ancestor_started_at: string;
+  /** The harness process the caller resolves to now. */
+  pid: number;
+  process_started_at: string;
+}
+
+export type KeeperAnchorAncestryChecker = (input: KeeperAnchorAncestryInput) => boolean;
+
+const MAX_ANCHOR_ANCESTRY_DEPTH = 16;
+
+/**
+ * Tells whether a stored keeper anchor is a live Claude process above the caller's own
+ * harness process.
+ *
+ * Earlier versions resolved a Claude Desktop session to the desktop app process, because the
+ * bundled session binary was not recognised as Claude. Inboxes registered then are anchored
+ * one or more levels above the process the same session resolves to now. This check lets the
+ * service recognise that case from OS process inspection alone: both processes must be live
+ * with the exact recorded start times, the stored one must itself be a Claude process, and it
+ * must be reached by walking parent links up from the caller. Anything else returns false.
+ */
+export function createDefaultKeeperAnchorAncestryChecker(
+  options: Pick<KeeperSessionProofOptions, "platform" | "inspector" | "canRefresh"> = {}
+): KeeperAnchorAncestryChecker {
+  const platform = options.platform ?? process.platform;
+  const inspector =
+    options.inspector ??
+    createSystemProcessInspector({
+      platform,
+      cacheTtlMs: platform === "win32" ? 5_000 : 1_000,
+      canRefresh: options.canRefresh
+    });
+
+  return (input: KeeperAnchorAncestryInput): boolean => {
+    const ancestorStart = input.ancestor_started_at.trim();
+    const callerStart = input.process_started_at.trim();
+    if (!ancestorStart || !callerStart) return false;
+    if (!Number.isSafeInteger(input.pid) || input.pid <= 1) return false;
+    if (!Number.isSafeInteger(input.ancestor_pid) || input.ancestor_pid <= 1) return false;
+    if (input.pid === input.ancestor_pid) return false;
+
+    const caller = inspector.inspect(input.pid);
+    if (!caller?.startTime || caller.startTime.trim() !== callerStart) return false;
+
+    const seen = new Set<number>([input.pid]);
+    let parent = caller.ppid;
+    for (let depth = 0; depth < MAX_ANCHOR_ANCESTRY_DEPTH; depth += 1) {
+      if (parent === null || !Number.isSafeInteger(parent) || parent <= 1 || seen.has(parent)) return false;
+      seen.add(parent);
+      const inspected = inspector.inspect(parent);
+      if (!inspected) return false;
+      if (parent === input.ancestor_pid) {
+        return (
+          inspected.startTime?.trim() === ancestorStart &&
+          HARNESS_COMMAND_MAPPING[deriveCommandLabel(inspected.command)] === "claude"
+        );
+      }
+      parent = inspected.ppid;
+    }
+    return false;
+  };
+}
+
 function resolveAnchoredProofRootForReattach(
   expectedProofRoot: string | null,
   options: KeeperSessionProofOptions & { platform: NodeJS.Platform }

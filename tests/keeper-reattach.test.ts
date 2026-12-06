@@ -11,8 +11,10 @@ import {
 } from "../src/index.js";
 import { deriveCommandLabel } from "../src/identity.js";
 import {
+  createDefaultKeeperAnchorAncestryChecker,
   createDefaultKeeperProofRootCapturer,
-  createDefaultKeeperSessionProofVerifier
+  createDefaultKeeperSessionProofVerifier,
+  type KeeperAnchorAncestryInput
 } from "../src/keeper-session-proof.js";
 import type { ProcessInspection, ProcessInspector } from "../src/process-utils.js";
 import { parseCommand } from "../src/cli/parser.js";
@@ -1721,6 +1723,330 @@ describe("Keeper in-place reattach on restart", () => {
     // Repeated flush does not replay anything.
     await cliService.flushWakes();
     expect(deliveredToNew).toHaveLength(2);
+  });
+});
+
+describe("Keeper inbox anchored to the desktop app above its session process", () => {
+  const APP = 7001;
+  const SHIM = 7010;
+  const SESSION = 7011;
+  const OTHER_SHIM = 7020;
+  const OTHER_SESSION = 7021;
+  const APP_START = "2026-12-01T08:00:00.000Z";
+  const SESSION_START = "2026-12-01T08:02:00.000Z";
+  const OTHER_START = "2026-12-01T08:03:00.000Z";
+  const APP_COMMAND = "/Applications/Claude.app/Contents/MacOS/Claude";
+  const SESSION_COMMAND =
+    "/Users/someone/Library/Application Support/Claude/claude-code/2.1.0/abc123/claude.app/Contents/MacOS/claude --output-format stream-json";
+  const SESSION_ID = "desk-sess";
+  const AGENT = "claude:desk0001";
+
+  function desktopFixture() {
+    const dir = makeTempDir("tt-keeper-desktop-anchor-");
+    const home = path.join(dir, "home");
+    const claudeDir = path.join(home, ".claude");
+    const workspace = path.join(dir, "repo");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(workspace, { recursive: true });
+    const sock = path.join(dir, "7011.sock");
+    const otherSock = path.join(dir, "7021.sock");
+
+    const processes = new Map<number, ProcessInspection>([
+      [APP, { pid: APP, ppid: 1, startTime: APP_START, command: APP_COMMAND }],
+      [SHIM, { pid: SHIM, ppid: APP, startTime: SESSION_START, command: "/bin/zsh -c run-session" }],
+      [SESSION, { pid: SESSION, ppid: SHIM, startTime: SESSION_START, command: SESSION_COMMAND }],
+      [OTHER_SHIM, { pid: OTHER_SHIM, ppid: APP, startTime: OTHER_START, command: "/bin/zsh -c run-session" }],
+      [OTHER_SESSION, { pid: OTHER_SESSION, ppid: OTHER_SHIM, startTime: OTHER_START, command: SESSION_COMMAND }]
+    ]);
+    const livenessOverride = new Map<number, "gone" | "unknown">();
+    const inspector = fakeInspector(processes);
+    const ancestryCalls: KeeperAnchorAncestryInput[] = [];
+    const duringAncestry: Array<() => void> = [];
+    const ancestry = createDefaultKeeperAnchorAncestryChecker({ platform: "darwin", inspector });
+    const proofOptions = { env: {}, passwdHomeDir: home, platform: "darwin" as const, inspector };
+
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      hostId: HOST,
+      processLivenessChecker: (proc) => {
+        const pid = proc.harness_pid ?? proc.pid ?? -1;
+        const override = livenessOverride.get(pid);
+        if (override) return override;
+        const started = (proc.harness_process_started_at ?? proc.process_started_at)?.trim();
+        return processes.get(pid)?.startTime === started ? "alive" : "gone";
+      },
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier(proofOptions),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer(proofOptions),
+      keeperAnchorAncestry: (input) => {
+        ancestryCalls.push(input);
+        const result = ancestry(input);
+        for (const hook of duringAncestry.splice(0)) hook();
+        return result;
+      }
+    });
+    cleanup.push(() => service.close());
+
+    writeClaudeSessionFile(claudeDir, SESSION, {
+      pid: SESSION, sessionId: SESSION_ID, messagingSocketPath: sock, startedAt: Date.parse(SESSION_START) + 400
+    });
+    writeClaudeSessionFile(claudeDir, OTHER_SESSION, {
+      pid: OTHER_SESSION, sessionId: "other-sess", messagingSocketPath: otherSock, startedAt: Date.parse(OTHER_START) + 400
+    });
+
+    const roomId = service.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
+    // What an older version stored: the session's own socket, anchored to the desktop app process.
+    const legacyEndpoint = {
+      transport: "claude_inbox" as const, address: sock, secret: "tok-desk",
+      harness_session_id: `harness:${SESSION_ID}`, host_id: HOST, pid: APP, process_started_at: APP_START
+    };
+    service.registerKeeper({ alias: "desk-keeper", agent_id: AGENT, endpoint: legacyEndpoint });
+    service.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "desk-keeper" });
+
+    const row = () => service.db.prepare<[string], {
+      inbox_id: string; pid: number; process_started_at: string; address: string; secret: string; proof_root: string | null;
+    }>("SELECT inbox_id, pid, process_started_at, address, secret, proof_root FROM keeper_inboxes WHERE alias = ?")
+      .get("desk-keeper")!;
+    const callerAt = (pid: number, startedAt: string, sessionId = SESSION_ID) => ({
+      agent_id: AGENT,
+      process_metadata: {
+        harness_name: "claude", harness_host_id: HOST, harness_session_id: `harness:${sessionId}`,
+        harness_pid: pid, harness_process_started_at: startedAt
+      }
+    });
+    const resolve = (caller: ReturnType<typeof callerAt>) => {
+      const blocker = service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "May I proceed?" });
+      service.sendMessage({ room_id: roomId, resolves: blocker.blocker_id, body: "Proceed.", ...caller });
+      return service.listBlockers({ room_id: roomId }).length === 0;
+    };
+    const refused = (caller: ReturnType<typeof callerAt>) => {
+      expect(() => resolve(caller)).toThrow("No blocker was resolved");
+      expect(row()).toMatchObject({ pid: APP, process_started_at: APP_START });
+    };
+    return { service, roomId, workspace, sock, otherSock, claudeDir, processes, livenessOverride, ancestryCalls,
+      duringAncestry, legacyEndpoint,
+      row, callerAt, resolve, refused, session: callerAt(SESSION, SESSION_START) };
+  }
+
+  test("the fixture's session binary is recognised as Claude, so the session no longer resolves to the app", () => {
+    expect(deriveCommandLabel(SESSION_COMMAND)).toBe("claude");
+    expect(deriveCommandLabel(APP_COMMAND)).toBe("claude");
+  });
+
+  test("a keeper call from the session process is verified and moves the anchor once", () => {
+    const f = desktopFixture();
+    const before = f.row();
+    expect(before).toMatchObject({ pid: APP, process_started_at: APP_START, proof_root: null });
+
+    expect(f.resolve(f.session)).toBe(true);
+    expect(f.row()).toEqual({ ...before, pid: SESSION, process_started_at: SESSION_START });
+    expect(f.service.listKeepers().find(keeper => keeper.alias === "desk-keeper")).toMatchObject({ reachable: true });
+    expect(f.ancestryCalls).toEqual([
+      { ancestor_pid: APP, ancestor_started_at: APP_START, pid: SESSION, process_started_at: SESSION_START }
+    ]);
+
+    // Later calls match exactly; nothing is checked or rewritten again.
+    expect(f.resolve(f.session)).toBe(true);
+    expect(f.ancestryCalls).toHaveLength(1);
+    expect(f.row()).toEqual({ ...before, pid: SESSION, process_started_at: SESSION_START });
+
+    // The app process no longer carries keeper rights for this inbox.
+    expect(() => f.resolve(f.callerAt(APP, APP_START))).toThrow("No blocker was resolved");
+  });
+
+  test("registering again from the session process reattaches in place while the app is still running", () => {
+    const f = desktopFixture();
+    const before = f.row();
+    const result = f.service.registerKeeper({
+      alias: "desk-keeper", agent_id: AGENT,
+      endpoint: { ...f.legacyEndpoint, pid: SESSION, process_started_at: SESSION_START, secret: "tok-desk-2" }
+    });
+    expect(result).toMatchObject({ alias: "desk-keeper", reachable: true, reattached: true });
+    expect(f.row()).toEqual({ ...before, pid: SESSION, process_started_at: SESSION_START, secret: "tok-desk-2" });
+    expect(f.resolve(f.session)).toBe(true);
+  });
+
+  test("a row replaced while the proof ran is neither authorised nor moved, even with the app anchor unchanged", () => {
+    const f = desktopFixture();
+    const replacement = { agent_id: "claude:desk0002", harness_session_id: "harness:other-sess", address: f.otherSock, secret: "tok-other" };
+    const fields = () => f.service.db.prepare<[string], typeof replacement & { pid: number; process_started_at: string }>(
+      `SELECT agent_id, harness_session_id, address, secret, pid, process_started_at FROM keeper_inboxes WHERE alias = ?`
+    ).get("desk-keeper")!;
+    // A takeover keeps inbox_id; under the same desktop app it also keeps the stored pid and start time.
+    const replace = (field: keyof typeof replacement) => () => {
+      f.service.db.prepare(`UPDATE keeper_inboxes SET ${field} = ? WHERE alias = 'desk-keeper'`).run(replacement[field]);
+    };
+
+    // Outside any write transaction: the path that reads a worker's room for a keeper.
+    f.duringAncestry.push(replace("agent_id"), replace("harness_session_id"), replace("address"), replace("secret"));
+    expect(f.service.verifiedWorkerRoom(f.workspace, f.session)).toBeNull();
+    expect(fields()).toEqual({ ...replacement, pid: APP, process_started_at: APP_START });
+
+    // Each bound field on its own is enough to refuse the move.
+    for (const field of ["agent_id", "harness_session_id", "address", "secret"] as const) {
+      const g = desktopFixture();
+      g.duringAncestry.push(() => {
+        g.service.db.prepare(`UPDATE keeper_inboxes SET ${field} = ? WHERE alias = 'desk-keeper'`).run(replacement[field]);
+      });
+      expect(g.service.verifiedWorkerRoom(g.workspace, g.session), field).toBeNull();
+      expect(g.row(), field).toMatchObject({ pid: APP, process_started_at: APP_START });
+    }
+
+    // Untouched, the same read path verifies and moves the anchor.
+    const h = desktopFixture();
+    expect(h.service.verifiedWorkerRoom(h.workspace, h.session)).toBe(h.roomId);
+    expect(h.row()).toMatchObject({ pid: SESSION, process_started_at: SESSION_START });
+  });
+
+  test("the move re-arms notices that definitely never left, and nothing else", () => {
+    const f = desktopFixture();
+    const bodies = ["never sent", "never connected", "ambiguous", "queued", "acked"];
+    // A room holds at most three open blockers; opening and withdrawing gives two notices each.
+    for (const body of bodies.slice(0, 3)) {
+      const blocker = f.service.addBlocker({ room_id: f.roomId, agent_id: MEMBER, body });
+      if (body !== "ambiguous") f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: blocker.blocker_id, reason: "done" });
+    }
+    const seqs = f.service.db.prepare<[], { event_seq: number }>(
+      "SELECT event_seq FROM keeper_deliveries ORDER BY event_seq"
+    ).all().map(entry => entry.event_seq);
+    expect(seqs).toHaveLength(bodies.length);
+    const set = (seq: number, sql: string) =>
+      f.service.db.prepare(`UPDATE keeper_deliveries SET ${sql} WHERE event_seq = ?`).run(seq);
+    set(seqs[0]!, "status = 'failed', error = 'native_wake_unavailable'");
+    set(seqs[1]!, "status = 'failed', error = 'send_failed', error_detail = 'connect:ECONNREFUSED'");
+    set(seqs[2]!, "status = 'ambiguous', error = 'send_failed', error_detail = 'write:EPIPE'");
+    set(seqs[3]!, "status = 'queued'");
+    set(seqs[4]!, "status = 'failed', error = 'native_wake_unavailable', acknowledged_at = '2026-12-01T08:10:00.000Z'");
+    const statuses = () => f.service.db.prepare<[], { status: string }>(
+      "SELECT status FROM keeper_deliveries ORDER BY event_seq"
+    ).all().map(entry => entry.status);
+
+    expect(f.service.verifiedWorkerRoom(f.workspace, f.session)).toBe(f.roomId);
+    expect(f.row()).toMatchObject({ pid: SESSION, process_started_at: SESSION_START });
+    expect(statuses()).toEqual(["pending", "pending", "ambiguous", "queued", "failed"]);
+
+    // Registering the now-exact endpoint changes nothing further.
+    f.service.registerKeeper({
+      alias: "desk-keeper", agent_id: AGENT,
+      endpoint: { ...f.legacyEndpoint, pid: SESSION, process_started_at: SESSION_START }
+    });
+    expect(statuses()).toEqual(["pending", "pending", "ambiguous", "queued", "failed"]);
+  });
+
+  test("an explicit agent override still needs operator approval", () => {
+    const f = desktopFixture();
+    expect(() => f.service.registerKeeper({
+      alias: "desk-keeper", agent_id: AGENT, allow_reattach: false,
+      endpoint: { ...f.legacyEndpoint, pid: SESSION, process_started_at: SESSION_START }
+    })).toThrow("already registered");
+    expect(f.row()).toMatchObject({ pid: APP, process_started_at: APP_START });
+  });
+
+  test("a process that is not below the stored anchor is refused", () => {
+    const f = desktopFixture();
+    f.processes.set(SHIM, { ...f.processes.get(SHIM)!, ppid: 1 });
+    f.refused(f.session);
+    expect(() => f.service.registerKeeper({
+      alias: "desk-keeper", agent_id: AGENT,
+      endpoint: { ...f.legacyEndpoint, pid: SESSION, process_started_at: SESSION_START }
+    })).toThrow("already registered");
+  });
+
+  test("another session under the same app is refused, with its own or the keeper's session id", () => {
+    const f = desktopFixture();
+    f.refused(f.callerAt(OTHER_SESSION, OTHER_START, "other-sess"));
+    // Claims the keeper's session id, but its own session record names a different session and socket.
+    f.refused(f.callerAt(OTHER_SESSION, OTHER_START));
+    expect(() => f.service.registerKeeper({
+      alias: "desk-keeper", agent_id: AGENT,
+      endpoint: { ...f.legacyEndpoint, address: f.otherSock, pid: OTHER_SESSION, process_started_at: OTHER_START }
+    })).toThrow("already registered");
+  });
+
+  test("a missing session record, a wrong start time or a different agent is refused", () => {
+    const f = desktopFixture();
+    f.refused(f.callerAt(SESSION, "2026-12-01T08:02:30.000Z"));
+    f.refused({ ...f.session, agent_id: "claude:someone-else" });
+    fs.rmSync(path.join(f.claudeDir, "sessions", `${SESSION}.json`));
+    f.refused(f.session);
+  });
+
+  test("a stored anchor that is gone, unknown, reused or not Claude is refused", () => {
+    const f = desktopFixture();
+    f.livenessOverride.set(APP, "unknown");
+    f.refused(f.session);
+    // With the anchor gone the room has no live keeper, so the answer is accepted as a visitor's:
+    // no keeper rights are granted and the inbox is not moved.
+    f.livenessOverride.set(APP, "gone");
+    expect(f.resolve(f.session)).toBe(true);
+    expect(f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 1 })[0]?.payload?.keeper_alias).toBeUndefined();
+    expect(f.row()).toMatchObject({ pid: APP, process_started_at: APP_START });
+    expect(f.ancestryCalls).toEqual([]);
+    f.livenessOverride.delete(APP);
+
+    const app = f.processes.get(APP)!;
+    // Liveness says alive, but inspection shows the pid now belongs to another program.
+    f.processes.set(APP, { ...app, command: "/usr/bin/some-launcher" });
+    f.refused(f.session);
+    f.processes.set(APP, app);
+    expect(f.resolve(f.session)).toBe(true);
+    expect(f.service.getRecentRoomEvents({ room_id: f.roomId, limit: 1 })[0]?.payload?.keeper_alias).toBe("desk-keeper");
+  });
+});
+
+describe("Terminal Claude keeper anchors are left alone", () => {
+  test("an exact match is verified without consulting ancestry or rewriting the inbox", () => {
+    const dir = makeTempDir("tt-keeper-terminal-anchor-");
+    const claudeDir = path.join(dir, "claude-config");
+    const workspace = path.join(dir, "repo");
+    fs.mkdirSync(workspace, { recursive: true });
+    const shell = 8001;
+    const pid = 8002;
+    const start = "2026-12-01T09:00:00.000Z";
+    const sock = path.join(dir, "8002.sock");
+    const processes = new Map<number, ProcessInspection>([
+      [shell, { pid: shell, ppid: 1, startTime: start, command: "-zsh" }],
+      [pid, { pid, ppid: shell, startTime: start, command: "claude" }]
+    ]);
+    const proofOptions = { claudeConfigDir: claudeDir, env: {}, inspector: fakeInspector(processes) };
+    let ancestryCalls = 0;
+    const service = new TalkingStickService({
+      dataDir: path.join(dir, "data"),
+      hostId: HOST,
+      processLivenessChecker: (proc) =>
+        processes.get(proc.harness_pid ?? proc.pid ?? -1)?.startTime ===
+          (proc.harness_process_started_at ?? proc.process_started_at)?.trim() ? "alive" : "gone",
+      keeperSessionProof: createDefaultKeeperSessionProofVerifier(proofOptions),
+      keeperProofRootCapturer: createDefaultKeeperProofRootCapturer(proofOptions),
+      keeperAnchorAncestry: () => {
+        ancestryCalls += 1;
+        return true;
+      }
+    });
+    cleanup.push(() => service.close());
+    writeClaudeSessionFile(claudeDir, pid, { pid, sessionId: "term-sess", messagingSocketPath: sock, startedAt: Date.parse(start) });
+
+    const roomId = service.joinPath({ agent_id: MEMBER, context_path: workspace }).room_id;
+    const endpoint = {
+      transport: "claude_inbox" as const, address: sock, secret: "tok-term",
+      harness_session_id: "harness:term-sess", host_id: HOST, pid, process_started_at: start
+    };
+    service.registerKeeper({ alias: "term-keeper", agent_id: "claude:term0001", endpoint });
+    service.setRoomKeeper({ room_id: roomId, agent_id: OPERATOR, alias: "term-keeper" });
+    const snapshot = () => service.db.prepare("SELECT * FROM keeper_inboxes WHERE alias = 'term-keeper'").get();
+    const before = snapshot();
+
+    const blocker = service.addBlocker({ room_id: roomId, agent_id: MEMBER, body: "May I proceed?" });
+    service.sendMessage({
+      room_id: roomId, agent_id: "claude:term0001", resolves: blocker.blocker_id, body: "Proceed.",
+      process_metadata: {
+        harness_name: "claude", harness_host_id: HOST, harness_session_id: "harness:term-sess",
+        harness_pid: pid, harness_process_started_at: start
+      }
+    });
+    expect(service.listBlockers({ room_id: roomId })).toEqual([]);
+    expect(service.registerKeeper({ alias: "term-keeper", agent_id: "claude:term0001", endpoint }).reattached).toBeUndefined();
+    expect(snapshot()).toEqual(before);
+    expect(ancestryCalls).toBe(0);
   });
 });
 

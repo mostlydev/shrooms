@@ -79,7 +79,9 @@ import {
   type NativeWakeTransportName
 } from "./native-wake.js";
 import {
+  createDefaultKeeperAnchorAncestryChecker,
   createDefaultKeeperProofRootCapturer,
+  type KeeperAnchorAncestryChecker,
   createDefaultKeeperSessionProofVerifier,
   type KeeperProofRootCapturer,
   type KeeperSessionProofVerifier
@@ -594,6 +596,7 @@ export interface TalkingStickServiceOptions extends OpenDatabaseOptions {
   nativeWakeTransport?: NativeWakeTransport;
   keeperSessionProof?: KeeperSessionProofVerifier;
   keeperProofRootCapturer?: KeeperProofRootCapturer;
+  keeperAnchorAncestry?: KeeperAnchorAncestryChecker;
 }
 
 interface NativeAwareDelivery {
@@ -680,6 +683,7 @@ export class TalkingStickService {
   private readonly nativeWakeTransport: NativeWakeTransport | null;
   private readonly keeperSessionProof: KeeperSessionProofVerifier;
   private readonly keeperProofRootCapturer: KeeperProofRootCapturer;
+  private readonly keeperAnchorAncestry: KeeperAnchorAncestryChecker;
 
   constructor(options: TalkingStickServiceOptions = {}) {
     this.db = options.db ?? openDatabase(options);
@@ -705,6 +709,11 @@ export class TalkingStickService {
     this.keeperProofRootCapturer =
       options.keeperProofRootCapturer ??
       createDefaultKeeperProofRootCapturer({
+        canRefresh: () => !this.db.inTransaction
+      });
+    this.keeperAnchorAncestry =
+      options.keeperAnchorAncestry ??
+      createDefaultKeeperAnchorAncestryChecker({
         canRefresh: () => !this.db.inTransaction
       });
   }
@@ -5399,12 +5408,84 @@ export class TalkingStickService {
 
   private isVerifiedKeeper(inbox: KeeperInboxRow, caller: { agent_id: string; process_metadata?: ProcessMetadata }): boolean {
     const metadata = caller.process_metadata;
-    return Boolean(metadata && inbox.agent_id === caller.agent_id &&
-      inbox.host_id === (metadata.harness_host_id ?? metadata.host_id) &&
-      inbox.harness_session_id === metadata.harness_session_id &&
-      inbox.pid === (metadata.harness_pid ?? metadata.pid) &&
-      inbox.process_started_at.trim() === (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim() &&
-      this.keeperAlive(inbox));
+    if (!metadata || inbox.agent_id !== caller.agent_id ||
+        inbox.host_id !== (metadata.harness_host_id ?? metadata.host_id) ||
+        inbox.harness_session_id !== metadata.harness_session_id) {
+      return false;
+    }
+    const pid = metadata.harness_pid ?? metadata.pid;
+    const startedAt = (metadata.harness_process_started_at ?? metadata.process_started_at)?.trim();
+    if (inbox.pid === pid && inbox.process_started_at.trim() === startedAt) return this.keeperAlive(inbox);
+    return this.upgradeAncestorKeeperAnchor(inbox, pid, startedAt);
+  }
+
+  /**
+   * True when the stored inbox is anchored to a live Claude process above the one this same
+   * session resolves to now, and the session's own record proves the lower process owns it.
+   * Inboxes registered from Claude Desktop before its session binary was recognised are
+   * anchored to the desktop app, which outlives the session, so the usual reattach (which
+   * needs the old process gone) can never apply to them.
+   */
+  private isAncestorKeeperAnchor(existing: KeeperInboxRow, candidate: {
+    agent_id: string; harness_session_id: string; host_id: string; transport: VisitorReturnTransportName;
+    pid: number; process_started_at: string; address: string;
+  }): boolean {
+    if (existing.transport !== "claude_inbox" || candidate.transport !== existing.transport ||
+        existing.host_id !== this.hostId || candidate.host_id !== existing.host_id ||
+        candidate.agent_id !== existing.agent_id || candidate.harness_session_id !== existing.harness_session_id ||
+        candidate.pid === existing.pid) {
+      return false;
+    }
+    if (this.keeperLiveness(existing) !== "alive") return false;
+    if (!this.keeperAlive({ ...existing, pid: candidate.pid, process_started_at: candidate.process_started_at })) return false;
+    if (!this.keeperAnchorAncestry({
+      ancestor_pid: existing.pid,
+      ancestor_started_at: existing.process_started_at,
+      pid: candidate.pid,
+      process_started_at: candidate.process_started_at
+    })) {
+      return false;
+    }
+    return this.keeperSessionProof({
+      transport: existing.transport,
+      harness_session_id: existing.harness_session_id,
+      host_id: existing.host_id,
+      pid: candidate.pid,
+      process_started_at: candidate.process_started_at,
+      address: candidate.address,
+      expected_proof_root: existing.proof_root ?? null
+    });
+  }
+
+  /**
+   * Moves an inbox anchored to an ancestor process onto the caller's own harness process, once.
+   * The address and secret stay as registered; the caller only proves it is the same session.
+   */
+  private upgradeAncestorKeeperAnchor(inbox: KeeperInboxRow, pid: number | null | undefined, startedAt: string | undefined): boolean {
+    if (!pid || !startedAt) return false;
+    if (!this.isAncestorKeeperAnchor(inbox, {
+      agent_id: inbox.agent_id, harness_session_id: inbox.harness_session_id, host_id: inbox.host_id,
+      transport: inbox.transport, pid, process_started_at: startedAt, address: inbox.address
+    })) {
+      return false;
+    }
+    // The checks above can run outside the write lock. Move the anchor only if the row still is
+    // exactly the one they were made against: a takeover keeps inbox_id and may keep the pid.
+    const move = (): boolean => {
+      const moved = this.db.prepare(`UPDATE keeper_inboxes SET pid = ?, process_started_at = ?
+        WHERE inbox_id = ? AND alias = ? AND agent_id = ? AND harness_session_id = ? AND host_id = ?
+          AND pid = ? AND process_started_at = ? AND transport = ? AND address = ? AND secret = ?
+          AND proof_root IS ?`)
+        .run(pid, startedAt, inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id, inbox.host_id,
+          inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret,
+          inbox.proof_root ?? null).changes === 1;
+      if (!moved) return false;
+      inbox.pid = pid;
+      inbox.process_started_at = startedAt;
+      this.rearmUnsentKeeperDeliveries(inbox.inbox_id);
+      return true;
+    };
+    return this.db.inTransaction ? move() : this.writeTransaction(move);
   }
 
   private requireNoKeeperInbox(roomId: string, agentId: string, metadata: RequiredProcessMetadata): void {
@@ -5476,8 +5557,9 @@ export class TalkingStickService {
     ) {
       return false;
     }
-    // Fail closed when the prior process is still live or its liveness is unknown.
-    if (this.keeperLiveness(existing) !== "gone") return false;
+    // Fail closed when the prior process is still live or its liveness is unknown, unless it is
+    // a live ancestor of the candidate that an older version mistook for the session's process.
+    if (this.keeperLiveness(existing) !== "gone") return this.isAncestorKeeperAnchor(existing, candidate);
     return this.keeperSessionProof({
       transport: candidate.transport,
       harness_session_id: candidate.harness_session_id,
@@ -5499,21 +5581,7 @@ export class TalkingStickService {
       candidate.secret,
       existing.inbox_id
     );
-    // Re-arm only deliveries that definitely never reached the old process; never replay
-    // dispatching, queued, woken, ambiguous, acknowledged, or post-write failures.
-    this.db.prepare(`UPDATE keeper_deliveries AS d
-      SET status = 'pending', error = NULL, error_detail = NULL
-      WHERE d.inbox_id = ?
-        AND ${keeperDeliveryRetryable("d")}
-        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
-      .run(existing.inbox_id);
-    const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
-      FROM keeper_deliveries d
-      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
-      WHERE d.inbox_id = ? AND d.status = 'pending'`).all(existing.inbox_id);
-    for (const row of pendingRooms) {
-      this.wakeRooms.add(row.room_id);
-    }
+    this.rearmUnsentKeeperDeliveries(existing.inbox_id);
     const updated: KeeperInboxRow = {
       ...existing,
       pid: candidate.pid,
@@ -5522,6 +5590,26 @@ export class TalkingStickService {
       secret: candidate.secret
     };
     return { ...this.publicKeeper(updated), reattached: true };
+  }
+
+  /**
+   * Re-arms only deliveries that definitely never reached the old process; never replays
+   * dispatching, queued, woken, ambiguous, acknowledged, or post-write failures.
+   */
+  private rearmUnsentKeeperDeliveries(inboxId: string): void {
+    this.db.prepare(`UPDATE keeper_deliveries AS d
+      SET status = 'pending', error = NULL, error_detail = NULL
+      WHERE d.inbox_id = ?
+        AND ${keeperDeliveryRetryable("d")}
+        AND EXISTS (SELECT 1 FROM room_keepers k WHERE k.room_id = d.room_id AND k.inbox_id = d.inbox_id)`)
+      .run(inboxId);
+    const pendingRooms = this.db.prepare<[string], { room_id: string }>(`SELECT DISTINCT d.room_id
+      FROM keeper_deliveries d
+      JOIN room_keepers k ON k.room_id = d.room_id AND k.inbox_id = d.inbox_id
+      WHERE d.inbox_id = ? AND d.status = 'pending'`).all(inboxId);
+    for (const row of pendingRooms) {
+      this.wakeRooms.add(row.room_id);
+    }
   }
 
   private captureKeeperProofRoot(inbox: KeeperInboxRow): string | null {
