@@ -14,7 +14,7 @@ if [ "${TALKING_STICK_DATA_DIR:-}" != "$TRY_WORK/data" ] || [ "$TRY_ROOM" != "$T
   exit 1
 fi
 
-FIXTURE_RUNNER_PID="$PPID" node --input-type=module - <<'JS'
+FIXTURE_RUNNER_PID="${TRY_PR_PID:-$PPID}" node --input-type=module - <<'JS'
 import fs from "node:fs";
 const dist = process.env.TRY_CLONE + "/dist/";
 const { createSystemProcessInspector } = await import(dist + "process-utils.js");
@@ -63,6 +63,17 @@ fs.writeFileSync(paths.lock, JSON.stringify({ pid, process_started_at: started, 
 JS
 
 "$TRY_WORK/bin/tt" server status --text
+SNAPSHOT_JSON="$("$TRY_WORK/bin/tt" snapshot --json)" node --input-type=module - <<'JS'
+const snap = JSON.parse(process.env.SNAPSHOT_JSON ?? "");
+const needs = Array.isArray(snap.needs) ? snap.needs : [];
+const pairs = needs.map(n => `${n.kind}:${n.subject_id}`).sort();
+const expected = ["long_tool:try-tool", "queued_input:try-tool"];
+if (JSON.stringify(pairs) !== JSON.stringify(expected)) {
+  console.error("Unexpected snapshot needs:", JSON.stringify(pairs));
+  process.exit(1);
+}
+console.log("PASS worker-attention snapshot: 2 needs for try-tool (long_tool, queued_input), 0 for try-active.");
+JS
 cat <<'TEXT'
 Expected above and in chat /who:
 - try-tool (silent 48m, recent heartbeat 1m ago): tool 48m, 3 waiting with
