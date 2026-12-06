@@ -19,6 +19,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- In the Lens portal theme, buttons that are switched off are now dimmed with a dashed outline, so they no longer look the same as ones that can be pressed.
 - Worker attention notices (`long_tool` and `queued_input`) now require real inactivity (`last_progress_at`) for their threshold and send at most one `long_tool` notice per turn instead of firing per tool ID. Ended tool IDs stay closed when late progress heartbeats arrive, so consecutive short commands no longer appear as a single long-running tool. ([#437](https://github.com/mostlydev/shrooms/issues/437))
 
 ## [0.49.0] — 2026-12-06
