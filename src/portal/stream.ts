@@ -96,7 +96,10 @@ export function filterPortalSnapshot(
     operator: snapshot.operator
   };
   if (allowedData.has("needs")) out.needs = snapshot.needs;
-  if (allowedData.has("keepers")) out.keepers = snapshot.keepers;
+  if (allowedData.has("keepers")) {
+    out.keepers = snapshot.keepers;
+    out.keeper_menu = snapshot.keeper_menu;
+  }
   if (allowedData.has("rooms")) out.rooms = snapshot.rooms;
   if (allowedData.has("sets")) out.sets = snapshot.sets;
   if (allowedData.has("shared_goals")) out.shared_goals = snapshot.shared_goals;

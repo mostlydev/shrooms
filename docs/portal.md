@@ -176,12 +176,26 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `room.message` | sends to a room or one exact member id | `rooms msg send` | normal |
 | `keeper.message` | sends privately to a registered keeper inbox | native keeper delivery | normal |
 | `keeper.assign` | sets or clears a room's keeper | `rooms keeper set` / `clear` | normal |
+| `keeper.open` | opens a desktop session ready to register as a new keeper, or returns the line to paste | `rooms keeper open <alias>` | normal |
 | `goal.confirm` | keeps a goal after a restart | `rooms goal confirm` | normal |
 | `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
 | `worker.resume` | resumes a held or paused worker | `rooms server resume` | normal |
 | `worker.restart`, `worker.pause`, `worker.stop` | as named | `rooms server …` | confirm |
 | `room.invite` | adds a headless member to an existing room on the running server | `rooms invite <harness> --headless` | normal |
 | `room.up` | reopens a down room and retries one verified bootstrap hold in the same session | `tt room up <worker>` | confirm |
+
+For **New keeper**, Orrery has a dashed plus at the top left of the map and
+Lens has a **+ New keeper** line under Keeper. Type a name and choose Claude
+desktop or Codex desktop; Antigravity is listed switched off because it has
+no keeper inbox. On macOS the portal brings the app forward on a new session
+with the registration line typed in. Press Enter there. The keeper shows as
+waiting until its own session registers, then appears on its own and the
+panel offers the rooms that have no keeper. Where the app cannot be opened
+the panel shows the line to paste into a session you start yourself. The
+portal never registers a keeper: `keeper.open {alias, harness}` takes a
+checked name and one of the listed apps, builds its own link to one fixed
+keepers folder, and refuses a name that is already registered. The snapshot
+carries the choices as `keeper_menu`, sent with the `keepers` section.
 
 For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
 button on narrow screens. Lens shows **Add:** below the member list. The

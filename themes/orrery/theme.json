@@ -15,6 +15,7 @@
       "room.message",
       "keeper.message",
       "keeper.assign",
+      "keeper.open",
       "goal.confirm",
       "goal.close",
       "worker.resume",

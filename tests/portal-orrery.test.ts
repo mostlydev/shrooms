@@ -52,7 +52,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.data).toEqual(["keeper_messages"]);
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
-    "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "goal.confirm", "goal.close",
+    "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
@@ -1538,4 +1538,91 @@ test("an uncertain invite releases the retry fence when the streamed seat become
   expect(view.byKey("invite:mode")?.disabled).toBe(false);
   expect(view.byKey("invite:harness:grok")?._text).toBe("Grok");
   expect(requests).toHaveLength(2);
+});
+
+const KEEPER_MENU = [{ action: "keeper.open", label: "New keeper", choices: [
+  { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
+  { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
+  { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
+] }];
+
+test("the keeper plus starts a keeper by name, waits for it to register and then offers the rooms with no keeper", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: KEEPER_MENU });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot,
+    actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.assign", confirm: false }],
+    confirm: () => { throw Error("Starting a keeper should not ask separately"); },
+    act: (...args) => {
+      requests.push(args);
+      return args[0] === "keeper.open"
+        ? { ok: true, result: { alias: "night-keeper", harness: "claude", app: "Claude", opened: true,
+          line: "Use the rooms-keeper skill. Run: rooms keeper register night-keeper" } }
+        : { ok: true, result: {} };
+    } });
+  const type = (value: string) => {
+    const name = view.byKey("keeper-open:name")!;
+    name.value = value;
+    for (const fn of name.listeners.input ?? []) fn();
+  };
+  const plus = view.byKey("keeper-plus")!;
+  expect(plus._text).toBe("+");
+  expect(plus.attributes.get("aria-label")).toBe("New keeper");
+  expect(view.byKey("keeper-open:name")).toBeUndefined();
+  await view.click(plus);
+
+  // Nothing can be started without a usable name, and Antigravity never.
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
+  expect(view.byKey("keeper-open:app:antigravity")?._text).toBe("Antigravity · No keeper inbox yet");
+  type("keeper-one");
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
+  type("a b");
+  expect(view.byKey("keeper-open:app:codex")?.disabled).toBe(true);
+  type(" Night-Keeper ");
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(false);
+  expect(view.byKey("keeper-open:app:antigravity")?.disabled).toBe(true);
+
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(requests).toEqual([["keeper.open", { alias: "night-keeper", harness: "claude" }]]);
+  const panel = () => findAll(view.roots(), hasClass("keeper-open-panel"))[0]!;
+  const panelText = () => findAll([panel()], () => true).map(node => node._text).join("|");
+  expect(panelText()).toContain("Press Enter in the new Claude session");
+  expect(panelText()).toContain("night-keeper · waiting to register");
+  expect(findAll([panel()], hasClass("keeper-open-rooms"))).toHaveLength(0);
+
+  // The session registers itself; the stream says so and the rooms with no keeper are offered.
+  await view.pushFrame("keeper", { alias: "night-keeper", inbox: "inbox-night", harness: "claude", reachable: true, rooms: [], sets: [] });
+  expect(panelText()).toContain("night-keeper registered");
+  expect(panelText()).not.toContain("waiting to register");
+  const offered = findAll([panel()], hasClass("keeper-open-rooms"))[0]!.children.filter(node => node.tag === "button");
+  expect(offered.map(node => node._text)).toEqual([snapshot.rooms[1]!.name]);
+  await view.click(offered[0]!);
+  expect(requests[1]).toEqual(["keeper.assign", { room_id: snapshot.rooms[1]!.id, alias: "night-keeper" }]);
+});
+
+test("when the app cannot be opened the keeper panel shows the line to paste, and a refusal shows its reason", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: KEEPER_MENU });
+  let answer: unknown = { ok: true, result: { alias: "lead", harness: "codex", app: "Codex", opened: false, reason: "over SSH",
+    line: "Use the rooms-keeper skill. Run: rooms keeper register lead" } };
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "keeper.open", confirm: false }], act: () => answer });
+  await view.click(view.byKey("keeper-plus")!);
+  const type = (value: string) => {
+    const name = view.byKey("keeper-open:name")!;
+    name.value = value;
+    for (const fn of name.listeners.input ?? []) fn();
+  };
+  const text = () => findAll(findAll(view.roots(), hasClass("keeper-open-panel")), () => true).map(node => node._text).join("|");
+  type("lead");
+  await view.click(view.byKey("keeper-open:app:codex")!);
+  expect(text()).toContain("Use the rooms-keeper skill. Run: rooms keeper register lead");
+  expect(text()).toContain("Paste this into a new session outside every room");
+  answer = { ok: false, code: "keeper_alias_in_use", message: "A keeper inbox named lead is already registered." };
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(text()).toContain("A keeper inbox named lead is already registered.");
+
+  // Without the action in the catalogue the plus still explains itself and starts nothing.
+  const later = await loadTheme({ snapshot, actions: () => [] });
+  await later.click(later.byKey("keeper-plus")!);
+  expect(later.byKey("keeper-open:app:claude")?.disabled).toBe(true);
+  // A portal that sends no keeper menu shows no plus at all.
+  expect((await loadTheme({ snapshot: fixtureSnapshot() })).byKey("keeper-plus")).toBeUndefined();
 });

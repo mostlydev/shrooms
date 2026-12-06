@@ -13,6 +13,7 @@ import { ServerStore, serverDatabasePath } from "../server/state.js";
 import { requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
+import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 
 const actionInfo = {
   "blocker.answer": false,
@@ -21,6 +22,7 @@ const actionInfo = {
   "room.invite": false,
   "keeper.message": false,
   "keeper.assign": false,
+  "keeper.open": false,
   "goal.confirm": false,
   "goal.close": false,
   "worker.resume": false,
@@ -48,6 +50,7 @@ type ActionInput =
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null } }
+  | { name: "keeper.open"; args: { alias: string; harness: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string } };
@@ -116,6 +119,11 @@ function parseRequest(name: ActionName, value: unknown): Request {
       input = { name, args: { room_id: scope(args), alias: args.alias === null ? null : string(args, "alias") } };
       break;
     }
+    case "keeper.open": {
+      const args = object(root.args, ["alias", "harness"]);
+      input = { name, args: { alias: string(args, "alias", 80), harness: string(args, "harness", 20) } };
+      break;
+    }
     case "goal.confirm": {
       const args = object(root.args, ["room_id", "goal_id"]);
       input = { name, args: { room_id: scope(args), goal_id: string(args, "goal_id") } };
@@ -165,7 +173,8 @@ export class PortalActions {
   private closed = false;
 
   constructor(private readonly dataDir: string, private readonly declared: ReadonlySet<string>,
-    private readonly now: () => number = Date.now, private readonly idleMs = OBSERVER_IDLE_MS) {}
+    private readonly now: () => number = Date.now, private readonly idleMs = OBSERVER_IDLE_MS,
+    private readonly openKeeper: typeof openKeeperSession = openKeeperSession) {}
 
   async run(name: string, value: unknown): Promise<PortalActionReply> {
     if (this.closed) return actionFailure(503, "portal_closed", "Portal is shutting down.");
@@ -292,6 +301,15 @@ export class PortalActions {
       }
       case "keeper.message":
         return commands.messageKeeper(this.operator, input.args);
+      case "keeper.open": {
+        // The same checks and the same fixed link as `rooms keeper open`. The
+        // session registers itself; this only opens it or returns the line to paste.
+        const plan = planKeeperOpen({ ...input.args, dataDir: this.dataDir,
+          aliasTaken: alias => commands.listKeepers().some(keeper => keeper.alias === alias),
+          roomCovers: folder => commands.peekRoomForPath({ context_path: folder }).room !== null });
+        const outcome = await this.openKeeper(plan);
+        return { alias: plan.alias, harness: plan.harness, app: plan.app, line: plan.line, ...outcome };
+      }
       case "keeper.assign": {
         const keeper = commands.setRoomKeeper(this.operator, input.args);
         return { room_id: input.args.room_id, alias: keeper?.alias ?? null };

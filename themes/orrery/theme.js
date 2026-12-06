@@ -287,6 +287,8 @@
   var ui = {
     inviteRoom: null,
     inviteViews: new Map(),
+    keeperOpen: false,
+    keeperOpenView: {},
     phase: "connecting",
     detail: "",
     loaded: false,
@@ -1120,6 +1122,36 @@
       group.appendChild(roomsUl);
       stageEl.appendChild(group);
     });
+    renderNewKeeper(area, rooms);
+  }
+
+  // A dashed plus where keepers live, in the manner of a room's add-member orb.
+  function renderNewKeeper(area, rooms) {
+    if (typeof Portal.keeperOpenMenu !== "function" || !Portal.keeperOpenMenu(data)) return;
+    var plus = el("button", "invite-orb keeper-plus", "+");
+    plus.type = "button";
+    plus.title = "New keeper";
+    plus.setAttribute("aria-label", "New keeper");
+    plus.setAttribute("aria-expanded", ui.keeperOpen ? "true" : "false");
+    plus.setAttribute("aria-controls", "keeper-open-panel");
+    keep(plus, "keeper-plus");
+    place(plus, area.x + 18, area.y + 18);
+    plus.addEventListener("click", function () {
+      ui.keeperOpen = !ui.keeperOpen;
+      render();
+      focusKey(ui.keeperOpen ? "keeper-open:name" : "keeper-plus");
+    });
+    stageEl.appendChild(plus);
+    if (!ui.keeperOpen) return;
+    var panel = el("section", "keeper-open-panel");
+    panel.id = "keeper-open-panel";
+    panel.setAttribute("aria-label", "New keeper");
+    place(panel, area.x + 18, area.y + 72);
+    panel.appendChild(el("h3", "keeper-open-title", "New keeper"));
+    panel.appendChild(Portal.keeperOpenPicker(data, ui.keeperOpenView, rooms, render, function (node, key) {
+      keep(node, "keeper-open:" + key);
+    }));
+    stageEl.appendChild(panel);
   }
 
   function hitOrbit(x, y) {
@@ -1995,6 +2027,13 @@
   });
   doc.addEventListener("keydown", function (event) {
     if (event.key !== "Escape" || ui.dragging) return;
+    if (ui.keeperOpen && !ui.roomId && !ui.keeperAlias) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      ui.keeperOpen = false;
+      render();
+      focusKey("keeper-plus");
+      return;
+    }
     if (ui.roomId || ui.keeperAlias) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       closeAll();

@@ -241,6 +241,34 @@
   }
 
   const inviteViews = new Map();
+  const keeperOpenView = {};
+  let keeperOpenShown = false;
+
+  // One line that opens the shared New keeper picker in place.
+  function newKeeperLine() {
+    const portal = portalApi();
+    if (!portal || typeof portal.keeperOpenMenu !== "function" || !portal.keeperOpenMenu(state)) return null;
+    const box = document.createElement("div");
+    box.className = "keeper-open-box";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.textContent = keeperOpenShown ? "− New keeper" : "+ New keeper";
+    toggle.setAttribute("aria-label", "New keeper");
+    toggle.setAttribute("aria-expanded", keeperOpenShown ? "true" : "false");
+    toggle.setAttribute("data-focus-id", "keeper-open|toggle");
+    toggle.addEventListener("click", () => {
+      keeperOpenShown = !keeperOpenShown;
+      render();
+    });
+    box.appendChild(toggle);
+    if (keeperOpenShown) {
+      box.appendChild(portal.keeperOpenPicker(state, keeperOpenView, Array.from(state.rooms.values()), render, (node, key) => {
+        node.setAttribute("data-focus-id", "keeper-open|" + key);
+        if (key !== "name") node.setAttribute("aria-label", node.textContent);
+      }));
+    }
+    return box;
+  }
 
   function renderRoom(room) {
     const article = document.createElement("article");
@@ -317,6 +345,8 @@
     });
     keeperRow.appendChild(clear);
     article.appendChild(keeperRow);
+    const newKeeper = newKeeperLine();
+    if (newKeeper) article.appendChild(newKeeper);
 
     article.appendChild(renderCompose(room));
     return article;
@@ -662,6 +692,8 @@
       rooms.appendChild(item);
     }
     section.appendChild(rooms);
+    const newKeeper = newKeeperLine();
+    if (newKeeper) section.appendChild(newKeeper);
     return section;
   }
 
@@ -684,7 +716,8 @@
     if (!active || typeof active.getAttribute !== "function") return null;
     const label = active.getAttribute("aria-label");
     const id = active.getAttribute("data-focus-id");
-    if (label !== "Message" && label !== "Message target" && !(id && id.startsWith("invite|"))) return null;
+    if (label !== "Message" && label !== "Message target" &&
+        !(id && (id.startsWith("invite|") || id.startsWith("keeper-open|")))) return null;
     if (!id) return null;
     return { label, id, start: active.selectionStart, end: active.selectionEnd };
   }
@@ -695,7 +728,7 @@
     if (!node || typeof node.focus !== "function") return;
     if (typeof node.getAttribute !== "function" || node.getAttribute("data-focus-id") !== place.id) return;
     node.focus();
-    if (place.label === "Message" && typeof place.start === "number") {
+    if ((place.label === "Message" || place.label === "Keeper name") && typeof place.start === "number") {
       const end = typeof place.end === "number" ? place.end : place.start;
       node.selectionStart = place.start;
       node.selectionEnd = end;

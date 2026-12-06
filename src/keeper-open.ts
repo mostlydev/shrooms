@@ -40,6 +40,20 @@ export function keeperOpenHarness(value: string | undefined): KeeperOpenHarness 
   return harness as KeeperOpenHarness;
 }
 
+/**
+ * The apps a new keeper can start in, for a menu. Antigravity is listed and
+ * switched off, so the reason is shown where the operator looks for it.
+ */
+export function keeperOpenChoices(platform: NodeJS.Platform = process.platform) {
+  const pasted = platform === "darwin" ? {} : { effect: "Shows a line to paste" };
+  return [
+    ...KEEPER_OPEN_HARNESSES.map(harness => ({
+      args: { harness }, label: `${HARNESS_TITLES[harness]} desktop`, enabled: true, reason: null as string | null, ...pasted
+    })),
+    { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" as string | null }
+  ];
+}
+
 /** One folder for every keeper session: outside the rooms data and, checked by the caller, outside every room. */
 export function keepersFolder(homeDir: string = os.homedir()): string {
   return path.join(homeDir, ".local", "share", "rooms-keepers");
@@ -123,6 +137,8 @@ export async function openKeeperSession(plan: KeeperOpenPlan, options: {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   if (env.TT_DISABLE_KEEPER_OPEN === "1") return { opened: false, reason: "disabled by TT_DISABLE_KEEPER_OPEN" };
+  // A rehearsal answers as if the app had opened and launches nothing.
+  if (env.TT_KEEPER_OPEN_REHEARSAL === "1") return { opened: true };
   if (platform !== "darwin") return { opened: false, reason: `opening a desktop session is unsupported on ${platform}` };
   if (env.SSH_CONNECTION || env.SSH_TTY) return { opened: false, reason: "over SSH" };
   let consoleUid: number | undefined;

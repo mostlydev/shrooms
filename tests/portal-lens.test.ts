@@ -170,7 +170,12 @@ test("lens renders one label per room and keeps actions disabled until the share
         { id: "codex:bbbb2222", harness: "codex", state: "working" }
       ] }
     ],
-    keepers: [{ alias: "keeper-a", harness: "claude", reachable: true, rooms: ["r1"] }]
+    keepers: [{ alias: "keeper-a", harness: "claude", reachable: true, rooms: ["r1"] }],
+    keeper_menu: [{ action: "keeper.open", label: "New keeper", choices: [
+      { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
+      { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
+      { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
+    ] }]
   };
   let painted!: () => void;
   const paintedP = new Promise<void>(resolve => { painted = resolve; });
@@ -333,7 +338,8 @@ test("lens renders one label per room and keeps actions disabled until the share
     { name: "room.message", confirm: false },
     { name: "keeper.message", confirm: false },
     { name: "worker.restart", confirm: true },
-    { name: "room.invite", confirm: false }
+    { name: "room.invite", confirm: false },
+    { name: "keeper.open", confirm: false }
   ];
   portal.act = async () => ({ ok: true });
   releaseStream();
@@ -374,6 +380,38 @@ test("lens renders one label per room and keeps actions disabled until the share
   await new Promise(resolve => setTimeout(resolve, 0));
   expect(calls.shift()).toEqual({ name: "room.invite", args: { room_id: "r1", harness: "grok", restricted: true }, options: {} });
   expect(prompts).toEqual(["Restart fixture-alpha?"]);
+  // New keeper is one line until it is opened; the name and the app are all it asks.
+  const newKeeper = () => buttons().find(button => (button.attrs as Record<string, string>)["aria-label"] === "New keeper")!;
+  expect(newKeeper().textContent).toBe("+ New keeper");
+  expect(controls("input").some(node => node.type === "text")).toBe(false);
+  (newKeeper().listeners as { click: () => void }).click();
+  const nameBox = () => controls("input").find(node => node.type === "text")!;
+  const app = (label: string) => buttons().find(button => button.textContent === label)!;
+  expect(app("Claude desktop").disabled).toBe(true);
+  expect(app("Antigravity · No keeper inbox yet").disabled).toBe(true);
+  nameBox().value = "keeper-a";
+  (nameBox().listeners as { input: () => void }).input();
+  expect(app("Claude desktop").disabled).toBe(true);
+  expect(String(ids.page.textContent)).toContain("keeper-a is already registered");
+  nameBox().value = "Night-Keeper";
+  (nameBox().listeners as { input: () => void }).input();
+  expect(app("Antigravity · No keeper inbox yet").disabled).toBe(true);
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { alias: "night-keeper", harness: "codex", app: "Codex", opened: false, reason: "over SSH",
+      line: "Use the rooms-keeper skill. Run: rooms keeper register night-keeper" } };
+  };
+  (app("Codex desktop").listeners as { click: () => void }).click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(calls.shift()).toEqual({ name: "keeper.open", args: { alias: "night-keeper", harness: "codex" }, options: undefined });
+  expect(String(ids.page.textContent)).toContain("Use the rooms-keeper skill. Run: rooms keeper register night-keeper");
+  expect(String(ids.page.textContent)).toContain("night-keeper · waiting to register");
+  portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
+    calls.push({ name, args, options });
+    return { ok: true, result: { delivery_status: "queued" }, request_id: "req-1" };
+  };
+  (newKeeper().listeners as { click: () => void }).click();
+  expect(newKeeper().textContent).toBe("+ New keeper");
   const draftBox = () => {
     const box = controls("textarea").find(node => typeof (node.listeners as { input?: unknown }).input === "function");
     if (!box) throw new Error("compose draft missing");

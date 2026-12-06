@@ -7,7 +7,7 @@ import { parseCommand } from "../src/cli/parser.js";
 import { handleKeeperCommand, openKeeper } from "../src/cli/room-admin.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import {
-  keeperOpenLine, keeperOpenLines, keeperOpenUrl, keepersFolder, openKeeperSession, planKeeperOpen, type KeeperOpenPlan
+  keeperOpenChoices, keeperOpenLine, keeperOpenLines, keeperOpenUrl, keepersFolder, openKeeperSession, planKeeperOpen, type KeeperOpenPlan
 } from "../src/keeper-open.js";
 import { TalkingStickService } from "../src/service.js";
 
@@ -80,6 +80,16 @@ describe("keeper open plan", () => {
   });
 });
 
+test("the menu offers Claude and Codex, lists Antigravity switched off, and says when only the line is shown", () => {
+  expect(keeperOpenChoices("darwin")).toEqual([
+    { args: { harness: "claude" }, label: "Claude desktop", enabled: true, reason: null },
+    { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
+    { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
+  ]);
+  expect(keeperOpenChoices("linux").map(choice => "effect" in choice ? choice.effect : null))
+    .toEqual(["Shows a line to paste", "Shows a line to paste", null]);
+});
+
 describe("opening the keeper session", () => {
   test("creates the folder and hands the launcher only the planned link", async () => {
     const f = setup();
@@ -107,6 +117,13 @@ describe("opening the keeper session", () => {
       const outcome = await openKeeperSession(planned, { ...options, open });
       expect(outcome).toMatchObject({ opened: false, reason: expect.stringMatching(reason) });
     }
+    expect(open).not.toHaveBeenCalled();
+    expect(fs.existsSync(f.folder)).toBe(false);
+
+    // A rehearsal reports an open and launches nothing; the off switch wins over it.
+    expect(await openKeeperSession(planned, { ...desktop, platform: "linux", env: { TT_KEEPER_OPEN_REHEARSAL: "1" }, open })).toEqual({ opened: true });
+    expect(await openKeeperSession(planned, { ...desktop, env: { TT_KEEPER_OPEN_REHEARSAL: "1", TT_DISABLE_KEEPER_OPEN: "1" }, open }))
+      .toMatchObject({ opened: false });
     expect(open).not.toHaveBeenCalled();
     expect(fs.existsSync(f.folder)).toBe(false);
 
