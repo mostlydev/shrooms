@@ -45,10 +45,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       return;
     }
     if (message.request.subtype === "remote_control") {
+      if (mode === "remote-silent") return;
       if (mode === "remote-refused") return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "not available" } });
       const id = mode === "remote-garbled" ? "not an id" : message.request.reattach_session_id ?? "remote_fixture_1";
       out({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
         response: message.request.enabled ? { session_url: `https://remote.example/code/${id}`, bridge_session_id: id } : {} } });
+      // A turn the server never sent can end with nothing but its result.
+      if (mode === "remote-result-only") {
+        out({ type: "control_request", request_id: "remote-perm", request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "touch y" } } });
+        return out({ type: "result", subtype: "error_during_execution", is_error: true, session_id: session, result: "Invalid API key · Please run /login" });
+      }
       // Someone typing into the remote entry starts a turn the server never sent.
       if (mode === "remote-turn") {
         out({ type: "assistant", session_id: session, message: { content: [{ type: "text", text: "typed remotely" }] } });

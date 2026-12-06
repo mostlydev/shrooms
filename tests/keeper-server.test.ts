@@ -139,6 +139,15 @@ describe("stopping and restarting a server-run keeper", () => {
     expect(f.store.worker("keeper-lead")?.desired).toBe("stopped");
   });
 
+  test("refuses to restart or start a keeper that is being stopped", () => {
+    const f = setup();
+    f.start("lead");
+    stopServerKeeper(f.dataDir, { alias: "lead", actor: "human:op", env: f.env });
+    expect(() => restartServerKeeper(f.dataDir, { alias: "lead", actor: "human:op", env: f.env })).toThrow("Keeper lead is stopping.");
+    expect(() => f.start("lead")).toThrow("still stopping");
+    expect(f.store.worker("keeper-lead")?.desired).toBe("stopped");
+  });
+
   test("names the desktop route for a keeper the server does not run", () => {
     const f = setup();
     expect(() => stopServerKeeper(f.dataDir, { alias: "desk", actor: "human:op", env: f.env })).toThrow("The server runs no keeper named desk");

@@ -147,6 +147,18 @@ export class StartProtocolError extends Error {
   }
 }
 
+/**
+ * The harness answered that remote access cannot be turned on as asked, for
+ * example because the earlier entry can no longer be attached. A timeout or
+ * an unreadable answer is not this: the request may still have taken effect.
+ */
+export class RemoteControlRefused extends Error {
+  constructor(message = "The harness refused remote access.") {
+    super(message);
+    this.name = "RemoteControlRefused";
+  }
+}
+
 export type InputMode = "start_turn" | "steer";
 
 /**
@@ -213,6 +225,7 @@ export interface WorkerHandle {
    * has one. Resolves with the remote entry, or null when it was turned off.
    * Rejects when the harness refused or did not answer.
    */
+  /** Rejects with RemoteControlRefused only on the harness's own refusal; any other failure leaves the outcome unknown. */
   remoteControl?(input: { enabled: boolean; name?: string; reattach_session_id?: string }): Promise<RemoteControlEntry | null>;
   /** A non-model liveness check: the process, and a protocol ping where one exists. */
   probe(): Promise<"alive" | "gone" | "unknown">;

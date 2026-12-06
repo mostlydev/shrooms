@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Rehearse `rooms keeper start` end to end against a scratch rooms server:
-# start, register, a notice delivered, a server restart that keeps the same
-# Remote Control entry, then stop.
+# start, register, a notice delivered, a killed keeper process and a server
+# restart that both keep the same Remote Control entry, then stop.
 #
 # This scenario starts a real headless Claude Code session on your own Claude
 # login. It uses a few turns of tokens and leaves one Remote Control entry
@@ -100,6 +100,29 @@ wait_for 180 "the keeper acknowledging a notice" 'k.last_acknowledged_at' >/dev/
 echo "A blocker notice was delivered and acknowledged."
 wait_for 180 "the notice turn ending" 'k.server && k.server.state === "idle"' >/dev/null
 
+# A keeper whose process dies is started again in the same session and registers again.
+worker_pid() {
+  "$ROOMS" server status --json | WORKER="keeper-$alias" node -e '
+    let text = ""; process.stdin.on("data", d => text += d).on("end", () => {
+      const worker = (JSON.parse(text).workers || []).find(w => w.worker_id === process.env.WORKER);
+      const run = worker && worker.generation;
+      if (run && run.pid && !run.ended_at && worker.desired === "running" && !worker.hold_reason) console.log(run.pid);
+    });'
+}
+before="$(worker_pid)"
+[ -n "$before" ] || fail "the server reports no process for the keeper"
+kill -KILL "$before"
+now=""
+for _ in $(seq 1 240); do
+  now="$(worker_pid)"
+  if [ -n "$now" ] && [ "$now" != "$before" ] && [ -n "$(field 'k.reachable && k.server && k.server.state === "idle" && k.server.remote !== "pending"')" ]; then break; fi
+  now=""
+  sleep 1
+done
+[ -n "$now" ] || { "$ROOMS" server status --text >&2 || true; fail "the killed keeper was not started and registered again within 240s"; }
+[ "$(field 'k.server.remote === "on" && k.server.remote_url')" = "$link" ] || fail "the Remote Control entry changed after the keeper's process was killed"
+echo "Killed process replaced: same session, registered again, same Remote Control entry."
+
 stop_daemon
 start_daemon
 echo "Server restarted."
@@ -121,7 +144,7 @@ done
 stop_daemon
 
 cat <<TEXT
-PASS keeper-start: started, registered, notice acknowledged, same Remote Control entry after a server restart, stopped and forgotten.
+PASS keeper-start: started, registered, notice acknowledged, same Remote Control entry after a killed process and a server restart, stopped and forgotten.
 On your phone or claude.ai: an entry named "keeper $alias" is in Claude's session list. Archive it when you have looked.
 Fail if: any step above printed FAIL, or a claude process for this scenario is still running (pgrep -fl "$TRY_WORK").
 TEXT

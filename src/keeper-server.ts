@@ -138,6 +138,16 @@ export function startServerKeeper(dataDir: string, input: StartServerKeeperInput
   const at = (input.now ?? (() => new Date().toISOString()))();
   const store = openStore(dataDir, env);
   try {
+    // One write from the check to the change, so the server cannot retire the record in between.
+    return store.transaction(() => startInStore(store, dataDir, input, env, alias, at));
+  } finally {
+    store.close();
+  }
+}
+
+function startInStore(store: ServerStore, dataDir: string, input: StartServerKeeperInput, env: NodeJS.ProcessEnv,
+  alias: string, at: string): { status: "started" | "resumed" | "running"; keeper: ServerKeeper } {
+  {
     const workerId = serverKeeperWorkerId(alias);
     const existing = current(store, alias);
     if (existing) {
@@ -175,8 +185,6 @@ export function startServerKeeper(dataDir: string, input: StartServerKeeperInput
     preflightWorkerExecutable(spec);
     store.addWorker(spec, input.actor, at);
     return { status: "started", keeper: current(store, alias)! };
-  } finally {
-    store.close();
   }
 }
 
@@ -193,9 +201,11 @@ function existingKeeper(store: ServerStore, alias: string): ServerKeeper {
 export function stopServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string }): ServerKeeper {
   const store = openStore(dataDir, input.env ?? process.env);
   try {
-    const keeper = existingKeeper(store, input.alias);
-    requestWorkerControl(store, "stop", keeper.worker_id, input.actor, (input.now ?? (() => new Date().toISOString()))());
-    return { ...keeper, desired: "stopped" };
+    return store.transaction(() => {
+      const keeper = existingKeeper(store, input.alias);
+      requestWorkerControl(store, "stop", keeper.worker_id, input.actor, (input.now ?? (() => new Date().toISOString()))());
+      return { ...keeper, desired: "stopped" as const };
+    });
   } finally {
     store.close();
   }
@@ -205,11 +215,17 @@ export function stopServerKeeper(dataDir: string, input: { alias: string; actor:
 export function restartServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string }): ServerKeeper {
   const store = openStore(dataDir, input.env ?? process.env);
   try {
-    const keeper = existingKeeper(store, input.alias);
-    const at = (input.now ?? (() => new Date().toISOString()))();
-    if (keeper.desired !== "running" || keeper.hold_reason) requestWorkerControl(store, "resume", keeper.worker_id, input.actor, at);
-    else requestWorkerControl(store, "restart", keeper.worker_id, input.actor, at);
-    return current(store, input.alias)!;
+    return store.transaction(() => {
+      const keeper = existingKeeper(store, input.alias);
+      // A keeper being stopped is about to be forgotten; bringing it back here would race that.
+      if (keeper.desired === "stopped") {
+        throw new ProtocolError("target_active", `Keeper ${keeper.alias} is stopping. Start it again with rooms keeper start ${keeper.alias} once it is gone.`);
+      }
+      const at = (input.now ?? (() => new Date().toISOString()))();
+      if (keeper.desired !== "running" || keeper.hold_reason) requestWorkerControl(store, "resume", keeper.worker_id, input.actor, at);
+      else requestWorkerControl(store, "restart", keeper.worker_id, input.actor, at);
+      return current(store, input.alias)!;
+    });
   } finally {
     store.close();
   }

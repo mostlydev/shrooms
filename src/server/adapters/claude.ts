@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess,
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, RemoteControlRefused, type RemoteControlEntry, type SpawnedProcess,
   type TurnActivity, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
@@ -290,7 +290,8 @@ class ClaudeHandle implements WorkerHandle {
     }
     if (type === "result") {
       // The end of a turn the server did not send belongs to no server input.
-      if (this.foreignTurn) {
+      // So does a result with no server input open, even when none of that turn's output was seen.
+      if (this.foreignTurn || !this.turn) {
         this.foreignTurn = false;
         // Approvals it ended with were settled by the harness, and a sign-in failure still holds the worker.
         for (const id of this.pendingApprovals.keys()) this.emit({ type: "approval_resolved", native_request_id: id });
@@ -481,12 +482,15 @@ class ClaudeHandle implements WorkerHandle {
     const response = await this.control({ subtype: "remote_control", enabled: input.enabled,
       ...(input.enabled ? { keep_session_on_exit: true, ...(input.name ? { name: input.name } : {}),
         ...(input.reattach_session_id ? { reattach_session_id: input.reattach_session_id } : {}) } : {}) },
-      this.options.requestTimeoutMs ?? 10_000);
+      this.options.requestTimeoutMs ?? 10_000).catch((error) => {
+      // Only Claude's own error answer is a refusal; a lost or late answer may still have taken effect.
+      throw error instanceof ControlError && error.phase === "rejected" ? new RemoteControlRefused() : error;
+    });
     if (!input.enabled) return null;
     const id = response.bridge_session_id;
     const url = response.session_url;
     if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(id) || typeof url !== "string" || !/^https:\/\/[^\s]{1,512}$/.test(url)) {
-      throw new ControlError("Claude did not name a Remote Control session.", "rejected", "remote_control");
+      throw new ControlError("Claude did not name a Remote Control session.", "uncertain", "remote_control");
     }
     return { remote_session_id: id, url };
   }

@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { Server } from "../src/server/daemon.js";
-import type { WorkerSpec } from "../src/server/adapter.js";
+import { RemoteControlRefused, type WorkerSpec } from "../src/server/adapter.js";
 import { readServerWorkers } from "../src/server/snapshot.js";
 import { FakeAdapter } from "./fixtures/server-fake.js";
 import type { RoomBridge } from "../src/server/room-bridge.js";
@@ -21,11 +21,16 @@ function setup(options: { remote_control?: boolean } = {}) {
   cleanup.push(() => store.close());
   const adapter = new FakeAdapter("claude");
   const registered = new Set<string>();
-  const unregistered: Array<{ alias: string; session_id: string }> = [];
+  const unregistered: Array<{ alias: string; session_id: string; pids: readonly number[] }> = [];
   const bridge: RoomBridge = { fence() {}, recover: () => ({ recovered: [], refused: [] }),
     sessionStarted() {}, lostSessions: () => [], isEnrolled: () => false,
-    keeperRegistered: ({ alias, session_id }) => registered.has(`${alias}:${session_id}`),
-    unregisterKeeper: (input) => { unregistered.push(input); return registered.delete(`${input.alias}:${input.session_id}`); } };
+    keeperRegistered: ({ alias, session_id, pid }) => registered.has(`${alias}:${session_id}:${pid}`),
+    unregisterKeeper: (input) => {
+      unregistered.push(input);
+      const mine = [...registered].filter((entry) => input.pids.some((pid) => entry === `${input.alias}:${input.session_id}:${pid}`));
+      for (const entry of mine) registered.delete(entry);
+      return mine.length > 0;
+    } };
   const make = () => new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
     bridge, socketPath: "/tmp/keeper.sock", bootstrap: true, dataDir });
   const spec: WorkerSpec = { worker_id: "keeper-night-desk", harness: "claude", cwd: dataDir,
@@ -37,7 +42,7 @@ function setup(options: { remote_control?: boolean } = {}) {
   /** Ends the registration turn the way the real session does once the command has run. */
   const finishRegistration = (ok = true) => {
     const input = adapter.last.submitted[adapter.last.submitted.length - 1];
-    if (ok) registered.add(`night-desk:${adapter.last.sessionId()}`);
+    if (ok) registered.add(`night-desk:${adapter.last.sessionId()}:${adapter.last.pid}`);
     adapter.last.emit({ type: "turn_started", native_turn_id: `turn-${input.input_id}`, input_id: input.input_id });
     adapter.last.emit({ type: "turn_completed", native_turn_id: `turn-${input.input_id}`, outcome: "success" });
   };
@@ -76,8 +81,9 @@ describe("a keeper the server runs", () => {
     await server.tick();
     finishRegistration();
     const first = adapter.last;
-    // The new process has a new inbox, so the earlier registration no longer counts as live.
-    registered.clear();
+    // The earlier process's registration stays on record: the resumed session has the same id,
+    // and only the process tells the two apart.
+    expect(registered.size).toBe(1);
     first.emit({ type: "exited", code: 1, signal: null });
     store.setNextStart("keeper-night-desk", null);
     await server.tick();
@@ -110,7 +116,7 @@ describe("a keeper the server runs", () => {
     const first = adapter.last;
     adapter.prepare = (handle) => {
       handle.remote = async (input) => {
-        if (input.reattach_session_id) throw new Error("gone");
+        if (input.reattach_session_id) throw new RemoteControlRefused();
         return { remote_session_id: "remote-new", url: "https://remote.example/new" };
       };
     };
@@ -144,11 +150,45 @@ describe("a keeper the server runs", () => {
     await server.tick();
     await server.tick();
     expect(adapter.last.stopped).toBe(true);
-    expect(unregistered).toEqual([{ alias: "night-desk", session_id: "native-keeper" }]);
+    expect(unregistered).toEqual([{ alias: "night-desk", session_id: "native-keeper", pids: [adapter.handles[0].pid] }]);
     expect(registered.size).toBe(0);
     expect(store.worker("keeper-night-desk")).toBeNull();
     expect(store.keeperSession("keeper-night-desk")).toBeNull();
     expect(store.db.prepare("SELECT action FROM audit WHERE action = 'keeper_retired'").all()).toHaveLength(1);
+  });
+
+  test("keeps the saved remote entry and asks for no second one when the answer to a reattach is lost", async () => {
+    const { store, adapter, server, finishRegistration } = setup();
+    await server.tick();
+    finishRegistration();
+    const first = adapter.last;
+    adapter.prepare = (handle) => { handle.remote = async () => { throw new Error("no answer"); }; };
+    first.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.last.remoteCalls).toEqual([{ enabled: true, name: "keeper night-desk", reattach_session_id: `remote-${first.pid}` }]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_session_id: `remote-${first.pid}`, remote_error: "unavailable", generation: 2 });
+    // The next start still reattaches the entry it had.
+    adapter.prepare = null;
+    adapter.last.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.last.remoteCalls[0].reattach_session_id).toBe(`remote-${first.pid}`);
+  });
+
+  test("is not forgotten when it was started again while being stopped", async () => {
+    const { store, adapter, server, finishRegistration, registered, unregistered } = setup();
+    await server.tick();
+    finishRegistration();
+    store.setDesired("keeper-night-desk", "stopped", "human:op", "t");
+    // The operator's start lands after the tick read the stopped record and before it retires the keeper.
+    const worker = store.worker("keeper-night-desk")!;
+    store.setDesired("keeper-night-desk", "running", "human:op", "t", true);
+    await (server as unknown as { reconcileWorker(row: typeof worker): Promise<void> }).reconcileWorker(worker);
+    expect(adapter.last.stopped).toBe(true);
+    expect(store.worker("keeper-night-desk")?.desired).toBe("running");
+    expect(unregistered).toEqual([]);
+    expect(registered.size).toBe(1);
   });
 
   test("keeps its record while paused", async () => {

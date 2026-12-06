@@ -557,3 +557,23 @@ test("an operator or verified keeper can confirm a blocker without joining", () 
       blocker: expect.objectContaining({ blocker_id: second.blocker_id, status: "confirmed" }) }));
   expect(f.service.getRoomState({ room_id: f.roomId }).members.map(member => member.agent_id)).toEqual([MEMBER]);
 });
+
+test("a server-run keeper counts as registered only for the exact process, and only its own registration is removed", () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  const pid = f.endpoint("alpha").pid!;
+  expect(f.service.keeperRegisteredTo({ alias: "Alpha", session_id: "alpha", pid })).toBe(true);
+  // The same resumed session in another process has not registered yet.
+  expect(f.service.keeperRegisteredTo({ alias: "alpha", session_id: "alpha", pid: pid + 1 })).toBe(false);
+  expect(f.service.keeperRegisteredTo({ alias: "alpha", session_id: "other", pid })).toBe(false);
+  f.gone.add("harness:alpha");
+  expect(f.service.keeperRegisteredTo({ alias: "alpha", session_id: "alpha", pid })).toBe(false);
+
+  f.designate("alpha");
+  expect(f.service.unregisterServerKeeper({ alias: "alpha", session_id: "other", pids: [pid] })).toBe(false);
+  expect(f.service.unregisterServerKeeper({ alias: "alpha", session_id: "alpha", pids: [pid + 1] })).toBe(false);
+  expect(f.service.listKeepers().map((keeper) => keeper.alias)).toEqual(["alpha"]);
+  expect(f.service.unregisterServerKeeper({ alias: "alpha", session_id: "alpha", pids: [pid + 1, pid] })).toBe(true);
+  expect(f.service.listKeepers()).toEqual([]);
+  expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
+});

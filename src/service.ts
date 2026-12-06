@@ -5742,10 +5742,15 @@ export class TalkingStickService {
     });
   }
 
-  /** Whether this alias is registered to this native session and that session's process is alive. */
-  keeperRegisteredTo(input: { alias: string; session_id: string }): boolean {
+  /**
+   * Whether this alias is registered by this exact process of this native
+   * session. A resumed session keeps its id, so the process is what tells one
+   * start's registration from an earlier one's.
+   */
+  keeperRegisteredTo(input: { alias: string; session_id: string; pid: number }): boolean {
     const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
-    return Boolean(inbox && inbox.harness_session_id === `harness:${input.session_id}` && this.keeperAlive(inbox));
+    return Boolean(inbox && inbox.harness_session_id === `harness:${input.session_id}` && inbox.pid === input.pid &&
+      this.keeperAlive(inbox));
   }
 
   /**
@@ -5753,10 +5758,11 @@ export class TalkingStickService {
    * server has stopped it. Nothing is removed when the alias now belongs to
    * another session.
    */
-  unregisterServerKeeper(input: { alias: string; session_id: string }): boolean {
+  unregisterServerKeeper(input: { alias: string; session_id: string; pids: readonly number[] }): boolean {
     return this.writeTransaction(() => {
       const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
-      if (!inbox || inbox.harness_session_id !== `harness:${input.session_id}`) return false;
+      // Only a registration made by one of the server's own processes of that session is the server's to remove.
+      if (!inbox || inbox.harness_session_id !== `harness:${input.session_id}` || !input.pids.includes(inbox.pid)) return false;
       this.deleteKeeperInbox(inbox, WORKER_HOLD_ACTOR);
       return true;
     });

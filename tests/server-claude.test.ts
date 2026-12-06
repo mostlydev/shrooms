@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { ClaudeAdapter, resolveClaudeExecutable, type ClaudeAdapterOptions } from "../src/server/adapters/claude.js";
-import type { WorkerEvent, WorkerHandle, WorkerSpec } from "../src/server/adapter.js";
+import { RemoteControlRefused, type WorkerEvent, type WorkerHandle, type WorkerSpec } from "../src/server/adapter.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 
@@ -371,10 +371,17 @@ describe("a keeper session", () => {
   });
 
   test("rejects a refusal and an answer that names no usable entry", async () => {
+    // Only Claude's own refusal says the request did not take effect.
     const refused = await fixture("remote-refused", keeper).start();
-    await expect(refused.remoteControl!({ enabled: true })).rejects.toThrow();
+    await expect(refused.remoteControl!({ enabled: true })).rejects.toBeInstanceOf(RemoteControlRefused);
     const garbled = await fixture("remote-garbled", keeper).start();
-    await expect(garbled.remoteControl!({ enabled: true })).rejects.toThrow("Claude did not name a Remote Control session.");
+    const unreadable = await garbled.remoteControl!({ enabled: true }).catch((error: unknown) => error);
+    expect(unreadable).not.toBeInstanceOf(RemoteControlRefused);
+    expect((unreadable as Error).message).toBe("Claude did not name a Remote Control session.");
+    const silent = await fixture("remote-silent", keeper).start();
+    const lost = await silent.remoteControl!({ enabled: true }).catch((error: unknown) => error);
+    expect(lost).toBeInstanceOf(Error);
+    expect(lost).not.toBeInstanceOf(RemoteControlRefused);
   });
 
   test("refuses server input while a turn typed into the remote entry runs, and takes it afterwards", async () => {
@@ -393,6 +400,15 @@ describe("a keeper session", () => {
     expect(f.events.filter((event) => event.type === "approval_requested").map((event) => event.native_request_id)).toEqual(["remote-perm"]);
     expect(f.events).toContainEqual({ type: "approval_resolved", native_request_id: "remote-perm" });
     await expect(handle.submit({ input_id: "i2", text: "notice", mode: "start_turn" })).resolves.not.toBe("rejected");
+  });
+
+  test("settles approvals and reports a sign-in failure from a result with no turn output before it", async () => {
+    const f = fixture("remote-result-only", keeper);
+    const handle = await f.start();
+    await handle.remoteControl!({ enabled: true });
+    await until(() => f.events.some((event) => event.type === "state" && event.state === "auth_required"));
+    expect(f.events).toContainEqual({ type: "approval_resolved", native_request_id: "remote-perm" });
+    expect(f.events.filter((event) => event.type === "turn_completed" || event.type === "turn_started")).toEqual([]);
   });
 
   test("reports a sign-in failure that ends a turn the server did not send", async () => {

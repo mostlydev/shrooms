@@ -422,6 +422,12 @@ export class ServerStore {
     });
   }
 
+  /** Every process the server has started for this worker. */
+  generationPids(workerId: string): number[] {
+    return this.db.prepare<[string], { pid: number }>("SELECT pid FROM generations WHERE worker_id = ? AND pid IS NOT NULL")
+      .all(workerId).map(row => row.pid);
+  }
+
   keeperSession(workerId: string): KeeperSessionRow | null {
     return this.db.prepare<[string], KeeperSessionRow>("SELECT * FROM keeper_sessions WHERE worker_id = ?").get(workerId) ?? null;
   }

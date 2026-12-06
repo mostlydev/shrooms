@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
-import { AuthModeError, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
+import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, SteerMode, SteerOutcome, WorkerRow } from "./state.js";
@@ -1177,19 +1177,28 @@ export class Server {
     if (!worker || worker.desired !== "stopped" || this.handles.has(workerId) || this.starting.has(workerId) ||
         this.pendingStarts.has(workerId) || this.stopping.has(workerId)) return;
     const keeper = (JSON.parse(worker.spec_json) as WorkerSpec).keeper;
-    if (!keeper || this.store.liveGenerations().some(row => row.worker_id === workerId)) return;
-    const session = this.store.latestGeneration(workerId)?.session_id ?? null;
+    if (!keeper) return;
+    let retired = false;
     try {
-      if (session) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, session_id: session });
+      // One server write holds from the check to the removal, with the room write inside it, so a
+      // start or restart accepted meanwhile is either seen here or finds the record already gone.
+      retired = this.store.transaction(() => {
+        const current = this.store.worker(workerId);
+        if (!current || current.desired !== "stopped" || current.desired_version !== worker.desired_version ||
+            this.store.liveGenerations().some(row => row.worker_id === workerId)) return false;
+        const session = this.store.latestGeneration(workerId)?.session_id ?? null;
+        const pids = this.store.generationPids(workerId);
+        if (session && pids.length) this.bridge?.unregisterKeeper?.({ alias: keeper.alias, session_id: session, pids });
+        this.store.removeWorker(workerId);
+        this.store.audit(this.at(), "server", "keeper_retired", null, { worker_id: workerId, alias: keeper.alias });
+        return true;
+      });
     } catch (error) {
       // The record stays so the next tick tries again; the inbox is never left registered without it.
       this.store.audit(this.at(), "server", "keeper_unregister_error", workerId, { error: String(error) });
       return;
     }
-    this.store.transaction(() => {
-      this.store.removeWorker(workerId);
-      this.store.audit(this.at(), "server", "keeper_retired", null, { worker_id: workerId, alias: keeper.alias });
-    });
+    if (!retired) return;
     this.turnLogs.delete(workerId);
     if (this.stateDir) removeWorkerTurnLog(this.stateDir, workerId);
   }
@@ -1607,9 +1616,10 @@ export class Server {
     let entry: RemoteControlEntry | null | undefined;
     try {
       entry = await ask(prior);
-    } catch {
-      // The earlier entry may be gone from the account: ask once for a new one.
-      entry = prior ? await ask().catch(() => undefined) : undefined;
+    } catch (error) {
+      // Only Claude's own refusal shows the earlier entry cannot be attached; then one new entry is asked for.
+      // After a lost or late answer the request may have taken effect, and a second one could add a duplicate entry.
+      entry = prior && error instanceof RemoteControlRefused ? await ask().catch(() => undefined) : undefined;
     }
     if (!this.store.db.open || !this.store.worker(workerId)) return;
     this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), entry
@@ -1625,7 +1635,7 @@ export class Server {
       if (!this.bootstrap || !this.bridge?.keeperRegistered || !session || !worker || this.shuttingDown ||
           this.stopping.has(workerId) || this.probeUnknown.has(workerId) || worker.desired !== "running" ||
           worker.hold_reason || this.reportedState.get(workerId) !== "idle" ||
-          this.bridge.keeperRegistered({ alias: keeper.alias, session_id: session })) return;
+          this.bridge.keeperRegistered({ alias: keeper.alias, session_id: session, pid: handle.pid })) return;
       const inputId = this.newId();
       // Each new process has a new inbox, so every generation registers again.
       // Registering twice from one session is harmless, so a failed attempt may be repeated by the next generation.
@@ -1664,7 +1674,7 @@ export class Server {
     const keeper = (JSON.parse(worker.spec_json) as WorkerSpec).keeper;
     if (keeper) {
       const session = handle.sessionId();
-      return Boolean(session && this.bridge?.keeperRegistered?.({ alias: keeper.alias, session_id: session }));
+      return Boolean(session && this.bridge?.keeperRegistered?.({ alias: keeper.alias, session_id: session, pid: handle.pid }));
     }
     // A native tool can join before its endpoint is available. Try the same
     // authenticated rebind used for restarts before deciding it has no room.
