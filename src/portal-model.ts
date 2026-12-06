@@ -6,10 +6,14 @@ import { deriveHumanCliIdentity } from "./identity.js";
 import { TalkingStickService } from "./service.js";
 import { openSqlite } from "./sqlite.js";
 import { holdAction, type StaleReason } from "./server/hold-remedy.js";
-import { readServerSnapshot, snapshotProblem, type ServerSnapshot } from "./server/snapshot.js";
+import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot } from "./server/snapshot.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
 import type { GetRoomStateResult, RoomBlocker, RoomGoal, RoomMember } from "./types.js";
+import { findOccupiedSeat, roomResolver, workerBelongsToRoom } from "./seat-census.js";
+import { inspectServerState } from "./server/root.js";
+import { agentLabel, checkHeadlessAgentAvailability, matchingServiceSearchPath, mergeSearchPaths, workerSearchPath } from "./cli/up-headless.js";
+import { LAUNCH_AGENTS, type LaunchAgent } from "./workspace-launch.js";
 import { ageMs, durationLabel } from "./server/worker-attention.js";
 
 export const PORTAL_API = 1 as const;
@@ -135,7 +139,48 @@ function roomAgents(read: GetRoomStateResult, workerByAgent: ReadonlyMap<string,
   return [...agents.values()].sort((left, right) => left.id.localeCompare(right.id));
 }
 
-function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
+type InviteAvailability = ReadonlyMap<LaunchAgent, string | null>;
+
+// OpenCode's version check launches a short-lived subprocess. Do not repeat it
+// for every room or server-state frame. The action always rechecks before writing.
+let cachedAvailability: { key: string; until: number; values: InviteAvailability } | undefined;
+function inviteAvailability(dataDir: string): InviteAvailability {
+  const key = JSON.stringify([dataDir, process.env.PATH, process.env.HOME, process.env.OPENCODE_EXECUTABLE]);
+  if (cachedAvailability?.key === key && cachedAvailability.until > Date.now()) return cachedAvailability.values;
+  const { root } = inspectServerState(dataDir);
+  const platform = process.platform;
+  const servicePath = matchingServiceSearchPath(dataDir, root, platform, undefined);
+  const callerPath = workerSearchPath(process.env, undefined, platform);
+  const env = { ...process.env, PATH: servicePath ? mergeSearchPaths(servicePath, callerPath) : callerPath };
+  const values = new Map(LAUNCH_AGENTS.map(harness => {
+    const check = checkHeadlessAgentAvailability(harness, env, undefined, platform);
+    return [harness, check.ok ? null : check.reason] as const;
+  }));
+  cachedAvailability = { key, values, until: Date.now() + 30_000 };
+  return values;
+}
+
+function inviteMenu(read: GetRoomStateResult, move: string | undefined, server: ServerSnapshot,
+  availability: InviteAvailability, resolve: ReturnType<typeof roomResolver>) {
+  const room = read.room;
+  const path = room.canonical_path;
+  const reason = move === "moving" || move === "moved" ? "Room moving" :
+    room.lifecycle === "down" || room.state === "closed" ? "Room down" :
+    room.lifecycle ? "Room closing" : folderMissing(path) ? "Folder missing" :
+    process.platform === "win32" ? "Headless workers unavailable" :
+    server.kind !== "ready" || server.daemon !== "running" ? "Server stopped · start it in the terminal" : null;
+  const roomWorkers = reason || server.kind !== "ready" ? [] :
+    server.workers.filter(worker => workerBelongsToRoom(worker.cwd, path, resolve));
+  return [{ action: "room.invite" as const, label: "Add member", choices: LAUNCH_AGENTS.map(harness => {
+    const occupied = reason ? null : findOccupiedSeat({ harness, roomCanonicalPath: path, members: read.members, workers: roomWorkers, resolveRoom: resolve });
+    const unavailable = reason ?? (occupied ? "Seat occupied" : availability.get(harness) ?? null);
+    const reuse = !unavailable && roomWorkers.some(worker => worker.harness === harness);
+    return { args: { room_id: room.room_id, harness }, label: agentLabel(harness), enabled: unavailable === null,
+      reason: unavailable, ...(reuse ? { effect: "Reuses the stopped worker seat with a new session" } : {}) };
+  }) }];
+}
+
+function buildRoomData(service: TalkingStickService, server: ServerSnapshot, availability: InviteAvailability) {
   const roster = service.listRooms({ read_only: true }).rooms.map(room => ({
     ...service.getRoomState({ room_id: room.room_id, read_only: true }),
     move: room.move
@@ -161,6 +206,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
     group.set(worker.agent_id, worker);
     workersByRoom.set(worker.room_id, group);
   }
+  const resolve = roomResolver(context_path => service.peekRoomForPath({ context_path }));
   const rooms = roster.map(read => {
     const room = read.room;
     const agents = roomAgents(read, workersByRoom.get(room.room_id) ?? new Map());
@@ -173,6 +219,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot) {
     return {
       id: room.room_id, name: roomShortName(room), path: room.canonical_path, state, room_state: room.state,
       keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents, goals, blockers,
+      menu: inviteMenu(read, read.move, server, availability, resolve),
       counts: {
         agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
         held: agents.filter(agent => agent.state === "held").length,
@@ -256,8 +303,8 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): Po
 }
 
 /** The CLI cursor is the durable room-event sequence, not a future portal launch revision. */
-export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date) {
-  const { rooms, routed } = service ? buildRoomData(service, server) : {
+export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date, availability: InviteAvailability = new Map()) {
+  const { rooms, routed } = service ? buildRoomData(service, server, availability) : {
     rooms: [],
     routed: routeHeadlessWorkers(server, {
       membersForSession: () => [],
@@ -310,5 +357,6 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
 
 export function readPortalSnapshot(dataDir = resolveDataDir()) {
   const server = readServerSnapshot(dataDir);
-  return readPortalProfile(dataDir, service => buildPortalSnapshot(service, server, deriveHumanCliIdentity().agent_id, new Date()));
+  return readPortalProfile(dataDir, service => buildPortalSnapshot(service, server, deriveHumanCliIdentity().agent_id, new Date(),
+    service && process.platform !== "win32" && server.kind === "ready" && server.daemon === "running" ? inviteAvailability(dataDir) : undefined));
 }

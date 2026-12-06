@@ -285,6 +285,8 @@
 
   var data = Portal.emptyState();
   var ui = {
+    inviteRoom: null,
+    inviteViews: new Map(),
     phase: "connecting",
     detail: "",
     loaded: false,
@@ -749,6 +751,7 @@
 
   // ── Navigation ────────────────────────────────────────────────────────
   function openRoom(roomId) {
+    ui.inviteRoom = null;
     ui.roomId = roomId;
     ui.keeperAlias = null;
     var target = str(ui.targets.get("room:" + roomId));
@@ -770,6 +773,7 @@
   }
 
   function openKeeper(alias) {
+    ui.inviteRoom = null;
     var from = ui.roomId;
     ui.roomId = null;
     ui.keeperAlias = alias;
@@ -780,6 +784,7 @@
   }
 
   function closeAll() {
+    ui.inviteRoom = null;
     var returnKey = ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "orbit:" + ui.keeperAlias : null;
     ui.roomId = null;
     ui.keeperAlias = null;
@@ -1236,7 +1241,8 @@
     focusLayer.hidden = !room;
     if (!room) return;
     var agents = list(room.agents);
-    var layout = computeFocusLayout(agents.length, area.w, area.h);
+    var add = roomInviteMenu(room);
+    var layout = computeFocusLayout(agents.length + (add ? 1 : 0), area.w, area.h);
     var cx = area.x + layout.cx;
     var cy = area.y + layout.cy;
     var counts = roomCounts(room);
@@ -1327,6 +1333,13 @@
       orb.addEventListener("click", function () { selectMember(agent.id); });
       focusLayer.appendChild(orb);
     });
+    if (add) {
+      var spot = layout.members[agents.length];
+      var plus = inviteToggle(room, "member-orb invite-orb", "+", "invite-orbit");
+      plus.style.setProperty("--sat-d", px(layout.satD));
+      place(plus, area.x + spot.x, area.y + spot.y);
+      focusLayer.appendChild(plus);
+    }
   }
 
   // Sheet
@@ -1558,9 +1571,40 @@
     return section;
   }
 
+  function roomInviteMenu(room) {
+    return typeof Portal.memberInviteMenu === "function" ? Portal.memberInviteMenu(room) : null;
+  }
+
+  function inviteToggle(room, className, label, key) {
+    var button = el("button", className, label);
+    button.type = "button";
+    button.setAttribute("aria-label", "Add member");
+    button.setAttribute("aria-expanded", ui.inviteRoom === room.id ? "true" : "false");
+    button.setAttribute("aria-controls", "room-invite-picker");
+    keep(button, key);
+    button.addEventListener("click", function () {
+      var opening = ui.inviteRoom !== room.id;
+      ui.inviteRoom = opening ? room.id : null;
+      render();
+      focusKey(opening ? "invite:mode" : key);
+    });
+    return button;
+  }
+
   function membersBlock(room) {
     var agents = list(room.agents);
     var section = block("Members", agents.length ? "select one to message it" : null);
+    if (roomInviteMenu(room)) {
+      section.appendChild(inviteToggle(room, "pill-btn invite-sheet-toggle", "+ Add member", "invite-sheet"));
+      if (ui.inviteRoom === room.id) {
+        if (!ui.inviteViews.has(room.id)) ui.inviteViews.set(room.id, {});
+        var picker = Portal.memberInvitePicker(room, ui.inviteViews.get(room.id), render, function (node, key) {
+          keep(node, "invite:" + key);
+        });
+        picker.id = "room-invite-picker";
+        section.appendChild(picker);
+      }
+    }
     if (!agents.length) {
       section.appendChild(emptyNote("No agents in this room."));
       return section;

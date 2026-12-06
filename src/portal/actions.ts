@@ -1,3 +1,5 @@
+import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
+import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
 import { bringWorkerRoomUp, DOWN_ROOM_WORKER_REASON } from "../server/down-room-recovery.js";
 import { folderMissing } from "../server/snapshot.js";
 import type { WorkerSpec } from "../server/adapter.js";
@@ -16,6 +18,7 @@ const actionInfo = {
   "blocker.answer": false,
   "room.message": false,
   "room.up": true,
+  "room.invite": false,
   "keeper.message": false,
   "keeper.assign": false,
   "goal.confirm": false,
@@ -41,6 +44,7 @@ type Request = { requestId: string; confirmed: boolean; input: ActionInput };
 type ActionInput =
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
   | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string } }
+  | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null } }
@@ -84,6 +88,15 @@ function parseRequest(name: ActionName, value: unknown): Request {
       const args = object(root.args, ["room_id", "body", "to_agent_id"]);
       input = { name, args: { room_id: scope(args), body: string(args, "body", 4096),
         ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }) } };
+      break;
+    }
+    case "room.invite": {
+      const args = object(root.args, ["room_id", "harness", "restricted"]);
+      const harness = string(args, "harness", 20) as LaunchAgent;
+      if (!LAUNCH_AGENTS.includes(harness) || (args.restricted !== undefined && typeof args.restricted !== "boolean")) {
+        throw new ProtocolError("invalid_input", "Choose a supported harness and a boolean restricted mode.");
+      }
+      input = { name, args: { room_id: scope(args), harness, restricted: args.restricted === true } };
       break;
     }
     case "room.up": {
@@ -232,6 +245,11 @@ export class PortalActions {
   }
 
   private async execute(input: ActionInput): Promise<unknown> {
+    if (input.name === "room.invite") {
+      const { room_id, harness, worker_id, worker_action, restricted, event_seq } =
+        await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args);
+      return { room_id, harness, worker_id, worker_action, restricted, event_seq };
+    }
     if (input.name === "room.up") {
       return bringWorkerRoomUp(this.roomCommands(), this.dataDir, { worker_id: input.args.worker_id,
         expected_room_id: input.args.room_id, actor: this.operator.agent_id, at: new Date(this.now()).toISOString() });

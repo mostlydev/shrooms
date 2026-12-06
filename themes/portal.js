@@ -668,10 +668,138 @@
     return portal;
   }
 
+  function memberInviteMenu(room) {
+    return room && Array.isArray(room.menu) ? room.menu.find(function (entry) {
+      return entry.action === "room.invite" && Array.isArray(entry.choices);
+    }) : null;
+  }
+
+  // Both themes render the same room-scoped choices and reuse the same intent
+  // after an uncertain answer. Selection never enlarges the action's arguments.
+  function memberInvitePicker(room, view, redraw, retainFocus) {
+    var menu = memberInviteMenu(room);
+    if (!menu) return null;
+    var doc = root.document;
+    if (view.invited && Array.isArray(room.agents) && room.agents.some(function (agent) {
+      return agent.worker_id === view.invited.worker && agent.state !== "lost";
+    })) {
+      view.note = view.invited.label + " joined";
+      view.invited = null;
+    }
+    // A later snapshot can make retrying unnecessary or impossible. Clear
+    // the retry fence without asserting that our request created the seat.
+    if (view.retry && !view.pending) {
+      var retryChoice = menu.choices.find(function (choice) { return choice.args.harness === view.retry.harness; });
+      if (!retryChoice || retryChoice.enabled !== true) {
+        view.retry = null;
+        view.note = retryChoice && retryChoice.reason === "Seat occupied"
+          ? retryChoice.label + " seat is occupied · check the member list"
+          : "Invite not confirmed · check the room before trying again";
+      }
+    }
+    var picker = doc.createElement("div");
+    picker.className = "invite-picker";
+    var mode = doc.createElement("label");
+    mode.className = "invite-mode";
+    var toggle = doc.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = Boolean(view.restricted);
+    toggle.disabled = Boolean(view.pending || view.retry);
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", "Restricted");
+    if (retainFocus) retainFocus(toggle, "mode");
+    toggle.addEventListener("change", function () {
+      view.restricted = toggle.checked;
+      redraw();
+    });
+    mode.appendChild(toggle);
+    var modeText = doc.createElement("span");
+    modeText.textContent = "Restricted";
+    mode.appendChild(modeText);
+    picker.appendChild(mode);
+    var access = doc.createElement("p");
+    access.className = "invite-note";
+    access.textContent = view.restricted ? "Tools that need permission are refused." : "Starts a worker that can spend tokens and run tools.";
+    picker.appendChild(access);
+    var choices = doc.createElement("div");
+    choices.className = "invite-choices";
+    var caption = doc.createElement("span");
+    caption.textContent = "Add:";
+    choices.appendChild(caption);
+    var values = menu.choices;
+    var commonReason = values.length && values[0].reason && values.every(function (choice) { return choice.reason === values[0].reason; })
+      ? values[0].reason : "";
+    var offered = root.RoomsPortal.actions().find(function (action) { return action.name === "room.invite"; });
+    values.forEach(function (choice) {
+      var harness = choice.args.harness;
+      var continuing = Boolean(view.retry && view.retry.harness === harness);
+      var button = doc.createElement("button");
+      button.type = "button";
+      button.className = "pill-btn";
+      button.disabled = !offered || offered.confirm || choice.enabled !== true ||
+        Boolean(view.pending || (view.retry && !continuing));
+      button.textContent = continuing ? "Retry " + choice.label : choice.label;
+      if (retainFocus) retainFocus(button, "harness:" + harness);
+      if (!commonReason && choice.reason) button.textContent += " · " + choice.reason;
+      if (choice.effect) button.textContent += " · new session";
+      var detail = choice.reason || choice.effect;
+      if (detail) button.title = detail;
+      button.addEventListener("click", async function () {
+        if (button.disabled || view.pending || continuing !== Boolean(view.retry && view.retry.harness === harness) ||
+            (view.retry && !continuing)) return;
+        var args = { room_id: room.id, harness: harness, restricted: Boolean(view.restricted) };
+        var options = continuing ? { requestId: view.retry.id } : {};
+        view.pending = true;
+        view.note = "Requesting " + choice.label + "…";
+        redraw();
+        try {
+          var answer = await root.RoomsPortal.act("room.invite", args, options);
+          view.invited = answer.ok && answer.result && answer.result.worker_id
+            ? { worker: answer.result.worker_id, label: choice.label } : null;
+          view.retry = answer.retry && answer.request_id ? { harness: harness, id: answer.request_id } : null;
+          view.note = answer.ok ? "Invited " + choice.label + " · waiting to join" :
+            view.retry ? "Outcome unknown · retry checks the same request" :
+              answer.message || "The invite was refused.";
+        } catch (error) {
+          view.retry = null;
+          view.note = "Invite not confirmed. Check the room before trying again.";
+        } finally {
+          view.pending = false;
+          redraw();
+        }
+      });
+      choices.appendChild(button);
+    });
+    picker.appendChild(choices);
+    if (view.retry && !view.pending) {
+      var dismiss = doc.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "pill-btn";
+      dismiss.textContent = "Dismiss retry";
+      if (retainFocus) retainFocus(dismiss, "dismiss");
+      dismiss.addEventListener("click", function () {
+        if (!view.retry || view.pending) return;
+        view.retry = null;
+        view.note = "Invite not confirmed · check the room before trying again";
+        redraw();
+      });
+      picker.appendChild(dismiss);
+    }
+    var status = doc.createElement("p");
+    status.className = "invite-note";
+    status.setAttribute("role", "status");
+    status.textContent = view.note || commonReason || (!offered ? "Adding members is not available." : "");
+    status.hidden = !status.textContent;
+    picker.appendChild(status);
+    return picker;
+  }
+
   root.RoomsPortal = {
     connect: connect,
     actions: actions,
     act: act,
+    memberInviteMenu: memberInviteMenu,
+    memberInvitePicker: memberInvitePicker,
     newRequestId: newRequestId,
     memberLabel: memberLabel,
     memberLabelAcrossRooms: memberLabelAcrossRooms,

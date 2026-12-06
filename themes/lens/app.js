@@ -240,6 +240,8 @@
     return item;
   }
 
+  const inviteViews = new Map();
+
   function renderRoom(room) {
     const article = document.createElement("article");
     const stateName = safeEnum(room.state, KNOWN_ROOM_STATES);
@@ -276,6 +278,14 @@
       agents.appendChild(item);
     }
     article.appendChild(agents);
+    const portal = portalApi();
+    if (portal && typeof portal.memberInviteMenu === "function" && portal.memberInviteMenu(room)) {
+      if (!inviteViews.has(room.id)) inviteViews.set(room.id, {});
+      article.appendChild(portal.memberInvitePicker(room, inviteViews.get(room.id), render, (node, key) => {
+        node.setAttribute("data-focus-id", "invite|" + room.id + "|" + key);
+        if (key !== "mode") node.setAttribute("aria-label", node.textContent);
+      }));
+    }
 
     article.appendChild(text("h2", "", "Keeper"));
     const keeperRow = document.createElement("div");
@@ -673,8 +683,8 @@
     const active = document.activeElement;
     if (!active || typeof active.getAttribute !== "function") return null;
     const label = active.getAttribute("aria-label");
-    if (label !== "Message" && label !== "Message target") return null;
     const id = active.getAttribute("data-focus-id");
+    if (label !== "Message" && label !== "Message target" && !(id && id.startsWith("invite|"))) return null;
     if (!id) return null;
     return { label, id, start: active.selectionStart, end: active.selectionEnd };
   }
