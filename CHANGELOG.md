@@ -13,6 +13,7 @@ changes will be called out under **Breaking changes**.
 
 ### Added
 
+- Archive unused rooms from Orrery, Lens, chat, or `rooms archive <room>`. Archived rooms stay out of the active fleet and keep their identity, history, open goals and keeper assignment. Restore from the Archived group or run `rooms restore <room>`.
 - Orrery context menus and Lens action lines let operators stop and remove members, unassign a keeper from a room, and delete an empty room with an explicit confirmation. Deletion removes room history, not files, and never removes workers for you.
 - **New keeper** in the portal starts a keeper from Orrery or Lens: type a name, choose Claude desktop or Codex desktop, and press Enter in the session that opens. The keeper shows as waiting until its session registers, then the panel offers the rooms that have no keeper. Where the app cannot be opened the panel shows the line to paste. It uses the same checks as `tt keeper open`.
 - `tt keeper open <alias>` starts a keeper from the operator's shell on macOS. It opens a new session in the Claude desktop app, or Codex in the ChatGPT desktop app with `--harness codex`, with the registration line typed in; press Enter there and the session registers itself. The session starts in one fixed keepers folder outside every room. A name already registered is refused, and when the app cannot be opened the command prints the line to paste.
@@ -20,6 +21,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- Lens shows one keeper unassign control where the action is available. A lost worker enrollment that does not prevent deletion points to Delete in room actions.
 - In the Lens portal theme, buttons that are switched off are now dimmed with a dashed outline, so they no longer look the same as ones that can be pressed.
 - Worker attention notices (`long_tool` and `queued_input`) now require real inactivity (`last_progress_at`) for their threshold and send at most one `long_tool` notice per turn instead of firing per tool ID. Ended tool IDs stay closed when late progress heartbeats arrive, so consecutive short commands no longer appear as a single long-running tool. ([#437](https://github.com/mostlydev/shrooms/issues/437))
 

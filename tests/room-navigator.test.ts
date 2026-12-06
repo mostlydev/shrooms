@@ -247,3 +247,15 @@ test("ancestor set member with a nested child room outside the set is labeled '(
   expect(nav.selected).toBe(rooms[0].path);
   expect(nav.key("enter")).toEqual({ kind: "room", id: "a" });
 });
+
+test("Archived is separate from active rooms and Enter opens archived actions instead of the room", () => {
+  const { nav, rooms } = fixture();
+  nav.rooms = [{ ...rooms[0], archived: true }, rooms[1], rooms[2]];
+  nav.view = "rooms";
+  const lines = nav.render(20, rooms[0].path, false).join("\n");
+  expect(lines).toContain("Archived (1)");
+  expect(nav.list().map(room => room.id)).not.toContain("a");
+  nav.key("down"); // archive header
+  nav.key("down"); // archived room
+  expect(nav.key("enter")).toEqual({ kind: "manage", id: "a" });
+});

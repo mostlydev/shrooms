@@ -288,6 +288,8 @@
     manage: null,
     managementNotice: "",
     managementViews: new Map(),
+    archiveOpen: false,
+    archiveViews: new Map(),
     inviteRoom: null,
     inviteViews: new Map(),
     keeperOpen: false,
@@ -933,7 +935,7 @@
     if (!actions) return;
     managementBox.appendChild(actions);
     if (target.kind === "room" && ui.roomId !== target.room && items.some(function (item) {
-      return item.action === "room.delete" && /members?|workers?/.test(item.reason || "");
+      return (item.action === "room.delete" || item.action === "room.archive") && /members?|workers?/.test(item.reason || "");
     })) {
       var members = el("button", "pill-btn", "Manage members");
       members.type = "button";
@@ -1278,6 +1280,37 @@
       stageEl.appendChild(group);
     });
     renderNewKeeper(area, rooms);
+    renderArchive(area);
+  }
+
+  function renderArchive(area) {
+    var archived = list(data.archived_rooms);
+    if (!archived.length) return;
+    var box = el("section", "archive-box");
+    place(box, area.x + 74, area.y + 20);
+    var toggle = el("button", "pill-btn", "Archived (" + archived.length + ")");
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", ui.archiveOpen ? "true" : "false");
+    toggle.addEventListener("click", function () {
+      ui.archiveOpen = !ui.archiveOpen;
+      render();
+      focusKey("archive:toggle");
+    });
+    keep(toggle, "archive:toggle");
+    box.appendChild(toggle);
+    if (ui.archiveOpen) {
+      var panel = el("ul", "archive-panel");
+      archived.forEach(function (room) {
+        var row = el("li", "archive-row", room.name);
+        if (!ui.archiveViews.has(room.id)) ui.archiveViews.set(room.id, {});
+        var actions = Portal.managementActions(room.management_menu, ui.archiveViews.get(room.id), render,
+          function (node, key) { keep(node, "archive:" + room.id + ":" + key); });
+        if (actions) row.appendChild(actions);
+        panel.appendChild(row);
+      });
+      box.appendChild(panel);
+    }
+    stageEl.appendChild(box);
   }
 
   // A dashed plus where keepers live, in the manner of a room's add-member orb.

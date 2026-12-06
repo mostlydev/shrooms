@@ -147,6 +147,25 @@ if [ "${PORTAL_E2E_MANAGEMENT:-0}" = 1 ]; then
         console.log("PASS scratch menu snapshot: Delete blocked, Stop and Unassign offered.");
       }
     });'
+  if [ "${PORTAL_E2E_ARCHIVE:-0}" = 1 ]; then
+    cat <<TEXT
+Disposable archive rehearsal. Two fake workers and one fake keeper.
+1. Open alpha's room actions (Orrery right-click or Menu, Lens action line).
+   Archive is disabled with a reason while its worker is joined. Stop
+   fixture-alpha from its member actions, and confirm once. Wait for the
+   stopped record; do NOT remove it. Beta remains running.
+2. Activate Archive. Alpha leaves the fleet without a second confirm or
+   reload. The Archived group includes alpha. The keeper no longer lists
+   alpha but still keeps beta.
+3. Select Restore from Archived. Alpha returns to the fleet, again under
+   fixture-keeper and without a reload. fixture-alpha stays stopped. The
+   declaration is still on disk. Delete still refuses the worker record.
+4. Optional terminal: run rooms room list --archived from the same scratch
+   profile at step 2, or enter any scratch chat console and open /rooms.
+   The Archived group offers room actions without auto-opening the room.
+Ctrl+C stops the scratch portal, daemon and fake peers. No live state.
+TEXT
+  else
   cat <<TEXT
 Disposable room management rehearsal. Two fake workers and one fake keeper.
 1. Orrery: right-click alpha (or long-press on touch); keyboard: Menu or
@@ -167,6 +186,7 @@ Fail if any action targets beta, deletion cascades into workers or files, or
 the room disappears before the explicit delete confirmation.
 Ctrl+C stops the scratch portal, daemon, workers and fake keeper.
 TEXT
+  fi
 else
 cat <<TEXT
 REAL scratch daemon, two fake ACP agents, one local fake keeper. No model or login.

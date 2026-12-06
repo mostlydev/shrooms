@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { chatManagementKey, renderChatManagement, type ChatManagementItem, type ChatManagementMenu } from "./chat-management.js";
+import { PortalActions, PORTAL_ACTIONS } from "../portal/actions.js";
 import { bringWorkerRoomUp } from "../server/down-room-recovery.js";
 import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
@@ -285,7 +288,7 @@ export async function handleChatCommand(
   // `tt chat #api` names a room; a plain positional is still a path.
   const positional = parsed.positionals[0];
   const explicit = positional?.startsWith("#")
-    ? resolveRoomSelector(runtime.commands.listRooms({}).rooms, positional)
+    ? resolveRoomSelector(runtime.commands.listRooms({ include_archived: true }).rooms, positional)
     : selectedRoom(runtime, parsed, process.env, { reopen: true });
   const herdr = terminal ? readHerdrContext() : null;
   await runChatConsole({
@@ -356,6 +359,7 @@ export async function runChatSession(
   const joined = runtime.commands.joinPath(identity, {
     context_path: options.context_path,
     room_id: options.room_id,
+    reopen_archived: true,
     resume_if_idle: true
   });
   const roomId = joined.room_id;
@@ -578,8 +582,10 @@ export async function runChatSession(
   let roomTree: RoomNavigator | null = null;
   const treeResolvedCache = new Map<string, string>();
   const treeRooms = (): NavigatorRoom[] => {
-    const rooms = runtime.commands.listRooms({}).rooms.filter(room => room.state !== "closed");
+    const rooms = runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms.filter(room => room.state !== "closed");
     const entries: NavigatorRoom[] = rooms.map(room => {
+      if (room.archived_at) return { id: room.room_id, path: room.canonical_path, name: roomShortName(room),
+        archived: true, agents: 0, consoles: 0, unread: 0, active: false, last_activity_at: room.archived_at };
       // Agentless reads never join or refresh presence in another room.
       const members = runtime.commands.getRoomState({ room_id: room.room_id }).members.filter(member =>
         member.process_liveness !== "gone" && (member.status === "active" || member.process_liveness === "alive"));
@@ -628,6 +634,7 @@ export async function runChatSession(
     try {
       const action = roomTree.key(key);
       if (action.kind === "close") closeRoomTree();
+      if (action.kind === "manage") { closeRoomTree(); openRoomManagement(action.id); }
       if (action.kind === "go" || action.kind === "create" || action.kind === "room") {
         const room = action.kind === "room"
           ? runtime.commands.listRooms({}).rooms.find(room => room.room_id === action.id && room.state !== "closed")
@@ -648,11 +655,82 @@ export async function runChatSession(
     refreshHeadless(true);
     const sets = treeSets();
     roomTree = new RoomNavigator(consoleState.anchor, treeRooms(), joined.canonical_path, sets);
-    if (sets.length > 0) roomTree.view = "rooms";
+    if (sets.length > 0 || roomTree.rooms.some(room => room.archived)) roomTree.view = "rooms";
     roomTree.serverNotice = headless.notice;
     editor.setModal(onRoomTreeKey, text => roomTree?.text(text) ?? false);
     redraw();
   };
+  let chatManagement: ChatManagementMenu | null = null;
+  const chatActions: { current?: PortalActions } = {};
+  let managementBusy = false;
+  const managementAllowed = new Set(["room.archive", "room.restore", "room.delete", "worker.stop", "worker.remove", "member.remove", "keeper.unassign"]);
+  const isManagementOperator = () => selfId.startsWith("human:") && runningInsideHarness() === null;
+  const closeChatManagement = () => { chatManagement = null; editor?.setModal(null); redraw(); };
+  const runChatManagement = async (item: ChatManagementItem, confirmed: boolean) => {
+    if (managementBusy) return;
+    if (!isManagementOperator() || !managementAllowed.has(item.action)) {
+      print("! Open chat from the operator's shell to manage rooms.");
+      return;
+    }
+    managementBusy = true;
+    try {
+      chatActions.current ??= new PortalActions(resolveDataDir(), managementAllowed, Date.now, undefined, undefined, identity);
+      const response = await chatActions.current.run(item.action, {
+        args: item.args, request_id: randomUUID(), ...(confirmed ? { confirmed: true } : {})
+      });
+      if (!response.body.ok) {
+        const notice = response.body.message;
+        if (chatManagement) { chatManagement.notice = notice; chatManagement.confirm = null; }
+        else print(`! ${sanitizeChatText(notice)}`);
+        return;
+      }
+      if (chatManagement) closeChatManagement();
+      print(sanitizeChatText(item.effect ?? item.label) + " · done");
+      if (item.args.room_id === roomId && (item.action === "room.archive" || item.action === "room.delete")) {
+        const replacement = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id !== roomId && room.state !== "closed");
+        if (replacement && consoleState) switchTo(replacement, true);
+        else stop();
+      }
+    } catch (error) {
+      print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+    } finally { managementBusy = false; redraw(); }
+  };
+  const openChatManagement = (title: string, items: ChatManagementItem[]) => {
+    if (!isManagementOperator()) { print("! Open chat from the operator's shell to manage rooms."); return; }
+    if (!items.length) { print("No actions for this item."); return; }
+    if (!editor) {
+      print([title, ...items.map(item => `  ${item.label}${item.reason ? " · " + item.reason : ""}`)].map(sanitizeChatText).join("\n"));
+      return;
+    }
+    chatManagement = { title, items, selected: 0, confirm: null };
+    editor.setModal(key => {
+      if (!chatManagement || managementBusy) return;
+      const result = chatManagementKey(chatManagement, key);
+      if (result.kind === "close") closeChatManagement();
+      if (result.kind === "submit") void runChatManagement(result.item, result.confirmed);
+      redraw();
+    });
+    redraw();
+  };
+  const findManagedRoom = (id: string) => {
+    const snapshot = readPortalSnapshot();
+    return snapshot.rooms.find(room => room.id === id) ?? snapshot.archived_rooms.find(room => room.id === id);
+  };
+  const openRoomManagement = (id: string, only?: string) => {
+    const room = findManagedRoom(id);
+    if (!room) { print("Room no longer available."); return; }
+    const items = room.management_menu.filter(item => !only || item.action === only);
+    openChatManagement("#" + room.name, items);
+  };
+  const openMemberManagement = (which?: string) => {
+    const room = readPortalSnapshot().rooms.find(room => room.id === roomId);
+    const entries = [...(room?.agents ?? []).map(agent => ({ id: agent.id, name: nameOf(agent.id), menu: agent.menu })),
+      ...(room?.management_workers ?? []).map(worker => ({ id: worker.id, name: worker.id, menu: worker.menu }))];
+    const items = entries.filter(entry => !which || entry.id === which || entry.name === which)
+      .flatMap(entry => entry.menu.map(item => ({ ...item, label: item.label + " · " + entry.name })));
+    openChatManagement("Member actions", items);
+  };
+
   let memberMenu: MemberMenu | null = null;
   let pendingInvite: Promise<void> | undefined;
   const inviteAbort = new AbortController();
@@ -970,9 +1048,9 @@ export async function runChatSession(
   const roleOptions = { contextPath: joined.canonical_path };
   const panelHeight = () => Math.max(3, dimensions().rows - 7 - renderAttention(attention, dimensions().columns - 1, dimensions().rows, formatContext()).lines.length);
   const modalActive = () =>
-    roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null ||
+    chatManagement !== null || roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null ||
     keeperPicker !== null;
-  const rolesPanelLines = () => roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
+  const rolesPanelLines = () => chatManagement ? renderChatManagement(chatManagement, panelHeight(), formatContext()) : roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
     : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : setPanel ? renderSetPanel(setPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
@@ -2253,6 +2331,13 @@ export async function runChatSession(
         return;
       }
       case "keeper": {
+        if (args.trim() === "actions") {
+          const snapshot = readPortalSnapshot();
+          const room = snapshot.rooms.find(room => room.id === roomId);
+          const keeper = snapshot.keepers.find(entry => entry.alias === room?.keeper);
+          openChatManagement("Keeper actions", keeper?.menu.filter(item => item.args.room_id === roomId) ?? []);
+          return;
+        }
         const [verb, alias, ...rest] = args.trim().split(/\s+/).filter(Boolean);
         if (!verb) {
           refreshMembers();
@@ -2281,6 +2366,10 @@ export async function runChatSession(
         return;
       }
       case "who": {
+        if (args.trim() === "actions" || args.trim().startsWith("actions ")) {
+          openMemberManagement(args.trim().slice("actions".length).trim() || undefined);
+          return;
+        }
         refreshMembers();
         refreshHeadless(true);
         print([describeRoom(), ...describeHeadless()].join("\n"));
@@ -2432,6 +2521,29 @@ export async function runChatSession(
         }
         return;
       }
+      case "archive":
+      case "restore":
+      case "delete": {
+        const wanted = args.trim();
+        if (!wanted && name === "restore") {
+          const archived = readPortalSnapshot().archived_rooms;
+          openChatManagement(`Archived (${archived.length})`, archived.flatMap(room => room.management_menu
+            .filter(item => item.action === "room.restore").map(item => ({ ...item, label: item.label + " " + room.name }))));
+          return;
+        }
+        const target = wanted
+          ? resolveRoomSelector(runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms, wanted)
+          : runtime.commands.getRoomState({ room_id: roomId, read_only: true }).room;
+        const room = findManagedRoom(target.room_id);
+        const item = room?.management_menu.find(item => item.action === "room." + name);
+        if (!item) { print("Action unavailable for this room."); return; }
+        if (!item.enabled) { print(`! ${sanitizeChatText(item.reason || "Action unavailable")}`); return; }
+        if (name === "delete") {
+          if (!editor) { print("Use the chat menu in a terminal to confirm Delete."); return; }
+          openRoomManagement(target.room_id, item.action);
+        } else void runChatManagement(item, false);
+        return;
+      }
       case "rooms": {
         if (args.trim() === "up" && runtime.commands.getRoomDown(roomId)?.phase === "down") {
           print("Type /up to reopen this room.");
@@ -2461,7 +2573,11 @@ export async function runChatSession(
           return room.open === false
             ? `  #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  not open${headlessNote} · /go ${sanitizeChatText(room.open_path ?? room.path)}`
             : `${room.id === roomId ? "*" : " "} #${sanitizeChatText(room.name)}  ${sanitizeChatText(room.path)}  ${room.agents} agents · ${room.consoles} consoles${headlessNote}${room.recovery_workers?.map(worker => ` · Bring room up: /up ${sanitizeChatText(worker)}`).join("") ?? ""}${room.unread ? ` · ${room.unread} for you` : ""} · ${room.id}`;
-        }), ...(headless.notice ? [sanitizeChatText(headless.notice)] : []),
+        }), ...(() => {
+          const archived = treeRooms().filter(room => room.archived);
+          return archived.length ? ["", `Archived (${archived.length}):`,
+            ...archived.map(room => `  #${sanitizeChatText(room.name)} · /restore ${room.id}`)] : [];
+        })(), ...(headless.notice ? [sanitizeChatText(headless.notice)] : []),
           "Open with /rooms <room-id>. /go stays within this repository."].join("\n"));
         return;
       }
@@ -3162,6 +3278,7 @@ export async function runChatSession(
     if (!isRoomGone(error)) throw error;
     reportRoomClosed();
   } finally {
+    await chatActions.current?.close();
     output.off("resize", onResize);
     process.off("SIGTERM", onSignal);
     process.off("SIGHUP", onSignal);

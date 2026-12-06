@@ -73,7 +73,7 @@ export interface CommandEntry {
 /** How help groups the public commands: managing rooms, taking turns inside one, and setup. */
 export const HELP_GROUPS = [
   { title: "Manage rooms",
-    commands: ["chat", "up", "down", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
+    commands: ["chat", "up", "down", "archive", "restore", "move", "invite", "set", "room", "list", "snapshot", "portal", "roles", "liaison", "server", "keeper", "handoff", "goal", "blocker", "kick"] },
   { title: "Inside a room (the talking stick)",
     commands: ["join", "leave", "wait", "standby", "park", "try", "take", "release", "pass", "assign", "msg", "ack", "notes",
       "state", "health", "events"] },
@@ -283,6 +283,17 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
       ...parsed, positionals: ["down", ...parsed.positionals]
     })
   },
+  ...(["archive", "restore"] as const).map(name => ({
+    name,
+    needsRuntime: true,
+    startupMaintenance: true,
+    internal: false,
+    usage: `tt ${name} <room>`,
+    description: name === "archive" ? "Hide an unused room without removing its history." : "Restore an archived room.",
+    handler: ({ runtime, parsed }: CommandContext) => handleRoomCommand(requireRuntime(runtime), {
+      ...parsed, positionals: [name, ...parsed.positionals]
+    })
+  })),
   {
     name: "move",
     needsRuntime: true,
@@ -308,7 +319,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
     needsRuntime: true,
     startupMaintenance: true,
     internal: false,
-    usage: "tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> [--stdin] [--request-key KEY] | send <room> --resolves ID <text> | replies <request-id> [--after SEQ] [--limit N] [--timeout S] | adopt [path] [--name NAME] | remove [path]\n" + ROOM_INVITE_USAGE + " (also tt room invite)\n" + ROOM_DOWN_USAGE + " (also tt room down)",
+    usage: "tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all|--archived] | archive <room> | restore <room> | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> [--stdin] [--request-key KEY] | send <room> --resolves ID <text> | replies <request-id> [--after SEQ] [--limit N] [--timeout S] | adopt [path] [--name NAME] | remove [path]\n" + ROOM_INVITE_USAGE + " (also tt room invite)\n" + ROOM_DOWN_USAGE + " (also tt room down)",
     description: "Declare, list, adopt, or remove rooms inside a repository (remove deletes an agent-free room and its history). ensure returns the declaring directory as pin for launchers to set TT_ROOM=<pin>. list --all shows every room on this host with live or lost members, open goals, or open blockers; brief shows what one room is doing, without joining it; ask puts a question to its agents and replies reads their answers.",
     handler: ({ runtime, parsed }) => handleRoomCommand(requireRuntime(runtime), parsed)
   },

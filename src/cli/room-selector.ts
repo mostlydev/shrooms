@@ -65,7 +65,7 @@ export function selectedRoom(runtime: Runtime, parsed: ParsedCommand, env: NodeJ
   options: { reopen?: boolean; readOnly?: boolean } = {}): PathRoom | null {
   const selector = roomSelectorFrom(parsed, env);
   if (!selector) return null;
-  const rooms = runtime.commands.listRooms({ read_only: options.readOnly }).rooms;
+  const rooms = runtime.commands.listRooms({ read_only: options.readOnly, include_archived: options.reopen }).rooms;
   try {
     return resolveRoomSelector(rooms, selector, getStringOption(parsed, "path") ?? process.cwd());
   } catch (error) {

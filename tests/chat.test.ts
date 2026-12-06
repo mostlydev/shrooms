@@ -4250,3 +4250,49 @@ test("chat shows the reconfirm count and c confirms the selected blocker without
     try { await session; } finally { vi.unstubAllEnvs(); }
   }
 });
+
+test("chat archives and restores without reopening on list, then confirms deletion in place", async () => {
+  const { root, service } = setupService({ observerLiveness: "alive" });
+  vi.stubEnv("TALKING_STICK_DATA_DIR", path.join(root, ".state"));
+  vi.stubEnv("TT_SERVER_STATE_DIR", path.join(root, "server"));
+  const alphaPath = fs.mkdirSync(path.join(root, "alpha"), { recursive: true })!;
+  const betaPath = fs.mkdirSync(path.join(root, "beta"), { recursive: true })!;
+  const alpha = service.openRoom({ context_path: alphaPath });
+  const beta = service.openRoom({ context_path: betaPath });
+  const state = (id: string) => service.listRooms({ read_only: true, include_archived: true }).rooms.find(room => room.room_id === id);
+  const input = new PassThrough();
+  const output = Object.assign(new PassThrough(), { columns: 120, rows: 28 });
+  let out = "";
+  output.on("data", chunk => { out += chunk.toString(); });
+  const session = runChatConsole({
+    runtime: { commands: new TalkingStickCommands(service), close() {} }, identity: observerIdentity(), room_id: beta.room_id,
+    context_path: betaPath, input, output, terminal: true, inline: true, color: false, history: 0, show_turn_events: false, poll_ms: 5
+  });
+  try {
+    input.write(`/archive ${alpha.room_id}\r`);
+    await until(() => Boolean(state(alpha.room_id)?.archived_at));
+    input.write("/rooms\r");
+    await until(() => out.includes("Archived (1)"));
+    expect(state(alpha.room_id)?.archived_at).toBeTruthy();
+    input.write("\u001b");
+    await new Promise(resolve => setTimeout(resolve, 85));
+    input.write("/restore\r");
+    await until(() => out.includes("Restore alpha"));
+    input.write("\r");
+    await until(() => state(alpha.room_id)?.archived_at === null);
+    input.write(`/delete ${alpha.room_id}\r`);
+    await until(() => out.includes("Delete"));
+    expect(state(alpha.room_id)).toBeDefined();
+    input.write("\r");
+    await until(() => out.includes("Delete alpha and its history"));
+    expect(state(alpha.room_id)).toBeDefined();
+    input.write("\r");
+    await until(() => !state(alpha.room_id));
+    expect(state(beta.room_id)).toBeDefined();
+    expect(fs.existsSync(alphaPath)).toBe(true);
+  } finally {
+    input.end();
+    await session;
+    vi.unstubAllEnvs();
+  }
+});

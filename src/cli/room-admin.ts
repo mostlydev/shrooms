@@ -1,3 +1,4 @@
+import { changeRoomArchive } from "../room-archive.js";
 import { resolveDataDir } from "../config.js";
 import { bringWorkerRoomUp, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
 import { readServerSnapshot } from "../server/snapshot.js";
@@ -45,7 +46,24 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
     case "send": return sendResolution(runtime, parsed, target, rest);
     case "create": return createRoom(runtime, parsed, target);
     case "ensure": return ensureRoom(runtime, parsed, target);
-    case "list": return hasOption(parsed, "all") ? listHostRooms(runtime, parsed) : listRooms(runtime, parsed, target);
+    case "list": {
+      if (hasOption(parsed, "archived")) {
+        const rooms = runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms
+          .filter(room => room.archived_at).map(room => ({ ...room, name: roomShortName(room) }));
+        return printResult(parsed, { rooms }, () => rooms.length ? rooms.map(room =>
+          `#${room.name} · archived · ${room.canonical_path} · ${room.room_id}`).join("\n") : "No archived rooms.");
+      }
+      return hasOption(parsed, "all") ? listHostRooms(runtime, parsed) : listRooms(runtime, parsed, target);
+    }
+    case "archive":
+    case "restore": {
+      if (!target || rest.length || hasOption(parsed, "agent")) throw new Error(`Usage: tt room ${action} <room> (no --agent)`);
+      const rooms = runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms;
+      const room = resolveRoomSelector(rooms, target);
+      const result = changeRoomArchive(runtime.commands, resolveDataDir(), deriveCliIdentity(parsed), {
+        room_id: room.room_id, archived: action === "archive" });
+      return printResult(parsed, result, () => `${action === "archive" ? "Archived" : "Restored"} ${roomShortName(room)}.`);
+    }
     case "move": return handleRoomMove(runtime, parsed, target, () => briefTarget(runtime, parsed, undefined, true));
     case "up": {
       if (!target || rest.length || hasOption(parsed, "agent")) throw new Error("Usage: tt room up <held-worker> (no --agent)");
@@ -65,7 +83,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
         () => briefTarget(runtime, parsed, undefined)
       );
     default:
-      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all] | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all|--archived] | archive <room> | restore <room> | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
   }
 }
 

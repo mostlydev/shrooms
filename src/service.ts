@@ -195,6 +195,7 @@ interface PathRoomRow {
   claim_expires_at: string | null;
   state: StoredRoomState;
   updated_at: string;
+  archived_at?: string | null;
 }
 
 interface RoomMemberRow {
@@ -323,14 +324,15 @@ interface KeeperInboxRow {
  * pre-write check, timed retry and re-arm goes through one or the other.
  */
 function keeperDeliverySendable(d: string): string {
-  return `(${d}.digest_boot IS NULL OR (
+  return `(NOT EXISTS (SELECT 1 FROM path_rooms a WHERE a.room_id = ${d}.room_id AND a.archived_at IS NOT NULL)
+    AND (${d}.digest_boot IS NULL OR (
     EXISTS (SELECT 1 FROM keeper_digest_epoch e WHERE e.boot = ${d}.digest_boot)
     AND (${d}.digest_body IS NULL OR (
       EXISTS (SELECT 1 FROM keeper_digest_rooms c WHERE c.event_seq = ${d}.event_seq)
       AND NOT EXISTS (SELECT 1 FROM keeper_digest_rooms c
         LEFT JOIN path_rooms p ON p.room_id = c.room_id
         LEFT JOIN room_keepers k ON k.room_id = c.room_id
-        WHERE c.event_seq = ${d}.event_seq AND (p.room_id IS NULL OR k.inbox_id IS NOT ${d}.inbox_id))))))`;
+        WHERE c.event_seq = ${d}.event_seq AND (p.room_id IS NULL OR p.archived_at IS NOT NULL OR k.inbox_id IS NOT ${d}.inbox_id)))))))`;
 }
 
 /**
@@ -743,7 +745,7 @@ export class TalkingStickService {
         )
         .all();
       return {
-        rooms: rows.map((row) => this.mapRoomForList(row, now))
+        rooms: rows.filter(row => input.include_archived || !row.archived_at).map((row) => this.mapRoomForList(row, now))
       };
     }
 
@@ -755,7 +757,7 @@ export class TalkingStickService {
     const rank = new Map(ancestors.map((candidate, index) => [candidate, index]));
     rows.sort((left, right) => (rank.get(left.canonical_path) ?? 0) - (rank.get(right.canonical_path) ?? 0));
     return {
-      rooms: rows.map((row) => this.mapRoomForList(row, now))
+      rooms: rows.filter(row => input.include_archived || !row.archived_at).map((row) => this.mapRoomForList(row, now))
     };
   }
 
@@ -821,6 +823,7 @@ export class TalkingStickService {
 
   assertRoomAdmission(roomId: string): PathRoom {
     const room = this.requireRoom(roomId);
+    this.assertRoomNotArchived(room);
     const phase = this.roomDown.phase(roomId);
     if (phase === "down") {
       throw new ProtocolError("room_down", "The room is down. Wait for the operator or designated keeper to reopen it.", { room_id: roomId });
@@ -980,6 +983,10 @@ export class TalkingStickService {
             input.force_new === true,
             timestamp
           );
+      if (roomSelection.room.archived_at) {
+        if (!input.reopen_archived) this.assertRoomNotArchived(roomSelection.room);
+        this.restoreRoomLocked(roomSelection.room, input.agent_id);
+      }
       const existingMember = this.getMember(
         roomSelection.room.room_id,
         input.agent_id
@@ -3236,6 +3243,7 @@ export class TalkingStickService {
 
   /** Derives the open items that predate the last restart and have no later confirmation. */
   getRoomReconfirmation(roomId: string): { restart_seq: number; goals: string[]; blockers: string[] } {
+    if (this.getRoomRow(roomId)?.archived_at) return { restart_seq: 0, goals: [], blockers: [] };
     const restart = this.db.prepare<[string], { event_seq: number }>(`
       SELECT event_seq FROM room_events WHERE room_id = ? AND event_type IN ('room_reopened', 'room_resumed')
       ORDER BY event_seq DESC LIMIT 1
@@ -3306,6 +3314,7 @@ export class TalkingStickService {
     const setGoalNumericId = input.set_goal_id ? parseSetGoalId(input.set_goal_id) : null;
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
+      this.assertRoomNotArchived(room);
       if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a goal to a closed room.");
       if (setGoalNumericId !== null) {
         const setGoal = this.db.prepare<[number], { id: number; set_name: string; status: string; set_removed_at: string | null }>(
@@ -3718,6 +3727,7 @@ export class TalkingStickService {
     }
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
+      this.assertRoomNotArchived(room);
       if (room.state === "closed") throw new ProtocolError("room_closed", "Cannot add a blocker to a closed room.");
       if (!this.getMember(input.room_id, input.agent_id)) {
         throw new ProtocolError("unknown_member", "Join the room before raising a blocker.");
@@ -3801,6 +3811,7 @@ export class TalkingStickService {
     const attachments = validateAttachments(input.attachments, this.dataDir, now);
     this.purgeExpiredIdleRooms(now);
     const result = this.writeTransaction(() => {
+      this.assertRoomNotArchived(this.requireRoom(input.room_id));
       reverifyValidatedAttachments(attachments, this.dataDir, now);
       if (input.resolves === undefined) return this.sendMessageLocked({ ...input, attachments }, body, deliveryHint, timestamp);
       const keeperAlias = this.verifiedKeeperAlias(input.room_id, input);
@@ -4579,6 +4590,7 @@ export class TalkingStickService {
     return this.writeTransaction(() => {
       const { room_id, agent_id } = input;
       const room = this.requireRoom(room_id);
+      this.assertRoomNotArchived(room);
       const keeperAlias = this.requireRoomLifecycleOperator(room_id, agent_id, input.process_metadata);
       if (this.roomDown.phase(room_id)) return this.roomDown.progress(room_id)!;
       const now = this.now();
@@ -4726,6 +4738,73 @@ export class TalkingStickService {
     });
   }
 
+  private assertRoomNotArchived(room: PathRoomRow): void {
+    if (room.archived_at) {
+      throw new ProtocolError("room_archived", "The room is archived. Restore it before starting work.", { room_id: room.room_id });
+    }
+  }
+
+  private assertRoomArchivable(room: PathRoomRow): void {
+    const phase = this.roomDown.phase(room.room_id);
+    if (phase === "closing" || phase === "stopping") {
+      throw new ProtocolError("room_closing", "Finish shutting the room down first.", { reason: "Room closing" });
+    }
+    if (this.roomMoves.retainRoom(room.room_id)) {
+      throw new ProtocolError("room_blocked", "Finish the move before archiving.", { reason: "Room moving" });
+    }
+    const members = this.getMembers(room.room_id);
+    const ended = new Set(members.filter(member => this.isGoneManagedEnrollment(member)).map(member => member.agent_id));
+    const active = members.filter(member => !isObserverMember(member) && !ended.has(member.agent_id));
+    if (active.length || (room.owner && !ended.has(room.owner))) {
+      const count = Math.max(1, active.length);
+      throw new ProtocolError("target_active", "Stop or remove members before archiving.",
+        { reason: `${count} ${count === 1 ? "member" : "members"}` });
+    }
+    if (this.hasOpenBlockers(room.room_id)) {
+      throw new ProtocolError("room_blocked", "Resolve open blockers before archiving.", { reason: "Open blockers" });
+    }
+  }
+
+  roomArchiveRefusal(roomId: string): string | null {
+    try {
+      this.assertRoomArchivable(this.requireRoom(roomId));
+      return null;
+    } catch (error) {
+      if (!(error instanceof ProtocolError)) throw error;
+      return error.details.reason ?? error.message;
+    }
+  }
+
+  /** Caller holds the launch lock and has excluded active and held workers. */
+  setRoomArchived(input: { room_id: string; archived: boolean; agent_id: string; process_metadata?: ProcessMetadata;
+    expected_path?: string }): PathRoom {
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      this.requireRoomLifecycleOperator(room.room_id, input.agent_id, input.process_metadata);
+      if (input.expected_path !== undefined && room.canonical_path !== input.expected_path) {
+        throw new ProtocolError("room_closing", "The room moved. Open its menu again.");
+      }
+      if (input.archived && !room.archived_at) {
+        this.assertRoomArchivable(room);
+        const now = this.now();
+        this.db.prepare("UPDATE path_rooms SET archived_at = ?, updated_at = ? WHERE room_id = ?")
+          .run(now.toISOString(), now.toISOString(), room.room_id);
+        this.roomLifecycleEvent(room, input.agent_id, "room_archived", now);
+      } else if (!input.archived && room.archived_at) {
+        this.restoreRoomLocked(room, input.agent_id);
+      }
+      return this.mapRoomForList(this.requireRoom(room.room_id), this.now());
+    });
+  }
+
+  private restoreRoomLocked(room: PathRoomRow, actor: string): void {
+    const now = this.now();
+    this.db.prepare("UPDATE path_rooms SET archived_at = NULL, updated_at = ? WHERE room_id = ?")
+      .run(now.toISOString(), room.room_id);
+    this.roomLifecycleEvent(room, actor, "room_restored", now);
+    this.wakeRooms.add(room.room_id);
+  }
+
   activateRoom(roomId: string, actor: string, processMetadata?: ProcessMetadata, expectedDownAttempt?: string): void {
     this.writeTransaction(() => {
       const phase = this.roomDown.phase(roomId);
@@ -4733,9 +4812,11 @@ export class TalkingStickService {
           (phase !== "down" || this.roomDown.progress(roomId)?.attempt_id !== expectedDownAttempt)) {
         throw new ProtocolError("stale_down_attempt", "The room is no longer down for that shutdown attempt.");
       }
-      if (!phase) return;
+      const room = this.requireRoom(roomId);
+      if (!phase && !room.archived_at) return;
       const keeperAlias = this.requireRoomLifecycleOperator(roomId, actor, processMetadata);
-      this.reopenRoomLocked(this.requireRoom(roomId), actor, undefined, keeperAlias);
+      if (room.archived_at) this.restoreRoomLocked(room, actor);
+      if (phase) this.reopenRoomLocked(room, actor, undefined, keeperAlias);
     });
   }
 
@@ -4767,7 +4848,7 @@ export class TalkingStickService {
   }
 
   private retainLifecycleRoom(roomId: string): boolean {
-    return this.roomDown.retainRoom(roomId) || this.roomMoves.retainRoom(roomId);
+    return Boolean(this.getRoomRow(roomId)?.archived_at) || this.roomDown.retainRoom(roomId) || this.roomMoves.retainRoom(roomId);
   }
 
   private hasRetainedRoomState(roomId: string): boolean {
@@ -6180,7 +6261,7 @@ export class TalkingStickService {
       ...(options.conversationTokens ? { conversation_inbox: this.keeperConversationInbox(inbox) } : {}),
       harness: harnessOf(inbox.agent_id),
       last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
-      rooms: this.keeperRooms(inbox.inbox_id).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
+      rooms: this.keeperRooms(inbox.inbox_id).filter(room => !room.archived_at).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
         // The declared name when there is one, as room selectors show it.
         name: readDeclaration(path.join(room.canonical_path, ROOM_DECLARATION_FILE)).name ??
           (path.basename(room.canonical_path) || room.canonical_path) }))
@@ -6193,7 +6274,7 @@ export class TalkingStickService {
   private queueKeeperEvent(roomId: string, seq: number, actor: string | null, digestBody: string | null = null,
     digestBoot: string | null = null): void {
     const inbox = this.designatedKeeper(roomId);
-    if (!inbox || inbox.agent_id === actor) return;
+    if (!inbox || inbox.agent_id === actor || this.getRoomRow(roomId)?.archived_at) return;
     this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
       (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
@@ -6320,7 +6401,7 @@ export class TalkingStickService {
     const reserved = this.db.prepare("SELECT 1 FROM keeper_worker_notices WHERE worker_id = ? AND generation = ? AND hold_reason = ?");
     if (reserved.get(...key)) return null;
     const room = this.workerRoom(input.cwd);
-    if (!room) return null;
+    if (!room || room.archived_at) return null;
     return this.writeTransaction(() => {
       if (reserved.get(...key) || (input.keeper_attention && !this.designatedKeeper(room.room_id))) return null;
       const worker = input.attention_worker;
@@ -6440,7 +6521,7 @@ export class TalkingStickService {
     const groups = new Map<string, Array<{ entry: T; room: PathRoomRow; fresh: boolean }>>();
     for (const entry of entries) {
       const room = this.workerRoom(entry.cwd);
-      if (!room) continue;
+      if (!room || room.archived_at) continue;
       const inbox = this.designatedKeeper(room.room_id);
       if (!inbox || summarized.get(inbox.inbox_id, bootKey)) continue;
       const fresh = !reserved.get(entry.worker_id, entry.generation, entry.hold_reason);
@@ -6563,6 +6644,7 @@ export class TalkingStickService {
   }
 
   private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<void> {
+    if (this.getRoomRow(row.room_id)?.archived_at) return;
     const finish = (result: NativeWakeResult) => {
       const status = result.outcome === "steered" ? "woken" : result.outcome;
       this.db.prepare(`UPDATE keeper_deliveries SET status = ?, error = ?, error_detail = ?, attempted_at = ?
@@ -6580,6 +6662,7 @@ export class TalkingStickService {
       return rearmed.changes > 0;
     };
     const claimed = this.writeTransaction(() => {
+      if (this.getRoomRow(row.room_id)?.archived_at) return null;
       const updated = this.db.prepare("UPDATE keeper_deliveries SET status = 'dispatching' WHERE event_seq = ? AND status = 'pending'")
         .run(row.event_seq);
       if (!updated.changes) return null;
@@ -10087,7 +10170,7 @@ export class TalkingStickService {
       const endedIds = new Set(ended.map(member => member.agent_id));
       const remaining = members.filter(member => !endedIds.has(member.agent_id));
       // A member still inside its gone grace keeps the room as well.
-      const expire = expireRooms && this.latestRoomActivityMs(room, remaining) <= cutoffMs &&
+      const expire = !room.archived_at && expireRooms && this.latestRoomActivityMs(room, remaining) <= cutoffMs &&
         !remaining.some(member => this.shouldRetainIdleRoom(member, now) ||
           (!isObserverMember(member) && readings.get(member.agent_id) === "gone"));
       if (!ended.length && !expire) continue;

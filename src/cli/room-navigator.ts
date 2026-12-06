@@ -25,6 +25,7 @@ export interface NavigatorRoom extends TreeRoom {
   open_blockers?: number;
   lifecycle?: "closing" | "stopping" | "down";
   move?: "moving" | "moved" | "destination";
+  archived?: boolean;
   /** False for a headless worker's room that isn't open yet; Enter opens it from `open_path`. */
   open?: boolean;
   /** An existing directory that resolves to this room, when `path` itself may not exist. */
@@ -36,7 +37,7 @@ export interface NavigatorSet {
   paths: string[];
 }
 
-export type NavigatorAction = TreeAction | { kind: "room"; id: string };
+export type NavigatorAction = TreeAction | { kind: "room"; id: string } | { kind: "manage"; id: string };
 const SORTS = ["name", "path", "activity", "members"] as const;
 
 type NavigatorViewRow =
@@ -62,6 +63,8 @@ type NavigatorViewRow =
       path: string;
       room: NavigatorRoom;
     }
+  | { kind: "archive_header"; key: string; count: number }
+  | { kind: "archived"; key: string; room: NavigatorRoom }
   | {
       kind: "hierarchy";
       key: string;
@@ -79,6 +82,7 @@ export class RoomNavigator {
   /** A server-wide condition, shown as one muted line. */
   serverNotice: string | null = null;
   private selectedKey: string;
+  private archiveOpen = true;
   private entries: NavigatorRoom[];
   private setEntries: NavigatorSet[];
   private readonly expandedRooms = new Set<string>();
@@ -88,7 +92,7 @@ export class RoomNavigator {
   constructor(root: string, rooms: NavigatorRoom[], readonly current: string, sets: NavigatorSet[] = []) {
     this.entries = rooms;
     this.setEntries = sets;
-    this.tree = new RoomTree(root, rooms, current, true);
+    this.tree = new RoomTree(root, rooms.filter(room => !room.archived), current, true);
     const currentSet = sets.find(set => set.paths.includes(current));
     this.selectedKey = currentSet ? setMemberKey(currentSet.name, current) : current;
     let ancestor = current;
@@ -101,7 +105,7 @@ export class RoomNavigator {
   }
 
   get rooms(): NavigatorRoom[] { return this.entries; }
-  set rooms(rooms: NavigatorRoom[]) { this.entries = rooms; this.tree.rooms = rooms; }
+  set rooms(rooms: NavigatorRoom[]) { this.entries = rooms; this.tree.rooms = rooms.filter(room => !room.archived); }
   get sets(): NavigatorSet[] { return this.setEntries; }
   set sets(sets: NavigatorSet[]) { this.setEntries = sets; }
   get selected(): string {
@@ -110,6 +114,7 @@ export class RoomNavigator {
     if (!row) return "";
     if (row.kind === "hierarchy") return row.row.path;
     if (row.kind === "set_member") return row.path;
+    if (row.kind === "archived") return row.room.path;
     return row.key;
   }
   get confirm(): string | null { return this.tree.confirm; }
@@ -119,7 +124,7 @@ export class RoomNavigator {
 
   list(): NavigatorRoom[] {
     const query = this.query.toLocaleLowerCase();
-    return this.entries.filter(room => (this.allOpen || room.active || room.path === this.current) &&
+    return this.entries.filter(room => !room.archived && (this.allOpen || room.active || room.path === this.current) &&
       `${room.name}\n${room.path}`.toLocaleLowerCase().includes(query)).sort((a, b) => {
       const primary = this.sort === "activity" ? b.last_activity_at.localeCompare(a.last_activity_at)
         : this.sort === "members" ? (b.agents + b.consoles) - (a.agents + a.consoles)
@@ -128,10 +133,19 @@ export class RoomNavigator {
     });
   }
 
+  private archiveRows(): NavigatorViewRow[] {
+    const query = this.query.toLocaleLowerCase();
+    const rooms = this.entries.filter(room => room.archived && `${room.name}\n${room.path}`.toLocaleLowerCase().includes(query));
+    if (!rooms.length) return [];
+    return [{ kind: "archive_header", key: "archived", count: rooms.length },
+      ...((this.archiveOpen || query) ? rooms.map(room => ({ kind: "archived" as const, key: `archived:${room.id}`, room })) : [])];
+  }
+
   private viewRows(rooms = this.list()): NavigatorViewRow[] {
     if (this.setEntries.length === 0) {
-      return roomHierarchyRows(rooms, this.sort, this.expandedRooms, this.collapsedRooms, Boolean(this.query), this.entries)
-        .map(row => ({ kind: "hierarchy", key: row.path, row }));
+      return [...roomHierarchyRows(rooms, this.sort, this.expandedRooms, this.collapsedRooms, Boolean(this.query),
+        this.entries.filter(room => !room.archived)).map(row => ({ kind: "hierarchy" as const, key: row.path, row })),
+        ...this.archiveRows()];
     }
 
     const query = this.query.toLocaleLowerCase();
@@ -141,7 +155,7 @@ export class RoomNavigator {
     const rows: NavigatorViewRow[] = [];
 
     for (const set of this.setEntries) {
-      const allMembers: NavigatorRoom[] = set.paths.map(memberPath => {
+      const allMembers: NavigatorRoom[] = set.paths.filter(memberPath => !entryByPath.get(memberPath)?.archived).map(memberPath => {
         const known = entryByPath.get(memberPath);
         if (known) return known;
         return {
@@ -225,7 +239,7 @@ export class RoomNavigator {
         });
       }
     }
-    return rows;
+    return [...rows, ...this.archiveRows()];
   }
 
   private selection(rows = this.viewRows()): NavigatorViewRow | undefined {
@@ -260,7 +274,7 @@ export class RoomNavigator {
         const selected = this.selection();
         const targetPath = selected?.kind === "hierarchy" ? selected.row.path
           : selected?.kind === "set_member" ? selected.path : undefined;
-        if (targetPath) this.tree = treeForSelection(this.tree, targetPath, this.rooms, this.current);
+        if (targetPath) this.tree = treeForSelection(this.tree, targetPath, this.rooms.filter(room => !room.archived), this.current);
       }
       this.view = this.view === "rooms" ? "folders" : "rooms";
       return { kind: "none" };
@@ -283,6 +297,17 @@ export class RoomNavigator {
     }
     if (!selected) return { kind: "none" };
 
+    if (selected.kind === "archive_header") {
+      if (key === "enter" || key === "space") this.archiveOpen = !this.archiveOpen;
+      if (key === "left") this.archiveOpen = false;
+      if (key === "right") this.archiveOpen = true;
+      return { kind: "none" };
+    }
+    if (selected.kind === "archived") {
+      if (key === "left" || key === "parent") this.selectedKey = "archived";
+      if (key === "enter" || key === "manage") return { kind: "manage", id: selected.room.id };
+      return { kind: "none" };
+    }
     if (selected.kind === "set") {
       if (key === "left" && selected.expanded) {
         this.collapsedSets.add(selected.name);
@@ -297,6 +322,7 @@ export class RoomNavigator {
     }
 
     if (selected.kind === "set_member") {
+      if (key === "manage" && selected.room.id) return { kind: "manage", id: selected.room.id };
       if (key === "left" || key === "parent") {
         this.selectedKey = selected.parentKey;
         return { kind: "none" };
@@ -323,6 +349,7 @@ export class RoomNavigator {
       else { this.expandedRooms.delete(row.path); this.collapsedRooms.add(row.path); }
     }
     const openable = row.room ?? setAncestorRoom;
+    if (key === "manage" && openable?.id) return { kind: "manage", id: openable.id };
     if (key === "enter" && openable) {
       return openable.open === false ? { kind: "go", path: openable.open_path ?? openable.path }
         : { kind: "room", id: openable.id };
@@ -369,6 +396,8 @@ export class RoomNavigator {
 
     const lines = rows.slice(start, start + capacity).map(entry => {
       const cursor = entry.key === selected?.key ? accent("›") : " ";
+      if (entry.kind === "archive_header") return `${cursor} ${this.archiveOpen ? "▾" : "▸"} ${accent(`Archived (${entry.count})`)}`;
+      if (entry.kind === "archived") return `${cursor}   · ${accent(safe(entry.room.name))} ${muted(safe(displayPath(entry.room.path)))}`;
       if (entry.kind === "set") {
         const caret = entry.expanded ? "▾" : "▸";
         const heading = accent(`set ${safe(entry.name)}`);
@@ -410,7 +439,7 @@ export class RoomNavigator {
       : "";
     return [`Rooms${setsNote} · ${this.allOpen ? "All open" : "Active"} · sort: ${this.sort} · ${list.length} rooms`,
       `${this.searching ? "Filter ›" : "Filter:"} ${safe(this.query) || "—"}`,
-      ...lines, ...(notice ? [notice] : []), this.notice ?? "↑↓ select · ←→ branches · Enter open · / filter · s sort · a active/all · Tab folders · Esc close"].slice(0, maxLines);
+      ...lines, ...(notice ? [notice] : []), this.notice ?? "↑↓ select · ←→ branches · Enter open · m actions · / filter · s sort · a active/all · Tab folders · Esc close"].slice(0, maxLines);
   }
 }
 

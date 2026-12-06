@@ -346,7 +346,7 @@ export async function runHeadlessRoom(
   const resolved = resolveContextPath(contextPath);
   const cwd = resolved.canonical_context_path;
   // Workers join the room their directory resolves to; name them after it.
-  const room = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd }).rooms);
+  const room = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, include_archived: true }).rooms);
   const roomPath = room?.canonical_path ?? resolved.room_path;
   const roomName = roomShortName({ canonical_path: roomPath });
   const prefix = prefixOption ?? headlessPrefix(roomName);
@@ -354,7 +354,7 @@ export async function runHeadlessRoom(
   const dataDir = resolveDataDir({ env });
   const caller = deriveCliIdentity(parsed);
   const actor = caller.agent_id;
-  if (!preview && room?.lifecycle) {
+  if (!preview && (room?.lifecycle || room?.archived_at)) {
     const unlock = acquireLaunchLock(dataDir, roomPath);
     try { runtime.commands.activateRoom(room.room_id, actor, caller.process_metadata); }
     finally { unlock(); }
@@ -492,11 +492,11 @@ export async function runHeadlessRoom(
       const at = new Date().toISOString();
       // One transaction, so a conflict found late adds nothing at all.
       // Validate the current roster before opening or reactivating a room.
-      const existingTarget = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true }).rooms);
+      const existingTarget = pickDeepestRoom(runtime.commands.listRooms({ context_path: cwd, read_only: true, include_archived: true }).rooms);
       plan(readRoster(store), readMembers(existingTarget?.room_id), [], existingTarget?.canonical_path ?? roomPath);
       const target = existingTarget ?? runtime.commands.openRoom({ context_path: cwd });
       targetRoomId = target.room_id;
-      if (target.lifecycle) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
+      if (target.lifecycle || target.archived_at) runtime.commands.activateRoom(target.room_id, actor, caller.process_metadata);
       const members = readMembers(target.room_id);
       workers = store.transaction(() => {
         const planned = plan(readRoster(store), members, skipped, target.canonical_path);

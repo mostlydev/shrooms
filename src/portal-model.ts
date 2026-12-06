@@ -76,6 +76,7 @@ interface PortalNeed {
   /** Held-worker entries only. */
   hold?: PortalHold;
   room_down?: true;
+  remedy?: "room.delete";
 }
 
 /** Explicitly read-only: no schema migration, profile setup, presence or wake dispatch. */
@@ -261,6 +262,11 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       (workersUnavailable ? "Worker state unavailable" :
         records.some(worker => worker.desired !== "stopped") ? "Stop workers first" :
           records.length ? "Remove workers first" : null);
+    const archiveReason = service.roomArchiveRefusal(room.room_id) ??
+      (workersUnavailable ? "Worker state unavailable" :
+        records.some(worker => worker.desired !== "stopped" || worker.generation?.ended_at === null) ? "Stop workers first" :
+          records.some(worker => worker.hold_reason) ? "Remove held workers first" : null);
+    const archiveItem = menuItem("room.archive", { room_id: room.room_id }, "Archive", archiveReason);
     const name = roomShortName(room);
     const deleteItem = menuItem("room.delete", { room_id: room.room_id, name }, "Delete", deleteReason,
       `Delete ${name} and its history`);
@@ -273,7 +279,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
       keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
-      management_menu: [deleteItem],
+      management_menu: [deleteItem, archiveItem],
+      ended_management_ids: read.members.filter(member => member.process_liveness === "gone" &&
+        service.isManagedRoomMember(member)).map(member => member.agent_id),
       management_workers: managementWorkers,
       counts: {
         agents: agents.length, working: agents.filter(agent => agent.state === "working" || agent.state === "stick").length,
@@ -295,7 +303,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
 
 type PortalRoom = ReturnType<typeof buildRoomData>["rooms"][number];
 
-function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): PortalNeed[] {
+function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, archived: ReadonlySet<string>): PortalNeed[] {
   const blockers: PortalNeed[] = [];
   const holds: PortalNeed[] = [];
   const attention: PortalNeed[] = [];
@@ -320,13 +328,18 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date): Po
       });
     }
     for (const agent of room.agents) {
-      if (agent.state === "lost") lost.push({
+      if (agent.state !== "lost") continue;
+      const deleteRemedy = room.ended_management_ids.includes(agent.id) &&
+        room.management_menu.some(item => item.action === "room.delete" && item.enabled);
+      lost.push({
         id: `lost_agent:${room.id}:${agent.id}`, kind: "lost_agent", room_id: room.id, subject_id: agent.id,
-        summary: `${agent.id} is lost`, actions: [], informational: true
+        summary: deleteRemedy ? "Ended worker · Delete in room actions" : `${agent.id} is lost`,
+        actions: [], informational: true, ...(deleteRemedy ? { remedy: "room.delete" as const } : {})
       });
     }
   }
   for (const worker of workers) {
+    if (worker.room_id && archived.has(worker.room_id)) continue;
     for (const [kind, at] of [["long_tool", worker.long_tool_at], ["queued_input", worker.overdue_queue_at]] as const) {
       if (!at) continue;
       const age = durationLabel(ageMs(at, now.getTime()));
@@ -367,6 +380,26 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       roomForPath: cwd => ({ room_path: cwd, room_id: null })
     }).workers
   };
+  const resolve = service ? roomResolver(context_path => service.peekRoomForPath({ context_path })) : null;
+  const archivedRooms = (service?.listRooms({ read_only: true, include_archived: true }).rooms ?? [])
+    .filter(room => room.archived_at).map(room => {
+      const name = roomShortName(room);
+      const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
+      const records = server.kind === "ready" && resolve
+        ? server.workers.filter(worker => workerBelongsToRoom(worker.cwd, room.canonical_path, resolve)) : [];
+      const reason = service?.roomRetirementRefusal(room.room_id, !workersUnavailable) ??
+        (workersUnavailable ? "Worker state unavailable" :
+          records.some(worker => worker.desired !== "stopped") ? "Stop workers first" :
+            records.length ? "Remove workers first" : null);
+      return {
+        id: room.room_id, name, archived_at: room.archived_at,
+        management_menu: [
+          menuItem("room.restore", { room_id: room.room_id }, "Restore"),
+          menuItem("room.delete", { room_id: room.room_id, name }, "Delete", reason, `Delete ${name} and its history`)
+        ]
+      };
+    });
+  const archived = new Set(archivedRooms.map(room => room.id));
   const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
   return {
     api: PORTAL_API,
@@ -374,7 +407,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     rev: service?.getHostEventCursor() ?? 0,
     generated_at: now.toISOString(),
     operator: { id: operatorId },
-    needs: buildNeeds(rooms, routed, now),
+    needs: buildNeeds(rooms, routed, now, archived),
     keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => ({
       alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
       rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
@@ -386,6 +419,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     })),
     keeper_menu: [{ action: "keeper.open" as const, label: "New keeper", choices: keeperOpenChoices() }],
     rooms,
+    archived_rooms: archivedRooms,
     sets: service?.listRoomSets().map(set => {
       const approval = service.getSetKeeper(set.name);
       return {
@@ -393,12 +427,19 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         keeper_approval: approval ? { status: approval.status, alias: approval.keeper?.alias ?? null } : null
       };
     }) ?? [],
-    shared_goals: (service?.listSetGoals({ all: true }) ?? []).map(goal => ({
-      id: goal.goal_id, set: goal.set_name, title: goal.brief, done_when: goal.completion_criterion,
-      status: goal.status, rooms: [...new Set(goal.rollup.children.map(child => child.room_id))],
-      closed_goals: goal.rollup.total - goal.rollup.open, total_goals: goal.rollup.total
-    })),
-    workers: (server.kind === "ready" ? server.workers : []).map(worker => {
+    shared_goals: (service?.listSetGoals({ all: true }) ?? []).flatMap(goal => {
+      const children = goal.rollup.children.filter(child => !archived.has(child.room_id));
+      if (children.length === 0 && goal.rollup.children.length) return [];
+      return [{
+        id: goal.goal_id, set: goal.set_name, title: goal.brief, done_when: goal.completion_criterion,
+        status: goal.status, rooms: [...new Set(children.map(child => child.room_id))],
+        closed_goals: children.filter(child => child.status !== "open").length, total_goals: children.length
+      }];
+    }),
+    workers: (server.kind === "ready" ? server.workers : []).filter(worker => {
+      const id = routedById.get(worker.worker_id)?.room_id;
+      return !id || !archived.has(id);
+    }).map(worker => {
       const routedWorker = routedById.get(worker.worker_id);
       return {
         id: worker.worker_id, harness: worker.harness, room_id: routedWorker?.room_id ?? null,

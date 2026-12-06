@@ -1095,3 +1095,9 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   border: 1px solid currentColor;
   border-radius: .6rem;
 }
+
+
+.archive-box { position: absolute; z-index: 5; }
+.archive-panel { list-style: none; padding: .6rem; border: 1px solid var(--glass-edge); border-radius: .6rem; background: var(--bg-b); }
+.archive-row { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+@media (max-width: 640px) { .archive-box { position: static; } }
