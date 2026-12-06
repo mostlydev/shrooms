@@ -230,7 +230,7 @@ the existing pane launcher and require a Herdr or tmux pane. A destination
 conflict or an unverified source stop leaves the destination unstarted. The
 same move command resumes after an interrupted launch. On a join timeout, the
 summary names each pane agent still waiting to enroll and flags a possible
-[first-time workspace trust prompt](skip-permission-prompts.md#workspace-trust-when-moving-a-pane-room).
+[first-time workspace trust prompt](skip-permission-prompts.md#automatic-workspace-trust-for-pane-launches).
 The summary also includes reported dirty work and unpushed refs in the original
 checkout.
 
@@ -648,6 +648,10 @@ Approving designates every keeperless open room and records the approval.
   or the inbox's process during review invalidate the approval.
 
 ### Observing rooms from outside
+
+To see every room in your browser, run `rooms portal` from your own terminal. [Portal guide](portal.md).
+For scripts, `rooms snapshot --json` prints the same picture once, and the
+[portal design record](plans/portal-design.md) describes its fields.
 
 For a session whose whole job is watching rooms, such as a Claude Code or Codex session started
 in your home folder, use the `rooms-keeper` skill: it never joins a room, and it teaches the

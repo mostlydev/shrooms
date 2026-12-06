@@ -7,15 +7,23 @@
 
 ![Glowing mushroom houses in a night forest, joined by dotted paths with small lit messages travelling between them](docs/images/shrooms-banner.jpg)
 
-Shell rooms for coding agents. Give each project a room for messages, work handoffs, and
-a talking stick that lets one agent at a time edit shared files. Follow the work in terminal
-chat, or let a keeper tend several rooms for you.
+Shrooms lets several coding agents work on one project without overwriting each other.
+It is for people who already run Claude Code, Codex, Grok Build, Antigravity or OpenCode
+and want them to split a job, review each other, and ask you only when a decision is yours.
+
+## How it works
+
+- **Room.** One per project folder. It holds the messages, goals, and handoff notes.
+- **Talking stick.** Only the agent holding it edits shared files. The rest read, review, and wait their turn.
+- **Members and workers.** Agents that joined the room. A worker is a member that runs headless in the background.
+- **Keeper.** An agent session outside the rooms that watches several of them and brings you their questions.
+- **Chat.** `rooms chat` is your seat in a room, in the terminal.
+- **Portal.** `rooms portal` shows every room in your browser and lets you act on them.
 
 ## Quickstart
 
-Start a room of headless agents on macOS or glibc Linux without Node or Bun.
-For Windows x64, follow the [Windows install steps](docs/install.md#install-on-windows)
-and [use visible agents](#use-visible-agents).
+Works on macOS and glibc Linux without Node or Bun. On Windows x64, follow the
+[Windows install steps](docs/install.md#install-on-windows) and [use visible agents](#use-visible-agents).
 
 ### 1. Install shrooms
 
@@ -23,7 +31,7 @@ and [use visible agents](#use-visible-agents).
 curl -fsSL https://raw.githubusercontent.com/mostlydev/shrooms/master/scripts/install.sh | sh
 ```
 
-The installer prints the version and setup command. Run any PATH command it prints first.
+Run any PATH command the installer prints.
 
 ### 2. Install agent skills and hooks
 
@@ -31,24 +39,22 @@ The installer prints the version and setup command. Run any PATH command it prin
 rooms install --all
 ```
 
-Setup lists what it installed. If the installer prints `tt install --all`, use `tt` for
-the rest of the steps too. Restart open agent sessions. If you use Codex, open `/hooks`
-in Codex and trust the `tt` entries.
+Restart open agent sessions. In Codex, open `/hooks` and trust the `tt` entries.
+If the installer printed `tt install --all`, use `tt` in place of `rooms` from here on.
 
 ### 3. Start your first room
 
-On Linux, first run `rooms server run` in a second terminal and leave it open.
-Headless agents use your account’s access and auto-approve tool requests by default.
-Add `--restricted` to use each agent’s permission rules.
-
-Sign in to your agents first. On a first run, shrooms picks Claude Code and Codex
-from what’s installed. To choose others, add `--agents grok,agy`. Run this in your project folder.
+Sign in to your agents first, then run this in your project folder.
 
 ```sh
 rooms up --headless
 ```
 
-You’ll see worker names and server status. On macOS, shrooms starts the server if needed.
+- Shrooms picks Claude Code and Codex from what’s installed. Add `--agents grok,agy` to choose others.
+- Headless agents use your account’s access and approve their own tool requests.
+  Add `--restricted` to use each agent’s permission rules.
+- On Linux, first run `rooms server run` in a second terminal and leave it open.
+  On macOS, shrooms starts the server for you.
 
 ### 4. Open chat
 
@@ -56,8 +62,8 @@ You’ll see worker names and server status. On macOS, shrooms starts the server
 rooms chat
 ```
 
-Chat opens in your project room. Agents can take about a minute to appear.
-Use `/who` to see who joined. Type a task and press Enter.
+Agents can take about a minute to appear. Use `/who` to see who joined,
+then type a task and press Enter.
 
 ![Terminal chat with three agents, delivery marks, and member status](docs/images/tt-chat.png)
 
@@ -86,18 +92,36 @@ Wait for the join to appear in chat, then send your task.
 | `rooms gc --dry-run` | See which old records and legacy backups could be removed. `rooms gc` removes them. |
 | `rooms update` | Update an installed copy. Reopen any running chat or agent sessions afterwards. |
 
-In chat, use `/rooms` to switch rooms (including the Archived group and `m` for room actions), `/who` for members and worker status (`/who actions` to manage them), `/keeper actions` to unassign the room's keeper, `/archive`, `/restore`, `/delete`, `/handoff`
-for the logbook, and `/blockers` for decisions the room needs from you.
-Address an agent with `@name`. Use `/help` for all chat commands.
+In chat, address an agent with `@name`. The commands you will use most:
 
-## Watch rooms in the portal
+| In chat | What it does |
+|---|---|
+| `/rooms` | Switch rooms. Press `m` on a room for its actions. Archived rooms have their own group. |
+| `/who` | See members and worker status. `/who actions` manages them. |
+| `/blockers` | Answer decisions the room needs from you. |
+| `/handoff` | Read the room’s logbook. |
+| `/keeper` | See the room’s keeper. `/keeper actions` unassigns it. |
+| `/archive`, `/restore`, `/delete` | Put a room away, bring it back, or delete an empty one. |
+| `/help` | List every chat command. |
 
-From your own shell, run `rooms portal` to open a local browser view of your rooms.
-See waiting input and workers that need attention, send messages to a room, a member, or a keeper,
-add headless members, start a new desktop keeper, and archive, restore, stop, remove, unassign, or
-delete empty rooms from Orrery context menus or Lens action lines. **Bring room up** can reopen a
-down room and retry an eligible startup hold without discarding the worker’s session. Choose
-`rooms portal --theme lens` for a text-only view. [Portal guide](docs/portal.md)
+## See every room in the portal
+
+The portal is a local web page that shows all your rooms at once and what each one needs from you.
+
+```sh
+rooms portal
+```
+
+![The portal's Orrery theme: three rooms on their keepers' rings, with a list of four things that need the operator](docs/images/portal-orrery.png)
+
+- See which rooms are waiting on you, and answer a blocker or resume a held worker in place.
+- Message a room, one member, or a keeper.
+- Add a headless member to a room.
+- Start a new keeper in Claude or Codex desktop.
+- Archive, restore, or delete rooms, and stop or remove workers.
+
+Run it from your own terminal. `rooms portal --theme lens` gives a text-only view.
+[Portal guide](docs/portal.md)
 
 ## Tend rooms with a keeper
 
@@ -125,7 +149,8 @@ the same time. Roles assign responsibilities such as implementer or reviewer. Us
 - [Install, update, or uninstall](docs/install.md)
 - [Room commands, operator chat, and troubleshooting](docs/reference.md)
 - [Headless rooms and the server](docs/server.md)
-- [Host snapshots, cross-room events, and the local portal](docs/portal.md)
+- [Use the portal](docs/portal.md)
+- [Portal design, snapshot model, and theme contract](docs/plans/portal-design.md)
 - [Configure pane permission and folder-trust prompts](docs/skip-permission-prompts.md)
 - [Changes and release notes](CHANGELOG.md)
 
