@@ -100,8 +100,8 @@ Needs are ranked as open blockers, held workers, reconfirmations, then informati
 - **agent**: `state` keeps its five values. `hold` is `{ reason, folder_missing, stale, boots_held }`, or null when the agent's worker is neither held nor missing its folder. `stale` is `folder_missing`, `room_missing`, `held_across_restarts` or null. A worker that is meant to run and whose folder is missing reports `held` even with a null reason, because it cannot run.
 - **worker**: the same `hold` object beside `hold_reason`, so a worker that matches no member can still be shown.
 - **room counts**: `stale` and `folder_missing` beside `held`. These two are counted over every worker routed to the room, including one that has not joined or has lost its membership, as the command line's room totals are. `working` never includes a held agent.
-- **needs**: a held-worker entry carries the same `hold` object, and lists `worker.remove` after its ordinary remedy when `hold.stale` is not null. Within held workers the order is folder missing, other stale, plain holds. A stale worker with no open room has a null room and still appears; no room view would show it.
-- **action**: `worker.remove` means stop, then remove, behind a confirmation. It is named in needs now and joins the catalogue with the action stage; until then a theme shows it disabled. It is never offered for a worker that is not stale and never run automatically.
+- **needs**: a held-worker entry carries the same `hold` object. Within held workers the order is folder missing, other stale, plain holds. A stale worker with no open room has a null room and still appears; no room view would show it.
+- **action**: `worker.stop` and `worker.remove` are separate confirmed actions offered in the worker's management menu. Stop ends the worker process; Remove is enabled only once the worker is stopped and has no running generation, and never runs automatically.
 - **stream**: no new event type. A change in any of these fields sends the whole agent, room and worker objects again.
 
 ## 2. Events: delivery and resume
@@ -176,13 +176,19 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `room.message` | sends to a room or one exact member id | `rooms msg send` | normal |
 | `keeper.message` | sends privately to a registered keeper inbox | native keeper delivery | normal |
 | `keeper.assign` | sets or clears a room's keeper | `rooms keeper set` / `clear` | normal |
+| `keeper.unassign` | clears a room's keeper when its expected alias still matches | `rooms keeper clear` | normal |
 | `keeper.open` | opens a desktop session ready to register as a new keeper, or returns the line to paste | `rooms keeper open <alias>` | normal |
+| `member.remove` | removes an unmanaged pane member without closing its pane or retiring the room | `rooms kick --force` (preserving the room) | confirm |
 | `goal.confirm` | keeps a goal after a restart | `rooms goal confirm` | normal |
 | `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
 | `worker.resume` | resumes a held or paused worker | `rooms server resume` | normal |
 | `worker.restart`, `worker.pause`, `worker.stop` | as named | `rooms server …` | confirm |
+| `worker.remove` | removes a stopped worker record once nothing of it is running | `rooms server remove` | confirm |
 | `room.invite` | adds a headless member to an existing room on the running server | `rooms invite <harness> --headless` | normal |
 | `room.up` | reopens a down room and retries one verified bootstrap hold in the same session | `tt room up <worker>` | confirm |
+| `room.archive` | hides an unused room from active listings while keeping history, open goals and keeper designation | `rooms archive <room>` | normal |
+| `room.restore` | brings an archived room back to the active fleet | `rooms restore <room>` | normal |
+| `room.delete` | deletes an empty room and its history while leaving folder files untouched | `rooms room remove` (history only) | confirm |
 
 For **New keeper**, Orrery has a dashed plus at the top left of the map and
 Lens has a **+ New keeper** line under Keeper. Type a name and choose Claude
@@ -219,7 +225,7 @@ and seat again before adding a worker. Success reports the invitation, not a
 completed join. The new member appears on the live stream when it joins.
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
-- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.open {alias, harness}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), and `{worker_id}` for each worker action.
+- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
 - **Message results.** `delivery_status` distinguishes queued, delivered, held and refused. A successful room send with an event sequence was posted regardless of delivery status. Held or refused can mean the recipient was not woken, not that the room message failed. For a private keeper message, refused means it did not go out and held means the outcome is uncertain. Render the operator's own messages and replies from the stream, not local echo. A keeper stream row may have null delivery before the action settles. The action answer gives the initiating tab its delivery result and a later history read includes the settled value.
 - **Private keeper replies.** The native envelope gives the registered session a `tt msg reply` command. The reply must come from that inbox's verified process. In chat, use `/keeper message <alias> <text>` and `/keeper messages <alias>` for the same private conversation. The portal stores both sides separately from room events, and a different harness session taking over the alias does not inherit that conversation.
 - **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.
