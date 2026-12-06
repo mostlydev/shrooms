@@ -19,8 +19,8 @@ Every room, member and keeper has one menu. It is the same menu wherever that ob
 
 | Object | Items |
 |---|---|
-| Member (headless worker) | Message · Interrupt · Steer (Codex) · Restart · Stop · Start (when stopped) · Remove (when stopped) |
-| Member (in a pane) | Message · Remove from room |
+| Member (headless worker) | Message · Interrupt · Steer (Codex) · Restart · Stop (ends its process) · Start (when stopped) · Remove (when stopped) |
+| Member (in a pane) | Message · Remove from room (drops its membership; its process keeps running) |
 | Room | Open · Add member › · Keeper › · Shut down or Bring up · Archive or Restore · Delete |
 | Keeper | Message · Give a room › · Rooms |
 | Empty fleet space | New keeper · Archived rooms |
@@ -69,6 +69,8 @@ Every room, member and keeper has one menu. It is the same menu wherever that ob
 
 1. **Start a keeper: a pasted line.** Name the keeper, copy one line into a new Claude session, and its orbit turns solid when it registers. Reason: the keepers in use here are desktop-app sessions, which nothing can open from outside, and only a keeper's own session may register its inbox. Opening one in a terminal pane comes with G14.
 2. **New members get full access, with a visible switch to Restricted.** Reason: that is what `rooms invite --headless` does, and a restricted headless worker refuses anything its harness would ask about, so it cannot do ordinary room work.
+
+**Risk to weigh on the second default.** Choosing a harness starts a paid worker at once, with full access unless Restricted was switched on first. The switch sits in the picker, above the click, and shows the current mode.
 
 ## Chat parity
 
