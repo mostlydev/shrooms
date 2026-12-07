@@ -778,6 +778,30 @@ test("a worker that ends by itself needs a new confirmation, and the room then c
   await expect(close("archive")).resolves.toMatchObject({ outcome: "archived" });
 });
 
+test("a record added again under the same id after the room closed is not removed by the cleanup", async () => {
+  const { service, store, cwd, close } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  const later = "2026-11-01T01:02:03.000Z";
+  const transaction = ServerStore.prototype.transaction;
+  let replaced = false;
+  vi.spyOn(ServerStore.prototype, "transaction").mockImplementation(function (this: ServerStore, run: () => unknown) {
+    const result = transaction.call(this, run);
+    // Once the room's side has committed, the same id is removed and added again, already stopped, with the same settings.
+    if (!replaced && service.listRooms({ read_only: true, include_archived: true }).rooms.length === 0) {
+      replaced = true;
+      store.removeWorker("w1");
+      store.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, later);
+      store.db.prepare("UPDATE workers SET desired = 'stopped' WHERE worker_id = 'w1'").run();
+    }
+    return result;
+  } as typeof transaction);
+  const result = await close("delete");
+  vi.restoreAllMocks();
+  expect(replaced).toBe(true);
+  expect(result.members).toContainEqual(expect.objectContaining({ id: "w1", result: "stopped, record left behind" }));
+  expect(store.worker("w1")).toMatchObject({ created_at: later });
+});
+
 test("the check before any stop runs under the server and room write locks, server first", async () => {
   const { store, service, commands, close, serverRuns } = closeFixture();
   serverRuns();

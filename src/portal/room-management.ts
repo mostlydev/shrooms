@@ -254,7 +254,8 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
             const alive = live();
             for (const worker of workers) {
               const current = store.worker(worker.worker_id);
-              if (!current || current.spec_json !== worker.spec_json || current.desired !== "stopped" || alive.has(worker.worker_id)) {
+              if (!current || current.spec_json !== worker.spec_json || current.created_at !== worker.created_at ||
+                current.desired !== "stopped" || alive.has(worker.worker_id)) {
                 throw new ProtocolError("target_active", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
               }
             }
@@ -283,7 +284,10 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         try {
           if (!store || root.kind !== "ready") throw new Error("Worker state is unavailable.");
           removeStoppedWorker(store, workerStateDirectory(root.root), worker.worker_id, who.operator.agent_id, at(), current => {
-            if (current.spec_json !== worker.spec_json) throw new ProtocolError("invalid_input", `${worker.worker_id} changed.`);
+            // Only the record this close stopped: one added again under the same id is left alone.
+            if (current.spec_json !== worker.spec_json || current.created_at !== worker.created_at) {
+              throw new ProtocolError("invalid_input", `${worker.worker_id} changed.`);
+            }
           });
           results.push({ ...entry, result: "stopped and removed" });
         } catch {
