@@ -11,9 +11,13 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.2] — 2026-12-07
+
+Full notes: [`docs/releases/0.51.2.md`](docs/releases/0.51.2.md).
+
 ### Fixed
 
-- **Idle `tt chat` no longer burns CPU in large fleets.** Periodic headless worker, room strip, and room tree refreshes now use read-only room reads (avoiding repeated idle-room maintenance and attachment table scans), batch session-membership queries, memoize room liveness and path routing once per room/path per pass (skipping keepers, caching authoritative git path resolution per directory, and using a longer route TTL for stopped workers), skip unchanged headless and attention refreshes while idle, and index `room_events` for room reconfirmation and read-horizon lookups.
+- **An idle `tt chat` no longer uses a lot of CPU, and typing is responsive again.** With many rooms-server workers on one machine, an open chat re-read every worker's room every two seconds. Those reads also ran cleanup that scanned every room message, checked processes with `ps`, and started `git`. On a 34-worker machine an idle chat used 45–80% CPU, and keystrokes waited behind that work. The chat now reads each room once per refresh, without the cleanup, and skips the refresh when nothing has changed. It runs `git` once per folder, and again only when that folder's repository changes. Two new database indexes stop full scans of room history. On a 34-worker test with 40,000 messages, idle CPU fell from about 80% to under 1%, and keys appeared within 3 ms.
 
 ## [0.51.1] — 2026-12-07
 
@@ -1680,6 +1684,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.2
 [0.51.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.1
 [0.51.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.0
 [0.50.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.50.0
