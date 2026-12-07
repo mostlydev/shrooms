@@ -109,22 +109,55 @@ export interface HeadlessLookups {
 
 export const EMPTY_HEADLESS_VIEW: HeadlessView = { workers: [], notice: null };
 
+function pathBoundaryStamp(cwd: string): string {
+  const stamp = (target: string): string => {
+    const stat = fs.statSync(target, { throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : "-";
+  };
+  let current = path.resolve(cwd);
+  const parts: string[] = [stamp(current)];
+  while (true) {
+    const gitMarker = path.join(current, ".git");
+    const gitStat = fs.statSync(gitMarker, { throwIfNoEntry: false });
+    if (gitStat) {
+      parts.push(`g:${current}:${gitStat.ino}:${gitStat.size}:${gitStat.mtimeMs}`);
+      if (gitStat.isDirectory()) {
+        parts.push(`h:${stamp(path.join(gitMarker, "HEAD"))}`);
+        parts.push(`c:${stamp(path.join(gitMarker, "config"))}`);
+      }
+    }
+    const decl = path.join(current, ".talking-stick", "room.toml");
+    const declStat = fs.statSync(decl, { throwIfNoEntry: false });
+    if (declStat) {
+      parts.push(`d:${current}:${declStat.ino}:${declStat.size}:${declStat.mtimeMs}`);
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return parts.join("|");
+}
+
 /**
  * Lookups against the room database, all read-only. Authoritative git path
- * resolution is cached per directory (invalidated if the directory appears or
- * disappears), while the SQLite open-room check refreshes on `routeTtlMs`
- * (longer for stopped workers) without re-spawning git.
+ * resolution is cached per directory with boundary-marker invalidation and a
+ * bounded lifetime (staggered to at most one aged revalidation per second so
+ * fleets never stall typing together), while the SQLite open-room check
+ * refreshes on `routeTtlMs` (longer for stopped workers) without re-spawning git.
  */
 export function createHeadlessLookups(
   commands: TalkingStickCommands,
   routeTtlMs: number,
   now = () => Date.now(),
-  options: { stoppedRouteTtlMs?: number; resolvePath?: (cwd: string) => ResolvedContextPath } = {}
+  options: { stoppedRouteTtlMs?: number; resolveTtlMs?: number; resolvePath?: (cwd: string) => ResolvedContextPath } = {}
 ): HeadlessLookups {
   const routes = new Map<string, { at: number; room: { room_path: string; room_id: string | null } }>();
-  const resolvedPaths = new Map<string, { exists: boolean; resolved: ResolvedContextPath }>();
+  const resolvedPaths = new Map<string, { at: number; stamp: string; resolved: ResolvedContextPath }>();
   const resolvePath = options.resolvePath ?? resolveContextPath;
   const stoppedRouteTtlMs = options.stoppedRouteTtlMs ?? (routeTtlMs > 0 ? Math.max(routeTtlMs, 60_000) : 0);
+  const resolveTtlMs = options.resolveTtlMs ?? (routeTtlMs > 0 ? Math.max(routeTtlMs, 60_000) : 0);
+  const agedRevalidateSpacingMs = Math.min(routeTtlMs, 1_000);
+  let lastAgedRevalidateAt = -Infinity;
   const aliveInRoom = (room: string): Set<string> => new Set(
     commands.getRoomState({ room_id: room, read_only: true }).members
       .filter((member) => member.process_liveness === "alive")
@@ -138,18 +171,27 @@ export function createHeadlessLookups(
     aliveMembersInRoom: aliveInRoom,
     memberAlive: (room, agent) => aliveInRoom(room).has(agent),
     roomForPath: (cwd, routeOptions) => {
+      const currentNow = now();
       const ttl = routeOptions?.stopped ? stoppedRouteTtlMs : routeTtlMs;
       const cached = routes.get(cwd);
-      if (cached && now() - cached.at < ttl) return cached.room;
-      const exists = fs.existsSync(cwd);
+      if (cached && currentNow - cached.at < ttl) return cached.room;
+      const stamp = routeTtlMs > 0 ? pathBoundaryStamp(cwd) : "";
       let resolvedEntry = routeTtlMs > 0 ? resolvedPaths.get(cwd) : undefined;
-      if (!resolvedEntry || resolvedEntry.exists !== exists) {
-        resolvedEntry = { exists, resolved: resolvePath(cwd) };
-        if (routeTtlMs > 0) resolvedPaths.set(cwd, resolvedEntry);
+      const boundaryChanged = !resolvedEntry || resolvedEntry.stamp !== stamp;
+      const isAged = Boolean(resolvedEntry) && currentNow - resolvedEntry!.at >= resolveTtlMs;
+      const aged = isAged && currentNow - lastAgedRevalidateAt >= agedRevalidateSpacingMs;
+      const deferredAged = isAged && !aged;
+      if (boundaryChanged || aged) {
+        resolvedEntry = { at: currentNow, stamp, resolved: resolvePath(cwd) };
+        if (routeTtlMs > 0) {
+          resolvedPaths.set(cwd, resolvedEntry);
+          if (!boundaryChanged && aged) lastAgedRevalidateAt = currentNow;
+        }
       }
-      const peek = commands.peekResolvedRoom(resolvedEntry.resolved);
+      const peek = commands.peekResolvedRoom(resolvedEntry!.resolved);
       const room = { room_path: peek.room_path, room_id: peek.room?.room_id ?? null };
-      routes.set(cwd, { at: now(), room });
+      // A staggered entry retries on the next routeTtlMs tick so it never starves behind earlier workers.
+      routes.set(cwd, { at: deferredAged ? currentNow - ttl + routeTtlMs : currentNow, room });
       return room;
     }
   };

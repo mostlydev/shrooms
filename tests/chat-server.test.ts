@@ -358,6 +358,19 @@ describe("headless routing lookup batching and caching", () => {
       expect(resolvePathSpy).not.toHaveBeenCalled();
       expect(peekResolvedSpy).toHaveBeenCalledTimes(1);
       expect(second.workers.find((w) => w.worker_id === "wu-active")).toMatchObject({ room_id: openedLater.room_id });
+
+      // After the bounded resolve lifetime (60s), aged paths revalidate even without a boundary change,
+      // staggered to at most one aged revalidation per pass without starving later workers.
+      resolvePathSpy.mockClear();
+      nowMs += 60_000;
+      routeHeadlessWorkers(snapshot, liveLookups);
+      expect(resolvePathSpy).toHaveBeenCalledTimes(1);
+      expect(resolvePathSpy).toHaveBeenCalledWith(unjoinedActive);
+      resolvePathSpy.mockClear();
+      nowMs += 10_000;
+      routeHeadlessWorkers(snapshot, liveLookups);
+      expect(resolvePathSpy).toHaveBeenCalledTimes(1);
+      expect(resolvePathSpy).toHaveBeenCalledWith(unjoinedStopped);
     } finally {
       service.close();
       fs.rmSync(root, { recursive: true, force: true });
@@ -437,12 +450,24 @@ describe("headless routing lookup batching and caching", () => {
 
       const realExpected = commands.peekRoomForPath({ context_path: realNested });
       expect(realExpected).toEqual({ room_path: realNested, room: null });
+      let nowMs = 1_000_000;
+      const timedLookups = createHeadlessLookups(commands, 10_000, () => nowMs);
       const realRouted = routeHeadlessWorkers({
         kind: "ready",
         daemon: "running",
         workers: [worker({ worker_id: "w-real-nested", cwd: realNested, generation: null, generation_process_started_at: null })]
-      }, liveLookups);
+      }, timedLookups);
       expect(realRouted.workers[0]).toMatchObject({ room_path: realNested, room_id: null });
+
+      // Moving the nested .git aside without removing cwd invalidates the cached boundary on the next TTL tick.
+      fs.renameSync(path.join(realNested, ".git"), path.join(realNested, ".git.disabled"));
+      nowMs += 10_000;
+      const afterBoundaryMove = routeHeadlessWorkers({
+        kind: "ready",
+        daemon: "running",
+        workers: [worker({ worker_id: "w-real-nested", cwd: realNested, generation: null, generation_process_started_at: null })]
+      }, timedLookups);
+      expect(afterBoundaryMove.workers[0]).toMatchObject({ room_path: repo, room_id: outer.room_id });
     } finally {
       service.close();
       fs.rmSync(root, { recursive: true, force: true });
