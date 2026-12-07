@@ -8887,6 +8887,13 @@ export class TalkingStickService {
         this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
           preserve_room: true, ...(member.agent_id.startsWith("human:") || member.ended_worker ? {} : { unmanaged_joined_at: member.joined_at }) }, now);
       }
+      // The member of each worker this close stopped leaves with it, so a restored room has nobody in it
+      // and no ended worker to clear away. One that is somehow still running is left for the checks below to refuse.
+      for (const member of this.getMembers(input.room_id)) {
+        if (isObserverMember(member) || !this.isManagedRoomMember(member) || !this.isGoneManagedEnrollment(member)) continue;
+        this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
+          preserve_room: true }, now);
+      }
       const room = this.requireRoom(input.room_id);
       if (input.then === "archive") {
         this.archiveRoomWrite(room, input.operator_id);

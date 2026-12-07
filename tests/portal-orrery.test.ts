@@ -2468,6 +2468,52 @@ test("/archive opens the Close room confirmation rather than acting at once", as
   expect(requests).toHaveLength(0);
 });
 
+test("a Close room confirmation that goes stale says so, and a refusal stays until the menu is opened again", async () => {
+  const snapshot = fixtureSnapshot();
+  const closeItem = (members: string, note: string) => ({ action: "room.close", args: { room_id: "room-a", name: "alpha", members, then: "archive" },
+    label: "Close room", effect: "Close alpha", enabled: true, reason: null, note });
+  const first = closeItem("0123456789abcdef", "Removes w1, no longer running.");
+  const second = closeItem("fedcba9876543210", "w1 is told, then stopped and removed.");
+  Object.assign(snapshot.rooms[0]!, { management_menu: [first] });
+  const requests: unknown[][] = [];
+  const refusal = "The room's members or open work changed. Open the room's menu again to see what is there now.";
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.close", confirm: true }],
+    act: (...call) => { requests.push(call); return { ok: false, code: "invalid_input", message: refusal }; } });
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  const open = () => view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 50, preventDefault() {} });
+  const button = (item: typeof first) => view.byKey("manage:room|room-a|room-a:room.close|" + JSON.stringify(item.args))!;
+  open();
+  await view.click(button(first));
+  expect(box.textContent).toContain("Removes w1, no longer running.");
+
+  // The worker starts again while the question is on screen: the question is withdrawn with a reason, not silently.
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [second] });
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain("This changed before you confirmed, so nothing was done.");
+  expect(box.textContent).not.toContain("Removes w1, no longer running.");
+  expect(requests).toHaveLength(0);
+  // It stays through later redraws.
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [second] });
+  expect(box.textContent).toContain("This changed before you confirmed, so nothing was done.");
+
+  // Confirming what is offered now is refused by the portal: its words are shown and stay through redraws.
+  await view.click(button(second));
+  expect(box.textContent).toContain("w1 is told, then stopped and removed.");
+  await view.click(button(second));
+  expect(requests).toHaveLength(1);
+  expect(box.textContent).toContain(refusal);
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [closeItem("0000000000000000", "Removes w1, no longer running.")] });
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain(refusal);
+
+  // Opening the menu again starts clean.
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  open();
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).not.toContain(refusal);
+  expect(box.textContent).not.toContain("This changed before you confirmed");
+});
+
 test("Orrery header theme switcher carries open room, member target, and draft across switch and validates restored handoff", async () => {
   const snapshot = fixtureSnapshot();
   // Hidden when the server offers only one theme.

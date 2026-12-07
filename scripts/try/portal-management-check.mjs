@@ -106,8 +106,11 @@ if (archiveRun) {
   assert(restored, "Restore must bring back the exact room ID");
   assert.equal(restored.keeper, "fixture-keeper");
   assert.equal(restored.management_workers.length, 0, "Restore must not bring the removed worker back");
+  assert.deepEqual(restored.agents.map(agent => agent.id), [],
+    "Restore must bring back a room with nobody in it: the stopped worker's member left with the close");
+  assert.doesNotMatch(menu(restored, "archive")?.note ?? "", /no longer running/, "No ended worker is left to clear away");
   console.log(`PASS Close room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, then stopped and removed it and archived alpha; ` +
-    `Restore brought it back with its keeper. Beta, its worker and the room file were not touched.`);
+    `Restore brought it back with its keeper and nobody in it. Beta, its worker and the room file were not touched.`);
 } else {
   assert(!after.archived_rooms.some(room => room.id === alpha.id), "A deleted room is not archived");
   console.log(`PASS Delete room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, then stopped and removed it and deleted alpha. ` +

@@ -600,6 +600,34 @@ test("closing a room needs the rooms server to stop a running worker, then archi
         body: expect.stringMatching(/^The operator is closing this room\. Its workers are about to be stopped/) } }]);
 });
 
+test("closing a room removes the member of each running worker it stops, so Restore brings back an empty room", async () => {
+  const { service, dataDir, room, store, commands, menu, members, close, serverRuns } = closeFixture();
+  serverRuns();
+  expect(menu()[0]).toMatchObject({ label: "Close room", enabled: true,
+    note: expect.stringContaining("w1 is told, then stopped and removed; any work in progress is interrupted.") });
+  // The worker ends when the server stops it, a moment after the close asks.
+  setTimeout(() => store.endGeneration("w1", 1, AT, { code: 0 }), 20);
+  expect(await close("archive", {}, 5_000)).toMatchObject({ outcome: "archived", members: [
+    { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
+  expect(store.worker("w1")).toBeNull();
+  // Both members left in the same write as the archive, each with its own kick.
+  expect(members()).toEqual(["human:fixture:chat:observer"]);
+  expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 10, event_types: ["kick", "room_archived"] })
+    .map(event => [event.event_type, event.to_agent_id])).toEqual([["kick", "claude:pane"], ["kick", "claude:worker"], ["room_archived", null]]);
+
+  changeRoomArchive(commands, dataDir, { agent_id: OPERATOR, process_metadata: {} }, { room_id: room.room_id, archived: false });
+  const restored = buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT)).rooms.find(entry => entry.id === room.room_id)!;
+  // Nobody is in the restored room: no lost member, no ended worker left to clear away.
+  expect(restored.agents).toEqual([]);
+  expect(members()).toEqual(["human:fixture:chat:observer"]);
+  expect(service.getRoomState({ room_id: room.room_id }).lost_members ?? []).toEqual([]);
+  expect(restored.management_menu.find(item => item.label === "Close room")).toMatchObject({
+    note: "The room is archived with its history; Restore brings it back." });
+  // The stopped worker's session cannot slip back into the room it was closed out of.
+  expect(() => service.joinPath({ context_path: room.canonical_path, agent_id: "claude:worker", process_metadata: member("worker", 401) }))
+    .toThrow(/removed|revoked/i);
+});
+
 test("a blocker raised while the room is being told refuses the close with members and records intact", async () => {
   const { service, room, store, commands, close, members } = closeFixture();
   store.endGeneration("w1", 1, AT, { code: 0 });

@@ -1497,6 +1497,8 @@
     return line && typeof result.note === "string" && result.note ? line + " · " + text(result.note) : line;
   }
 
+  var STALE_CONFIRM_NOTE = "This changed before you confirmed, so nothing was done. Check what is offered now, then choose again.";
+
   function managementActions(items, view, redraw, retainFocus, settled) {
     var portal = root.RoomsPortal;
     if (!Array.isArray(items) || !items.length || typeof portal.actions !== "function") return null;
@@ -1510,8 +1512,10 @@
       return items.some(function (item) { return keyOf(item) === key && eligible(item); });
     }
     if (view.confirm && !stillEligible(view.confirm)) {
+      // What was about to be confirmed is no longer what is on offer. Say so, and keep saying it
+      // until the menu is opened again, so the question does not just vanish.
       view.confirm = null;
-      view.note = "";
+      view.note = STALE_CONFIRM_NOTE;
     }
     if (view.retry && !stillEligible(view.retry.key)) {
       view.retry = null;
