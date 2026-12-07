@@ -11,9 +11,13 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.1] — 2026-12-07
+
+Full notes: [`docs/releases/0.51.1.md`](docs/releases/0.51.1.md).
+
 ### Fixed
 
-- The portal no longer hides an AI member while it holds the talking stick. A per-turn lease guardian marks the member's `session_kind` as `human_guardian`, which the portal's human-member filter previously mistook for a human operator and dropped from `room.agents` while the room core still showed `stick: <agent>`.
+- **The member holding the stick stays on screen.** In 0.51.0 the portal dropped whichever agent held the talking stick from its room: the room showed `stick: <agent>` in the center, but that agent had no orb, and room counts left it out. The agent was still in the room and working. While an agent holds the stick, its turn guardian marks the member as `human_guardian`, and the portal mistook that for a person. The portal now treats only real people (`human:` ids and portal chat sessions) as human.
 
 ## [0.51.0] — 2026-12-07
 
@@ -1672,6 +1676,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.1
 [0.51.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.0
 [0.50.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.50.0
 [0.49.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.49.0
