@@ -290,6 +290,26 @@ As the operator I want messages I typed to the keeper in its desktop session to 
 - **Obvious** — **No.** The conversation does not say that it omits messages typed in Claude.
 - **Scripted try-pr** — Extend [keeper start][keeper-try], step 4, with the scratch Claude session. [Portal keeper conversation tests][server] cover inbox exchanges only.
 
+## Start a room
+
+### 23 · Start a room from the portal — Missing
+
+As the operator I want to choose a folder and agents and start a room directly from the fleet.
+
+> “It should also be possible to make a room from the UI, choose a folder, etc. Right now there's no way to do that.” — Wojtek
+>
+> “Same + along the orbital, and then a lean component to create the room and add agents.” — Wojtek
+
+1. Choose the dashed **+** slot on a keeper’s ring or on **No keeper**.
+2. In the inline picker, choose a recent or known project folder, type to find a path, or explicitly name a new folder to create. List existing room folders and Git repositories under home first.
+3. Choose Claude, Codex, Grok, or Agy, defaulting to the saved agent selection. Keep the selected ring’s keeper, choose another, or keep the room unassigned.
+4. Select **Start**.
+
+- **Screen** — The new room takes the **+** slot on its chosen ring, members show up as they join, and the rest of the fleet stays put.
+- **Machine** — The selected folder is used, or created only when requested. One room starts with just the chosen workers and optional keeper, matching `tt up --headless --path <dir> --agents …` for worker startup. The browser cannot supply the host’s real folder path from a file input. Folder lookup and creation are server-side operator actions through the portal action API, with its operator, token, and origin checks.
+- **Obvious** — **No.** There is no room-start **+** on the fleet today. The existing **+** opens New keeper or adds a member to an existing room, not a room.
+- **Scripted try-pr** — Start with [dense fleet][fleet]. Check both rings for the missing affordance. When implemented, rehearse existing and new scratch folders and verify that an unauthenticated request cannot list or create folders. The [portal action catalogue][actions] has no room-start action on the baseline.
+
 ## Scratch run
 
 - On a PR, use `scripts/try-pr <PR>@<full-SHA> <scenario> --no-chat`. For the follow-up on master, pin the actual master SHA in a disposable clone and run the same scenario with the [runner’s isolated setup][runner]. `try-pr` accepts a PR number, not `master`. Use Orrery.
