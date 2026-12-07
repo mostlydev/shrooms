@@ -35,6 +35,7 @@
     "keeper.assign": "Assign",
     "worker.resume": "Resume",
     "worker.restart": "Restart…",
+    "worker.ack_reminder": "Send ack reminder…",
     "room.up": "Bring room up",
     "worker.pause": "Pause…",
     "worker.stop": "Stop…",
@@ -43,7 +44,8 @@
   };
   // The catalogue's own "confirm" decides; this list only adds caution, never removes it.
   var ALWAYS_CONFIRM = {
-    "room.up": true, "worker.restart": true, "worker.pause": true, "worker.stop": true, "worker.remove": true, "worker.interrupt": true
+    "room.up": true, "worker.restart": true, "worker.ack_reminder": true,
+    "worker.pause": true, "worker.stop": true, "worker.remove": true, "worker.interrupt": true
   };
   // Actions that need words from the operator open an inline field instead of acting on one click.
   var NEEDS_TEXT = { "blocker.answer": true, "goal.close": true };
@@ -618,6 +620,7 @@
     expandedBlockers: new Set(),
     blockerTouched: new Set(),
     dockAnswer: null,
+    dockConfirm: null,
     // Room-draft keeper inbox bindings (roomId -> { alias, inbox, addressKey, stale }) so private notes
     // never follow a reused keeper alias without explicit re-addressing.
     roomKeeperBindings: new Map(),
@@ -862,6 +865,13 @@
     if (!subject) return null;
     if (name === "room.up") return need.room_id && need.kind === "held_worker"
       ? { room_id: need.room_id, worker_id: subject } : null;
+    if (name === "worker.ack_reminder") {
+      var hd = need.kind === "held_delivery" && need.held_delivery && typeof need.held_delivery === "object"
+        ? need.held_delivery : null;
+      var token = hd ? str(hd.token) : "";
+      var roomId = (hd && str(hd.room_id)) || str(need.room_id);
+      return token && roomId ? { room_id: roomId, worker_id: subject, token: token } : null;
+    }
     if (name === "worker.remove") return null; // Removal needs an exact room and a stopped worker menu.
     if (name.indexOf("worker.") === 0) return WORKER_NEED_KINDS[need.kind] ? workerArgs(subject) : null;
     if (name === "goal.confirm") return need.room_id ? goalConfirmArgs(need.room_id, subject) : null;
@@ -877,7 +887,8 @@
     "keeper.message": ["alias", "inbox"],
     "keeper.assign": ["room_id"],
     "goal.confirm": ["room_id", "goal_id"],
-    "goal.close": ["room_id", "goal_id"]
+    "goal.close": ["room_id", "goal_id"],
+    "worker.ack_reminder": ["room_id", "worker_id", "token"]
   };
 
   function intentKey(name, args) {
@@ -978,12 +989,25 @@
       if (delivery === "held") return { sent: false, note: KEEPER_HELD_TEXT, passing: false };
       return { sent: true, note: KEEPER_SENT_TEXT[delivery] || "Sent", passing: true };
     }
+    if (name === "worker.ack_reminder") {
+      if (result && result.status === "queued") {
+        return { sent: true, note: "Ack reminder queued for " + str(args && args.worker_id) + ".", passing: true };
+      }
+      return { sent: true, note: "", passing: true };
+    }
     if (delivery === "held") return { sent: false, note: HELD_TEXT, passing: false };
     if (delivery === "refused") return { sent: false, note: REFUSED_TEXT, passing: false };
     return { sent: true, note: "", passing: false };
   }
 
   function shortLabel(name) { return actionLabel(name).replace(/…$/, ""); }
+
+  function confirmPrompt(name, args) {
+    if (name === "worker.ack_reminder" && args && str(args.worker_id) && str(args.token)) {
+      return 'Steer ' + str(args.worker_id) + ' with "Run: tt ack ' + str(args.token) + '"?';
+    }
+    return shortLabel(name) + "?";
+  }
 
   /**
    * Runs an action once per intent. While it is in flight every control for
@@ -993,7 +1017,7 @@
    * message is never echoed here: it arrives on the stream. onSent runs only
    * when the action took effect, with the arguments that were sent.
    */
-  function requestAction(name, args, onSent) {
+  function requestAction(name, args, onSent, actionOptions) {
     if (!actionAvailable(name) || !args) return;
     var key = intentKey(name, args);
     var stored = ui.intents.get(key) || null;
@@ -1002,8 +1026,12 @@
     var sendArgs = args;
     var confirmed = retrying ? stored.confirmed : false;
     if (!retrying && actionNeedsConfirm(name)) {
-      if (typeof root.confirm !== "function" || !root.confirm(shortLabel(name) + "?")) return;
-      confirmed = true;
+      if (actionOptions && actionOptions.preconfirmed === true) {
+        confirmed = true;
+      } else {
+        if (typeof root.confirm !== "function" || !root.confirm(confirmPrompt(name, sendArgs))) return;
+        confirmed = true;
+      }
     }
     var intent = { pending: true, args: sendArgs, confirmed: confirmed, requestId: retrying ? stored.requestId : null };
     ui.intents.set(key, intent);
@@ -2053,6 +2081,13 @@
       ui.blockerTouched.delete(answer.key);
       ui.dockAnswer = null;
     }
+    var pendingConfirm = ui.dockConfirm;
+    var validConfirm = pendingConfirm && actionAvailable(pendingConfirm.action) && needs.some(function (need) {
+      if (!need || need.id !== pendingConfirm.needId || !list(need.actions).includes(pendingConfirm.action)) return false;
+      var currentArgs = needArgs(need, pendingConfirm.action);
+      return Boolean(currentArgs && sameArgs(currentArgs, pendingConfirm.args));
+    });
+    if (pendingConfirm && !validConfirm) ui.dockConfirm = null;
 
     dockEl.classList.toggle("is-answering", Boolean(ui.dockAnswer));
     keep(needsHeading, "needs-heading");
@@ -2080,7 +2115,16 @@
       if (room && (need.kind === "blocker" || need.kind === "reconfirm")) {
         caption.appendChild(el("span", "need-room-name", str(room.name) + " · "));
       }
-      caption.appendChild(el("span", "need-text", summary));
+      var heldCommand = splitHeldDeliveryCommand(need, summary);
+      if (heldCommand) {
+        if (heldCommand.before) caption.appendChild(el("span", "need-text", heldCommand.before));
+        var commandChip = el("code", "need-cmd", heldCommand.command);
+        commandChip.title = heldCommand.command;
+        caption.appendChild(commandChip);
+        if (heldCommand.after) caption.appendChild(el("span", "need-text", heldCommand.after));
+      } else {
+        caption.appendChild(el("span", "need-text", summary));
+      }
       row.appendChild(caption);
       if (room) {
         row.type = "button";
@@ -2098,19 +2142,38 @@
       if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
       var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
+      var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
       list(need.actions).forEach(function (name, actionIndex) {
         if (typeof name !== "string" || (name === "blocker.answer" && answering)) return;
+        if (confirming && confirming.action === name) return;
         var field = null;
         if (blocker && name === "blocker.answer") {
           field = function () {
+            ui.dockConfirm = null;
             ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id };
             render();
             focusKey("field:" + fieldKey);
           };
         }
         if (room && need.subject_id && name === "goal.close") field = function () { openField("goal", room.id, need.subject_id); };
-        var button = actionButton(name, needArgs(need, name), actionIndex === 0, field);
+        var args = needArgs(need, name);
+        var button;
+        if (name === "worker.ack_reminder" && args && actionAvailable(name) && !retryFor(name, args)) {
+          button = el("button", "pill-btn" + (actionIndex === 0 ? " is-primary" : ""), actionLabel(name));
+          button.type = "button";
+          button.setAttribute("data-action", name);
+          showIntent(button, name, args, actionLabel(name));
+          button.addEventListener("click", function () {
+            if (button.disabled) return;
+            ui.dockAnswer = null;
+            ui.dockConfirm = { needId: need.id, action: name, args: args };
+            render();
+            focusKey("need-confirm:" + need.id);
+          });
+        } else {
+          button = actionButton(name, args, actionIndex === 0, field);
+        }
         keep(button, name === "blocker.answer" && fieldKey ? "open-" + fieldKey : "need-action:" + need.id + ":" + name);
         actions.appendChild(button);
       });
@@ -2125,6 +2188,7 @@
         if (heldMenu) actions.appendChild(heldMenu);
       }
       if (actions.children.length) item.appendChild(actions);
+      if (confirming) item.appendChild(dockConfirmBox(need, confirming));
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
         if (detail) item.appendChild(detail);
@@ -2134,6 +2198,59 @@
     });
     needsList.scrollTop = scroll;
     if (answer && !validAnswer && active === "field:" + answer.key) focusKey("needs-heading");
+    if (pendingConfirm && !validConfirm &&
+        (active === "need-confirm:" + pendingConfirm.needId || active === "need-cancel:" + pendingConfirm.needId)) {
+      focusKey("needs-heading");
+    }
+  }
+
+  /**
+   * Splits a held-delivery summary around its CLI remedy so the command stays
+   * unbroken in a code chip instead of wrapping mid-worker-id.
+   */
+  function splitHeldDeliveryCommand(need, summary) {
+    if (!need || need.kind !== "held_delivery") return null;
+    var command = need.held_delivery && typeof need.held_delivery === "object" ? str(need.held_delivery.command) : "";
+    if (!command) {
+      var match = summary.match(/tt server steer \S+ "Run: tt ack \S+"/);
+      if (match) command = match[0];
+    }
+    if (!command) return null;
+    var at = summary.indexOf(command);
+    if (at >= 0) {
+      return { before: summary.slice(0, at), command: command, after: summary.slice(at + command.length) };
+    }
+    return { before: summary ? summary + " " : "", command: command, after: "" };
+  }
+
+  function dockConfirmBox(need, confirm) {
+    var box = el("div", "need-detail need-confirm");
+    box.appendChild(el("p", "need-confirm-text", confirmPrompt(confirm.action, confirm.args)));
+    var row = el("div", "need-confirm-actions");
+    var go = el("button", "pill-btn is-primary", shortLabel(confirm.action));
+    go.type = "button";
+    go.setAttribute("data-confirm-action", confirm.action);
+    keep(go, "need-confirm:" + need.id);
+    go.addEventListener("click", function () {
+      var args = confirm.args;
+      var action = confirm.action;
+      ui.dockConfirm = null;
+      requestAction(action, args, null, { preconfirmed: true });
+      focusKey("need-action:" + need.id + ":" + action);
+    });
+    var cancel = el("button", "pill-btn", "Cancel");
+    cancel.type = "button";
+    keep(cancel, "need-cancel:" + need.id);
+    cancel.addEventListener("click", function () {
+      var action = confirm.action;
+      ui.dockConfirm = null;
+      render();
+      focusKey("need-action:" + need.id + ":" + action);
+    });
+    row.appendChild(go);
+    row.appendChild(cancel);
+    box.appendChild(row);
+    return box;
   }
 
   function dockBlocker(need, room) {
@@ -5061,6 +5178,14 @@
       ui.field = null;
       render();
       focusKey("open-" + fieldKey);
+      return;
+    }
+    if (ui.dockConfirm) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      var confirmTarget = "need-action:" + ui.dockConfirm.needId + ":" + ui.dockConfirm.action;
+      ui.dockConfirm = null;
+      render();
+      focusKey(confirmTarget);
       return;
     }
     if (dockAnswerOwnsEscape(event)) {

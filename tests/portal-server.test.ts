@@ -7,6 +7,8 @@ import { afterEach, expect, test, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
+import { PortalActions } from "../src/portal/actions.js";
+import { SERVER_CONTROL_CAPABILITIES, acquireOwnerLock } from "../src/server/daemon.js";
 import type { PortalStreamEnvelope } from "../src/portal/stream.js";
 import { discoverSwitchableBuiltinThemes, loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
@@ -2084,4 +2086,185 @@ test("the update actions drive one updater: check, build, a confirmed install, a
   const undeclared = await rawRequest(basic.port, { method: "POST", path: "/api/v1/actions/portal.update.check",
     headers: { ...headers, Host: basic.host, "X-Portal-Token": basic.token, Origin: basic.url }, body: JSON.stringify({ request_id: "basic", args: {} }) });
   expect(JSON.parse(undeclared.body)).toMatchObject({ code: "undeclared_action" });
+});
+
+test("worker.ack_reminder requires declaration, confirmation, operator identity, live server and exact held token", async () => {
+  const { dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const service = new TalkingStickService({ dataDir, hostId: HOST });
+  cleanups.push(() => service.close());
+  const { room_id: roomId } = service.joinPath({
+    context_path: cwd, agent_id: "codex:wk",
+    process_metadata: { harness_session_id: "harness:wk-1", host_id: HOST, pid: process.pid, process_started_at: AT }
+  });
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => store.close());
+  store.addWorker({ worker_id: "w-codex", harness: "codex", cwd, permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] },
+    "human:operator", AT);
+  store.recordGeneration({ worker_id: "w-codex", generation: 1, pid: process.pid, process_started_at: AT, pgid: process.pid,
+    session_id: "harness:wk-1", state: "idle", started_at: AT });
+  service.registerNativeWakeEndpoint({
+    room_id: roomId, agent_id: "codex:wk", transport: "server",
+    address: `${paths.legacySocket}#w-codex@1`, secret: "fixture-secret",
+    harness_session_id: "harness:wk-1", host_id: HOST
+  });
+  service.joinPath({ context_path: cwd, agent_id: "human:operator" });
+  const first = service.sendMessage({ room_id: roomId, agent_id: "human:operator", to_agent_id: "codex:wk", body: "first task" });
+  const token = "abcd2345";
+  service.db.prepare(`INSERT INTO native_delivery_batches
+    (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'managed_written', ?)`).run(
+    token, roomId, "codex:wk", "harness:wk-1", HOST, JSON.stringify([first.event_seq]), AT
+  );
+  service.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 1, batch_id = ?, batch_started_at = ?
+    WHERE room_id = ? AND agent_id = ?`).run(token, AT, roomId, "codex:wk");
+  service.sendMessage({ room_id: roomId, agent_id: "human:operator", to_agent_id: "codex:wk", body: "second task" });
+
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const portal = await startServer(dataDir, { theme: orrery });
+  const basic = await startServer(dataDir, { theme: resolveBuiltinThemeByName("basic") });
+  const post = (target: PortalServerHandle, data: unknown, origin = target.url) => rawRequest(target.port, {
+    method: "POST", path: "/api/v1/actions/worker.ack_reminder",
+    headers: { Host: target.host, Origin: origin, "X-Portal-Token": target.token, "Content-Type": "application/json" },
+    body: JSON.stringify(data)
+  });
+
+  const meta = JSON.parse((await rawRequest(portal.port, {
+    path: "/api/v1/meta", headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  })).body);
+  expect(meta.catalogue.actions).toContainEqual({ name: "worker.ack_reminder", confirm: true });
+
+  // Basic never declared the action; cross-origin is refused; unconfirmed and bad args are refused.
+  const validArgs = { room_id: roomId, worker_id: "w-codex", token };
+  expect((await post(basic, { request_id: "basic-1", args: validArgs, confirmed: true })).status).toBe(403);
+  expect((await post(portal, { request_id: "xorigin-1", args: validArgs, confirmed: true }, "https://evil.example")).status).toBe(403);
+  expect(JSON.parse((await post(portal, { request_id: "unconfirmed-1", args: validArgs })).body))
+    .toMatchObject({ ok: false, code: "confirmation_required" });
+  expect((await post(portal, { request_id: "no-room-1", args: { worker_id: "w-codex", token }, confirmed: true })).status).toBe(400);
+  expect((await post(portal, { request_id: "extra-1", args: { ...validArgs, text: "injected" }, confirmed: true })).status).toBe(400);
+  expect((await post(portal, { request_id: "bad-tok-1", args: { room_id: roomId, worker_id: "w-codex", token: "bad token" }, confirmed: true })).status).toBe(400);
+
+  // Without a live server daemon, steering is refused cleanly.
+  const noDaemon = await post(portal, { request_id: "no-daemon-1", args: validArgs, confirmed: true });
+  expect(noDaemon.status).toBe(409);
+  expect(JSON.parse(noDaemon.body)).toMatchObject({ ok: false, code: "server_not_running" });
+  expect(store.pendingControlRequests()).toEqual([]);
+
+  // A non-operator caller cannot execute worker.ack_reminder.
+  const agentActions = new PortalActions(dataDir, new Set(["worker.ack_reminder"]), Date.now, 1000, undefined,
+    { agent_id: "codex:wk", process_metadata: {} });
+  cleanups.push(() => agentActions.close());
+  expect(await agentActions.run("worker.ack_reminder", {
+    request_id: "agent-1", args: validArgs, confirmed: true
+  })).toMatchObject({ status: 403, body: { ok: false, code: "operator_only" } });
+
+  // Against an older daemon that does not advertise ack_reminder in owner.lock,
+  // the portal hides the one-click action and refuses direct requests without queueing.
+  const startedAt = getCurrentProcessStartedAt() ?? AT;
+  const releaseOldLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket }, () => "alive");
+  try {
+    const oldSnapshot = JSON.parse((await rawRequest(portal.port, {
+      path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token }
+    })).body);
+    expect(oldSnapshot.needs).toContainEqual(expect.objectContaining({
+      id: "held_delivery:w-codex", kind: "held_delivery", actions: [],
+      held_delivery: { room_id: roomId, token, command: `tt server steer w-codex "Run: tt ack ${token}"` }
+    }));
+    const oldDaemon = await post(portal, { request_id: "old-daemon-1", args: validArgs, confirmed: true });
+    expect(oldDaemon.status).toBe(409);
+    expect(JSON.parse(oldDaemon.body)).toMatchObject({ ok: false, code: "daemon_upgrade_required" });
+    expect(store.pendingControlRequests()).toEqual([]);
+  } finally {
+    releaseOldLock();
+  }
+
+  // With a capable live server lock, mismatched room/token are refused and exact confirmed requests enqueue the fenced ack_reminder.
+  const releaseLock = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES]
+  }, () => "alive");
+  cleanups.push(() => releaseLock());
+
+  const wrongRoom = await post(portal, { request_id: "wrong-room-1", args: { room_id: "other-room", worker_id: "w-codex", token }, confirmed: true });
+  expect(wrongRoom.status).toBe(409);
+  expect(JSON.parse(wrongRoom.body)).toMatchObject({ ok: false, code: "target_active" });
+
+  const wrongTok = await post(portal, { request_id: "wrong-tok-1", args: { room_id: roomId, worker_id: "w-codex", token: "zzzz9999" }, confirmed: true });
+  expect(wrongTok.status).toBe(409);
+  expect(JSON.parse(wrongTok.body)).toMatchObject({ ok: false, code: "held_delivery_changed" });
+  expect(store.pendingControlRequests()).toEqual([]);
+
+  const liveSnapshot = JSON.parse((await rawRequest(portal.port, {
+    path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  })).body);
+  expect(liveSnapshot.needs).toContainEqual(expect.objectContaining({
+    id: "held_delivery:w-codex", kind: "held_delivery", actions: ["worker.ack_reminder"],
+    held_delivery: { room_id: roomId, token, command: `tt server steer w-codex "Run: tt ack ${token}"` }
+  }));
+
+  // If the daemon reports held_delivery_cleared at dispatch, the portal returns HTTP 409 held_delivery_cleared.
+  const failCleared = setTimeout(() => {
+    const [req] = store.pendingControlRequests();
+    if (!req) return;
+    store.claimControlRequest(req.request_id, AT);
+    store.completeControlRequest(req.request_id, {
+      state: "failed", outcome: "not_delivered", generation: 1, error: "held_delivery_cleared", finished_at: AT
+    });
+  }, 60);
+  cleanups.push(() => clearTimeout(failCleared));
+  const dispatchCleared = await post(portal, { request_id: "ack-dispatch-cleared", args: validArgs, confirmed: true });
+  expect(dispatchCleared.status).toBe(409);
+  expect(JSON.parse(dispatchCleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
+
+  // If a rolled-back older daemon fails the unknown ack_reminder kind, the portal returns HTTP 409 daemon_upgrade_required.
+  const failOldKind = setTimeout(() => {
+    const [req] = store.pendingControlRequests();
+    if (!req) return;
+    store.claimControlRequest(req.request_id, AT);
+    store.completeControlRequest(req.request_id, {
+      state: "failed", outcome: "unsupported", error: `unknown_kind:${req.kind}`, finished_at: AT
+    });
+  }, 60);
+  cleanups.push(() => clearTimeout(failOldKind));
+  const rolledBack = await post(portal, { request_id: "ack-rollback-old-kind", args: validArgs, confirmed: true });
+  expect(rolledBack.status).toBe(409);
+  expect(JSON.parse(rolledBack.body)).toMatchObject({ ok: false, code: "daemon_upgrade_required" });
+
+  // Complete the queued ack_reminder request asynchronously as the daemon would, capturing the row before completion scrubs it.
+  let capturedKind: string | null = null;
+  let capturedSteerText: string | null = "not-checked";
+  let capturedHeldToken: string | null = null;
+  const finish = setTimeout(() => {
+    const [req] = store.pendingControlRequests();
+    if (!req) return;
+    capturedKind = req.kind;
+    capturedSteerText = req.steer_text;
+    capturedHeldToken = req.held_delivery_token;
+    store.claimControlRequest(req.request_id, AT);
+    store.completeControlRequest(req.request_id, {
+      state: "completed", outcome: "accepted", generation: 1, native_turn_id: "t-ack", finished_at: AT
+    });
+  }, 60);
+  cleanups.push(() => clearTimeout(finish));
+
+  const ok = await post(portal, { request_id: "ack-1", args: validArgs, confirmed: true });
+  expect(ok.status).toBe(200);
+  expect(JSON.parse(ok.body)).toMatchObject({
+    ok: true, result: { room_id: roomId, worker_id: "w-codex", token, status: "accepted", generation: 1 }
+  });
+  expect(capturedKind).toBe("ack_reminder");
+  expect(capturedSteerText).toBeNull();
+  expect(capturedHeldToken).toBe(token);
+  const rows = store.db.prepare("SELECT * FROM control_requests WHERE worker_id = 'w-codex' ORDER BY rowid DESC").all() as Array<Record<string, unknown>>;
+  expect(rows[0]).toMatchObject({
+    kind: "ack_reminder", worker_id: "w-codex", interrupt_first: 0, steer_text: null, held_delivery_token: null,
+    authorized_generation: 1, authorized_desired_version: 1, authorized_room_id: roomId, authorized_is_operator: 1
+  });
+
+  // Once the delivery is acknowledged, a repeat request is refused with held_delivery_cleared.
+  service.acknowledgeNativeDelivery({ agent_id: "codex:wk", token, harness_session_id: "harness:wk-1", host_id: HOST });
+  const cleared = await post(portal, { request_id: "ack-2", args: validArgs, confirmed: true });
+  expect(cleared.status).toBe(409);
+  expect(JSON.parse(cleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
 });

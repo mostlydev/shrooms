@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { heldDeliveryReminder, type HeldDelivery } from "../held-delivery.js";
+import { heldDeliveryReminder, heldDeliverySteerText, type HeldDelivery } from "../held-delivery.js";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
@@ -368,7 +368,7 @@ export class Server {
       const workerId = request.worker_id;
       if (onlyWorker && workerId !== onlyWorker) continue;
       if (this.interrupting.has(workerId) || this.controlInFlight.has(workerId) || this.promptWriting.has(workerId)) continue;
-      if (request.kind === "steer" && !this.canDispatchSteer(request)) continue;
+      if (isSteerRequest(request) && !this.canDispatchSteer(request)) continue;
       const liveHandle = this.handles.get(workerId);
       if (liveHandle && (this.blockedControlHandles.has(liveHandle) || liveHandle.pendingControlWrite?.())) continue;
       if (!this.store.claimControlRequest(request.request_id, this.at())) continue;
@@ -376,7 +376,7 @@ export class Server {
       started = true;
       let task!: Promise<void>;
       task = this.executeClaimedControlRequest(request).catch(() => {
-        if (!this.store.db.open || request.kind !== "steer") return;
+        if (!this.store.db.open || !isSteerRequest(request)) return;
         const current = this.store.controlRequest(request.request_id);
         this.finishSteer(request, current?.input_id ? "uncertain" : "not_delivered", {
           error: "control_failed", showText: false
@@ -470,12 +470,61 @@ export class Server {
     return null;
   }
 
+  private heldDeliveryDispatchError(request: ControlRequestRow, spec: WorkerSpec, handle: WorkerHandle): string | null {
+    if (!isHeldReminderRequest(request)) return null;
+    if (!request.held_delivery_token) return "invalid_request";
+    const state = this.reportedState.get(request.worker_id) ?? "idle";
+    if (state !== "idle" || this.activeTurn.has(request.worker_id) ||
+        this.store.waitingWorkerInputs(request.worker_id, handle.generation).count > 0) {
+      return "worker_busy";
+    }
+    const endpoint = this.deliveryTokens.get(request.worker_id);
+    if (!endpoint || endpoint.generation !== handle.generation || !this.bridge?.heldDelivery) {
+      return "held_delivery_cleared";
+    }
+    let held: HeldDelivery | null = null;
+    try {
+      held = this.bridge.heldDelivery(endpoint.address);
+    } catch {
+      return "held_delivery_cleared";
+    }
+    if (!held || held.worker_id !== request.worker_id || held.generation !== handle.generation) {
+      return "held_delivery_cleared";
+    }
+    if (held.token !== request.held_delivery_token) {
+      return "held_delivery_changed";
+    }
+    if (!request.authorized_room_id || held.room_id !== request.authorized_room_id) {
+      return "room_mismatch";
+    }
+    if (!this.bridge.verifyWorkerOperator) {
+      return "room_mismatch";
+    }
+    try {
+      const routed = this.bridge.verifyWorkerOperator({
+        cwd: spec.cwd,
+        agent_id: request.actor,
+        is_operator: true,
+        expected_room_id: request.authorized_room_id
+      });
+      if (!routed.room_id || routed.room_id !== request.authorized_room_id) {
+        return "room_mismatch";
+      }
+    } catch {
+      return "room_mismatch";
+    }
+    return null;
+  }
+
   private canDispatchSteer(request: ControlRequestRow): boolean {
     const worker = this.store.worker(request.worker_id);
     const handle = this.handles.get(request.worker_id);
     if (this.steerFenceError(request, worker, handle)) return true;
     const spec = JSON.parse(worker!.spec_json) as WorkerSpec;
     if (!this.revalidateControlAuthority(request, spec, handle!)) return true;
+    // Held-delivery reminders never steer an active turn: claim immediately so
+    // executeSteer can either dispatch while idle or fail fast if busy/cleared/changed.
+    if (isHeldReminderRequest(request)) return true;
     if (this.probeUnknown.has(request.worker_id) || this.turnObservation.get(request.worker_id)?.phase === "permission") return false;
     const state = this.reportedState.get(request.worker_id) ?? "idle";
     if (state === "idle") return true;
@@ -494,15 +543,33 @@ export class Server {
     const handle = this.handles.get(current.worker_id);
     if (worker && current.authorized_room_id) {
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
-      const canShowText = opts.showText !== false && (current.authorized_is_operator === 1 ||
+      const isHeldReminder = isHeldReminderRequest(current);
+      const canShowText = !isHeldReminder && opts.showText !== false && (current.authorized_is_operator === 1 ||
         (handle && handle.generation === current.authorized_generation && this.revalidateControlAuthority(current, spec, handle)));
-      try {
-        eventSeq = this.bridge?.recordWorkerSteer?.({
-          cwd: spec.cwd, room_id: current.authorized_room_id, actor: current.actor,
-          keeper_alias: current.keeper_alias, worker_id: current.worker_id, outcome, how: current.delivery_mode,
-          request_id: current.request_id, text: canShowText ? current.steer_text : null
-        })?.event_seq ?? null;
-      } catch { /* A room write failure must not change the receipt or replay the steer. */ }
+      let recordRoomId: string | null = current.authorized_room_id;
+      if (isHeldReminder) {
+        if (opts.error === "room_mismatch") {
+          recordRoomId = null;
+        } else if (this.bridge?.verifyWorkerOperator) {
+          try {
+            const routed = this.bridge.verifyWorkerOperator({
+              cwd: spec.cwd, agent_id: current.actor, is_operator: true, expected_room_id: current.authorized_room_id
+            });
+            if (!routed.room_id || routed.room_id !== current.authorized_room_id) recordRoomId = null;
+          } catch {
+            recordRoomId = null;
+          }
+        }
+      }
+      if (recordRoomId) {
+        try {
+          eventSeq = this.bridge?.recordWorkerSteer?.({
+            cwd: spec.cwd, room_id: recordRoomId, actor: current.actor,
+            keeper_alias: current.keeper_alias, worker_id: current.worker_id, outcome, how: current.delivery_mode,
+            request_id: current.request_id, text: canShowText ? current.steer_text : null
+          })?.event_seq ?? null;
+        } catch { /* A room write failure must not change the receipt or replay the steer. */ }
+      }
     }
     this.store.completeControlRequest(current.request_id, {
       state: outcome === "accepted" ? "completed" : "failed",
@@ -537,8 +604,12 @@ export class Server {
     const workerId = request.worker_id;
     const worker = this.store.worker(workerId);
     const handle = this.handles.get(workerId);
+    const isHeldReminder = isHeldReminderRequest(request);
+    const steerText = request.kind === "ack_reminder"
+      ? (request.held_delivery_token ? heldDeliverySteerText(request.held_delivery_token) : null)
+      : request.steer_text;
     const invalid = this.steerFenceError(request, worker, handle);
-    if (invalid || !worker || !handle || !request.steer_text) {
+    if (invalid || !worker || !handle || !steerText) {
       this.finishSteer(request, "not_delivered", { error: invalid ?? "invalid_request", showText: false });
       return;
     }
@@ -554,35 +625,45 @@ export class Server {
       return;
     }
 
-    let how: SteerMode = "next_turn";
-    const state = () => this.reportedState.get(workerId) ?? "idle";
-    if (state() === "busy" && request.interrupt_first === 1) {
-      const result = capabilities.interrupt
-        ? await this.performInterrupt(workerId, handle, this.activeTurn.get(workerId) ?? null)
-        : { outcome: "unsupported", error: null };
-      if (result.outcome === "interrupted") {
-        for (const approval of this.store.pendingApprovals()) {
-          if (approval.worker_id === workerId && approval.generation === handle.generation) {
-            this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
-          }
-        }
-        how = "after_interrupt";
-        // An ACP turn can report completion before the outstanding write's
-        // callback settles. Keep the control fence through the actual write.
-        const pendingCancel = handle.pendingControlWrite?.();
-        if (pendingCancel) {
-          const settled = await boundedControl(pendingCancel.then(() => true, () => false), this.controlTimeoutMs);
-          if (settled !== true) {
-            this.finishSteer(request, "not_delivered", { error: "interrupt_write_unconfirmed" });
-            return;
-          }
-        }
-      } else if (result.outcome !== "not_busy" || state() !== "idle") {
-        this.finishSteer(request, "not_delivered", { error: result.error ?? `interrupt_${result.outcome}` });
+    if (isHeldReminder) {
+      const heldError = this.heldDeliveryDispatchError(request, spec, handle);
+      if (heldError) {
+        this.finishSteer(request, "not_delivered", { error: heldError, showText: false });
         return;
       }
-    } else if (state() === "busy" && capabilities.steer && request.delivery_mode !== "next_turn" && this.activeTurn.has(workerId)) {
-      how = "steered";
+    }
+
+    let how: SteerMode = "next_turn";
+    const state = () => this.reportedState.get(workerId) ?? "idle";
+    if (!isHeldReminder) {
+      if (state() === "busy" && request.interrupt_first === 1) {
+        const result = capabilities.interrupt
+          ? await this.performInterrupt(workerId, handle, this.activeTurn.get(workerId) ?? null)
+          : { outcome: "unsupported", error: null };
+        if (result.outcome === "interrupted") {
+          for (const approval of this.store.pendingApprovals()) {
+            if (approval.worker_id === workerId && approval.generation === handle.generation) {
+              this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+            }
+          }
+          how = "after_interrupt";
+          // An ACP turn can report completion before the outstanding write's
+          // callback settles. Keep the control fence through the actual write.
+          const pendingCancel = handle.pendingControlWrite?.();
+          if (pendingCancel) {
+            const settled = await boundedControl(pendingCancel.then(() => true, () => false), this.controlTimeoutMs);
+            if (settled !== true) {
+              this.finishSteer(request, "not_delivered", { error: "interrupt_write_unconfirmed" });
+              return;
+            }
+          }
+        } else if (result.outcome !== "not_busy" || state() !== "idle") {
+          this.finishSteer(request, "not_delivered", { error: result.error ?? `interrupt_${result.outcome}` });
+          return;
+        }
+      } else if (state() === "busy" && capabilities.steer && request.delivery_mode !== "next_turn" && this.activeTurn.has(workerId)) {
+        how = "steered";
+      }
     }
 
     // Nothing except the exact generation, running state and keeper proof
@@ -595,11 +676,22 @@ export class Server {
         showText: false });
       return;
     }
+    if (isHeldReminder) {
+      const heldError = this.heldDeliveryDispatchError(request, spec, handle);
+      if (heldError) {
+        this.finishSteer(request, "not_delivered", { error: heldError, showText: false });
+        return;
+      }
+    }
     const running = how === "steered" ? state() === "busy" && this.activeTurn.has(workerId) : state() === "idle";
     if (!running || this.probeUnknown.has(workerId) || this.turnObservation.get(workerId)?.phase === "permission" ||
         this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) {
-      if (request.interrupt_first === 1) this.finishSteer(request, "not_delivered", { error: "worker_not_ready" });
-      else this.store.requeueUnwrittenSteer(request.request_id);
+      if (request.interrupt_first === 1 || isHeldReminder) {
+        this.finishSteer(request, "not_delivered", { error: isHeldReminder && !running ? "worker_busy" : "worker_not_ready",
+          showText: false });
+      } else {
+        this.store.requeueUnwrittenSteer(request.request_id);
+      }
       return;
     }
 
@@ -611,7 +703,7 @@ export class Server {
       this.store.linkSteerInput(request.request_id, inputId, how);
     });
     const who = request.keeper_alias ? `keeper ${request.keeper_alias}` : request.actor;
-    const body = request.steer_text.split(/\r\n?|\n/).map(line => `  ${line}`).join("\n");
+    const body = steerText.split(/\r\n?|\n/).map(line => `  ${line}`).join("\n");
     const pending = this.dispatchInput(handle, workerId, inputId, `[talking-stick] Steer from ${who}\n${body}\n[/talking-stick]`, mode);
     const dispatch = await boundedControl(pending, this.controlTimeoutMs);
     if (dispatch === CONTROL_TIMEOUT) {
@@ -638,7 +730,7 @@ export class Server {
     const workerId = request.worker_id;
     let shouldDrain = false;
     try {
-      if (request.kind === "steer") {
+      if (isSteerRequest(request)) {
         await this.executeSteer(request);
         return;
       }
@@ -2257,7 +2349,7 @@ export class Server {
     await Promise.allSettled([...this.handles.entries()].map(([workerId, handle]) => this.stopHandle(workerId, handle)));
     for (const request of this.store.runningSteers()) this.finishInterruptedSteer(request, "daemon_stopping");
     for (const request of this.store.pendingControlRequests()) {
-      if (request.kind === "steer") this.finishSteer(request, "not_delivered", { error: "daemon_stopping", showText: false });
+      if (isSteerRequest(request)) this.finishSteer(request, "not_delivered", { error: "daemon_stopping", showText: false });
     }
     this.store.failRunningControlRequests(this.at(), "daemon_stopping");
   }
@@ -2321,6 +2413,17 @@ export class Server {
   }
 }
 
+export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder"] as const;
+export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];
+
+function isSteerRequest(request: Pick<ControlRequestRow, "kind">): boolean {
+  return request.kind === "steer" || request.kind === "ack_reminder";
+}
+
+function isHeldReminderRequest(request: Pick<ControlRequestRow, "kind" | "held_delivery_token">): boolean {
+  return request.kind === "ack_reminder" || request.held_delivery_token !== null;
+}
+
 export interface ServerOwner {
   pid: number;
   process_started_at: string;
@@ -2330,6 +2433,8 @@ export interface ServerOwner {
    * - omitted/undefined: legacy pre-0.45 daemon listening on legacySocket
    */
   socket_path?: string | null;
+  /** Optional control capabilities advertised by this exact live daemon process. */
+  capabilities?: readonly string[];
 }
 
 function validSocketPath(value: unknown): string | undefined {
@@ -2340,26 +2445,61 @@ function validSocketPath(value: unknown): string | undefined {
   return undefined;
 }
 
+function validCapabilities(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    list.push(trimmed);
+  }
+  return list;
+}
+
 export function readServerOwnerLock(lockPath: string): ServerOwner | "missing" | "unknown" {
   try {
     const owner = JSON.parse(fs.readFileSync(lockPath, "utf8")) as Partial<ServerOwner> | null;
     if (typeof owner?.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0 &&
         typeof owner.process_started_at === "string" && owner.process_started_at.trim()) {
+      const capabilities = validCapabilities(owner.capabilities);
       const hasSocketField = Object.prototype.hasOwnProperty.call(owner, "socket_path");
       if (!hasSocketField) {
-        return { pid: owner.pid, process_started_at: owner.process_started_at };
+        return {
+          pid: owner.pid,
+          process_started_at: owner.process_started_at,
+          ...(capabilities ? { capabilities } : {})
+        };
       }
       const socketPath = validSocketPath(owner.socket_path);
       return {
         pid: owner.pid,
         process_started_at: owner.process_started_at,
-        socket_path: socketPath ?? null
+        socket_path: socketPath ?? null,
+        ...(capabilities ? { capabilities } : {})
       };
     }
     return "unknown";
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unknown";
   }
+}
+
+/** Control capabilities advertised by the proven live daemon holding `lockPath`, or empty. */
+export function readLiveServerCapabilities(
+  lockPath: string,
+  liveness: ProcessLivenessReader
+): readonly string[] {
+  const owner = readServerOwnerLock(lockPath);
+  if (typeof owner === "string") return [];
+  try {
+    if (liveness(owner.pid, owner.process_started_at) !== "alive") return [];
+  } catch {
+    return [];
+  }
+  return owner.capabilities ?? [];
 }
 
 /**

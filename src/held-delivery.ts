@@ -23,9 +23,14 @@ export function heldDeliveryLabel(held: Pick<HeldDelivery, "token" | "since">): 
   return `delivery held: waiting for ack of ${held.token}${held.since ? ` since ${held.since}` : ""}`;
 }
 
+/** The exact steer text sent to clear a held delivery. */
+export function heldDeliverySteerText(token: string): string {
+  return `Run: tt ack ${token}`;
+}
+
 /** What the operator runs when the worker's own reminder did not clear it. */
 export function heldDeliveryRemedy(workerId: string, token: string): string {
-  return `tt server steer ${workerId} "Run: tt ack ${token}"`;
+  return `tt server steer ${workerId} "${heldDeliverySteerText(token)}"`;
 }
 
 /** The one-line reminder written to the worker. It never repeats the delivery's content. */

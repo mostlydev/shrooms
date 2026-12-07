@@ -55,7 +55,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "room.up", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove",
+    "worker.resume", "worker.restart", "worker.ack_reminder", "room.up", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
@@ -642,16 +642,82 @@ function assertNoFullIdsInText(roots: MockNode[]) {
   return titles;
 }
 
-test("a held delivery shows in the needs dock with its own tag and the command that clears it", async () => {
+test("a held delivery shows an unbroken command chip and a confirmed one-click ack reminder naming worker and token", async () => {
   const snapshot = fixtureSnapshot();
-  const summary = 'w-codex delivery held: waiting for ack of abcd2345 for 40m · 3 unread behind it. Run tt server steer w-codex "Run: tt ack abcd2345"';
-  snapshot.needs = [{ id: "held_delivery:w-codex", kind: "held_delivery", room_id: "room-a", subject_id: "w-codex",
-    summary, actions: [], informational: false }] as never;
-  const { dom } = await loadTheme({ snapshot });
+  const command = 'tt server steer shrooms-codex-worker "Run: tt ack abcd2345"';
+  const summary = `shrooms-codex-worker delivery held: waiting for ack of abcd2345 for 40m · 3 unread behind it. Run ${command}`;
+  snapshot.rooms[0]!.agents.find(agent => agent.worker_id === "w-codex")!.worker_id = "shrooms-codex-worker";
+  snapshot.needs = [{ id: "held_delivery:shrooms-codex-worker", kind: "held_delivery", room_id: "room-a", subject_id: "shrooms-codex-worker",
+    summary, actions: ["worker.ack_reminder"], informational: false, held_delivery: { token: "abcd2345", command } }] as never;
+  const calls: unknown[][] = [];
+  const act = vi.fn(async (...args: unknown[]) => {
+    calls.push(args);
+    return { ok: true, result: { room_id: "room-a", worker_id: "shrooms-codex-worker", token: "abcd2345", status: "accepted" } };
+  });
+  const actions = () => [{ name: "worker.ack_reminder", confirm: true }];
+  const confirm = vi.fn(() => { throw new Error("Inline confirmation should handle worker.ack_reminder"); });
+  snapshot.needs = [{ id: "held_delivery:shrooms-codex-worker", kind: "held_delivery", room_id: "room-a", subject_id: "shrooms-codex-worker",
+    summary, actions: ["worker.ack_reminder"], informational: false, held_delivery: { room_id: "room-a", token: "abcd2345", command } }] as never;
+  const { dom, click, byKey, pushFrame } = await loadTheme({ snapshot, act, actions, confirm });
   const [item] = dom.byId.get("needs-list")!.children;
   expect(findAll([item], hasClass("need-glyph"))[0]!.attributes.get("aria-label")).toBe("Delivery held");
-  // The shared client names the worker as its room member; the command keeps the worker id.
-  expect(findAll([item], hasClass("need-text"))[0]!._text).toBe(summary.replace(/^w-codex/, "codex · alpha"));
+  // The shared client names the worker as its room member; the unbroken code chip keeps the exact worker id.
+  expect(findAll([item], hasClass("need-caption"))[0]!.textContent).toBe(summary.replace(/^shrooms-codex-worker/, "codex · alpha"));
+  const chip = findAll([item], hasClass("need-cmd"))[0]!;
+  expect(chip.tag).toBe("code");
+  expect(chip.textContent).toBe(command);
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.need-cmd \{[^}]*white-space: nowrap;[^}]*overflow-wrap: normal;[^}]*word-break: normal;/);
+
+  // First click opens inline confirmation naming both worker and token; nothing is sent yet.
+  const trigger = byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!;
+  expect(trigger.textContent).toBe("Send ack reminder…");
+  await click(trigger);
+  expect(calls).toHaveLength(0);
+  expect(confirm).not.toHaveBeenCalled();
+  const confirmText = findAll([dom.byId.get("needs-list")!], hasClass("need-confirm-text"))[0]!.textContent;
+  expect(confirmText).toContain("shrooms-codex-worker");
+  expect(confirmText).toContain("abcd2345");
+  expect(confirmText).toContain('Run: tt ack abcd2345');
+
+  // Cancel dismisses without sending.
+  await click(byKey("need-cancel:held_delivery:shrooms-codex-worker")!);
+  expect(calls).toHaveLength(0);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
+
+  // Escape also dismisses without sending.
+  await click(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(1);
+  for (const fn of dom.documentListeners.keydown ?? []) fn({ key: "Escape", defaultPrevented: false, preventDefault() {} });
+  expect(calls).toHaveLength(0);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
+
+  // A token change on the live stream closes a stale confirmation instead of acting on the old token.
+  await click(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(1);
+  const nextCommand = 'tt server steer shrooms-codex-worker "Run: tt ack zzzz9999"';
+  await pushFrame("needs", [{
+    id: "held_delivery:shrooms-codex-worker", kind: "held_delivery", room_id: "room-a", subject_id: "shrooms-codex-worker",
+    summary: `shrooms-codex-worker delivery held: waiting for ack of zzzz9999 · 1 unread behind it. Run ${nextCommand}`,
+    actions: ["worker.ack_reminder"], informational: false, held_delivery: { room_id: "room-a", token: "zzzz9999", command: nextCommand }
+  }]);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
+  expect(calls).toHaveLength(0);
+
+  // Confirming the current held delivery sends the declared action with room_id, worker_id, token and confirmed: true.
+  await click(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm-text"))[0]!.textContent).toContain("zzzz9999");
+  await click(byKey("need-confirm:held_delivery:shrooms-codex-worker")!);
+  expect(calls).toEqual([["worker.ack_reminder", { room_id: "room-a", worker_id: "shrooms-codex-worker", token: "zzzz9999" }, { confirmed: true }]]);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
+
+  // Without a structured token on the need, the one-click action stays disabled while the fallback chip still renders unbroken.
+  await pushFrame("needs", [{
+    id: "held_delivery:shrooms-codex-worker", kind: "held_delivery", room_id: "room-a", subject_id: "shrooms-codex-worker",
+    summary, actions: ["worker.ack_reminder"], informational: false
+  }]);
+  expect(findAll([dom.byId.get("needs-list")!], hasClass("need-cmd"))[0]!.textContent).toBe(command);
+  expect(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!.disabled).toBe(true);
 });
 
 test("orrery renders needs, labels, the stick spoke, holds, queues and unknown states from a snapshot", async () => {

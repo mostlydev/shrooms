@@ -7,7 +7,7 @@ import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../process-utils.js";
 import type { Harness, HarnessAdapter } from "./adapter.js";
-import { Server, acquireServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
+import { Server, SERVER_CONTROL_CAPABILITIES, acquireServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { startIntakeServer } from "./intake.js";
 import { createRoomBridge } from "./room-bridge.js";
 import { ServerStore, serverDatabasePath } from "./state.js";
@@ -109,7 +109,8 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   if (!selfStartedAt?.trim()) throw new Error("The server can't read its own process start time, so it won't take ownership.");
   const ownerSelf = { pid: process.pid, process_started_at: selfStartedAt };
   // Explicit socket_path: null distinguishes a starting 0.45+ daemon from a legacy 0.44.1 lock.
-  const lock = acquireServerOwnerLock(paths.lock, { ...ownerSelf, socket_path: null }, liveness);
+  const capabilities = [...SERVER_CONTROL_CAPABILITIES];
+  const lock = acquireServerOwnerLock(paths.lock, { ...ownerSelf, socket_path: null, capabilities }, liveness);
   // Everything opened after the lock registers its cleanup, so any failure,
   // at startup or later, closes it all and releases ownership, newest first.
   const cleanups: Array<() => unknown> = [() => lock.release()];
@@ -166,7 +167,7 @@ export async function runServer(options: RunServerOptions): Promise<void> {
     cleanups.push(() => server.shutdown());
     const intake = await startIntakeServer(resolvedSocket.socketPath, (message) => server.acceptIntake(message));
     cleanups.push(() => intake.close());
-    lock.update({ ...ownerSelf, socket_path: intake.socketPath });
+    lock.update({ ...ownerSelf, socket_path: intake.socketPath, capabilities });
     recordLastSocketPath(root, intake.socketPath);
     if (paths.legacySocket !== intake.socketPath) removeStaleSocket(paths.legacySocket);
     server.reconcileStartup();

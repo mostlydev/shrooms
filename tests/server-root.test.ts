@@ -416,10 +416,15 @@ describe("read-only server snapshots", () => {
     new ServerStore(paths.database).close();
     fs.writeFileSync(paths.lock, '{"pid":513,"process_started_at":"original start"}');
     const liveness = vi.fn(() => "alive" as const);
-    expect(readServerSnapshot(dataDir, { env, liveness })).toMatchObject({ daemon: "running" });
+    expect(readServerSnapshot(dataDir, { env, liveness })).toEqual({ kind: "ready", daemon: "running", workers: [] });
     expect(liveness).toHaveBeenCalledWith(513, "original start");
-    expect(readServerSnapshot(dataDir, { env, liveness: () => "gone" })).toMatchObject({ daemon: "stopped" });
-    expect(readServerSnapshot(dataDir, { env, liveness: () => "unknown" })).toMatchObject({ daemon: "unknown" });
+    expect(readServerSnapshot(dataDir, { env, liveness: () => "gone" })).toEqual({ kind: "ready", daemon: "stopped", workers: [] });
+    expect(readServerSnapshot(dataDir, { env, liveness: () => "unknown" })).toEqual({ kind: "ready", daemon: "unknown", workers: [] });
+    fs.writeFileSync(paths.lock, '{"pid":513,"process_started_at":"original start","capabilities":["ack_reminder"]}');
+    expect(readServerSnapshot(dataDir, { env, liveness })).toEqual({
+      kind: "ready", daemon: "running", workers: [], capabilities: ["ack_reminder"]
+    });
+    expect(readServerSnapshot(dataDir, { env, liveness: () => "gone" })).toEqual({ kind: "ready", daemon: "stopped", workers: [] });
     fs.writeFileSync(paths.lock, '{"pid":513}');
     liveness.mockClear();
     expect(readServerSnapshot(dataDir, { env, liveness })).toMatchObject({ daemon: "unknown" });
