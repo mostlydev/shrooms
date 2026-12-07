@@ -585,7 +585,7 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   // An ended worker needs no server to stop it.
   store.endGeneration("w1", 1, AT, { code: 0 });
   expect(menu()).toMatchObject([{ label: "Close room", enabled: true, effect: "Close alpha",
-    note: "claude pane is told and removed from the room; its session stays open. Stops and removes w1, with no running worker process. " +
+    note: "Stops and removes w1, with no running worker process. claude pane is told and removed from the room; its session stays open. " +
       "The room is archived with its history; Restore brings it back." }, { label: "Delete room", enabled: true }]);
   expect(await close("archive")).toMatchObject({ outcome: "archived", members: [
     { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
