@@ -5,7 +5,7 @@ import { resolveDataDir } from "../config.js";
 import { ProtocolError } from "../errors.js";
 import { createChatIdentity } from "../identity.js";
 import { ROOM_DECLARATION_FILE, resolveContextPath } from "../path-resolution.js";
-import { closeNote, closePortalRoom, roomCloseFingerprint } from "../portal/room-management.js";
+import { checkRoomCloseRefusal, closeNote, closePortalRoom, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "../portal/room-management.js";
 import { roomResolver, workerBelongsToRoom } from "../seat-census.js";
 import { readServerSnapshot } from "../server/snapshot.js";
 import { sanitizeChatText } from "./chat-format.js";
@@ -72,12 +72,11 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
   const all = snapshot.kind === "ready" ? snapshot.workers : [];
   const resolve = roomResolver(context_path => commands.peekRoomForPath({ context_path }));
   const workers = all.filter(worker => !worker.keeper && workerBelongsToRoom(worker.cwd, room.canonical_path, resolve))
-    .map(worker => ({ worker_id: worker.worker_id, created_at: worker.created_at,
-      run: worker.generation?.ended_at === null
-        ? { generation: worker.generation.generation, started_at: worker.generation.started_at } : null }));
+    .map(roomCloseWorkerScope);
   const others = commands.roomCloseMembers(room.room_id, new Set(workers.map(worker => worker.worker_id)));
   const audience = commands.roomCloseAudience(room.room_id);
   const then = action === "archive" ? "archive" : "delete";
+  checkRoomCloseRefusal(commands, room.room_id, then);
   const discarded = then === "delete" ? commands.roomCloseOpen(room.room_id) : [];
   const name = roomShortName(room);
   const members = roomCloseFingerprint(workers, others, discarded);
@@ -85,14 +84,14 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
   const confirmation = createHash("sha256").update(JSON.stringify([
     room.room_id, room.canonical_path, name, then, members, declaration, declarationBytes
   ])).digest("hex").slice(0, 24);
-  const hasLive = workers.some(worker => worker.run !== null) || audience.some(member => member.live);
+  const hasLive = workers.some(isActiveRoomCloseWorker) || audience.some(member => member.live);
   if (supplied && supplied !== confirmation) {
     throw new Error("Confirmation no longer matches this room. Run the command again without --confirm to see the current scope.");
   }
   if (!supplied && (hasLive || discarded.length)) {
     const leaving = closeNote(workers.map(worker => ({
       label: audience.find(member => member.worker_id === worker.worker_id)?.label ?? worker.worker_id,
-      running: worker.run !== null
+      running: worker.run !== null, active: isActiveRoomCloseWorker(worker)
     })), others);
     const note = then === "archive" ? "Keeps history. Restore brings the room back."
       : `${discarded.length ? `Discards open work (${discarded.join(", ")}). ` : ""}Deletes history for good.${declaration ? " Removes room.toml." : ""} Other folder files stay.`;

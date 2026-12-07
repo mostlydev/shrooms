@@ -1,6 +1,6 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
-import { closeNote, roomCloseFingerprint } from "./portal/room-management.js";
+import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
@@ -286,10 +286,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const others = service.roomCloseMembers(room.room_id, workersUnavailable ? undefined
       : new Set(closing.map(worker => worker.worker_id)));
     const closeArgs = { room_id: room.room_id, name };
-    const closeMembers = (discarded: readonly string[] = []) =>
-      roomCloseFingerprint(closing.map(worker => ({ worker_id: worker.worker_id, created_at: worker.created_at,
-        run: worker.generation?.ended_at === null
-          ? { generation: worker.generation.generation, started_at: worker.generation.started_at } : null })), others, discarded);
+    const workerScopes = closing.map(roomCloseWorkerScope);
+    const closeMembers = (discarded: readonly string[] = []) => roomCloseFingerprint(workerScopes, others, discarded);
     const cannotStop = workersUnavailable ? "Worker state unavailable"
       : server.kind === "ready" && server.daemon !== "running" && closing.some(worker => worker.generation?.ended_at === null)
         ? "Rooms server not running"
@@ -297,7 +295,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         : !closing.some(worker => worker.generation?.ended_at === null) && service.roomCloseRunning(room.room_id).length
           ? "Worker still running" : null;
     const leaving = closeNote(
-      closing.map(worker => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null })),
+      closing.map((worker, i) => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null,
+        active: isActiveRoomCloseWorker(workerScopes[i]!) })),
       others.map(member => ({ label: member.label, live: member.live })));
     const openGoals = goals.filter(goal => goal.status === "open").length;
     const openBlockers = blockers.length;

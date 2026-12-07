@@ -465,10 +465,11 @@ a path suffix, or the room id.
 `tt room archive <room>` (also `tt archive <room>`) and `tt room remove [room]` accept a room
 id, name, or path. Use the id or folder name if the folder has been deleted. Ended and lost
 members are removed and named in the output without a separate confirmation. If members are
-running, the command previews what will happen and prints the same command with `--confirm TOKEN`.
+running, or a server worker is queued, held, paused, or moving to a pane, the command previews
+what will happen and prints the same command with `--confirm TOKEN`.
 Confirming tells the members, stops and removes server workers, and removes terminal members
 from the room without killing their processes. If a worker will not stop, the room is left open
-and its members are not removed. If the confirmed members or their worker runs change, run
+and its members are not removed. If the confirmed members, worker state, or runs change, run
 the command again to get a fresh preview.
 
 Archive keeps the room's history and can be undone with Restore. Remove deletes that history

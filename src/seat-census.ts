@@ -71,7 +71,7 @@ export function workerBelongsToRoom(workerCwd: string, roomCanonicalPath: string
  * paused, stopped with a generation that has not ended yet, or stopped for a
  * move into a pane that has not finished (`rooms up --panes`).
  */
-export function isActiveServerWorker(worker: ServerWorkerStatus): boolean {
+export function isActiveServerWorker(worker: Pick<ServerWorkerStatus, "desired"> & { pane_handoff?: unknown; generation?: { ended_at: string | null } | null }): boolean {
   if (worker.desired === "running" || worker.desired === "paused" || worker.pane_handoff) return true;
   return Boolean(worker.generation && worker.generation.ended_at === null);
 }

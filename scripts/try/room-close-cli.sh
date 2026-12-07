@@ -48,3 +48,44 @@ grep -Fx -- '- Leftover B: removed from the room.' <<< "$out" >/dev/null
   assert(!result.rooms.some(room => room.room_id === process.argv[1]));
 ' "$room_id"
 echo "PASS: archived two dead members by id after the folder vanished, then deleted the archive by name."
+
+mkdir -m 700 "$scratch/active"
+node --input-type=module - "$TRY_CLONE" "$scratch/active" "$tt" <<'JS'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+const [clone, folder, tt] = process.argv.slice(2);
+const load = file => import(pathToFileURL(clone + "/dist/" + file).href);
+const { TalkingStickService } = await load("index.js");
+const { prepareServerRoot } = await load("server/root.js");
+const { ServerStore, serverDatabasePath } = await load("server/state.js");
+const service = new TalkingStickService();
+const store = new ServerStore(serverDatabasePath(prepareServerRoot(process.env.TALKING_STICK_DATA_DIR).dir));
+try {
+  const { room_id } = service.openRoom({ context_path: folder });
+  const at = new Date().toISOString();
+  for (const worker_id of ["try-queued", "try-held", "try-paused", "try-stopped"]) {
+    store.addWorker({ worker_id, harness: "claude", cwd: folder, permissions: { harness: "claude", mode: "default" }, env: [] },
+      "human:try", at);
+  }
+  store.db.prepare("UPDATE workers SET hold_reason = 'auth_required' WHERE worker_id = 'try-held'").run();
+  store.setDesired("try-paused", "paused", "human:try", at);
+  store.setDesired("try-stopped", "stopped", "human:try", at);
+  const archive = (...args) => JSON.parse(execFileSync(tt, ["room", "archive", room_id, "--json", ...args], { encoding: "utf8" }));
+  const initial = store.workers();
+  const preview = archive();
+  assert.equal(preview.status, "confirmation_required");
+  assert.deepEqual(store.workers(), initial);
+  assert.deepEqual(store.liveGenerations(), []);
+  store.setDesired("try-stopped", "running", "human:try", at);
+  const changed = store.workers();
+  assert.throws(() => archive("--confirm", preview.confirmation), /Confirmation no longer matches/);
+  assert.deepEqual(store.workers(), changed);
+  assert.equal(archive("--confirm", archive().confirmation).status, "archived");
+  assert.deepEqual(store.workers(), []);
+  console.log("PASS: queued, held and paused workers required confirmation; starting another worker invalidated the token.");
+} finally {
+  store.close();
+  service.close();
+}
+JS

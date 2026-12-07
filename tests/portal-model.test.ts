@@ -540,8 +540,8 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
         "Messages, notes, goals and blockers are deleted for good. Folder files stay." }]);
   // The archive confirmation is bound to who is in the room; the delete one also to the open work it discards.
   const pane = service.roomCloseMembers(room.room_id, new Set(["w1"])).find(entry => entry.agent_id === "claude:pane")!;
-  expect(menu()[0]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, run: { generation: 1, started_at: AT } }], [pane]));
-  expect(menu()[1]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, run: { generation: 1, started_at: AT } }], [pane], service.roomCloseOpen(room.room_id)));
+  expect(menu()[0]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, desired: "running", desired_version: 1, run: { generation: 1, started_at: AT } }], [pane]));
+  expect(menu()[1]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, desired: "running", desired_version: 1, run: { generation: 1, started_at: AT } }], [pane], service.roomCloseOpen(room.room_id)));
   expect(service.roomCloseOpen(room.room_id)).toHaveLength(2);
   await expect(close("archive")).rejects.toThrow(/open blockers/);
   await expect(close("delete", { name: "other" })).rejects.toThrow(/room changed/);
@@ -585,7 +585,7 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   // An ended worker needs no server to stop it.
   store.endGeneration("w1", 1, AT, { code: 0 });
   expect(menu()).toMatchObject([{ label: "Close room", enabled: true, effect: "Close alpha",
-    note: "claude pane is told and removed from the room; its session stays open. Removes w1, no longer running. " +
+    note: "claude pane is told and removed from the room; its session stays open. Stops and removes w1, with no running worker process. " +
       "The room is archived with its history; Restore brings it back." }, { label: "Delete room", enabled: true }]);
   expect(await close("archive")).toMatchObject({ outcome: "archived", members: [
     { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
@@ -761,12 +761,22 @@ test.each(["archive", "delete"] as const)("%s names and removes an ended worker'
   expect(members()).not.toContain("claude:worker");
 });
 
+test("inactive-only close never stops a queued worker even with its current fingerprint", async () => {
+  const { store, room, commands, dataDir, menu } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  const before = store.worker("w1");
+  await expect(closePortalRoom(commands, dataDir, { operator: { agent_id: OPERATOR, process_metadata: {} } },
+    { room_id: room.room_id, name: "alpha", then: "archive", members: String(menu()[0]!.args.members) },
+    { inactiveOnly: true })).rejects.toThrow(/worker is active now/);
+  expect(store.worker("w1")).toEqual(before);
+});
+
 test("a worker confirmed as ended is not stopped once it is running again", async () => {
   const { store, menu, members, close, serverRuns } = closeFixture();
   serverRuns();
   store.endGeneration("w1", 1, AT, { code: 0 });
   const old = menu()[0]!;
-  expect(old.note).toContain("Removes w1, no longer running.");
+  expect(old.note).toContain("Stops and removes w1, with no running worker process.");
   store.recordGeneration({ worker_id: "w1", generation: 2, pid: 201, process_started_at: AT, pgid: 201, session_id: "w1",
     state: "busy", started_at: AT });
   // The menu now warns that work is interrupted, under a different confirmation.
@@ -825,7 +835,7 @@ test("a worker that ends by itself needs a new confirmation, and the room then c
   const old = menu()[0]!;
   store.endGeneration("w1", 1, AT, { code: 0 });
   await expect(close("archive", { members: String(old.args.members) })).rejects.toThrow(/members or open work changed/);
-  expect(menu()[0]!.note).toContain("Removes w1, no longer running.");
+  expect(menu()[0]!.note).toContain("Stops and removes w1, with no running worker process.");
   await expect(close("archive")).resolves.toMatchObject({ outcome: "archived" });
 });
 

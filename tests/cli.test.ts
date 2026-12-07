@@ -27,6 +27,9 @@ vi.mock("../src/process-utils.js", async (importOriginal) => {
   };
 });
 
+import { appendPaneHandoff } from "../src/server/pane-handoff.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { runStartupMaintenance } from "../src/cli/startup-maintenance.js";
 import {
   checkGuardianLiveness,
@@ -3964,6 +3967,52 @@ describe("tt room", () => {
     } finally {
       service.close();
       fs.rmSync(path.dirname(project), { recursive: true, force: true });
+    }
+  });
+
+  test.each(["archive", "remove"] as const)("room %s confirms queued, held, paused and pane-handoff workers without a generation", async action => {
+    const { dataDir, project } = setupIsolatedCli([]);
+    process.env.TT_SERVER_STATE_DIR = path.join(dataDir, "server");
+    const service = new TalkingStickService();
+    const store = new ServerStore(serverDatabasePath(prepareServerRoot(dataDir).dir));
+    try {
+      const room = service.openRoom({ context_path: project });
+      const at = new Date().toISOString();
+      for (const worker_id of ["queued", "held", "paused", "handoff", "stopped"]) {
+        store.addWorker({ worker_id, harness: "claude", cwd: project, permissions: { harness: "claude", mode: "default" }, env: [] },
+          "human:test", at);
+      }
+      store.db.prepare("UPDATE workers SET hold_reason = 'auth_required' WHERE worker_id = 'held'").run();
+      store.setDesired("paused", "paused", "human:test", at);
+      store.setDesired("handoff", "stopped", "human:test", at);
+      store.setDesired("stopped", "stopped", "human:test", at);
+      appendPaneHandoff(store, "handoff", {
+        handoff_id: "fixture", state: "pane_opening", room_id: room.room_id, room_path: project, harness: "claude",
+        generation: null, pid: null, process_started_at: null, session_id: null, mode: "fresh", at
+      }, "human:test");
+      expect(store.liveGenerations()).toEqual([]);
+      const before = store.workers();
+      const preview = async () => JSON.parse(await captureStdout(["room", action, room.room_id, "--json"]));
+      const first = await preview();
+      expect(first).toMatchObject({ status: "confirmation_required", note: expect.stringContaining(
+        "Stops and removes handoff, held, paused and queued, with no running worker process.") });
+      expect(store.workers()).toEqual(before);
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).room.archived_at).toBeFalsy();
+      const confirm = (token: string) => captureStdout(["room", action, room.room_id, "--confirm", token, "--json"]);
+      // Starting a stopped worker changes the token even before it gets a generation.
+      store.setDesired("stopped", "running", "human:test", at);
+      const changed = store.workers();
+      await expect(confirm(first.confirmation)).rejects.toThrow(/Confirmation no longer matches/);
+      expect(store.workers()).toEqual(changed);
+      const current = await preview();
+      const result = JSON.parse(await confirm(current.confirmation));
+      expect(result.status).toBe(action === "archive" ? "archived" : "removed");
+      expect(result.members.map((member: { id: string }) => member.id)).toEqual(["handoff", "held", "paused", "queued", "stopped"]);
+      expect(store.workers()).toEqual([]);
+    } finally {
+      store.close();
+      service.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
     }
   });
 
