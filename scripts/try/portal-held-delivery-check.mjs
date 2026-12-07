@@ -136,36 +136,45 @@ try {
   });
   const token = heldNeed.held_delivery?.token;
   assert.ok(token, "held_delivery need must carry structured token");
+  assert.equal(heldNeed.held_delivery?.room_id, roomId, "held_delivery need must bind exact room_id");
   const expectedCommand = `tt server steer ${workerId} "Run: tt ack ${token}"`;
   assert.equal(heldNeed.held_delivery.command, expectedCommand);
   assert.deepEqual(heldNeed.actions, ["worker.ack_reminder"]);
   console.log(`PASS snapshot: held_delivery need shows ${expectedCommand} with worker.ack_reminder`);
 
-  // Cross-origin, unconfirmed, and mismatched token are all refused before any steer is queued.
+  // Cross-origin, unconfirmed, wrong room, and mismatched token are all refused before any steer is queued.
   const xorigin = await fetch(`${portal.url}/api/v1/actions/worker.ack_reminder`, {
     method: "POST",
     headers: { ...headers, Origin: "https://evil.example" },
-    body: JSON.stringify({ request_id: "try-xorigin", args: { worker_id: workerId, token }, confirmed: true })
+    body: JSON.stringify({ request_id: "try-xorigin", args: { room_id: roomId, worker_id: workerId, token }, confirmed: true })
   });
   assert.equal(xorigin.status, 403);
 
   const unconfirmed = await fetch(`${portal.url}/api/v1/actions/worker.ack_reminder`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ request_id: "try-unconfirmed", args: { worker_id: workerId, token } })
+    body: JSON.stringify({ request_id: "try-unconfirmed", args: { room_id: roomId, worker_id: workerId, token } })
   });
   assert.equal(unconfirmed.status, 409);
   assert.equal((await unconfirmed.json()).code, "confirmation_required");
 
+  const wrongRoom = await fetch(`${portal.url}/api/v1/actions/worker.ack_reminder`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ request_id: "try-wrong-room", args: { room_id: "wrong-room-id", worker_id: workerId, token }, confirmed: true })
+  });
+  assert.equal(wrongRoom.status, 409);
+  assert.equal((await wrongRoom.json()).code, "target_active");
+
   const wrongTok = await fetch(`${portal.url}/api/v1/actions/worker.ack_reminder`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ request_id: "try-wrong", args: { worker_id: workerId, token: "wrongtok" }, confirmed: true })
+    body: JSON.stringify({ request_id: "try-wrong", args: { room_id: roomId, worker_id: workerId, token: "wrongtok" }, confirmed: true })
   });
   assert.equal(wrongTok.status, 409);
   assert.equal((await wrongTok.json()).code, "held_delivery_changed");
   assert.equal(fs.existsSync(path.join(scratch, "steered.txt")), false);
-  console.log("PASS guards: cross-origin, unconfirmed, and wrong-token requests were refused");
+  console.log("PASS guards: cross-origin, unconfirmed, wrong-room, and wrong-token requests were refused");
 
   if (process.env.PORTAL_HELD_DELIVERY_BROWSER === "1") {
     await browserCheck(portal, workerId, token, expectedCommand);
@@ -173,11 +182,12 @@ try {
     const ok = await fetch(`${portal.url}/api/v1/actions/worker.ack_reminder`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ request_id: "try-confirm", args: { worker_id: workerId, token }, confirmed: true })
+      body: JSON.stringify({ request_id: "try-confirm", args: { room_id: roomId, worker_id: workerId, token }, confirmed: true })
     });
     assert.equal(ok.status, 200, await ok.clone().text());
     const body = await ok.json();
     assert.equal(body.ok, true);
+    assert.equal(body.result.room_id, roomId);
     assert.equal(body.result.worker_id, workerId);
     assert.equal(body.result.token, token);
     assert.ok(body.result.status === "accepted" || body.result.status === "queued");
@@ -192,13 +202,24 @@ try {
     const snap = await getJson("/api/v1/snapshot");
     return !snap.needs.some(entry => entry.kind === "held_delivery" && entry.subject_id === workerId);
   });
-  console.log(`PASS steer + clear: worker received "Run: tt ack ${token}", acked, received held follow-up, and need cleared`);
+  // Verify the room's worker_steered receipt did not publish the ack token.
+  const reader = new TalkingStickService({ dataDir });
+  try {
+    const steeredEvents = reader.getRecentRoomEvents({ room_id: roomId, limit: 10, event_types: ["worker_steered"] });
+    assert.ok(steeredEvents.length >= 1, "expected a worker_steered room receipt");
+    for (const ev of steeredEvents) {
+      assert.equal(String(ev.payload?.body ?? "").includes(token), false, "room receipt must not contain the ack token");
+    }
+  } finally {
+    reader.close();
+  }
+  console.log(`PASS steer + clear: worker received "Run: tt ack ${token}", acked, received held follow-up, need cleared, and token omitted from room receipt`);
 
   // Repeat after clear must refuse with held_delivery_cleared.
   const repeat = await fetch(`${portal.url}/api/v1/actions/worker.ack_reminder`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ request_id: "try-after-clear", args: { worker_id: workerId, token }, confirmed: true })
+    body: JSON.stringify({ request_id: "try-after-clear", args: { room_id: roomId, worker_id: workerId, token }, confirmed: true })
   });
   assert.equal(repeat.status, 409);
   assert.equal((await repeat.json()).code, "held_delivery_cleared");

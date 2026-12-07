@@ -16,6 +16,7 @@ const DEFAULT_WAIT_MS = 2000;
 const DEFAULT_POLL_MS = 50;
 
 export interface HeldDeliverySteerResult extends WorkerSteerResult {
+  room_id: string;
   worker_id: string;
   token: string;
 }
@@ -55,7 +56,7 @@ async function waitForSteer(store: ServerStore, requestId: string, waitMs: numbe
 export async function steerHeldDeliveryFromPortal(
   dataDir: string,
   operator: DerivedIdentity,
-  input: { worker_id: string; token: string },
+  input: { room_id: string; worker_id: string; token: string },
   options: {
     now?: () => number;
     liveness?: ProcessLivenessReader;
@@ -100,6 +101,12 @@ export async function steerHeldDeliveryFromPortal(
     if (!held) {
       throw new ProtocolError("held_delivery_cleared", "This worker no longer has a held delivery.");
     }
+    if (held.room_id !== input.room_id) {
+      throw new ProtocolError("target_active", "The held delivery belongs to a different room. Check the needs list and try again.");
+    }
+    if (!profile.roomId || profile.roomId !== held.room_id) {
+      throw new ProtocolError("target_active", "This worker's folder no longer routes to the held delivery's room.");
+    }
     if (held.token !== input.token) {
       throw new ProtocolError("held_delivery_changed", "The held delivery token changed. Check the needs list and try again.");
     }
@@ -127,10 +134,11 @@ export async function steerHeldDeliveryFromPortal(
         actor: operator.agent_id,
         keeper_alias: null,
         steer_text: heldDeliverySteerText(input.token),
+        held_delivery_token: input.token,
         interrupt_first: false,
         authorized_generation: generation.generation,
         authorized_desired_version: latest.desired_version,
-        authorized_room_id: profile.roomId ?? held.room_id,
+        authorized_room_id: held.room_id,
         authorized_is_operator: true,
         authorized_process_json: null,
         created_at: createdAt
@@ -145,9 +153,21 @@ export async function steerHeldDeliveryFromPortal(
       throw new ProtocolError("steer_uncertain", formatSteerOutcome(result));
     }
     if (result.status === "rejected" || result.status === "not_delivered") {
+      if (result.error === "held_delivery_cleared") {
+        throw new ProtocolError("held_delivery_cleared", "This worker no longer has a held delivery.");
+      }
+      if (result.error === "held_delivery_changed") {
+        throw new ProtocolError("held_delivery_changed", "The held delivery token changed. Check the needs list and try again.");
+      }
+      if (result.error === "room_mismatch") {
+        throw new ProtocolError("target_active", "This worker's folder no longer routes to the held delivery's room.");
+      }
+      if (result.error === "worker_busy") {
+        throw new ProtocolError("target_active", "The worker started a turn before the ack reminder could be sent.");
+      }
       throw new ProtocolError("steer_failed", formatSteerOutcome(result));
     }
-    return { ...result, worker_id: input.worker_id, token: input.token };
+    return { ...result, room_id: held.room_id, worker_id: input.worker_id, token: input.token };
   } finally {
     store.close();
   }

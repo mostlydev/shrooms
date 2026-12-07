@@ -573,10 +573,12 @@ test("a held delivery shows an unbroken command chip and a confirmed one-click a
   const calls: unknown[][] = [];
   const act = vi.fn(async (...args: unknown[]) => {
     calls.push(args);
-    return { ok: true, result: { worker_id: "shrooms-codex-worker", token: "abcd2345", status: "accepted" } };
+    return { ok: true, result: { room_id: "room-a", worker_id: "shrooms-codex-worker", token: "abcd2345", status: "accepted" } };
   });
   const actions = () => [{ name: "worker.ack_reminder", confirm: true }];
   const confirm = vi.fn(() => { throw new Error("Inline confirmation should handle worker.ack_reminder"); });
+  snapshot.needs = [{ id: "held_delivery:shrooms-codex-worker", kind: "held_delivery", room_id: "room-a", subject_id: "shrooms-codex-worker",
+    summary, actions: ["worker.ack_reminder"], informational: false, held_delivery: { room_id: "room-a", token: "abcd2345", command } }] as never;
   const { dom, click, byKey, pushFrame } = await loadTheme({ snapshot, act, actions, confirm });
   const [item] = dom.byId.get("needs-list")!.children;
   expect(findAll([item], hasClass("need-glyph"))[0]!.attributes.get("aria-label")).toBe("Delivery held");
@@ -618,16 +620,16 @@ test("a held delivery shows an unbroken command chip and a confirmed one-click a
   await pushFrame("needs", [{
     id: "held_delivery:shrooms-codex-worker", kind: "held_delivery", room_id: "room-a", subject_id: "shrooms-codex-worker",
     summary: `shrooms-codex-worker delivery held: waiting for ack of zzzz9999 · 1 unread behind it. Run ${nextCommand}`,
-    actions: ["worker.ack_reminder"], informational: false, held_delivery: { token: "zzzz9999", command: nextCommand }
+    actions: ["worker.ack_reminder"], informational: false, held_delivery: { room_id: "room-a", token: "zzzz9999", command: nextCommand }
   }]);
   expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
   expect(calls).toHaveLength(0);
 
-  // Confirming the current held delivery sends the declared action with confirmed: true.
+  // Confirming the current held delivery sends the declared action with room_id, worker_id, token and confirmed: true.
   await click(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!);
   expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm-text"))[0]!.textContent).toContain("zzzz9999");
   await click(byKey("need-confirm:held_delivery:shrooms-codex-worker")!);
-  expect(calls).toEqual([["worker.ack_reminder", { worker_id: "shrooms-codex-worker", token: "zzzz9999" }, { confirmed: true }]]);
+  expect(calls).toEqual([["worker.ack_reminder", { room_id: "room-a", worker_id: "shrooms-codex-worker", token: "zzzz9999" }, { confirmed: true }]]);
   expect(findAll([dom.byId.get("needs-list")!], hasClass("need-confirm"))).toHaveLength(0);
 
   // Without a structured token on the need, the one-click action stays disabled while the fallback chip still renders unbroken.

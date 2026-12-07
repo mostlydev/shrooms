@@ -151,6 +151,7 @@ export interface ControlRequestRow {
   state: "pending" | "running" | "completed" | "failed";
   outcome: InterruptOutcome | SteerOutcome | null;
   steer_text: string | null;
+  held_delivery_token: string | null;
   interrupt_first: number;
   delivery_mode: SteerMode | null;
   input_id: string | null;
@@ -346,6 +347,10 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   id: 13,
   up: `ALTER TABLE keeper_sessions ADD COLUMN remote_title TEXT;
     ALTER TABLE keeper_sessions ADD COLUMN remote_title_tried TEXT;`
+}, {
+  // Fences a held-delivery ack steer to its exact unacknowledged delivery token until dispatch.
+  id: 14,
+  up: `ALTER TABLE control_requests ADD COLUMN held_delivery_token TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -951,6 +956,7 @@ export class ServerStore {
     worker_id: string;
     kind: "interrupt" | "steer";
     steer_text?: string;
+    held_delivery_token?: string | null;
     interrupt_first?: boolean;
     actor: string;
     keeper_alias?: string | null;
@@ -969,8 +975,8 @@ export class ServerStore {
         (request_id, worker_id, kind, actor, keeper_alias, reason, or_restart,
          authorized_generation, authorized_desired_version, authorized_room_id,
          authorized_is_operator, authorized_process_json, state, created_at,
-         steer_text, interrupt_first)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+         steer_text, held_delivery_token, interrupt_first)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`)
         .run(
           input.request_id,
           input.worker_id,
@@ -986,6 +992,7 @@ export class ServerStore {
           input.authorized_process_json ?? null,
           input.created_at,
           input.steer_text ?? null,
+          input.held_delivery_token ?? null,
           input.interrupt_first ? 1 : 0
         );
       return this.controlRequest(input.request_id)!;
@@ -1054,7 +1061,7 @@ export class ServerStore {
     finished_at: string;
   }): void {
     this.db.prepare(`UPDATE control_requests
-      SET state = ?, outcome = ?, restarted = ?, generation = ?, native_turn_id = ?, room_event_seq = ?, error = ?, finished_at = ?, steer_text = NULL
+      SET state = ?, outcome = ?, restarted = ?, generation = ?, native_turn_id = ?, room_event_seq = ?, error = ?, finished_at = ?, steer_text = NULL, held_delivery_token = NULL
       WHERE request_id = ? AND state IN ('pending', 'running')`)
       .run(
         result.state,

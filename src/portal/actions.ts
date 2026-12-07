@@ -118,7 +118,7 @@ type ActionInput =
   | { name: "portal.update.check"; args: Record<string, never> }
   | { name: "portal.update.build" | "portal.update.discard"; args: { to: string } }
   | { name: "portal.update.install"; args: { from: string; to: string; confirm: string } }
-  | { name: "worker.ack_reminder"; args: { worker_id: string; token: string } }
+  | { name: "worker.ack_reminder"; args: { room_id: string; worker_id: string; token: string } }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
 
@@ -295,12 +295,12 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "worker.ack_reminder": {
-      const args = object(root.args, ["worker_id", "token"]);
+      const args = object(root.args, ["room_id", "worker_id", "token"]);
       const worker_id = string(args, "worker_id", 48);
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
       const token = string(args, "token", 64);
       if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new ProtocolError("invalid_input", "Invalid token.");
-      input = { name, args: { worker_id, token } };
+      input = { name, args: { room_id: scope(args), worker_id, token } };
       break;
     }
     case "worker.remove": {

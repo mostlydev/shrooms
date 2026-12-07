@@ -2136,15 +2136,17 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
   expect(meta.catalogue.actions).toContainEqual({ name: "worker.ack_reminder", confirm: true });
 
   // Basic never declared the action; cross-origin is refused; unconfirmed and bad args are refused.
-  expect((await post(basic, { request_id: "basic-1", args: { worker_id: "w-codex", token }, confirmed: true })).status).toBe(403);
-  expect((await post(portal, { request_id: "xorigin-1", args: { worker_id: "w-codex", token }, confirmed: true }, "https://evil.example")).status).toBe(403);
-  expect(JSON.parse((await post(portal, { request_id: "unconfirmed-1", args: { worker_id: "w-codex", token } })).body))
+  const validArgs = { room_id: roomId, worker_id: "w-codex", token };
+  expect((await post(basic, { request_id: "basic-1", args: validArgs, confirmed: true })).status).toBe(403);
+  expect((await post(portal, { request_id: "xorigin-1", args: validArgs, confirmed: true }, "https://evil.example")).status).toBe(403);
+  expect(JSON.parse((await post(portal, { request_id: "unconfirmed-1", args: validArgs })).body))
     .toMatchObject({ ok: false, code: "confirmation_required" });
-  expect((await post(portal, { request_id: "extra-1", args: { worker_id: "w-codex", token, text: "injected" }, confirmed: true })).status).toBe(400);
-  expect((await post(portal, { request_id: "bad-tok-1", args: { worker_id: "w-codex", token: "bad token" }, confirmed: true })).status).toBe(400);
+  expect((await post(portal, { request_id: "no-room-1", args: { worker_id: "w-codex", token }, confirmed: true })).status).toBe(400);
+  expect((await post(portal, { request_id: "extra-1", args: { ...validArgs, text: "injected" }, confirmed: true })).status).toBe(400);
+  expect((await post(portal, { request_id: "bad-tok-1", args: { room_id: roomId, worker_id: "w-codex", token: "bad token" }, confirmed: true })).status).toBe(400);
 
   // Without a live server daemon, steering is refused cleanly.
-  const noDaemon = await post(portal, { request_id: "no-daemon-1", args: { worker_id: "w-codex", token }, confirmed: true });
+  const noDaemon = await post(portal, { request_id: "no-daemon-1", args: validArgs, confirmed: true });
   expect(noDaemon.status).toBe(409);
   expect(JSON.parse(noDaemon.body)).toMatchObject({ ok: false, code: "server_not_running" });
   expect(store.pendingControlRequests()).toEqual([]);
@@ -2154,15 +2156,19 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
     { agent_id: "codex:wk", process_metadata: {} });
   cleanups.push(() => agentActions.close());
   expect(await agentActions.run("worker.ack_reminder", {
-    request_id: "agent-1", args: { worker_id: "w-codex", token }, confirmed: true
+    request_id: "agent-1", args: validArgs, confirmed: true
   })).toMatchObject({ status: 403, body: { ok: false, code: "operator_only" } });
 
-  // With a live server lock, mismatched tokens are refused and exact confirmed requests enqueue the fenced steer.
+  // With a live server lock, mismatched room/token are refused and exact confirmed requests enqueue the fenced steer.
   const startedAt = getCurrentProcessStartedAt() ?? AT;
   const releaseLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket }, () => "alive");
   cleanups.push(() => releaseLock());
 
-  const wrongTok = await post(portal, { request_id: "wrong-tok-1", args: { worker_id: "w-codex", token: "zzzz9999" }, confirmed: true });
+  const wrongRoom = await post(portal, { request_id: "wrong-room-1", args: { room_id: "other-room", worker_id: "w-codex", token }, confirmed: true });
+  expect(wrongRoom.status).toBe(409);
+  expect(JSON.parse(wrongRoom.body)).toMatchObject({ ok: false, code: "target_active" });
+
+  const wrongTok = await post(portal, { request_id: "wrong-tok-1", args: { room_id: roomId, worker_id: "w-codex", token: "zzzz9999" }, confirmed: true });
   expect(wrongTok.status).toBe(409);
   expect(JSON.parse(wrongTok.body)).toMatchObject({ ok: false, code: "held_delivery_changed" });
   expect(store.pendingControlRequests()).toEqual([]);
@@ -2172,15 +2178,31 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
   })).body);
   expect(liveSnapshot.needs).toContainEqual(expect.objectContaining({
     id: "held_delivery:w-codex", kind: "held_delivery", actions: ["worker.ack_reminder"],
-    held_delivery: { token, command: `tt server steer w-codex "Run: tt ack ${token}"` }
+    held_delivery: { room_id: roomId, token, command: `tt server steer w-codex "Run: tt ack ${token}"` }
   }));
 
-  // Complete the queued steer request asynchronously as the daemon would, capturing the enqueued text before completion scrubs it.
+  // If the daemon reports held_delivery_cleared at dispatch, the portal returns HTTP 409 held_delivery_cleared.
+  const failCleared = setTimeout(() => {
+    const [req] = store.pendingControlRequests();
+    if (!req) return;
+    store.claimControlRequest(req.request_id, AT);
+    store.completeControlRequest(req.request_id, {
+      state: "failed", outcome: "not_delivered", generation: 1, error: "held_delivery_cleared", finished_at: AT
+    });
+  }, 60);
+  cleanups.push(() => clearTimeout(failCleared));
+  const dispatchCleared = await post(portal, { request_id: "ack-dispatch-cleared", args: validArgs, confirmed: true });
+  expect(dispatchCleared.status).toBe(409);
+  expect(JSON.parse(dispatchCleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
+
+  // Complete the queued steer request asynchronously as the daemon would, capturing the enqueued text/token before completion scrubs them.
   let capturedSteerText: string | null = null;
+  let capturedHeldToken: string | null = null;
   const finish = setTimeout(() => {
     const [req] = store.pendingControlRequests();
     if (!req) return;
     capturedSteerText = req.steer_text;
+    capturedHeldToken = req.held_delivery_token;
     store.claimControlRequest(req.request_id, AT);
     store.completeControlRequest(req.request_id, {
       state: "completed", outcome: "accepted", generation: 1, native_turn_id: "t-ack", finished_at: AT
@@ -2188,21 +2210,22 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
   }, 60);
   cleanups.push(() => clearTimeout(finish));
 
-  const ok = await post(portal, { request_id: "ack-1", args: { worker_id: "w-codex", token }, confirmed: true });
+  const ok = await post(portal, { request_id: "ack-1", args: validArgs, confirmed: true });
   expect(ok.status).toBe(200);
   expect(JSON.parse(ok.body)).toMatchObject({
-    ok: true, result: { worker_id: "w-codex", token, status: "accepted", generation: 1 }
+    ok: true, result: { room_id: roomId, worker_id: "w-codex", token, status: "accepted", generation: 1 }
   });
   expect(capturedSteerText).toBe(`Run: tt ack ${token}`);
-  const [enqueued] = store.db.prepare("SELECT * FROM control_requests WHERE worker_id = 'w-codex'").all() as Array<Record<string, unknown>>;
-  expect(enqueued).toMatchObject({
-    kind: "steer", worker_id: "w-codex", interrupt_first: 0,
+  expect(capturedHeldToken).toBe(token);
+  const rows = store.db.prepare("SELECT * FROM control_requests WHERE worker_id = 'w-codex' ORDER BY rowid DESC").all() as Array<Record<string, unknown>>;
+  expect(rows[0]).toMatchObject({
+    kind: "steer", worker_id: "w-codex", interrupt_first: 0, steer_text: null, held_delivery_token: null,
     authorized_generation: 1, authorized_desired_version: 1, authorized_room_id: roomId, authorized_is_operator: 1
   });
 
   // Once the delivery is acknowledged, a repeat request is refused with held_delivery_cleared.
   service.acknowledgeNativeDelivery({ agent_id: "codex:wk", token, harness_session_id: "harness:wk-1", host_id: HOST });
-  const cleared = await post(portal, { request_id: "ack-2", args: { worker_id: "w-codex", token }, confirmed: true });
+  const cleared = await post(portal, { request_id: "ack-2", args: validArgs, confirmed: true });
   expect(cleared.status).toBe(409);
   expect(JSON.parse(cleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
 });

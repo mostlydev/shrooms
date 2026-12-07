@@ -470,12 +470,60 @@ export class Server {
     return null;
   }
 
+  private heldDeliveryDispatchError(request: ControlRequestRow, spec: WorkerSpec, handle: WorkerHandle): string | null {
+    if (request.held_delivery_token === null) return null;
+    const state = this.reportedState.get(request.worker_id) ?? "idle";
+    if (state !== "idle" || this.activeTurn.has(request.worker_id) ||
+        this.store.waitingWorkerInputs(request.worker_id, handle.generation).count > 0) {
+      return "worker_busy";
+    }
+    const endpoint = this.deliveryTokens.get(request.worker_id);
+    if (!endpoint || endpoint.generation !== handle.generation || !this.bridge?.heldDelivery) {
+      return "held_delivery_cleared";
+    }
+    let held: HeldDelivery | null = null;
+    try {
+      held = this.bridge.heldDelivery(endpoint.address);
+    } catch {
+      return "held_delivery_cleared";
+    }
+    if (!held || held.worker_id !== request.worker_id || held.generation !== handle.generation) {
+      return "held_delivery_cleared";
+    }
+    if (held.token !== request.held_delivery_token) {
+      return "held_delivery_changed";
+    }
+    if (!request.authorized_room_id || held.room_id !== request.authorized_room_id) {
+      return "room_mismatch";
+    }
+    if (!this.bridge.verifyWorkerOperator) {
+      return "room_mismatch";
+    }
+    try {
+      const routed = this.bridge.verifyWorkerOperator({
+        cwd: spec.cwd,
+        agent_id: request.actor,
+        is_operator: true,
+        expected_room_id: request.authorized_room_id
+      });
+      if (!routed.room_id || routed.room_id !== request.authorized_room_id) {
+        return "room_mismatch";
+      }
+    } catch {
+      return "room_mismatch";
+    }
+    return null;
+  }
+
   private canDispatchSteer(request: ControlRequestRow): boolean {
     const worker = this.store.worker(request.worker_id);
     const handle = this.handles.get(request.worker_id);
     if (this.steerFenceError(request, worker, handle)) return true;
     const spec = JSON.parse(worker!.spec_json) as WorkerSpec;
     if (!this.revalidateControlAuthority(request, spec, handle!)) return true;
+    // Held-delivery reminders never steer an active turn: claim immediately so
+    // executeSteer can either dispatch while idle or fail fast if busy/cleared/changed.
+    if (request.held_delivery_token !== null) return true;
     if (this.probeUnknown.has(request.worker_id) || this.turnObservation.get(request.worker_id)?.phase === "permission") return false;
     const state = this.reportedState.get(request.worker_id) ?? "idle";
     if (state === "idle") return true;
@@ -494,15 +542,33 @@ export class Server {
     const handle = this.handles.get(current.worker_id);
     if (worker && current.authorized_room_id) {
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
-      const canShowText = opts.showText !== false && (current.authorized_is_operator === 1 ||
+      const isHeldReminder = current.held_delivery_token !== null;
+      const canShowText = !isHeldReminder && opts.showText !== false && (current.authorized_is_operator === 1 ||
         (handle && handle.generation === current.authorized_generation && this.revalidateControlAuthority(current, spec, handle)));
-      try {
-        eventSeq = this.bridge?.recordWorkerSteer?.({
-          cwd: spec.cwd, room_id: current.authorized_room_id, actor: current.actor,
-          keeper_alias: current.keeper_alias, worker_id: current.worker_id, outcome, how: current.delivery_mode,
-          request_id: current.request_id, text: canShowText ? current.steer_text : null
-        })?.event_seq ?? null;
-      } catch { /* A room write failure must not change the receipt or replay the steer. */ }
+      let recordRoomId: string | null = current.authorized_room_id;
+      if (isHeldReminder) {
+        if (opts.error === "room_mismatch") {
+          recordRoomId = null;
+        } else if (this.bridge?.verifyWorkerOperator) {
+          try {
+            const routed = this.bridge.verifyWorkerOperator({
+              cwd: spec.cwd, agent_id: current.actor, is_operator: true, expected_room_id: current.authorized_room_id
+            });
+            if (!routed.room_id || routed.room_id !== current.authorized_room_id) recordRoomId = null;
+          } catch {
+            recordRoomId = null;
+          }
+        }
+      }
+      if (recordRoomId) {
+        try {
+          eventSeq = this.bridge?.recordWorkerSteer?.({
+            cwd: spec.cwd, room_id: recordRoomId, actor: current.actor,
+            keeper_alias: current.keeper_alias, worker_id: current.worker_id, outcome, how: current.delivery_mode,
+            request_id: current.request_id, text: canShowText ? current.steer_text : null
+          })?.event_seq ?? null;
+        } catch { /* A room write failure must not change the receipt or replay the steer. */ }
+      }
     }
     this.store.completeControlRequest(current.request_id, {
       state: outcome === "accepted" ? "completed" : "failed",
@@ -554,35 +620,45 @@ export class Server {
       return;
     }
 
-    let how: SteerMode = "next_turn";
-    const state = () => this.reportedState.get(workerId) ?? "idle";
-    if (state() === "busy" && request.interrupt_first === 1) {
-      const result = capabilities.interrupt
-        ? await this.performInterrupt(workerId, handle, this.activeTurn.get(workerId) ?? null)
-        : { outcome: "unsupported", error: null };
-      if (result.outcome === "interrupted") {
-        for (const approval of this.store.pendingApprovals()) {
-          if (approval.worker_id === workerId && approval.generation === handle.generation) {
-            this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
-          }
-        }
-        how = "after_interrupt";
-        // An ACP turn can report completion before the outstanding write's
-        // callback settles. Keep the control fence through the actual write.
-        const pendingCancel = handle.pendingControlWrite?.();
-        if (pendingCancel) {
-          const settled = await boundedControl(pendingCancel.then(() => true, () => false), this.controlTimeoutMs);
-          if (settled !== true) {
-            this.finishSteer(request, "not_delivered", { error: "interrupt_write_unconfirmed" });
-            return;
-          }
-        }
-      } else if (result.outcome !== "not_busy" || state() !== "idle") {
-        this.finishSteer(request, "not_delivered", { error: result.error ?? `interrupt_${result.outcome}` });
+    if (request.held_delivery_token !== null) {
+      const heldError = this.heldDeliveryDispatchError(request, spec, handle);
+      if (heldError) {
+        this.finishSteer(request, "not_delivered", { error: heldError, showText: false });
         return;
       }
-    } else if (state() === "busy" && capabilities.steer && request.delivery_mode !== "next_turn" && this.activeTurn.has(workerId)) {
-      how = "steered";
+    }
+
+    let how: SteerMode = "next_turn";
+    const state = () => this.reportedState.get(workerId) ?? "idle";
+    if (request.held_delivery_token === null) {
+      if (state() === "busy" && request.interrupt_first === 1) {
+        const result = capabilities.interrupt
+          ? await this.performInterrupt(workerId, handle, this.activeTurn.get(workerId) ?? null)
+          : { outcome: "unsupported", error: null };
+        if (result.outcome === "interrupted") {
+          for (const approval of this.store.pendingApprovals()) {
+            if (approval.worker_id === workerId && approval.generation === handle.generation) {
+              this.store.settleApproval(approval.approval_id, "denied", "server", this.at());
+            }
+          }
+          how = "after_interrupt";
+          // An ACP turn can report completion before the outstanding write's
+          // callback settles. Keep the control fence through the actual write.
+          const pendingCancel = handle.pendingControlWrite?.();
+          if (pendingCancel) {
+            const settled = await boundedControl(pendingCancel.then(() => true, () => false), this.controlTimeoutMs);
+            if (settled !== true) {
+              this.finishSteer(request, "not_delivered", { error: "interrupt_write_unconfirmed" });
+              return;
+            }
+          }
+        } else if (result.outcome !== "not_busy" || state() !== "idle") {
+          this.finishSteer(request, "not_delivered", { error: result.error ?? `interrupt_${result.outcome}` });
+          return;
+        }
+      } else if (state() === "busy" && capabilities.steer && request.delivery_mode !== "next_turn" && this.activeTurn.has(workerId)) {
+        how = "steered";
+      }
     }
 
     // Nothing except the exact generation, running state and keeper proof
@@ -595,11 +671,22 @@ export class Server {
         showText: false });
       return;
     }
+    if (request.held_delivery_token !== null) {
+      const heldError = this.heldDeliveryDispatchError(request, spec, handle);
+      if (heldError) {
+        this.finishSteer(request, "not_delivered", { error: heldError, showText: false });
+        return;
+      }
+    }
     const running = how === "steered" ? state() === "busy" && this.activeTurn.has(workerId) : state() === "idle";
     if (!running || this.probeUnknown.has(workerId) || this.turnObservation.get(workerId)?.phase === "permission" ||
         this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) {
-      if (request.interrupt_first === 1) this.finishSteer(request, "not_delivered", { error: "worker_not_ready" });
-      else this.store.requeueUnwrittenSteer(request.request_id);
+      if (request.interrupt_first === 1 || request.held_delivery_token !== null) {
+        this.finishSteer(request, "not_delivered", { error: request.held_delivery_token !== null && !running ? "worker_busy" : "worker_not_ready",
+          showText: false });
+      } else {
+        this.store.requeueUnwrittenSteer(request.request_id);
+      }
       return;
     }
 

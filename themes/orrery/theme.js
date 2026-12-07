@@ -824,9 +824,11 @@
     if (name === "room.up") return need.room_id && need.kind === "held_worker"
       ? { room_id: need.room_id, worker_id: subject } : null;
     if (name === "worker.ack_reminder") {
-      var token = need.kind === "held_delivery" && need.held_delivery && typeof need.held_delivery === "object"
-        ? str(need.held_delivery.token) : "";
-      return token ? { worker_id: subject, token: token } : null;
+      var hd = need.kind === "held_delivery" && need.held_delivery && typeof need.held_delivery === "object"
+        ? need.held_delivery : null;
+      var token = hd ? str(hd.token) : "";
+      var roomId = (hd && str(hd.room_id)) || str(need.room_id);
+      return token && roomId ? { room_id: roomId, worker_id: subject, token: token } : null;
     }
     if (name === "worker.remove") return null; // Removal needs an exact room and a stopped worker menu.
     if (name.indexOf("worker.") === 0) return WORKER_NEED_KINDS[need.kind] ? workerArgs(subject) : null;
@@ -844,7 +846,7 @@
     "keeper.assign": ["room_id"],
     "goal.confirm": ["room_id", "goal_id"],
     "goal.close": ["room_id", "goal_id"],
-    "worker.ack_reminder": ["worker_id", "token"]
+    "worker.ack_reminder": ["room_id", "worker_id", "token"]
   };
 
   function intentKey(name, args) {
