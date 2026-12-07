@@ -60,6 +60,10 @@ Start rooms and Claude keepers from Orrery, talk privately to the room's keeper,
 - **A worker that skips an acknowledgement is no longer silently cut off.** A server-started worker that ended its turn without `tt ack` received nothing further, while status showed it idle with nothing waiting. The server now writes that worker one reminder naming the command, without repeating the message. Until it is acknowledged, `tt server status`, `tt room brief`, `/who` in `tt chat` and the portal's needs list show `delivery held: waiting for ack of <token>` with the command that clears it. The room database gains one column on first use to record that reminder.
 - A restricted Codex worker can refuse a tool request that offers Cancel but not Decline without getting stuck in a hold. The room records what happened without waking the worker.
 
+### Known limitation
+
+After a clean `rooms down`, the portal shows the room as down but cannot reopen it yet. Run `rooms up` in the room’s folder, then resume or add workers in the portal.
+
 ### Upgrading from 0.50.0
 
 1. Run `rooms update` for a supported installed copy, or download the matching archive for a manual installation. For a source build, check out `v0.51.0`, install dependencies, and run `npm run build`. See [install and update](docs/install.md).
