@@ -413,6 +413,9 @@ export class TalkingStickCommands {
   roomCloseAudience(roomId: string) { return this.service.roomCloseAudience(roomId); }
   roomCloseOpen(roomId: string) { return this.service.roomCloseOpen(roomId); }
   closeRoom(input: Parameters<TalkingStickService["closeRoom"]>[0]) { return this.service.closeRoom(input); }
+  removeStoppedWorkerMember(input: Parameters<TalkingStickService["removeStoppedWorkerMember"]>[0]): void {
+    this.service.removeStoppedWorkerMember(input);
+  }
   closeRoomStops(input: Parameters<TalkingStickService["closeRoomStops"]>[0]) { return this.service.closeRoomStops(input); }
 
   retireUnoccupiedRoom(input: Parameters<TalkingStickService["retireUnoccupiedRoom"]>[0]): { retired: boolean } {

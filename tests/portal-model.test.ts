@@ -151,10 +151,10 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
     effect: "Remove claude from room",
     note: "Removing this member does not stop the agent. To stop it, exit the agent session in the terminal or app where it was started."
   }]);
-  expect(modelRoom.agents.find(agent => agent.id === "claude:busy")?.menu).toEqual([{
+  expect(modelRoom.agents.find(agent => agent.id === "claude:busy")?.menu).toMatchObject([{
     action: "worker.stop", args: { worker_id: "busy", room_id: room, desired_version: 1 },
     label: "Stop", enabled: true, reason: null, effect: "Stop busy"
-  }]);
+  }, { action: "worker.stop_remove", label: "Remove", enabled: true }]);
   expect(snapshot.needs.map(({ kind, subject_id, actions, informational }) => ({ kind, subject_id, actions, informational }))).toEqual([
     { kind: "blocker", subject_id: blocker.blocker_id, actions: ["blocker.answer"], informational: false },
     { kind: "held_worker", subject_id: "held", actions: ["worker.resume"], informational: false },

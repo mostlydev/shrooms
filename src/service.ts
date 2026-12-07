@@ -8896,6 +8896,19 @@ export class TalkingStickService {
     });
   }
 
+  /** Finalize a single managed member removal after the caller proves its worker stopped. */
+  removeStoppedWorkerMember(input: { room_id: string; agent_id: string; operator_id: string;
+    process_metadata?: ProcessMetadata; proof: NonNullable<KickMemberInput["stop_target"]>; verify: () => void }): void {
+    this.writeTransaction(() => {
+      input.verify();
+      this.requireRoomLifecycleOperator(input.room_id, input.operator_id, input.process_metadata);
+      // A worker that left as it stopped need not be kicked. A rejoined or replaced member fails the proof.
+      if (!this.getMember(input.room_id, input.agent_id) && !this.getLostMember(input.room_id, input.agent_id)) return;
+      this.kickMemberWrite({ room_id: input.room_id, agent_id: input.operator_id, target_agent_id: input.agent_id,
+        force: true, preserve_room: true, stop_target: input.proof }, this.now(), true);
+    });
+  }
+
   closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
     process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string; ended_worker?: true; lost?: true }>;
     /** The room's own worker records. A named ended member is removed only while it belongs to none of them. */
