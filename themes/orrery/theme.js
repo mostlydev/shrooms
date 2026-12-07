@@ -494,6 +494,10 @@
     messagesLoaded: new Set(),
     openGoals: new Set(),
     roomThread: null,
+    startRoom: null,
+    startRoomPanelEl: null,
+    startRoomQueryTimer: null,
+    startingSlots: new Map(),
     dragging: false,
     layout: null,
     area: null
@@ -945,6 +949,8 @@
   function openRoom(roomId) {
     closeManagement();
     ui.inviteRoom = null;
+    ui.startRoom = null;
+    ui.startRoomPanelEl = null;
     ui.roomId = roomId;
     ui.keeperAlias = null;
     ui.memberId = null;
@@ -969,6 +975,8 @@
   function openKeeper(alias) {
     closeManagement();
     ui.inviteRoom = null;
+    ui.startRoom = null;
+    ui.startRoomPanelEl = null;
     var from = ui.roomId;
     ui.roomId = null;
     ui.keeperAlias = alias;
@@ -2003,11 +2011,24 @@
     }
   }
 
+  function canStartRooms() {
+    return actionAvailable("room.start") && Boolean(portal && typeof portal.loadFolders === "function");
+  }
+
+  function pruneStartingSlots() {
+    var now = Date.now();
+    ui.startingSlots.forEach(function (slot, roomId) {
+      if (data.rooms.has(roomId) || now - slot.startedAt > 15000) ui.startingSlots.delete(roomId);
+    });
+  }
+
   function stageSignature(area, orbits, attentionRooms) {
-    if (ui.archiveOpen || ui.keeperOpen) return null;
+    if (ui.archiveOpen || ui.keeperOpen || ui.startRoom) return null;
     return JSON.stringify([
       ui.phase, ui.detail, ui.loaded, area.w, area.h,
       actionAvailable("keeper.assign"),
+      canStartRooms(),
+      Array.from(ui.startingSlots.keys()),
       list(data.archived_rooms).length,
       typeof Portal.keeperOpenMenu === "function" ? Boolean(Portal.keeperOpenMenu(data)) : false,
       list(data.actions),
@@ -2026,6 +2047,8 @@
   function renderStage(area) {
     var rooms = roomsList();
     var keepers = keepersList();
+    var startable = canStartRooms();
+    pruneStartingSlots();
     var emptyTitle = "";
     var emptyDetail = "";
     if (ui.phase === "no_token") {
@@ -2036,7 +2059,7 @@
       emptyDetail = (ui.detail ? ui.detail + ". " : "") + "Check that rooms portal is still running, then reload.";
     } else if (!ui.loaded) {
       emptyTitle = "Connecting to the portal…";
-    } else if (rooms.length === 0 && keepers.length === 0) {
+    } else if (rooms.length === 0 && keepers.length === 0 && !startable) {
       emptyTitle = "No rooms yet.";
       emptyDetail = "Rooms appear here when an agent joins one.";
     }
@@ -2057,6 +2080,9 @@
     }
 
     var orbits = fleetOrbits(rooms, keepers);
+    if (orbits.length === 0 && startable) {
+      orbits.push({ id: UNASSIGNED, alias: null, keeper: null, rooms: [] });
+    }
     var draggable = actionAvailable("keeper.assign");
     // A hold can belong to a worker that has not joined yet. A long tool can still look busy in the roster.
     var attentionRooms = new Set(list(data.needs).filter(function (need) {
@@ -2073,15 +2099,25 @@
 
     var archiveScroll = ui.archiveOpen && ui.archivePanelEl ? (ui.archivePanelEl.scrollTop || 0) : 0;
     var keeperScroll = ui.keeperOpen && ui.keeperPanelEl ? (ui.keeperPanelEl.scrollTop || 0) : 0;
+    var startScroll = ui.startRoom && ui.startRoomPanelEl ? (ui.startRoomPanelEl.scrollTop || 0) : 0;
     ui.archivePanelEl = null;
     ui.keeperPanelEl = null;
+    ui.startRoomPanelEl = null;
     stageEl.textContent = "";
     fleetOverlaysEl.textContent = "";
     fleetOverlaysEl.hidden = true;
     ui.layout = null;
 
+    var startingByOrbit = new Map();
+    ui.startingSlots.forEach(function (slot) {
+      var k = slot.keeper || UNASSIGNED;
+      if (!startingByOrbit.has(k)) startingByOrbit.set(k, []);
+      startingByOrbit.get(k).push(slot);
+    });
     var layout = computeFleetLayout(orbits.map(function (orbit) {
-      return { id: orbit.id, count: orbit.rooms.length };
+      var orbitKey = orbit.alias || UNASSIGNED;
+      var pendingCount = (startingByOrbit.get(orbitKey) || []).length;
+      return { id: orbit.id, count: orbit.rooms.length + pendingCount + (startable ? 1 : 0) };
     }), area.w, area.h);
     ui.layout = { orbits: [] };
     orbits.forEach(function (orbit, index) {
@@ -2097,11 +2133,12 @@
         rightBound = Math.max(rightBound, area.x + rSpot.x + orbHalf + 8);
       }
       ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r, left: leftBound, right: rightBound });
+      var orbitKey = orbit.alias || UNASSIGNED;
       var group = el("section", "orbit-group" +
         (orbit.alias ? " is-keeper" : " is-unassigned") +
         (orbit.keeper && orbit.keeper.reachable === false ? " is-offline" : "") +
         (orbit.alias && orbit.alias === ui.keeperAlias ? " is-selected" : ""));
-      group.setAttribute("data-orbit", orbit.alias || UNASSIGNED);
+      group.setAttribute("data-orbit", orbitKey);
       group.setAttribute("aria-label", orbit.alias ? "Keeper " + orbit.alias : "Rooms with no keeper");
       place(group, x - pos.r, y - pos.r);
       group.style.setProperty("width", px(pos.r * 2));
@@ -2161,25 +2198,520 @@
         item.appendChild(orb);
         roomsUl.appendChild(item);
       });
+      var pendingHere = startingByOrbit.get(orbitKey) || [];
+      pendingHere.forEach(function (slot, slotIndex) {
+        var spot = pos.rooms[orbit.rooms.length + slotIndex];
+        if (!spot) return;
+        var item = el("li", "orbit-room");
+        var badge = el("div", "room-start-pending", "Starting " + slot.name + "…");
+        badge.setAttribute("role", "status");
+        badge.style.setProperty("--orb-d", px(layout.orbD));
+        place(badge, spot.x - pos.x + pos.r, spot.y - pos.y + pos.r);
+        item.appendChild(badge);
+        roomsUl.appendChild(item);
+      });
+      if (startable) {
+        var startSpot = pos.rooms[orbit.rooms.length + pendingHere.length];
+        if (startSpot) {
+          var isOpenHere = Boolean(ui.startRoom && ui.startRoom.orbitKey === orbitKey);
+          var startLi = el("li", "orbit-room orbit-room-start");
+          var startBtn = el("button", "invite-orb room-start-orb" +
+            (layout.scale < 0.75 ? " is-small" : "") + (isOpenHere ? " is-open" : ""));
+          startBtn.type = "button";
+          startBtn.appendChild(el("span", "room-start-plus-glyph", "+"));
+          startBtn.appendChild(el("span", "room-start-narrow-label", "Start room"));
+          var startLabel = orbit.alias ? "Start room under " + orbit.alias : "Start room with no keeper";
+          if (!isOpenHere) startBtn.title = startLabel;
+          startBtn.setAttribute("aria-label", startLabel);
+          startBtn.setAttribute("aria-expanded", isOpenHere ? "true" : "false");
+          startBtn.setAttribute("aria-controls", "room-start-panel");
+          startBtn.setAttribute("data-orbit-start", orbitKey);
+          startBtn.style.setProperty("--orb-d", px(Math.min(48, Math.max(34, layout.orbD * 0.72))));
+          keep(startBtn, "room-start:" + orbitKey);
+          place(startBtn, startSpot.x - pos.x + pos.r, startSpot.y - pos.y + pos.r);
+          var anchorX = area.x + startSpot.x;
+          var anchorY = area.y + startSpot.y;
+          if (isOpenHere) {
+            ui.startRoom.anchorX = anchorX;
+            ui.startRoom.anchorY = anchorY;
+          }
+          startBtn.addEventListener("click", function (event) {
+            if (typeof event.stopPropagation === "function") event.stopPropagation();
+            if (ui.startRoom && ui.startRoom.orbitKey === orbitKey) {
+              dismissFleetPanel(true);
+              return;
+            }
+            openStartRoom(orbit, anchorX, anchorY);
+          });
+          startLi.appendChild(startBtn);
+          roomsUl.appendChild(startLi);
+        }
+      }
       group.appendChild(roomsUl);
+      if (ui.startRoom && ui.startRoom.orbitKey === orbitKey && viewport().w < 900) {
+        var narrowPanel = renderStartRoomPanel(keepers);
+        if (narrowPanel) {
+          group.appendChild(narrowPanel);
+          ui.startRoomPanelEl = narrowPanel;
+        }
+      }
       stageEl.appendChild(group);
     });
+    if (ui.startRoom && viewport().w >= 900) {
+      var widePanel = renderStartRoomPanel(keepers);
+      if (widePanel) {
+        fleetOverlaysEl.appendChild(widePanel);
+        ui.startRoomPanelEl = widePanel;
+      }
+    }
     renderNewKeeper(area, rooms);
     renderArchive(area);
     fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || Boolean(ui.roomId);
     if (ui.archivePanelEl && archiveScroll) ui.archivePanelEl.scrollTop = archiveScroll;
     if (ui.keeperPanelEl && keeperScroll) ui.keeperPanelEl.scrollTop = keeperScroll;
+    if (ui.startRoomPanelEl && startScroll) ui.startRoomPanelEl.scrollTop = startScroll;
     ui.lastStageSig = sig || "";
     syncFleetSelectionAndPan();
   }
 
-  function dismissFleetPanel(returnFocus) {
-    if (!ui.archiveOpen && !ui.keeperOpen) return;
-    var opener = ui.archiveOpen ? "archive:toggle" : "keeper-plus";
+  function clearStartRoomQueryTimer() {
+    if (ui.startRoomQueryTimer !== null) {
+      if (typeof root.clearTimeout === "function") root.clearTimeout(ui.startRoomQueryTimer);
+      ui.startRoomQueryTimer = null;
+    }
+  }
+
+  function openStartRoom(orbit, anchorX, anchorY) {
+    clearStartRoomQueryTimer();
     ui.archiveOpen = false;
     ui.keeperOpen = false;
     ui.archivePanelEl = null;
     ui.keeperPanelEl = null;
+    var orbitKey = orbit.alias || UNASSIGNED;
+    ui.startRoom = {
+      orbitKey: orbitKey,
+      keeper: orbit.alias || null,
+      keeperInbox: orbit.alias ? keeperInbox(orbit.alias) : "",
+      path: "",
+      agents: null,
+      restricted: false,
+      createFolder: false,
+      listing: null,
+      loading: true,
+      error: "",
+      pending: false,
+      requestId: null,
+      requestArgsKey: "",
+      activeIndex: -1,
+      querySeq: 0,
+      anchorX: anchorX,
+      anchorY: anchorY
+    };
+    render();
+    focusKey("room-start:path");
+    revealNarrowPanel(ui.startRoomPanelEl);
+    queryStartRoomFolders("", true);
+  }
+
+  function queryStartRoomFolders(query, immediate) {
+    var state = ui.startRoom;
+    if (!state || !portal || typeof portal.loadFolders !== "function") return;
+    clearStartRoomQueryTimer();
+    var run = function () {
+      var current = ui.startRoom;
+      if (!current) return;
+      var seq = ++current.querySeq;
+      current.loading = true;
+      portal.loadFolders(query).then(function (result) {
+        if (!ui.startRoom || ui.startRoom !== current || current.querySeq !== seq) return;
+        current.loading = false;
+        current.listing = result || null;
+        if (current.agents === null) {
+          var defAgents = list(result && result.defaults && result.defaults.agents);
+          current.agents = new Set(defAgents);
+          if (result && result.defaults && typeof result.defaults.restricted === "boolean") {
+            current.restricted = result.defaults.restricted;
+          }
+        }
+        if (!result || !result.creatable) current.createFolder = false;
+        current.activeIndex = -1;
+        render();
+      }).catch(function (error) {
+        if (!ui.startRoom || ui.startRoom !== current || current.querySeq !== seq) return;
+        current.loading = false;
+        current.error = str(error && error.message) || "Could not load folders.";
+        render();
+      });
+    };
+    if (immediate || typeof root.setTimeout !== "function" || typeof root.clearTimeout !== "function") {
+      run();
+    } else {
+      ui.startRoomQueryTimer = root.setTimeout(function () {
+        ui.startRoomQueryTimer = null;
+        run();
+      }, 100);
+    }
+  }
+
+  function matchingExistingRoom(state) {
+    var folders = list(state && state.listing && state.listing.folders);
+    var typed = str(state && state.path).trim().replace(/^~\//, "").replace(/\/+$/, "");
+    if (!typed) return null;
+    for (var i = 0; i < folders.length; i++) {
+      var entry = folders[i];
+      if (!entry || !entry.existing_room) continue;
+      if (entry.path === typed || entry.display === str(state.path).trim()) return entry;
+    }
+    return null;
+  }
+
+  async function submitStartRoom() {
+    var state = ui.startRoom;
+    if (!state || state.pending) return;
+    var trimmedPath = str(state.path).trim();
+    if (!trimmedPath) {
+      state.error = "Choose or type a folder path.";
+      render();
+      focusKey("room-start:path");
+      return;
+    }
+    var listing = state.listing;
+    if (listing && listing.server_running === false) {
+      state.error = str(listing.server_reason) || "Start the rooms server from a terminal first.";
+      render();
+      return;
+    }
+    var existing = matchingExistingRoom(state);
+    if (!existing && listing && listing.creatable && !state.createFolder) {
+      state.error = "Confirm folder creation before starting.";
+      render();
+      return;
+    }
+    var selectedAgents = state.agents ? Array.from(state.agents) : [];
+    if (!existing && selectedAgents.length === 0) {
+      state.error = "Choose at least one agent.";
+      render();
+      return;
+    }
+    var args = {
+      path: trimmedPath,
+      restricted: Boolean(state.restricted),
+      create_folder: Boolean(state.createFolder)
+    };
+    if (selectedAgents.length > 0) args.agents = selectedAgents;
+    if (state.keeper) {
+      args.keeper = state.keeper;
+      var inbox = keeperInbox(state.keeper) || state.keeperInbox;
+      if (inbox) args.keeper_inbox = inbox;
+    }
+    var argsKey = JSON.stringify(args);
+    if (state.requestArgsKey !== argsKey) {
+      state.requestId = null;
+      state.requestArgsKey = argsKey;
+    }
+    state.pending = true;
+    state.error = "";
+    render();
+    try {
+      var options = state.requestId ? { request_id: state.requestId } : {};
+      var reply = await Portal.act("room.start", args, options);
+      if (reply && reply.code === "theme_changed") return;
+      if (!reply || !reply.ok) {
+        if (ui.startRoom === state) {
+          state.pending = false;
+          if (reply && reply.retry && reply.request_id) state.requestId = reply.request_id;
+          state.error = str(reply && reply.message) || "Could not start room.";
+          render();
+        }
+        return;
+      }
+      var res = reply.result || {};
+      clearStartRoomQueryTimer();
+      ui.startRoom = null;
+      ui.startRoomPanelEl = null;
+      if (res.status === "started" && res.room_id && !data.rooms.has(res.room_id)) {
+        ui.startingSlots.set(res.room_id, {
+          roomId: res.room_id,
+          name: str(res.room) || "room",
+          keeper: res.keeper || null,
+          startedAt: Date.now()
+        });
+        if (typeof root.setTimeout === "function") {
+          root.setTimeout(function () {
+            if (ui.startingSlots.has(res.room_id)) {
+              pruneStartingSlots();
+              scheduleRender();
+            }
+          }, 15500);
+        }
+      }
+      if (str(res.note)) {
+        ui.managementNotice = str(res.note);
+        renderManagementNotice();
+      }
+      if ((res.status === "existing" || res.status === "restored") && res.room_id && data.rooms.has(res.room_id)) {
+        openRoom(res.room_id);
+        return;
+      }
+      render();
+    } catch (error) {
+      if (ui.startRoom === state) {
+        state.pending = false;
+        state.error = str(error && error.message) || "Could not start room.";
+        render();
+      }
+    }
+  }
+
+  function renderStartRoomPanel(keepers) {
+    var state = ui.startRoom;
+    if (!state) return null;
+    var view = viewport();
+    var panelW = Math.min(360, Math.max(260, view.w - 24));
+    var panel = el("section", "room-start-panel");
+    panel.id = "room-start-panel";
+    panel.setAttribute("aria-labelledby", "room-start-panel-title");
+    if (view.w >= 900) {
+      var panX = computeFleetPan();
+      var desiredLeft = state.anchorX + panX + 28;
+      if (desiredLeft + panelW > view.w - 12) desiredLeft = state.anchorX + panX - panelW - 28;
+      var clampedLeft = Math.max(12, Math.min(view.w - panelW - 12, desiredLeft));
+      var estH = 320;
+      var clampedTop = Math.max(12, Math.min(view.h - estH - 12, state.anchorY - 36));
+      place(panel, clampedLeft, clampedTop);
+    }
+    panel.appendChild(fleetPanelHeader("room-start-panel", "Start room"));
+
+    var listing = state.listing;
+    var serverDown = Boolean(listing && listing.server_running === false);
+    if (serverDown) {
+      panel.appendChild(el("p", "room-start-error", str(listing.server_reason) || "Start the rooms server from a terminal first."));
+    }
+
+    // Part 1: folder field + typeahead + explicit create opt-in
+    var fieldWrap = el("div", "room-start-field-wrap");
+    var pathInput = el("input", "room-start-path");
+    pathInput.type = "text";
+    pathInput.value = state.path;
+    pathInput.placeholder = "~/project-folder";
+    pathInput.autocomplete = "off";
+    pathInput.spellcheck = false;
+    pathInput.disabled = state.pending;
+    pathInput.setAttribute("aria-label", "Project folder");
+    keep(pathInput, "room-start:path");
+    pathInput.addEventListener("input", function () {
+      state.path = pathInput.value;
+      state.createFolder = false;
+      state.error = "";
+      queryStartRoomFolders(state.path, false);
+    });
+    pathInput.addEventListener("keydown", function (event) {
+      var folders = list(state.listing && state.listing.folders);
+      if (event.key === "ArrowDown" && folders.length) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        state.activeIndex = (state.activeIndex + 1) % folders.length;
+        render();
+        return;
+      }
+      if (event.key === "ArrowUp" && folders.length) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        state.activeIndex = state.activeIndex <= 0 ? folders.length - 1 : state.activeIndex - 1;
+        render();
+        return;
+      }
+      if (event.key === "Enter") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        if (state.activeIndex >= 0 && folders[state.activeIndex]) {
+          state.path = folders[state.activeIndex].display;
+          state.createFolder = false;
+          state.activeIndex = -1;
+          state.error = "";
+          render();
+          focusKey("room-start:path");
+          queryStartRoomFolders(state.path, true);
+          return;
+        }
+        void submitStartRoom();
+      }
+    });
+    fieldWrap.appendChild(pathInput);
+
+    if (listing && str(listing.error)) {
+      fieldWrap.appendChild(el("p", "room-start-error", listing.error));
+    }
+
+    var folders = list(listing && listing.folders);
+    if (folders.length) {
+      var ul = el("ul", "room-start-list");
+      ul.setAttribute("role", "listbox");
+      ul.setAttribute("aria-label", "Folders");
+      folders.slice(0, 12).forEach(function (entry, idx) {
+        var li = el("li");
+        var btn = el("button", "room-start-option" + (idx === state.activeIndex ? " is-active" : ""));
+        btn.type = "button";
+        btn.disabled = state.pending;
+        keep(btn, "room-start:folder:" + entry.path);
+        btn.appendChild(el("span", "room-start-option-path", entry.display));
+        var tag = entry.existing_room
+          ? (entry.existing_room.archived ? "archived" : "room")
+          : entry.source === "set" ? "set"
+          : entry.source === "launch" ? "recent" : "folder";
+        btn.appendChild(el("span", "room-start-option-tag", tag));
+        btn.addEventListener("click", function () {
+          state.path = entry.display;
+          state.createFolder = false;
+          state.activeIndex = -1;
+          state.error = "";
+          render();
+          focusKey("room-start:path");
+          queryStartRoomFolders(state.path, true);
+        });
+        li.appendChild(btn);
+        ul.appendChild(li);
+      });
+      fieldWrap.appendChild(ul);
+    }
+
+    var existing = matchingExistingRoom(state);
+    if (existing && existing.existing_room) {
+      fieldWrap.appendChild(el("p", "room-start-note", existing.existing_room.archived
+        ? "Archived room #" + existing.existing_room.name + " exists here — Restore will bring it back."
+        : "Room #" + existing.existing_room.name + " already exists here — Open will jump to it."));
+    } else if (listing && listing.creatable) {
+      var createBox = el("div", "room-start-create");
+      var createBtn = el("button", "room-start-create-btn",
+        (state.createFolder ? "✓ Creating " : "+ Create ") + listing.creatable.display);
+      createBtn.type = "button";
+      createBtn.disabled = state.pending;
+      createBtn.setAttribute("aria-pressed", state.createFolder ? "true" : "false");
+      keep(createBtn, "room-start:create");
+      createBtn.addEventListener("click", function () {
+        state.createFolder = !state.createFolder;
+        state.error = "";
+        render();
+        focusKey("room-start:create");
+      });
+      createBox.appendChild(createBtn);
+      createBox.appendChild(el("p", "room-start-create-path", "Will create: " + listing.creatable.full_path));
+      fieldWrap.appendChild(createBox);
+    }
+    panel.appendChild(fieldWrap);
+
+    // Part 2: agent toggles (+ Restricted only when it fits on one line with the agent toggles)
+    var harnessesRaw = list(listing && listing.harnesses);
+    var defaultOrder = [
+      { harness: "claude", label: "Claude", available: true, reason: null },
+      { harness: "codex", label: "Codex", available: true, reason: null },
+      { harness: "grok", label: "Grok", available: true, reason: null },
+      { harness: "antigravity", label: "Agy", available: true, reason: null }
+    ];
+    var byHarness = new Map();
+    harnessesRaw.forEach(function (h) { if (h && h.harness) byHarness.set(h.harness, h); });
+    var harnessChoices = defaultOrder.map(function (base) {
+      var liveH = byHarness.get(base.harness);
+      return liveH ? { harness: base.harness, label: base.label, available: Boolean(liveH.available), reason: liveH.reason || null } : base;
+    });
+    var opencode = byHarness.get("opencode");
+    if (opencode && opencode.available) {
+      harnessChoices.push({ harness: "opencode", label: "OpenCode", available: true, reason: null });
+    }
+    var showRestricted = harnessChoices.length <= 4 && panelW >= 340;
+    var agentsRow = el("div", "room-start-agents");
+    var selectedSet = state.agents || new Set(["claude", "codex"]);
+    harnessChoices.forEach(function (choice) {
+      var pressed = selectedSet.has(choice.harness) && choice.available;
+      var chip = el("button", "room-start-chip", choice.label);
+      chip.type = "button";
+      chip.disabled = state.pending || !choice.available;
+      chip.setAttribute("aria-pressed", pressed ? "true" : "false");
+      if (!choice.available && choice.reason) chip.title = choice.reason;
+      keep(chip, "room-start:agent:" + choice.harness);
+      chip.addEventListener("click", function () {
+        if (!state.agents) state.agents = new Set(selectedSet);
+        if (state.agents.has(choice.harness)) state.agents.delete(choice.harness);
+        else state.agents.add(choice.harness);
+        state.error = "";
+        render();
+        focusKey("room-start:agent:" + choice.harness);
+      });
+      agentsRow.appendChild(chip);
+    });
+    if (showRestricted) {
+      var resChip = el("button", "room-start-chip is-restricted", "Restricted");
+      resChip.type = "button";
+      resChip.disabled = state.pending;
+      resChip.setAttribute("aria-pressed", state.restricted ? "true" : "false");
+      resChip.title = state.restricted ? "Restricted permissions" : "Full access (click for restricted)";
+      keep(resChip, "room-start:restricted");
+      resChip.addEventListener("click", function () {
+        state.restricted = !state.restricted;
+        render();
+        focusKey("room-start:restricted");
+      });
+      agentsRow.appendChild(resChip);
+    }
+    panel.appendChild(agentsRow);
+
+    // Part 3: keeper choice + explicit access summary + Start button
+    var footer = el("div", "room-start-footer");
+    var meta = el("div", "room-start-meta");
+    if (keepers.length > 0) {
+      var select = el("select", "room-start-keeper");
+      select.disabled = state.pending;
+      select.setAttribute("aria-label", "Keeper");
+      keep(select, "room-start:keeper");
+      var noneOpt = el("option", "", "No keeper");
+      noneOpt.value = "";
+      noneOpt.selected = !state.keeper;
+      select.appendChild(noneOpt);
+      keepers.forEach(function (k) {
+        var opt = el("option", "", k.alias);
+        opt.value = k.alias;
+        opt.selected = state.keeper === k.alias;
+        select.appendChild(opt);
+      });
+      select.addEventListener("change", function () {
+        state.keeper = select.value || null;
+        state.keeperInbox = state.keeper ? keeperInbox(state.keeper) : "";
+        render();
+      });
+      meta.appendChild(select);
+    }
+    var accessText = state.restricted ? "Restricted" : "Full access";
+    meta.appendChild(el("span", "room-start-summary", keepers.length > 0 ? accessText : "No keeper · " + accessText));
+    footer.appendChild(meta);
+
+    var submitLabel = state.pending ? "Starting…"
+      : existing && existing.existing_room ? (existing.existing_room.archived ? "Restore" : "Open")
+      : "Start";
+    var needsCreateConfirm = Boolean(!existing && listing && listing.creatable && !state.createFolder);
+    var submitDisabled = state.pending || serverDown || !str(state.path).trim() ||
+      (state.loading && !listing) || needsCreateConfirm || (!existing && selectedSet.size === 0);
+    var submit = el("button", "room-start-submit", submitLabel);
+    submit.type = "button";
+    submit.disabled = submitDisabled;
+    keep(submit, "room-start:submit");
+    submit.addEventListener("click", function () { void submitStartRoom(); });
+    footer.appendChild(submit);
+    panel.appendChild(footer);
+
+    if (state.error) {
+      panel.appendChild(el("p", "room-start-error", state.error));
+    }
+    return panel;
+  }
+
+  function dismissFleetPanel(returnFocus) {
+    if (!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) return;
+    var opener = ui.startRoom ? "room-start:" + ui.startRoom.orbitKey
+      : ui.archiveOpen ? "archive:toggle" : "keeper-plus";
+    clearStartRoomQueryTimer();
+    ui.archiveOpen = false;
+    ui.keeperOpen = false;
+    ui.startRoom = null;
+    ui.archivePanelEl = null;
+    ui.keeperPanelEl = null;
+    ui.startRoomPanelEl = null;
     render();
     if (returnFocus) focusKey(opener);
   }
@@ -2218,8 +2750,10 @@
       if (ui.archiveOpen) { dismissFleetPanel(true); return; }
       ui.archiveOpen = true;
       ui.keeperOpen = false;
+      ui.startRoom = null;
       ui.archivePanelEl = null;
       ui.keeperPanelEl = null;
+      ui.startRoomPanelEl = null;
       render();
       focusKey("archive:toggle");
       revealNarrowPanel(ui.archivePanelEl);
@@ -2242,7 +2776,7 @@
       });
       panel.appendChild(rows);
       if (viewport().w >= 900) {
-        place(panel, Math.max(12, area.x + 74 + computeFleetPan()), area.y + 56);
+        place(panel, Math.max(18, area.x + 74 + computeFleetPan()), area.y + 56);
         fleetOverlaysEl.appendChild(panel);
       } else {
         box.appendChild(panel);
@@ -2268,8 +2802,10 @@
       if (ui.keeperOpen) { dismissFleetPanel(true); return; }
       ui.keeperOpen = true;
       ui.archiveOpen = false;
+      ui.startRoom = null;
       ui.archivePanelEl = null;
       ui.keeperPanelEl = null;
+      ui.startRoomPanelEl = null;
       render();
       focusKey("keeper-open:name");
       revealNarrowPanel(ui.keeperPanelEl);
@@ -2279,7 +2815,7 @@
     var panel = el("section", "keeper-open-panel");
     panel.id = "keeper-open-panel";
     panel.setAttribute("aria-labelledby", "keeper-open-panel-title");
-    place(panel, Math.max(12, area.x + 18 + computeFleetPan()), area.y + 72);
+    place(panel, Math.max(18, area.x + 18 + computeFleetPan()), area.y + 72);
     panel.appendChild(fleetPanelHeader("keeper-open-panel", "New keeper"));
     panel.appendChild(Portal.keeperOpenPicker(data, ui.keeperOpenView, rooms, render, function (node, key) {
       keep(node, "keeper-open:" + key);
@@ -3924,9 +4460,10 @@
   // Use click rather than pointerdown: a redraw on pointerdown would
   // replace the room cap (or other control) before its own click can run.
   doc.addEventListener("click", function (event) {
-    if ((!ui.archiveOpen && !ui.keeperOpen) || ui.dragging ||
-        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel")) return;
+    if ((!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) || ui.dragging ||
+        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
+    if (ui.startRoom && ui.startRoom.pending) return;
     dismissFleetPanel(false);
   });
   function containsNode(container, node) {
@@ -3999,7 +4536,7 @@
       dismissDockAnswer();
       return;
     }
-    if ((ui.archiveOpen || ui.keeperOpen) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {
+    if ((ui.archiveOpen || ui.keeperOpen || ui.startRoom) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissFleetPanel(true);
       return;

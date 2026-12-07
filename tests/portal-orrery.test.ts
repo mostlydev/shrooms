@@ -48,13 +48,14 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest).toMatchObject({ name: "orrery", title: "Orrery", api: 1, entry: "index.html" });
   expect(theme.manifest.uses.data).toEqual(["needs", "rooms", "keepers", "workers", "shared_goals", "messages"]);
   expect(theme.manifest.uses.actions).toEqual([]);
-  // Keeper history is optional: the theme reads it when the portal sends it.
-  expect(theme.manifest.optional.data).toEqual(["keeper_messages"]);
+  // Keeper history and folder lookup are optional: the theme reads them when the portal offers them.
+  expect(theme.manifest.optional.data).toEqual(["keeper_messages", "folders"]);
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
+  expect(theme.allowedData.has("folders")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
+    "worker.resume", "worker.restart", "room.up", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove",
     "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
@@ -400,6 +401,8 @@ async function loadTheme(options: {
   initialHandoff?: Record<string, unknown>;
   // Answers GET /api/v1/keepers/<alias>/messages; by default an empty conversation for the keeper's inbox.
   keeperHistory?: KeeperHistory;
+  // Answers GET /api/v1/folders?q=...
+  folders?: (query: string) => unknown;
   // An older shared client: connect() returns no keeper-thread functions.
   withoutKeeperThreads?: boolean;
 } = {}) {
@@ -450,6 +453,27 @@ async function loadTheme(options: {
     }
     if (url === "/api/v1/theme") {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, changed: true, theme: { name: "lens", title: "Lens" } }) });
+    }
+    if (url.startsWith("/api/v1/folders")) {
+      const q = new URL(url, "http://127.0.0.1").searchParams.get("q") ?? "";
+      const payload = options.folders ? options.folders(q) : {
+        api: 1,
+        home_display: "~",
+        server_running: true,
+        server_reason: null,
+        defaults: { agents: ["claude", "codex"], restricted: false, source: "pair" },
+        harnesses: [
+          { harness: "claude", label: "claude", available: true, reason: null },
+          { harness: "codex", label: "codex", available: true, reason: null },
+          { harness: "grok", label: "grok", available: true, reason: null },
+          { harness: "antigravity", label: "agy", available: true, reason: null },
+          { harness: "opencode", label: "opencode", available: false, reason: "OpenCode 2.4+ is required" }
+        ],
+        folders: [],
+        creatable: null,
+        error: null
+      };
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
     }
     const keeperMatch = /^\/api\/v1\/keepers\/([^/?]+)\/messages\?limit=\d+$/.exec(url);
     if (keeperMatch) {
@@ -3446,11 +3470,213 @@ test("top-left New keeper and Archived controls pan with the fleet and toggle in
   expect(plus.inert).toBe(false);
   expect(archiveBox.inert).toBe(false);
 
-  // CSS pans .keeper-plus and .archive-box using the shared --fleet-pan-x variable, resetting on narrow and reduced motion.
+  // CSS pans .keeper-plus and .archive-box using the shared --fleet-pan-x variable; reduced motion disables transitions, narrow resets both.
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   expect(css).toMatch(/\.keeper-plus,\s*\.archive-box\s*\{[^}]*transform:\s*translate3d\(var\(--fleet-pan-x,\s*0px\),\s*0,\s*0\);/);
   expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.keeper-plus,\s*\.archive-box\s*\{\s*transition:\s*none;\s*\}/);
   expect(css).toMatch(/@media \(max-width: 899px\)\s*\{[\s\S]*?\.keeper-plus,\s*\.archive-box\s*\{\s*transform:\s*none;\s*transition:\s*none;\s*\}/);
+});
+
+test("Story 23: each keeper ring and No keeper offers a dashed + orbital slot that opens the lean inline Start room card and transitions cleanly to a room orb", async () => {
+  const folderQueries: string[] = [];
+  const acts: Array<{ name: string; args: unknown }> = [];
+  const t = await loadTheme({
+    snapshot: fixtureSnapshot(),
+    width: 1280,
+    actions: () => [{ name: "room.start", confirm: false }, { name: "keeper.assign", confirm: false }],
+    folders: (q: string) => {
+      folderQueries.push(q);
+      if (q === "dev/fresh") {
+        return {
+          api: 1,
+          home_display: "~",
+          server_running: true,
+          server_reason: null,
+          defaults: { agents: ["claude", "codex"], restricted: false, source: "default" },
+          harnesses: [
+            { harness: "claude", label: "claude", available: true, reason: null },
+            { harness: "codex", label: "codex", available: true, reason: null },
+            { harness: "grok", label: "grok", available: true, reason: null },
+            { harness: "antigravity", label: "agy", available: false, reason: "not installed" },
+            { harness: "opencode", label: "opencode", available: false, reason: "missing" }
+          ],
+          folders: [],
+          creatable: { path: "dev/fresh", display: "~/dev/fresh", full_path: "/home/user/dev/fresh" },
+          error: null
+        };
+      }
+      return {
+        api: 1,
+        home_display: "~",
+        server_running: true,
+        server_reason: null,
+        defaults: { agents: ["claude", "codex"], restricted: false, source: "default" },
+        harnesses: [
+          { harness: "claude", label: "claude", available: true, reason: null },
+          { harness: "codex", label: "codex", available: true, reason: null },
+          { harness: "grok", label: "grok", available: true, reason: null },
+          { harness: "antigravity", label: "agy", available: false, reason: "not installed" },
+          { harness: "opencode", label: "opencode", available: false, reason: "missing" }
+        ],
+        folders: [
+          { path: "dev/existing", display: "~/dev/existing", source: "dir", existing_room: null },
+          { path: "dev/alpha", display: "~/dev/alpha", source: "room", existing_room: { id: "room-a", name: "alpha", archived: false, keeper: "keeper-one" } }
+        ],
+        creatable: null,
+        error: null
+      };
+    },
+    act: async (name: unknown, args: unknown) => {
+      acts.push({ name: String(name), args });
+      return {
+        ok: true,
+        result: {
+          status: "started",
+          room_id: "room-fresh",
+          room: "fresh",
+          canonical_path: "/home/user/dev/fresh",
+          display_path: "~/dev/fresh",
+          created_folder: true,
+          restricted: true,
+          keeper: "keeper-one",
+          workers: [{ agent: "claude", worker: "fresh-claude", action: "added", unrestricted: false }],
+          skipped: []
+        }
+      };
+    }
+  });
+
+  // Dashed + slot appears on every keeper ring AND No keeper.
+  const k1Plus = t.byKey("room-start:keeper-one")!;
+  const k2Plus = t.byKey("room-start:keeper-two")!;
+  const nonePlus = t.byKey("room-start:unassigned")!;
+  expect(k1Plus).toBeDefined();
+  expect(k2Plus).toBeDefined();
+  expect(nonePlus).toBeDefined();
+  expect(k1Plus.className).toContain("room-start-orb");
+
+  // Opening the inline card triggers read-only loadFolders with zero actions and zero fleet pan.
+  const stage = t.dom.byId.get("stage")!;
+  await t.click(k1Plus);
+  await Promise.resolve();
+  expect(folderQueries).toEqual([""]);
+  expect(acts).toEqual([]);
+  expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
+  expect(t.byKey("room-start:path")).toBeDefined();
+  // Restricted fits on one line with the 4 base agent toggles at 1280px.
+  expect(t.byKey("room-start:restricted")).toBeDefined();
+  expect(t.byKey("room-start:agent:antigravity")!.disabled).toBe(true);
+
+  // Escape dismisses cleanly with zero actions.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  expect(t.byKey("room-start:path")).toBeUndefined();
+  expect(acts).toEqual([]);
+
+  // Reopen, type a non-existent folder -> explicit create opt-in with exact full path gates Start.
+  await t.click(t.byKey("room-start:keeper-one")!);
+  await Promise.resolve();
+  const input = t.byKey("room-start:path")!;
+  input.value = "dev/fresh";
+  for (const fn of input.listeners.input ?? []) fn({});
+  await sleep(130);
+  const panel = findAll(t.roots(), hasClass("room-start-panel"))[0]!;
+  expect(panel.textContent).toContain("Will create: /home/user/dev/fresh");
+  expect(t.byKey("room-start:submit")!.disabled).toBe(true);
+
+  // Opt in to create folder, toggle Codex off, toggle Restricted on, and submit.
+  await t.click(t.byKey("room-start:create")!);
+  await t.click(t.byKey("room-start:agent:codex")!);
+  await t.click(t.byKey("room-start:restricted")!);
+  expect(t.byKey("room-start:submit")!.disabled).toBe(false);
+  await t.click(t.byKey("room-start:submit")!);
+
+  expect(acts).toEqual([{
+    name: "room.start",
+    args: {
+      path: "dev/fresh",
+      agents: ["claude"],
+      restricted: true,
+      create_folder: true,
+      keeper: "keeper-one",
+      keeper_inbox: "inbox-one"
+    }
+  }]);
+
+  // In-place placeholder occupies the slot until the real room orb arrives on SSE.
+  expect(findAll([stage], hasClass("room-start-pending"))).toHaveLength(1);
+  // Real room arrives with a held worker (e.g. fresh folder trust hold): placeholder clears and hold renders cleanly.
+  await t.pushFrame("room", {
+    id: "room-fresh",
+    name: "fresh",
+    state: "open",
+    keeper: "keeper-one",
+    agents: [{ id: "claude:fresh1", harness: "claude", state: "held", hold: { reason: "folder_trust", folder_missing: false } }],
+    goals: [],
+    blockers: []
+  });
+  expect(findAll([stage], hasClass("room-start-pending"))).toHaveLength(0);
+  const realOrb = t.byKey("room:room-fresh")!;
+  expect(realOrb).toBeDefined();
+  expect(realOrb.className).toContain("has-held");
+});
+
+test("Story 23: omits Restricted toggle when it would wrap (5 harnesses or narrow card) while naming access in summary, disables Start when server is down, and renders narrow Start room row", async () => {
+  const t = await loadTheme({
+    snapshot: fixtureSnapshot(),
+    width: 720,
+    actions: () => [{ name: "room.start", confirm: false }],
+    folders: () => ({
+      api: 1,
+      home_display: "~",
+      server_running: false,
+      server_reason: "Start the rooms server from a terminal before starting a room.",
+      defaults: { agents: ["claude", "codex"], restricted: false, source: "pair" },
+      harnesses: [
+        { harness: "claude", label: "claude", available: true, reason: null },
+        { harness: "codex", label: "codex", available: true, reason: null },
+        { harness: "grok", label: "grok", available: true, reason: null },
+        { harness: "antigravity", label: "agy", available: true, reason: null },
+        { harness: "opencode", label: "opencode", available: true, reason: null }
+      ],
+      folders: [{ path: "dev/one", display: "~/dev/one", source: "dir", existing_room: null }],
+      creatable: null,
+      error: null
+    })
+  });
+  const plus = t.byKey("room-start:keeper-one")!;
+  expect(plus.textContent).toContain("Start room");
+  await t.click(plus);
+  await Promise.resolve();
+  // 5 harnesses -> Restricted toggle omitted, but summary explicitly states "Full access".
+  expect(t.byKey("room-start:restricted")).toBeUndefined();
+  const panel = findAll(t.roots(), hasClass("room-start-panel"))[0]!;
+  expect(panel.textContent).toContain("Full access");
+  expect(panel.textContent).toContain("Start the rooms server");
+  expect(t.byKey("room-start:submit")!.disabled).toBe(true);
+});
+
+test("Story 23: New keeper draft panel stays anchored at 18px without jumping when a keeper pan occurs", async () => {
+  const snapshot = {
+    ...fixtureSnapshot(),
+    keeper_menu: SERVER_KEEPER_MENU
+  };
+  snapshot.keepers.push(
+    { alias: "keeper-three", inbox: "claude:k3", harness: "claude", reachable: true, sets: [], menu: [] } as never,
+    { alias: "keeper-four", inbox: "claude:k4", harness: "claude", reachable: true, sets: [], menu: [] } as never
+  );
+  const t = await loadTheme({
+    snapshot,
+    width: 1000,
+    actions: () => [{ name: "keeper.start", confirm: false }]
+  });
+  await t.click(t.byKey("keeper-plus")!);
+  const panelBefore = findAll(t.roots(), hasClass("keeper-open-panel"))[0]!;
+  expect(panelBefore.styles.get("left")).toBe("18px");
+  const orbits = t.dom.byId.get("stage")!.children.filter(c => c.getAttribute("data-orbit"));
+  const rightmost = [...orbits].sort((a, b) => parseFloat(b.styles.get("left")!) - parseFloat(a.styles.get("left")!))[0]!;
+  await t.click(t.byKey(`orbit:${rightmost.getAttribute("data-orbit")!}`)!);
+  const panelAfter = findAll(t.roots(), hasClass("keeper-open-panel"))[0]!;
+  expect(panelAfter.styles.get("left")).toBe("18px");
 });
 
 test("pointer-down defers background stream redraws and unchanged/message frames leave fleet and focus DOM nodes intact", async () => {

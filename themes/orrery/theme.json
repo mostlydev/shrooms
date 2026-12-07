@@ -8,7 +8,7 @@
     "actions": []
   },
   "optional": {
-    "data": ["keeper_messages"],
+    "data": ["keeper_messages", "folders"],
     "actions": [
       "blocker.answer",
       "blocker.confirm",
@@ -27,6 +27,7 @@
       "worker.restart",
       "room.up",
       "room.invite",
+      "room.start",
       "worker.pause",
       "worker.stop",
       "worker.remove",

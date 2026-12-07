@@ -47,6 +47,7 @@ Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms po
 - **Right-click** a room, member, or keeper for its actions. On touch, press and hold.
   On a keyboard, use the Menu key or Shift+F10. The **⋯** button in the sheet opens the same menu.
 - **Drag a room** onto another keeper's ring to hand it to that keeper.
+- **Click the dashed `+` on any ring** (or **+ Start room** on narrow screens) to start a room right from the fleet: pick a recent/known folder, type to browse one level at a time inside your home directory, or explicitly opt in to create one new folder level (confirming the exact path), choose agents (defaulting to your saved `tt up` selection), keep or change the ring's keeper, and select **Start**. The top-left `+` remains **New keeper**.
 
 Below 900 pixels wide, Orrery becomes a plain list. The room sheet includes a Members list
 and **+ Add member** because the member orbit is hidden.
