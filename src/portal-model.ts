@@ -13,7 +13,7 @@ import { holdAction, type StaleReason } from "./server/hold-remedy.js";
 import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
-import type { GetRoomStateResult, RoomBlocker, RoomGoal, RoomMember } from "./types.js";
+import { HUMAN_CHAT_SESSION_KIND, type GetRoomStateResult, type RoomBlocker, type RoomGoal, type RoomMember } from "./types.js";
 import { findOccupiedSeat, roomResolver, workerBelongsToRoom } from "./seat-census.js";
 import { inspectServerState } from "./server/root.js";
 import { agentLabel, checkHeadlessAgentAvailability, matchingServiceSearchPath, mergeSearchPaths, workerSearchPath } from "./cli/up-headless.js";
@@ -155,7 +155,7 @@ function blockerView(blocker: RoomBlocker) {
 }
 
 function human(member: RoomMember): boolean {
-  return member.agent_id.startsWith("human:") || member.session_kind.startsWith("human_");
+  return member.agent_id.startsWith("human:") || member.session_kind === HUMAN_CHAT_SESSION_KIND;
 }
 
 function live(member: RoomMember): boolean {

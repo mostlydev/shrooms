@@ -1271,3 +1271,48 @@ test("archive is reversible, hides retained history, and refuses background join
   expect(service.joinPath({ context_path: cwd, agent_id: "claude:explicit", reopen_archived: true }).room_id).toBe(room.room_id);
   expect(service.listRooms({ read_only: true }).rooms).toMatchObject([{ room_id: room.room_id, archived_at: null }]);
 });
+
+test("stick holder whose per-turn guardian heartbeats as human_guardian stays in room.agents and aliveByRoom", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const cwd = makeRoomFolder("venture");
+  const joined = service.joinPath({ context_path: cwd, agent_id: "agy:4f4cad99", process_metadata: { ...member("agy", 101), harness_name: "antigravity", display_name: "agy" } });
+  const roomId = joined.room_id;
+  service.joinPath({ context_path: cwd, agent_id: "claude:eac2f49a", process_metadata: { ...member("claude", 102), harness_name: "claude", display_name: "claude" } });
+  service.joinPath({ context_path: cwd, agent_id: "codex:c656d9ed", process_metadata: { ...member("codex", 103), harness_name: "codex", display_name: "codex" } });
+  // Human chat observer and human CLI participant stay excluded from room.agents.
+  service.joinPath({ context_path: cwd, agent_id: "human:operator:chat:1", process_metadata: { session_kind: "human_chat" } });
+  service.joinPath({ context_path: cwd, agent_id: OPERATOR, process_metadata: { session_kind: "human_cli" } });
+
+  // Claude claims the stick and its per-turn guardian joins/heartbeats with session_kind = "human_guardian".
+  await service.waitForTurn({ room_id: roomId, agent_id: "claude:eac2f49a", max_wait_ms: 0, auto_claim: true, allow_solo_claim: true });
+  service.joinPath({
+    context_path: cwd,
+    agent_id: "claude:eac2f49a",
+    process_metadata: { ...member("claude", 102), session_kind: "human_guardian", harness_name: "claude", display_name: "claude" }
+  });
+
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  store.addWorker({ worker_id: "venture-claude", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({
+    worker_id: "venture-claude", generation: 1, pid: 102, process_started_at: AT, pgid: 102,
+    session_id: "claude", state: "busy", started_at: AT
+  });
+
+  const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const room = snapshot.rooms.find(entry => entry.id === roomId)!;
+  expect(room.stick_holder).toBe("claude:eac2f49a");
+  expect(room.agents.map(a => ({ id: a.id, state: a.state, worker_id: a.worker_id }))).toEqual([
+    { id: "agy:4f4cad99", state: "idle", worker_id: null },
+    { id: "claude:eac2f49a", state: "stick", worker_id: "venture-claude" },
+    { id: "codex:c656d9ed", state: "idle", worker_id: null }
+  ]);
+  expect(room.counts.agents).toBe(3);
+  expect(room.counts.working).toBe(1);
+
+  // A 4th agent joining later appears in the updated snapshot while claude still holds the stick.
+  service.joinPath({ context_path: cwd, agent_id: "grok:ddd44444", process_metadata: { ...member("grok", 104), harness_name: "grok", display_name: "grok" } });
+  const afterJoin = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const updated = afterJoin.rooms.find(entry => entry.id === roomId)!;
+  expect(updated.agents.map(a => a.id)).toEqual(["agy:4f4cad99", "claude:eac2f49a", "codex:c656d9ed", "grok:ddd44444"]);
+});
