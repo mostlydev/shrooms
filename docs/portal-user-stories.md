@@ -111,16 +111,16 @@ As the operator I want to address a member without notifying everyone.
 - **Obvious** — **Yes.** A member circle addresses that member. Completion offers the same choice without leaving the composer.
 - **Automated** — [Address resolution and completion][client] and [server recipient checks][server]. Rehearse with [fake peers][e2e], step 1.
 
-### 09 · Talk privately to the room’s keeper — Works-but-not-obvious
+### 09 · Talk privately to the room’s keeper — Works
 
 As the operator I want to message the keeper from the room without posting into room chat.
 
-1. In alpha, send `/keeper message fixture-keeper unique-private-check`.
+1. In alpha, press **Message fixture-keeper privately** above the message box, type `unique-private-check` and send. Typing `/keeper message fixture-keeper unique-private-check` does the same.
 2. Open the keeper conversation and compare it with alpha.
 
 - **Screen** — The private message is visible in the keeper conversation only. An unreachable or replaced inbox is reported with the draft retained.
 - **Machine** — The addressed inbox receives the message. A replaced inbox with the same alias and the room stream receive nothing.
-- **Obvious** — **No.** The slash command is short once known, but it has no visible starting point in the room composer. The keeper name link provides a clearer, longer route.
+- **Obvious** — Yes. A room with a keeper shows **Message <keeper> privately** above the message box. Pressed, it reads **Private to <keeper> · not posted in the room** and the box holds the same `/keeper message` command a typist would write; pressing it again returns the words to the room. A room with no keeper shows nothing.
 - **Automated** — [Private draft and slash-command routing][orrery] and [transactional inbox guard][server]. Extend [fake peers][e2e], step 2, from alpha.
 
 ### 10 · Answer a blocker — Works

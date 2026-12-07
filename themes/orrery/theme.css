@@ -1364,6 +1364,23 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 
 .compose-row { display: flex; align-items: center; gap: 8px; }
 
+/* The room's keeper, addressed privately: a visible way in to what /keeper message does. */
+.compose-private {
+  align-self: flex-start;
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-edge-hi);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.compose-private:hover, .compose-private:focus-visible { color: var(--text); border-color: var(--text-3); }
+.compose-private[aria-pressed="true"] { background: var(--text); color: var(--bg-b); border-color: var(--text); font-weight: 600; }
+.compose-private:disabled { opacity: 0.6; cursor: default; }
+.compose-private[hidden] { display: none; }
+
 .compose-body {
   flex: 1;
   min-width: 0;

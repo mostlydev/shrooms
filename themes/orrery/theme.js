@@ -578,6 +578,7 @@
   var composeBody = byId("compose-body");
   var composeSend = byId("compose-send");
   var composeReason = byId("compose-reason");
+  var composePrivate = byId("compose-private");
   // The SVG namespace, read from the inline glyph so no address appears in this file.
   var glyph = byId("brand-glyph");
   var SVG_NS = glyph && glyph.namespaceURI;
@@ -1424,7 +1425,7 @@
     };
     frame = root.requestAnimationFrame(draw);
     if (drawn) frame = null;
-    if (typeof root.setTimeout === "function") timer = root.setTimeout(draw, FRAME_WAIT_MS);
+    if (!drawn && typeof root.setTimeout === "function") timer = root.setTimeout(draw, FRAME_WAIT_MS);
   }
 
   function viewport() {
@@ -4821,6 +4822,54 @@
     renderManagement();
   }
 
+  /** The room's keeper, when the words in the box can be sent to it privately; otherwise null. */
+  function roomPrivateKeeper(room) {
+    var alias = room && typeof room.keeper === "string" && room.keeper ? room.keeper : null;
+    return alias && data.keepers.get(alias) ? alias : null;
+  }
+
+  /** Whether the words in the box are already addressed to this keeper's inbox by /keeper message. */
+  function draftIsPrivateTo(alias, rawText) {
+    var slash = parseSlashKeeperMessage(rawText);
+    return Boolean(slash && slash.aliasToken && slash.aliasToken.toLowerCase() === alias.toLowerCase());
+  }
+
+  /**
+   * The visible way to write to the room's keeper without posting in the room.
+   * It puts /keeper message <alias> in front of the words, so the message goes
+   * the one checked way a typed command does. A room with no keeper shows nothing.
+   */
+  function showComposePrivate(room) {
+    if (!composePrivate) return;
+    var alias = roomPrivateKeeper(room);
+    composePrivate.hidden = !alias;
+    if (!alias) return;
+    var on = draftIsPrivateTo(alias, composeBody.value);
+    var usable = actionAvailable("keeper.message") && keeperInbox(alias) !== "";
+    composePrivate.disabled = !on && !usable;
+    composePrivate.setAttribute("aria-pressed", on ? "true" : "false");
+    composePrivate.textContent = on ? "Private to " + alias + " · not posted in the room" : "Message " + alias + " privately";
+    composePrivate.title = on ? "Only " + alias + " receives this. Click to write to the room instead."
+      : usable ? "Write to this room's keeper without posting in the room."
+        : alias + " cannot be messaged right now.";
+  }
+
+  function toggleComposePrivate() {
+    var alias = roomPrivateKeeper(roomById(ui.roomId));
+    if (!alias) return;
+    var raw = str(composeBody.value);
+    if (draftIsPrivateTo(alias, raw)) {
+      var slash = parseSlashKeeperMessage(raw);
+      composeBody.value = slash ? slash.body : "";
+    } else {
+      // Words already written become the private message, unless they were a command of their own.
+      var words = /^\s*\//.test(raw) ? "" : raw.trim();
+      composeBody.value = "/keeper message " + alias + " " + words;
+    }
+    composeEdited();
+    if (typeof composeBody.focus === "function") composeBody.focus();
+  }
+
   /** Shows on Send what a click would do with the words now in the box. */
   function showComposeSend() {
     var view = composeView();
@@ -4831,6 +4880,7 @@
       : Boolean(alias && actionAvailable("keeper.message") && keeperInbox(alias) !== "");
     var raw = str(composeBody.value);
     var planned = view ? planCompose(raw) : { kind: "empty" };
+    showComposePrivate(room);
     composeBody.setAttribute("aria-label", composeAccessibleLabel(room, alias, planned));
     composeBody.placeholder = alias
       ? "Message " + alias + "…"
@@ -5004,7 +5054,8 @@
     }
   });
   Portal.bindComposerSend(composeBody, composeSend);
-  composeBody.addEventListener("input", function () {
+  /** The words in the box changed, by typing or by a control that writes them. */
+  function composeEdited() {
     ui.composeMoved = false;
     ui.composeNote = "";
     ui.completionDismissed = false;
@@ -5027,7 +5078,9 @@
     else if (ui.keeperAlias) clearPassingNote("keeper.message", keeperMessageArgs(ui.keeperAlias, ""));
     updateCompletions();
     showComposeSend();
-  });
+  }
+  composeBody.addEventListener("input", composeEdited);
+  if (composePrivate) composePrivate.addEventListener("click", toggleComposePrivate);
   composeBody.addEventListener("click", function () { updateCompletions(); });
   composeBody.addEventListener("keyup", function (event) {
     if (event && (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End")) {

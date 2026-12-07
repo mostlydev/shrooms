@@ -126,6 +126,7 @@ Orrery's composer mirrors `tt chat` (see [Orrery theme rules](../themes/orrery/R
 - `@name` directs to a member (or multiple `@name` mentions share one message). `!@name` or `/interrupt` marks it urgent.
 - `@keeper-alias` sends a private message to a registered keeper when no room member shares that name. Clicking a member circle adds its `@mention` to the composer.
 - Typing `@` or `/` opens autocomplete above the composer (`↑`/`↓` select, `Tab`/`Enter` accept, `Escape` closes the list). Supported slash commands include `/to`, `/all`, `/interrupt`, `/go`, `/rooms`, `/bottom`, `/resolve`, `/invite`, `/keeper`, `/archive`, `/restore`, `/kick`, `/up`, and `/help`.
+- A room that has a keeper shows **Message <keeper> privately** above the composer. It puts `/keeper message <keeper>` in front of the words, so they go to that keeper's inbox and are not posted in the room; pressing it again returns the words to the room.
 - Press **Enter**, **Command+Enter**, or **Ctrl+Enter** to send; **Shift+Enter** adds a line. In a keeper's sheet, plain text sends directly to that keeper.
 Your message appears in the conversation when it has been posted.
 A short line beside Send says whether the recipient was woken.
