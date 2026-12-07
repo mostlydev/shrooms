@@ -27,6 +27,7 @@ import type { Runtime } from "./runtime.js";
 import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
 import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
+import { keeperRenameLines, keeperRenameNotice, renameKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
@@ -103,7 +104,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 }
 
 export const KEEPER_USAGE = [
-  "tt keeper list | register <alias> | unregister <alias>",
+  "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--restricted|--full] [--no-remote] | stop <alias> | restart <alias>",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
   "tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]",
@@ -144,6 +145,7 @@ export async function handleKeeperCommand(
   }
   if (action === "open") return openKeeper(runtime, parsed, alias, rest);
   if (action === "start" || action === "stop" || action === "restart") return serverKeeper(runtime, parsed, action, alias, rest);
+  if (action === "rename") return renameKeeperCommand(runtime, parsed, alias, rest);
   if (rest.length || !action || !["register", "unregister", "set", "show", "clear"].includes(action)) throw new Error(KEEPER_USAGE);
   if (Boolean(alias) !== (action === "register" || action === "unregister" || action === "set")) throw new Error(KEEPER_USAGE);
   if ((action === "set" || action === "clear") && hasOption(parsed, "agent") && isKnownHarnessCliEnv()) {
@@ -203,6 +205,33 @@ export async function handleKeeperCommand(
       : `  stale: remove with rooms keeper unregister ${inbox.alias}, or run rooms keeper register ${inbox.alias} from the new session`;
     return `${line}\n${hint}`;
   });
+}
+
+/**
+ * `keeper rename <alias> <new-alias>`: the operator gives a keeper a new name.
+ * Its rooms, conversation and session are the same ones.
+ */
+export async function renameKeeperCommand(
+  runtime: Runtime, parsed: ParsedCommand, alias: string | undefined, rest: string[],
+  deps: { insideHarness: () => boolean } = { insideHarness: () => runningInsideHarness() !== null }
+): Promise<void> {
+  if (!alias || rest.length !== 1) throw new Error(KEEPER_USAGE);
+  for (const flag of parsed.options.keys()) {
+    if (!["json", "text", "agent"].includes(flag)) throw new Error(`keeper rename takes no --${flag}.\n${KEEPER_USAGE}`);
+  }
+  if (deps.insideHarness()) throw new Error("Run rooms keeper rename from an operator shell, not inside an agent session.");
+  const identity = deriveCliIdentity(parsed);
+  const renamed = renameKeeper(resolveDataDir(), runtime.commands, identity, { alias, newAlias: rest[0]! });
+  // The session is told its new name; a keeper that cannot be reached right now reads it when it is back.
+  let told = false;
+  try {
+    const sent = await runtime.commands.messageKeeper(identity, { alias: renamed.alias, body: keeperRenameNotice(renamed) });
+    told = sent.delivery_status !== "refused";
+  } catch {
+    told = false;
+  }
+  printResult(parsed, { ...renamed, keeper_told: told }, () => [...keeperRenameLines(renamed),
+    told ? "The keeper has been told its new name." : "The keeper could not be told right now; tell it when its session is back."].join("\n"));
 }
 
 /**

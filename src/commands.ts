@@ -193,6 +193,10 @@ export class TalkingStickCommands {
     return this.service.prepareKeeperTakeover(input);
   }
 
+  renameKeeper(identity: DerivedIdentity, input: { alias: string; new_alias: string; expected_inbox?: string }) {
+    return this.service.renameKeeper({ ...input, agent_id: identity.agent_id });
+  }
+
   unregisterKeeper(identity: DerivedIdentity, alias: string, expectedInbox?: string) {
     return this.service.unregisterKeeper({ alias, agent_id: identity.agent_id,
       ...(expectedInbox === undefined ? {} : { expected_inbox: expectedInbox }),

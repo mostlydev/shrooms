@@ -57,6 +57,10 @@ export interface KeeperSessionRow {
   /** The generation this was recorded for; the entry itself outlives it. */
   generation: number;
   updated_at: string;
+  /** The name the harness's session list shows for the entry, as far as the server knows. Null until one is known. */
+  remote_title: string | null;
+  /** A name the harness would not take, so it is not asked again for the same process. */
+  remote_title_tried: string | null;
 }
 
 /** A sibling generation the room already found eligible to stop, fenced by identity and desired version. */
@@ -337,6 +341,11 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
     generation INTEGER NOT NULL,
     updated_at TEXT NOT NULL
   );`
+}, {
+  // The name the harness's own session list shows for a keeper's remote entry, so a rename can be carried there.
+  id: 13,
+  up: `ALTER TABLE keeper_sessions ADD COLUMN remote_title TEXT;
+    ALTER TABLE keeper_sessions ADD COLUMN remote_title_tried TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -440,8 +449,10 @@ export class ServerStore {
   /** Records what became of turning remote access on; an error keeps the last known entry for the next reattach. */
   recordKeeperRemote(workerId: string, alias: string, generation: number, at: string,
     remote: { remote_session_id: string; remote_url: string } | { remote_error: string } | null): void {
+    // Each new process may be asked once more for a name the last one would not take.
     this.db.prepare(`INSERT INTO keeper_sessions (worker_id, alias, generation, updated_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(worker_id) DO UPDATE SET generation = excluded.generation, updated_at = excluded.updated_at`)
+      ON CONFLICT(worker_id) DO UPDATE SET alias = excluded.alias, generation = excluded.generation, updated_at = excluded.updated_at,
+        remote_title_tried = NULL`)
       .run(workerId, alias, generation, at);
     if (remote === null) {
       this.db.prepare("UPDATE keeper_sessions SET remote_session_id = NULL, remote_url = NULL, remote_error = NULL WHERE worker_id = ?").run(workerId);
@@ -451,6 +462,28 @@ export class ServerStore {
       this.db.prepare("UPDATE keeper_sessions SET remote_session_id = ?, remote_url = ?, remote_error = NULL WHERE worker_id = ?")
         .run(remote.remote_session_id, remote.remote_url, workerId);
     }
+  }
+
+  /**
+   * Gives a keeper's record its new name. The worker, its session and its remote entry are the same ones.
+   * The entry keeps the title it had until the harness takes the new one.
+   */
+  renameKeeper(workerId: string, from: string, to: string, actor: string, at: string): void {
+    const worker = this.worker(workerId);
+    if (!worker) throw new Error(`No worker ${workerId}.`);
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    if (!spec.keeper) throw new Error(`${workerId} is not a keeper.`);
+    spec.keeper = { ...spec.keeper, alias: to };
+    this.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = ?").run(JSON.stringify(spec), workerId);
+    this.db.prepare(`UPDATE keeper_sessions SET alias = ?, remote_title = COALESCE(remote_title, ?), remote_title_tried = NULL, updated_at = ?
+      WHERE worker_id = ?`).run(to, `keeper ${from}`, at, workerId);
+    this.audit(at, actor, "keeper_renamed", workerId, { from, to });
+  }
+
+  /** Records which name the harness's session list now shows, or one it would not take. */
+  recordKeeperRemoteTitle(workerId: string, title: string, taken: boolean): void {
+    this.db.prepare(taken ? "UPDATE keeper_sessions SET remote_title = ?, remote_title_tried = NULL WHERE worker_id = ?"
+      : "UPDATE keeper_sessions SET remote_title_tried = ? WHERE worker_id = ?").run(title, workerId);
   }
 
   /** Sweeps pre-existing worker-owned rows whose worker no longer exists. */

@@ -227,6 +227,11 @@ export interface WorkerHandle {
    */
   /** Rejects with RemoteControlRefused only on the harness's own refusal; any other failure leaves the outcome unknown. */
   remoteControl?(input: { enabled: boolean; name?: string; reattach_session_id?: string }): Promise<RemoteControlEntry | null>;
+  /**
+   * Renames this session's remote entry in the harness's own session list. False means the harness
+   * would not; it rejects when the answer was lost, since the rename may still have happened.
+   */
+  renameRemoteControl?(entryId: string, title: string): Promise<boolean>;
   /** A non-model liveness check: the process, and a protocol ping where one exists. */
   probe(): Promise<"alive" | "gone" | "unknown">;
   /** Stdin EOF, then the process group, then SIGKILL after the grace. */

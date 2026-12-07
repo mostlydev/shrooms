@@ -1425,6 +1425,7 @@
     var dot = doc.createElement("span");
     dot.className = ["dot", tone, server ? "dot-server" : ""].filter(Boolean).join(" ");
     var words = info ? info.text.replace(/ · /g, ", ") : state;
+    if (server && typeof server.remote_title === "string") words += ", Claude\u2019s session list still shows " + server.remote_title;
     dot.setAttribute("role", "img");
     dot.setAttribute("aria-label", words);
     dot.title = words;
@@ -1491,6 +1492,8 @@
       view.note = "";
     }
     items.forEach(function (item) {
+      // An entry that needs something typed is shown only where the theme has a place to type it.
+      if (item.input && typeof view.ask !== "function") return;
       var key = keyOf(item);
       var catalogue = available.get(item.action);
       var confirmed = view.confirm === key;
@@ -1507,6 +1510,7 @@
       if (retainFocus) retainFocus(button, key);
       button.addEventListener("click", async function () {
         if (view.pending || button.disabled) return;
+        if (item.input) { view.ask(item); return; }
         if (catalogue.confirm && view.confirm !== key && !retry) {
           view.confirm = key;
           view.note = item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay."

@@ -105,7 +105,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "worker", usage: "/worker interrupt|steer <worker>", description: "interrupt or steer a headless worker in this room" },
   { name: "roles", usage: "/roles", description: "edit assignments and harness defaults (Tab switches scope; Enter applies)" },
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
-  { name: "keeper", usage: "/keeper [list|set|clear|start|stop|restart|actions|message|messages]", description: "show or change the room’s keeper, start or stop one on the server, or open a private keeper conversation" },
+  { name: "keeper", usage: "/keeper [list|set|clear|start|stop|restart|rename|actions|message|messages]", description: "show or change the room’s keeper, start, stop or rename one, or open a private keeper conversation" },
   { name: "up", usage: "/up [held-worker]", description: "reopen this room, optionally retry its held worker" },
   { name: "rooms", usage: "/rooms [room]", description: "browse host rooms or folders; / filter, Tab views (Ctrl+T)" },
   { name: "archive", usage: "/archive [room]", description: "hide a room without removing its history" },

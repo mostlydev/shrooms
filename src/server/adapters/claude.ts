@@ -500,6 +500,19 @@ class ClaudeHandle implements WorkerHandle {
     return { remote_session_id: id, url };
   }
 
+  async renameRemoteControl(entryId: string, title: string): Promise<boolean> {
+    // The entry's id in Claude's session list is the last part of the link remote_control answered with.
+    try {
+      const response = await this.control({ subtype: "update_cloud_session", session_id: entryId, action: "rename", title },
+        this.options.requestTimeoutMs ?? 10_000);
+      return response.status === "ok";
+    } catch (error) {
+      // A Claude Code without this request answers with an error: the name stays as it was.
+      if (error instanceof ControlError && error.phase === "rejected") return false;
+      throw error;
+    }
+  }
+
   async probe(): Promise<"alive" | "gone" | "unknown"> {
     if (!this.child?.alive()) return "gone";
     const inspection = createSystemProcessInspector().inspect(this.pid);

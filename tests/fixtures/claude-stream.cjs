@@ -44,6 +44,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       if (busy) result("error_during_execution", { terminal_reason: "aborted_streaming" });
       return;
     }
+    if (message.request.subtype === "update_cloud_session") {
+      // The session list takes a new title, refuses it, or is a Claude Code that has no such request.
+      if (mode === "rename-unsupported") return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "Unsupported control request subtype" } });
+      return out({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
+        response: mode === "rename-refused" ? { status: "refused", message: "Not now." } : { status: "ok" } } });
+    }
     if (message.request.subtype === "remote_control") {
       if (mode === "remote-silent") return;
       // An answer that names the request but not what became of it.

@@ -370,6 +370,19 @@ describe("a keeper session", () => {
     await expect(handle.remoteControl!({ enabled: false })).resolves.toBeNull();
   });
 
+  test("renames its entry in Claude's session list, and says when Claude will not", async () => {
+    const f = fixture("", keeper);
+    const handle = await f.start();
+    await expect(handle.renameRemoteControl!("remote_fixture_1", "keeper day-desk")).resolves.toBe(true);
+    expect(f.lines().filter((line) => line.request?.subtype === "update_cloud_session").map((line) => line.request)).toEqual([
+      { subtype: "update_cloud_session", session_id: "remote_fixture_1", action: "rename", title: "keeper day-desk" }]);
+    // A refusal, and a Claude Code that has no such request, both leave the old title: false, not an error.
+    const refused = await fixture("rename-refused", keeper).start();
+    await expect(refused.renameRemoteControl!("remote_fixture_1", "keeper day-desk")).resolves.toBe(false);
+    const older = await fixture("rename-unsupported", keeper).start();
+    await expect(older.renameRemoteControl!("remote_fixture_1", "keeper day-desk")).resolves.toBe(false);
+  });
+
   test("rejects a refusal and an answer that names no usable entry", async () => {
     // Only Claude's own refusal says the request did not take effect.
     const refused = await fixture("remote-refused", keeper).start();

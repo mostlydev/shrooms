@@ -136,6 +136,21 @@ or stop a keeper already starting on the server. The same thing from a terminal:
 To change a room's keeper later, choose a keeper under **Change keeper** in the room's **⋯** menu (choosing assigns at once and moves the room on the map) or drag the room onto another ring.
 **Unassign** in a keeper's menu takes a room away from it and leaves the keeper registered.
 
+## Rename a keeper
+
+Open the keeper, open its **⋯** menu, and choose **Rename**. The keeper's name becomes a field: type the
+new name and press Enter. Escape leaves the name as it was. Names are lowercase letters, digits, `-` and `_`.
+
+The keeper keeps its rooms, its saved sets and its conversation, and its session is told its new name.
+
+- **A keeper the server runs** keeps its session, with no restart. Its entry in Claude's session list is
+  renamed to `keeper <new name>` within a few seconds. If Claude does not take the new title, the
+  keeper's dot says which title Claude's list still shows; rename the entry there.
+- **A keeper in a desktop app or your own session** keeps the title its session has in that app.
+  Rename the session there if you want the two to match.
+
+The same thing from a terminal: `rooms keeper rename <name> <new-name>`, or `/keeper rename <name> <new-name>` in `rooms chat`.
+
 ## Remove a keeper
 
 Open the keeper, open its **⋯** menu, and choose **Remove keeper**. It asks once and says what will happen.

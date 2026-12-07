@@ -1270,7 +1270,8 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect(registered.starting_keepers).toEqual([]);
   expect(registered.keepers).toMatchObject([{ alias: "night-keeper",
     server: { state: "idle", restricted: true, remote: "on", remote_url: "https://remote.example/code/entry_1" },
-    menu: [{ action: "keeper.restart", label: "Restart" }, { action: "keeper.stop", label: "Remove keeper" }] }]);
+    menu: [{ action: "keeper.rename", label: "Rename", input: "new_alias", enabled: true },
+      { action: "keeper.restart", label: "Restart" }, { action: "keeper.stop", label: "Remove keeper" }] }]);
 
   // Restart and Stop ask first; a stopping keeper offers neither again.
   expect((await post("keeper.stop", { alias: "night-keeper" })).body).toMatchObject({ ok: false, code: "confirmation_required" });
@@ -1278,6 +1279,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect(store.worker("keeper-night-keeper")?.restart_next).toBeTruthy();
   expect((await post("keeper.stop", { alias: "night-keeper" }, true)).body).toEqual({ ok: true, result: { alias: "night-keeper", desired: "stopped" } });
   expect((await snapshot()).keepers[0].menu).toMatchObject([
+    { action: "keeper.rename", enabled: false, reason: "Stopping" },
     { action: "keeper.restart", enabled: false, reason: "Stopping" }, { action: "keeper.stop", enabled: false, reason: "Stopping" }]);
   expect((await post("keeper.restart", { alias: "night-keeper" }, true)).body).toMatchObject({ ok: false, code: "target_active" });
   expect((await post("keeper.stop", { alias: "desk" }, true)).body).toMatchObject({ ok: false, code: "unknown_target" });
@@ -1380,6 +1382,61 @@ test("keeper.remove unregisters the keeper that was shown, frees its rooms and l
   expect((await remove({ alias: "desk" })).body).toMatchObject({ ok: false, code: "keeper_not_found" });
 });
 
+test("keeper.rename renames the keeper that was shown in one step and its rooms keep it", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
+  const registrar = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  const register = (alias: string, session = alias) => registrar.registerKeeper({ alias, agent_id: `codex:${session}`, endpoint: {
+    transport: "codex_queue", address: session, secret: null, harness_session_id: `harness:${session}`, host_id: HOST,
+    pid: 4242, process_started_at: "exact start" } });
+  cleanups.push(() => registrar.close());
+  register("desk");
+  register("other");
+  registrar.setRoomKeeper({ room_id: room.room_id, alias: "desk", agent_id: "human:try-lead" });
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, { theme: { ...basic, manifest: { ...basic.manifest, uses: {
+    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.rename", "keeper.remove"] } } } });
+  let request = 0;
+  const rename = async (args: unknown) => {
+    const response = await rawRequest(portal.port, { method: "POST", path: "/api/v1/actions/keeper.rename",
+      headers: { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url },
+      body: JSON.stringify({ request_id: `rename-${request++}`, args }) });
+    return { status: response.status, body: JSON.parse(response.body) };
+  };
+  const snapshot = async () => JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } })).body);
+  const keeper = async (alias: string) => (await snapshot()).keepers.find((entry: { alias: string }) => entry.alias === alias);
+
+  // The keeper's menu offers Rename just before its removal entry; the new name is the one thing the operator types.
+  const shown = await keeper("desk");
+  expect(shown.menu.map((item: { action: string }) => item.action)).toEqual(["keeper.unassign", "keeper.rename", "keeper.remove"]);
+  expect(shown.menu[1]).toEqual({ action: "keeper.rename", args: { alias: "desk", inbox: shown.inbox }, label: "Rename",
+    enabled: true, reason: null, input: "new_alias" });
+
+  // Names that cannot be used are refused in plain words and nothing changes.
+  expect((await rename({ alias: "desk", inbox: shown.inbox })).status).toBe(400);
+  expect((await rename({ alias: "desk", new_alias: "other", inbox: shown.inbox })).body).toMatchObject({ ok: false, code: "keeper_alias_in_use",
+    message: "Another keeper is already called other." });
+  expect((await rename({ alias: "desk", new_alias: "two words", inbox: shown.inbox })).body).toMatchObject({ ok: false, code: "invalid_input" });
+  expect((await rename({ alias: "desk", new_alias: "bureau", inbox: "not-the-inbox-shown" })).body).toMatchObject({ ok: false, code: "keeper_changed" });
+  expect((await rename({ alias: "gone", new_alias: "bureau" })).body).toMatchObject({ ok: false, code: "keeper_not_found" });
+  expect(registrar.listKeepers().map(entry => entry.alias).sort()).toEqual(["desk", "other"]);
+
+  // One request renames it, with no confirmation step. Its room, its inbox and its conversation carry over.
+  await registrar.messageKeeper({ alias: "desk", agent_id: "human:try-lead", body: "before the rename" });
+  const renamed = await rename({ alias: "desk", new_alias: "Bureau", inbox: shown.inbox });
+  expect(renamed.body).toMatchObject({ ok: true, result: { alias: "bureau", previous_alias: "desk", server_run: false, remote_title: null } });
+  expect(registrar.getRoomKeeper(room.room_id)?.alias).toBe("bureau");
+  const after = await keeper("bureau");
+  expect(after).toMatchObject({ alias: "bureau", inbox: shown.inbox, rooms: [room.room_id] });
+  expect(await keeper("desk")).toBeUndefined();
+  const talk = registrar.readKeeperConversation("bureau", 10).messages.map(message => message.body);
+  expect(talk[0]).toBe("before the rename");
+  expect(talk.join(" ")).toContain("renamed this keeper from desk to bureau");
+  // The room's timeline says so.
+  expect(registrar.getRoomEvents({ room_id: room.room_id, limit: 20 }).map(event => event.payload?.body))
+    .toContain("Keeper desk is now called bureau");
+});
 
 test("room management removes only the selected member or stopped worker and confirms exact room deletion", async () => {
   const { service, dataDir, makeRoomDir } = makeFixture();

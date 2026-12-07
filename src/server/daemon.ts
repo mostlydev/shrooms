@@ -12,7 +12,7 @@ import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } fr
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
 import { resolveBundledSkillPath } from "../skill-install.js";
-import { keeperServerLine } from "../keeper-open.js";
+import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
@@ -228,6 +228,8 @@ export class Server {
   private readonly bootDigestMaxWaitMs: number;
   /** Ticks finished since startup reconciliation; the digest waits for the first one's folder checks. */
   private ticksSinceStartup = 0;
+  /** Keepers whose remote entry is being renamed right now. */
+  private readonly keeperTitling = new Set<string>();
   /** This startup's identity: each keeper gets at most one summary per value. */
   private bootId = "";
   /** This startup is still to be recorded in the room database for keeper summaries. */
@@ -1242,6 +1244,7 @@ export class Server {
       this.store.updateGeneration(worker.worker_id, handle.generation, { state: liveness === "unknown" ? "unknown" : reported });
       if (liveness === "unknown") this.probeUnknown.add(worker.worker_id);
       else this.probeUnknown.delete(worker.worker_id);
+      if (liveness === "alive") void this.syncKeeperRemoteTitle(worker.worker_id, handle).catch(() => undefined);
       if (liveness === "alive") {
         this.recoverMembership(worker, handle);
         this.retractOperatorDeparture(worker, handle);
@@ -1610,7 +1613,7 @@ export class Server {
       return;
     }
     const prior = this.store.keeperSession(workerId)?.remote_session_id ?? undefined;
-    const ask = (reattach?: string) => bounded(handle.remoteControl!({ enabled: true, name: `keeper ${keeper.alias}`,
+    const ask = (reattach?: string) => bounded(handle.remoteControl!({ enabled: true, name: keeperRemoteTitle(keeper.alias),
       ...(reattach ? { reattach_session_id: reattach } : {}) }), KEEPER_REMOTE_TIMEOUT_MS);
     let entry: RemoteControlEntry | null | undefined;
     try {
@@ -1623,7 +1626,39 @@ export class Server {
     if (!this.store.db.open || !this.store.worker(workerId)) return;
     this.store.recordKeeperRemote(workerId, keeper.alias, handle.generation, this.at(), entry
       ? { remote_session_id: entry.remote_session_id, remote_url: entry.url } : { remote_error: "unavailable" });
+    // A new entry carries the name it was asked for. A reattached one keeps whatever it was called.
+    if (entry && entry.remote_session_id !== prior) this.store.recordKeeperRemoteTitle(workerId, keeperRemoteTitle(keeper.alias), true);
     this.store.audit(this.at(), "server", entry ? "keeper_remote_on" : "keeper_remote_failed", workerId, { generation: handle.generation });
+  }
+
+  /**
+   * Carries a keeper's new name to its entry in the harness's session list. Asked once per name and
+   * process: a harness that will not take it leaves the old title, which status then shows.
+   */
+  private async syncKeeperRemoteTitle(workerId: string, handle: WorkerHandle): Promise<void> {
+    const keeper = this.keeperSpec(workerId);
+    const session = this.store.keeperSession(workerId);
+    if (!keeper?.remote_control || !session?.remote_url || session.remote_error || session.generation !== handle.generation ||
+        !session.remote_title || this.keeperTitling.has(workerId)) return;
+    const wanted = keeperRemoteTitle(keeper.alias);
+    if (session.remote_title === wanted || session.remote_title_tried === wanted) return;
+    const entryId = session.remote_url.split("/").pop() ?? "";
+    if (!handle.renameRemoteControl || !/^[A-Za-z0-9_-]{1,128}$/.test(entryId)) {
+      this.store.recordKeeperRemoteTitle(workerId, wanted, false);
+      return;
+    }
+    this.keeperTitling.add(workerId);
+    try {
+      const taken = await bounded(handle.renameRemoteControl(entryId, wanted), KEEPER_REMOTE_TIMEOUT_MS).catch(() => false);
+      if (!this.store.db.open || !this.store.worker(workerId)) return;
+      // Renamed again meanwhile: the next tick asks for the newer name.
+      if (this.keeperSpec(workerId)?.alias !== keeper.alias) return;
+      this.store.recordKeeperRemoteTitle(workerId, wanted, taken === true);
+      this.store.audit(this.at(), "server", taken === true ? "keeper_remote_renamed" : "keeper_remote_rename_failed", workerId,
+        { generation: handle.generation });
+    } finally {
+      this.keeperTitling.delete(workerId);
+    }
   }
 
   private bootstrapWorker(handle: WorkerHandle, workerId: string): void {

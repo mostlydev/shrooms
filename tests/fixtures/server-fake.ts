@@ -47,10 +47,21 @@ export class FakeHandle implements WorkerHandle {
   /** What each remote-control request was asked, and how the next ones answer. */
   readonly remoteCalls: Array<{ enabled: boolean; name?: string; reattach_session_id?: string }> = [];
   remote: (input: { reattach_session_id?: string }) => Promise<{ remote_session_id: string; url: string } | null> =
-    async () => ({ remote_session_id: `remote-${this.pid}`, url: `https://remote.example/${this.pid}` });
+    // Like the harness, a reattach answers with the entry it was given.
+    async (input) => input.reattach_session_id
+      ? { remote_session_id: input.reattach_session_id, url: `https://remote.example/${input.reattach_session_id.replace(/^remote-/, "")}` }
+      : { remote_session_id: `remote-${this.pid}`, url: `https://remote.example/${this.pid}` };
   async remoteControl(input: { enabled: boolean; name?: string; reattach_session_id?: string }): Promise<{ remote_session_id: string; url: string } | null> {
     this.remoteCalls.push(input);
     return this.remote(input);
+  }
+  /** Each request to rename the remote entry, and whether the harness takes the next ones. */
+  readonly renameCalls: Array<{ entry: string; title: string }> = [];
+  renameTaken: boolean | Error = true;
+  async renameRemoteControl(entry: string, title: string): Promise<boolean> {
+    this.renameCalls.push({ entry, title });
+    if (this.renameTaken instanceof Error) throw this.renameTaken;
+    return this.renameTaken;
   }
   async probe(): Promise<"alive" | "gone" | "unknown"> { return this.liveness; }
   async stop(): Promise<void> {

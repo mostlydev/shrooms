@@ -111,6 +111,56 @@ describe("a keeper the server runs", () => {
     expect(adapter.last.submitted.map((input) => input.text)).toEqual([REGISTER_LINE]);
   });
 
+  test("carries a new name to its remote entry once, and keeps the old title on record when the harness will not take it", async () => {
+    const { store, adapter, server, finishRegistration, registered } = setup();
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    await server.tick();
+    finishRegistration();
+    const handle = adapter.last;
+    // A new entry carries the name it was asked for, so there is nothing to rename.
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_title: "keeper night-desk", remote_title_tried: null });
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toEqual([]);
+
+    // The operator renames it: same record, same entry, and the next tick asks the harness for the new title.
+    store.renameKeeper("keeper-night-desk", "night-desk", "day-desk", "human:op", "t2");
+    registered.clear();
+    registered.add(`day-desk:${handle.sessionId()}:${handle.pid}:${handle.processStartedAt}`);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ alias: "day-desk", remote_title: "keeper night-desk" });
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toEqual([{ entry: String(handle.pid), title: "keeper day-desk" }]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_title: "keeper day-desk", remote_title_tried: null });
+    // Registered under its new name, it is not asked to register again, and the title is not asked for twice.
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toHaveLength(1);
+    expect(handle.submitted).toHaveLength(1);
+
+    // A harness that will not rename is asked once; the old title stays on record for status.
+    handle.renameTaken = false;
+    store.renameKeeper("keeper-night-desk", "day-desk", "dusk-desk", "human:op", "t3");
+    registered.add(`dusk-desk:${handle.sessionId()}:${handle.pid}:${handle.processStartedAt}`);
+    await server.tick();
+    await settle();
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toHaveLength(2);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ alias: "dusk-desk", remote_title: "keeper day-desk", remote_title_tried: "keeper dusk-desk" });
+
+    // A replaced process reattaches the entry under the current name and is asked once more.
+    handle.emit({ type: "exited", code: 1, signal: null });
+    store.setNextStart("keeper-night-desk", null);
+    await server.tick();
+    expect(adapter.last.remoteCalls).toEqual([{ enabled: true, name: "keeper dusk-desk", reattach_session_id: `remote-${handle.pid}` }]);
+    registered.add(`dusk-desk:${adapter.last.sessionId()}:${adapter.last.pid}:${adapter.last.processStartedAt}`);
+    await server.tick();
+    await settle();
+    expect(adapter.last.renameCalls).toEqual([{ entry: String(handle.pid), title: "keeper dusk-desk" }]);
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_title: "keeper dusk-desk", remote_title_tried: null });
+  });
+
   test("asks for a new remote entry when the earlier one cannot be reattached, and runs without one when that fails too", async () => {
     const { store, adapter, server, finishRegistration } = setup();
     await server.tick();

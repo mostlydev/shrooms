@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ProtocolError } from "./errors.js";
-import { keeperOpenAlias, planKeeperOpen } from "./keeper-open.js";
+import { keeperOpenAlias, keeperRemoteTitle, planKeeperOpen } from "./keeper-open.js";
 import type { Harness, WorkerSpec } from "./server/adapter.js";
 import { preflightWorkerExecutable } from "./server/executable.js";
 import { prepareServerRoot } from "./server/root.js";
@@ -34,12 +34,16 @@ export interface ServerKeeper {
   /** on: the link opens it. off: not asked for. unavailable: asked for and refused. pending: not answered yet. */
   remote: "on" | "off" | "unavailable" | "pending";
   remote_url: string | null;
+  /** The name the harness's session list still shows for it, when that is not yet its current name. */
+  remote_title: string | null;
 }
 
 interface KeeperRow {
   worker_id: string; spec_json: string; desired: ServerKeeper["desired"]; hold_reason: HoldReason | null;
   state: string | null; generation: number | null; remote_url: string | null; remote_error: string | null; remote_generation: number | null;
+  remote_title?: string | null;
 }
+
 
 function view(row: KeeperRow): ServerKeeper | null {
   let spec: WorkerSpec;
@@ -52,11 +56,13 @@ function view(row: KeeperRow): ServerKeeper | null {
   return {
     alias: spec.keeper.alias, harness: spec.harness, worker_id: row.worker_id, desired: row.desired, hold_reason: row.hold_reason, state: row.state,
     restricted: !hasUnrestrictedPermissions(spec.permissions),
-    remote, remote_url: remote === "on" ? row.remote_url : null
+    remote, remote_url: remote === "on" ? row.remote_url : null,
+    remote_title: spec.keeper.remote_control && row.remote_url && row.remote_title && row.remote_title !== keeperRemoteTitle(spec.keeper.alias)
+      ? row.remote_title : null
   };
 }
 
-const KEEPER_ROWS = `SELECT w.worker_id, w.spec_json, w.desired, w.hold_reason, k.remote_url, k.remote_error,
+const KEEPER_ROWS = `SELECT w.worker_id, w.spec_json, w.desired, w.hold_reason, k.remote_url, k.remote_error, k.remote_title,
   k.generation AS remote_generation, g.state, g.generation
   FROM workers w LEFT JOIN keeper_sessions k ON k.worker_id = w.worker_id
   LEFT JOIN generations g ON g.worker_id = w.worker_id AND g.ended_at IS NULL
@@ -76,7 +82,14 @@ export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = proc
   try {
     const db = openSqlite(database, { readonly: true, timeout: 25 });
     try {
-      return db.prepare<[], KeeperRow>(KEEPER_ROWS).all().map(view).filter((keeper): keeper is ServerKeeper => keeper !== null);
+      let rows: KeeperRow[];
+      try {
+        rows = db.prepare<[], KeeperRow>(KEEPER_ROWS).all();
+      } catch {
+        // A server that has not restarted since the update has no title column yet.
+        rows = db.prepare<[], KeeperRow>(KEEPER_ROWS.replace(" k.remote_title,", "")).all();
+      }
+      return rows.map(view).filter((keeper): keeper is ServerKeeper => keeper !== null);
     } finally {
       db.close();
     }
@@ -96,10 +109,10 @@ function openStore(dataDir: string, env: NodeJS.ProcessEnv): ServerStore {
   return new ServerStore(serverDatabasePath(prepareServerRoot(dataDir, env).dir));
 }
 
+/** The keeper with this name. A renamed keeper keeps the record it started with, so the name is read from the record. */
 function current(store: ServerStore, alias: string): ServerKeeper | null {
-  const row = store.db.prepare<[string], KeeperRow>(KEEPER_ROWS.replace("WHERE w.worker_id LIKE 'keeper-%'", "WHERE w.worker_id = ?"))
-    .get(serverKeeperWorkerId(alias));
-  return row ? view(row) : null;
+  const name = keeperOpenAlias(alias);
+  return store.db.prepare<[], KeeperRow>(KEEPER_ROWS).all().map(view).find(keeper => keeper?.alias === name) ?? null;
 }
 
 function ensureFolder(folder: string): void {
@@ -167,7 +180,8 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
       return { status: "resumed", keeper: current(store, alias)! };
     }
     if (store.worker(workerId)) {
-      throw new ProtocolError("invalid_input", `A worker named ${workerId} already exists and is not a keeper. Choose another name.`);
+      // Either some other worker, or the record of a keeper that started with this name and was renamed since.
+      throw new ProtocolError("invalid_input", `The server already has a record named ${workerId}. Choose another name.`);
     }
     if (input.registration) {
       throw new ProtocolError("keeper_alias_in_use", input.registration.reachable
@@ -238,6 +252,33 @@ export function restartServerKeeper(dataDir: string, input: { alias: string; act
   }
 }
 
+/**
+ * Renames a keeper the server runs. Its record, session and remote entry are
+ * the same ones. `renameRegistration` renames its registered inbox inside the
+ * same server write, so a refusal there leaves the server's record as it was.
+ * The server then asks the harness to rename the entry in its session list.
+ */
+export function renameServerKeeper(dataDir: string, input: {
+  alias: string; newAlias: string; actor: string; renameRegistration: (from: string, to: string) => void;
+  env?: NodeJS.ProcessEnv; now?: () => string;
+}): ServerKeeper {
+  const next = keeperOpenAlias(input.newAlias);
+  const store = openStore(dataDir, input.env ?? process.env);
+  try {
+    return store.transaction(() => {
+      const keeper = existingKeeper(store, input.alias);
+      if (keeper.desired === "stopped") throw new ProtocolError("target_active", `Keeper ${keeper.alias} is stopping and cannot be renamed.`);
+      if (next === keeper.alias) throw new ProtocolError("invalid_input", `The keeper is already called ${next}.`);
+      if (current(store, next)) throw new ProtocolError("keeper_alias_in_use", `Another keeper is already called ${next}.`);
+      store.renameKeeper(keeper.worker_id, keeper.alias, next, input.actor, (input.now ?? (() => new Date().toISOString()))());
+      input.renameRegistration(keeper.alias, next);
+      return current(store, next)!;
+    });
+  } finally {
+    store.close();
+  }
+}
+
 /** One line of status for a keeper the server runs. */
 export function serverKeeperLine(keeper: ServerKeeper): string {
   const state = keeper.desired === "stopped" ? "stopping"
@@ -245,5 +286,7 @@ export function serverKeeperLine(keeper: ServerKeeper): string {
   const remote = keeper.remote === "on" ? `Remote Control ${keeper.remote_url}`
     : keeper.remote === "off" ? "Remote Control off"
       : keeper.remote === "unavailable" ? "Remote Control unavailable" : "Remote Control pending";
-  return `server-run · ${state} · ${keeper.restricted ? "restricted" : "full access"} · ${remote}`;
+  // A rename the harness has not taken, or will not take, leaves the old title in its list.
+  const title = keeper.remote_title ? ` · Claude's session list still shows "${keeper.remote_title}"` : "";
+  return `server-run · ${state} · ${keeper.restricted ? "restricted" : "full access"} · ${remote}${title}`;
 }
