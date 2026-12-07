@@ -146,7 +146,7 @@
           var topLane = Math.min(CAPTION_H, h);
           var orbitH = Math.max(0, h - topLane);
           var radius = Math.min(w, orbitH) / 2 - pad;
-          cells[i2] = { cx: x + w / 2, cy: y + topLane + orbitH / 2, R: radius, w: w };
+          cells[i2] = { cx: x + w / 2, cy: y + topLane + orbitH / 2, R: radius, w: w, x: x, y: y, h: h, topLane: topLane };
           score = Math.min(score, radius / needs[i2]);
           spare += Math.min(radius / needs[i2], 3);
           x += w;
@@ -160,9 +160,75 @@
     return best;
   }
 
+  function startSlotDiameter(orbD) {
+    return Math.min(48, Math.max(34, orbD * 0.72));
+  }
+
+  function circleBoxClearance(cx, cy, radius, box) {
+    if (!box) return Infinity;
+    var nearestX = Math.max(box.left, Math.min(cx, box.right));
+    var nearestY = Math.max(box.top, Math.min(cy, box.bottom));
+    return Math.hypot(cx - nearestX, cy - nearestY) - radius;
+  }
+
+  function placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, captionBox) {
+    var minX = Math.max(slotR + 6, cell.x + slotR + 4);
+    var maxX = Math.min(W - slotR - 6, cell.x + cell.w - slotR - 4);
+    var minY = Math.max(slotR + 6, cell.y + slotR + 4);
+    var maxY = Math.min(H - slotR - 6, cell.y + cell.h - slotR - 4);
+    var clampPt = function (pt) {
+      return {
+        x: minX <= maxX ? Math.max(minX, Math.min(maxX, pt.x)) : (minX + maxX) / 2,
+        y: minY <= maxY ? Math.max(minY, Math.min(maxY, pt.y)) : (minY + maxY) / 2
+      };
+    };
+    var outerDist = r + orbHalf + slotR + 8;
+    var tightDist = r + orbHalf + slotR + 4;
+    var candidates = [];
+    [45, 135, 315, 225, 90, 270].forEach(function (deg) {
+      candidates.push(clampPt(polar(cell.cx, cell.cy, outerDist, deg)));
+      candidates.push(clampPt(polar(cell.cx, cell.cy, tightDist, deg)));
+    });
+    candidates.push(clampPt({ x: cell.x + cell.w - slotR - 4, y: cell.y + cell.topLane + slotR + 4 }));
+    candidates.push(clampPt({ x: cell.x + cell.w - slotR - 4, y: cell.y + cell.h - slotR - 4 }));
+    candidates.push(clampPt({ x: cell.x + slotR + 4, y: cell.y + cell.topLane + slotR + 4 }));
+    candidates.push(clampPt({ x: cell.x + slotR + 4, y: cell.y + cell.h - slotR - 4 }));
+
+    var best = null;
+    candidates.forEach(function (pt, idx) {
+      var minRoomClear = Infinity;
+      for (var i = 0; i < rooms.length; i++) {
+        var clear = Math.hypot(pt.x - rooms[i].x, pt.y - rooms[i].y) - (orbHalf + slotR);
+        if (clear < minRoomClear) minRoomClear = clear;
+        var labelClear = circleBoxClearance(pt.x, pt.y, slotR, {
+          left: rooms[i].x - Math.max(orbHalf, 38),
+          right: rooms[i].x + Math.max(orbHalf, 38),
+          top: rooms[i].y + orbHalf,
+          bottom: rooms[i].y + orbHalf + LABEL_H
+        });
+        if (labelClear < minRoomClear) minRoomClear = labelClear;
+      }
+      var capClear = circleBoxClearance(pt.x, pt.y, slotR, captionBox);
+      var minClear = Math.min(minRoomClear, capClear);
+      var avoidsTopLeft = !(pt.x - slotR < 220 && pt.y - slotR < 110);
+      var clearOk = minClear >= 8;
+      var tightOk = minClear >= 4;
+      if (!best ||
+        (clearOk && !best.clearOk) ||
+        (clearOk && best.clearOk && avoidsTopLeft && !best.avoidsTopLeft) ||
+        (!clearOk && !best.clearOk && (
+          (tightOk && !best.tightOk) ||
+          (tightOk === best.tightOk && minClear > best.minClear + 0.5)
+        ))) {
+        best = { x: pt.x, y: pt.y, minClear: minClear, clearOk: clearOk, tightOk: tightOk, avoidsTopLeft: avoidsTopLeft };
+      }
+    });
+    return { x: best.x, y: best.y, detached: true };
+  }
+
   /**
    * Places orbits and their rooms inside a width x height stage.
-   * orbits: [{ id, count }]. Returns positions relative to the stage's top left.
+   * orbits: [{ id, count, hasStartSlot? }]. Returns positions relative to the stage's top left.
    */
   function computeFleetLayout(orbits, width, height) {
     var W = Math.max(0, Number(width) || 0);
@@ -178,7 +244,7 @@
       var minR = Math.max(S * 0.85, 68 * scale);
       var emptyMinR = Math.max(minR, 88 * scale);
       var needs = list.map(function (orbit) {
-        var count = Math.max(0, orbit.count | 0);
+        var count = Math.max(0, orbit.count | 0) + (orbit.hasStartSlot ? 1 : 0);
         return neededRadius(count, S, count === 0 ? emptyMinR : minR);
       });
       var packed = packOrbits(needs, W, H, pad);
@@ -188,25 +254,60 @@
     var result = { scale: chosen.scale, orbD: chosen.D, spacing: chosen.S, orbits: [] };
     list.forEach(function (orbit, index) {
       var cell = chosen.packed.cells[index];
-      var count = Math.max(0, orbit.count | 0);
+      var baseCount = Math.max(0, orbit.count | 0);
+      var hasSlot = Boolean(orbit.hasStartSlot);
       var r = Math.max(0, Math.min(cell.R, chosen.needs[index] * 1.15));
-      var placed = ringsFor(count, r, chosen.S);
-      if (placed.overflow > 0 && placed.rings.length > 0) placed.rings[placed.rings.length - 1].n += placed.overflow;
+      var orbHalf = chosen.D / 2;
+      var slotD = startSlotDiameter(chosen.D);
+      var slotR = slotD / 2;
+      var minSlotGap = orbHalf + slotR + 4;
+      var placeRingPoints = function (countToPlace) {
+        var placed = ringsFor(countToPlace, r, chosen.S);
+        var overflow = placed.overflow;
+        if (placed.overflow > 0 && placed.rings.length > 0) placed.rings[placed.rings.length - 1].n += placed.overflow;
+        var pts = [];
+        placed.rings.forEach(function (ring, ringIndex) {
+          var startDeg = ring.n === 1 ? (ringIndex === 0 ? 0 : 180) : -180 / ring.n + (ringIndex % 2 ? 180 / ring.n : 0);
+          for (var j = 0; j < ring.n; j++) {
+            var point = polar(cell.cx, cell.cy, ring.r, startDeg + 360 * j / ring.n);
+            pts.push({ x: point.x, y: point.y });
+          }
+        });
+        return { points: pts, overflow: overflow };
+      };
       var rooms = [];
-      placed.rings.forEach(function (ring, ringIndex) {
-        var startDeg = ring.n === 1 ? (ringIndex === 0 ? 0 : 180) : -180 / ring.n + (ringIndex % 2 ? 180 / ring.n : 0);
-        for (var j = 0; j < ring.n; j++) {
-          var point = polar(cell.cx, cell.cy, ring.r, startDeg + 360 * j / ring.n);
-          rooms.push({ x: point.x, y: point.y });
+      var startSlot = null;
+      var needsDetachedSlot = false;
+      if (!hasSlot) {
+        rooms = placeRingPoints(baseCount).points;
+      } else {
+        var withSlot = placeRingPoints(baseCount + 1);
+        var slotPt = withSlot.points[baseCount];
+        var fitsOnRing = Boolean(slotPt) && withSlot.overflow === 0;
+        if (fitsOnRing) {
+          for (var si = 0; si < baseCount; si++) {
+            if (Math.hypot(slotPt.x - withSlot.points[si].x, slotPt.y - withSlot.points[si].y) < minSlotGap) {
+              fitsOnRing = false;
+              break;
+            }
+          }
         }
-      });
-      var topMost = rooms.reduce(function (top, room) {
+        if (fitsOnRing) {
+          rooms = withSlot.points.slice(0, baseCount);
+          startSlot = { x: slotPt.x, y: slotPt.y, detached: false };
+        } else {
+          rooms = placeRingPoints(baseCount).points;
+          needsDetachedSlot = true;
+        }
+      }
+      var ringItems = startSlot && !startSlot.detached ? rooms.concat([startSlot]) : rooms;
+      var topMost = ringItems.reduce(function (top, room) {
         return Math.min(top, room.y - cell.cy - chosen.D / 2);
       }, -r);
       var captionTop = topMost - 32;
       var capHalfW = chosen.D / 2;
       var bestCenter = { y: 0, w: 0, compact: false };
-      if (rooms.length === 0 && r >= 44) {
+      if (ringItems.length === 0 && r >= 44) {
         var innerW = Math.floor(Math.min(220, Math.max(0, r * 2 - 24)));
         bestCenter = { y: 0, w: innerW, compact: innerW < 156 };
       } else if (r >= 48) {
@@ -223,9 +324,9 @@
             var farY = Math.abs(cy) + chipHalfH;
             if (farY >= r - edgePad) continue;
             var clearHalfW = Math.sqrt(Math.max(0, (r - edgePad) * (r - edgePad) - farY * farY));
-            for (var ri = 0; ri < rooms.length; ri++) {
-              var rx = rooms[ri].x - cell.cx;
-              var ry = rooms[ri].y - cell.cy;
+            for (var ri = 0; ri < ringItems.length; ri++) {
+              var rx = ringItems[ri].x - cell.cx;
+              var ry = ringItems[ri].y - cell.cy;
               var roomTop = ry - chosen.D / 2 - 3;
               var roomBottom = ry + chosen.D / 2 + LABEL_H + 3;
               if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
@@ -250,8 +351,16 @@
           else bestCenter = { y: normalFit.y, w: normalFit.w, compact: normalFit.w < 132 };
         }
       }
-      result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms,
-        captionTop: captionTop, captionWidth: Math.max(0, Math.min(170, cell.w - 12)),
+      var captionWidth = Math.max(0, Math.min(170, cell.w - 12));
+      if (needsDetachedSlot) {
+        var isCenteredGuess = bestCenter.w >= 64;
+        var capBox = isCenteredGuess
+          ? { left: cell.cx - bestCenter.w / 2, right: cell.cx + bestCenter.w / 2, top: cell.cy + bestCenter.y - 15, bottom: cell.cy + bestCenter.y + 15 }
+          : { left: cell.cx - captionWidth / 2, right: cell.cx + captionWidth / 2, top: cell.cy + captionTop, bottom: cell.cy + captionTop + 26 };
+        startSlot = placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, capBox);
+      }
+      result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms, startSlot: startSlot,
+        captionTop: captionTop, captionWidth: captionWidth,
         centerWidth: bestCenter.w, centerY: bestCenter.y, centerCompact: bestCenter.compact });
     });
     return result;
@@ -2117,7 +2226,7 @@
     var layout = computeFleetLayout(orbits.map(function (orbit) {
       var orbitKey = orbit.alias || UNASSIGNED;
       var pendingCount = (startingByOrbit.get(orbitKey) || []).length;
-      return { id: orbit.id, count: orbit.rooms.length + pendingCount + (startable ? 1 : 0) };
+      return { id: orbit.id, count: orbit.rooms.length + pendingCount, hasStartSlot: startable };
     }), area.w, area.h);
     ui.layout = { orbits: [] };
     orbits.forEach(function (orbit, index) {
@@ -2131,6 +2240,11 @@
         var rSpot = pos.rooms[ri];
         leftBound = Math.min(leftBound, area.x + rSpot.x - orbHalf - 8);
         rightBound = Math.max(rightBound, area.x + rSpot.x + orbHalf + 8);
+      }
+      if (pos.startSlot) {
+        var slotHalf = startSlotDiameter(layout.orbD) / 2;
+        leftBound = Math.min(leftBound, area.x + pos.startSlot.x - slotHalf - 8);
+        rightBound = Math.max(rightBound, area.x + pos.startSlot.x + slotHalf + 8);
       }
       ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r, left: leftBound, right: rightBound });
       var orbitKey = orbit.alias || UNASSIGNED;
@@ -2211,12 +2325,13 @@
         roomsUl.appendChild(item);
       });
       if (startable) {
-        var startSpot = pos.rooms[orbit.rooms.length + pendingHere.length];
+        var startSpot = pos.startSlot;
         if (startSpot) {
           var isOpenHere = Boolean(ui.startRoom && ui.startRoom.orbitKey === orbitKey);
           var startLi = el("li", "orbit-room orbit-room-start");
           var startBtn = el("button", "invite-orb room-start-orb" +
-            (layout.scale < 0.75 ? " is-small" : "") + (isOpenHere ? " is-open" : ""));
+            (layout.scale < 0.75 ? " is-small" : "") + (isOpenHere ? " is-open" : "") +
+            (startSpot.detached ? " is-detached" : ""));
           startBtn.type = "button";
           startBtn.appendChild(el("span", "room-start-plus-glyph", "+"));
           startBtn.appendChild(el("span", "room-start-narrow-label", "Start room"));
@@ -2226,7 +2341,8 @@
           startBtn.setAttribute("aria-expanded", isOpenHere ? "true" : "false");
           startBtn.setAttribute("aria-controls", "room-start-panel");
           startBtn.setAttribute("data-orbit-start", orbitKey);
-          startBtn.style.setProperty("--orb-d", px(Math.min(48, Math.max(34, layout.orbD * 0.72))));
+          if (startSpot.detached) startBtn.setAttribute("data-detached", "true");
+          startBtn.style.setProperty("--orb-d", px(startSlotDiameter(layout.orbD)));
           keep(startBtn, "room-start:" + orbitKey);
           place(startBtn, startSpot.x - pos.x + pos.r, startSpot.y - pos.y + pos.r);
           var anchorX = area.x + startSpot.x;
@@ -2295,8 +2411,11 @@
       path: "",
       agents: null,
       restricted: false,
+      restrictedTouched: false,
+      defaultsLoaded: false,
       createFolder: false,
       listing: null,
+      listingQuery: null,
       loading: true,
       error: "",
       pending: false,
@@ -2317,6 +2436,8 @@
     var state = ui.startRoom;
     if (!state || !portal || typeof portal.loadFolders !== "function") return;
     clearStartRoomQueryTimer();
+    state.loading = true;
+    syncStartRoomSubmitButton();
     var run = function () {
       var current = ui.startRoom;
       if (!current) return;
@@ -2326,10 +2447,14 @@
         if (!ui.startRoom || ui.startRoom !== current || current.querySeq !== seq) return;
         current.loading = false;
         current.listing = result || null;
-        if (current.agents === null) {
-          var defAgents = list(result && result.defaults && result.defaults.agents);
-          current.agents = new Set(defAgents);
-          if (result && result.defaults && typeof result.defaults.restricted === "boolean") {
+        current.listingQuery = query;
+        if (!current.defaultsLoaded && result && typeof result === "object") {
+          current.defaultsLoaded = true;
+          if (current.agents === null) {
+            var defAgents = list(result && result.defaults && result.defaults.agents);
+            current.agents = new Set(defAgents);
+          }
+          if (!current.restrictedTouched && result && result.defaults && typeof result.defaults.restricted === "boolean") {
             current.restricted = result.defaults.restricted;
           }
         }
@@ -2393,44 +2518,62 @@
     return chosen.filter(function (h) { return availableSet.has(h); });
   }
 
-  async function submitStartRoom() {
-    var state = ui.startRoom;
-    if (!state || state.pending) return;
+  function startRoomSubmitState(state) {
+    if (!state || state.pending) return { allowed: false, reason: "" };
     var trimmedPath = str(state.path).trim();
-    if (!trimmedPath) {
-      state.error = "Choose or type a folder path.";
-      render();
-      focusKey("room-start:path");
-      return;
+    if (!trimmedPath) return { allowed: false, reason: "Choose or type a folder path." };
+    if (!state.defaultsLoaded || !state.listing || state.loading || state.listingQuery !== state.path) {
+      return { allowed: false, reason: "" };
     }
     var listing = state.listing;
-    if (listing && listing.server_running === false) {
-      state.error = str(listing.server_reason) || "Start the rooms server from a terminal first.";
-      render();
-      return;
+    if (listing.server_running === false) {
+      return { allowed: false, reason: str(listing.server_reason) || "Start the rooms server from a terminal first." };
+    }
+    if (state.keeper && !state.keeperInbox) {
+      return { allowed: false, reason: "Selected keeper has no pinned inbox — choose a keeper again or No keeper." };
     }
     var existing = matchingExistingRoom(state);
-    if (!existing && listing && listing.creatable && !state.createFolder) {
-      state.error = "Confirm folder creation before starting.";
-      render();
-      return;
+    if (!existing && listing.creatable && !state.createFolder) {
+      return { allowed: false, reason: "Confirm folder creation before starting." };
     }
     var selectedAgents = selectedAvailableAgents(state);
     if (!existing && selectedAgents.length === 0) {
-      state.error = "Choose at least one available agent.";
-      render();
+      return { allowed: false, reason: "Choose at least one available agent." };
+    }
+    return {
+      allowed: true,
+      reason: "",
+      trimmedPath: trimmedPath,
+      existing: existing,
+      selectedAgents: selectedAgents
+    };
+  }
+
+  function syncStartRoomSubmitButton() {
+    var btn = keyed.get("room-start:submit");
+    if (btn && ui.startRoom) btn.disabled = !startRoomSubmitState(ui.startRoom).allowed;
+  }
+
+  async function submitStartRoom() {
+    var state = ui.startRoom;
+    var check = startRoomSubmitState(state);
+    if (!check.allowed) {
+      if (state && !state.pending && check.reason) {
+        state.error = check.reason;
+        render();
+        if (!str(state.path).trim()) focusKey("room-start:path");
+      }
       return;
     }
     var args = {
-      path: trimmedPath,
+      path: check.trimmedPath,
       restricted: Boolean(state.restricted),
       create_folder: Boolean(state.createFolder)
     };
-    if (selectedAgents.length > 0) args.agents = selectedAgents;
+    if (check.selectedAgents.length > 0) args.agents = check.selectedAgents;
     if (state.keeper) {
       args.keeper = state.keeper;
-      var inbox = keeperInbox(state.keeper) || state.keeperInbox;
-      if (inbox) args.keeper_inbox = inbox;
+      args.keeper_inbox = state.keeperInbox;
     }
     var argsKey = JSON.stringify(args);
     if (state.requestArgsKey !== argsKey) {
@@ -2549,6 +2692,7 @@
         return;
       }
       if (event.key === "Enter") {
+        if (event.isComposing || event.keyCode === 229) return;
         if (typeof event.preventDefault === "function") event.preventDefault();
         if (state.activeIndex >= 0 && folders[state.activeIndex]) {
           state.path = folders[state.activeIndex].display;
@@ -2560,7 +2704,7 @@
           queryStartRoomFolders(state.path, true);
           return;
         }
-        void submitStartRoom();
+        if (startRoomSubmitState(state).allowed) void submitStartRoom();
       }
     });
     fieldWrap.appendChild(pathInput);
@@ -2636,7 +2780,7 @@
       var pressed = selectedSet.has(choice.harness) && choice.available;
       var chip = el("button", "room-start-chip", choice.label);
       chip.type = "button";
-      chip.disabled = state.pending || !choice.available;
+      chip.disabled = state.pending || !state.defaultsLoaded || !choice.available;
       chip.setAttribute("aria-pressed", pressed ? "true" : "false");
       if (!choice.available && choice.reason) chip.title = choice.reason;
       keep(chip, "room-start:agent:" + choice.harness);
@@ -2653,12 +2797,13 @@
     if (showRestrictedOnRow) {
       var resChip = el("button", "room-start-chip is-restricted", "Restricted");
       resChip.type = "button";
-      resChip.disabled = state.pending;
+      resChip.disabled = state.pending || !state.defaultsLoaded;
       resChip.setAttribute("aria-pressed", state.restricted ? "true" : "false");
       resChip.title = state.restricted ? "Restricted permissions" : "Full access (click for restricted)";
       keep(resChip, "room-start:restricted");
       resChip.addEventListener("click", function () {
         state.restricted = !state.restricted;
+        state.restrictedTouched = true;
         render();
         focusKey("room-start:restricted");
       });
@@ -2698,12 +2843,13 @@
       if (keepers.length === 0) meta.appendChild(el("span", "room-start-summary", "No keeper"));
       var accessBtn = el("button", "room-start-summary-btn", accessText);
       accessBtn.type = "button";
-      accessBtn.disabled = state.pending;
+      accessBtn.disabled = state.pending || !state.defaultsLoaded;
       accessBtn.setAttribute("aria-pressed", state.restricted ? "true" : "false");
       accessBtn.title = state.restricted ? "Restricted permissions (click for full access)" : "Full access (click for restricted)";
       keep(accessBtn, "room-start:restricted");
       accessBtn.addEventListener("click", function () {
         state.restricted = !state.restricted;
+        state.restrictedTouched = true;
         render();
         focusKey("room-start:restricted");
       });
@@ -2714,9 +2860,7 @@
     var submitLabel = state.pending ? "Starting…"
       : existing && existing.existing_room ? (existing.existing_room.archived ? "Restore" : "Open")
       : "Start";
-    var needsCreateConfirm = Boolean(!existing && listing && listing.creatable && !state.createFolder);
-    var submitDisabled = state.pending || serverDown || !str(state.path).trim() ||
-      (state.loading && !listing) || needsCreateConfirm || (!existing && availableSelected.length === 0);
+    var submitDisabled = !startRoomSubmitState(state).allowed;
     var submit = el("button", "room-start-submit", submitLabel);
     submit.type = "button";
     submit.disabled = submitDisabled;
@@ -2727,6 +2871,8 @@
 
     if (state.error) {
       panel.appendChild(el("p", "room-start-error", state.error));
+    } else if (state.keeper && !state.keeperInbox) {
+      panel.appendChild(el("p", "room-start-error", "Selected keeper has no pinned inbox — choose a keeper again or No keeper."));
     }
     return panel;
   }

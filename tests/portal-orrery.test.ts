@@ -1600,14 +1600,23 @@ interface FleetLayout {
   scale: number;
   orbD: number;
   spacing: number;
-  orbits: Array<{ id: string; x: number; y: number; r: number; captionTop: number; captionWidth: number; rooms: Array<{ x: number; y: number }> }>;
+  orbits: Array<{
+    id: string;
+    x: number;
+    y: number;
+    r: number;
+    captionTop: number;
+    captionWidth: number;
+    rooms: Array<{ x: number; y: number }>;
+    startSlot?: { x: number; y: number; detached: boolean } | null;
+  }>;
 }
 
 async function layoutApi() {
   const { context } = await loadTheme();
   return (context as unknown as {
     RoomsOrrery: {
-      computeFleetLayout(orbits: Array<{ id: string; count: number }>, w: number, h: number): FleetLayout;
+      computeFleetLayout(orbits: Array<{ id: string; count: number; hasStartSlot?: boolean }>, w: number, h: number): FleetLayout;
       computeFocusLayout(count: number, w: number, h: number): {
         cx: number; cy: number; r: number; coreD: number; satD: number; scale: number; captionMaxW: number;
         members: Array<{ x: number; y: number }>;
@@ -3821,4 +3830,133 @@ test("stage and focus signatures invalidate on individual member arc state trans
     ]
   });
   expect(queueBadge()).toBe("3");
+});
+
+test("Story 23: Enter cannot start a room before saved defaults and current listing load, or while composing", async () => {
+  const acts: unknown[] = [];
+  let resolveInitial!: (value: unknown) => void;
+  let resolveTyped!: (value: unknown) => void;
+  const t = await loadTheme({
+    snapshot: fixtureSnapshot(), width: 1280,
+    actions: () => [{ name: "room.start", confirm: false }],
+    folders: (q: string) => new Promise(resolve => {
+      if (q === "") resolveInitial = resolve;
+      else resolveTyped = resolve;
+    }),
+    act: async (name, args) => { acts.push({ name, args }); return { ok: false, message: "fixture" }; }
+  });
+  await t.click(t.byKey("room-start:keeper-one")!);
+  const input = t.byKey("room-start:path")!;
+  input.value = "dev/ready";
+  for (const fn of input.listeners.input ?? []) fn({});
+  expect(t.byKey("room-start:submit")!.disabled).toBe(true);
+  for (const fn of input.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  await Promise.resolve();
+  expect(acts).toEqual([]);
+
+  // Wait for the debounced typed query to fire, then resolve it so defaults and the current listing load.
+  await sleep(130);
+  resolveTyped({
+    api: 1, server_running: true,
+    defaults: { agents: ["claude"], restricted: true },
+    harnesses: [], folders: [], creatable: null, error: null
+  });
+  await sleep(10);
+  expect(t.byKey("room-start:submit")!.disabled).toBe(false);
+
+  // Composing Enter (IME) must be ignored even once submit is eligible.
+  const currentInput = t.byKey("room-start:path")!;
+  for (const fn of currentInput.listeners.keydown ?? []) fn({ key: "Enter", isComposing: true, preventDefault() {} });
+  for (const fn of currentInput.listeners.keydown ?? []) fn({ key: "Enter", keyCode: 229, preventDefault() {} });
+  await Promise.resolve();
+  expect(acts).toEqual([]);
+
+  // Non-composing Enter now submits with the loaded saved defaults.
+  for (const fn of currentInput.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+  await Promise.resolve();
+  expect(acts).toEqual([expect.objectContaining({
+    name: "room.start",
+    args: expect.objectContaining({ path: "dev/ready", agents: ["claude"], restricted: true })
+  })]);
+  void resolveInitial;
+});
+
+test("Story 23: start sends the pinned keeper inbox and refuses silent binding when no inbox was pinned", async () => {
+  const acts: unknown[] = [];
+  const t = await loadTheme({
+    snapshot: fixtureSnapshot(), width: 1280,
+    actions: () => [{ name: "room.start", confirm: false }],
+    folders: () => ({
+      api: 1, server_running: true,
+      defaults: { agents: ["claude"], restricted: true },
+      harnesses: [], folders: [], creatable: null, error: null
+    }),
+    act: async (name, args) => { acts.push({ name, args }); return { ok: false, message: "fixture" }; }
+  });
+  await t.click(t.byKey("room-start:keeper-one")!);
+  await Promise.resolve();
+  const input = t.byKey("room-start:path")!;
+  input.value = "dev/ready";
+  for (const fn of input.listeners.input ?? []) fn({});
+  await t.pushFrame("keeper", { ...t.snapshot.keepers[0], inbox: "replaced" });
+  await sleep(130);
+  await t.click(t.byKey("room-start:submit")!);
+  expect(acts).toEqual([expect.objectContaining({
+    args: expect.objectContaining({ keeper: "keeper-one", keeper_inbox: "inbox-one" })
+  })]);
+
+  // If a keeper had no inbox pinned when selected, do not silently bind to a replacement.
+  const snapNoInbox = fixtureSnapshot();
+  snapNoInbox.keepers[0] = { ...snapNoInbox.keepers[0]!, inbox: "" };
+  const acts2: unknown[] = [];
+  const t2 = await loadTheme({
+    snapshot: snapNoInbox, width: 1280,
+    actions: () => [{ name: "room.start", confirm: false }],
+    folders: () => ({
+      api: 1, server_running: true,
+      defaults: { agents: ["claude"], restricted: false },
+      harnesses: [], folders: [], creatable: null, error: null
+    }),
+    act: async (name, args) => { acts2.push({ name, args }); return { ok: false, message: "fixture" }; }
+  });
+  await t2.click(t2.byKey("room-start:keeper-one")!);
+  await Promise.resolve();
+  const input2 = t2.byKey("room-start:path")!;
+  input2.value = "dev/ready";
+  for (const fn of input2.listeners.input ?? []) fn({});
+  await t2.pushFrame("keeper", { ...snapNoInbox.keepers[0], inbox: "late-replacement" });
+  await sleep(130);
+  expect(t2.byKey("room-start:submit")!.disabled).toBe(true);
+  await t2.click(t2.byKey("room-start:submit")!);
+  expect(acts2).toEqual([]);
+});
+
+test("Story 23: crowded rings detach the + slot off the overfull ring without overlapping room caps", async () => {
+  const api = await layoutApi();
+  for (const [label, orbits, w, h, expectDetached] of [
+    ["18 rooms on 900x300", [{ id: "keeper:k1", count: 18, hasStartSlot: true }], 900, 300, true],
+    ["two 18-room rings on 900x300", [
+      { id: "keeper:k1", count: 18, hasStartSlot: true },
+      { id: "keeper:k2", count: 18, hasStartSlot: true }
+    ], 900, 300, true],
+    ["60 rooms on 1280x600", [{ id: "keeper:k1", count: 60, hasStartSlot: true }], 1280, 600, true],
+    ["24 rooms on 1280x600 (fits multi-ring)", [{ id: "keeper:k1", count: 24, hasStartSlot: true }], 1280, 600, false]
+  ] as const) {
+    const layout = api.computeFleetLayout([...orbits], w, h);
+    const orbHalf = layout.orbD / 2;
+    const slotR = Math.min(48, Math.max(34, layout.orbD * 0.72)) / 2;
+    for (const orbit of layout.orbits) {
+      expect(orbit.startSlot, `${label} missing startSlot`).toBeTruthy();
+      const slot = orbit.startSlot!;
+      expect(slot.detached, `${label} detached mismatch`).toBe(expectDetached);
+      expect(slot.x - slotR, `${label} left bound`).toBeGreaterThanOrEqual(0);
+      expect(slot.x + slotR, `${label} right bound`).toBeLessThanOrEqual(w);
+      expect(slot.y - slotR, `${label} top bound`).toBeGreaterThanOrEqual(0);
+      expect(slot.y + slotR, `${label} bottom bound`).toBeLessThanOrEqual(h);
+      for (const room of orbit.rooms) {
+        const dist = Math.hypot(slot.x - room.x, slot.y - room.y);
+        expect(dist, `${label} slot overlaps room cap`).toBeGreaterThanOrEqual(orbHalf + slotR + 4);
+      }
+    }
+  }
 });
