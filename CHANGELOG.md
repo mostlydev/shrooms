@@ -28,6 +28,10 @@ changes will be called out under **Breaking changes**.
 - Orrery's room sheet and needs dock trim repeated labels and extra clicks: held workers keep their CLI command on hover and in the `⋯` menu's **Copy CLI command** action (on both the dock row and focus member menu), dock blockers show their question once while keeping distinct body details and dismiss an open reply on Escape even after focus leaves the input, open goal cards and the goal toggle drop the redundant `open` word (`1 goal`), open fleet popovers layer above the needs dock at every desktop height (preserving scroll position across live updates) and press **Start** on Enter in the New keeper name field, the open room's focus orbit scales its core, satellites, and outward member captions so members stay clear of the core, each other, and the dock on short desktop heights, the focus core no longer navigates (use **← All rooms**, Escape, or the backdrop), and choosing a keeper in the room menu assigns immediately with no extra Assign button.
 - Lens is shelved. The portal opens in Orrery instead of a previously selected Lens, and the theme switcher stays hidden. The Lens files remain available with `rooms portal --theme lens`.
 
+### Fixed
+
+- A restricted Codex worker can refuse a tool request that offers Cancel but not Decline without getting stuck in a hold. The room records what happened without waking the worker.
+
 ## [0.50.0] — 2026-12-06
 
 Full notes: [`docs/releases/0.50.0.md`](docs/releases/0.50.0.md).
@@ -48,7 +52,6 @@ Manage rooms, members, and keepers across the portal, chat, and CLI: add headles
 
 ### Fixed
 
-- A restricted Codex worker can refuse a tool request that offers Cancel but not Decline without getting stuck in a hold. The room records what happened without waking the worker.
 - Lens shows one keeper unassign control where the action is available. A lost worker enrollment that does not prevent deletion points to Delete in room actions.
 - In the Lens portal theme, buttons that are switched off are now dimmed with a dashed outline, so they no longer look the same as ones that can be pressed.
 - Worker attention notices (`long_tool` and `queued_input`) now require real inactivity (`last_progress_at`) for their threshold and send at most one `long_tool` notice per turn instead of firing per tool ID. Ended tool IDs stay closed when late progress heartbeats arrive, so consecutive short commands no longer appear as a single long-running tool. ([#437](https://github.com/mostlydev/shrooms/issues/437))
