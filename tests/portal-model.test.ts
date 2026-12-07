@@ -540,8 +540,8 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
         "Messages, notes, goals and blockers are deleted for good. Folder files stay." }]);
   // The archive confirmation is bound to who is in the room; the delete one also to the open work it discards.
   const pane = service.getRoomState({ room_id: room.room_id }).members.find(entry => entry.agent_id === "claude:pane")!;
-  expect(menu()[0]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", generation: 1 }], [pane]));
-  expect(menu()[1]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", generation: 1 }], [pane], service.roomCloseOpen(room.room_id)));
+  expect(menu()[0]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, run: { generation: 1, started_at: AT } }], [pane]));
+  expect(menu()[1]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, run: { generation: 1, started_at: AT } }], [pane], service.roomCloseOpen(room.room_id)));
   expect(service.roomCloseOpen(room.room_id)).toHaveLength(2);
   await expect(close("archive")).rejects.toThrow(/open blockers/);
   await expect(close("delete", { name: "other" })).rejects.toThrow(/room changed/);
@@ -737,6 +737,45 @@ test("a worker restarted since the confirmation is not stopped under it", async 
   expect(menu()[0]!.note).toBe(old.note);
   await expect(close("archive", { members: String(old.args.members) })).rejects.toThrow(/members or open work changed/);
   expect(store.worker("w1")).toMatchObject({ desired: "running" });
+});
+
+test("a worker removed and added again under the same id is not stopped on the old confirmation", async () => {
+  const { store, cwd, menu, close, serverRuns } = closeFixture();
+  serverRuns();
+  const old = menu()[0]!;
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  expect(store.removeWorker("w1")).toBe(true);
+  const later = "2026-11-01T01:02:03.000Z";
+  store.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" },
+    env: [] }, OPERATOR, later);
+  // The new record numbers its runs from 1 again, so the run number alone would match.
+  store.recordGeneration({ worker_id: "w1", generation: 1, pid: 201, process_started_at: later, pgid: 201, session_id: "replacement",
+    state: "busy", started_at: later });
+  expect(menu()[0]!.args.members).not.toBe(old.args.members);
+  await expect(close("archive", { members: String(old.args.members) })).rejects.toThrow(/members or open work changed/);
+  expect(store.worker("w1")).toMatchObject({ desired: "running" });
+});
+
+test("an ended worker replaced by another record under the same id needs a new confirmation", async () => {
+  const { store, cwd, menu, close, members } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  const old = menu()[0]!;
+  expect(store.removeWorker("w1")).toBe(true);
+  store.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" },
+    env: [] }, OPERATOR, "2026-11-01T01:02:03.000Z");
+  const before = members();
+  await expect(close("archive", { members: String(old.args.members) })).rejects.toThrow(/members or open work changed/);
+  expect(store.worker("w1")).not.toBeNull();
+  expect(members()).toEqual(before);
+});
+
+test("a worker that ends by itself needs a new confirmation, and the room then closes", async () => {
+  const { store, menu, close } = closeFixture();
+  const old = menu()[0]!;
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  await expect(close("archive", { members: String(old.args.members) })).rejects.toThrow(/members or open work changed/);
+  expect(menu()[0]!.note).toContain("Removes w1, no longer running.");
+  await expect(close("archive")).resolves.toMatchObject({ outcome: "archived" });
 });
 
 test("the check before any stop runs under the server and room write locks, server first", async () => {

@@ -310,8 +310,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       : new Set(server.kind === "ready" ? server.workers.map(worker => worker.worker_id) : []));
     const closeArgs = { room_id: room.room_id, name };
     const closeMembers = (discarded: readonly string[] = []) =>
-      roomCloseFingerprint(closing.map(worker => ({ worker_id: worker.worker_id,
-        generation: worker.generation?.ended_at === null ? worker.generation.generation : null })), others, discarded);
+      roomCloseFingerprint(closing.map(worker => ({ worker_id: worker.worker_id, created_at: worker.created_at,
+        run: worker.generation?.ended_at === null
+          ? { generation: worker.generation.generation, started_at: worker.generation.started_at } : null })), others, discarded);
     const cannotStop = workersUnavailable ? "Worker state unavailable"
       : server.kind === "ready" && server.daemon !== "running" && closing.some(worker => worker.generation?.ended_at === null)
         ? "Rooms server not running"
