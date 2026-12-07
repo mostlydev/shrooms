@@ -100,6 +100,31 @@ describe("one-time room enrolment", () => {
     expect(store.db.prepare("SELECT COUNT(*) AS n FROM bootstrap_sessions").get()).toEqual({ n: 1 });
     expect(store.worker("w1")?.hold_reason).toBeNull();
   });
+  test("prompts a resumed session again after its enrolment turn was cut short", async () => {
+    const { store, adapter, spec } = setup();
+    store.addWorker({ ...spec, resume_session_id: "native-first" }, "human:op", "t");
+    const server = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
+      bridge: { ...bootstrapBridge, isEnrolled: () => false }, socketPath: "/tmp/bootstrap.sock", bootstrap: true });
+    server.reconcileStartup();
+    await server.tick();
+    const first = adapter.last.submitted[0];
+    adapter.last.emit({ type: "turn_started", native_turn_id: "enrol", input_id: first.input_id });
+    adapter.last.emit({ type: "turn_completed", native_turn_id: "enrol", outcome: "interrupted" });
+    expect(store.worker("w1")?.hold_reason).toBe("bootstrap_failed");
+    // The same generation is not prompted twice.
+    store.releaseHold("w1", "bootstrap_failed", "t");
+    await server.tick();
+    expect(adapter.last.submitted).toHaveLength(1);
+    store.setDesired("w1", "stopped", "human:op", "t");
+    await server.tick();
+    expect(store.latestGeneration("w1")?.ended_at).toBeTruthy();
+    store.setDesired("w1", "running", "human:op", "t2", true);
+    await server.tick();
+    expect(adapter.handles).toHaveLength(2);
+    expect(adapter.last.submitted).toHaveLength(1);
+    expect(adapter.last.submitted[0].text).toContain("tt join --json");
+    expect(store.db.prepare("SELECT source FROM inputs WHERE generation = 2").all()).toEqual([{ source: "bootstrap" }]);
+  });
   test("holds a successful bootstrap turn that left the worker outside the room", async () => {
     const { store, adapter, spec } = setup();
     store.addWorker({ ...spec, resume_session_id: "native-first" }, "human:op", "t");

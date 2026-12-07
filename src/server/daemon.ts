@@ -17,7 +17,7 @@ import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
-import { MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
+import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
 import { CRASH_LIMIT } from "./history.js";
 
 // The reconcile loop: it compares each worker's desired state with what is
@@ -215,6 +215,8 @@ export class Server {
   private readonly stateVersion = new Map<string, number>();
   private readonly turnLogs = new Map<string, TurnLog>();
   private readonly turnObservation = new Map<string, TurnObservation>();
+  /** The enrolment prompt sent to each worker's current process. */
+  private readonly enrolmentInput = new Map<string, { handle: WorkerHandle; inputId: string }>();
   private readonly toolNoticeMs: number;
   private readonly queueNoticeMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
@@ -1367,6 +1369,21 @@ export class Server {
     }));
   }
 
+  /**
+   * Whether this process's own enrolment prompt is still in flight: written
+   * or being written, not rejected, uncertain or finished. A harness may take
+   * the prompt without naming a turn yet; once it has named one, that turn
+   * must be the one running.
+   */
+  private enrolmentRunning(workerId: string, handle: WorkerHandle): boolean {
+    const pending = this.enrolmentInput.get(workerId);
+    if (!pending || pending.handle !== handle) return false;
+    const input = this.store.input(pending.inputId);
+    if (!input || input.generation !== handle.generation ||
+        !["dispatching", "written", "queued", "accepted"].includes(input.state)) return false;
+    return !input.native_turn_id || this.activeTurn.get(workerId) === input.native_turn_id;
+  }
+
   /** A managed worker that never joins is stopped after the recovery window. This is not a room departure. */
   private requestJoinTimeout(stale: WorkerRow, handle: WorkerHandle): boolean {
     if (!this.bridge || this.shuttingDown || !this.deliveryTokens.has(stale.worker_id) ||
@@ -1381,7 +1398,11 @@ export class Server {
     const started = generation ? Date.parse(generation.started_at) : NaN;
     if (!generation || generation.ended_at || generation.pid !== handle.pid ||
         generation.process_started_at?.trim() !== handle.processStartedAt.trim() ||
-        !Number.isFinite(started) || started + MEMBERSHIP_RECOVERY_MS > this.now().getTime()) return false;
+        !Number.isFinite(started)) return false;
+    // A harness may do slow work of its own, such as compacting a resumed
+    // conversation, before it runs the join. A running enrolment turn gets longer.
+    const window = this.enrolmentRunning(worker.worker_id, handle) ? ENROLMENT_TURN_MS : MEMBERSHIP_RECOVERY_MS;
+    if (started + window > this.now().getTime()) return false;
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
     try {
       return this.bridge.withUnenrolled({
@@ -1760,6 +1781,7 @@ export class Server {
     // One that is not gets that prompt again; an uncertain attempt still does not.
     const replaceCompleted = !this.hasEnrolled(workerId, handle);
     if (!this.store.claimBootstrap(workerId, session, inputId, handle.generation, this.at(), { replaceCompleted })) return;
+    this.enrolmentInput.set(workerId, { handle, inputId });
     const text = `Use the rooms skill (${resolveBundledSkillPath()}/SKILL.md). ` +
       "Run these as separate commands: `tt join --json`, then `tt instructions show --json`. " +
       "You have no task yet: use `tt standby --json`, or one `tt wait --park --json` if it cannot self-wake. " +
@@ -2047,6 +2069,7 @@ export class Server {
     if (beforeExit && exit.reason !== "stopped") this.requestMembershipStop(beforeExit, handle);
     this.handles.delete(workerId);
     this.activeTurn.delete(workerId);
+    this.enrolmentInput.delete(workerId);
     this.turnObservation.delete(workerId);
     this.queueEpisodes.delete(workerId);
     this.turnLogs.delete(workerId);

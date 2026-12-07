@@ -75,8 +75,11 @@ directly with `tt join --in <room>`. A separate `tt leave` can stop the worker
 before it joins the destination.
 
 A managed worker that never joins is stopped after the same two minutes, unless
-another live generation shares its process. That stop is recorded as
-`join_timeout`, not as a room departure, so `tt server resume` can start
+another live generation shares its process. While its enrolment turn is still
+running it gets up to ten minutes, so a harness that first compacts a resumed
+conversation is not cut off before it joins. That stop is recorded as
+`join_timeout`, not as a room departure, and the worker is held as
+`bootstrap_failed`, so the stop is shown. `tt server resume` can start
 it again. The decision re-reads the worker after its probe, so a restart or
 resume during the probe is not overwritten. Whether it has joined is read
 under the room write lock and held until that stop commits, so a join cannot
@@ -161,7 +164,7 @@ held:
 | `start_failed` | If the executable could not be found, correct PATH or re-add the worker with an explicit executable (see below). |
 | `crash_loop` | Check `tt server logs`, fix the cause, then resume the worker. |
 | `resume_failed` | The harness rejected resuming the recorded conversation (or a live reconnect failed). Starting fresh drops saved conversation context: use `tt server restart <worker> --fresh` when you want a new conversation. |
-| `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. |
+| `bootstrap_failed` | Check `tt server approvals` and the worker’s permission settings. Once the worker can join, run `tt server restart <worker> --fresh`. To keep the saved conversation after an enrolment turn that was cut short, run `tt server resume <worker>`: the resumed session is prompted to join again. |
 | `folder_missing` | The worker's folder is gone; the record is kept. Restore the folder and the server starts it again, or stop and remove the worker. |
 
 ### Tool time and waiting input
@@ -434,7 +437,8 @@ room metadata. Returned sandbox and approval settings are checked before any pro
 
 After registration the server journals one enrolment prompt per native session: read the
 skill, join the room, and wait without claiming work. It is not a keepalive. Resuming the same
-session never repeats it. A failed or interrupted enrolment is held as `bootstrap_failed`;
+session repeats it only when that session is not in the room and its earlier enrolment turn has
+ended. A failed or interrupted enrolment is held as `bootstrap_failed`;
 a fresh restart creates a new conversation rather than replaying uncertain input. The enrolment
 reservation and input journal commit atomically, including before any possible pipe write.
 

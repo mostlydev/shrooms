@@ -3,6 +3,8 @@ import type { SqliteDatabase } from "../sqlite.js";
 import type { GenerationRow } from "./state.js";
 
 export const MEMBERSHIP_RECOVERY_MS = 2 * 60_000;
+/** How long a running enrolment turn may take before its worker counts as never joined. */
+export const ENROLMENT_TURN_MS = 10 * 60_000;
 
 type Departure = "left" | "kicked" | "lost" | "room_removed";
 export type WorkerGcReason = Exclude<Departure, "lost"> | "recovery_expired";
