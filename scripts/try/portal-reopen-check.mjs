@@ -117,3 +117,38 @@ assert.equal(again.code, "target_active", "A second reopen of an open room is re
 assert.equal(typeof offer.args.attempt, "string", "The confirmation must name the shutdown it is for");
 console.log("PASS Reopen room: one confirmed step opened beta again with its keeper; no worker was started, " +
   "alpha was not touched, and a repeat is refused");
+
+// `rooms down` ended the worker's room membership, which retires its conversation: `rooms server resume`
+// refuses it and asks for a fresh restart. Its menu offers that as Start fresh.
+const startOf = room => room.management_workers.find(entry => entry.id === "fixture-beta")?.menu
+  .find(item => item.action === "worker.restart" && item.args.fresh === 1);
+const downStart = startOf(down);
+assert(downStart, "A worker stopped by the shutdown must list Start fresh: " + JSON.stringify(down.management_workers));
+assert.equal(downStart.enabled, false, "Start fresh must be off while the room is down");
+assert.equal(downStart.reason, "Room down · Reopen room first");
+
+assert(startOf(find(after, beta)), "The reopened room's stopped worker must offer Start fresh");
+// The stopped process may take a moment to be recorded as ended; until then the entry reads "Still stopping".
+let lastReason = null;
+const start = await waitFor(async () => {
+  const item = startOf(find(await snapshot(), beta));
+  lastReason = item?.reason ?? null;
+  return item?.enabled ? item : null;
+}, "Start fresh to be offered for beta's stopped worker", 40).catch(error => { throw new Error(`${error.message} (last reason: ${lastReason})`); });
+assert.equal(start.label, "Start fresh");
+assert.equal(start.effect, "Start fixture-beta in a new conversation");
+assert.equal((await run(start, false, 409)).code, "confirmation_required");
+const stale = await run({ ...start, args: { ...start.args, desired_version: start.args.desired_version - 1 } }, true, 409);
+assert.equal(stale.code, "target_active", "A request for an earlier state of the worker is refused");
+const started = await run(start, true, 200);
+assert.equal(started.result.desired, "running");
+const live = await waitFor(async () => {
+  const room = find(await snapshot(), beta);
+  return room?.agents.find(agent => agent.worker_id === "fixture-beta" && !["lost", "ended", "unknown"].includes(agent.state)) ?? null;
+}, "beta's worker to join the room again", 60);
+const final = await snapshot();
+assert(!final.workers.find(entry => entry.id === "fixture-beta")?.hold, "The started worker must not be held");
+assert(!final.needs.some(need => need.subject_id === "fixture-beta"), "The started worker must raise no need");
+assert.equal((await run(start, true, 409)).code, "target_active", "The same request a second time is refused");
+console.log(`PASS Start fresh: one confirmed step started beta's stopped worker in a new conversation; it joined the room again (${live.state}) ` +
+  "with no hold; a stale request and a repeat are refused, and the entry was off while the room was down");

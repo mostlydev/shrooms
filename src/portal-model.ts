@@ -58,14 +58,36 @@ function workerLabel(worker: ServerWorkerStatus, agents: readonly PortalAgent[])
   return agent ? agent.display_name || shortMemberLabel(agent.id) : worker.worker_id;
 }
 
-function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
+/** Why a stopped worker cannot be started from its menu now, or null when it can. */
+function workerStartRefusal(worker: ServerWorkerStatus, room: { lifecycle?: string; move?: string }, daemonRunning: boolean): string | null {
+  return room.move === "moving" || room.move === "moved" ? "Room moving" :
+    room.lifecycle === "down" ? "Room down · Reopen room first" :
+    room.lifecycle ? "Room closing" :
+    worker.generation?.ended_at === null ? "Still stopping" :
+    worker.folder_missing ? "Folder missing" :
+    !daemonRunning ? "Rooms server stopped" : null;
+}
+
+function workerManagementMenu(roomId: string, worker: ServerWorkerStatus,
+  room: { lifecycle?: string; move?: string } = {}, daemonRunning = true): PortalMenuItem[] {
   if (worker.desired !== "stopped") {
     return [menuItem("worker.stop", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version },
       "Stop", null, `Stop ${worker.worker_id}`)];
   }
   const reason = worker.generation?.ended_at === null ? "Still stopping" : null;
-  return [menuItem("worker.remove", { room_id: roomId, worker_id: worker.worker_id }, "Remove", reason,
-    `Remove ${worker.worker_id}`)];
+  return [
+    // A worker that is stopped and not held is started again. One the operator stopped keeps its saved
+    // conversation, as `tt server resume` does. One that stopped because its room membership ended, as in a
+    // room shutdown, had that conversation retired, so it starts a new one, as `tt server restart --fresh` does.
+    // A held one is cleared from the needs list, where its hold names what to fix first.
+    ...(worker.hold_reason ? [] : [worker.stop_reason
+      ? menuItem("worker.restart", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version, fresh: 1 },
+        "Start fresh", workerStartRefusal(worker, room, daemonRunning), `Start ${worker.worker_id} in a new conversation`,
+        "Its earlier conversation ended when it left the room, so it starts a new one and joins again.")
+      : menuItem("worker.resume", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version },
+        "Start", workerStartRefusal(worker, room, daemonRunning), `Start ${worker.worker_id}`)]),
+    menuItem("worker.remove", { room_id: roomId, worker_id: worker.worker_id }, "Remove", reason,
+      `Remove ${worker.worker_id}`)];
 }
 
 interface PortalAgent {
@@ -261,6 +283,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const records = server.kind === "ready"
       ? server.workers.filter(worker => workerBelongsToRoom(worker.cwd, room.canonical_path, resolve)) : [];
     const recordsById = new Map(records.map(worker => [worker.worker_id, worker]));
+    const daemonRunning = server.kind === "ready" && server.daemon === "running";
     const shownWorkers = new Set<string>();
     const members = new Map(read.members.map(member => [member.agent_id, member]));
     const agentsWithMenus = agents.map(agent => {
@@ -268,7 +291,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       const member = members.get(agent.id);
       if (record) {
         shownWorkers.add(record.worker_id);
-        const menu = workerManagementMenu(room.room_id, record);
+        const menu = workerManagementMenu(room.room_id, record, { lifecycle: room.lifecycle, move: read.move }, daemonRunning);
         const run = record.generation;
         if (member && record.desired !== "stopped" && run?.ended_at === null && record.generation_process_started_at && !record.pane_handoff) {
           menu.push(menuItem("worker.stop_remove", { room_id: room.room_id, worker_id: record.worker_id,
@@ -287,7 +310,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       return { ...agent, menu };
     });
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
-      id: worker.worker_id, harness: worker.harness, desired: worker.desired, menu: workerManagementMenu(room.room_id, worker)
+      id: worker.worker_id, harness: worker.harness, desired: worker.desired,
+      menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning)
     }));
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
     const name = roomShortName(room);
