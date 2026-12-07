@@ -4436,7 +4436,7 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
   };
   expect(shroomsOrbit.isCentered).toBe(true);
   expect(shroomsOrbit.centerCompact).toBe(false);
-  expect(shroomsOrbit.centerWidth).toBeGreaterThanOrEqual(154);
+  expect(shroomsOrbit.centerWidth).toBeGreaterThanOrEqual(142);
   const haloR = multi.orbD * 0.58;
   const chipLeft = shroomsOrbit.x - shroomsOrbit.centerWidth / 2;
   const chipRight = shroomsOrbit.x + shroomsOrbit.centerWidth / 2;
@@ -4447,6 +4447,13 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
     const dy = Math.max(0, chipTop - pt.y, pt.y - chipBottom);
     expect(Math.hypot(dx, dy)).toBeGreaterThanOrEqual(haloR);
   }
+
+  // Keeper name in the ring centre is plain text (no pill border/fill/shadow), keeps the state dot,
+  // and shows a keyboard-only :focus-visible ring.
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/button\.orbit-label\s*\{[^}]*background:\s*transparent;[^}]*border:\s*0;[^}]*box-shadow:\s*none;/);
+  expect(css).toMatch(/button\.orbit-label:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/);
+  expect(css).toMatch(/button\.orbit-label:focus-visible\s*\{\s*outline:\s*2px solid var\(--accent\);/);
 });
 
 test("Story 23: adding or removing rooms keeps stable order, places new rooms before +, evens angles, and honors reduced motion", async () => {
@@ -4588,6 +4595,17 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   await view.pushFrame("reset", { rev: 3 });
   flushFrames();
   assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
+
+  // Centered keeper label stays a clickable button with state dot and accessible name.
+  const keeperBtn = view.byKey("orbit:keeper-one")!;
+  expect(keeperBtn.tag).toBe("button");
+  expect(hasClass("is-centered")(keeperBtn)).toBe(true);
+  expect(findAll([keeperBtn], hasClass("orbit-mark"))).toHaveLength(1);
+  expect(keeperBtn.getAttribute("aria-label")).toContain("Keeper keeper-one");
+  await view.click(keeperBtn);
+  flushFrames();
+  expect(view.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(view.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
 
   // Reduced motion: adding a room still keeps stable order and equal angles, with zero glide prep.
   const rmFrames: Array<() => void> = [];

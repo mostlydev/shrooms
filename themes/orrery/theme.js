@@ -178,7 +178,7 @@
   function keeperLabelNeedWidth(label, isKeeper, compact) {
     if (typeof label !== "string" || !label) return 0;
     var perChar = compact ? 6.8 : 8.0;
-    var chrome = isKeeper ? (compact ? 30 : 42) : (compact ? 16 : 20);
+    var chrome = isKeeper ? (compact ? 24 : 30) : (compact ? 12 : 16);
     return Math.min(220, Math.ceil(label.length * perChar + chrome));
   }
 
