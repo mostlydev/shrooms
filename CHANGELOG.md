@@ -37,6 +37,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- The Orrery portal no longer says the recipient changed while you were typing when the message box was empty, as after a private message to a keeper went out and the keeper's conversation was opened. Words left unsent are still warned about.
 - In Orrery, **Remove** in a running server worker’s member menu asks once, stops the exact worker, then removes its member and record after the process exits. **Stop** remains available on its own.
 - A headless worker resumed after an enrolment turn that was cut short is prompted to join again, where it used to sit unprompted and stop after two minutes. A running enrolment turn gets up to ten minutes before the worker counts as never joined, so a harness that compacts a resumed conversation first can still join. A worker stopped for not joining is held as `bootstrap_failed` and shown with its remedy, where a second attempt used to end stopped with no reason.
 - The Orrery portal page draws when the browser gives it no animation frames, as for a page in a background tab or in some headless browsers. It waited for a frame that never came and stayed blank.

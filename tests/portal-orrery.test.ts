@@ -1336,6 +1336,32 @@ test("a room with a keeper shows a way to message it privately; the message goes
   expect(button.title).toBe("keeper-one cannot be messaged right now.");
 });
 
+test("a private message that went out leaves no recipient warning in the keeper's conversation", async () => {
+  const t = await themeWithActions();
+  const reason = t.dom.byId.get("compose-reason")!;
+  await t.click(t.byKey("room:room-a")!);
+  t.type("unique-private-check");
+  await t.click(t.dom.byId.get("compose-private")!);
+  t.body.focus();
+  await t.submit();
+  await t.answer({ ok: true, result: { request_id: "km-sent", delivery_status: "delivered" } });
+  expect(t.body.value).toBe("");
+  // The cursor is still in the empty box when the keeper's conversation opens.
+  t.body.focus();
+  await t.click(t.byKey("keeper-link")!);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+  expect(t.dom.document.activeElement).not.toBe(t.body);
+  expect(reason._text).not.toContain("The recipient changed");
+
+  // Words left unsent in the box are still warned about when the recipient changes under them.
+  await t.click(t.byKey("room:room-a")!);
+  t.type("not sent yet");
+  t.body.focus();
+  await t.click(t.byKey("keeper-link")!);
+  expect(t.dom.document.activeElement).not.toBe(t.body);
+  expect(reason._text).toContain("The recipient changed while you were typing");
+});
+
 test("a room with no keeper, and a keeper's own conversation, show no private route", async () => {
   const t = await themeWithActions();
   const button = t.dom.byId.get("compose-private")!;
