@@ -184,6 +184,7 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `keeper.start` | starts a Claude keeper on the rooms server; it registers itself | `rooms keeper start <alias>` | normal |
 | `keeper.restart` | restarts a server-run keeper in the same session | `rooms keeper restart <alias>` | confirm |
 | `keeper.stop` | stops a server-run keeper and removes its inbox | `rooms keeper stop <alias>` | confirm |
+| `keeper.remove` | unregisters a keeper the server does not run; its rooms lose their keeper | `rooms keeper unregister <alias>` | confirm |
 | `member.remove` | removes an unmanaged pane member without closing its pane or retiring the room | `rooms kick --force` (preserving the room) | confirm |
 | `goal.confirm` | keeps a goal after a restart | `rooms goal confirm` | normal |
 | `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
@@ -231,6 +232,16 @@ is on. A theme that declares `keepers` receives `keeper_roster` with payload
 {alias}` and `keeper.stop {alias}` answer `{alias, desired}`. Stop leaves
 the entry in Claude's own session list.
 
+Every keeper's `menu` ends with one removal entry labelled **Remove keeper**:
+`keeper.stop` for a keeper the server runs, `keeper.remove {alias, inbox}`
+for any other. Both carry `effect`, the words for the confirming control, and
+`note`, one or two sentences on what is left behind (where its rooms go and
+what becomes of its session), which a theme shows while the action waits for
+its confirmation. `keeper.remove` answers `{alias, removed: true}`. The
+built-in theme shows a keeper's state as a mark, not a sentence; the shared
+client's `keeperMark(keeper, registered)` builds it and keeps the words as
+the dot's accessible name.
+
 For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
 button on narrow screens. Lens shows **Add:** below the member list. The
 picker defaults to Full access, like the CLI. Turn on Restricted before
@@ -248,7 +259,7 @@ and seat again before adding a worker. Success reports the invitation, not a
 completed join. The new member appears on the live stream when it joins.
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
-- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `keeper.start {alias, full}`, `keeper.restart {alias}`, `keeper.stop {alias}`, `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
+- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `keeper.start {alias, full}`, `keeper.restart {alias}`, `keeper.stop {alias}`, `keeper.remove {alias, inbox?}` (`inbox` refuses, with `keeper_changed`, a name whose registration is no longer the one with that snapshot `inbox` token; a server-run keeper is refused the same way and goes through `keeper.stop`), `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
 - **Message results.** `delivery_status` distinguishes queued, delivered, held and refused. A successful room send with an event sequence was posted regardless of delivery status. Held or refused can mean the recipient was not woken, not that the room message failed. For a private keeper message, refused means it did not go out and held means the outcome is uncertain. Render the operator's own messages and replies from the stream, not local echo. A keeper stream row may have null delivery before the action settles. The action answer gives the initiating tab its delivery result and a later history read includes the settled value.
 - **Private keeper replies.** The native envelope gives the registered session a `tt msg reply` command. The reply must come from that inbox's verified process. In chat, use `/keeper message <alias> <text>` and `/keeper messages <alias>` for the same private conversation. The portal stores both sides separately from room events, and a different harness session taking over the alias does not inherit that conversation.
 - **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.

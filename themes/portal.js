@@ -1198,8 +1198,11 @@
       var button = doc.createElement("button");
       button.type = "button";
       button.className = "pill-btn" + (way.server ? " keeper-open-start" : "");
-      button.textContent = repeat ? "Retry " + choice.label : choice.reason ? choice.label + " · " + choice.reason : choice.label;
+      // Start says why it is off, since that is the operator's to fix. An app that is never offered is only dimmed:
+      // its reason stays in the tooltip and the accessible name.
+      button.textContent = repeat ? "Retry " + choice.label : choice.reason && way.server ? choice.label + " · " + choice.reason : choice.label;
       if (choice.reason || choice.effect) button.title = choice.reason || choice.effect;
+      if (choice.reason && !way.server) button.setAttribute("aria-label", choice.label + ", " + choice.reason);
       if (retainFocus) retainFocus(button, way.server ? "start" : "app:" + harness);
       button.addEventListener("click", async function () {
         var held = view.intent || null;
@@ -1355,13 +1358,21 @@
         var row = doc.createElement("div");
         row.className = "keeper-open-starting-row";
         var label = doc.createElement("span");
-        label.textContent = keeper.alias + " · not registered yet · " + serverKeeperInfo(keeper).text;
+        label.textContent = keeper.alias + " · not registered yet";
         row.appendChild(label);
+        var mark = keeperMark(keeper, false);
+        if (mark) row.appendChild(mark);
         var sub = view.starting[keeper.alias] = view.starting[keeper.alias] || {};
         var actions = managementActions(keeper.menu, sub, redraw, retainFocus ? function (node, key) {
           retainFocus(node, "starting:" + keeper.alias + ":" + key);
         } : undefined);
         if (actions) row.appendChild(actions);
+        if (sub.note) {
+          var said = doc.createElement("span");
+          said.className = "keeper-open-starting-note";
+          said.textContent = sub.note;
+          row.appendChild(said);
+        }
         list.appendChild(row);
       });
       picker.appendChild(list);
@@ -1392,6 +1403,57 @@
       line.appendChild(link);
     }
     return line;
+  }
+
+  // A keeper's state as a mark, not a sentence: a dot coloured and moving like
+  // a member's, ringed when the rooms server runs the keeper, a lock when it is
+  // restricted, and the one control, the link to its Remote Control entry. The
+  // words stay as the dot's accessible name and tooltip. `registered` is false
+  // for a keeper that has no inbox yet.
+  function keeperMark(keeper, registered) {
+    if (!keeper) return null;
+    var doc = root.document;
+    var server = keeper.server || null;
+    var info = serverKeeperInfo(keeper);
+    var state = server ? server.state : registered === false ? "starting"
+      : keeper.reachable === false ? "unreachable" : keeper.reachable === true ? "reachable" : "unknown";
+    var tone = state === "busy" || state === "working" ? "dot-working"
+      : state === "held" || state === "paused" || state === "unreachable" ? "dot-held"
+      : state === "idle" || state === "reachable" ? "" : "dot-unknown";
+    var mark = doc.createElement("span");
+    mark.className = "keeper-mark";
+    var dot = doc.createElement("span");
+    dot.className = ["dot", tone, server ? "dot-server" : ""].filter(Boolean).join(" ");
+    var words = info ? info.text.replace(/ · /g, ", ") : state;
+    dot.setAttribute("role", "img");
+    dot.setAttribute("aria-label", words);
+    dot.title = words;
+    mark.appendChild(dot);
+    if (server && server.state === "held") {
+      // Why it is held is the one thing a colour cannot say.
+      var why = doc.createElement("span");
+      why.className = "keeper-hold";
+      why.textContent = String(server.hold_reason || "held").replace(/_/g, " ");
+      mark.appendChild(why);
+    }
+    if (server && server.restricted) {
+      var lock = doc.createElement("span");
+      lock.className = "keeper-lock";
+      lock.title = "Restricted: tool requests that need approval are declined";
+      lock.setAttribute("aria-hidden", "true");
+      mark.appendChild(lock);
+    }
+    if (info && info.url) {
+      var link = doc.createElement("a");
+      link.className = "keeper-remote";
+      link.href = info.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open in Claude";
+      link.setAttribute("aria-label", "Open " + keeper.alias + " in Claude");
+      mark.appendChild(link);
+    }
+    return mark;
   }
 
   // What to say about a keeper the rooms server runs, and the link that opens
@@ -1447,7 +1509,8 @@
         if (view.pending || button.disabled) return;
         if (catalogue.confirm && view.confirm !== key && !retry) {
           view.confirm = key;
-          view.note = item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay." : "";
+          view.note = item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay."
+            : typeof item.note === "string" ? item.note : "";
           redraw();
           return;
         }
@@ -1516,6 +1579,7 @@
     keeperOpenPicker: keeperOpenPicker,
     serverKeeperInfo: serverKeeperInfo,
     serverKeeperLine: serverKeeperLine,
+    keeperMark: keeperMark,
     hasKeeperNameDraft: hasKeeperNameDraft,
     actions: actions,
     act: act,

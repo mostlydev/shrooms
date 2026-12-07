@@ -27,7 +27,9 @@ source "$TRY_CLONE/scripts/try-server-scratch.sh"
 unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 export TT_SERVER_SOCKET_DIR="$TRY_WORK/sock" TT_KEEPERS_DIR="$TRY_WORK/keepers"
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1 TT_DISABLE_SERVER_UPGRADE=1
-mkdir -p "$TT_SERVER_SOCKET_DIR"
+# The server refuses a socket folder other users can reach, whatever the umask.
+mkdir -p -m 700 "$TT_SERVER_SOCKET_DIR"
+chmod 700 "$TT_SERVER_SOCKET_DIR"
 
 ROOMS="$TRY_WORK/bin/rooms"
 alias="try-keeper-$$"

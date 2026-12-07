@@ -37,11 +37,13 @@ interface PortalMenuItem {
   enabled: boolean;
   reason: string | null;
   effect?: string;
+  /** What the action leaves behind, in a sentence or two, shown while it waits for its confirmation. */
+  note?: string;
 }
 
 function menuItem(action: string, args: Record<string, string | number>, label: string,
-  reason: string | null = null, effect?: string): PortalMenuItem {
-  return { action, args, label, enabled: reason === null, reason, ...(effect ? { effect } : {}) };
+  reason: string | null = null, effect?: string, note?: string): PortalMenuItem {
+  return { action, args, label, enabled: reason === null, reason, ...(effect ? { effect } : {}), ...(note ? { note } : {}) };
 }
 
 function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
@@ -380,14 +382,33 @@ function serverKeeperView(keeper: ServerKeeper) {
   };
 }
 
-function serverKeeperMenu(keeper: ServerKeeper): PortalMenuItem[] {
+/** What becomes of a removed keeper's rooms, by name when there is one. */
+function keptRoomsNote(rooms: readonly string[]): string {
+  return rooms.length === 0 ? "" : rooms.length === 1 ? `${rooms[0]} moves to No keeper. ` : `Its ${rooms.length} rooms move to No keeper. `;
+}
+
+/** Removing a keeper the server runs ends its session; the server then removes its inbox. */
+function serverKeeperMenu(keeper: ServerKeeper, rooms: readonly string[] = []): PortalMenuItem[] {
   const stopping = keeper.desired === "stopped" ? "Stopping" : null;
   const resume = keeper.desired !== "running" || keeper.hold_reason;
   return [
     menuItem("keeper.restart", { alias: keeper.alias }, resume ? "Resume" : "Restart", stopping,
       resume ? `Resume ${keeper.alias} in its session` : `Restart ${keeper.alias} in the same session`),
-    menuItem("keeper.stop", { alias: keeper.alias }, "Stop", stopping, `Stop ${keeper.alias} and remove its inbox`)
+    menuItem("keeper.stop", { alias: keeper.alias }, "Remove keeper", stopping, `Stop and remove ${keeper.alias}`,
+      `${keptRoomsNote(rooms)}Its session ends. It stays in Claude’s session list until you archive it there.`)
   ];
+}
+
+const KEEPER_APPS: Record<string, string> = { claude: "Claude", codex: "Codex" };
+
+/** Removing a keeper that runs in a session of the operator's own: only its registration goes. */
+function ownKeeperMenu(keeper: { alias: string; harness: string; reachable: boolean; conversation_inbox?: string | null },
+  rooms: readonly string[]): PortalMenuItem {
+  const app = KEEPER_APPS[keeper.harness];
+  return menuItem("keeper.remove", { alias: keeper.alias, ...(keeper.conversation_inbox ? { inbox: keeper.conversation_inbox } : {}) },
+    "Remove keeper", null, `Remove ${keeper.alias}`,
+    keptRoomsNote(rooms) + (keeper.reachable ? `Its ${app ? `${app} session` : "session"} stays open; close it there.`
+      : "Its session cannot be reached, so only its registration is removed."));
 }
 
 export function buildPortalSnapshot(service: TalkingStickService | null, server: ServerSnapshot, operatorId: string, now: Date,
@@ -442,7 +463,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
             return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
               `Unassign ${visible.name}`)] : [];
           }),
-          ...(run ? serverKeeperMenu(run) : [])
+          ...(run ? serverKeeperMenu(run, keeper.rooms.map(room => room.name)) : [ownKeeperMenu(keeper, keeper.rooms.map(room => room.name))])
         ]
       };
     }),
