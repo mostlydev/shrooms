@@ -58,7 +58,7 @@ async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<void>
   }
 }
 
-async function setup(options: { prompt?: boolean; gcClock?: boolean; inspect?: (pid: number) => ProcessInspection | null | undefined;
+async function setup(options: { prompt?: boolean; gcClock?: boolean; bootstrap?: boolean; inspect?: (pid: number) => ProcessInspection | null | undefined;
   signal?: (pid: number, signal: NodeJS.Signals) => void; tickWaitMs?: number } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-svb-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -80,7 +80,8 @@ async function setup(options: { prompt?: boolean; gcClock?: boolean; inspect?: (
   const server = new Server({ store, adapters: { claude: adapter }, processLiveness: () => "alive",
     ...(options.inspect ? { guardInspector: { inspect: options.inspect } } : {}),
     ...(options.signal ? { guardSignaler: { kill: options.signal } } : {}),
-    tickWaitMs: options.tickWaitMs, now: () => clock, newId: () => `id-${++ids}`, bridge: createRoomBridge(service, { dataDir, hostId: HOST }), socketPath });
+    tickWaitMs: options.tickWaitMs, now: () => clock, newId: () => `id-${++ids}`, bridge: createRoomBridge(service, { dataDir, hostId: HOST }), socketPath,
+    ...(options.bootstrap ? { bootstrap: true } : {}) });
   const intake = await startIntakeServer(socketPath, (message) => server.acceptIntake(message));
   cleanup.push(() => intake.close());
   server.reconcileStartup();
@@ -798,10 +799,11 @@ describe("headless membership cleanup", () => {
   });
 
   test("a running enrolment turn is given longer than the join window, up to its own limit", async () => {
-    const { store, server, startWorker, advance } = await setup({ gcClock: true });
+    const { store, server, startWorker, advance } = await setup({ gcClock: true, bootstrap: true });
     const handle = await startWorker();
-    expect(store.claimBootstrap("w1", "native-1", "enrol-1", 1, "t")).toBe(true);
-    handle.emit({ type: "turn_started", native_turn_id: "enrol", input_id: "enrol-1" });
+    await server.tick();
+    expect(handle.submitted).toHaveLength(1);
+    handle.emit({ type: "turn_started", native_turn_id: "enrol", input_id: handle.submitted[0].input_id });
     advance(MEMBERSHIP_RECOVERY_MS);
     await server.tick();
     expect(handle.stopped).toBe(false);
@@ -816,13 +818,58 @@ describe("headless membership cleanup", () => {
     expect(store.auditRows("w1").some(row => row.action === "join_timeout")).toBe(true);
   });
 
-  test("an enrolment turn that ended without a join is timed out at the join window", async () => {
-    const { store, server, startWorker, advance } = await setup({ gcClock: true });
+  test("an enrolment prompt that was written but has no turn id yet is given the longer window", async () => {
+    const { store, server, startWorker, advance } = await setup({ gcClock: true, bootstrap: true });
     const handle = await startWorker();
-    expect(store.claimBootstrap("w1", "native-1", "enrol-1", 1, "t")).toBe(true);
-    handle.emit({ type: "turn_started", native_turn_id: "enrol", input_id: "enrol-1" });
+    // The harness takes the prompt and reports only that it is alive, as while it compacts.
+    handle.submitOutcome = "written";
+    await server.tick();
+    expect(handle.submitted).toHaveLength(1);
+    expect(store.input(handle.submitted[0].input_id)).toMatchObject({ state: "written", native_turn_id: null });
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await server.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")).toMatchObject({ desired: "running", hold_reason: null });
+    advance(ENROLMENT_TURN_MS - MEMBERSHIP_RECOVERY_MS);
+    await server.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")).toMatchObject({ desired: "stopped", hold_reason: "bootstrap_failed" });
+  });
+
+  test("a rejected enrolment prompt beside another running turn is not given the longer window", async () => {
+    const { store, server, startWorker, advance } = await setup({ gcClock: true, bootstrap: true });
+    const handle = await startWorker();
+    handle.submitOutcome = "rejected";
+    await server.tick();
+    expect(store.input(handle.submitted[0].input_id)).toMatchObject({ state: "rejected" });
+    store.releaseHold("w1", "bootstrap_failed", "t");
+    handle.emit({ type: "turn_started", native_turn_id: "other" });
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await server.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")).toMatchObject({ desired: "stopped", hold_reason: "bootstrap_failed" });
+  });
+
+  test("an enrolment turn that ended is not given the longer window, whatever else runs", async () => {
+    const { store, server, startWorker, advance } = await setup({ gcClock: true, bootstrap: true });
+    const handle = await startWorker();
+    await server.tick();
+    handle.emit({ type: "turn_started", native_turn_id: "enrol", input_id: handle.submitted[0].input_id });
     handle.emit({ type: "turn_completed", native_turn_id: "enrol", outcome: "success" });
     store.releaseHold("w1", "bootstrap_failed", "t");
+    handle.emit({ type: "turn_started", native_turn_id: "other" });
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await server.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")).toMatchObject({ desired: "stopped", hold_reason: "bootstrap_failed" });
+  });
+
+  test("an enrolment input left by an earlier process does not lengthen the window", async () => {
+    const { store, server, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    // Journalled for this session, but not sent to this process by this server.
+    expect(store.claimBootstrap("w1", "native-1", "enrol-1", 1, "t")).toBe(true);
+    handle.emit({ type: "turn_started", native_turn_id: "other" });
     advance(MEMBERSHIP_RECOVERY_MS);
     await server.tick();
     expect(handle.stopped).toBe(true);
