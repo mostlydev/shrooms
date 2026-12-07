@@ -252,6 +252,9 @@ try {
       }
     };
     const click = key => ab("click", `[data-key="${key}"]`);
+    // PORTAL_UPDATE_SHOTS=<folder> keeps a picture of each step, for looking at the panel itself.
+    const shots = process.env.PORTAL_UPDATE_SHOTS;
+    const shot = async name => { if (shots) await ab("screenshot", path.join(shots, `${name}.png`)); };
     try {
       const from = head();
       await ab("open", pathToFileURL(portal.launchFilePath).href);
@@ -265,19 +268,23 @@ try {
       assert.match(offered, new RegExp(`${short(from)} → ${short(to)} · 1 commit`));
       assert.match(offered, /Add a note/);
       assert.match(offered, /Nothing running is touched or restarted until you install it\./);
+      await shot("offered");
       console.log(`PASS browser: Update → Check for update offers ${short(from)} → ${short(to)} with its commit subject`);
 
       await click("portal-update:portal.update.build");
       await waitPage("the build to start", `${text("portal-update:toggle")} === "Building…"`);
       await waitPage("the build output", `Boolean(document.querySelector(".portal-update-log"))`, 60_000);
+      await shot("building");
       await waitPage("the build to finish", `${text("portal-update:toggle")} === "Update ready"`, 300_000);
       assert.equal(head(), from);
       assert.equal(running().pid, first.pid);
+      await shot("ready");
       console.log("PASS browser: the build ran with its output shown and left the checkout and server untouched");
 
       await click("portal-update:portal.update.install");
       const question = await waitPage("the confirmation", `(document.querySelector(".portal-update-confirm")?.textContent ?? null)`);
       assert.match(question, new RegExp(`^Install ${short(to)} and restart the rooms server and this portal\\? No worker is mid-turn\\.`));
+      await shot("confirm");
       assert.equal(head(), from, "nothing is installed before the confirmation");
       await click("portal-update:cancel");
       await waitPage("the question to go", `!document.querySelector(".portal-update-confirm")`);
@@ -290,6 +297,7 @@ try {
       assert.equal(running().build.commit, to);
       assert.notEqual(running().pid, first.pid);
       await waitPage("the result", `${panel}.includes("Last time: Updated from ${short(from)} to ${short(to)}.")`);
+      await shot("result");
       console.log(`PASS browser: Install and restart asked first, then installed ${short(to)}; the server runs it and the panel shows the result`);
     } finally {
       try { await ab("close"); } catch { /* already closed */ }
