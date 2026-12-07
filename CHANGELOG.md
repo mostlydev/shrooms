@@ -17,7 +17,7 @@ Full notes: [`docs/releases/0.51.1.md`](docs/releases/0.51.1.md).
 
 ### Fixed
 
-- **The member holding the stick stays on screen.** In 0.51.0 the portal dropped whichever agent held the talking stick from its room: the room showed `stick: <agent>` in the center, but that agent had no orb, and room counts left it out. The agent was still in the room and working. While an agent holds the stick, its turn guardian marks the member as `human_guardian`, and the portal mistook that for a person. The portal now treats only real people (`human:` ids and portal chat sessions) as human.
+- **The agent holding the stick stays on screen.** In 0.51.0, the portal hid an agent whose turn guardian marked it as `human_guardian`. The room core still named the stick holder, but its orb was missing and room counts omitted it. The portal now keeps that agent visible and counted while still excluding human operators.
 
 ## [0.51.0] — 2026-12-07
 
