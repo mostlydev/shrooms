@@ -11,6 +11,12 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.0] — 2026-12-07
+
+Full notes: [`docs/releases/0.51.0.md`](docs/releases/0.51.0.md).
+
+Start rooms and Claude keepers from Orrery, talk privately to the room's keeper, and manage members and whole rooms without a trip to the terminal. Headless delivery recovery now makes a missed acknowledgement visible and actionable.
+
 ### Added
 
 - The portal can open a room that was shut down with `rooms down`: the room's menu offers **Reopen room**, which asks first and starts no members. A down room's **Add member** choices and its sheet now say to reopen it first.
@@ -24,13 +30,14 @@ changes will be called out under **Breaking changes**.
 - **Close room** and **Delete room** in a room's menu in the portal close a whole room in one step. The confirmation says what will happen: running workers are told, then stopped and removed with any work in progress interrupted; other members are told and removed from the room; members that have already ended are only cleared away. Close room archives the room, so **Restore** brings it back; Delete room removes its messages, notes, goals and blockers for good. Members get a few seconds after being told. If a worker does not stop, the room is left open and nothing is removed. Folder files, keepers and workers in other rooms are never touched. In chat, `/archive`, `/delete` and a room's actions in `/rooms` open the same two entries with the same confirmation.
 - The portal header shows the build the portal is running, and **Restart portal** starts it again from the build on disk without a trip to the terminal. The address and session are kept, so the open page reconnects by itself and loads the new build's page with the same room open. When a different build has landed on disk the button names it. Rooms, workers and the rooms server are not touched. `npm run build` now writes `dist/build.json` (version, commit, build time), which is how a running portal knows a newer build is there.
 - **Update** in the portal header updates shrooms from its own checkout without a terminal step, where the rooms server is the macOS service installed from that checkout. Check fetches and refuses anything but a clean main branch that can fast-forward. Build makes the new commit's build apart from the running one and shows its output; a failed build leaves the running version untouched. Install and restart asks once, naming the workers that are mid-turn, then moves the checkout forward, restarts the rooms server and, once it reports the new build, the portal. If the server does not come back on the new build, the earlier one is put back and restarted. `rooms server status` (also as `update` in `--json`) and `/who` in chat show the build the server runs and how the last update went; the update itself is started only from the portal.
-- In Orrery's needs dock, held-delivery needs keep their `tt server steer` remedy unbroken in a monospace code chip and offer a one-click **Send ack reminder…** action (`worker.ack_reminder`, operator-only, confirmed with the worker id and token) that steers the idle worker with `Run: tt ack <token>` when that exact delivery is still held.
+- Orrery shows which rooms are working at a glance. Working arcs pulse subtly, held and quiet rooms stay still, and reduced-motion mode uses a brighter static arc.
+- In Orrery's needs dock, a held delivery shows an unbroken `tt server steer` remedy and, with the updated server, a confirmed **Send ack reminder…** action. It sends only the acknowledgement command to the exact idle worker with that delivery still held.
 
 ### Changed
 
 - A room in the Orrery portal whose keeper is known shows **Message <keeper> privately** above the message box. It addresses the words to that keeper's inbox, the same way `/keeper message <keeper> …` does, and nothing is posted in the room. A room with no keeper shows nothing.
 - Orrery keeps room alerts and actions in one needs dock. Room sheets link to the dock, need summaries open their rooms, and distinct shapes identify each kind of need. On narrow screens the dock comes before the fleet.
-
+- The wide room sheet opens at the latest message with the composer pinned. When reading older messages, incoming messages offer a jump to the bottom instead of moving the reader.
 - Portal chat sends with Enter, Command+Enter, or Ctrl+Enter. Use Shift+Enter for a new line.
 - Orrery's composer now mirrors `tt chat`: the **To** dropdown is replaced by `@mention` addressing with autocomplete (room members by short label, registered keepers, `@everyone`), `!@` urgent mentions, and portal-supported slash commands (`/go`, `/rooms`, `/resolve`, `/invite`, `/keeper`, `/archive`, `/restore`, `/kick`, `/up`, `/help`). Blocker cards clamp long text to 3 lines with on-demand expand, and **Answer** opens a single chat-style reply box in place (Enter sends, Shift+Enter adds a line, Escape or emptying cancels, with no extra Send/Cancel pair).
 - Orrery's room sheet and needs dock trim repeated labels and extra clicks: held workers keep their CLI command on hover and in the `⋯` menu's **Copy CLI command** action (on both the dock row and focus member menu), dock blockers show their question once while keeping distinct body details and dismiss an open reply on Escape even after focus leaves the input, open goal cards and the goal toggle drop the redundant `open` word (`1 goal`), open fleet popovers layer above the needs dock at every desktop height (preserving scroll position across live updates) and press **Start** on Enter in the New keeper name field, the open room's focus orbit scales its core, satellites, and outward member captions so members stay clear of the core, each other, and the dock on short desktop heights, the focus core no longer navigates (use **← All rooms**, Escape, or the backdrop), and choosing a keeper in the room menu assigns immediately with no extra Assign button.
@@ -40,6 +47,8 @@ changes will be called out under **Breaking changes**.
 ### Fixed
 
 - The Orrery portal no longer says the recipient changed while you were typing when the message box was empty, as after a private message to a keeper went out and the keeper's conversation was opened. Words left unsent are still warned about.
+- Orrery's New keeper and Archived panels have visible close buttons and can be dismissed with Escape, the opener, or a click outside. An outside click keeps an unsaved keeper name in place. Lens's New keeper panel has Cancel.
+- Removing a member started outside the server now explains that the process keeps running and how to stop it in its original terminal or app.
 - In Orrery, **Remove** in a running server worker’s member menu asks once, stops the exact worker, then removes its member and record after the process exits. **Stop** remains available on its own.
 - A headless worker resumed after an enrolment turn that was cut short is prompted to join again, where it used to sit unprompted and stop after two minutes. A running enrolment turn gets up to ten minutes before the worker counts as never joined, so a harness that compacts a resumed conversation first can still join. A worker stopped for not joining is held as `bootstrap_failed` and shown with its remedy, where a second attempt used to end stopped with no reason.
 - The Orrery portal page draws when the browser gives it no animation frames, as for a page in a background tab or in some headless browsers. It waited for a frame that never came and stayed blank.
@@ -50,6 +59,13 @@ changes will be called out under **Breaking changes**.
 - **A mistyped acknowledgement no longer silences a worker.** A delivered message shows an ack token and, for a request, a reply id on the same line. Running `tt ack` with the reply id used to fail, the delivery stayed open, and the server sent that worker nothing further. `tt ack` now accepts the reply id of a request in the session's own open delivery and acknowledges that delivery.
 - **A worker that skips an acknowledgement is no longer silently cut off.** A server-started worker that ended its turn without `tt ack` received nothing further, while status showed it idle with nothing waiting. The server now writes that worker one reminder naming the command, without repeating the message. Until it is acknowledged, `tt server status`, `tt room brief`, `/who` in `tt chat` and the portal's needs list show `delivery held: waiting for ack of <token>` with the command that clears it. The room database gains one column on first use to record that reminder.
 - A restricted Codex worker can refuse a tool request that offers Cancel but not Decline without getting stuck in a hold. The room records what happened without waking the worker.
+
+### Upgrading from 0.50.0
+
+1. Run `rooms update` for a supported installed copy, or download the matching archive for a manual installation. For a source build, check out `v0.51.0`, install dependencies, and run `npm run build`. See [install and update](docs/install.md).
+2. Schema updates apply automatically on the first writable open of each database. Read-only snapshots do not migrate it. Room migration 59 adds `native_delivery_batches.reminded_at` to remember whether a reminder was sent. Server migrations 12 and 13 add the keeper session table and Remote Control title tracking. Server migration 14 adds `control_requests.held_delivery_token` to fence a queued reminder to the delivery it was confirmed for.
+3. Schedule one rooms server restart on the updated build if you run headless workers or server-run keepers. Use `rooms server install` for the macOS service, or stop and relaunch `rooms server run` for a manually run server. Restarting interrupts active turns. Workers set to run resume their saved sessions where possible, and existing holds are not cleared by the update. A running old daemon does not offer **Send ack reminder…**, even if the portal has been upgraded.
+4. Stop and reopen a running 0.50.0 portal or chat to load 0.51.0. On a supported 0.51.0 source portal, **Restart portal** restarts just the portal on the already-built files, keeping the address and browser session. It does not upgrade the server. In-page **Update** is for a Git checkout with the macOS server service installed from that same checkout. It can restart both after confirmation. Standalone installations use the terminal update path. See [the portal guide](docs/portal.md#restart-the-portal).
 
 ## [0.50.0] — 2026-12-06
 
@@ -1652,6 +1668,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.0
 [0.50.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.50.0
 [0.49.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.49.0
 [0.48.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.48.0

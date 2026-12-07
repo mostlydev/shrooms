@@ -83,8 +83,12 @@ show “available · download from GitHub”. Running chats never install
 updates. Panes share one cached check of the public release asset, with jitter and cached
 failures. `TT_NO_AUTO_UPDATE=1` turns off both startup and chat checks. Manual updates still work.
 
-**After any update,** restart running harnesses so they load the new skill and hooks, and reopen
-`tt chat`.
+**After updating,** reopen running `tt chat` and `rooms portal` processes. Restart any
+headless server on the new build at a suitable point, since it interrupts active turns.
+Use `rooms server install` for the macOS service, or stop and relaunch `rooms server run`
+if you run the server manually. Restart interactive harnesses to load the updated skills
+and hooks. See the [release notes](releases/0.51.0.md#upgrading-from-0500) for schema and
+portal compatibility details.
 
 ## Skill and hook locations
 
