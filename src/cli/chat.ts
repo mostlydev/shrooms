@@ -31,6 +31,7 @@ import { interruptCodexHerdr } from "./codex-herdr-interrupt.js";
 import { ChatImages } from "./chat-images.js";
 import { chatThemeName, paintStyle, setChatTheme, terminalColorMode, themeStyle } from "./theme.js";
 import { ChatInputController, type ChatModalKey } from "./chat-input.js";
+import { readDirectedChatPage } from "./chat-directed-page.js";
 import { ChatReadTracker, type ChatReadTrackerOptions } from "./chat-read-tracker.js";
 import { createRolesEditor, renderRolesEditor, rolesEditorKey, rolesEditorDraft, rolesEditorDirty, refreshRolesEditor, type RolesEditorState } from "./roles-editor.js";
 import { applyRoleChanges, liveAgents, parseRoleList, parseRoleSubject, roomRoleBlock } from "./role-commands.js";
@@ -189,7 +190,7 @@ export interface ChatConsoleState {
    * can address the operator. Left again once a room drops off the strip.
    */
   subscribed: Set<string>;
-  /** Highest seq of messages addressed to this console already shown inline. */
+  /** Highest seq already checked for messages to show inline, separate from unread state. */
   directed_seen: Map<string, number>;
   /**
    * When this console opened. It sets the history-dimming day for every room
@@ -547,8 +548,9 @@ export async function runChatSession(
       // A visit already showed everything up to last_seen; never replay it.
       const after = Math.max(consoleState.directed_seen.get(room.room_id) ?? 0,
         consoleState.last_seen.get(room.room_id) ?? 0, consoleState.start_seq);
-      const directed = runtime.commands.getDirectedMessages({ room_id: room.room_id, agent_id: selfId, after_event_seq: after });
-      for (const event of directed) {
+      const directed = readDirectedChatPage(after, activity.get(room.room_id)?.latest_event_seq, (seq, limit) =>
+        runtime.commands.getDirectedMessages({ room_id: room.room_id, agent_id: selfId, after_event_seq: seq, limit }));
+      for (const event of directed.events) {
         if (!terminal) {
           print(`#${sanitizeChatText(roomNames.get(room.room_id) ?? "room")} › ${sanitizeChatText(nameOf(event.from_agent_id ?? "system"))} → you: ${sanitizeChatText(String(event.payload?.body ?? ""))}`, "message");
         } else {
@@ -556,7 +558,7 @@ export async function runChatSession(
           if (rendered) print(`#${sanitizeChatText(roomNames.get(room.room_id) ?? "room")} › ${rendered}`, "message");
         }
       }
-      if (directed.length) consoleState.directed_seen.set(room.room_id, directed[directed.length - 1].event_seq);
+      consoleState.directed_seen.set(room.room_id, directed.scannedThrough);
     }
     stripOrder = listed;
     cycleOrder = rooms;
