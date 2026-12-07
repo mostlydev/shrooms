@@ -511,13 +511,13 @@ export async function runChatSession(
     const rooms = runtime.commands.listRooms({}).rooms.filter((room) =>
       room.state !== "closed" && room.room_id !== roomId && isWithinOrSame(room.canonical_path, consoleState.anchor) &&
       !insideNestedRepository(room.canonical_path, consoleState.anchor));
-    const activity = new Map(runtime.commands.summarizeRoomActivity(selfId, rooms.map((room) => ({
+    const activity = new Map(runtime.commands.summarizeChatStripActivity(selfId, rooms.map((room) => ({
       room_id: room.room_id,
       after_event_seq: consoleState.last_seen.get(room.room_id) ?? consoleState.start_seq
     }))).map((entry) => [entry.room_id, entry]));
     const listed = rooms.filter((room) => {
       const entry = activity.get(room.room_id);
-      return Boolean(room.lifecycle) || (entry?.agent_members ?? 0) > 0 || (entry?.unread_messages ?? 0) > 0 || consoleState.visited.has(room.room_id);
+      return Boolean(room.lifecycle) || (entry?.agent_members ?? 0) > 0 || entry?.has_unread_messages || consoleState.visited.has(room.room_id);
     });
     const listedIds = new Set(listed.map((room) => room.room_id));
     for (const id of [...consoleState.subscribed]) {

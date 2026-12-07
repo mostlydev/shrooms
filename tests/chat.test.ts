@@ -4357,3 +4357,20 @@ test.each([true, false])("chat room management (operator: %s) gates archive, res
     vi.unstubAllEnvs();
   }
 });
+
+test("the strip activity probe reports off-room unread existence without counting own messages", () => {
+  const { root, service } = setupService();
+  const room = service.joinPath({ agent_id: "codex:aa", context_path: root });
+  service.joinPath({ agent_id: "human:op", context_path: root, process_metadata: { session_kind: "human_chat" } });
+  const before = service.globalEventSeq();
+  service.sendMessage({ agent_id: "codex:aa", room_id: room.room_id, body: "Incoming" });
+  const afterIncoming = service.globalEventSeq();
+  service.sendMessage({ agent_id: "human:op", room_id: room.room_id, body: "Mine" });
+  const head = service.globalEventSeq();
+  const summary = (after_event_seq: number) => service.summarizeChatStripActivity({
+    agent_id: "human:op", rooms: [{ room_id: room.room_id, after_event_seq }]
+  });
+  expect(summary(before)).toEqual([{ room_id: room.room_id, latest_event_seq: head, has_unread_messages: true, agent_members: 1 }]);
+  expect(summary(afterIncoming)).toEqual([{ room_id: room.room_id, latest_event_seq: head, has_unread_messages: false, agent_members: 1 }]);
+  expect(summary(head)).toEqual(summary(afterIncoming));
+});

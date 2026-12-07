@@ -9125,6 +9125,24 @@ export class TalkingStickService {
     });
   }
 
+  /** The chat strip needs unread existence, not a transcript-length count or recipient parsing. */
+  summarizeChatStripActivity(input: { agent_id: string; rooms: Array<{ room_id: string; after_event_seq: number }> }): Array<{
+    room_id: string; latest_event_seq: number; has_unread_messages: boolean; agent_members: number;
+  }> {
+    const latest = this.db.prepare<[string], { seq: number | null }>("SELECT MAX(event_seq) AS seq FROM room_events WHERE room_id = ?");
+    const unread = this.db.prepare<[string, number, string], { found: number }>(
+      `SELECT 1 AS found FROM room_events
+       WHERE room_id = ? AND event_seq > ? AND event_type = 'message_sent'
+         AND (from_agent_id IS NULL OR from_agent_id != ?) LIMIT 1`);
+    return input.rooms.map(({ room_id, after_event_seq }) => {
+      const latestEventSeq = latest.get(room_id)?.seq ?? 0;
+      const agentMembers = this.getMembers(room_id).filter((member) =>
+        !isObserverMember(member) && this.getMemberProcessLiveness(member) !== "gone").length;
+      return { room_id, latest_event_seq: latestEventSeq, agent_members: agentMembers,
+        has_unread_messages: latestEventSeq > after_event_seq && Boolean(unread.get(room_id, after_event_seq, input.agent_id)) };
+    });
+  }
+
   /**
    * Open (find or create) the room a path resolves to, without joining it, so
    * a declared room can be selected by name before any agent has joined.

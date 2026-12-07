@@ -343,6 +343,10 @@ export class TalkingStickCommands {
     return this.service.summarizeRoomActivity({ agent_id: agentId, rooms });
   }
 
+  summarizeChatStripActivity(agentId: string, rooms: Array<{ room_id: string; after_event_seq: number }>) {
+    return this.service.summarizeChatStripActivity({ agent_id: agentId, rooms });
+  }
+
   openRoom(input: { context_path: string }): PathRoom {
     return this.service.openRoom(input);
   }
