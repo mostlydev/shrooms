@@ -57,7 +57,7 @@ export interface KeeperSessionRow {
   /** The generation this was recorded for; the entry itself outlives it. */
   generation: number;
   updated_at: string;
-  /** The name the harness's session list shows for the entry, as far as the server knows. Null until one is known. */
+  /** The title the harness's session list shows for the entry. Null before any was recorded; empty when a request got no answer. */
   remote_title: string | null;
   /** A name the harness would not take, so it is not asked again for the same process. */
   remote_title_tried: string | null;
@@ -475,15 +475,25 @@ export class ServerStore {
     if (!spec.keeper) throw new Error(`${workerId} is not a keeper.`);
     spec.keeper = { ...spec.keeper, alias: to };
     this.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = ?").run(JSON.stringify(spec), workerId);
-    this.db.prepare(`UPDATE keeper_sessions SET alias = ?, remote_title = COALESCE(remote_title, ?), remote_title_tried = NULL, updated_at = ?
+    this.db.prepare(`UPDATE keeper_sessions SET alias = ?, remote_title = COALESCE(remote_title, ?), updated_at = ?
       WHERE worker_id = ?`).run(to, `keeper ${from}`, at, workerId);
     this.audit(at, actor, "keeper_renamed", workerId, { from, to });
   }
 
-  /** Records which name the harness's session list now shows, or one it would not take. */
-  recordKeeperRemoteTitle(workerId: string, title: string, taken: boolean): void {
-    this.db.prepare(taken ? "UPDATE keeper_sessions SET remote_title = ?, remote_title_tried = NULL WHERE worker_id = ?"
-      : "UPDATE keeper_sessions SET remote_title_tried = ? WHERE worker_id = ?").run(title, workerId);
+  /**
+   * Records what the harness answered when asked to give one remote entry a title. The answer belongs to
+   * that entry alone, whatever the keeper is called by now: `taken` is the title its session list shows,
+   * `refused` a title this process will not take, and `unknown` (no answer) leaves the shown title unknown.
+   * Nothing is recorded when the keeper has a different entry by now.
+   */
+  recordKeeperRemoteTitle(workerId: string, remoteUrl: string, title: string, outcome: "taken" | "refused" | "unknown"): void {
+    if (outcome === "unknown") {
+      this.db.prepare("UPDATE keeper_sessions SET remote_title = '' WHERE worker_id = ? AND remote_url = ?").run(workerId, remoteUrl);
+      return;
+    }
+    this.db.prepare(outcome === "taken"
+      ? "UPDATE keeper_sessions SET remote_title = ?, remote_title_tried = NULL WHERE worker_id = ? AND remote_url = ?"
+      : "UPDATE keeper_sessions SET remote_title_tried = ? WHERE worker_id = ? AND remote_url = ?").run(title, workerId, remoteUrl);
   }
 
   /** Sweeps pre-existing worker-owned rows whose worker no longer exists. */

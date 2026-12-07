@@ -1,12 +1,14 @@
 import type { TalkingStickCommands } from "./commands.js";
 import { ProtocolError } from "./errors.js";
 import { keeperOpenAlias, keeperRemoteTitle } from "./keeper-open.js";
-import { listServerKeepers, renameServerKeeper } from "./keeper-server.js";
+import { renameKeeperRecord } from "./keeper-server.js";
 import type { DerivedIdentity } from "./identity.js";
 
 export interface KeeperRename {
   alias: string;
   previous_alias: string;
+  /** The renamed registration's own conversation token: what a notice about the rename is addressed to. */
+  inbox: string;
   /** The rooms server runs it: its record follows, and its entry in Claude's session list is renamed next. */
   server_run: boolean;
   /** For a server-run keeper with Remote Control: the name Claude's session list will show once the server has carried it there. */
@@ -14,29 +16,46 @@ export interface KeeperRename {
 }
 
 /**
- * Renames a keeper everywhere shrooms names it: its registered inbox (so its
- * rooms and conversation follow), and for a keeper the rooms server runs, the
- * server's record. The CLI, chat and portal all rename through here.
+ * Renames a keeper everywhere shrooms names it. The registered inbox is the
+ * keeper's name, so its rooms and conversation follow; the record of a keeper
+ * the rooms server runs is a copy that follows it. The CLI, chat and portal
+ * all rename through here.
  */
 export function renameKeeper(dataDir: string, commands: TalkingStickCommands, operator: DerivedIdentity,
   input: { alias: string; newAlias: string; expectedInbox?: string }): KeeperRename {
-  const from = input.alias.trim().toLowerCase();
   const to = keeperOpenAlias(input.newAlias);
-  const registration = (previous: string, next: string) => {
-    commands.renameKeeper(operator, { alias: previous, new_alias: next,
-      ...(input.expectedInbox === undefined ? {} : { expected_inbox: input.expectedInbox }) });
-  };
-  const server = listServerKeepers(dataDir).find(keeper => keeper.alias === from);
-  if (!server) {
-    registration(from, to);
-    return { alias: to, previous_alias: from, server_run: false, remote_title: null };
+  let renamed: { alias: string; previous_alias: string; conversation_inbox: string } | undefined;
+  const server = renameKeeperRecord(dataDir, { alias: input.alias, newAlias: to, actor: operator.agent_id,
+    renameRegistration: (previous, next) => {
+      renamed = commands.renameKeeper(operator, { alias: previous, new_alias: next,
+        ...(input.expectedInbox === undefined ? {} : { expected_inbox: input.expectedInbox }) });
+    } });
+  if (!renamed) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
+  return { alias: renamed.alias, previous_alias: renamed.previous_alias, inbox: renamed.conversation_inbox, server_run: server !== null,
+    remote_title: server && server.remote !== "off" ? keeperRemoteTitle(renamed.alias) : null };
+}
+
+/** delivered: its inbox took the notice. queued: on its way. unsent: held, refused or not sent at all. */
+export type KeeperRenameNotice = "delivered" | "queued" | "unsent";
+
+/**
+ * Tells the keeper's own session its new name, addressed to the registration that was renamed and to
+ * nothing that has taken the name since. Only a delivery its inbox took counts as told.
+ */
+export async function tellRenamedKeeper(commands: TalkingStickCommands, operator: DerivedIdentity, rename: KeeperRename): Promise<KeeperRenameNotice> {
+  try {
+    const sent = await commands.messageKeeper(operator, { alias: rename.alias, body: keeperRenameNotice(rename), expected_inbox: rename.inbox });
+    return sent.delivery_status === "delivered" || sent.delivery_status === "queued" ? sent.delivery_status : "unsent";
+  } catch {
+    return "unsent";
   }
-  if (!commands.listKeepers().some(keeper => keeper.alias === from)) {
-    // Its session is about to register under the old name; renaming now would leave the two apart.
-    throw new ProtocolError("target_active", `Keeper ${from} has not registered yet. Rename it once it has.`);
-  }
-  const renamed = renameServerKeeper(dataDir, { alias: from, newAlias: to, actor: operator.agent_id, renameRegistration: registration });
-  return { alias: to, previous_alias: from, server_run: true, remote_title: renamed.remote === "off" ? null : keeperRemoteTitle(to) };
+}
+
+/** One line for the operator on whether the keeper's session knows its new name. */
+export function keeperRenameNoticeLine(notice: KeeperRenameNotice): string {
+  return notice === "delivered" ? "The keeper has been told its new name."
+    : notice === "queued" ? "A note with its new name is on its way to the keeper; its conversation shows when it arrives."
+      : "The keeper could not be told its new name right now; tell it when its session is back.";
 }
 
 /** What to tell the keeper's own session, so it uses its new name from now on. */

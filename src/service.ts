@@ -1,4 +1,5 @@
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
+import { registeredByProcess } from "./keeper-link.js";
 import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
@@ -5757,7 +5758,7 @@ export class TalkingStickService {
    * rooms it keeps are the same ones; only the name changes. The operator
    * alone renames, and only the registration they were shown.
    */
-  renameKeeper(input: { alias: string; new_alias: string; agent_id: string; expected_inbox?: string }): KeeperInboxSummary & { previous_alias: string } {
+  renameKeeper(input: { alias: string; new_alias: string; agent_id: string; expected_inbox?: string }): KeeperInboxSummary & { previous_alias: string; conversation_inbox: string } {
     if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator renames a keeper.");
     const next = input.new_alias.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(next)) {
@@ -5777,7 +5778,7 @@ export class TalkingStickService {
       for (const room of rooms) {
         this.roomLifecycleEvent(room, input.agent_id, "keeper_changed", this.now(), null, `Keeper ${inbox.alias} is now called ${next}`, next);
       }
-      return { ...this.publicKeeper({ ...inbox, alias: next }), previous_alias: inbox.alias };
+      return { ...this.publicKeeper({ ...inbox, alias: next }), previous_alias: inbox.alias, conversation_inbox: this.keeperConversationInbox(inbox) };
     });
   }
 
@@ -5794,10 +5795,14 @@ export class TalkingStickService {
   /** Whether one of these local Claude processes, each paired with its own session, made this registration. */
   private serverKeeperProcess(inbox: KeeperInboxRow,
     processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): boolean {
-    if (inbox.host_id !== this.hostId || inbox.transport !== "claude_inbox") return false;
-    const started = inbox.process_started_at.trim();
-    return processes.some(process => inbox.harness_session_id === `harness:${process.session_id}` &&
-      inbox.pid === process.pid && started !== "" && started === process.process_started_at.trim());
+    return inbox.host_id === this.hostId && registeredByProcess(inbox, processes);
+  }
+
+  /** The alias on the inbox one of these server processes registered, or null when none of them has registered. */
+  serverKeeperAlias(processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): string | null {
+    if (!processes.length) return null;
+    return this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE transport = 'claude_inbox'").all()
+      .find(inbox => this.serverKeeperProcess(inbox, processes))?.alias ?? null;
   }
 
   /**

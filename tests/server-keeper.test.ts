@@ -26,6 +26,14 @@ function setup(options: { remote_control?: boolean } = {}) {
   const bridge: RoomBridge = { fence() {}, recover: () => ({ recovered: [], refused: [] }),
     sessionStarted() {}, lostSessions: () => [], isEnrolled: () => false,
     keeperRegistered: ({ alias, session_id, pid, process_started_at }) => registered.has(`${alias}:${session_id}:${pid}:${process_started_at}`),
+    // The name on the inbox one of the worker's own processes registered.
+    serverKeeperAlias: (processes) => {
+      for (const entry of registered) {
+        const process = processes.find(item => entry.endsWith(`:${item.session_id}:${item.pid}:${item.process_started_at}`));
+        if (process) return entry.slice(0, -`:${process.session_id}:${process.pid}:${process.process_started_at}`.length);
+      }
+      return null;
+    },
     unregisterKeeper: (input) => {
       unregistered.push(input);
       const mine = [...registered].filter((entry) => input.processes.some((process) =>
@@ -33,8 +41,9 @@ function setup(options: { remote_control?: boolean } = {}) {
       for (const entry of mine) registered.delete(entry);
       return mine.length > 0;
     } };
+  const clock = { at: Date.parse("2026-11-02T10:00:00.000Z") };
   const make = () => new Server({ store, adapters: { claude: adapter }, processLiveness: () => "gone",
-    bridge, socketPath: "/tmp/keeper.sock", bootstrap: true, dataDir });
+    bridge, socketPath: "/tmp/keeper.sock", bootstrap: true, dataDir, now: () => new Date(clock.at) });
   const spec: WorkerSpec = { worker_id: "keeper-night-desk", harness: "claude", cwd: dataDir,
     permissions: { harness: "claude", mode: "default" }, env: [{ name: "PATH", from: "inherit" }],
     resume_session_id: "native-keeper", keeper: { alias: "night-desk", remote_control: options.remote_control ?? true } };
@@ -48,7 +57,14 @@ function setup(options: { remote_control?: boolean } = {}) {
     adapter.last.emit({ type: "turn_started", native_turn_id: `turn-${input.input_id}`, input_id: input.input_id });
     adapter.last.emit({ type: "turn_completed", native_turn_id: `turn-${input.input_id}`, outcome: "success" });
   };
-  return { dataDir, store, adapter, server, make, registered, unregistered, finishRegistration };
+  /** The rename's one commit: the keeper's own registration now carries another name. */
+  const renameRegistration = (to: string) => {
+    for (const entry of [...registered]) {
+      registered.delete(entry);
+      registered.add(`${to}${entry.slice(entry.indexOf(":"))}`);
+    }
+  };
+  return { dataDir, store, adapter, server, make, registered, unregistered, finishRegistration, renameRegistration, clock };
 }
 
 describe("a keeper the server runs", () => {
@@ -112,7 +128,7 @@ describe("a keeper the server runs", () => {
   });
 
   test("carries a new name to its remote entry once, and keeps the old title on record when the harness will not take it", async () => {
-    const { store, adapter, server, finishRegistration, registered } = setup();
+    const { store, adapter, server, finishRegistration, registered, renameRegistration } = setup();
     const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
     await server.tick();
     finishRegistration();
@@ -125,8 +141,7 @@ describe("a keeper the server runs", () => {
 
     // The operator renames it: same record, same entry, and the next tick asks the harness for the new title.
     store.renameKeeper("keeper-night-desk", "night-desk", "day-desk", "human:op", "t2");
-    registered.clear();
-    registered.add(`day-desk:${handle.sessionId()}:${handle.pid}:${handle.processStartedAt}`);
+    renameRegistration("day-desk");
     expect(store.keeperSession("keeper-night-desk")).toMatchObject({ alias: "day-desk", remote_title: "keeper night-desk" });
     await server.tick();
     await settle();
@@ -141,7 +156,7 @@ describe("a keeper the server runs", () => {
     // A harness that will not rename is asked once; the old title stays on record for status.
     handle.renameTaken = false;
     store.renameKeeper("keeper-night-desk", "day-desk", "dusk-desk", "human:op", "t3");
-    registered.add(`dusk-desk:${handle.sessionId()}:${handle.pid}:${handle.processStartedAt}`);
+    renameRegistration("dusk-desk");
     await server.tick();
     await settle();
     await server.tick();
@@ -159,6 +174,88 @@ describe("a keeper the server runs", () => {
     await settle();
     expect(adapter.last.renameCalls).toEqual([{ entry: String(handle.pid), title: "keeper dusk-desk" }]);
     expect(store.keeperSession("keeper-night-desk")).toMatchObject({ remote_title: "keeper dusk-desk", remote_title_tried: null });
+  });
+
+  test("takes its name from its registration, so a rename the server's record missed is finished before anything is done in its name", async () => {
+    const { store, adapter, server, finishRegistration, renameRegistration } = setup();
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    await server.tick();
+    finishRegistration();
+    const handle = adapter.last;
+    await server.tick();
+    expect(handle.submitted).toHaveLength(1);
+
+    // The rename committed in the rooms database and the server's copy was never written.
+    renameRegistration("day-desk");
+    await server.tick();
+    await settle();
+    // The record follows, the keeper is not asked to register under its old name, and its entry gets the new title.
+    expect((JSON.parse(store.worker("keeper-night-desk")!.spec_json) as WorkerSpec).keeper?.alias).toBe("day-desk");
+    expect(store.keeperSession("keeper-night-desk")).toMatchObject({ alias: "day-desk", remote_title: "keeper day-desk" });
+    expect(handle.submitted).toHaveLength(1);
+    expect(handle.renameCalls).toEqual([{ entry: String(handle.pid), title: "keeper day-desk" }]);
+    expect(store.db.prepare("SELECT actor, detail FROM audit WHERE action = 'keeper_renamed'").all())
+      .toEqual([{ actor: "server", detail: JSON.stringify({ from: "night-desk", to: "day-desk" }) }]);
+  });
+
+  test("keeps each title answer with the entry it was about and then asks for the latest name", async () => {
+    const { store, adapter, server, finishRegistration, renameRegistration, clock } = setup();
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 10));
+    const title = () => store.keeperSession("keeper-night-desk");
+    await server.tick();
+    finishRegistration();
+    const handle = adapter.last;
+    handle.renameHeld = [];
+
+    // A to B is asked and not yet answered when the operator renames B back to A.
+    renameRegistration("day-desk");
+    await server.tick();
+    await settle();
+    expect(handle.renameHeld.map(held => held.title)).toEqual(["keeper day-desk"]);
+    renameRegistration("night-desk");
+    await server.tick();
+    await settle();
+    // One request at a time: the newer name waits for the answer.
+    expect(handle.renameCalls).toHaveLength(1);
+    handle.renameHeld.shift()!.answer(true);
+    await settle();
+    // The answer is what Claude's list now shows, though the keeper is called something else again.
+    expect(title()).toMatchObject({ alias: "night-desk", remote_title: "keeper day-desk" });
+    await server.tick();
+    await settle();
+    expect(handle.renameHeld.map(held => held.title)).toEqual(["keeper night-desk"]);
+    handle.renameHeld.shift()!.answer(true);
+    await settle();
+    expect(title()).toMatchObject({ remote_title: "keeper night-desk", remote_title_tried: null });
+
+    // No answer is not a refusal: the shown title is unknown, nothing is claimed, and it is asked again later.
+    renameRegistration("dusk-desk");
+    await server.tick();
+    await settle();
+    handle.renameHeld.shift()!.answer(new Error("no answer"));
+    await settle();
+    expect(title()).toMatchObject({ alias: "dusk-desk", remote_title: "", remote_title_tried: null });
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toHaveLength(3);
+    clock.at += 61_000;
+    await server.tick();
+    await settle();
+    expect(handle.renameHeld.map(held => held.title)).toEqual(["keeper dusk-desk"]);
+    // A refusal is definite: asked once, and the title that was last confirmed is unknown here, so none is claimed.
+    handle.renameHeld.shift()!.answer(false);
+    await settle();
+    expect(title()).toMatchObject({ remote_title: "", remote_title_tried: "keeper dusk-desk" });
+    clock.at += 61_000;
+    await server.tick();
+    await settle();
+    expect(handle.renameCalls).toHaveLength(4);
+    expect(store.db.prepare("SELECT action FROM audit WHERE action LIKE 'keeper_remote_rename%' ORDER BY id").all().map(row => (row as { action: string }).action))
+      .toEqual(["keeper_remote_renamed", "keeper_remote_renamed", "keeper_remote_rename_unanswered", "keeper_remote_rename_refused"]);
+
+    // An answer about an entry the keeper no longer has is not recorded against the new one.
+    store.recordKeeperRemoteTitle("keeper-night-desk", "https://remote.example/other", "keeper stale", "taken");
+    expect(title()?.remote_title).toBe("");
   });
 
   test("asks for a new remote entry when the earlier one cannot be reattached, and runs without one when that fails too", async () => {

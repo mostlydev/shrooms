@@ -27,7 +27,7 @@ import type { Runtime } from "./runtime.js";
 import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
 import { runningInsideHarness } from "../identity.js";
 import { keeperOpenLines, openKeeperSession, planKeeperOpen } from "../keeper-open.js";
-import { keeperRenameLines, keeperRenameNotice, renameKeeper } from "../keeper-rename.js";
+import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper, type ServerKeeper } from "../keeper-server.js";
 import { readAllStdin } from "./handoff.js";
 import { askRoom, readReplies } from "./visitor-commands.js";
@@ -222,16 +222,9 @@ export async function renameKeeperCommand(
   if (deps.insideHarness()) throw new Error("Run rooms keeper rename from an operator shell, not inside an agent session.");
   const identity = deriveCliIdentity(parsed);
   const renamed = renameKeeper(resolveDataDir(), runtime.commands, identity, { alias, newAlias: rest[0]! });
-  // The session is told its new name; a keeper that cannot be reached right now reads it when it is back.
-  let told = false;
-  try {
-    const sent = await runtime.commands.messageKeeper(identity, { alias: renamed.alias, body: keeperRenameNotice(renamed) });
-    told = sent.delivery_status !== "refused";
-  } catch {
-    told = false;
-  }
-  printResult(parsed, { ...renamed, keeper_told: told }, () => [...keeperRenameLines(renamed),
-    told ? "The keeper has been told its new name." : "The keeper could not be told right now; tell it when its session is back."].join("\n"));
+  const notice = await tellRenamedKeeper(runtime.commands, identity, renamed);
+  printResult(parsed, { ...renamed, keeper_told: notice === "delivered", notice },
+    () => [...keeperRenameLines(renamed), keeperRenameNoticeLine(notice)].join("\n"));
 }
 
 /**

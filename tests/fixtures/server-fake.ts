@@ -58,8 +58,15 @@ export class FakeHandle implements WorkerHandle {
   /** Each request to rename the remote entry, and whether the harness takes the next ones. */
   readonly renameCalls: Array<{ entry: string; title: string }> = [];
   renameTaken: boolean | Error = true;
+  /** Set to hold each rename request until the test answers it. */
+  renameHeld: Array<{ title: string; answer(taken: boolean | Error): void }> | null = null;
   async renameRemoteControl(entry: string, title: string): Promise<boolean> {
     this.renameCalls.push({ entry, title });
+    if (this.renameHeld) {
+      const held = this.renameHeld;
+      return new Promise<boolean>((resolve, reject) => held.push({ title,
+        answer: taken => taken instanceof Error ? reject(taken) : resolve(taken) }));
+    }
     if (this.renameTaken instanceof Error) throw this.renameTaken;
     return this.renameTaken;
   }

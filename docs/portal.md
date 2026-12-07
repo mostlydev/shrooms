@@ -144,7 +144,7 @@ new name and press Enter. Escape leaves the name as it was. Names are lowercase 
 The keeper keeps its rooms, its saved sets and its conversation, and its session is told its new name.
 
 - **A keeper the server runs** keeps its session, with no restart. Its entry in Claude's session list is
-  renamed to `keeper <new name>` within a few seconds. If Claude does not take the new title, the
+  renamed to `keeper <new name>` within a few seconds. If Claude refuses the new title, the
   keeper's dot says which title Claude's list still shows; rename the entry there.
 - **A keeper in a desktop app or your own session** keeps the title its session has in that app.
   Rename the session there if you want the two to match.

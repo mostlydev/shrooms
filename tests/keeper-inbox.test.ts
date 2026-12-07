@@ -570,6 +570,10 @@ test("a server-run keeper counts as registered only for the exact local Claude p
 
   claude();
   expect(registered()).toBe(true);
+  // The server reads its keeper's name from the inbox its own process registered, never from another's.
+  expect(f.service.serverKeeperAlias([own])).toBe("alpha");
+  expect(f.service.serverKeeperAlias([{ ...own, pid: own.pid + 1 }])).toBeNull();
+  expect(f.service.serverKeeperAlias([])).toBeNull();
   // The same resumed session in another process, or the same pid started at another time, has not registered.
   expect(registered({ ...own, pid: own.pid + 1 })).toBe(false);
   expect(registered({ ...own, process_started_at: "Mon Mar  1 12:00:01 2026" })).toBe(false);

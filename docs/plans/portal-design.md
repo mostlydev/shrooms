@@ -249,13 +249,16 @@ A registered keeper's `menu` has **Rename** just before the removal entry:
 a theme shows a field in place of running it; the shared client's
 `managementActions` leaves such items out unless the view passes `ask(item)`.
 `keeper.rename {alias, new_alias, inbox?}` answers `{alias, previous_alias,
-server_run, remote_title, keeper_told}` and refuses with `keeper_changed`
-when `inbox` is no longer that keeper's, `keeper_alias_in_use` or
-`invalid_input` for the name, and `target_active` for a server-run keeper
-that has not registered or is stopping. The stream then removes the old
+inbox, server_run, remote_title, keeper_told, notice}`: `notice` is
+`delivered`, `queued` or `unsent` for the note sent to the renamed session,
+and `keeper_told` is true only for `delivered`. It refuses with
+`keeper_changed` when `inbox` is no longer that keeper's,
+`keeper_alias_in_use` or `invalid_input` for the name (a name any server-run
+keeper has or started with is in use), and `target_active` for a server-run
+keeper that has not registered or is stopping. The stream then removes the old
 alias and adds the keeper under the new one. For a server-run keeper,
-`server.remote_title` is the title Claude's session list still shows while
-it differs from `keeper <alias>`, otherwise `null`.
+`server.remote_title` is the title Claude's session list is known to still
+show while it differs from `keeper <alias>`, otherwise `null`.
 
 For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
 button on narrow screens. Lens shows **Add:** below the member list. The

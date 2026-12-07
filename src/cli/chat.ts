@@ -46,7 +46,7 @@ import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, req
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
-import { keeperRenameLines, keeperRenameNotice, renameKeeper } from "../keeper-rename.js";
+import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 import { createKeeperPicker, keeperListLines, keeperPickerKey, refreshKeeperPicker, renderKeeperPicker, type KeeperPicker } from "./keeper-picker.js";
 import {
@@ -2393,10 +2393,7 @@ export async function runChatSession(
             const renamed = renameKeeper(resolveDataDir(), runtime.commands, identity, { alias, newAlias: rest[0]! });
             print(keeperRenameLines(renamed).map(sanitizeChatText).join("\n"));
             refreshMembers();
-            // The session is told its new name; one that cannot be reached reads it when it is back.
-            void runtime.commands.messageKeeper(identity, { alias: renamed.alias, body: keeperRenameNotice(renamed) })
-              .then(result => { if (result.delivery_status === "refused") print(`Keeper ${sanitizeChatText(renamed.alias)} could not be told its new name right now.`); })
-              .catch(() => print(`Keeper ${sanitizeChatText(renamed.alias)} could not be told its new name right now.`));
+            void tellRenamedKeeper(runtime.commands, identity, renamed).then(notice => print(keeperRenameNoticeLine(notice)));
           } catch (error) {
             print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
           }

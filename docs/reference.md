@@ -572,14 +572,20 @@ whenever it handles a notice or a message.
   `tt keeper start <alias>` or `tt keeper restart <alias>`.
 - **Rename.** `tt keeper rename <alias> <new-alias>` renames any keeper from
   an operator shell. Its rooms, saved sets and conversation carry over, and
-  its session is told the new name. A server-run keeper is not restarted: the
+  a note with the new name is sent to that same session; the command says
+  whether its inbox took the note. The keeper's registration is its name, so
+  the rename is one change: the server's record of a keeper it runs follows
+  it, also after an interruption. A server-run keeper is not restarted: the
   server asks Claude to retitle its Remote Control entry to
-  `keeper <new-alias>`, and until Claude takes the title `tt keeper list`
-  says which title Claude's session list still shows. The server's worker id
-  stays `keeper-<first alias>`, so that first name cannot be started again
-  while the keeper exists. A keeper in a desktop app or your own session
-  keeps the title it has in that app. A keeper the server started cannot be
-  renamed until it has registered, or while it is stopping.
+  `keeper <new-alias>`. If Claude refuses, `tt keeper list` says which title
+  Claude's session list still shows; if Claude does not answer, the server
+  asks again a minute later. The server's worker id stays
+  `keeper-<first alias>`, so no other keeper can be started under or renamed
+  to that first name while the keeper exists. A name a server-run keeper
+  has, registered or still starting, is refused for every keeper. A keeper
+  in a desktop app or your own session keeps the title it has in that app. A
+  keeper the server started cannot be renamed until it has registered, or
+  while it is stopping.
 - **Stop.** `tt keeper stop` ends the process, unregisters the inbox with its
   room designations, and removes the server's record. The Remote Control entry
   stays in Claude's session list until you archive it there.

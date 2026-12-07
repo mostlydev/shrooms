@@ -17,7 +17,7 @@ import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } f
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
-import { keeperRenameNotice, renameKeeper } from "../keeper-rename.js";
+import { renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 
 const actionInfo = {
@@ -500,13 +500,8 @@ export class PortalActions {
         // `rooms keeper rename`: the same keeper under a new name, and its own session is told.
         const renamed = renameKeeper(this.dataDir, commands, this.operator, { alias: input.args.alias, newAlias: input.args.new_alias,
           ...(input.args.inbox === undefined ? {} : { expectedInbox: input.args.inbox }) });
-        let told = false;
-        try {
-          told = (await commands.messageKeeper(this.operator, { alias: renamed.alias, body: keeperRenameNotice(renamed) })).delivery_status !== "refused";
-        } catch {
-          told = false;
-        }
-        return { ...renamed, keeper_told: told };
+        const notice = await tellRenamedKeeper(commands, this.operator, renamed);
+        return { ...renamed, keeper_told: notice === "delivered", notice };
       }
       case "keeper.remove": {
         // `rooms keeper unregister` from the operator's seat: the inbox goes and its rooms lose their keeper.
