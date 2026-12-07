@@ -2506,6 +2506,7 @@
   // ── Events ────────────────────────────────────────────────────────────
   backBtn.addEventListener("click", closeAll);
   sheetClose.addEventListener("click", closeAll);
+  Portal.bindComposerSend(composeBody, composeSend);
   composeBody.addEventListener("input", function () {
     ui.composeMoved = false;
     if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);

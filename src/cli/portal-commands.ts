@@ -49,7 +49,7 @@ function selectPortalTheme(dataDir: string, explicitName: string | undefined): L
     return resolveBuiltinThemeByName(explicitName);
   }
   const remembered = readLastPortalTheme(dataDir);
-  if (remembered) {
+  if (remembered && remembered !== "lens") {
     try {
       return resolveBuiltinThemeByName(remembered);
     } catch {

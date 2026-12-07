@@ -750,20 +750,28 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   // Messages to the room, to one member and to the keeper; nothing is echoed locally.
   const target = dom.byId.get("compose-target")!;
   const body = dom.byId.get("compose-body")!;
-  const send = async (value: string, text: string) => {
+  const sendButton = dom.byId.get("compose-send")!;
+  Object.assign(sendButton, {
+    click: () => {
+      for (const fn of dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+    }
+  });
+  const send = async (value: string, text: string, modifiers: Record<string, unknown> = {}) => {
     target.value = value;
     for (const fn of target.listeners.change ?? []) fn();
     body.value = text;
-    for (const fn of dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+    const preventDefault = vi.fn();
+    for (const fn of body.listeners.keydown ?? []) fn({ key: "Enter", ...modifiers, preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
     await sleep(20);
   };
   const messagesBefore = findAll([dom.byId.get("sheet-body")!], hasClass("msg")).length;
   await send("room", "Hello room");
   expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello room" }, { confirmed: false }]);
   expect(body.value).toBe("");
-  await send("member:claude:1a2b9f00", "Hello you");
+  await send("member:claude:1a2b9f00", "Hello you", { metaKey: true });
   expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello you", to_agent_id: "claude:1a2b9f00" }, { confirmed: false }]);
-  await send("keeper:keeper-one", "Hello keeper");
+  await send("keeper:keeper-one", "Hello keeper", { ctrlKey: true });
   expect(calls.at(-1)).toEqual(["keeper.message", { alias: "keeper-one", body: "Hello keeper" }, { confirmed: false }]);
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg"))).toHaveLength(messagesBefore);
 
@@ -1971,9 +1979,10 @@ test("Orrery surfaces a refusal, then closes the context menu on a successful ac
 
 test("Orrery header theme switcher carries open room, member target, and draft across switch and validates restored handoff", async () => {
   const snapshot = fixtureSnapshot();
-  // Hidden when the server offers no switchable themes.
-  const single = await loadTheme({ snapshot });
+  // Hidden when the server offers only one theme.
+  const single = await loadTheme({ snapshot, metaThemes: [{ name: "orrery", title: "Orrery" }] });
   expect(single.dom.byId.get("theme-switch")!.hidden).toBe(true);
+  expect(single.byKey("theme:orrery")).toBeUndefined();
 
   // Visible with selected state when both built-in themes are offered; clicking Lens saves room + member + draft.
   const metaThemes = [{ name: "orrery", title: "Orrery" }, { name: "lens", title: "Lens" }];

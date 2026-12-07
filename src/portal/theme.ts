@@ -339,7 +339,8 @@ export function resolveBuiltinThemeByName(name: string, themesRoot = resolveBuil
   return loadPortalTheme(themeDir);
 }
 
-export const SWITCHABLE_BUILTIN_THEME_NAMES = ["orrery", "lens"] as const;
+// Lens stays available by explicit name, not as a switcher option.
+export const SWITCHABLE_BUILTIN_THEME_NAMES = ["orrery"] as const;
 
 export function discoverSwitchableBuiltinThemes(themesRoot = resolveBuiltinThemesDir()): LoadedPortalTheme[] {
   const byName = new Map(discoverBuiltinThemes(themesRoot).map(theme => [theme.manifest.name, theme]));

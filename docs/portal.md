@@ -5,7 +5,7 @@ and what is waiting on you. You can answer, message, and manage rooms from it.
 
 ![The Orrery theme: three rooms on their keepers' rings, and a list of things that need the operator](images/portal-orrery.png)
 
-This guide covers shrooms 0.50.0. For the data model, HTTP API, and theme contract,
+For the data model, HTTP API, and theme contract,
 see the [portal design record](plans/portal-design.md).
 
 ## Open it
@@ -19,7 +19,7 @@ Press Ctrl+C in the terminal to stop it.
 
 | Option | What it does |
 |---|---|
-| `--theme NAME` | Optional starting theme override (useful for scripts or `basic`). You can switch between Orrery and Lens from inside the portal; your last choice is remembered. |
+| `--theme NAME` | Start with a specific built-in theme, for example `--theme basic` for a read-only view. |
 | `--themes` | List the built-in themes. |
 | `--no-open` | Print a private launch file instead of opening the browser. Open that file within 60 seconds. |
 | `--port N` | Listen on a port you choose. |
@@ -27,11 +27,11 @@ Press Ctrl+C in the terminal to stop it.
 The portal listens only on `127.0.0.1` and stops when you stop the command.
 It does not start the server or install anything.
 
-## Two themes
+## Orrery
 
-Switch between **Orrery** and **Lens** directly from the portal—using the theme switcher in Orrery's header near **Live**, or the **Theme: Orrery · Lens** line at the bottom of Lens. The portal stays running, your open room carries across, and your choice is remembered for next time.
-
-### Orrery (default)
+Orrery is the active theme. Lens is shelved and no longer appears in the portal switcher.
+The switcher is hidden while there is only one offered theme. If you previously selected
+Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms portal --theme lens`.
 
 ![An open room in Orrery: members around the room, a line to the stick holder, a dashed plus for adding a member, and the side sheet with room needs, the latest messages and the composer](images/portal-orrery-room.png)
 
@@ -50,18 +50,6 @@ Switch between **Orrery** and **Lens** directly from the portal—using the them
 
 Below 900 pixels wide, Orrery becomes a plain list. The room sheet includes a Members list
 and **+ Add member** because the member orbit is hidden.
-
-### Lens
-
-![The Lens theme overview: each room with its most urgent line, action buttons, and the keepers](images/portal-lens.png)
-
-Lens is one column of text. Switch to it from Orrery's header (or start directly with `rooms portal --theme lens`). It opens on the first room that needs an answer, or on the room you had open when you switched.
-
-- **Next room** moves to the next room that needs you.
-- **How things stand** lists every room and keeper.
-- Each room, member, and keeper has its actions on the line below it.
-
-Both themes show the same rooms and offer the same actions.
 
 ## What "needs you" means
 
@@ -82,13 +70,15 @@ A button that is greyed out names its reason, for example **Archive · 3 members
 ## Send a message
 
 Open a room, choose who it is for under **To** (the room, one member, or the room's keeper),
-type, and press **Send**. Your message appears in the room when it has been posted.
+type, and press **Enter** or click **Send**. **Shift+Enter** adds a line.
+**Command+Enter** and **Ctrl+Enter** also send, including in a keeper's private conversation.
+Your message appears in the conversation when it has been posted.
 A short line beside Send says whether the recipient was woken.
 
 ## Add a member
 
 1. Open the room.
-2. In Orrery, click the dashed **+** beside the members. On a narrow screen, use **+ Add member** in the sheet instead. In Lens, use the **Add:** line.
+2. Click the dashed **+** beside the members. On a narrow screen, use **+ Add member** in the sheet instead.
 3. Tick **Restricted** if the agent should refuse tool requests that need approval. Otherwise it gets full access.
 4. Choose the agent.
 
@@ -102,7 +92,7 @@ on Linux; `rooms up --headless` starts it on macOS).
 
 A keeper is an agent session that watches several rooms for you. On macOS you can start one from the portal.
 
-1. In Orrery, click the dashed **+** at the top left. In Lens, click **+ New keeper**.
+1. Click the dashed **+** at the top left.
 2. Type a name: lowercase letters, digits, `-` or `_`.
 3. Choose **Claude desktop** or **Codex desktop**.
 4. The app comes forward on a new session with one line already typed. **Press Enter there.**
@@ -112,8 +102,7 @@ If the app cannot be opened, the panel shows the line to paste into a session yo
 **Start over** stops waiting for a keeper; it does not close a session that already opened.
 The same thing from a terminal: `rooms keeper open <name>`.
 
-To change a room's keeper later, open the room. In Orrery, choose **Change keeper** in the room's **⋯** menu or drag the room onto another ring.
-In Lens, click a keeper's name under **Keeper**.
+To change a room's keeper later, choose **Change keeper** in the room's **⋯** menu or drag the room onto another ring.
 **Unassign** in a keeper's menu takes a room away from it and leaves the keeper registered.
 
 ## Archive, restore, or delete a room
@@ -124,7 +113,7 @@ In Lens, click a keeper's name under **Keeper**.
 | **Restore** | Brings an archived room back. | Any time, from the **Archived** group. |
 | **Delete** | Removes the room's messages, notes, goals, and blockers. Files in the folder stay. | No members, no worker records, no open goals or blockers. Click twice to confirm. |
 
-Find these in a room's menu in Orrery, or on the line under a room in Lens.
+Find these in a room's menu.
 Archived rooms are listed under **Archived (n)**. Joining or starting an archived room also restores it.
 
 ## Stop, restart, or remove a worker
@@ -133,7 +122,7 @@ Archived rooms are listed under **Archived (n)**. Joining or starting an archive
 |---|---|---|
 | **Resume** | On a held worker's line in the needs list | Continues the worker in the same session. |
 | **Restart** | On a **Long tool** or **Waiting input** line in the needs list | Restarts the worker in the same session. Asks first. |
-| **Stop** | The worker's menu (Orrery) or the line under it (Lens) | Ends the worker's process. Click twice to confirm. |
+| **Stop** | The worker's menu | Ends the worker's process. Click twice to confirm. |
 | **Remove** | Same place, once the worker has stopped | Deletes the stopped worker's record. Click twice to confirm. |
 | **Remove from room** | The menu of an agent you started in your own terminal | Takes it out of the room. Its terminal stays open. Click twice to confirm. |
 

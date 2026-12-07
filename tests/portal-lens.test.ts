@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { discoverBuiltinThemes, loadPortalTheme, resolveThemeAsset } from "../src/portal/theme.js";
 
 const themeDir = path.resolve("themes/lens");
@@ -112,6 +112,7 @@ test("lens renders one label per room and keeps actions disabled until the share
     node.appendChild = (child: unknown) => { (node.children as unknown[]).push(child); return child; };
     node.addEventListener = (type: string, fn: () => void) => { (node.listeners as Record<string, () => void>)[type] = fn; };
     node.listeners = {};
+    node.click = () => (node.listeners as { click?: () => void }).click?.();
     Object.defineProperty(node, "textContent", {
       get() {
         const children = node.children as Array<{ textContent: string }>;
@@ -462,13 +463,15 @@ test("lens renders one label per room and keeps actions disabled until the share
   focused.value = "heXllo";
   (focused.listeners as { input: () => void }).input();
   expect(draftBox().value).toBe("heXllo");
-  const typeAndSend = async (body: string) => {
+  const typeAndSend = async (body: string, modifiers: Record<string, unknown> = {}) => {
     const draft = draftBox();
     draft.value = body;
     (draft.listeners as { input: () => void }).input();
     const send = buttons().find(button => button.textContent === "Send");
     expect(send?.disabled).toBe(false);
-    (send?.listeners as { click: () => void }).click();
+    const preventDefault = vi.fn();
+    (draft.listeners as { keydown: (event: unknown) => void }).keydown({ key: "Enter", ...modifiers, preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
     await new Promise(resolve => setTimeout(resolve, 0));
   };
   const blank = draftBox();
@@ -494,7 +497,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   choose("room");
   expect(draftBox().value).toBe("note for the room");
   choose("member:codex:nothexone");
-  await typeAndSend("note for one member");
+  await typeAndSend("note for one member", { metaKey: true });
   expect(calls[1]).toEqual({
     name: "room.message",
     args: { room_id: "r1", body: "note for one member", to_agent_id: "codex:nothexone" },
@@ -513,7 +516,7 @@ test("lens renders one label per room and keeps actions disabled until the share
   if (!gated) throw new Error("keeper missing");
   gated.inbox = "inbox-a";
   choose("keeper:keeper-a");
-  await typeAndSend("note for the keeper");
+  await typeAndSend("note for the keeper", { ctrlKey: true });
   expect(calls[2]).toEqual({
     name: "keeper.message",
     args: { alias: "keeper-a", body: "note for the keeper" },
@@ -1031,6 +1034,7 @@ test("lens renders the bottom theme switcher, carries the open room and draft, a
       },
       window: { confirm: () => true },
       RoomsPortal: {
+        bindComposerSend: () => {},
         memberLabel: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
         memberDetail: (m: { id?: string } | string) => (typeof m === "string" ? m : m.id ?? ""),
         needText: (n: { summary: string }) => n.summary,

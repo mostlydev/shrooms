@@ -504,6 +504,7 @@
       else if (entry) button.title = "";
     });
     button.addEventListener("click", () => { void sendCompose(room); });
+    globalThis.RoomsPortal.bindComposerSend(draft, button);
     section.appendChild(button);
     settleWaiting(room, target, key);
     if (state.statuses[key]) section.appendChild(text("p", "muted", state.statuses[key]));
