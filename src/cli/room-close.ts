@@ -92,7 +92,7 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
     const leaving = closeNote(workers.map(worker => ({
       label: audience.find(member => member.worker_id === worker.worker_id)?.label ?? worker.worker_id,
       running: worker.run !== null, active: isActiveRoomCloseWorker(worker)
-    })), others);
+    })), others, then === "archive");
     const note = then === "archive" ? "Keeps history. Restore brings the room back."
       : `${discarded.length ? `Discards open work (${discarded.join(", ")}). ` : ""}Deletes history for good.${declaration ? " Removes room.toml." : ""} Other folder files stay.`;
     const command = `tt room ${action} ${room.room_id} --confirm ${confirmation}`;

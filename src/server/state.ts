@@ -598,6 +598,18 @@ export class ServerStore {
     return this.membershipStopReason(workerId) !== null;
   }
 
+  /**
+   * Closing a room removes this worker's member, so its saved conversation is retired like any
+   * other departure and the kept record starts a new one. A worker that never ran has none to retire.
+   */
+  recordRoomClosed(workerId: string, actor: string, at: string, roomId: string): void {
+    this.transaction(() => {
+      const latest = this.latestGeneration(workerId);
+      if (!latest || this.membershipStopReason(workerId)) return;
+      this.audit(at, actor, "membership_stop", workerId, { reason: "room_closed", room_id: roomId, generation: latest.generation });
+    });
+  }
+
   private requireFreshAfterDeparture(workerId: string): void {
     if (this.membershipStopReason(workerId)) {
       throw new Error(`Worker ${workerId} stopped after its room membership ended. Run tt server restart ${workerId} --fresh.`);

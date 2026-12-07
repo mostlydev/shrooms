@@ -3980,10 +3980,12 @@ describe("tt room", () => {
       expect(JSON.parse(await captureStdout(["room", "archive", room.room_id, "--json"]))).toMatchObject({
         status: "archived", members: [
           { id: stray, label: "Old beta", result: "removed from the room" },
-          { id: "stopped-fixture", label: "Stopped fixture", result: "stopped and removed" }
+          { id: "stopped-fixture", label: "Stopped fixture", result: "stopped, record kept" }
         ]
       });
-      expect(store.worker("stopped-fixture")).toBeNull();
+      // The archive keeps the stopped record; its conversation was retired with its membership.
+      expect(store.worker("stopped-fixture")).toMatchObject({ desired: "stopped" });
+      expect(store.stoppedByDeparture("stopped-fixture")).toBe(true);
       expect(store.worker("beta-worker")).toMatchObject({ desired: "running" });
       expect(store.liveGenerations()).toMatchObject([{ worker_id: "beta-worker", generation: 2 }]);
       await captureStdout(["room", "restore", room.room_id, "--json"]);
@@ -4052,8 +4054,12 @@ describe("tt room", () => {
       const before = store.workers();
       const preview = async () => JSON.parse(await captureStdout(["room", action, room.room_id, "--json"]));
       const first = await preview();
+      // An archive keeps the workers it stops; a removal clears them.
       expect(first).toMatchObject({ status: "confirmation_required", note: expect.stringContaining(
-        "Stops and removes handoff, held, paused and queued, with no running worker process.") });
+        `${action === "archive" ? "Stops" : "Stops and removes"} handoff, held, paused and queued, with no running worker process.`) });
+      if (action === "archive") {
+        expect(first.note).toContain("handoff, held, paused, queued and stopped stay with the room, stopped, to start again after Restore.");
+      }
       expect(store.workers()).toEqual(before);
       expect(service.getRoomState({ room_id: room.room_id, read_only: true }).room.archived_at).toBeFalsy();
       const confirm = (token: string) => captureStdout(["room", action, room.room_id, "--confirm", token, "--json"]);
@@ -4066,7 +4072,8 @@ describe("tt room", () => {
       const result = JSON.parse(await confirm(current.confirmation));
       expect(result.status).toBe(action === "archive" ? "archived" : "removed");
       expect(result.members.map((member: { id: string }) => member.id)).toEqual(["handoff", "held", "paused", "queued", "stopped"]);
-      expect(store.workers()).toEqual([]);
+      expect(store.workers().map(worker => [worker.worker_id, worker.desired])).toEqual(action === "archive"
+        ? ["handoff", "held", "paused", "queued", "stopped"].map(id => [id, "stopped"]) : []);
     } finally {
       store.close();
       service.close();

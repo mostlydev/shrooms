@@ -321,7 +321,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const name = roomShortName(room);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
-    // One step closes the whole room: its workers are stopped and removed, its other members removed, then it is archived or deleted.
+    // One step closes the whole room: its workers are stopped and its other members removed, then it is archived or deleted.
+    // An archived room keeps its workers' stopped records to start again after Restore; a deleted one removes them.
     // A keeper belongs to no room, so closing one never stops it.
     const closing = records.filter(worker => !worker.keeper);
     // With the server's records readable, every ended server-run member that is not one of this room's own
@@ -337,17 +338,18 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         // A server-run member this room holds no running record for cannot be stopped from here.
         : !closing.some(worker => worker.generation?.ended_at === null) && service.roomCloseRunning(room.room_id).length
           ? "Worker still running" : null;
-    const leaving = closeNote(
+    const leavingNote = (keepWorkers: boolean) => closeNote(
       closing.map((worker, i) => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null,
         active: isActiveRoomCloseWorker(workerScopes[i]!) })),
-      others.map(member => ({ label: member.label, live: member.live })));
+      others.map(member => ({ label: member.label, live: member.live })), keepWorkers);
+    const leaving = leavingNote(false);
     const openGoals = goals.filter(goal => goal.status === "open").length;
     const openBlockers = blockers.length;
     const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
       openBlockers ? `${openBlockers} open ${openBlockers === 1 ? "blocker" : "blockers"}` : ""].filter(Boolean).join(" and ");
     const archiveItem = menuItem("room.close", { ...closeArgs, members: closeMembers(), then: "archive" }, "Close room",
       service.roomCloseRefusal(room.room_id, true) ?? cannotStop, `Close ${name}`,
-      `${leaving}The room is archived with its history; Restore brings it back.`);
+      `${leavingNote(true)}The room is archived with its history; Restore brings it back.`);
     const deleteItem = menuItem("room.close", { ...closeArgs, members: closeMembers(service.roomCloseOpen(room.room_id)), then: "delete" }, "Delete room",
       service.roomCloseRefusal(room.room_id, false) ?? cannotStop, `Delete ${name} and its history`,
       `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
@@ -538,12 +540,24 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         (workersUnavailable ? "Worker state unavailable" :
           records.some(worker => worker.desired !== "stopped") ? "Stop workers first" :
             records.length ? "Remove workers first" : null);
+      // Closing a room keeps its workers' records, stopped. Deleting it afterwards removes them with it,
+      // in the same confirmed step that deletes an open room: the confirmation names them.
+      const kept = records.filter(worker => !worker.keeper);
+      const scopes = kept.map(roomCloseWorkerScope);
+      const others = service && kept.length ? service.roomCloseMembers(room.room_id, new Set(kept.map(worker => worker.worker_id))) : [];
+      const deleteItem = service && kept.length && kept.length === records.length
+        ? menuItem("room.close", { room_id: room.room_id, name, then: "delete",
+          members: roomCloseFingerprint(scopes, others, service.roomCloseOpen(room.room_id)) }, "Delete",
+        service.roomCloseRefusal(room.room_id, false) ??
+          (kept.some(worker => worker.generation?.ended_at === null) && !serverUp ? "Rooms server not running" : null),
+        `Delete ${name} and its history`,
+        closeNote(kept.map((worker, i) => ({ label: worker.worker_id, running: worker.generation?.ended_at === null,
+          active: isActiveRoomCloseWorker(scopes[i]!) })), others.map(member => ({ label: member.label, live: member.live }))) +
+          "Messages, notes, goals and blockers are deleted for good. Folder files stay.")
+        : menuItem("room.delete", { room_id: room.room_id, name }, "Delete", reason, `Delete ${name} and its history`);
       return {
         id: room.room_id, name, archived_at: room.archived_at,
-        management_menu: [
-          menuItem("room.restore", { room_id: room.room_id }, "Restore"),
-          menuItem("room.delete", { room_id: room.room_id, name }, "Delete", reason, `Delete ${name} and its history`)
-        ]
+        management_menu: [menuItem("room.restore", { room_id: room.room_id }, "Restore"), deleteItem]
       };
     });
   const archived = new Set(archivedRooms.map(room => room.id));

@@ -4,6 +4,7 @@ import { deriveHumanCliIdentity } from "../src/identity.js";
 import { PortalStream, type PortalStreamEnvelope } from "../src/portal/stream.js";
 import { TalkingStickCommands } from "../src/commands.js";
 import { closePortalRoom, retirePortalRoom, roomCloseFingerprint } from "../src/portal/room-management.js";
+import { workerStartFingerprint } from "../src/portal/worker-removal.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 import { acquireOwnerLock } from "../src/server/daemon.js";
 import { PortalActions } from "../src/portal/actions.js";
@@ -833,11 +834,13 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   // An ended worker needs no server to stop it.
   store.endGeneration("w1", 1, AT, { code: 0 });
   expect(menu()).toMatchObject([{ label: "Close room", enabled: true, effect: "Close alpha",
-    note: "Stops and removes w1, with no running worker process. claude pane is told and removed from the room; its session stays open. " +
-      "The room is archived with its history; Restore brings it back." }, { label: "Delete room", enabled: true }]);
+    note: "Stops w1, with no running worker process. claude pane is told and removed from the room; its session stays open. " +
+      "w1 stays with the room, stopped, to start again after Restore. " +
+      "The room is archived with its history; Restore brings it back." }, { label: "Delete room", enabled: true,
+    note: expect.stringContaining("Stops and removes w1, with no running worker process.") }]);
   expect(await close("archive")).toMatchObject({ outcome: "archived", members: [
-    { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
-  expect(store.worker("w1")).toBeNull();
+    { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped, record kept" }] });
+  expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
   expect(service.listRooms({ read_only: true }).rooms).toEqual([]);
   changeRoomArchive(commands, dataDir, { agent_id: OPERATOR, process_metadata: {} }, { room_id: room.room_id, archived: false });
   expect(service.listRooms({ read_only: true }).rooms).toMatchObject([{ room_id: room.room_id }]);
@@ -852,12 +855,12 @@ test("closing a room removes the member of each running worker it stops, so Rest
   const { service, dataDir, room, store, commands, menu, members, close, serverRuns } = closeFixture();
   serverRuns();
   expect(menu()[0]).toMatchObject({ label: "Close room", enabled: true,
-    note: expect.stringContaining("w1 is told, then stopped and removed; any work in progress is interrupted.") });
+    note: expect.stringContaining("w1 is told, then stopped; any work in progress is interrupted.") });
   // The worker ends when the server stops it, a moment after the close asks.
   setTimeout(() => store.endGeneration("w1", 1, AT, { code: 0 }), 20);
   expect(await close("archive", {}, 5_000)).toMatchObject({ outcome: "archived", members: [
-    { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
-  expect(store.worker("w1")).toBeNull();
+    { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped, record kept" }] });
+  expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
   // Both members left in the same write as the archive, each with its own kick.
   expect(members()).toEqual(["human:fixture:chat:observer"]);
   expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 10, event_types: ["kick", "room_archived"] })
@@ -865,15 +868,87 @@ test("closing a room removes the member of each running worker it stops, so Rest
 
   changeRoomArchive(commands, dataDir, { agent_id: OPERATOR, process_metadata: {} }, { room_id: room.room_id, archived: false });
   const restored = buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT)).rooms.find(entry => entry.id === room.room_id)!;
-  // Nobody is in the restored room: no lost member, no ended worker left to clear away.
+  // Nobody is in the restored room: no lost member, no ended member left to clear away.
   expect(restored.agents).toEqual([]);
   expect(members()).toEqual(["human:fixture:chat:observer"]);
   expect(service.getRoomState({ room_id: room.room_id }).lost_members ?? []).toEqual([]);
+  // The worker's record came back with the room, stopped, to start in a new conversation.
+  expect(restored.management_workers).toMatchObject([{ id: "w1", desired: "stopped", menu: [{ label: "Start fresh", enabled: true }, { label: "Remove" }] }]);
   expect(restored.management_menu.find(item => item.label === "Close room")).toMatchObject({
-    note: "The room is archived with its history; Restore brings it back." });
+    note: "w1 stays with the room, stopped, to start again after Restore. The room is archived with its history; Restore brings it back." });
   // The stopped worker's session cannot slip back into the room it was closed out of.
   expect(() => service.joinPath({ context_path: room.canonical_path, agent_id: "claude:worker", process_metadata: member("worker", 401) }))
     .toThrow(/removed|revoked/i);
+});
+
+test("a closed room keeps its stopped workers, and after Restore each starts again from its menu", async () => {
+  const { service, dataDir, cwd, room, store, close, serverRuns } = closeFixture();
+  serverRuns();
+  // A second worker that was added and never ran: it has no conversation to retire.
+  store.addWorker({ worker_id: "w0", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.setDesired("w0", "stopped", OPERATOR, AT);
+  setTimeout(() => store.endGeneration("w1", 1, AT, { code: 0 }), 20);
+  expect((await close("archive", {}, 5_000)).members).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: "w0", result: "stopped, record kept" }),
+    expect.objectContaining({ id: "w1", result: "stopped, record kept" })]));
+  // Both records stay, stopped. The one that ran left the room with the close, which retired its conversation.
+  expect(store.workers().map(worker => [worker.worker_id, worker.desired])).toEqual([["w0", "stopped"], ["w1", "stopped"]]);
+  expect([store.stoppedByDeparture("w0"), store.stoppedByDeparture("w1")]).toEqual([false, true]);
+  expect(store.auditRows().filter(row => row.action === "membership_stop").map(row => [row.worker_id, JSON.parse(row.detail!)]))
+    .toEqual([["w1", { reason: "room_closed", room_id: room.room_id, generation: 1 }]]);
+
+  const actions = new PortalActions(dataDir, new Set(["worker.resume", "worker.restart", "room.restore"]), Date.now, 1000, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  let n = 0;
+  const run = (action: string, args: Record<string, string | number>, confirmed = false) =>
+    actions.run(action, { request_id: `kept-${++n}`, args, ...(confirmed ? { confirmed: true } : {}) });
+  const view = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT));
+  // While the room is archived nothing of it starts, even from a request made by hand.
+  expect(view().rooms.find(entry => entry.id === room.room_id)).toBeUndefined();
+  expect(await run("worker.resume", { worker_id: "w0", room_id: room.room_id, desired_version: store.worker("w0")!.desired_version,
+    record: workerStartFingerprint(store.worker("w0")!, null) })).toMatchObject({ status: 409,
+    body: { code: "target_active", message: "The room is archived. Restore it first." } });
+  expect(store.worker("w0")).toMatchObject({ desired: "stopped" });
+
+  expect((await run("room.restore", { room_id: room.room_id })).status).toBe(200);
+  const menus = () => Object.fromEntries(view().rooms.find(entry => entry.id === room.room_id)!.management_workers
+    .map(worker => [worker.id, worker.menu]));
+  expect(menus().w0).toMatchObject([{ action: "worker.resume", label: "Start", enabled: true }, { action: "worker.remove" }]);
+  expect(menus().w1).toMatchObject([{ action: "worker.restart", label: "Start fresh", enabled: true, args: { fresh: 1 },
+    note: "Its earlier conversation ended when it left the room, so it starts a new one and joins again." }, { action: "worker.remove" }]);
+  expect(await run("worker.resume", menus().w0![0]!.args)).toMatchObject({ status: 200, body: { result: { worker_id: "w0", desired: "running" } } });
+  // The saved conversation of the one that ran is not resumed: only a new one starts.
+  expect((await run("worker.resume", { ...menus().w1![0]!.args, fresh: 0 })).status).toBeGreaterThanOrEqual(400);
+  expect(await run("worker.restart", menus().w1![0]!.args, true)).toMatchObject({ status: 200,
+    body: { result: { worker_id: "w1", desired: "running", restart_pending: true } } });
+  expect(store.worker("w1")).toMatchObject({ desired: "running", fresh_next: 1 });
+});
+
+test("deleting a closed room removes the workers it kept, in one confirmed step that names them", async () => {
+  const { service, dataDir, room, store, close } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  await close("archive");
+  expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
+  const item = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT)).archived_rooms
+    .find(entry => entry.id === room.room_id)!.management_menu[1]!;
+  expect(item()).toMatchObject({ action: "room.close", label: "Delete", enabled: true, effect: "Delete alpha and its history",
+    args: { room_id: room.room_id, name: "alpha", then: "delete" },
+    note: "Removes w1, no longer running. Messages, notes, goals and blockers are deleted for good. Folder files stay." });
+  const actions = new PortalActions(dataDir, new Set(["room.close"]), Date.now, 1000, undefined, { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  const run = (args: Record<string, string | number>, request_id: string) => actions.run("room.close", { request_id, args, confirmed: true });
+  // The confirmation is for these workers: one added to the folder since is not removed under it.
+  const before = item().args;
+  store.addWorker({ worker_id: "w9", harness: "claude", cwd: room.canonical_path, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.setDesired("w9", "stopped", OPERATOR, AT);
+  expect((await run(before, "kept-delete-1")).status).toBe(400);
+  expect(store.workers().map(worker => worker.worker_id)).toEqual(["w1", "w9"]);
+  expect(item().note).toContain("Removes w1 and w9, no longer running.");
+  expect(await run(item().args, "kept-delete-2")).toMatchObject({ status: 200, body: { result: { outcome: "deleted", members: [
+    { id: "w1", result: "stopped and removed" }, { id: "w9", result: "stopped and removed" }] } } });
+  expect(store.workers()).toEqual([]);
+  expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toEqual([]);
 });
 
 test("an ended member that appears after the preview, tied to another room's worker, is not removed under the old confirmation", async () => {
@@ -1024,7 +1099,7 @@ test("a worker confirmed as ended is not stopped once it is running again", asyn
   serverRuns();
   store.endGeneration("w1", 1, AT, { code: 0 });
   const old = menu()[0]!;
-  expect(old.note).toContain("Stops and removes w1, with no running worker process.");
+  expect(old.note).toContain("Stops w1, with no running worker process.");
   store.recordGeneration({ worker_id: "w1", generation: 2, pid: 201, process_started_at: AT, pgid: 201, session_id: "w1",
     state: "busy", started_at: AT });
   // The menu now warns that work is interrupted, under a different confirmation.
@@ -1083,7 +1158,8 @@ test("a worker that ends by itself needs a new confirmation, and the room then c
   const old = menu()[0]!;
   store.endGeneration("w1", 1, AT, { code: 0 });
   await expect(close("archive", { members: String(old.args.members) })).rejects.toThrow(/members or open work changed/);
-  expect(menu()[0]!.note).toContain("Stops and removes w1, with no running worker process.");
+  expect(menu()[0]!.note).toContain("Stops w1, with no running worker process.");
+  expect(menu()[1]!.note).toContain("Stops and removes w1, with no running worker process.");
   await expect(close("archive")).resolves.toMatchObject({ outcome: "archived" });
 });
 

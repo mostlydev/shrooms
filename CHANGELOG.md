@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Changed
+
+- **Close room** in the portal, `/archive` in chat and `tt room archive` now keep a room's server workers instead of removing them. The workers are still told and stopped and their members still leave the room, but each record stays with the archived room, stopped. After **Restore** the room's menu lists them: a worker that had run offers **Start fresh**, because its conversation ended when it left the room, and one that never ran offers **Start**. The portal starts none of them while the room is archived. **Delete room** still removes the workers, and **Delete** on an archived room now removes the workers it kept in the same confirmed step, which names them.
+
 ## [0.51.2] — 2026-12-07
 
 Full notes: [`docs/releases/0.51.2.md`](docs/releases/0.51.2.md).

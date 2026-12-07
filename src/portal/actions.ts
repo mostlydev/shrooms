@@ -602,9 +602,12 @@ export class PortalActions {
     }
     if (input.name === "room.close") {
       const commands = this.roomCommands();
-      // The portal's observer does the removing, so it has to be in the room.
-      this.observeRoom(input.args.room_id, commands);
-      return closePortalRoom(commands, this.dataDir, { operator: this.operator, observer: this.observer }, input.args, { now: this.now });
+      // The portal's observer does the removing, so it has to be in the room. An archived room has nobody
+      // left to tell or remove: deleting it clears only its kept worker records, and nobody joins it for that.
+      const archived = Boolean(commands.getRoomState({ room_id: input.args.room_id, read_only: true }).room.archived_at);
+      if (!archived) this.observeRoom(input.args.room_id, commands);
+      return closePortalRoom(commands, this.dataDir, { operator: this.operator, ...(archived ? {} : { observer: this.observer }) },
+        input.args, { now: this.now });
     }
     if (input.name === "worker.ack_reminder") {
       return steerHeldDeliveryFromPortal(this.dataDir, this.operator, input.args, { now: this.now });
@@ -670,6 +673,8 @@ export class PortalActions {
               store.liveGenerations().some(row => row.worker_id === worker_id))) {
             throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
           }
+          // A room that was closed keeps its workers, and they start only once it is restored.
+          if (room?.archived_at) throw new ProtocolError("target_active", "The room is archived. Restore it first.");
           if (args.record !== undefined && (room?.lifecycle || room?.move === "moving" || room?.move === "moved")) {
             throw new ProtocolError("room_down", room.lifecycle === "down" ? "The room is down. Reopen it first."
               : "The room is closing or moving. Try again when it is open.");

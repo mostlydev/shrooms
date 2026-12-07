@@ -220,13 +220,13 @@ One step closes a whole room, members and all. Find it in a room's **⋯** menu.
 
 | Action | What it does | When you can |
 |---|---|---|
-| **Close room** | Tells the room, stops and removes its workers, removes its other members, then archives the room with its history and keeper. | No open blockers. |
-| **Restore** | Brings an archived room back, without its former members. | Any time, from the **Archived** group. |
-| **Delete room** | The same, then deletes the room's messages, notes, goals, and blockers for good. | Any time the rooms server can stop the workers. |
+| **Close room** | Tells the room, stops its workers, removes its members, then archives the room with its history and keeper. The stopped workers are kept with the room. | No open blockers. |
+| **Restore** | Brings an archived room back with nobody in it. Its kept workers are listed in the room's **⋯** menu, stopped, with **Start** or **Start fresh**. | Any time, from the **Archived** group. |
+| **Delete room** | Tells the room, stops and removes its workers, removes its other members, then deletes the room's messages, notes, goals, and blockers for good. | Any time the rooms server can stop the workers. |
 
 The first click changes nothing. It shows what will happen to each member and what is kept or lost. Click again to confirm, or **Cancel**.
 
-- **A running worker** is told, then stopped and removed. Any work in progress is interrupted.
+- **A running worker** is told, then stopped. Any work in progress is interrupted. **Close room** keeps it with the room, stopped. **Delete room** removes it.
 - **An agent in your own terminal** is told and removed from the room. Its session stays open.
 - **A member that has already ended** is only cleared away.
 - Files in the room's folder are never touched. Workers in other rooms and keepers are never stopped.
@@ -239,6 +239,9 @@ If a member joined or left after the menu opened, or Delete would discard a goal
 If the room closed but a stopped worker's record could not be cleared, the result line says so and gives the command that removes it.
 
 Archived rooms are listed under **Archived (n)**. Joining or starting an archived room also restores it.
+
+A worker that **Close room** kept does not run while the room is archived. After **Restore**, start it from the room's **⋯** menu. A worker that had run left the room when it closed, which ended its conversation, so it offers **Start fresh** and joins again in a new one. A worker that never ran offers **Start**. **Remove** clears one you no longer want.
+**Delete** on an archived room removes its kept workers with it. The confirmation names them.
 
 ## Stop, restart, or remove a worker
 
@@ -253,7 +256,7 @@ Archived rooms are listed under **Archived (n)**. Joining or starting an archive
 Use **Stop** to end the worker without deleting its record. **Remove** from a running member's menu interrupts work and removes the member and record only after the exact process has exited.
 In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 
-**Close room** and **Delete room** stop and remove a room's workers for you.
+**Close room** stops a room's workers and keeps them for **Restore**. **Delete room** stops and removes them.
 
 ## Troubleshooting
 

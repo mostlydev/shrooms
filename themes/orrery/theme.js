@@ -4937,7 +4937,7 @@
       return;
     }
     if (name === "archive") {
-      // Archiving a room is closing it: its members are stopped and removed first, after one confirmation.
+      // Archiving a room is closing it: its workers are stopped and its members removed first, after one confirmation.
       var archiveItem = list(room.management_menu).find(function (item) {
         return item.action === "room.archive" || (item.action === "room.close" && item.args && item.args.then === "archive");
       });

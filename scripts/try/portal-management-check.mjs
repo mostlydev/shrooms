@@ -65,8 +65,11 @@ assert.deepEqual(alpha.management_menu.map(item => item.label), ["Close room", "
 assert(alpha.agents.some(agent => agent.worker_id === "fixture-alpha"), "alpha's worker must be running and joined");
 const close = menu(alpha, then);
 assert.equal(close?.enabled, true, `${close?.label} is disabled: ${close?.reason}`);
-assert.match(close.note, / is told, then stopped and removed; any work in progress is interrupted\. /,
+assert.match(close.note, archiveRun ? / is told, then stopped; any work in progress is interrupted\. /
+  : / is told, then stopped and removed; any work in progress is interrupted\. /,
   "The confirmation must say the running worker is told and interrupted");
+if (archiveRun) assert.match(close.note, / stays with the room, stopped, to start again after Restore\. /,
+  "The Close confirmation must say the worker is kept");
 assert.match(close.note, archiveRun ? /Restore brings it back\.$/ : /deleted for good\. Folder files stay\.$/);
 await run(close, false, 409);
 const untouched = findAlpha(await snapshot());
@@ -79,7 +82,7 @@ assert.equal(answer.result.outcome, archiveRun ? "archived" : "deleted");
 assert.equal(answer.result.members.length, 1);
 const [stoppedWorker] = answer.result.members;
 assert.equal(stoppedWorker.id, "fixture-alpha");
-assert.equal(stoppedWorker.result, "stopped and removed");
+assert.equal(stoppedWorker.result, archiveRun ? "stopped, record kept" : "stopped and removed");
 // The server accepts a worker's notice into its input queue; the worker reads it at its next step.
 assert(["told", "notice queued"].includes(stoppedWorker.told), `The worker's member must be told before it is stopped: ${stoppedWorker.told}`);
 const heard = path.join(root, "alpha.heard-closing");
@@ -90,7 +93,8 @@ const waited = Date.now() - began;
 assert(waited >= Number(process.env.TT_ROOM_CLOSE_NOTICE_MS ?? 5000), `Members must get the notice period before the stop (took ${waited}ms)`);
 const after = await snapshot();
 assert(!findAlpha(after), "A confirmed close must take alpha off the fleet");
-assert(!after.workers.some(worker => worker.id === "fixture-alpha"), "alpha's worker record must be gone");
+// An archived room's workers are off the fleet with it; a deleted room's are gone.
+assert(!after.workers.some(worker => worker.id === "fixture-alpha"), "alpha's worker must be off the fleet");
 const other = after.rooms.find(room => room.id === beta.id);
 assert.equal(other?.keeper, "fixture-keeper");
 assert(other.agents.some(agent => agent.worker_id === "fixture-beta" && agent.state !== "lost"), "beta's worker must still be running");
@@ -101,16 +105,43 @@ if (archiveRun) {
   const keeper = after.keepers.find(entry => entry.alias === "fixture-keeper");
   assert(keeper && !keeper.rooms.includes(alpha.id) && keeper.rooms.includes(beta.id));
   const archived = after.archived_rooms.find(room => room.id === alpha.id);
+  // The kept record is what Delete on the archived room would remove, and its confirmation names it.
+  const archivedDelete = archived?.management_menu.find(item => item.label === "Delete");
+  assert.equal(archivedDelete?.action, "room.close", "Delete on the archived room must remove its kept worker in the same step");
+  assert.match(archivedDelete.note ?? "", /^Removes fixture-alpha, no longer running\. /, "Close must keep alpha's worker record, stopped");
   await run(archived?.management_menu.find(item => item.action === "room.restore"));
   const restored = findAlpha(await snapshot());
   assert(restored, "Restore must bring back the exact room ID");
   assert.equal(restored.keeper, "fixture-keeper");
-  assert.equal(restored.management_workers.length, 0, "Restore must not bring the removed worker back");
   assert.deepEqual(restored.agents.map(agent => agent.id), [],
     "Restore must bring back a room with nobody in it: the stopped worker's member left with the close");
-  assert.doesNotMatch(menu(restored, "archive")?.note ?? "", /no longer running/, "No ended worker is left to clear away");
-  console.log(`PASS Close room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, then stopped and removed it and archived alpha; ` +
-    `Restore brought it back with its keeper and nobody in it. Beta, its worker and the room file were not touched.`);
+  assert.doesNotMatch(menu(restored, "archive")?.note ?? "", /no longer running/, "No ended member is left to clear away");
+  // The worker's record was kept, stopped. Its conversation ended when its member left, so its menu offers Start fresh.
+  assert.deepEqual(restored.management_workers.map(worker => [worker.id, worker.desired]), [["fixture-alpha", "stopped"]],
+    "Restore must bring the kept worker back, stopped");
+  const startOf = room => room?.management_workers.find(worker => worker.id === "fixture-alpha")?.menu
+    .find(item => item.action === "worker.restart" && item.args.fresh === 1);
+  let lastReason = "";
+  let start;
+  for (const deadline = Date.now() + 40000; Date.now() < deadline; await new Promise(resolve => setTimeout(resolve, 250))) {
+    start = startOf(findAlpha(await snapshot()));
+    lastReason = start?.reason ?? "not offered";
+    if (start?.enabled) break;
+  }
+  assert(start?.enabled, "The kept worker must offer Start fresh after Restore (last reason: " + lastReason + ")");
+  assert.equal(start.label, "Start fresh");
+  await run(start, false, 409);
+  const started = await run(start, true);
+  assert.equal(started.result.desired, "running");
+  let live;
+  for (const deadline = Date.now() + 40000; Date.now() < deadline; await new Promise(resolve => setTimeout(resolve, 250))) {
+    live = findAlpha(await snapshot())?.agents.find(agent => agent.worker_id === "fixture-alpha" && agent.state !== "lost");
+    if (live) break;
+  }
+  assert(live, "The started worker must join the restored room again");
+  console.log(`PASS Close room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, then stopped it and archived alpha, keeping its record; ` +
+    `Restore brought the room back with its keeper, nobody in it and the worker stopped. Beta, its worker and the room file were not touched.`);
+  console.log(`PASS Start fresh after Restore: one confirmed step started alpha's kept worker in a new conversation; it joined the room again (${live.state}).`);
 } else {
   assert(!after.archived_rooms.some(room => room.id === alpha.id), "A deleted room is not archived");
   console.log(`PASS Delete room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, then stopped and removed it and deleted alpha. ` +
