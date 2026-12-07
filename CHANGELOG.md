@@ -17,7 +17,7 @@ Full notes: [`docs/releases/0.51.2.md`](docs/releases/0.51.2.md).
 
 ### Fixed
 
-- **An idle `tt chat` no longer uses a lot of CPU, and typing is responsive again.** With many rooms-server workers on one machine, an open chat re-read every worker's room every two seconds. Those reads also ran cleanup that scanned every room message, checked processes with `ps`, and started `git`. On a 34-worker machine an idle chat used 45–80% CPU, and keystrokes waited behind that work. The chat now reads each room once per refresh, without the cleanup, and skips the refresh when nothing has changed. It runs `git` once per folder, and again only when that folder's repository changes. Two new database indexes stop full scans of room history. On a 34-worker test with 40,000 messages, idle CPU fell from about 80% to under 1%, and keys appeared within 3 ms.
+- **Idle `tt chat` uses less CPU, and typing stays responsive.** Periodic room reads no longer run cleanup that can scan message history for attachments. Worker refreshes batch membership lookups, check each room’s member liveness once per pass, and skip redundant polls. Chat caches Git path resolution by folder and refreshes it when a repository or room boundary changes or the cache ages out. Two new indexes speed up room reconfirmation and read-horizon lookups. In one 34-worker scratch test with 40,000 messages, idle chat CPU dropped from 81.6% to 0.9% of one core. All four baseline keystrokes hit the 1-second timeout. After the fix, all four echoed within 3 ms.
 
 ## [0.51.1] — 2026-12-07
 
