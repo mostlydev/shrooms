@@ -27,6 +27,7 @@
       "worker.restart",
       "worker.ack_reminder",
       "room.up",
+      "room.reopen",
       "room.invite",
       "room.start",
       "worker.pause",

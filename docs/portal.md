@@ -115,6 +115,7 @@ From the room sheet, **Needs attention** takes you to the room’s first need. S
 | **Long tool**, **Waiting input** | A worker has been busy, or has had messages queued, for longer than usual. | Look at the room. **Restart** if it is stuck. |
 | **Lost** | A member's session ended. This is for information. | Nothing, unless you want it back: add a member. |
 | **Bring room up** | A worker started while its room was down. | Confirm to reopen the room and restart that worker in the same session. |
+| **Reopen room** | The room was shut down with `rooms down`. It is in the room's menu, not the needs list. | Confirm to open the room again. No members are started: add them, or resume stopped workers, afterwards. |
 
 A button that is greyed out names its reason, for example **Close room · Open blockers**.
 

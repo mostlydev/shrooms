@@ -1,6 +1,6 @@
 import { stopAndRemovePortalWorker, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
-import { changeRoomArchive } from "../room-archive.js";
+import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
 import { closePortalRoom, retirePortalRoom } from "./room-management.js";
 import { steerHeldDeliveryFromPortal } from "./held-delivery.js";
 import { startPortalRoom } from "./room-start.js";
@@ -29,6 +29,7 @@ const actionInfo = {
   "blocker.answer": false,
   "room.message": false,
   "room.up": true,
+  "room.reopen": true,
   "room.delete": true,
   "room.close": true,
   "room.archive": false,
@@ -101,7 +102,7 @@ type ActionInput =
         keeper_inbox?: string;
       };
     }
-  | { name: "room.archive" | "room.restore"; args: { room_id: string } }
+  | { name: "room.archive" | "room.restore" | "room.reopen"; args: { room_id: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
@@ -255,6 +256,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "room.archive":
+    case "room.reopen":
     case "room.restore": {
       const args = object(root.args, ["room_id"]);
       input = { name, args: { room_id: scope(args) } };
@@ -572,6 +574,10 @@ export class PortalActions {
       const room = changeRoomArchive(this.roomCommands(), this.dataDir, this.operator, {
         room_id: input.args.room_id, archived: input.name === "room.archive" });
       return { room_id: room.room_id, archived_at: room.archived_at ?? null };
+    }
+    if (input.name === "room.reopen") {
+      const room = reopenDownRoom(this.roomCommands(), this.dataDir, this.operator, { room_id: input.args.room_id });
+      return { room_id: room.room_id, lifecycle: room.lifecycle ?? null };
     }
     if (input.name === "room.delete") {
       return retirePortalRoom(this.roomCommands(), this.dataDir, input.args);

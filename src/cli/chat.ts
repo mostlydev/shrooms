@@ -670,7 +670,7 @@ export async function runChatSession(
   let chatManagement: ChatManagementMenu | null = null;
   const chatActions: { current?: PortalActions } = {};
   let managementBusy = false;
-  const managementAllowed = new Set(["room.close", "room.archive", "room.restore", "room.delete", "worker.stop", "worker.remove", "member.remove", "keeper.unassign"]);
+  const managementAllowed = new Set(["room.close", "room.archive", "room.restore", "room.reopen", "room.delete", "worker.stop", "worker.remove", "member.remove", "keeper.unassign"]);
   const isManagementOperator = () => selfId.startsWith("human:") && (options.room_management ?? (runningInsideHarness() === null));
   const closeChatManagement = () => { chatManagement = null; editor?.setModal(null); redraw(); };
   const runChatManagement = async (item: ChatManagementItem, confirmed: boolean) => {

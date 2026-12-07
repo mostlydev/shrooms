@@ -197,6 +197,7 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `worker.remove` | removes a stopped worker record once nothing of it is running | `rooms server remove` | confirm |
 | `room.invite` | adds a headless member to an existing room on the running server | `rooms invite <harness> --headless` | normal |
 | `room.up` | reopens a down room and retries one verified bootstrap hold in the same session | `tt room up <worker>` | confirm |
+| `room.reopen` | opens a room that is down and not moving, under the folder's launch lock; starts no workers | the reopening step of `tt up` | confirm |
 | `room.close` | closes a whole room in one step: stops and removes its workers, removes its other members, then archives or deletes it. The room's menu offers it as **Close room** and **Delete room** | none | confirm |
 | `room.archive` | hides an unused room from active listings while keeping history, open goals and keeper designation | `rooms archive <room>` | normal |
 | `room.restore` | brings an archived room back to the active fleet | `rooms restore <room>` | normal |

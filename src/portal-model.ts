@@ -210,7 +210,8 @@ function inviteMenu(read: GetRoomStateResult, move: string | undefined, server: 
   const room = read.room;
   const path = room.canonical_path;
   const reason = move === "moving" || move === "moved" ? "Room moving" :
-    room.lifecycle === "down" || room.state === "closed" ? "Room down" :
+    room.lifecycle === "down" ? "Room down · Reopen room in its menu first" :
+    room.state === "closed" ? "Room down" :
     room.lifecycle ? "Room closing" : folderMissing(path) ? "Folder missing" :
     process.platform === "win32" ? "Headless workers unavailable" :
     server.kind !== "ready" || server.daemon !== "running" ? "Server stopped · start it in the terminal" : null;
@@ -330,7 +331,10 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
       keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
-      management_menu: [archiveItem, deleteItem],
+      // A room that was shut down is opened again from here. It starts nobody.
+      management_menu: [...(room.lifecycle === "down" && !read.move ? [menuItem("room.reopen", { room_id: room.room_id }, "Reopen room",
+        null, `Reopen ${name}`, "The room opens again. No members are started: add or resume them afterwards.")] : []),
+      archiveItem, deleteItem],
       ended_management_ids: read.members.filter(member => member.process_liveness === "gone" &&
         service.isManagedRoomMember(member)).map(member => member.agent_id),
       management_workers: managementWorkers,
