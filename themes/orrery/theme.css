@@ -1379,6 +1379,21 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .invite-orb:hover { border-color: var(--accent); }
 .invite-sheet-toggle { margin-bottom: 0.5rem; }
 .keeper-plus, .keeper-open-panel, .archive-box { z-index: var(--fleet-control-z); }
+.keeper-plus, .archive-box {
+  transform: translate3d(var(--fleet-pan-x, 0px), 0, 0);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .keeper-plus, .archive-box { transition: none; }
+}
+@media (max-width: 899px) {
+  .keeper-plus, .archive-box { transform: none; transition: none; }
+}
+.archive-box > .pill-btn {
+  background: var(--glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
 .fleet-overlays {
   position: fixed;
   inset: 0;

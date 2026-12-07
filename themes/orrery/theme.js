@@ -1984,6 +1984,7 @@
   function syncFleetSelectionAndPan() {
     ui.fleetPanX = computeFleetPan();
     stageEl.style.setProperty("--fleet-pan-x", px(ui.fleetPanX));
+    var wide = viewport().w >= 900;
     var kids = stageEl.children || [];
     for (var i = 0; i < kids.length; i++) {
       var child = kids[i];
@@ -1991,6 +1992,12 @@
       var alias = child.getAttribute("data-orbit");
       if (alias && child.classList && typeof child.classList.toggle === "function") {
         child.classList.toggle("is-selected", Boolean(ui.keeperAlias) && alias === ui.keeperAlias);
+      }
+      var panLeft = child.getAttribute("data-pan-left");
+      if (panLeft !== null) {
+        var left = Number(panLeft) || 0;
+        var width = Number(child.offsetWidth) || (child.classList?.contains?.("keeper-plus") ? 44 : 110);
+        child.inert = wide && ui.fleetPanX < 0 && left + width + ui.fleetPanX <= 0;
       }
     }
   }
@@ -2200,6 +2207,7 @@
     var archived = list(data.archived_rooms);
     if (!archived.length) return;
     var box = el("section", "archive-box");
+    box.setAttribute("data-pan-left", String(area.x + 74));
     place(box, area.x + 74, area.y + 20);
     var toggle = el("button", "pill-btn", "Archived (" + archived.length + ")");
     toggle.type = "button";
@@ -2233,7 +2241,7 @@
       });
       panel.appendChild(rows);
       if (viewport().w >= 900) {
-        place(panel, area.x + 74, area.y + 56);
+        place(panel, Math.max(12, area.x + 74 + computeFleetPan()), area.y + 56);
         fleetOverlaysEl.appendChild(panel);
       } else {
         box.appendChild(panel);
@@ -2253,6 +2261,7 @@
     plus.setAttribute("aria-expanded", ui.keeperOpen ? "true" : "false");
     plus.setAttribute("aria-controls", "keeper-open-panel");
     keep(plus, "keeper-plus");
+    plus.setAttribute("data-pan-left", String(area.x + 18));
     place(plus, area.x + 18, area.y + 18);
     plus.addEventListener("click", function () {
       if (ui.keeperOpen) { dismissFleetPanel(true); return; }
@@ -2269,7 +2278,7 @@
     var panel = el("section", "keeper-open-panel");
     panel.id = "keeper-open-panel";
     panel.setAttribute("aria-labelledby", "keeper-open-panel-title");
-    place(panel, area.x + 18, area.y + 72);
+    place(panel, Math.max(12, area.x + 18 + computeFleetPan()), area.y + 72);
     panel.appendChild(fleetPanelHeader("keeper-open-panel", "New keeper"));
     panel.appendChild(Portal.keeperOpenPicker(data, ui.keeperOpenView, rooms, render, function (node, key) {
       keep(node, "keeper-open:" + key);
