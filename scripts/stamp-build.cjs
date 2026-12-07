@@ -20,8 +20,10 @@ try { version = String(JSON.parse(fs.readFileSync(path.join(root, "package.json"
 // Only a checkout of this package counts: a tarball unpacked inside another repository has no commit of its own.
 const top = git(["rev-parse", "--show-toplevel"]);
 const own = top !== null && fs.realpathSync(top) === fs.realpathSync(root);
-const commit = own ? git(["rev-parse", "HEAD"]) : null;
-const changes = commit ? git(["status", "--porcelain", "--untracked-files=no"]) : null;
+// A build made from exported files has no checkout to ask, so whoever exported them names the commit.
+const named = /^[0-9a-f]{40,64}$/.test(process.env.TT_BUILD_COMMIT || "") ? process.env.TT_BUILD_COMMIT : null;
+const commit = own ? git(["rev-parse", "HEAD"]) : named;
+const changes = own && commit ? git(["status", "--porcelain", "--untracked-files=no"]) : null;
 
 try {
   fs.writeFileSync(path.join(root, "dist", "build.json"), `${JSON.stringify({
