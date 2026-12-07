@@ -3083,3 +3083,144 @@ test("narrow Orrery Escape from a room sheet closes the sheet without erasing a 
   expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
   expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep narrow draft");
 });
+
+test("keeper rings open their keeper on click and right-click, while No keeper stays inert and keeper chips show status marks without Keeper: words", async () => {
+  const snapshot = fixtureSnapshot();
+  snapshot.keepers.push(
+    {
+      alias: "empty-keeper",
+      inbox: "claude:empty",
+      harness: "claude",
+      reachable: true,
+      sets: [],
+      menu: [
+        { label: "Rename", action: "keeper.rename", args: { alias: "empty-keeper", inbox: "claude:empty" }, enabled: true, reason: null, input: "new_alias" },
+        { label: "Remove keeper", action: "keeper.remove", args: { alias: "empty-keeper" }, enabled: true, reason: null }
+      ]
+    } as never,
+    {
+      alias: "busy-keeper",
+      harness: "claude",
+      reachable: true,
+      server: { state: "working", access: "restricted", restricted: true },
+      sets: [],
+      menu: []
+    } as never
+  );
+  // Add a room assigned to an unregistered keeper alias and an unassigned room.
+  snapshot.rooms.push(
+    { ...snapshot.rooms[1]!, id: "room-unreg", name: "ghost-room", keeper: "ghost-keeper" } as never,
+    { ...snapshot.rooms[1]!, id: "room-free", name: "free-room", keeper: null } as never
+  );
+
+  const t = await loadTheme({
+    snapshot,
+    width: 1280,
+    act: async () => ({ ok: true, result: {} }),
+    actions: () => [
+      ...FULL_CATALOGUE(),
+      { name: "keeper.rename", confirm: false },
+      { name: "keeper.remove", confirm: true }
+    ]
+  });
+
+  // Occupied keeper ring opens its keeper sheet.
+  const occupiedRing = t.byKey("orbit-ring:keeper-one")!;
+  expect(occupiedRing).toBeDefined();
+  expect(occupiedRing.getAttribute("aria-hidden")).toBe("true");
+  await t.click(occupiedRing);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+
+  const menuBox = () => findAll(t.roots(), hasClass("object-menu"))[0]!;
+  // Empty keeper ring (0 rooms) also opens its keeper sheet, and its ⋯ actions stay reachable.
+  const emptyRing = t.byKey("orbit-ring:empty-keeper")!;
+  expect(emptyRing).toBeDefined();
+  await t.click(emptyRing);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("empty-keeper");
+  const menuTrigger = t.byKey("manage-trigger:keeper||empty-keeper")!;
+  expect(menuTrigger).toBeDefined();
+  await t.click(menuTrigger);
+  const sheetMenuLabels = findAll([menuBox()], node => node.tag === "button").map(n => n.textContent);
+  expect(sheetMenuLabels).toContain("Rename");
+  expect(sheetMenuLabels).toContain("Remove keeper");
+
+  // Close sheet and right-click empty-keeper's ring: opens the keeper menu and Escape returns focus to the focusable chip.
+  await t.click(t.byKey("sheet-close")!);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  for (const fn of t.byKey("orbit-ring:empty-keeper")!.listeners.contextmenu ?? []) {
+    fn({ clientX: 240, clientY: 220, preventDefault() {} });
+  }
+  await sleep(10);
+  expect(menuBox().hidden).toBe(false);
+  const ringMenuLabels = findAll([menuBox()], node => node.tag === "button").map(n => n.textContent);
+  expect(ringMenuLabels).toContain("Rename");
+  expect(ringMenuLabels).toContain("Remove keeper");
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(menuBox().hidden).toBe(true);
+  expect(t.dom.document.activeElement).toBe(t.byKey("orbit:empty-keeper"));
+
+  // Keeper chips show miniature status marks matching state and carry only the alias (no "Keeper:" words).
+  const collectText = (root: MockNode) => {
+    const parts: string[] = [];
+    walk(root, n => { if (n._text) parts.push(n._text); });
+    return parts.join("").trim();
+  };
+  const checkChip = (alias: string, expectedTone: string) => {
+    const chip = t.byKey(`orbit:${alias}`)!;
+    expect(chip.tag).toBe("button");
+    const marks = findAll([chip], hasClass("orbit-mark"));
+    expect(marks).toHaveLength(1);
+    expect(marks[0]!.className).toContain(expectedTone);
+    expect(marks[0]!.getAttribute("aria-hidden")).toBe("true");
+    const visibleText = collectText(chip);
+    expect(visibleText).toBe(alias);
+    expect(visibleText).not.toMatch(/Keeper:/i);
+  };
+  checkChip("keeper-one", "is-live");
+  checkChip("keeper-two", "is-held");
+  checkChip("busy-keeper", "is-working");
+  checkChip("ghost-keeper", "is-unknown");
+
+  // Unassigned "No keeper" orbit is not clickable and has no button chip or status mark.
+  const stage = t.dom.byId.get("stage")!;
+  const unassignedGroup = stage.children.find(group => group.getAttribute("data-orbit") === "unassigned")!;
+  expect(unassignedGroup).toBeDefined();
+  expect(unassignedGroup.className).toContain("is-unassigned");
+  expect(unassignedGroup.className).not.toContain("is-keeper");
+  const unassignedRing = findAll([unassignedGroup], hasClass("orbit-ring"))[0]!;
+  expect(unassignedRing.listeners.click ?? []).toHaveLength(0);
+  const unassignedLabel = findAll([unassignedGroup], hasClass("orbit-label"))[0]!;
+  expect(unassignedLabel.tag).toBe("div");
+  expect(findAll([unassignedLabel], hasClass("orbit-mark"))).toHaveLength(0);
+  expect(collectText(unassignedLabel)).toBe("No keeper");
+
+  // CSS enables pointer hit-testing only on keeper rings, leaving base/unassigned rings non-interactive.
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.orbit-ring\s*\{[^}]*pointer-events:\s*none;/);
+  expect(css).toMatch(/\.orbit-group\.is-keeper\s*>\s*\.orbit-ring\s*\{[^}]*pointer-events:\s*auto;\s*cursor:\s*pointer;/);
+});
+
+test("narrow Orrery keeper cards open their keeper when clicking empty card space, while clicking a room opens the room", async () => {
+  const snapshot = fixtureSnapshot();
+  const t = await loadTheme({
+    snapshot,
+    width: 800,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+  const stage = t.dom.byId.get("stage")!;
+  const keeperGroup = stage.children.find(group => group.getAttribute("data-orbit") === "keeper-one")!;
+  expect(keeperGroup.className).toContain("is-keeper");
+
+  // Clicking empty space on the keeper card opens the keeper sheet.
+  for (const fn of keeperGroup.listeners.click ?? []) fn({ target: keeperGroup });
+  await sleep(10);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+
+  // Clicking a room orb inside the card opens the room instead of the keeper.
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
+});

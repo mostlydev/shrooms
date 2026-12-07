@@ -1221,13 +1221,13 @@
       keep(copyBtn, "copy-remedy:" + key);
       copyBtn.addEventListener("click", function () {
         var startedMenu = ui.manage;
-        var openerKey = startedMenu ? startedMenu.opener : null;
+        var focusTarget = startedMenu ? (startedMenu.focusKey || startedMenu.opener) : null;
         function finish(notice) {
           ui.managementNotice = notice;
           if (startedMenu && ui.manage === startedMenu) {
             closeManagement();
             renderManagement();
-            if (openerKey) focusKey(openerKey);
+            if (focusTarget) focusKey(focusTarget);
           } else {
             renderManagementNotice();
           }
@@ -1282,7 +1282,7 @@
       Math.max(padding, Math.min(y, h - (rect?.height || 96) - padding)));
   }
 
-  function wireManagement(node, target) {
+  function wireManagement(node, target, focusTarget) {
     if (typeof Portal.managementActions !== "function" || !hasManagement(target)) return;
     var timer = null;
     var press = null;
@@ -1302,8 +1302,9 @@
       ui.managementNotice = "";
       var x = keyboard ? rect?.left || 8 : event.clientX;
       var y = keyboard ? rect?.bottom || 8 : event.clientY;
-      ui.manage = { target: target, opener: node.getAttribute("data-key"), x: x, y: y,
-        dx: x - (rect?.left || 0), dy: y - (rect?.top || 0) };
+      ui.manage = { target: target, opener: node.getAttribute("data-key"),
+        focusKey: focusTarget || node.getAttribute("data-key"),
+        x: x, y: y, dx: x - (rect?.left || 0), dy: y - (rect?.top || 0) };
       // A touch menu can open before the touch ends. Do not rebuild the
       // pressed orb (which may hold pointer capture) just to show the menu.
       renderManagement();
@@ -1801,6 +1802,23 @@
     return (harness ? harness + " · " : "") + count;
   }
 
+  function orbitMark(orbit) {
+    var keeper = orbit.keeper;
+    var server = keeper && keeper.server || null;
+    var state = !keeper ? "unregistered"
+      : server ? server.state
+      : keeper.reachable === false ? "unreachable"
+      : keeper.reachable === true ? "reachable"
+      : "unknown";
+    var tone = state === "busy" || state === "working" ? "is-working"
+      : state === "held" || state === "paused" || state === "unreachable" ? "is-held"
+      : state === "idle" || state === "reachable" ? "is-live"
+      : "is-unknown";
+    var mark = el("span", "orbit-mark " + tone + (server ? " is-server" : ""));
+    mark.setAttribute("aria-hidden", "true");
+    return mark;
+  }
+
   function renderStage(area) {
     var archiveScroll = ui.archiveOpen && ui.archivePanelEl ? (ui.archivePanelEl.scrollTop || 0) : 0;
     var keeperScroll = ui.keeperOpen && ui.keeperPanelEl ? (ui.keeperPanelEl.scrollTop || 0) : 0;
@@ -1849,7 +1867,7 @@
       var y = area.y + pos.y;
       ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r });
       var group = el("section", "orbit-group" +
-        (!orbit.alias ? " is-unassigned" : "") +
+        (orbit.alias ? " is-keeper" : " is-unassigned") +
         (orbit.keeper && orbit.keeper.reachable === false ? " is-offline" : "") +
         (orbit.alias && orbit.alias === ui.keeperAlias ? " is-selected" : ""));
       group.setAttribute("data-orbit", orbit.alias || UNASSIGNED);
@@ -1857,7 +1875,18 @@
       place(group, x - pos.r, y - pos.r);
       group.style.setProperty("width", px(pos.r * 2));
       group.style.setProperty("height", px(pos.r * 2));
-      group.appendChild(el("span", "orbit-ring"));
+      var ring = el("span", "orbit-ring");
+      ring.setAttribute("aria-hidden", "true");
+      if (orbit.alias) {
+        ring.title = orbit.alias + " · " + orbitMeta(orbit);
+        keep(ring, "orbit-ring:" + orbit.alias);
+        wireManagement(ring, { kind: "keeper", id: orbit.alias, label: orbit.alias }, "orbit:" + orbit.alias);
+        ring.addEventListener("click", function () {
+          if (ui.dragging) return;
+          openKeeper(orbit.alias);
+        });
+      }
+      group.appendChild(ring);
 
       var label;
       if (orbit.alias) {
@@ -1868,6 +1897,7 @@
         label.addEventListener("click", function () { openKeeper(orbit.alias); });
         keep(label, "orbit:" + orbit.alias);
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
+        label.appendChild(orbitMark(orbit));
       } else {
         label = el("div", "orbit-label");
         label.title = "No keeper · " + orbitMeta(orbit);
@@ -1878,6 +1908,12 @@
       group.appendChild(label);
 
       var roomsUl = el("ul", "orbit-rooms");
+      if (orbit.alias) {
+        group.addEventListener("click", function (event) {
+          if (ui.dragging || viewport().w >= 900) return;
+          if (event.target === group || event.target === roomsUl) openKeeper(orbit.alias);
+        });
+      }
       orbit.rooms.forEach(function (room, roomIndex) {
         var spot = pos.rooms[roomIndex];
         var item = el("li", "orbit-room");
@@ -3641,7 +3677,7 @@
       return;
     }
     if (ui.manage) {
-      var opener = ui.manage.opener;
+      var opener = ui.manage.focusKey || ui.manage.opener;
       closeManagement();
       renderManagement();
       if (opener) focusKey(opener);
