@@ -306,7 +306,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     // A keeper belongs to no room, so closing one never stops it.
     const closing = records.filter(worker => !worker.keeper);
     const others = service.roomCloseMembers(room.room_id);
-    const closeArgs = { room_id: room.room_id, name, members: roomCloseFingerprint(closing.map(worker => worker.worker_id), others) };
+    const closeArgs = { room_id: room.room_id, name };
+    const closeMembers = (discarded: readonly string[] = []) =>
+      roomCloseFingerprint(closing.map(worker => worker.worker_id), others, discarded);
     const cannotStop = workersUnavailable ? "Worker state unavailable"
       : server.kind === "ready" && server.daemon !== "running" && closing.some(worker => worker.generation?.ended_at === null)
         ? "Rooms server not running"
@@ -320,10 +322,10 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const openBlockers = blockers.length;
     const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
       openBlockers ? `${openBlockers} open ${openBlockers === 1 ? "blocker" : "blockers"}` : ""].filter(Boolean).join(" and ");
-    const archiveItem = menuItem("room.close", { ...closeArgs, then: "archive" }, "Close room",
+    const archiveItem = menuItem("room.close", { ...closeArgs, members: closeMembers(), then: "archive" }, "Close room",
       service.roomCloseRefusal(room.room_id, true) ?? cannotStop, `Close ${name}`,
       `${leaving}The room is archived with its history; Restore brings it back.`);
-    const deleteItem = menuItem("room.close", { ...closeArgs, then: "delete" }, "Delete room",
+    const deleteItem = menuItem("room.close", { ...closeArgs, members: closeMembers(service.roomCloseOpen(room.room_id)), then: "delete" }, "Delete room",
       service.roomCloseRefusal(room.room_id, false) ?? cannotStop, `Delete ${name} and its history`,
       `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
       "Messages, notes, goals and blockers are deleted for good. Folder files stay.");

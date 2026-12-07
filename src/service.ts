@@ -727,7 +727,9 @@ export class TalkingStickService {
   // Liveness reads only a cached Windows snapshot under the write lock, so
   // refresh the slow probe before BEGIN instead of while writers wait.
   private writeTransaction<T>(fn: () => T): T {
-    if (this.refreshesProcessSnapshot && !this.db.inTransaction) refreshWindowsProcessSnapshot();
+    // A write made inside another joins it, so several writes can commit or roll back as one.
+    if (this.db.inTransaction) return fn();
+    if (this.refreshesProcessSnapshot) refreshWindowsProcessSnapshot();
     return withImmediateTransaction(this.db, fn);
   }
 
@@ -8820,6 +8822,35 @@ export class TalkingStickService {
   roomCloseMembers(roomId: string): Array<{ agent_id: string; joined_at: string; label: string }> {
     return this.getMembers(roomId).filter(member => !isObserverMember(member) && !this.isManagedRoomMember(member))
       .map(member => ({ agent_id: member.agent_id, joined_at: member.joined_at, label: member.display_name || shortMemberLabel(member.agent_id) }));
+  }
+
+  /** The open goals and blockers a deleted room takes with it, by id. */
+  roomCloseOpen(roomId: string): string[] {
+    return [...this.listGoals({ room_id: roomId, all: true }).filter(goal => goal.status === "open").map(goal => goal.goal_id),
+      ...this.listBlockers({ room_id: roomId }).map(blocker => blocker.blocker_id)];
+  }
+
+  /**
+   * The last step of a one-step close, as one write: the room's other members leave and the room is
+   * archived or deleted, or nothing changes. `verify` runs first, inside the write, and throws to refuse.
+   * `beforeCommit` runs last and throws to undo all of it. Caller holds the launch lock and has stopped every worker.
+   */
+  closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
+    process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string }>;
+    verify: () => void; beforeCommit: () => void }): void {
+    this.writeTransaction(() => {
+      input.verify();
+      for (const member of input.members) {
+        this.kickMember({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
+          preserve_room: true, ...(member.agent_id.startsWith("human:") ? {} : { unmanaged_joined_at: member.joined_at }) });
+      }
+      if (input.then === "archive") {
+        this.setRoomArchived({ room_id: input.room_id, archived: true, agent_id: input.operator_id, process_metadata: input.process_metadata });
+      } else if (!this.retireUnoccupiedRoom({ room_id: input.room_id, allow_gone_managed: true, discard_open: true }).retired) {
+        throw new ProtocolError("invalid_input", "The room is no longer there.");
+      }
+      input.beforeCommit();
+    });
   }
 
   /** Everyone a closing room tells first, and the worker record each server-run member belongs to. */

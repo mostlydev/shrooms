@@ -1529,7 +1529,7 @@ test("room.close asks for confirmation, then closes the whole room and reports e
   expect(await post({ ...args, members: "not-a-fingerprint" })).toMatchObject({ status: 400 });
   // Someone joins between the menu and the click: the confirmation no longer says who is there.
   const late = service.joinPath({ context_path: cwd, agent_id: "grok:late" });
-  expect(await post(args)).toMatchObject({ body: { ok: false, message: expect.stringContaining("members changed") } });
+  expect(await post(args)).toMatchObject({ body: { ok: false, message: expect.stringContaining("members or open work changed") } });
   service.leaveRoom({ room_id: late.room_id, agent_id: "grok:late" });
   expect(store.worker("w1")).toMatchObject({ desired: "running" });
   expect(await post({ ...args, reason: "typed" })).toMatchObject({ status: 400 });

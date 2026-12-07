@@ -426,10 +426,13 @@ the keeper inbox registered.
 
 A room's menu closes the whole room in one step with `room.close
 {room_id, name, then, members}`. `then` is `archive` (**Close room**) or
-`delete` (**Delete room**). `members` is a fingerprint of the room's worker
-records and its other members at the moment the menu was built; the server
-refuses the action when they have changed, so the confirmation always
-describes who is acted on. The entry's `note` is that confirmation. It
+`delete` (**Delete room**). `members` is a fingerprint of what the operator
+confirmed: the room's worker records and its other members at the moment the
+menu was built and, for a delete, the open goals and blockers it discards.
+The server refuses the action when any of them has changed, so the
+confirmation always describes what is acted on. It checks before the notice,
+again after it and before anything is stopped, and once more inside the
+final write. The entry's `note` is that confirmation. It
 says that running workers are told, stopped and removed with work in
 progress interrupted, that other live members are told and removed, that
 members which have already ended are only cleared away, and what is kept or
@@ -453,17 +456,16 @@ It then sets every worker record whose
 folder resolves to the room to stopped and waits up to 30 seconds for their
 processes to end. Stopping is the only part that can fail, so nothing is
 removed before it has succeeded: a worker that does not stop leaves the room,
-its members and its records as they were, and the refusal names it. Then the
-other members are removed, the stopped records are removed, and the room is
-archived or deleted under the same checks as `room.archive` and
-`room.delete`. Delete discards the room's open goals and blockers and says so
+its members and its records as they were, and the refusal names it. The
+last step is one write: the other members leave, the room is archived or
+deleted, and the stopped records are removed, or none of it happens.
+Delete discards the room's open goals and blockers and says so
 first; archive keeps them and is refused while a blocker is open. Keeper
 records, workers in other rooms and folder files are never touched. A running
 worker cannot be stopped while the rooms server is down, so both entries are
 disabled with that reason. The answer lists each member with `stopped and
 removed` or `removed from the room`, and `told`: `told`, `notice queued` or
-`not reached`. A join or leave during the notice and stop is caught by a
-second fingerprint check before anything is removed.
+`not reached`.
 
 Chat reads the same menu: `/archive`, `/delete` and a room's actions in
 `/rooms` open **Close room** and **Delete room** with the same confirmation,
