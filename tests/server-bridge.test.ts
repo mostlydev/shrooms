@@ -3,7 +3,7 @@ import { buildPortalSnapshot } from "../src/portal-model.js";
 import { createHeadlessLookups, headlessWhoLines, routeHeadlessWorkers } from "../src/cli/chat-server.js";
 import { heldDeliveryRemedy, heldDeliveryReminder, heldDeliverySteerText } from "../src/held-delivery.js";
 import { steerHeldDeliveryFromPortal } from "../src/portal/held-delivery.js";
-import { acquireOwnerLock } from "../src/server/daemon.js";
+import { SERVER_CONTROL_CAPABILITIES, acquireOwnerLock } from "../src/server/daemon.js";
 import { prepareServerRoot } from "../src/server/root.js";
 import { serverPaths } from "../src/server/run.js";
 import { readServerWorkers, withHeldDeliveries } from "../src/server/snapshot.js";
@@ -214,7 +214,10 @@ describe("tt to a supervised worker", () => {
     expect(adapter.last.submitted).toHaveLength(1);
     expect(statuses()[0].held_delivery).toMatchObject({ token, unread: 1 });
     // The portal's needs dock and tt chat's worker list read the same held state.
-    const snapshot = { kind: "ready" as const, daemon: "running" as const, workers: readServerWorkers(store.db) };
+    const snapshot = {
+      kind: "ready" as const, daemon: "running" as const,
+      workers: readServerWorkers(store.db), capabilities: [...SERVER_CONTROL_CAPABILITIES]
+    };
     const need = buildPortalSnapshot(service, snapshot, OP, new Date()).needs.find(entry => entry.kind === "held_delivery")!;
     expect(need).toMatchObject({
       id: "held_delivery:w1", subject_id: "w1", room_id: roomId, informational: false,
@@ -226,6 +229,9 @@ describe("tt to a supervised worker", () => {
     const stoppedNeed = buildPortalSnapshot(service, { ...snapshot, daemon: "stopped" }, OP, new Date())
       .needs.find(entry => entry.kind === "held_delivery")!;
     expect(stoppedNeed.actions).toEqual([]);
+    const oldDaemonNeed = buildPortalSnapshot(service, { ...snapshot, capabilities: [] }, OP, new Date())
+      .needs.find(entry => entry.kind === "held_delivery")!;
+    expect(oldDaemonNeed.actions).toEqual([]);
     const routed = routeHeadlessWorkers(snapshot, createHeadlessLookups(new TalkingStickCommands(service), 0));
     expect(headlessWhoLines(routed.workers, id => id).join("\n")).toContain(`delivery held: waiting for ack of ${token}`);
 
@@ -276,7 +282,10 @@ describe("tt to a supervised worker", () => {
 
     const paths = serverPaths(stateDir);
     const liveness = () => "alive" as const;
-    const releaseLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: "now", socket_path: socketPath }, liveness);
+    const releaseLock = acquireOwnerLock(paths.lock, {
+      pid: process.pid, process_started_at: "now", socket_path: socketPath,
+      capabilities: [...SERVER_CONTROL_CAPABILITIES]
+    }, liveness);
     try {
       await expect(steerHeldDeliveryFromPortal(dataDir, { agent_id: "claude:wk", process_metadata: {} },
         { room_id: roomId, worker_id: "w1", token }, { liveness })).rejects.toMatchObject({ code: "operator_only" });
@@ -289,7 +298,7 @@ describe("tt to a supervised worker", () => {
         { room_id: roomId, worker_id: "w1", token }, { liveness, timeoutMs: 2_000, pollMs: 20 });
       await until(() => store.pendingControlRequests().length === 1);
       expect(store.pendingControlRequests()[0]).toMatchObject({
-        held_delivery_token: token, authorized_room_id: roomId
+        kind: "ack_reminder", steer_text: null, held_delivery_token: token, authorized_room_id: roomId
       });
       await server.tick();
       await until(() => adapter.last.submitted.length === 2);
@@ -329,7 +338,10 @@ describe("tt to a supervised worker", () => {
 
     const paths = serverPaths(stateDir);
     const liveness = () => "alive" as const;
-    const releaseLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: "now", socket_path: socketPath }, liveness);
+    const releaseLock = acquireOwnerLock(paths.lock, {
+      pid: process.pid, process_started_at: "now", socket_path: socketPath,
+      capabilities: [...SERVER_CONTROL_CAPABILITIES]
+    }, liveness);
     try {
       // Case 1: worker acks AFTER enqueue and BEFORE daemon dispatch -> 409 held_delivery_cleared, no steer written.
       await direct("case1 first");
@@ -387,7 +399,10 @@ describe("tt to a supervised worker", () => {
       expect(service.getRecentRoomEvents({ room_id: otherRoomId, limit: 20, event_types: ["worker_steered"] })).toHaveLength(beforeOther);
 
       // Snapshot and enqueue also refuse when cwd routing disagrees with the held endpoint's room.
-      const snap = { kind: "ready" as const, daemon: "running" as const, workers: readServerWorkers(store.db) };
+      const snap = {
+        kind: "ready" as const, daemon: "running" as const,
+        workers: readServerWorkers(store.db), capabilities: [...SERVER_CONTROL_CAPABILITIES]
+      };
       const mismatchedNeed = buildPortalSnapshot(service, snap, OP, new Date()).needs.find(entry => entry.kind === "held_delivery")!;
       expect(mismatchedNeed.actions).toEqual([]);
       await expect(steerHeldDeliveryFromPortal(dataDir, { agent_id: OP, process_metadata: {} },
@@ -397,6 +412,85 @@ describe("tt to a supervised worker", () => {
     } finally {
       releaseLock();
     }
+  });
+
+  test("mixed builds fail closed: old daemon lock refuses enqueue, queued ack_reminder fails closed on rollback, and restart scrubs held_delivery_token", async () => {
+    const { service, store, adapter, workerJoins, startWorker, direct, batches, dataDir, stateDir, socketPath, roomId } =
+      await setup({ preparedRoot: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    await direct("first task");
+    await until(() => adapter.last.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    const token = /tt ack (\S+)/.exec(adapter.last.submitted[0].text)![1];
+    await direct("second task");
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => withHeldDeliveries(readServerWorkers(store.db), service.heldDeliveries())[0]?.held_delivery?.token === token);
+
+    const paths = serverPaths(stateDir);
+    const liveness = () => "alive" as const;
+
+    // 1. New portal beside an old daemon (no capabilities in owner.lock): refuses without queueing.
+    const releaseOldLock = acquireOwnerLock(paths.lock, {
+      pid: process.pid, process_started_at: "old", socket_path: socketPath
+    }, liveness);
+    try {
+      await expect(steerHeldDeliveryFromPortal(dataDir, { agent_id: OP, process_metadata: {} },
+        { room_id: roomId, worker_id: "w1", token }, { liveness })).rejects.toMatchObject({ code: "daemon_upgrade_required" });
+      expect(store.pendingControlRequests()).toEqual([]);
+    } finally {
+      releaseOldLock();
+    }
+
+    // 2. Queued ack_reminder surviving a rollback to an old daemon (which only accepts 'steer' and 'interrupt'):
+    // fails closed with unknown_kind:ack_reminder, zero steer_text stored, zero harness write, zero room receipt.
+    const releaseNewLock = acquireOwnerLock(paths.lock, {
+      pid: process.pid, process_started_at: "new", socket_path: socketPath,
+      capabilities: [...SERVER_CONTROL_CAPABILITIES]
+    }, liveness);
+    try {
+      const pendingPromise = steerHeldDeliveryFromPortal(dataDir, { agent_id: OP, process_metadata: {} },
+        { room_id: roomId, worker_id: "w1", token }, { liveness, timeoutMs: 2_000, pollMs: 20 });
+      await until(() => store.pendingControlRequests().length === 1);
+      const queued = store.pendingControlRequests()[0];
+      expect(queued.kind).toBe("ack_reminder");
+      expect(queued.steer_text).toBeNull();
+      expect(queued.held_delivery_token).toBe(token);
+
+      // Simulate an older daemon's executeClaimedControlRequest (kind !== 'steer' && kind !== 'interrupt').
+      store.claimControlRequest(queued.request_id, new Date().toISOString());
+      store.completeControlRequest(queued.request_id, {
+        state: "failed", outcome: "unsupported", error: `unknown_kind:${queued.kind}`, finished_at: new Date().toISOString()
+      });
+
+      await expect(pendingPromise).rejects.toMatchObject({ code: "daemon_upgrade_required" });
+      expect(adapter.last.submitted).toHaveLength(1);
+      expect(service.getRecentRoomEvents({ room_id: roomId, limit: 10, event_types: ["worker_steered"] })).toEqual([]);
+      expect(store.controlRequest(queued.request_id)).toMatchObject({
+        state: "failed", outcome: "unsupported", error: "unknown_kind:ack_reminder", steer_text: null, held_delivery_token: null
+      });
+    } finally {
+      releaseNewLock();
+    }
+
+    // 3. Restart/shutdown finalization scrubs held_delivery_token alongside steer_text on running rows.
+    const row = store.createControlRequest({
+      request_id: "restart-scrub-1",
+      worker_id: "w1",
+      kind: "ack_reminder",
+      actor: OP,
+      held_delivery_token: token,
+      authorized_generation: 1,
+      authorized_desired_version: 1,
+      authorized_room_id: roomId,
+      authorized_is_operator: true,
+      created_at: new Date().toISOString()
+    });
+    expect(store.claimControlRequest(row.request_id, new Date().toISOString())).toBe(true);
+    store.failRunningControlRequests(new Date().toISOString(), "daemon_restarted");
+    expect(store.controlRequest(row.request_id)).toMatchObject({
+      state: "failed", outcome: "uncertain", error: "daemon_restarted", steer_text: null, held_delivery_token: null
+    });
   });
 
   test.each([

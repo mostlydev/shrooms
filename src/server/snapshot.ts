@@ -7,7 +7,7 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { resolveDatabasePath } from "../db.js";
 import { resolveContextPath, roomCandidatePaths } from "../path-resolution.js";
 import { parseExitRpc, type TurnPhase, type WorkerPermissions, type WorkerSpec } from "./adapter.js";
-import { readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
+import { readLiveServerCapabilities, readServerOwnerLock, type ProcessLivenessReader } from "./daemon.js";
 import { executableFailure } from "./executable.js";
 import { holdKind, staleReason, type StaleReason } from "./hold-remedy.js";
 import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-handoff.js";
@@ -84,7 +84,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
     : "NULL AS tool_started_at, NULL AS tool_notice_ms, NULL AS queue_notice_ms, NULL AS last_progress_at";
   const steerCount = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all()
     .some(column => column.name === "steer_text")
-    ? `(SELECT COUNT(*) FROM control_requests c WHERE c.worker_id = w.worker_id AND c.kind = 'steer'
+    ? `(SELECT COUNT(*) FROM control_requests c WHERE c.worker_id = w.worker_id AND c.kind IN ('steer', 'ack_reminder')
          AND c.state IN ('pending', 'running') AND c.authorized_generation = g.generation
          AND c.authorized_desired_version = w.desired_version AND g.ended_at IS NULL AND w.desired = 'running'
          AND w.hold_reason IS NULL AND w.restart_next = 0)`
@@ -367,7 +367,7 @@ export type ServerSnapshot =
   | { kind: "none" }
   | { kind: "needs_migration" }
   | { kind: "unavailable"; reason: "state" | "database" }
-  | { kind: "ready"; daemon: ServerDaemonStatus; workers: ServerWorkerStatus[] };
+  | { kind: "ready"; daemon: ServerDaemonStatus; workers: ServerWorkerStatus[]; capabilities?: readonly string[] };
 
 /** Why a snapshot holds no roster, or null when its roster is complete. */
 export function snapshotProblem(snapshot: ServerSnapshot): string | null {
@@ -419,5 +419,8 @@ export function readServerSnapshot(dataDir: string, options: {
     const rooms = readRoomPresence(dataDir);
     try { workers = withDownRoomRecovery(workers, rooms.downRoom); } finally { rooms.close(); }
   }
-  return { kind: "ready", daemon: readServerDaemonStatus(paths.lock, options.liveness), workers };
+  const liveness = options.liveness ?? systemProcessLiveness();
+  const daemon = readServerDaemonStatus(paths.lock, liveness);
+  const capabilities = daemon === "running" ? readLiveServerCapabilities(paths.lock, liveness) : [];
+  return { kind: "ready", daemon, workers, capabilities };
 }

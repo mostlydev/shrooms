@@ -344,7 +344,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
 type PortalRoom = ReturnType<typeof buildRoomData>["rooms"][number];
 
 function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, archived: ReadonlySet<string>,
-  serverUp = false, workerCwdRoom?: (workerId: string) => string | null): PortalNeed[] {
+  ackReminderSupported = false, workerCwdRoom?: (workerId: string) => string | null): PortalNeed[] {
   const blockers: PortalNeed[] = [];
   const holds: PortalNeed[] = [];
   const attention: PortalNeed[] = [];
@@ -399,7 +399,7 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
         summary: `${worker.worker_id} ${heldDeliveryLabel({ token: held.token, since: null })}` +
           `${held.since ? ` for ${durationLabel(ageMs(held.since, now.getTime()))}` : ""} · ${held.unread} unread behind it. ` +
           `Run ${command}`,
-        actions: serverUp && roomAligned ? ["worker.ack_reminder"] : [], informational: false,
+        actions: ackReminderSupported && roomAligned ? ["worker.ack_reminder"] : [], informational: false,
         held_delivery: { room_id: held.room_id, token: held.token, command } });
     }
     const hold = holdView(worker);
@@ -502,13 +502,14 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     });
   const archived = new Set(archivedRooms.map(room => room.id));
   const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
+  const ackReminderSupported = serverUp && Boolean(server.kind === "ready" && server.capabilities?.includes("ack_reminder"));
   return {
     api: PORTAL_API,
     launch: null,
     rev: service?.getHostEventCursor() ?? 0,
     generated_at: now.toISOString(),
     operator: { id: operatorId },
-    needs: buildNeeds(rooms, routed, now, archived, serverUp, workerId => {
+    needs: buildNeeds(rooms, routed, now, archived, ackReminderSupported, workerId => {
       const record = server.kind === "ready" ? server.workers.find(entry => entry.worker_id === workerId) : undefined;
       return record ? service?.peekRoomForPath({ context_path: record.cwd }).room?.room_id ?? null : null;
     }),

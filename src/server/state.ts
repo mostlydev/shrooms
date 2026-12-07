@@ -135,10 +135,12 @@ export function inputAdvances(current: InputState, next: InputState): boolean {
 export type SteerOutcome = "accepted" | "rejected" | "not_delivered" | "uncertain";
 export type SteerMode = "steered" | "next_turn" | "after_interrupt";
 
+export type ControlRequestKind = "interrupt" | "steer" | "ack_reminder";
+
 export interface ControlRequestRow {
   request_id: string;
   worker_id: string;
-  kind: "interrupt" | "steer";
+  kind: ControlRequestKind;
   actor: string;
   keeper_alias: string | null;
   reason: string | null;
@@ -954,7 +956,7 @@ export class ServerStore {
   createControlRequest(input: {
     request_id: string;
     worker_id: string;
-    kind: "interrupt" | "steer";
+    kind: ControlRequestKind;
     steer_text?: string;
     held_delivery_token?: string | null;
     interrupt_first?: boolean;
@@ -1007,13 +1009,13 @@ export class ServerStore {
 
   workerSteers(workerId: string, generation: number): ControlRequestRow[] {
     return this.db.prepare<[string, number], ControlRequestRow>(`SELECT * FROM control_requests
-      WHERE worker_id = ? AND authorized_generation = ? AND kind = 'steer'
+      WHERE worker_id = ? AND authorized_generation = ? AND kind IN ('steer', 'ack_reminder')
       AND state IN ('pending', 'running') ORDER BY created_at, rowid`).all(workerId, generation);
   }
 
   runningSteers(): ControlRequestRow[] {
     return this.db.prepare<[], ControlRequestRow>(
-      "SELECT * FROM control_requests WHERE kind = 'steer' AND state = 'running'").all();
+      "SELECT * FROM control_requests WHERE kind IN ('steer', 'ack_reminder') AND state = 'running'").all();
   }
 
   inputRow(inputId: string, workerId: string, generation: number): InputRow | null {
@@ -1024,12 +1026,12 @@ export class ServerStore {
 
   steerForInput(inputId: string): ControlRequestRow | null {
     return this.db.prepare<[string], ControlRequestRow>(
-      "SELECT * FROM control_requests WHERE kind = 'steer' AND input_id = ? AND state = 'running'").get(inputId) ?? null;
+      "SELECT * FROM control_requests WHERE kind IN ('steer', 'ack_reminder') AND input_id = ? AND state = 'running'").get(inputId) ?? null;
   }
 
   linkSteerInput(requestId: string, inputId: string, mode: SteerMode): void {
     this.db.prepare(`UPDATE control_requests SET input_id = ?, delivery_mode = ?
-      WHERE request_id = ? AND kind = 'steer' AND state = 'running'`).run(inputId, mode, requestId);
+      WHERE request_id = ? AND kind IN ('steer', 'ack_reminder') AND state = 'running'`).run(inputId, mode, requestId);
   }
 
   requeueUnwrittenSteer(requestId: string): boolean {
@@ -1078,8 +1080,8 @@ export class ServerStore {
 
   failRunningControlRequests(at: string, error = "daemon_restarted"): void {
     this.db.prepare(`UPDATE control_requests
-      SET state = 'failed', outcome = CASE WHEN kind = 'steer' THEN 'uncertain' ELSE 'unconfirmed' END,
-        error = ?, finished_at = ?, steer_text = NULL
+      SET state = 'failed', outcome = CASE WHEN kind IN ('steer', 'ack_reminder') THEN 'uncertain' ELSE 'unconfirmed' END,
+        error = ?, finished_at = ?, steer_text = NULL, held_delivery_token = NULL
       WHERE state = 'running'`)
       .run(error, at);
   }

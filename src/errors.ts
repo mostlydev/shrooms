@@ -32,6 +32,7 @@ export type ProtocolErrorCode =
   | "portal_restart_in_progress"
   | "portal_restart_failed"
   | "worker_not_found"
+  | "daemon_upgrade_required"
   | "held_delivery_cleared"
   | "held_delivery_changed"
   | "steer_failed"

@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { formatSteerOutcome, type WorkerSteerResult } from "../cli/server-commands.js";
 import { ProtocolError } from "../errors.js";
-import { heldDeliverySteerText } from "../held-delivery.js";
 import type { DerivedIdentity } from "../identity.js";
 import { readPortalProfile } from "../portal-model.js";
 import type { WorkerSpec } from "../server/adapter.js";
-import { resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
+import { readLiveServerCapabilities, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { sendIntakePoke } from "../server/intake.js";
 import { inspectServerState } from "../server/root.js";
 import { serverPaths, systemProcessLiveness } from "../server/run.js";
@@ -38,8 +37,8 @@ async function waitForSteer(store: ServerStore, requestId: string, waitMs: numbe
   const deadline = Date.now() + Math.max(0, waitMs);
   while (true) {
     const row = store.controlRequest(requestId);
-    if (!row || row.kind !== "steer") {
-      throw new ProtocolError("steer_failed", "The steer request disappeared before finishing.");
+    if (!row || row.kind !== "ack_reminder") {
+      throw new ProtocolError("steer_failed", "The ack reminder request disappeared before finishing.");
     }
     const result = toSteerResult(row);
     const remaining = deadline - Date.now();
@@ -75,6 +74,12 @@ export async function steerHeldDeliveryFromPortal(
   const liveness = options.liveness ?? systemProcessLiveness();
   if (readServerDaemonStatus(paths.lock, liveness) !== "running") {
     throw new ProtocolError("server_not_running", "The rooms server is not running. Check tt server status.");
+  }
+  if (!readLiveServerCapabilities(paths.lock, liveness).includes("ack_reminder")) {
+    throw new ProtocolError(
+      "daemon_upgrade_required",
+      "The running rooms server does not support portal ack reminders yet. Restart the rooms server and try again."
+    );
   }
 
   const store = new ServerStore(paths.database);
@@ -130,10 +135,9 @@ export async function steerHeldDeliveryFromPortal(
       store.createControlRequest({
         request_id: requestId,
         worker_id: input.worker_id,
-        kind: "steer",
+        kind: "ack_reminder",
         actor: operator.agent_id,
         keeper_alias: null,
-        steer_text: heldDeliverySteerText(input.token),
         held_delivery_token: input.token,
         interrupt_first: false,
         authorized_generation: generation.generation,
@@ -152,7 +156,13 @@ export async function steerHeldDeliveryFromPortal(
     if (result.status === "uncertain") {
       throw new ProtocolError("steer_uncertain", formatSteerOutcome(result));
     }
-    if (result.status === "rejected" || result.status === "not_delivered") {
+    if (result.status !== "accepted" && result.status !== "queued") {
+      if (result.error?.startsWith("unknown_kind:") || (result.status as string) === "unsupported") {
+        throw new ProtocolError(
+          "daemon_upgrade_required",
+          "The running rooms server does not support portal ack reminders yet. Restart the rooms server and try again."
+        );
+      }
       if (result.error === "held_delivery_cleared") {
         throw new ProtocolError("held_delivery_cleared", "This worker no longer has a held delivery.");
       }

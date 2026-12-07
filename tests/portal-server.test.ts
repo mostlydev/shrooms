@@ -8,7 +8,7 @@ import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
 import { PortalActions } from "../src/portal/actions.js";
-import { acquireOwnerLock } from "../src/server/daemon.js";
+import { SERVER_CONTROL_CAPABILITIES, acquireOwnerLock } from "../src/server/daemon.js";
 import type { PortalStreamEnvelope } from "../src/portal/stream.js";
 import { discoverSwitchableBuiltinThemes, loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
@@ -2159,9 +2159,31 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
     request_id: "agent-1", args: validArgs, confirmed: true
   })).toMatchObject({ status: 403, body: { ok: false, code: "operator_only" } });
 
-  // With a live server lock, mismatched room/token are refused and exact confirmed requests enqueue the fenced steer.
+  // Against an older daemon that does not advertise ack_reminder in owner.lock,
+  // the portal hides the one-click action and refuses direct requests without queueing.
   const startedAt = getCurrentProcessStartedAt() ?? AT;
-  const releaseLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket }, () => "alive");
+  const releaseOldLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket }, () => "alive");
+  try {
+    const oldSnapshot = JSON.parse((await rawRequest(portal.port, {
+      path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token }
+    })).body);
+    expect(oldSnapshot.needs).toContainEqual(expect.objectContaining({
+      id: "held_delivery:w-codex", kind: "held_delivery", actions: [],
+      held_delivery: { room_id: roomId, token, command: `tt server steer w-codex "Run: tt ack ${token}"` }
+    }));
+    const oldDaemon = await post(portal, { request_id: "old-daemon-1", args: validArgs, confirmed: true });
+    expect(oldDaemon.status).toBe(409);
+    expect(JSON.parse(oldDaemon.body)).toMatchObject({ ok: false, code: "daemon_upgrade_required" });
+    expect(store.pendingControlRequests()).toEqual([]);
+  } finally {
+    releaseOldLock();
+  }
+
+  // With a capable live server lock, mismatched room/token are refused and exact confirmed requests enqueue the fenced ack_reminder.
+  const releaseLock = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES]
+  }, () => "alive");
   cleanups.push(() => releaseLock());
 
   const wrongRoom = await post(portal, { request_id: "wrong-room-1", args: { room_id: "other-room", worker_id: "w-codex", token }, confirmed: true });
@@ -2195,12 +2217,28 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
   expect(dispatchCleared.status).toBe(409);
   expect(JSON.parse(dispatchCleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
 
-  // Complete the queued steer request asynchronously as the daemon would, capturing the enqueued text/token before completion scrubs them.
-  let capturedSteerText: string | null = null;
+  // If a rolled-back older daemon fails the unknown ack_reminder kind, the portal returns HTTP 409 daemon_upgrade_required.
+  const failOldKind = setTimeout(() => {
+    const [req] = store.pendingControlRequests();
+    if (!req) return;
+    store.claimControlRequest(req.request_id, AT);
+    store.completeControlRequest(req.request_id, {
+      state: "failed", outcome: "unsupported", error: `unknown_kind:${req.kind}`, finished_at: AT
+    });
+  }, 60);
+  cleanups.push(() => clearTimeout(failOldKind));
+  const rolledBack = await post(portal, { request_id: "ack-rollback-old-kind", args: validArgs, confirmed: true });
+  expect(rolledBack.status).toBe(409);
+  expect(JSON.parse(rolledBack.body)).toMatchObject({ ok: false, code: "daemon_upgrade_required" });
+
+  // Complete the queued ack_reminder request asynchronously as the daemon would, capturing the row before completion scrubs it.
+  let capturedKind: string | null = null;
+  let capturedSteerText: string | null = "not-checked";
   let capturedHeldToken: string | null = null;
   const finish = setTimeout(() => {
     const [req] = store.pendingControlRequests();
     if (!req) return;
+    capturedKind = req.kind;
     capturedSteerText = req.steer_text;
     capturedHeldToken = req.held_delivery_token;
     store.claimControlRequest(req.request_id, AT);
@@ -2215,11 +2253,12 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
   expect(JSON.parse(ok.body)).toMatchObject({
     ok: true, result: { room_id: roomId, worker_id: "w-codex", token, status: "accepted", generation: 1 }
   });
-  expect(capturedSteerText).toBe(`Run: tt ack ${token}`);
+  expect(capturedKind).toBe("ack_reminder");
+  expect(capturedSteerText).toBeNull();
   expect(capturedHeldToken).toBe(token);
   const rows = store.db.prepare("SELECT * FROM control_requests WHERE worker_id = 'w-codex' ORDER BY rowid DESC").all() as Array<Record<string, unknown>>;
   expect(rows[0]).toMatchObject({
-    kind: "steer", worker_id: "w-codex", interrupt_first: 0, steer_text: null, held_delivery_token: null,
+    kind: "ack_reminder", worker_id: "w-codex", interrupt_first: 0, steer_text: null, held_delivery_token: null,
     authorized_generation: 1, authorized_desired_version: 1, authorized_room_id: roomId, authorized_is_operator: 1
   });
 
