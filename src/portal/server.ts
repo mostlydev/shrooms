@@ -3,7 +3,8 @@ import fs from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { isProtocolError } from "../errors.js";
-import { PORTAL_ACTIONS, PortalActions, actionFailure, type PortalActionReply } from "./actions.js";
+import { PORTAL_ACTIONS, PortalActions, actionFailure, type PortalActionReply, type PortalRuntime } from "./actions.js";
+import { readBuildInfo, type BuildInfo } from "../build-info.js";
 import { listPortalFolders } from "./folders.js";
 import { PORTAL_API, readPortalProfile } from "../portal-model.js";
 import {
@@ -48,6 +49,17 @@ export interface PortalServerOptions {
   /** Optional list of built-in themes that may be switched in place during this run. */
   themes?: LoadedPortalTheme[];
   port?: number;
+  /**
+   * A session token kept from an earlier run of this portal, so its open page
+   * carries on. With `resumed`, no launch file is written: the page already has the token.
+   */
+  token?: string;
+  resumed?: boolean;
+  /** Starts the portal again from the build on disk. Absent when nothing can do that. */
+  restart?: () => void;
+  /** The build this process loaded and the one on disk now. Defaults to this installation's. */
+  build?: BuildInfo;
+  readDiskBuild?: () => BuildInfo;
   version?: string;
   launchTtlMs?: number;
   keepaliveMs?: number;
@@ -59,7 +71,9 @@ export interface PortalServerHandle {
   readonly host: string;
   readonly url: string;
   readonly launch: string;
+  /** Empty when the portal resumed an earlier session: its page already holds the token. */
   readonly launchFilePath: string;
+  readonly build: BuildInfo;
   readonly token: string;
   readonly theme: string;
   readonly stream: PortalStream;
@@ -234,7 +248,31 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   const launchTtlMs = options.launchTtlMs ?? DEFAULT_LAUNCH_TTL_MS;
   const keepaliveMs = options.keepaliveMs ?? DEFAULT_KEEPALIVE_MS;
 
-  const token = randomBytes(32).toString("hex");
+  if (options.token !== undefined && !/^[0-9a-f]{64}$/.test(options.token)) {
+    throw new Error("Invalid portal session token.");
+  }
+  const token = options.token ?? randomBytes(32).toString("hex");
+  const resumed = options.resumed === true && options.token !== undefined;
+  const runtime: PortalRuntime = {
+    build: options.build ?? readBuildInfo(),
+    diskBuild: options.readDiskBuild ?? (() => readBuildInfo()),
+    ...(options.restart ? { restart: options.restart } : {})
+  };
+  const buildView = (build: BuildInfo) => ({ id: build.id, label: build.label, version: build.version, commit: build.commit });
+  // The portal itself, for every theme: what it runs, whether a different build is on disk, and what can be done.
+  const portalView = () => {
+    const disk = runtime.diskBuild();
+    const changed = disk.id !== runtime.build.id;
+    return {
+      build: buildView(runtime.build),
+      disk_build: changed ? buildView(disk) : null,
+      menu: runtime.restart ? [{
+        action: "portal.restart", args: { build: disk.id }, label: "Restart portal", enabled: true, reason: null,
+        effect: changed ? `Restart the portal on ${disk.label}` : "Restart the portal",
+        note: "This page reconnects by itself. Rooms, workers and the rooms server are not touched."
+      }] : []
+    };
+  };
   const sharedClient = readSharedClient();
   const launchCode = randomBytes(32).toString("hex");
   let activeTheme = options.theme;
@@ -261,11 +299,12 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
 
   const stream = new PortalStream({
     dataDir: options.dataDir,
+    readPortal: portalView,
     ...options.streamOptions,
     keeperMessages: allLoadedThemes.some(theme => theme.allowedData.has("keeper_messages"))
   });
 
-  const actions = new PortalActions(options.dataDir, allowedActionsFor(activeTheme));
+  const actions = new PortalActions(options.dataDir, allowedActionsFor(activeTheme), undefined, undefined, undefined, undefined, runtime);
   const openStreams = new Set<ServerResponse>();
   const closeOpenStreams = (): void => {
     for (const response of [...openStreams]) {
@@ -280,7 +319,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   let expectedHost = "";
   let expectedOrigin = "";
   let launchFilePath = "";
-  let launchConsumed = false;
+  let launchConsumed = resumed;
   let launchExpiresAt = Date.now() + launchTtlMs;
   let launchTimer: NodeJS.Timeout | null = null;
   let closed = false;
@@ -524,6 +563,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           api: PORTAL_API,
           api_versions: [PORTAL_API],
           version,
+          build: buildView(runtime.build),
           launch: stream.launch,
           theme: {
             name: currentTheme.manifest.name,
@@ -859,19 +899,21 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   expectedHost = `127.0.0.1:${boundPort}`;
   expectedOrigin = `http://${expectedHost}`;
 
-  try {
-    launchFilePath = createPrivateLaunchFile(options.dataDir, `${expectedOrigin}/launch`, launchCode);
-  } catch (error) {
-    stream.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    throw error;
-  }
+  if (!resumed) {
+    try {
+      launchFilePath = createPrivateLaunchFile(options.dataDir, `${expectedOrigin}/launch`, launchCode);
+    } catch (error) {
+      stream.close();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      throw error;
+    }
 
-  launchExpiresAt = Date.now() + launchTtlMs;
-  launchTimer = setTimeout(() => {
-    expireLaunch();
-  }, launchTtlMs);
-  launchTimer.unref();
+    launchExpiresAt = Date.now() + launchTtlMs;
+    launchTimer = setTimeout(() => {
+      expireLaunch();
+    }, launchTtlMs);
+    launchTimer.unref();
+  }
 
   return {
     port: boundPort,
@@ -879,6 +921,7 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     url: expectedOrigin,
     launch: stream.launch,
     launchFilePath,
+    build: runtime.build,
     token,
     get theme(): string {
       return activeTheme.manifest.name;

@@ -1860,3 +1860,89 @@ test("keeper.message rejects a replaced keeper inbox in the same transaction wit
   expect(fresh.status).toBe(200);
   expect(service.readKeeperConversation("desk", 10).messages.map(m => m.body)).toEqual(["for second session"]);
 });
+
+function buildFixture(id: string, label = id) {
+  return { id, version: "1.2.3", commit: null, built_at: null, label };
+}
+
+test("a resumed portal keeps the session token, writes no launch file and refuses the launch route", async () => {
+  const { dataDir } = makeFixture();
+  const token = "ab".repeat(32);
+  const portal = await startServer(dataDir, { token, resumed: true });
+  expect(portal.token).toBe(token);
+  expect(portal.launchFilePath).toBe("");
+  expect(fs.existsSync(path.join(dataDir, "portal-launch"))).toBe(false);
+  const read = await rawRequest(portal.port, { path: "/api/v1/meta", headers: { Host: portal.host, "X-Portal-Token": token } });
+  expect(read.status).toBe(200);
+  const launch = await rawRequest(portal.port, { method: "POST", path: "/launch",
+    headers: { Host: portal.host, Origin: "null", "Content-Type": "application/x-www-form-urlencoded" }, body: `code=${"0".repeat(64)}` });
+  expect(launch.status).toBe(403);
+  // A token is only ever one this program made.
+  await expect(createPortalServer({ dataDir, theme: resolveBuiltinThemeByName("basic"), token: "short" })).rejects.toThrow(/session token/);
+  // Without `resumed`, a given token still gets the usual one-time launch file.
+  const first = await startServer(dataDir, { token });
+  expect(fs.existsSync(first.launchFilePath)).toBe(true);
+});
+
+test("the portal reports its build to every theme and announces a different build on disk", async () => {
+  const { dataDir } = makeFixture();
+  let disk = buildFixture("one", "1.2.3 · aaaaaaa");
+  const portal = await startServer(dataDir, { build: buildFixture("one", "1.2.3 · aaaaaaa"), readDiskBuild: () => disk,
+    restart: () => {}, streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
+  const headers = { Host: portal.host, "X-Portal-Token": portal.token };
+  const meta = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/meta", headers })).body);
+  expect(meta.build).toEqual({ id: "one", label: "1.2.3 · aaaaaaa", version: "1.2.3", commit: null });
+  expect(meta.catalogue.actions).toContainEqual({ name: "portal.restart", confirm: false });
+  const snapshot = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body);
+  // Basic declares no actions and still learns what it runs on.
+  expect(snapshot.portal).toEqual({ build: meta.build, disk_build: null, menu: [{
+    action: "portal.restart", args: { build: "one" }, label: "Restart portal", enabled: true, reason: null,
+    effect: "Restart the portal", note: "This page reconnects by itself. Rooms, workers and the rooms server are not touched." }] });
+
+  const sse = await connectSse(portal.port, portal.token, `?after=${snapshot.rev}&launch=${snapshot.launch}`);
+  cleanups.push(() => sse.close());
+  disk = buildFixture("two", "1.2.3 · bbbbbbb");
+  const events = await sse.waitFor(seen => seen.some(event => event.kind === "portal"));
+  expect(events.find(event => event.kind === "portal")!.payload).toMatchObject({
+    build: { id: "one" }, disk_build: { id: "two", label: "1.2.3 · bbbbbbb" },
+    menu: [{ action: "portal.restart", args: { build: "two" }, effect: "Restart the portal on 1.2.3 · bbbbbbb" }] });
+});
+
+test("portal.restart restarts onto the build that was shown and is not offered where nothing can restart the portal", async () => {
+  const { dataDir } = makeFixture();
+  const orrery = resolveBuiltinThemeByName("orrery");
+  let disk = buildFixture("two");
+  const restart = vi.fn();
+  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk, restart });
+  const post = (target: PortalServerHandle, data: unknown) => rawRequest(target.port, { method: "POST", path: "/api/v1/actions/portal.restart",
+    headers: { Host: target.host, "X-Portal-Token": target.token, "Content-Type": "application/json", Origin: target.url },
+    body: JSON.stringify(data) });
+
+  // The operator confirmed a restart onto "one"; "two" is on disk now, so they are shown that first.
+  const stale = await post(portal, { request_id: "stale", args: { build: "one" } });
+  expect(stale.status).toBe(400);
+  expect(JSON.parse(stale.body).message).toMatch(/build on disk changed/);
+  expect(restart).not.toHaveBeenCalled();
+
+  const [first, repeat] = await Promise.all([
+    post(portal, { request_id: "go", args: { build: "two" } }), post(portal, { request_id: "go", args: { build: "two" } })]);
+  expect(JSON.parse(first.body)).toEqual({ ok: true, result: { restarting: true, from: "one", to: "two" } });
+  expect(repeat.body).toBe(first.body);
+  // One request restarts once, however often the page repeats it.
+  expect(restart).toHaveBeenCalledTimes(1);
+  expect((await post(portal, { request_id: "bad", args: { build: "two", extra: true } })).status).toBe(400);
+
+  // A portal nobody can start again offers no restart and refuses one.
+  const fixed = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk });
+  const snapshot = JSON.parse((await rawRequest(fixed.port, { path: "/api/v1/snapshot",
+    headers: { Host: fixed.host, "X-Portal-Token": fixed.token } })).body);
+  expect(snapshot.portal).toMatchObject({ disk_build: { id: "two" }, menu: [] });
+  const refused = await post(fixed, { request_id: "none", args: { build: "two" } });
+  expect(refused.status).toBe(409);
+  expect(JSON.parse(refused.body).message).toMatch(/cannot restart itself/);
+
+  // The read-only theme never declared the action.
+  const basic = await startServer(dataDir, { build: buildFixture("one"), readDiskBuild: () => disk, restart });
+  expect(JSON.parse((await post(basic, { request_id: "basic", args: { build: "two" } })).body)).toMatchObject({ code: "undeclared_action" });
+  expect(restart).toHaveBeenCalledTimes(1);
+});

@@ -516,6 +516,7 @@
   var focusLayer = byId("focus-layer");
   var statusEl = byId("status");
   var themeSwitchEl = byId("theme-switch");
+  var portalBuildEl = byId("portal-build");
   var backBtn = byId("back-btn");
   var dockEl = byId("needs");
   var beaconEl = byId("needs-beacon");
@@ -557,6 +558,7 @@
     handoff: typeof Portal.takeHandoff === "function" ? Portal.takeHandoff() : null,
     handoffApplied: false,
     themeError: "",
+    portalRestart: { pending: false, launch: null, note: "" },
     roomId: null,
     keeperAlias: null,
     memberId: null,
@@ -1698,6 +1700,58 @@
     }
   }
 
+  // The portal itself: the build it runs and, when it can restart itself, the button that does it.
+  function renderPortalBuild() {
+    if (!portalBuildEl) return;
+    var info = data && data.portal;
+    var build = info && info.build;
+    if (!build || !str(build.label)) {
+      portalBuildEl.hidden = true;
+      portalBuildEl.textContent = "";
+      return;
+    }
+    portalBuildEl.hidden = false;
+    portalBuildEl.textContent = "";
+    var label = el("span", "portal-build-label", str(build.label));
+    label.title = "The build this portal is running";
+    keep(label, "portal-build:label");
+    portalBuildEl.appendChild(label);
+    var item = list(info.menu).find(function (entry) { return entry && entry.action === "portal.restart"; });
+    var restart = ui.portalRestart;
+    // A restart on the same build keeps this page: the new portal's first snapshot ends the wait.
+    if (restart.pending && restart.launch && data.launch && data.launch !== restart.launch) restart.pending = false;
+    if (item && catalogueEntry("portal.restart")) {
+      var newer = info.disk_build && str(info.disk_build.label);
+      var button = el("button", "portal-build-btn" + (newer ? " is-newer" : ""),
+        restart.pending ? "Restarting…" : newer ? "Restart on " + newer : "Restart portal");
+      button.type = "button";
+      button.disabled = restart.pending || item.enabled !== true;
+      button.title = [str(item.effect), str(item.reason) || str(item.note)].filter(Boolean).join(". ");
+      keep(button, "portal-build:restart");
+      button.addEventListener("click", function () {
+        if (restart.pending) return;
+        restart.pending = true;
+        restart.launch = data.launch || null;
+        restart.note = "";
+        render();
+        Promise.resolve(Portal.act("portal.restart", item.args, {})).then(function (answer) {
+          // An accepted restart closes this connection; the page reconnects, and loads again on a new build.
+          if (answer && answer.ok === true) return;
+          restart.pending = false;
+          restart.note = (answer && str(answer.message)) || "The portal did not answer.";
+          render();
+        });
+      });
+      portalBuildEl.appendChild(button);
+    }
+    if (restart.note) {
+      var note = el("span", "portal-build-note", restart.note);
+      note.setAttribute("role", "status");
+      note.title = restart.note;
+      portalBuildEl.appendChild(note);
+    }
+  }
+
   function renderThemeSwitch() {
     if (!themeSwitchEl || typeof Portal.themes !== "function") return;
     var available = list(Portal.themes());
@@ -1773,6 +1827,7 @@
     keep(backBtn, "back");
     keep(sheetClose, "sheet-close");
     renderThemeSwitch();
+    renderPortalBuild();
 
     renderNeeds();
     ui.fleetArea = fleetArea();
@@ -4738,6 +4793,7 @@
 
   var portal = Portal.connect({
     theme: "orrery",
+    handoff: function () { return captureThemeHandoff(); },
     onChange: function (next) {
       data = next;
       ui.loaded = true;

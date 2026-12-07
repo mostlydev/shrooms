@@ -7,6 +7,8 @@ import { resolveDataDir } from "../config.js";
 import { runningInsideHarness } from "../identity.js";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
 import { createPortalServer } from "../portal/server.js";
+import { isPortalStartMessage, PORTAL_CHILD_ENV, runPortalSupervisor, type PortalChildMessage, type PortalStartMessage } from "../portal/supervisor.js";
+import { isStandalone } from "../standalone-mode.js";
 import {
   discoverBuiltinThemes,
   discoverSwitchableBuiltinThemes,
@@ -106,6 +108,25 @@ async function openLaunchFileInBrowser(
   }
 }
 
+/** The port and session token from the parent, sent once over the private channel as this process starts. */
+function receivePortalStart(timeoutMs = 10_000): Promise<PortalStartMessage> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      process.off("message", onMessage);
+      reject(new Error("The portal's parent process did not say what to serve on."));
+    }, timeoutMs);
+    const onMessage = (message: unknown) => {
+      if (!isPortalStartMessage(message)) return;
+      clearTimeout(timer);
+      process.off("message", onMessage);
+      resolve(message);
+    };
+    process.on("message", onMessage);
+    const ready: PortalChildMessage = { type: "ready" };
+    process.send!(ready);
+  });
+}
+
 export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> {
   if (parsed.positionals.length > 0) {
     throw new Error(`Usage: ${PORTAL_USAGE}`);
@@ -181,31 +202,67 @@ export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> 
     saveLastPortalTheme(dataDir, theme.manifest.name);
   }
 
+  // Under a parent that can start the portal again, this process serves on the port and token the parent keeps.
+  const supervised = process.env[PORTAL_CHILD_ENV] === "1" && typeof process.send === "function";
+  // The compiled binary runs the portal in one process, as before: it has no restart yet.
+  if (!supervised && process.env.TT_PORTAL_NO_RESTART !== "1" && !isStandalone() && process.argv[1]) {
+    // The parent holds the terminal, the port and the session token; the portal itself runs as its child.
+    const command = [process.execPath, ...process.execArgv, process.argv[1]];
+    const open = noOpen ? ["--no-open"] : [];
+    process.exitCode = await runPortalSupervisor({
+      command,
+      firstArgs: ["portal", ...(explicitTheme !== undefined ? ["--theme", theme.manifest.name] : []), ...open],
+      // After a restart the page is already open, and the theme is whichever was last chosen there.
+      restartArgs: ["portal", "--no-open"],
+      port: port ?? 0
+    });
+    return;
+  }
+
+  const start = supervised ? await receivePortalStart() : null;
+  const stop = new AbortController();
+  let restarting = false;
   const handle = await createPortalServer({
     dataDir,
     theme,
     themes: switchableThemes,
-    port: port ?? 0
+    port: start ? start.port || (port ?? 0) : port ?? 0,
+    ...(start ? {
+      token: start.token,
+      resumed: start.resumed,
+      // Let the answer to the restart request reach the page before the listener closes.
+      restart: () => { restarting = true; setTimeout(() => stop.abort(), 200); }
+    } : {})
   });
+  if (supervised) {
+    const listening: PortalChildMessage = { type: "listening", port: handle.port };
+    process.send!(listening);
+    // Without its parent nothing holds the port and token for it, so it stops.
+    process.once("disconnect", () => stop.abort());
+  }
 
-  const stop = new AbortController();
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   const abort = () => stop.abort();
-  for (const signal of signals) process.once(signal, abort);
+  // Kept for the whole run: under a parent a terminal's Ctrl+C can arrive twice, and the second must not skip cleanup.
+  for (const signal of signals) process.on(signal, abort);
 
   try {
-    process.stdout.write(`Portal (${theme.manifest.name}) listening on ${handle.url}\n`);
-    if (noOpen) {
-      process.stdout.write(`Open this private launch file within 60s: ${handle.launchFilePath}\n`);
+    if (start?.resumed) {
+      process.stdout.write(`Portal restarted on ${handle.build.label} (${handle.theme}), still on ${handle.url}\n`);
     } else {
-      const outcome = await openLaunchFileInBrowser(handle.launchFilePath);
-      if (outcome.opened) {
-        process.stdout.write("Opened in browser.\n");
+      process.stdout.write(`Portal (${theme.manifest.name}) listening on ${handle.url}\n`);
+      if (noOpen) {
+        process.stdout.write(`Open this private launch file within 60s: ${handle.launchFilePath}\n`);
       } else {
-        process.stdout.write(`Browser not opened (${outcome.reason}). Open this private launch file within 60s: ${handle.launchFilePath}\n`);
+        const outcome = await openLaunchFileInBrowser(handle.launchFilePath);
+        if (outcome.opened) {
+          process.stdout.write("Opened in browser.\n");
+        } else {
+          process.stdout.write(`Browser not opened (${outcome.reason}). Open this private launch file within 60s: ${handle.launchFilePath}\n`);
+        }
       }
+      process.stdout.write("Press Ctrl+C to stop.\n");
     }
-    process.stdout.write("Press Ctrl+C to stop.\n");
 
     await new Promise<void>(resolve => {
       if (stop.signal.aborted) {
@@ -215,8 +272,15 @@ export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> 
       stop.signal.addEventListener("abort", () => resolve(), { once: true });
     });
   } finally {
-    for (const signal of signals) process.off(signal, abort);
     await handle.close();
+    for (const signal of signals) process.off(signal, abort);
+    if (supervised) {
+      if (restarting && process.connected) {
+        const message: PortalChildMessage = { type: "restart" };
+        await new Promise<void>(resolve => process.send!(message, () => resolve()));
+      }
+      if (process.connected) process.disconnect?.();
+    }
   }
 }
 

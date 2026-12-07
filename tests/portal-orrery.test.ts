@@ -56,7 +56,7 @@ test("orrery manifest validates and declares only what it reads", () => {
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove",
-    "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign"
+    "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
 });
@@ -2440,6 +2440,58 @@ test("Orrery surfaces a refusal, then closes the context menu on a successful ac
   expect(calls).toBe(2);
   expect(box.hidden).toBe(true);
   expect(status.hidden).toBe(true);
+});
+
+test("the header shows the portal's build and restarts it onto a newer build on disk in one click", async () => {
+  const running = { id: "one", label: "0.50.0 · aaaaaaa", version: "0.50.0", commit: null };
+  const item = (build: string, effect: string) => ({ action: "portal.restart", args: { build }, label: "Restart portal",
+    enabled: true, reason: null, effect, note: "This page reconnects by itself." });
+  const portalOf = (disk: { id: string; label: string } | null) => ({ build: running, disk_build: disk,
+    menu: [item(disk?.id ?? "one", disk ? `Restart the portal on ${disk.label}` : "Restart the portal")] });
+  const box = (view: Awaited<ReturnType<typeof loadTheme>>) => view.dom.byId.get("portal-build")!;
+  const withPortal = (disk: { id: string; label: string } | null) =>
+    ({ ...fixtureSnapshot(), portal: portalOf(disk) }) as ReturnType<typeof fixtureSnapshot>;
+
+  // A portal that says nothing about itself shows nothing.
+  const silent = await loadTheme({ snapshot: fixtureSnapshot() });
+  expect(box(silent).hidden).toBe(true);
+
+  // Without the action on offer the build is still shown, with no button.
+  const readOnly = await loadTheme({ snapshot: withPortal(null) });
+  expect(box(readOnly).hidden).toBe(false);
+  expect(readOnly.byKey("portal-build:label")!.textContent).toBe("0.50.0 · aaaaaaa");
+  expect(readOnly.byKey("portal-build:restart")).toBeUndefined();
+
+  const calls: unknown[][] = [];
+  let answer: unknown = { ok: false, code: "invalid_input", message: "The build on disk changed. Look at what is there now, then restart." };
+  const view = await loadTheme({ snapshot: withPortal(null),
+    actions: () => [{ name: "portal.restart", confirm: false }],
+    act: (...args: unknown[]) => { calls.push(args); return Promise.resolve(answer); } });
+  const button = () => view.byKey("portal-build:restart")!;
+  expect(button().textContent).toBe("Restart portal");
+  expect(button().className).not.toContain("is-newer");
+
+  // A newer build lands on disk: the button names it.
+  await view.pushFrame("portal", portalOf({ id: "two", label: "0.50.0 · bbbbbbb" }));
+  expect(button().textContent).toBe("Restart on 0.50.0 · bbbbbbb");
+  expect(button().className).toContain("is-newer");
+  expect(button().title).toBe("Restart the portal on 0.50.0 · bbbbbbb. This page reconnects by itself.");
+
+  // A refusal is shown beside the button, which works again.
+  await view.click(button());
+  expect(calls).toEqual([["portal.restart", { build: "two" }, {}]]);
+  expect(button().disabled).toBe(false);
+  expect(findAll([box(view)], hasClass("portal-build-note"))[0]!.textContent).toMatch(/build on disk changed/);
+
+  // An accepted restart waits, without a confirmation, until the restarted portal answers.
+  answer = { ok: true, result: { restarting: true } };
+  await view.click(button());
+  expect(calls).toHaveLength(2);
+  expect(button().textContent).toBe("Restarting…");
+  expect(button().disabled).toBe(true);
+  expect(findAll([box(view)], hasClass("portal-build-note"))).toEqual([]);
+  await view.click(button());
+  expect(calls).toHaveLength(2);
 });
 
 test("Orrery header theme switcher carries open room, member target, and draft across switch and validates restored handoff", async () => {
