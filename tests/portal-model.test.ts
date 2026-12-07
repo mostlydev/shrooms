@@ -644,19 +644,20 @@ test("a join while the room is being told stops no worker under the stale confir
   expect(members()).toEqual(["claude:pane", "claude:worker", "grok:late", "human:fixture:chat:observer"]);
 });
 
-test("the last step of a close is one write: a refusal while removing worker records leaves the room and its members", async () => {
-  const { service, room, store, close, members } = closeFixture();
+test("a stopped record that cannot be removed after the room closed is reported, not hidden", async () => {
+  const { service, store, close } = closeFixture();
   store.endGeneration("w1", 1, AT, { code: 0 });
-  // Removing the record fails after the members have left and the room has been deleted inside the same write.
-  vi.spyOn(store.constructor.prototype as ServerStore, "removeWorker").mockImplementation(() => { throw new Error("disk full"); });
-  await expect(close("delete")).rejects.toThrow(/disk full/);
+  vi.spyOn(ServerStore.prototype, "removeWorker").mockImplementation(() => { throw new Error("disk full"); });
+  const result = await close("delete");
   vi.restoreAllMocks();
-  expect(members()).toContain("claude:pane");
-  expect(service.listRooms({ read_only: true }).rooms.map(entry => entry.room_id)).toEqual([room.room_id]);
-  expect(store.worker("w1")).not.toBeNull();
+  // The room's side committed as one write. Clearing the record is a separate step that can be done again.
+  expect(result).toMatchObject({ outcome: "deleted", note: "The stopped record of w1 could not be removed. Run tt server remove w1.",
+    members: [{ id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped, record left behind" }] });
+  expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toEqual([]);
+  expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
 });
 
-test("a write made inside another undoes only itself when it fails, whatever the outer write then does", () => {
+test("a kick made inside someone else's write is refused whole, so a caller that carries on cannot commit half of it", () => {
   const { service, room, members } = closeFixture();
   service.db.prepare(`CREATE TEMP TRIGGER fail_kick_event BEFORE INSERT ON room_events
     WHEN NEW.event_type = 'kick' BEGIN SELECT RAISE(ABORT, 'scratch failure'); END`).run();
@@ -670,6 +671,18 @@ test("a write made inside another undoes only itself when it fails, whatever the
     if (service.db.inTransaction) service.db.prepare("ROLLBACK").run();
   }
   expect(members()).toContain("claude:pane");
+});
+
+test("a failure part-way through the room's side of a close undoes all of it", async () => {
+  const { service, room, store, close, members } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  // The member's removal succeeds, then archiving fails inside the same write.
+  service.db.prepare(`CREATE TEMP TRIGGER fail_archive_event BEFORE INSERT ON room_events
+    WHEN NEW.event_type = 'room_archived' BEGIN SELECT RAISE(ABORT, 'scratch failure'); END`).run();
+  await expect(close("archive")).rejects.toThrow(/scratch failure/);
+  expect(members()).toContain("claude:pane");
+  expect(store.worker("w1")).not.toBeNull();
+  expect(service.listRooms({ read_only: true }).rooms.map(entry => entry.room_id)).toEqual([room.room_id]);
 });
 
 test("the final close takes the server write lock before the room write lock", async () => {
@@ -692,8 +705,8 @@ test("a refused room commit cannot remove the stopped worker record", async () =
   service.db.exec(`CREATE TEMP TABLE review_parent(id INTEGER PRIMARY KEY);
     CREATE TEMP TABLE review_child(parent_id INTEGER REFERENCES review_parent(id) DEFERRABLE INITIALLY DEFERRED);`);
   const writeRoom = commands.closeRoom.bind(commands);
-  commands.closeRoom = (args) => writeRoom({ ...args, beforeCommit: () => {
-    args.beforeCommit();
+  commands.closeRoom = (args) => writeRoom({ ...args, verify: () => {
+    args.verify();
     service.db.prepare("INSERT INTO review_child VALUES (999)").run();
   } });
   await expect(close("archive")).rejects.toThrow(/FOREIGN KEY constraint/);

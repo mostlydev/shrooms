@@ -727,21 +727,7 @@ export class TalkingStickService {
   // Liveness reads only a cached Windows snapshot under the write lock, so
   // refresh the slow probe before BEGIN instead of while writers wait.
   private writeTransaction<T>(fn: () => T): T {
-    // A write made inside another joins it, so several writes can commit or roll back as one.
-    // It is still all-or-nothing by itself: a failure undoes only its own changes, whatever the outer write then does.
-    if (this.db.inTransaction) {
-      this.db.prepare("SAVEPOINT nested_write").run();
-      try {
-        const result = fn();
-        this.db.prepare("RELEASE nested_write").run();
-        return result;
-      } catch (error) {
-        this.db.prepare("ROLLBACK TO nested_write").run();
-        this.db.prepare("RELEASE nested_write").run();
-        throw error;
-      }
-    }
-    if (this.refreshesProcessSnapshot) refreshWindowsProcessSnapshot();
+    if (this.refreshesProcessSnapshot && !this.db.inTransaction) refreshWindowsProcessSnapshot();
     return withImmediateTransaction(this.db, fn);
   }
 
@@ -1903,10 +1889,15 @@ export class TalkingStickService {
     }
 
     const now = this.now();
-    const timestamp = now.toISOString();
     this.purgeExpiredIdleRooms(now);
 
-    return this.writeTransaction(() => {
+    return this.writeTransaction(() => this.kickMemberWrite(input, now));
+  }
+
+  /** The body of a kick. The caller holds the write transaction. */
+  private kickMemberWrite(input: KickMemberInput, now: Date): KickMemberResult {
+    const timestamp = now.toISOString();
+    {
       const room = this.requireRoom(input.room_id);
       this.touchMember(input.room_id, input.agent_id, timestamp);
 
@@ -2051,7 +2042,7 @@ export class TalkingStickService {
         target_was_owner: targetWasOwner,
         target_was_reserved_for: targetWasReservedFor
       };
-    });
+    }
   }
 
   async waitForTurn(input: WaitForTurnInput): Promise<WaitForTurnResult> {
@@ -4820,16 +4811,21 @@ export class TalkingStickService {
         throw new ProtocolError("room_closing", "The room moved. Open its menu again.");
       }
       if (input.archived && !room.archived_at) {
-        this.assertRoomArchivable(room);
-        const now = this.now();
-        this.db.prepare("UPDATE path_rooms SET archived_at = ?, updated_at = ? WHERE room_id = ?")
-          .run(now.toISOString(), now.toISOString(), room.room_id);
-        this.roomLifecycleEvent(room, input.agent_id, "room_archived", now);
+        this.archiveRoomWrite(room, input.agent_id);
       } else if (!input.archived && room.archived_at) {
         this.restoreRoomLocked(room, input.agent_id);
       }
       return this.mapRoomForList(this.requireRoom(room.room_id), this.now());
     });
+  }
+
+  /** Archives an eligible room. The caller holds the write transaction and has checked who is asking. */
+  private archiveRoomWrite(room: PathRoomRow, actor: string): void {
+    this.assertRoomArchivable(room);
+    const now = this.now();
+    this.db.prepare("UPDATE path_rooms SET archived_at = ?, updated_at = ? WHERE room_id = ?")
+      .run(now.toISOString(), now.toISOString(), room.room_id);
+    this.roomLifecycleEvent(room, actor, "room_archived", now);
   }
 
   private restoreRoomLocked(room: PathRoomRow, actor: string): void {
@@ -8780,14 +8776,12 @@ export class TalkingStickService {
     check?: (room: Pick<PathRoom, "room_id" | "canonical_path">) => void;
     /** Caller has already excluded every worker record under the server write fence. */
     allow_gone_managed?: boolean;
-    /** The operator confirmed that the room's open goals and blockers go with it. */
-    discard_open?: boolean;
   }): { retired: boolean } {
     assertNonEmpty(input.room_id, "room_id");
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room) return { retired: false };
-      this.assertRoomRetirable(room, input.allow_gone_managed, input.discard_open);
+      this.assertRoomRetirable(room, input.allow_gone_managed);
       input.check?.(room);
       this.deleteRoom(room.room_id);
       return { retired: true };
@@ -8843,25 +8837,29 @@ export class TalkingStickService {
   }
 
   /**
-   * The last step of a one-step close, as one write: the room's other members leave and the room is
-   * archived or deleted, or nothing changes. `verify` runs first, inside the write, and throws to refuse.
-   * `beforeCommit` runs last and throws to undo all of it. Caller holds the launch lock and has stopped every worker.
+   * The room's side of a one-step close, as one write: its other members leave and it is archived or
+   * deleted, or nothing changes. `verify` runs first, inside the write, and throws to refuse.
+   * Caller holds the launch lock and the server's write lock, and has stopped every worker.
    */
   closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
     process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string }>;
-    verify: () => void; beforeCommit: () => void }): void {
+    verify: () => void }): void {
+    const now = this.now();
+    this.purgeExpiredIdleRooms(now);
     this.writeTransaction(() => {
       input.verify();
+      this.requireRoomLifecycleOperator(input.room_id, input.operator_id, input.process_metadata);
       for (const member of input.members) {
-        this.kickMember({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
-          preserve_room: true, ...(member.agent_id.startsWith("human:") ? {} : { unmanaged_joined_at: member.joined_at }) });
+        this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
+          preserve_room: true, ...(member.agent_id.startsWith("human:") ? {} : { unmanaged_joined_at: member.joined_at }) }, now);
       }
+      const room = this.requireRoom(input.room_id);
       if (input.then === "archive") {
-        this.setRoomArchived({ room_id: input.room_id, archived: true, agent_id: input.operator_id, process_metadata: input.process_metadata });
-      } else if (!this.retireUnoccupiedRoom({ room_id: input.room_id, allow_gone_managed: true, discard_open: true }).retired) {
-        throw new ProtocolError("invalid_input", "The room is no longer there.");
+        this.archiveRoomWrite(room, input.operator_id);
+      } else {
+        this.assertRoomRetirable(room, true, true);
+        this.deleteRoom(room.room_id);
       }
-      input.beforeCommit();
     });
   }
 

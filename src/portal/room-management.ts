@@ -13,7 +13,7 @@ import { ServerStore, serverDatabasePath } from "../server/state.js";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { DerivedIdentity } from "../identity.js";
-import { removeStoppedWorkerLog, removeStoppedWorkerRecord, requestWorkerControl } from "../server/worker-control.js";
+import { removeStoppedWorker, requestWorkerControl } from "../server/worker-control.js";
 
 export function retirePortalRoom(commands: TalkingStickCommands, dataDir: string,
   input: { room_id: string; name: string }) {
@@ -72,9 +72,11 @@ export interface RoomCloseResult {
   room_id: string;
   outcome: "archived" | "deleted";
   /** Each member the close acted on, in the words the operator reads. */
-  members: Array<{ id: string; label: string; result: "stopped and removed" | "removed from the room";
+  members: Array<{ id: string; label: string; result: "stopped and removed" | "removed from the room" | "stopped, record left behind";
     /** Whether the closing notice reached the member. Absent for a worker record with no member in the room. */
     told?: RoomCloseTold }>;
+  /** Set only when the room closed but some cleanup did not finish: what is left and how to clear it. */
+  note?: string;
 }
 
 export type RoomCloseTold = "told" | "notice queued" | "not reached";
@@ -116,6 +118,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
     throw new ProtocolError("target_active", "Worker state is unavailable. Check server status before closing this room.");
   }
   const results: RoomCloseResult["members"] = [];
+  const leftBehind: string[] = [];
   const unlock = acquireLaunchLock(dataDir, room.canonical_path);
   try {
     const store = root.kind === "ready" ? new ServerStore(serverDatabasePath(root.root.dir)) : null;
@@ -202,38 +205,26 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
           throw new ProtocolError("target_active",
             `${left.join(", ")} did not stop, so the room is still open and nothing was removed. Try again in a moment, or stop it from its own menu.`);
         }
-        // One step: the members leave, the room is archived or deleted and the stopped workers' records go, or none of it
-        // happens. The server's write lock is taken first, as archive and delete do, and the room's write commits inside it,
-        // so a refusal on either side undoes both. Logs are files, so they go only once everything has committed.
-        const removed: string[] = [];
-        const finish = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: who.observer.agent_id,
+        // The room's side is one write: the members leave and the room is archived or deleted, or nothing changes.
+        // It runs under the server's write lock, taken first as archive and delete do, with the stopped records
+        // checked under that lock, so no worker of this room can change or start while the room commits.
+        const closeRoomSide = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: who.observer.agent_id,
           operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata, members: others,
-          verify: () => verify(", so it is still open and nothing was removed"),
-          beforeCommit: () => {
-            if (!store) return;
+          verify: () => verify(", so it is still open and nothing was removed") });
+        if (store) {
+          store.transaction(() => {
+            const alive = live();
             for (const worker of workers) {
-              removeStoppedWorkerRecord(store, worker.worker_id, who.operator.agent_id, at(), current => {
-                // The record must be the one confirmed: same folder, same spec.
-                if (current.spec_json !== worker.spec_json) {
-                  throw new ProtocolError("invalid_input", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
-                }
-              });
-              removed.push(worker.worker_id);
+              const current = store.worker(worker.worker_id);
+              if (!current || current.spec_json !== worker.spec_json || current.desired !== "stopped" || alive.has(worker.worker_id)) {
+                throw new ProtocolError("target_active", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
+              }
             }
-          } });
-        try {
-          if (store) store.transaction(finish); else finish();
-        } catch (error) {
-          removed.length = 0;
-          throw error;
-        }
-        if (root.kind === "ready") for (const id of removed) removeStoppedWorkerLog(workerStateDirectory(root.root), id);
+            closeRoomSide();
+          });
+        } else closeRoomSide();
         for (const member of others) {
           results.push({ id: member.agent_id, label: member.label, result: "removed from the room", told: told(member.agent_id) });
-        }
-        for (const id of removed) {
-          const member = audience.find(entry => entry.worker_id === id);
-          results.push({ id, label: member?.label ?? id, result: "stopped and removed", ...(member ? { told: told(member.agent_id) } : {}) });
         }
       } catch (error) {
         // A refusal after stops began says exactly which workers this attempt stopped.
@@ -246,7 +237,25 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         }
         throw refusal;
       }
+      // The room is closed. Its stopped workers' records are in another database, so clearing them is a
+      // separate step: one that fails is reported, and the record can be removed again later.
+      for (const worker of workers) {
+        const member = audience.find(entry => entry.worker_id === worker.worker_id);
+        const entry = { id: worker.worker_id, label: member?.label ?? worker.worker_id, ...(member ? { told: told(member.agent_id) } : {}) };
+        try {
+          if (!store || root.kind !== "ready") throw new Error("Worker state is unavailable.");
+          removeStoppedWorker(store, workerStateDirectory(root.root), worker.worker_id, who.operator.agent_id, at(), current => {
+            if (current.spec_json !== worker.spec_json) throw new ProtocolError("invalid_input", `${worker.worker_id} changed.`);
+          });
+          results.push({ ...entry, result: "stopped and removed" });
+        } catch {
+          results.push({ ...entry, result: "stopped, record left behind" });
+          leftBehind.push(worker.worker_id);
+        }
+      }
     } finally { store?.close(); }
   } finally { unlock(); }
-  return { room_id: input.room_id, outcome: input.then === "archive" ? "archived" : "deleted", members: results };
+  return { room_id: input.room_id, outcome: input.then === "archive" ? "archived" : "deleted", members: results,
+    ...(leftBehind.length ? { note: `The stopped record of ${leftBehind.join(", ")} could not be removed. Run ${
+      leftBehind.map(id => `tt server remove ${id}`).join(" and ")}.` } : {}) };
 }

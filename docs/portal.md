@@ -183,7 +183,8 @@ The first click changes nothing. It shows what will happen to each member and wh
 Members are told with one message, delivered the way any message to them is, and get 5 seconds before anything is stopped. No reply is waited for. Set `TT_ROOM_CLOSE_NOTICE_MS` where the portal runs to change the wait, up to 60000.
 
 If a worker does not stop within 30 seconds, the room is left open and nothing is removed. The message names the worker, and the room's members are told the room was not closed. Try again, or stop that worker from its own menu.
-If a member joined or left after the menu opened, the action is refused. Open the menu again to see who is there now.
+If a member joined or left after the menu opened, or Delete would discard a goal or blocker it did not show, the action is refused. Open the menu again to see what is there now.
+If the room closed but a stopped worker's record could not be cleared, the result line says so and gives the command that removes it.
 
 Archived rooms are listed under **Archived (n)**. Joining or starting an archived room also restores it.
 

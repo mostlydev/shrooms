@@ -457,10 +457,13 @@ folder resolves to the room to stopped and waits up to 30 seconds for their
 processes to end. Stopping is the only part that can fail, so nothing is
 removed before it has succeeded: a worker that does not stop leaves the room,
 its members and its records as they were, and the refusal names it. The
-last step commits together: the other members leave, the room is archived or
-deleted, and the stopped records are removed, or none of it happens. The
-server's write lock is taken first and the room's write commits inside it,
-the same order archive and delete use.
+room's side is then one write: the other members leave and the room is
+archived or deleted, or nothing changes. It runs under the server's write
+lock, taken first as archive and delete do, with the stopped records checked
+under that lock. The records live in the server's own database, so clearing
+them is a separate step after the room has closed. If it fails, the answer
+carries a `note` naming the record left behind and the command that removes
+it, and the member's result reads `stopped, record left behind`.
 Delete discards the room's open goals and blockers and says so
 first; archive keeps them and is refused while a blocker is open. Keeper
 records, workers in other rooms and folder files are never touched. A running

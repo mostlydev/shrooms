@@ -1489,10 +1489,12 @@
 
   // The server supplies eligibility, arguments and labels. The catalogue
   // supplies the confirmation level. Both themes render and invoke this list.
-  /** One quiet line for a finished one-step close. Empty for any other action's result. */
+  /** One line for a finished one-step close. Empty for any other action's result. */
   function closeSummary(result) {
     if (!result) return "";
-    return result.outcome === "deleted" ? "Room deleted" : result.outcome === "archived" ? "Room closed" : "";
+    var line = result.outcome === "deleted" ? "Room deleted" : result.outcome === "archived" ? "Room closed" : "";
+    // Quiet unless some cleanup did not finish.
+    return line && typeof result.note === "string" && result.note ? line + " · " + text(result.note) : line;
   }
 
   function managementActions(items, view, redraw, retainFocus, settled) {

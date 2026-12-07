@@ -692,6 +692,8 @@ export async function runChatSession(
       }
       if (chatManagement) closeChatManagement();
       print(sanitizeChatText(item.effect ?? item.label) + " · done");
+      const leftover = (response.body.result as { note?: unknown } | undefined)?.note;
+      if (item.action === "room.close" && typeof leftover === "string" && leftover) print(`! ${sanitizeChatText(leftover)}`);
       if (item.args.room_id === roomId && (item.action === "room.close" || item.action === "room.archive" || item.action === "room.delete")) {
         const replacement = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id !== roomId && room.state !== "closed");
         if (replacement && consoleState) switchTo(replacement, true);
