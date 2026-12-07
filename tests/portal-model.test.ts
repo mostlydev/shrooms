@@ -798,8 +798,30 @@ test("a record added again under the same id after the room closed is not remove
   const result = await close("delete");
   vi.restoreAllMocks();
   expect(replaced).toBe(true);
-  expect(result.members).toContainEqual(expect.objectContaining({ id: "w1", result: "stopped, record left behind" }));
-  expect(store.worker("w1")).toMatchObject({ created_at: later });
+  // The record the close stopped is gone. The one now under its id is someone else's, and nobody is told to remove it.
+  expect(result.members).toContainEqual(expect.objectContaining({ id: "w1", result: "stopped and removed" }));
+  expect(result.note).toBeUndefined();
+  expect(store.worker("w1")).toMatchObject({ created_at: later, desired: "stopped" });
+});
+
+test("a stopped record someone else removed after the room closed is not reported as left behind", async () => {
+  const { service, store, close } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  const transaction = ServerStore.prototype.transaction;
+  let removed = false;
+  vi.spyOn(ServerStore.prototype, "transaction").mockImplementation(function (this: ServerStore, run: () => unknown) {
+    const result = transaction.call(this, run);
+    if (!removed && service.listRooms({ read_only: true, include_archived: true }).rooms.length === 0) {
+      removed = true;
+      store.removeWorker("w1");
+    }
+    return result;
+  } as typeof transaction);
+  const result = await close("delete");
+  vi.restoreAllMocks();
+  expect(removed).toBe(true);
+  expect(result.members).toContainEqual(expect.objectContaining({ id: "w1", result: "stopped and removed" }));
+  expect(result.note).toBeUndefined();
 });
 
 test("the check before any stop runs under the server and room write locks, server first", async () => {

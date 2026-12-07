@@ -291,8 +291,18 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
           });
           results.push({ ...entry, result: "stopped and removed" });
         } catch {
-          results.push({ ...entry, result: "stopped, record left behind" });
-          leftBehind.push(worker.worker_id);
+          // The record this close stopped may already be gone: removed by someone else, or removed and added
+          // again under the same id. Nothing of it is left to clear, and a record now under that id is not it.
+          let gone = false;
+          try {
+            const current = store?.worker(worker.worker_id);
+            gone = Boolean(store) && (!current || current.created_at !== worker.created_at);
+          } catch { /* unreadable: report it as left behind */ }
+          if (gone) results.push({ ...entry, result: "stopped and removed" });
+          else {
+            results.push({ ...entry, result: "stopped, record left behind" });
+            leftBehind.push(worker.worker_id);
+          }
         }
       }
     } finally { store?.close(); }
