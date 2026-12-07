@@ -25,6 +25,7 @@
       "worker.resume",
       "worker.restart",
       "room.up",
+      "room.reopen",
       "room.invite",
       "worker.pause",
       "worker.stop",

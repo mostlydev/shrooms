@@ -323,6 +323,76 @@ test("reports why a worker cannot run, counts stale and folder-missing apart, wi
   });
 });
 
+test("a room shut down cleanly offers Reopen room in its menu; reopening starts nobody", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const folder = makeRoomFolder("clean-down");
+  const { room_id } = service.openRoom({ context_path: folder });
+  const other = service.openRoom({ context_path: makeRoomFolder("still-open") }).room_id;
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  // The room's worker stopped with the room: no hold, nothing for the needs list.
+  store.addWorker({ worker_id: "rested", cwd: folder, harness: "claude", env: [], permissions: { harness: "claude", mode: "default" } }, OPERATOR, AT);
+  store.setDesired("rested", "stopped", OPERATOR, AT);
+  const view = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT));
+  const room = (id = room_id) => view().rooms.find(entry => entry.id === id)!;
+  const reopen = (id = room_id) => room(id).management_menu.find(item => item.action === "room.reopen");
+  expect(reopen()).toBeUndefined();
+
+  const actions = new PortalActions(dataDir, new Set(["room.reopen"]), Date.now, 1000, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  const run = (id: string, confirmed: boolean, attempt = "none") => actions.run("room.reopen", {
+    request_id: `reopen.${id}.${confirmed}.${Math.random()}`, args: { room_id: id, attempt }, ...(confirmed ? { confirmed: true } : {}) });
+  // An open room is not reopened, and a room still shutting down is not either.
+  expect(await run(room_id, true)).toMatchObject({ status: 409, body: { code: "target_active" } });
+  const closing = service.startRoomDown({ room_id, agent_id: OPERATOR, timeout_ms: 0 });
+  expect(reopen()).toBeUndefined();
+  expect(await run(room_id, true, closing.attempt_id)).toMatchObject({ status: 409, body: { code: "target_active" } });
+  service.prepareRoomDownStops(room_id, OPERATOR, closing.attempt_id, []);
+  expect(service.finishRoomDown(room_id, OPERATOR, closing.attempt_id).phase).toBe("down");
+
+  expect(room().state).toBe("down");
+  expect(view().needs.filter(need => need.room_id === room_id)).toEqual([]);
+  expect(reopen()).toMatchObject({ label: "Reopen room", enabled: true, reason: null, effect: "Reopen clean-down",
+    note: "The room opens again. No members are started: add or resume them afterwards.",
+    args: { room_id, attempt: closing.attempt_id } });
+  expect(reopen(other)).toBeUndefined();
+  expect(room().management_menu.map(item => item.label)).toEqual(["Reopen room", "Close room", "Delete room"]);
+  // Add member says what to do first.
+  expect(new Set(room().menu[0]!.choices.map(choice => choice.reason))).toEqual(new Set(["Room down · Reopen room in its menu first"]));
+
+  expect(await run(room_id, false, closing.attempt_id)).toMatchObject({ status: 409, body: { code: "confirmation_required" } });
+  // A confirmation that names no shutdown, or another one, opens nothing.
+  expect((await actions.run("room.reopen", { request_id: "no-attempt", args: { room_id }, confirmed: true })).status).toBe(400);
+  expect(await run(room_id, true, "another-attempt")).toMatchObject({ status: 409, body: { code: "stale_down_attempt" } });
+  expect(service.getRoomDown(room_id)?.phase).toBe("down");
+  expect(await run(room_id, true, closing.attempt_id)).toMatchObject({ status: 200, body: { result: { room_id, lifecycle: null } } });
+  expect(service.getRoomDown(room_id)?.phase).toBe("reopened");
+  expect(room().state).toBe("open");
+  expect(reopen()).toBeUndefined();
+  expect(room().menu[0]!.choices.some(choice => choice.reason?.startsWith("Room down"))).toBe(false);
+  // Nobody was started.
+  expect(store.worker("rested")).toMatchObject({ desired: "stopped", restart_next: 0, hold_reason: null });
+  expect(store.latestGeneration("rested")).toBeNull();
+
+  // Down, open, down again: the confirmation given for the first shutdown does not open the second.
+  const again = service.startRoomDown({ room_id, agent_id: OPERATOR, timeout_ms: 0 });
+  service.prepareRoomDownStops(room_id, OPERATOR, again.attempt_id, []);
+  service.finishRoomDown(room_id, OPERATOR, again.attempt_id);
+  expect(again.attempt_id).not.toBe(closing.attempt_id);
+  expect(await run(room_id, true, closing.attempt_id)).toMatchObject({ status: 409, body: { code: "stale_down_attempt" } });
+  expect(service.getRoomDown(room_id)?.phase).toBe("down");
+  expect(reopen()?.args).toEqual({ room_id, attempt: again.attempt_id });
+
+  // Only the operator may: an agent's portal is refused.
+  const agentActions = new PortalActions(dataDir, new Set(["room.reopen"]), Date.now, 1000, undefined,
+    { agent_id: "codex:wk", process_metadata: {} });
+  cleanup.push(() => agentActions.close());
+  expect(await agentActions.run("room.reopen", { request_id: "agent-reopen", args: { room_id, attempt: again.attempt_id }, confirmed: true }))
+    .toMatchObject({ status: 403, body: { code: "operator_only" } });
+  expect(service.getRoomDown(room_id)?.phase).toBe("down");
+});
+
 test("a down-room completed bootstrap offers Bring room up and retries only its saved session", async () => {
   const { service, dataDir, makeRoomFolder } = fixture();
   const folder = makeRoomFolder("down-room");

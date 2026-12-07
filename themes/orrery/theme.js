@@ -3774,6 +3774,17 @@
     }
   }
 
+  /** A room that was shut down says so under its name, and where to open it again. */
+  function renderRoomDownNote(room) {
+    if (roomState(room) !== "down") return;
+    var offered = list(room.management_menu).some(function (item) {
+      return item && item.action === "room.reopen" && item.enabled === true;
+    }) && actionAvailable("room.reopen");
+    var note = el("span", "reach is-offline", " · Room down" + (offered ? " · Reopen room in the ⋯ menu" : ""));
+    keep(note, "room-down-note");
+    sheetSub.appendChild(note);
+  }
+
   function keeperControls(room) {
     var section = el("div", "room-keeper-controls");
     var change = el("div", "s-row");
@@ -4965,6 +4976,7 @@
       sheetEl.setAttribute("aria-label", "Room " + str(room.name));
       sheetTitle.textContent = str(room.name) || "room";
       renderRoomKeeper(room);
+      renderRoomDownNote(room);
       sheetGoals.appendChild(goalsBlock(room));
       var goalCards = sheetGoals.querySelector?.(".room-goal-cards");
       if (goalCards) goalCards.scrollTop = goalScroll;

@@ -55,7 +55,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "worker.ack_reminder", "room.up", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
+    "worker.resume", "worker.restart", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
@@ -1360,6 +1360,30 @@ test("a private message that went out leaves no recipient warning in the keeper'
   await t.click(t.byKey("keeper-link")!);
   expect(t.dom.document.activeElement).not.toBe(t.body);
   expect(reason._text).toContain("The recipient changed while you were typing");
+});
+
+test("a down room says so under its name and points at Reopen room in its menu", async () => {
+  const snapshot = fixtureSnapshot();
+  const down = snapshot.rooms[0] as Record<string, unknown>;
+  down.state = "down";
+  down.management_menu = [{ action: "room.reopen", args: { room_id: "room-a", attempt: "attempt-1" }, label: "Reopen room", enabled: true, reason: null,
+    effect: "Reopen alpha", note: "The room opens again. No members are started: add or resume them afterwards." }];
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "room.reopen", confirm: true }] });
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.byKey("room-down-note")!._text).toBe(" · Room down · Reopen room in the ⋯ menu");
+  // The menu entry asks first, then sends the room and the shutdown it was shown for.
+  await t.click(t.byKey("manage-trigger:room|room-a|room-a")!);
+  const entry = () => findAll(t.roots(), node => node.tag === "button" && /Reopen/.test(node._text))[0]!;
+  expect(entry()._text).toBe("Reopen room");
+  await t.click(entry());
+  expect(t.calls).toHaveLength(0);
+  expect(entry()._text).toBe("Reopen alpha");
+  await t.click(entry());
+  expect(t.calls).toEqual([{ name: "room.reopen", args: { room_id: "room-a", attempt: "attempt-1" }, options: { confirmed: true } }]);
+
+  // An open room has no such line.
+  await t.pushFrame("room", { ...down, state: "open", management_menu: [] });
+  expect(t.byKey("room-down-note")).toBeUndefined();
 });
 
 test("a room with no keeper, and a keeper's own conversation, show no private route", async () => {
