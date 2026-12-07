@@ -46,70 +46,58 @@ let sequence = 0;
 const run = async (item, confirmed = false, expected = 200) => {
   assert(item?.action, "Missing action from snapshot");
   const response = await request("/api/v1/actions/" + item.action, {
-    method: "POST", body: JSON.stringify({ request_id: "proof-" + (++sequence), args: item.args, ...(confirmed ? { confirmed } : {}) })
+    method: "POST", signal: AbortSignal.timeout(45000),
+    body: JSON.stringify({ request_id: "proof-" + (++sequence), args: item.args, ...(confirmed ? { confirmed } : {}) })
   });
-  assert.equal(response.status, expected, item.action + ": " + await response.text());
+  const text = await response.text();
+  assert.equal(response.status, expected, item.action + ": " + text);
+  return JSON.parse(text);
 };
 const starting = await snapshot();
 const alpha = starting.rooms.find(room => room.name === "alpha");
 const beta = starting.rooms.find(room => room.name === "beta");
 assert(alpha && beta);
 const findAlpha = view => view.rooms.find(room => room.id === alpha.id);
-const menu = (room, action) => room?.management_menu.find(item => item.action === action);
-const stop = alpha.agents.find(agent => agent.worker_id === "fixture-alpha")?.menu.find(item => item.action === "worker.stop");
-assert.equal(menu(alpha, "room.delete")?.enabled, false);
+const menu = (room, then) => room?.management_menu.find(item => item.action === "room.close" && item.args.then === then);
 const archiveRun = process.env.PORTAL_E2E_ARCHIVE === "1";
+const then = archiveRun ? "archive" : "delete";
+assert.deepEqual(alpha.management_menu.map(item => item.label), ["Close room", "Delete room"]);
+assert(alpha.agents.some(agent => agent.worker_id === "fixture-alpha"), "alpha's worker must be running and joined");
+const close = menu(alpha, then);
+assert.equal(close?.enabled, true, `${close?.label} is disabled: ${close?.reason}`);
+assert.match(close.note, /^Stops and removes /, "The confirmation must say the worker is stopped and removed");
+assert.match(close.note, archiveRun ? /Restore brings it back\.$/ : /cannot be brought back\. Folder files stay\.$/);
+await run(close, false, 409);
+const untouched = findAlpha(await snapshot());
+assert(untouched?.agents.some(agent => agent.worker_id === "fixture-alpha"), "An unconfirmed close must leave alpha and its worker alone");
+const began = Date.now();
+const answer = await run(close, true);
+const took = `${((Date.now() - began) / 1000).toFixed(1)}s`;
+assert.equal(answer.ok, true);
+assert.equal(answer.result.outcome, archiveRun ? "archived" : "deleted");
+assert.deepEqual(answer.result.members, [{ id: "fixture-alpha", label: "fixture-alpha", result: "stopped and removed" }]);
+const after = await snapshot();
+assert(!findAlpha(after), "A confirmed close must take alpha off the fleet");
+assert(!after.workers.some(worker => worker.id === "fixture-alpha"), "alpha's worker record must be gone");
+const other = after.rooms.find(room => room.id === beta.id);
+assert.equal(other?.keeper, "fixture-keeper");
+assert(other.agents.some(agent => agent.worker_id === "fixture-beta" && agent.state !== "lost"), "beta's worker must still be running");
+assert(after.keepers.some(keeper => keeper.alias === "fixture-keeper"));
+assert(fs.existsSync(path.join(root, "room", ".talking-stick", "room.toml")), "Folder files must stay");
 if (archiveRun) {
-  const archive = menu(alpha, "room.archive");
-  assert.equal(archive?.enabled, false);
-  await run(archive, false, 409);
-  assert(findAlpha(await snapshot()), "Archive must refuse the running worker");
-}
-await run(stop, true);
-const stopped = await waitFor(async () => {
-  const room = findAlpha(await snapshot());
-  const worker = room?.management_workers.find(entry => entry.id === "fixture-alpha") ??
-    room?.agents.find(entry => entry.worker_id === "fixture-alpha");
-  const action = worker?.menu.find(item => item.action === "worker.remove");
-  return action?.enabled && action;
-}, "fixture-alpha to stop", 70);
-if (archiveRun) {
-  const archive = menu(findAlpha(await snapshot()), "room.archive");
-  assert.equal(archive?.enabled, true, `Archive still disabled: ${archive?.reason}`);
-  await run(archive);
-  const hidden = await snapshot();
-  assert(!findAlpha(hidden), "Archived room must leave active rooms");
-  assert(!hidden.needs.some(need => need.room_id === alpha.id), "Archived rooms do not raise needs");
-  const keeper = hidden.keepers.find(keeper => keeper.alias === "fixture-keeper");
+  assert(!after.needs.some(need => need.room_id === alpha.id), "Archived rooms do not raise needs");
+  const keeper = after.keepers.find(entry => entry.alias === "fixture-keeper");
   assert(keeper && !keeper.rooms.includes(alpha.id) && keeper.rooms.includes(beta.id));
-  const archived = hidden.archived_rooms.find(room => room.id === alpha.id);
-  await run(menu(archived, "room.restore"));
+  const archived = after.archived_rooms.find(room => room.id === alpha.id);
+  await run(archived?.management_menu.find(item => item.action === "room.restore"));
   const restored = findAlpha(await snapshot());
   assert(restored, "Restore must bring back the exact room ID");
   assert.equal(restored.keeper, "fixture-keeper");
-  assert(restored.management_workers.some(worker => worker.id === "fixture-alpha" && worker.desired === "stopped"),
-    "Restore must not start or drop the stopped worker");
-  assert.equal(menu(restored, "room.delete")?.enabled, false);
-  assert(fs.existsSync(path.join(root, "room", ".talking-stick", "room.toml")));
-  console.log("PASS archive actions: active worker refused; alpha hidden and restored with keeper, file and stopped record intact.");
-  process.exit(0);
+  assert.equal(restored.management_workers.length, 0, "Restore must not bring the removed worker back");
+  console.log(`PASS Close room (${took}): one confirmed step stopped and removed alpha's worker and archived alpha; ` +
+    `Restore brought it back with its keeper. Beta, its worker and the room file were not touched.`);
+} else {
+  assert(!after.archived_rooms.some(room => room.id === alpha.id), "A deleted room is not archived");
+  console.log(`PASS Delete room (${took}): one confirmed step stopped and removed alpha's worker and deleted alpha. ` +
+    "Beta, its worker, the keeper and the room file were not touched.");
 }
-assert.equal(menu(findAlpha(await snapshot()), "room.delete")?.enabled, false);
-await run(stopped, true);
-const afterRemove = await snapshot();
-const unassign = afterRemove.keepers.find(keeper => keeper.alias === "fixture-keeper")
-  ?.menu.find(item => item.args.room_id === alpha.id);
-await run(unassign);
-const target = findAlpha(await snapshot());
-assert(target, "Stop and Remove must not retire the room");
-const deletion = menu(target, "room.delete");
-assert.equal(deletion?.enabled, true, `Delete still disabled: ${deletion?.reason}`);
-await run(deletion, false, 409);
-assert(findAlpha(await snapshot()), "Unconfirmed Delete must leave alpha");
-await run(deletion, true);
-const after = await snapshot();
-assert(!findAlpha(after), "Confirmed Delete must remove alpha");
-assert.equal(after.rooms.find(room => room.id === beta.id)?.keeper, "fixture-keeper");
-assert(after.keepers.some(keeper => keeper.alias === "fixture-keeper"));
-assert(fs.existsSync(path.join(root, "room", ".talking-stick", "room.toml")));
-console.log("PASS management actions: alpha stopped, worker removed, keeper unassigned, confirmed Delete removed alpha only. Room file preserved.");

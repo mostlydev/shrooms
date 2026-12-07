@@ -67,7 +67,7 @@ From the room sheet, **Needs attention** takes you to the room’s first need. S
 | **Lost** | A member's session ended. This is for information. | Nothing, unless you want it back: add a member. |
 | **Bring room up** | A worker started while its room was down. | Confirm to reopen the room and restart that worker in the same session. |
 
-A button that is greyed out names its reason, for example **Archive · 3 members**.
+A button that is greyed out names its reason, for example **Close room · Open blockers**.
 
 ## Send a message
 
@@ -162,15 +162,26 @@ The keeper leaves the map and its rooms move to **No keeper**.
 
 The same thing from a terminal: `rooms keeper stop <name>` for a server-run keeper, `rooms keeper unregister <name>` for any other.
 
-## Archive, restore, or delete a room
+## Close, restore, or delete a room
+
+One step closes a whole room, members and all. Find it in a room's **⋯** menu.
 
 | Action | What it does | When you can |
 |---|---|---|
-| **Archive** | Hides the room from the active view. History, open goals, and its keeper are kept. | No members, no open blockers, no running, paused, or held workers. |
-| **Restore** | Brings an archived room back. | Any time, from the **Archived** group. |
-| **Delete** | Removes the room's messages, notes, goals, and blockers. Files in the folder stay. | No members, no worker records, no open goals or blockers. Click twice to confirm. |
+| **Close room** | Stops and removes the room's workers, removes its other members, then archives the room. History, notes, goals, and its keeper are kept. | No open blockers. |
+| **Restore** | Brings an archived room back, without its former members. | Any time, from the **Archived** group. |
+| **Delete room** | Stops and removes the room's workers, removes its other members, then deletes the room's messages, notes, goals, and blockers. This cannot be undone. | Any time the rooms server can stop the workers. |
 
-Find these in a room's menu.
+The first click changes nothing. It shows what will happen: which workers are stopped and removed, which other members are removed from the room, and what is kept or lost. Click again to confirm, or **Cancel**.
+
+- A worker that is stopped loses any work in progress. Its record is removed, so it does not come back.
+- An agent you started in your own terminal is only removed from the room. Its session stays open.
+- Files in the room's folder are never touched. Workers in other rooms and keepers are never stopped.
+- **Delete room** discards the room's open goals and blockers. The confirmation counts them.
+
+If a worker does not stop within 30 seconds, the room is left open and nothing is removed. The message names the worker. Try again, or stop that worker from its own menu.
+If a member joined or left after the menu opened, the action is refused. Open the menu again to see who is there now.
+
 Archived rooms are listed under **Archived (n)**. Joining or starting an archived room also restores it.
 
 ## Stop, restart, or remove a worker
@@ -186,7 +197,7 @@ Archived rooms are listed under **Archived (n)**. Joining or starting an archive
 A worker's menu shows **Stop** while it runs and **Remove** once it has stopped.
 In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 
-To empty a room before archiving or deleting it: stop each worker, then remove it.
+**Close room** and **Delete room** stop and remove a room's workers for you.
 
 ## Troubleshooting
 
@@ -197,7 +208,7 @@ To empty a room before archiving or deleting it: stop each worker, then remove i
 | "No portal token in this tab" | The tab was opened by its address. Stop the portal, run `rooms portal` again, and use the page it opens. |
 | The launch file is gone | It is deleted after one use or 60 seconds. Run `rooms portal` again. |
 | **Add:** agents are greyed out | The line under them says why: the server is stopped, the seat is taken, or the room is down. |
-| **Archive** or **Delete** is greyed out | The button names what is in the way. Stop and remove workers, and close open blockers and goals. |
+| **Close room** or **Delete room** is greyed out | The button names what is in the way: answer the room's open blockers, or start the rooms server so it can stop the workers. |
 | A new keeper stays "waiting" | Press Enter in the session the app opened. If no session opened, paste the line the panel shows. |
 | A keeper stays "not registered yet" | Its line names the state. If it is held, fix the cause it names (for example, sign in to Claude Code), then **Resume** from its menu. **Remove keeper** removes it. |
 | **Start** in New keeper is greyed out | The rooms server is not running. Start it, or open the keeper in a desktop app. |

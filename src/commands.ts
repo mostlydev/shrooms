@@ -402,6 +402,10 @@ export class TalkingStickCommands {
 
   activateRoom(...args: Parameters<TalkingStickService["activateRoom"]>) { return this.service.activateRoom(...args); }
 
+  roomCloseRefusal(roomId: string, archive: boolean) { return this.service.roomCloseRefusal(roomId, archive); }
+  roomCloseMembers(roomId: string) { return this.service.roomCloseMembers(roomId); }
+  roomCloseRunning(roomId: string) { return this.service.roomCloseRunning(roomId); }
+
   retireUnoccupiedRoom(input: Parameters<TalkingStickService["retireUnoccupiedRoom"]>[0]): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);
   }

@@ -31,6 +31,7 @@
       "worker.stop",
       "worker.remove",
       "room.delete",
+      "room.close",
       "room.archive",
       "room.restore",
       "member.remove",

@@ -8766,19 +8766,21 @@ export class TalkingStickService {
     check?: (room: Pick<PathRoom, "room_id" | "canonical_path">) => void;
     /** Caller has already excluded every worker record under the server write fence. */
     allow_gone_managed?: boolean;
+    /** The operator confirmed that the room's open goals and blockers go with it. */
+    discard_open?: boolean;
   }): { retired: boolean } {
     assertNonEmpty(input.room_id, "room_id");
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room) return { retired: false };
-      this.assertRoomRetirable(room, input.allow_gone_managed);
+      this.assertRoomRetirable(room, input.allow_gone_managed, input.discard_open);
       input.check?.(room);
       this.deleteRoom(room.room_id);
       return { retired: true };
     });
   }
 
-  private assertRoomRetirable(room: PathRoomRow, allowGoneManaged = false): void {
+  private assertRoomRetirable(room: PathRoomRow, allowGoneManaged = false, discardOpen = false): void {
     const lifecycle = this.roomDown.phase(room.room_id);
     if (lifecycle === "closing" || lifecycle === "stopping") this.assertRoomAdmission(room.room_id);
     const members = this.getMembers(room.room_id);
@@ -8791,11 +8793,40 @@ export class TalkingStickService {
         `Room ${room.room_id} still has members (${agents.map((member) => member.agent_id).join(", ") || room.owner}). Ask them to leave first.`,
         { supplied: agents.length || 1 });
     }
-    if (this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.", { reason: "Open blockers" });
-    if (this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.", { reason: "Open goals" });
+    if (!discardOpen && this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.", { reason: "Open blockers" });
+    if (!discardOpen && this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.", { reason: "Open goals" });
     if (this.roomMoves.retainRoom(room.room_id)) {
       throw new ProtocolError("room_blocked", "Finish the move before removing the room.", { reason: "Room moving" });
     }
+  }
+
+  /**
+   * Why a room cannot be closed in one step right now, members aside: closing stops and removes them itself.
+   * `archive` keeps the room, so its open blockers still stand in the way; deleting discards them.
+   */
+  roomCloseRefusal(roomId: string, archive: boolean): string | null {
+    const room = this.requireRoom(roomId);
+    const phase = this.roomDown.phase(room.room_id);
+    if (phase === "closing" || phase === "stopping") return "Room closing";
+    if (this.roomMoves.retainRoom(room.room_id)) return "Room moving";
+    if (archive && this.hasOpenBlockers(room.room_id)) return "Open blockers";
+    return null;
+  }
+
+  /**
+   * The members a one-step close removes from the room itself: everyone but the portal's own
+   * observers and the server's workers, which are stopped through their worker records.
+   */
+  roomCloseMembers(roomId: string): Array<{ agent_id: string; joined_at: string; label: string }> {
+    return this.getMembers(roomId).filter(member => !isObserverMember(member) && !this.isManagedRoomMember(member))
+      .map(member => ({ agent_id: member.agent_id, joined_at: member.joined_at, label: member.display_name || shortMemberLabel(member.agent_id) }));
+  }
+
+  /** The server-run members of the room whose process has not ended, by the name the operator reads. */
+  roomCloseRunning(roomId: string): string[] {
+    return this.getMembers(roomId)
+      .filter(member => !isObserverMember(member) && this.isManagedRoomMember(member) && !this.isGoneManagedEnrollment(member))
+      .map(member => member.display_name || shortMemberLabel(member.agent_id));
   }
 
   /** Advisory read for management menus. Retirement repeats these checks in its write transaction. */
@@ -11489,6 +11520,14 @@ function parseRoles(json: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** "codex 1a2b3" for codex:1a2b3c4d, and the bare name for a person. */
+export function shortMemberLabel(agentId: string): string {
+  const [kind, ...rest] = agentId.split(":");
+  if (kind === "human") return rest[0] || agentId;
+  const session = rest.join(":");
+  return session ? `${kind} ${session.slice(0, 5)}` : agentId;
 }
 
 function isObserverMember(member: { session_kind: SessionKind }): boolean {

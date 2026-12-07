@@ -1489,6 +1489,14 @@
 
   // The server supplies eligibility, arguments and labels. The catalogue
   // supplies the confirmation level. Both themes render and invoke this list.
+  /** What a finished one-step close did, member by member. Empty for any other action's result. */
+  function closeSummary(result) {
+    if (!result || (result.outcome !== "archived" && result.outcome !== "deleted") || !Array.isArray(result.members)) return "";
+    var head = result.outcome === "deleted" ? "Room deleted" : "Room closed";
+    var parts = result.members.map(function (member) { return text(member.label) + " " + text(member.result); });
+    return parts.length ? head + " · " + parts.join(", ") : head;
+  }
+
   function managementActions(items, view, redraw, retainFocus, settled) {
     var portal = root.RoomsPortal;
     if (!Array.isArray(items) || !items.length || typeof portal.actions !== "function") return null;
@@ -1531,8 +1539,8 @@
         if (item.input) { view.ask(item); return; }
         if (catalogue.confirm && view.confirm !== key && !retry) {
           view.confirm = key;
-          view.note = item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay."
-            : typeof item.note === "string" ? item.note : "";
+          view.note = typeof item.note === "string" ? item.note
+            : item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay." : "";
           redraw();
           return;
         }
@@ -1546,7 +1554,7 @@
           result = await portal.act(item.action, item.args, options);
           if (result && result.code === "theme_changed") return;
           view.retry = result.retry && result.request_id ? { key: key, id: result.request_id } : null;
-          view.note = result.ok ? "" : view.retry ? "Not confirmed · retry checks the same request" :
+          view.note = result.ok ? closeSummary(result.result) : view.retry ? "Not confirmed · retry checks the same request" :
             result.message || "Action refused";
         } catch (e) {
           view.retry = null;
@@ -1966,7 +1974,7 @@
     if (has("keeper.assign") || has("keeper.unassign") || has("keeper.message")) {
       cmds.push({ name: "keeper", usage: "/keeper [set <alias>|clear|message <alias> <text>]", description: "assign, clear, or message a keeper" });
     }
-    if (has("room.archive")) cmds.push({ name: "archive", usage: "/archive", description: "archive this room" });
+    if (has("room.close") || has("room.archive")) cmds.push({ name: "archive", usage: "/archive", description: "close and archive this room" });
     if (has("room.restore")) cmds.push({ name: "restore", usage: "/restore <room>", description: "restore an archived room" });
     if (has("member.remove")) cmds.push({ name: "kick", usage: "/kick <member>", description: "remove an unmanaged member from this room" });
     if (has("room.up")) cmds.push({ name: "up", usage: "/up [worker]", description: "reopen a down room" });

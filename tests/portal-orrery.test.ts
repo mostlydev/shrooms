@@ -55,7 +55,7 @@ test("orrery manifest validates and declares only what it reads", () => {
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
-    "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign"
+    "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
 });
@@ -2407,6 +2407,65 @@ test("Orrery surfaces a refusal, then closes the context menu on a successful ac
   expect(calls).toBe(2);
   expect(box.hidden).toBe(true);
   expect(status.hidden).toBe(true);
+});
+
+test("the room menu closes a room in one step: it says what happens to each member, then reports what happened", async () => {
+  const snapshot = fixtureSnapshot();
+  const base = { room_id: "room-a", name: "alpha", members: "0123456789abcdef" };
+  const closeItem = { action: "room.close", args: { ...base, then: "archive" }, label: "Close room", effect: "Close alpha", enabled: true,
+    reason: null, note: "Stops and removes w1. Removes codex 1a2b3 from the room; its own session stays open. The room is archived." };
+  const deleteItem = { action: "room.close", args: { ...base, then: "delete" }, label: "Delete room", effect: "Delete alpha and its history",
+    enabled: true, reason: null, note: "Stops and removes w1. Messages, notes, goals and blockers are deleted and cannot be brought back." };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [closeItem, deleteItem] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.close", confirm: true }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: true, result: { room_id: "room-a", outcome: "archived", members: [
+      { id: "codex:1a2b3c4d", label: "codex 1a2b3", result: "removed from the room" },
+      { id: "w1", label: "w1", result: "stopped and removed" }] } }; } });
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  const status = findAll(view.roots(), hasClass("management-notice"))[0]!;
+  const button = (item: typeof closeItem) => view.byKey("manage:room|room-a|room-a:room.close|" + JSON.stringify(item.args))!;
+  view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 60, preventDefault() {} });
+  expect(button(closeItem).textContent).toBe("Close room");
+  expect(button(deleteItem).textContent).toBe("Delete room");
+  // The first click only shows what Delete would do; the other entry waits while it is being confirmed.
+  await view.click(button(deleteItem));
+  expect(button(deleteItem).textContent).toBe("Delete alpha and its history");
+  expect(box.textContent).toContain("cannot be brought back");
+  expect(button(closeItem).disabled).toBe(true);
+  await view.click(findAll([box], node => node.textContent === "Cancel")[0]!);
+  await view.click(button(closeItem));
+  expect(button(closeItem).textContent).toBe("Close alpha");
+  expect(box.textContent).toContain("Stops and removes w1. Removes codex 1a2b3 from the room; its own session stays open.");
+  expect(requests).toHaveLength(0);
+  await view.click(button(closeItem));
+  expect(requests).toEqual([["room.close", closeItem.args, { confirmed: true }]]);
+  expect(box.hidden).toBe(true);
+  expect(status.hidden).toBe(false);
+  expect(status.textContent).toBe("Room closed · codex 1a2b3 removed from the room, w1 stopped and removed");
+});
+
+test("/archive opens the Close room confirmation rather than acting at once", async () => {
+  const snapshot = fixtureSnapshot();
+  const closeItem = { action: "room.close", args: { room_id: "room-a", name: "alpha", members: "0123456789abcdef", then: "archive" },
+    label: "Close room", effect: "Close alpha", enabled: true, reason: null, note: "Stops and removes w1. The room is archived." };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [closeItem] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.close", confirm: true }, { name: "room.message", confirm: false }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: true }; } });
+  await view.click(view.byKey("room:room-a")!);
+  const body = view.dom.byId.get("compose-body")!;
+  body.value = "/archive";
+  for (const fn of body.listeners.input ?? []) fn({});
+  for (const fn of view.dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+  await sleep(25);
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain("Close alpha");
+  expect(box.textContent).toContain("Stops and removes w1. The room is archived.");
+  expect(requests).toHaveLength(0);
 });
 
 test("Orrery header theme switcher carries open room, member target, and draft across switch and validates restored handoff", async () => {

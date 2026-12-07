@@ -118,7 +118,7 @@ rooms portal
 - Message a room, one member, or a keeper.
 - Add a headless member to a room.
 - Start a keeper on the rooms server, or open one in Claude or Codex desktop.
-- Archive, restore, or delete rooms, and stop or remove workers.
+- Close or delete a whole room in one step, restore it, and stop or remove workers.
 
 Run it from your own terminal. Orrery is the active portal theme. Lens is shelved for now and remains available only with `--theme lens`.
 [Portal guide](docs/portal.md)

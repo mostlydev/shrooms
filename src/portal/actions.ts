@@ -1,6 +1,6 @@
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive } from "../room-archive.js";
-import { retirePortalRoom } from "./room-management.js";
+import { closePortalRoom, retirePortalRoom } from "./room-management.js";
 import { startPortalRoom } from "./room-start.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
 import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
@@ -26,6 +26,7 @@ const actionInfo = {
   "room.message": false,
   "room.up": true,
   "room.delete": true,
+  "room.close": true,
   "room.archive": false,
   "room.restore": false,
   "room.invite": false,
@@ -78,6 +79,7 @@ type ActionInput =
     }
   | { name: "room.archive" | "room.restore"; args: { room_id: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
+  | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
@@ -224,6 +226,15 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "room.delete": {
       const args = object(root.args, ["room_id", "name"]);
       input = { name, args: { room_id: scope(args), name: string(args, "name", 512) } };
+      break;
+    }
+    case "room.close": {
+      const args = object(root.args, ["room_id", "name", "then", "members"]);
+      const then = string(args, "then", 16);
+      if (then !== "archive" && then !== "delete") throw new ProtocolError("invalid_input", "Invalid then.");
+      const members = string(args, "members", 16);
+      if (!/^[0-9a-f]{16}$/.test(members)) throw new ProtocolError("invalid_input", "Invalid members.");
+      input = { name, args: { room_id: scope(args), name: string(args, "name", 512), then, members } };
       break;
     }
     case "worker.remove": {
@@ -459,6 +470,12 @@ export class PortalActions {
     }
     if (input.name === "room.delete") {
       return retirePortalRoom(this.roomCommands(), this.dataDir, input.args);
+    }
+    if (input.name === "room.close") {
+      const commands = this.roomCommands();
+      // The portal's observer does the removing, so it has to be in the room.
+      this.observeRoom(input.args.room_id, commands);
+      return closePortalRoom(commands, this.dataDir, { operator: this.operator, observer: this.observer }, input.args, { now: this.now });
     }
     if (input.name === "worker.remove") {
       const root = inspectServerState(this.dataDir);

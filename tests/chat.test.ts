@@ -4316,6 +4316,12 @@ test.each([true, false])("chat room management (operator: %s) gates archive, res
       expect(state(alpha.room_id)?.archived_at).toBeNull();
       return;
     }
+    // Closing a room asks once, saying what happens, before anything changes.
+    await until(() => out.includes("Close room"));
+    input.write("\r");
+    await until(() => out.includes("Close alpha") && out.includes("Restore brings it back"));
+    expect(state(alpha.room_id)?.archived_at).toBeNull();
+    input.write("\r");
     await until(() => Boolean(state(alpha.room_id)?.archived_at));
     input.write("/rooms\r");
     await until(() => out.includes("Archived (1)"));
@@ -4327,10 +4333,10 @@ test.each([true, false])("chat room management (operator: %s) gates archive, res
     input.write("\r");
     await until(() => state(alpha.room_id)?.archived_at === null);
     input.write(`/delete ${alpha.room_id}\r`);
-    await until(() => out.includes("Delete"));
+    await until(() => out.includes("Delete room"));
     expect(state(alpha.room_id)).toBeDefined();
     input.write("\r");
-    await until(() => out.includes("Delete alpha and its history"));
+    await until(() => out.includes("Delete alpha and its history") && out.includes("cannot be brought back"));
     expect(state(alpha.room_id)).toBeDefined();
     input.write("\r");
     await until(() => !state(alpha.room_id));

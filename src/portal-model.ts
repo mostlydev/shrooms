@@ -1,5 +1,7 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
+import { roomCloseFingerprint } from "./portal/room-management.js";
+import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
 import { resolveDatabasePath } from "./db.js";
@@ -47,6 +49,29 @@ interface PortalMenuItem {
 function menuItem(action: string, args: Record<string, string | number>, label: string,
   reason: string | null = null, effect?: string, note?: string): PortalMenuItem {
   return { action, args, label, enabled: reason === null, reason, ...(effect ? { effect } : {}), ...(note ? { note } : {}) };
+}
+
+/** The member a worker runs as, by its short name; a worker with no member is named by its record. */
+function workerLabel(worker: ServerWorkerStatus, agents: readonly PortalAgent[]): string {
+  const agent = agents.find(entry => entry.worker_id === worker.worker_id);
+  return agent ? agent.display_name || shortMemberLabel(agent.id) : worker.worker_id;
+}
+
+function namesList(names: readonly string[]): string {
+  return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/** What a one-step close does to each member, in the sentences its confirmation shows. Empty for an empty room. */
+function closeNote(workers: ReadonlyArray<{ label: string; busy: boolean }>, others: readonly string[]): string {
+  const parts: string[] = [];
+  if (workers.length) {
+    parts.push(`Stops and removes ${namesList(workers.map(worker => worker.label))}` +
+      `${workers.some(worker => worker.busy) ? "; work in progress is interrupted" : ""}.`);
+  }
+  if (others.length) {
+    parts.push(`Removes ${namesList(others)} from the room; ${others.length === 1 ? "its own session stays" : "their own sessions stay"} open.`);
+  }
+  return parts.length ? `${parts.join(" ")} ` : "";
 }
 
 function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
@@ -267,20 +292,34 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       id: worker.worker_id, harness: worker.harness, desired: worker.desired, menu: workerManagementMenu(room.room_id, worker)
     }));
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
-    const deleteReason = service.roomRetirementRefusal(room.room_id, !workersUnavailable) ??
-      (workersUnavailable ? "Worker state unavailable" :
-        records.some(worker => worker.desired !== "stopped") ? "Stop workers first" :
-          records.length ? "Remove workers first" : null);
-    const archiveReason = service.roomArchiveRefusal(room.room_id) ??
-      (workersUnavailable ? "Worker state unavailable" :
-        records.some(worker => worker.desired !== "stopped" || worker.generation?.ended_at === null) ? "Stop workers first" :
-          records.some(worker => worker.hold_reason) ? "Remove held workers first" : null);
-    const archiveItem = menuItem("room.archive", { room_id: room.room_id }, "Archive", archiveReason);
     const name = roomShortName(room);
-    const deleteItem = menuItem("room.delete", { room_id: room.room_id, name }, "Delete", deleteReason,
-      `Delete ${name} and its history`);
     const goals = service.listGoals({ room_id: room.room_id, all: true }).map(goalView);
     const blockers = service.listBlockers({ room_id: room.room_id }).map(blockerView);
+    // One step closes the whole room: its workers are stopped and removed, its other members removed, then it is archived or deleted.
+    // A keeper belongs to no room, so closing one never stops it.
+    const closing = records.filter(worker => !worker.keeper);
+    const others = service.roomCloseMembers(room.room_id);
+    const closeArgs = { room_id: room.room_id, name, members: roomCloseFingerprint(closing.map(worker => worker.worker_id), others) };
+    const cannotStop = workersUnavailable ? "Worker state unavailable"
+      : server.kind === "ready" && server.daemon !== "running" && closing.some(worker => worker.generation?.ended_at === null)
+        ? "Rooms server not running"
+        // A server-run member this room holds no running record for cannot be stopped from here.
+        : !closing.some(worker => worker.generation?.ended_at === null) && service.roomCloseRunning(room.room_id).length
+          ? "Worker still running" : null;
+    const leaving = closeNote(closing.map(worker => ({ label: workerLabel(worker, agents),
+      busy: agents.some(agent => agent.worker_id === worker.worker_id && agent.state === "working") })),
+      others.map(member => member.label));
+    const openGoals = goals.filter(goal => goal.status === "open").length;
+    const openBlockers = blockers.length;
+    const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
+      openBlockers ? `${openBlockers} open ${openBlockers === 1 ? "blocker" : "blockers"}` : ""].filter(Boolean).join(" and ");
+    const archiveItem = menuItem("room.close", { ...closeArgs, then: "archive" }, "Close room",
+      service.roomCloseRefusal(room.room_id, true) ?? cannotStop, `Close ${name}`,
+      `${leaving}The room is archived with its history, notes and goals; Restore brings it back.`);
+    const deleteItem = menuItem("room.close", { ...closeArgs, then: "delete" }, "Delete room",
+      service.roomCloseRefusal(room.room_id, false) ?? cannotStop, `Delete ${name} and its history`,
+      `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
+      "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay.");
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
     const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
@@ -288,7 +327,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
       keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
-      management_menu: [deleteItem, archiveItem],
+      management_menu: [archiveItem, deleteItem],
       ended_management_ids: read.members.filter(member => member.process_liveness === "gone" &&
         service.isManagedRoomMember(member)).map(member => member.agent_id),
       management_workers: managementWorkers,
@@ -339,7 +378,7 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
     for (const agent of room.agents) {
       if (agent.state !== "lost") continue;
       const deleteRemedy = room.ended_management_ids.includes(agent.id) &&
-        room.management_menu.some(item => item.action === "room.delete" && item.enabled);
+        room.management_menu.some(item => item.action === "room.close" && item.args.then === "delete" && item.enabled);
       lost.push({
         id: `lost_agent:${room.id}:${agent.id}`, kind: "lost_agent", room_id: room.id, subject_id: agent.id,
         summary: deleteRemedy ? "Ended worker · Delete in room actions" : `${agent.id} is lost`,

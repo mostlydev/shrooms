@@ -2,7 +2,9 @@ import { changeRoomArchive } from "../src/room-archive.js";
 import { deriveHumanCliIdentity } from "../src/identity.js";
 import { PortalStream, type PortalStreamEnvelope } from "../src/portal/stream.js";
 import { TalkingStickCommands } from "../src/commands.js";
-import { retirePortalRoom } from "../src/portal/room-management.js";
+import { closePortalRoom, retirePortalRoom, roomCloseFingerprint } from "../src/portal/room-management.js";
+import { getCurrentProcessStartedAt } from "../src/process-utils.js";
+import { acquireOwnerLock } from "../src/server/daemon.js";
 import { PortalActions } from "../src/portal/actions.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,7 +15,7 @@ import { resolveDatabasePath } from "../src/db.js";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import { TalkingStickService } from "../src/service.js";
 import { prepareServerRoot } from "../src/server/root.js";
-import { serverPaths } from "../src/server/run.js";
+import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { readServerSnapshot, readServerWorkers } from "../src/server/snapshot.js";
 import { ServerStore } from "../src/server/state.js";
 
@@ -418,7 +420,10 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
   const view = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT)).rooms
     .find(entry => entry.id === room.room_id)!;
   // A dead-looking pane, with no trusted managed endpoint, remains a member.
-  expect(view().management_menu[0]).toMatchObject({ enabled: false, reason: "1 member" });
+  expect(view().management_menu).toMatchObject([
+    { action: "room.close", label: "Close room", enabled: true, effect: "Close alpha",
+      note: expect.stringContaining("Removes claude ended from the room; its own session stays open.") },
+    { action: "room.close", label: "Delete room", enabled: true, effect: "Delete alpha and its history" }]);
   service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "claude:ended",
     transport: "server", address: "/unused.sock#w1@1", secret: "fixture", harness_session_id: "harness:ended", host_id: HOST });
   service.joinPath({ context_path: cwd, agent_id: "human:fixture:chat:observer",
@@ -429,17 +434,19 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
     OPERATOR, AT);
   store.setDesired("w1", "stopped", OPERATOR, AT);
   const commands = new TalkingStickCommands(service);
-  expect(view().management_menu[0]).toMatchObject({ enabled: false });
+  expect(view().management_menu[1]).toMatchObject({ enabled: true, note: expect.stringContaining("Stops and removes w1.") });
   expect(() => retirePortalRoom(commands, dataDir, scope)).toThrow(/Remove worker w1/);
   store.removeWorker("w1");
   // The stopped child is gone but the daemon does not erase its enrollment.
   expect(service.getRoomState({ room_id: room.room_id }).members).toHaveLength(2);
-  expect(view().management_menu[0]).toMatchObject({ enabled: true });
+  expect(view().management_menu[1]).toMatchObject({ enabled: true, args: { then: "delete" } });
   expect(view().agents.find(agent => agent.id === "claude:ended")).toMatchObject({ state: "lost", menu: [] });
   const live = service.joinPath({ context_path: cwd, agent_id: "claude:live", process_metadata: member("live", 402) });
   service.registerNativeWakeEndpoint({ room_id: live.room_id, agent_id: "claude:live",
     transport: "server", address: "/unused.sock#other@1", secret: "other-fixture", harness_session_id: "harness:live", host_id: HOST });
-  expect(view().management_menu[0]).toMatchObject({ enabled: false, reason: "1 member" });
+  // A server-run member with no worker record in this room cannot be stopped from here.
+  expect(view().management_menu).toMatchObject([{ enabled: false, reason: "Worker still running" },
+    { enabled: false, reason: "Worker still running" }]);
   expect(() => retirePortalRoom(commands, dataDir, scope)).toThrow(/still has members/);
   service.leaveRoom({ room_id: room.room_id, agent_id: "claude:live" });
   expect(retirePortalRoom(commands, dataDir, scope)).toMatchObject({ retired: true });
@@ -478,6 +485,103 @@ test("a held delivery and the command that clears it show in tt server status an
   expect(output().split(label)).toHaveLength(3);
   expect(output()).toContain(`  next: ${remedy}`);
   expect(output()).toContain(`  claude:worker · ${label}. Run ${remedy}`);
+});
+
+function closeFixture() {
+  const made = fixture();
+  const cwd = made.makeRoomFolder("alpha");
+  const { service, dataDir } = made;
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:pane", process_metadata: member("pane", 300) });
+  // The worker's member: its process (pid 401) reads as gone once the worker has ended.
+  service.joinPath({ context_path: cwd, agent_id: "claude:worker", process_metadata: member("worker", 401) });
+  service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "claude:worker", transport: "server",
+    address: "/unused.sock#w1@1", secret: "fixture", harness_session_id: "harness:worker", host_id: HOST });
+  const observer = { agent_id: "human:fixture:chat:observer", process_metadata: { session_kind: "human_chat" } };
+  service.joinPath({ context_path: cwd, agent_id: observer.agent_id, process_metadata: observer.process_metadata });
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanup.push(() => store.close());
+  const addWorker = (worker_id: string, folder: string, pid: number) => {
+    store.addWorker({ worker_id, harness: "claude", cwd: folder, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+    store.recordGeneration({ worker_id, generation: 1, pid, process_started_at: AT, pgid: pid, session_id: worker_id,
+      state: "idle", started_at: AT });
+  };
+  addWorker("w1", cwd, 200);
+  const commands = new TalkingStickCommands(service);
+  const who = { operator: { agent_id: OPERATOR, process_metadata: {} }, observer };
+  const menu = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT)).rooms
+    .find(entry => entry.id === room.room_id)!.management_menu;
+  const members = () => service.getRoomState({ room_id: room.room_id }).members.map(entry => entry.agent_id).sort();
+  const close = (then: "archive" | "delete", args: Record<string, string> = {}, waitMs = 40) => closePortalRoom(commands, dataDir, who,
+    { room_id: room.room_id, name: "alpha", then, members: String(menu()[0]!.args.members), ...args }, { waitMs, pollMs: 5 });
+  const serverRuns = () => cleanup.push(acquireOwnerLock(paths.lock,
+    { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness()));
+  return { ...made, cwd, room, store, commands, menu, members, close, addWorker, serverRuns };
+}
+
+test("one step closes a whole room: its workers stop, its members leave, and only then is it deleted", async () => {
+  const { service, makeRoomFolder, cwd, room, store, menu, members, close, addWorker, serverRuns } = closeFixture();
+  const betaFolder = makeRoomFolder("beta");
+  const beta = service.joinPath({ context_path: betaFolder, agent_id: "codex:beta", process_metadata: member("beta", 302) });
+  addWorker("w2", betaFolder, 201);
+  service.addGoal({ room_id: room.room_id, agent_id: "claude:pane", brief: "Ship alpha", completion_criterion: "Checks green" });
+  service.addBlocker({ room_id: room.room_id, agent_id: "claude:pane", body: "Choose a label" });
+  serverRuns();
+  // Archiving keeps the room's questions, so it asks for them to be answered. Deleting says what it discards.
+  expect(menu()).toMatchObject([
+    { action: "room.close", label: "Close room", args: { then: "archive" }, enabled: false, reason: "Open blockers" },
+    { action: "room.close", label: "Delete room", args: { room_id: room.room_id, name: "alpha", then: "delete" }, enabled: true,
+      effect: "Delete alpha and its history",
+      note: "Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
+        "1 open goal and 1 open blocker are discarded. " +
+        "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay." }]);
+  expect(menu()[1]!.args.members).toBe(roomCloseFingerprint(["w1"],
+    [{ agent_id: "claude:pane", joined_at: service.getRoomState({ room_id: room.room_id }).members.find(entry => entry.agent_id === "claude:pane")!.joined_at }]));
+  await expect(close("archive")).rejects.toThrow(/open blockers/);
+  await expect(close("delete", { name: "other" })).rejects.toThrow(/room changed/);
+  await expect(close("delete", { members: "0".repeat(16) })).rejects.toThrow(/members changed/);
+  expect(store.worker("w1")).toMatchObject({ desired: "running" });
+  // The worker is told to stop but does not: the room stays whole.
+  await expect(close("delete")).rejects.toThrow(/w1 did not stop, so the room is still open and nothing was removed/);
+  expect(members()).toEqual(["claude:pane", "claude:worker", "human:fixture:chat:observer"]);
+  expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
+  expect(service.listGoals({ room_id: room.room_id })).toHaveLength(1);
+  // It ends a moment into the next try, as it does when the server stops it.
+  setTimeout(() => store.endGeneration("w1", 1, AT, { code: 0 }), 20);
+  expect(await close("delete", {}, 5_000)).toEqual({ room_id: room.room_id, outcome: "deleted", members: [
+    { id: "claude:pane", label: "claude pane", result: "removed from the room" },
+    { id: "w1", label: "w1", result: "stopped and removed" }] });
+  expect(service.listRooms({ read_only: true, include_archived: true }).rooms.map(entry => entry.room_id)).toEqual([beta.room_id]);
+  expect(store.worker("w1")).toBeNull();
+  // Another room's worker and member are not touched, and no file in the folder is.
+  expect(store.worker("w2")).toMatchObject({ desired: "running" });
+  expect(store.liveGenerations().map(row => row.worker_id)).toEqual(["w2"]);
+  expect(service.getRoomState({ room_id: beta.room_id }).members.map(entry => entry.agent_id)).toEqual(["codex:beta"]);
+  expect(fs.existsSync(path.join(cwd, "package.json"))).toBe(true);
+});
+
+test("closing a room needs the rooms server to stop a running worker, then archives it for Restore", async () => {
+  const { service, dataDir, room, store, commands, menu, members, close } = closeFixture();
+  service.sendMessage({ room_id: room.room_id, agent_id: "claude:pane", body: "Kept in the archive" });
+  expect(menu()).toMatchObject([{ label: "Close room", enabled: false, reason: "Rooms server not running" },
+    { label: "Delete room", enabled: false, reason: "Rooms server not running" }]);
+  await expect(close("archive")).rejects.toMatchObject({ code: "server_not_running", message: expect.stringContaining("w1 cannot be stopped") });
+  expect(store.worker("w1")).toMatchObject({ desired: "running" });
+  expect(members()).toContain("claude:pane");
+  // An ended worker needs no server to stop it.
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  expect(menu()).toMatchObject([{ label: "Close room", enabled: true, effect: "Close alpha",
+    note: "Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
+      "The room is archived with its history, notes and goals; Restore brings it back." }, { label: "Delete room", enabled: true }]);
+  expect(await close("archive")).toMatchObject({ outcome: "archived", members: [
+    { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
+  expect(store.worker("w1")).toBeNull();
+  expect(service.listRooms({ read_only: true }).rooms).toEqual([]);
+  changeRoomArchive(commands, dataDir, { agent_id: OPERATOR, process_metadata: {} }, { room_id: room.room_id, archived: false });
+  expect(service.listRooms({ read_only: true }).rooms).toMatchObject([{ room_id: room.room_id }]);
+  expect(members()).not.toContain("claude:pane");
+  expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 5, event_types: ["message_sent"] }))
+    .toMatchObject([{ payload: { body: "Kept in the archive" } }]);
 });
 
 test("archive is reversible, hides retained history, and refuses background joins", async () => {

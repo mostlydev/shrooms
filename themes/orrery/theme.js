@@ -3557,18 +3557,20 @@
       return;
     }
     if (name === "archive") {
-      if (!actionAvailable("room.archive")) { say(ACTIONS_LATER + "."); return; }
-      var archiveItem = list(room.management_menu).find(function (item) { return item.action === "room.archive"; });
-      if (!archiveItem) { say("Archiving is not available for this room."); return; }
+      // Archiving a room is closing it: its members are stopped and removed first, after one confirmation.
+      var archiveItem = list(room.management_menu).find(function (item) {
+        return item.action === "room.archive" || (item.action === "room.close" && item.args && item.args.then === "archive");
+      });
+      if (!archiveItem || !actionAvailable(archiveItem.action)) { say(archiveItem ? ACTIONS_LATER + "." : "Archiving is not available for this room."); return; }
       if (!archiveItem.enabled) { say(archiveItem.reason || "This room cannot be archived right now."); return; }
-      var catArchive = catalogueEntry("room.archive");
+      var catArchive = catalogueEntry(archiveItem.action);
       if (catArchive && catArchive.confirm) {
         clear();
         openRoomMenuConfirm(room, archiveItem);
         return;
       }
       ui.composeNote = "";
-      requestAction("room.archive", archiveItem.args || { room_id: room.id }, function () {
+      requestAction(archiveItem.action, archiveItem.args || { room_id: room.id }, function () {
         clearCurrentComposeDraft(draftKey, rawText);
         showComposeSend();
       });
@@ -3631,7 +3633,8 @@
   function openRoomMenuConfirm(room, item) {
     var target = { kind: "room", room: room.id, id: room.id, label: room.name, sheet: true };
     var key = managementKey(target);
-    ui.managementViews.set(key, { confirm: item });
+    // The same state a first click on the entry leaves: its confirming control and what it will do.
+    ui.managementViews.set(key, { confirm: item.action + "|" + JSON.stringify(item.args), note: typeof item.note === "string" ? item.note : "" });
     ui.manage = { target: target, opener: "manage-trigger:" + key, x: 48, y: 80, dx: 0, dy: 0 };
     renderManagement();
   }
