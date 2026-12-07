@@ -42,7 +42,6 @@ import {
   isWithinOrSame,
   readDeclaration,
   resolveContextPath,
-  resolveGitRootsFast,
   roomCandidatePaths,
   type ResolvedContextPath
 } from "./path-resolution.js";
@@ -770,12 +769,13 @@ export class TalkingStickService {
    * reopening or joining anything: the deepest existing room on its path, else
    * the room path a join would create. `room` is null unless that room is open.
    */
-  peekRoomForPath(input: { context_path: string; git_roots?: "git" | "filesystem" }): { room_path: string; room: PathRoom | null } {
+  peekRoomForPath(input: { context_path: string }): { room_path: string; room: PathRoom | null } {
     assertNonEmpty(input.context_path, "context_path");
-    const resolved = resolveContextPath(
-      input.context_path,
-      input.git_roots === "filesystem" ? { gitRoots: resolveGitRootsFast } : {}
-    );
+    return this.peekResolvedRoom(resolveContextPath(input.context_path));
+  }
+
+  /** Looks up the deepest open room for an already-resolved context path without spawning git. */
+  peekResolvedRoom(resolved: ResolvedContextPath): { room_path: string; room: PathRoom | null } {
     const existing = this.findDeepestRoom(roomCandidatePaths(resolved));
     return {
       room_path: existing?.canonical_path ?? resolved.room_path,

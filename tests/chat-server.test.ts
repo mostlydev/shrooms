@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, test, vi } from "vitest";
 import { TalkingStickCommands } from "../src/commands.js";
+import { resolveContextPath } from "../src/path-resolution.js";
 import { TalkingStickService } from "../src/service.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 import {
@@ -279,7 +280,7 @@ describe("headless routing lookup batching and caching", () => {
     expect(headlessBusyMembers(view.workers).get("claude:1")).toMatchObject({ label: "working", since: "2026-12-07T10:00:00.000Z" });
   });
 
-  test("createHeadlessLookups runs one read-only getRoomState per room, filesystem git roots, and longer TTL for stopped workers", () => {
+  test("createHeadlessLookups runs one read-only getRoomState per room, caches git resolution, and uses longer TTL for stopped workers", () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "chat-server-perf-")));
     const dataDir = path.join(root, "data");
     const roomA = path.join(root, "room-a");
@@ -317,10 +318,11 @@ describe("headless routing lookup batching and caching", () => {
       const getRoomStateSpy = vi.spyOn(commands, "getRoomState");
       const findAllSpy = vi.spyOn(commands, "findAllSessionMembers");
       const findOneSpy = vi.spyOn(commands, "findMembersForSession");
-      const peekSpy = vi.spyOn(commands, "peekRoomForPath");
+      const peekResolvedSpy = vi.spyOn(commands, "peekResolvedRoom");
+      const resolvePathSpy = vi.fn((cwd: string) => resolveContextPath(cwd));
 
       let nowMs = 1_000_000;
-      const liveLookups = createHeadlessLookups(commands, 10_000, () => nowMs);
+      const liveLookups = createHeadlessLookups(commands, 10_000, () => nowMs, { resolvePath: resolvePathSpy });
       const snapshot = {
         kind: "ready" as const,
         daemon: "running" as const,
@@ -341,19 +343,21 @@ describe("headless routing lookup batching and caching", () => {
       for (const [callArg] of getRoomStateSpy.mock.calls) {
         expect(callArg.read_only).toBe(true);
       }
-      expect(peekSpy).toHaveBeenCalledTimes(2);
-      for (const [callArg] of peekSpy.mock.calls) {
-        expect(callArg.git_roots).toBe("filesystem");
-      }
+      expect(resolvePathSpy).toHaveBeenCalledTimes(2);
+      expect(peekResolvedSpy).toHaveBeenCalledTimes(2);
       expect(first.workers.find((w) => w.worker_id === "wa1")).toMatchObject({ room_id: joinedA.room_id, agent_id: "claude:aaaa1111", state: "working" });
       expect(first.workers.find((w) => w.worker_id === "wb2")).toMatchObject({ room_id: joinedB.room_id, agent_id: "codex:bbbb2222", state: "ready" });
 
-      // After 15s (> 10s active TTL, < 60s stopped TTL), only the active unjoined path re-peeks.
-      peekSpy.mockClear();
+      // After 15s (> 10s active TTL, < 60s stopped TTL), only the active unjoined path re-queries
+      // SQLite (catching newly opened rooms) without re-running git path resolution.
+      const openedLater = service.openRoom({ context_path: unjoinedActive });
+      peekResolvedSpy.mockClear();
+      resolvePathSpy.mockClear();
       nowMs += 15_000;
-      routeHeadlessWorkers(snapshot, liveLookups);
-      expect(peekSpy).toHaveBeenCalledTimes(1);
-      expect(peekSpy).toHaveBeenCalledWith({ context_path: unjoinedActive, git_roots: "filesystem" });
+      const second = routeHeadlessWorkers(snapshot, liveLookups);
+      expect(resolvePathSpy).not.toHaveBeenCalled();
+      expect(peekResolvedSpy).toHaveBeenCalledTimes(1);
+      expect(second.workers.find((w) => w.worker_id === "wu-active")).toMatchObject({ room_id: openedLater.room_id });
     } finally {
       service.close();
       fs.rmSync(root, { recursive: true, force: true });
@@ -396,18 +400,22 @@ describe("headless routing lookup batching and caching", () => {
     }
   });
 
-  test("unjoined filesystem routing falls back to git on invalid or ambiguous .git markers", () => {
+  test("unjoined routing matches authoritative git on empty .git, invalid HEAD, core.bare=true, and valid nested repos", () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "chat-git-parity-")));
     const dataDir = path.join(root, "data");
     const repo = path.join(root, "repo");
     const emptyDotGitNested = path.join(repo, "sub", "nested");
-    const brokenDotGitFileNested = path.join(repo, "sub", "broken");
+    const brokenHeadNested = path.join(repo, "sub", "broken-head");
+    const bareNested = path.join(repo, "sub", "bare-nested");
     const realNested = path.join(repo, "sub", "real-nested");
-    for (const dir of [dataDir, repo, path.join(emptyDotGitNested, ".git"), brokenDotGitFileNested, realNested]) {
+    for (const dir of [dataDir, repo, path.join(emptyDotGitNested, ".git"), brokenHeadNested, bareNested, realNested]) {
       fs.mkdirSync(dir, { recursive: true });
     }
     execFileSync("git", ["init", "-q"], { cwd: repo });
-    fs.writeFileSync(path.join(brokenDotGitFileNested, ".git"), "not a gitdir pointer\n");
+    execFileSync("git", ["init", "-q"], { cwd: brokenHeadNested });
+    fs.writeFileSync(path.join(brokenHeadNested, ".git", "HEAD"), "ref: broken\n");
+    execFileSync("git", ["init", "-q"], { cwd: bareNested });
+    execFileSync("git", ["config", "core.bare", "true"], { cwd: bareNested });
     execFileSync("git", ["init", "-q"], { cwd: realNested });
 
     const service = new TalkingStickService({ dataDir });
@@ -416,7 +424,7 @@ describe("headless routing lookup batching and caching", () => {
       const commands = new TalkingStickCommands(service);
       const liveLookups = createHeadlessLookups(commands, 10_000);
 
-      for (const target of [emptyDotGitNested, brokenDotGitFileNested]) {
+      for (const target of [emptyDotGitNested, brokenHeadNested, bareNested]) {
         const expected = commands.peekRoomForPath({ context_path: target });
         expect(expected).toMatchObject({ room_path: repo, room: { room_id: outer.room_id } });
         const routed = routeHeadlessWorkers({

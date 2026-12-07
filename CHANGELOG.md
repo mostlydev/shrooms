@@ -13,7 +13,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
-- **Idle `tt chat` no longer burns CPU in large fleets.** Periodic headless worker, room strip, and room tree refreshes now use read-only room reads (avoiding repeated idle-room maintenance and attachment table scans), batch session-membership queries, memoize room liveness and path routing once per room/path per pass (skipping keepers and using filesystem git-root resolution with a longer TTL for stopped workers), skip unchanged headless and attention refreshes while idle, and index `room_events` for room reconfirmation and read-horizon lookups.
+- **Idle `tt chat` no longer burns CPU in large fleets.** Periodic headless worker, room strip, and room tree refreshes now use read-only room reads (avoiding repeated idle-room maintenance and attachment table scans), batch session-membership queries, memoize room liveness and path routing once per room/path per pass (skipping keepers, caching authoritative git path resolution per directory, and using a longer route TTL for stopped workers), skip unchanged headless and attention refreshes while idle, and index `room_events` for room reconfirmation and read-horizon lookups.
 
 ## [0.51.1] — 2026-12-07
 

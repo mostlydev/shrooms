@@ -3,6 +3,7 @@ import { heldDeliveryLabel, heldDeliveryRemedy, type HeldDelivery } from "../hel
 import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
+import { resolveContextPath, type ResolvedContextPath } from "../path-resolution.js";
 import { holdRemedy, staleLabel, staleRemedy, type StaleReason } from "../server/hold-remedy.js";
 import { isRunningWorker, snapshotProblem, withHeldDeliveries, withRoomStaleness, type ServerDaemonStatus, type ServerSnapshot,
   type ServerWorkerStatus, type WorkerTurnStatus } from "../server/snapshot.js";
@@ -109,17 +110,20 @@ export interface HeadlessLookups {
 export const EMPTY_HEADLESS_VIEW: HeadlessView = { workers: [], notice: null };
 
 /**
- * Lookups against the room database, all read-only. A worker's resolved room
- * is reused until `routeTtlMs` passes (longer for stopped workers), so chat
- * doesn't resolve paths on every refresh.
+ * Lookups against the room database, all read-only. Authoritative git path
+ * resolution is cached per directory (invalidated if the directory appears or
+ * disappears), while the SQLite open-room check refreshes on `routeTtlMs`
+ * (longer for stopped workers) without re-spawning git.
  */
 export function createHeadlessLookups(
   commands: TalkingStickCommands,
   routeTtlMs: number,
   now = () => Date.now(),
-  options: { stoppedRouteTtlMs?: number } = {}
+  options: { stoppedRouteTtlMs?: number; resolvePath?: (cwd: string) => ResolvedContextPath } = {}
 ): HeadlessLookups {
   const routes = new Map<string, { at: number; room: { room_path: string; room_id: string | null } }>();
+  const resolvedPaths = new Map<string, { exists: boolean; resolved: ResolvedContextPath }>();
+  const resolvePath = options.resolvePath ?? resolveContextPath;
   const stoppedRouteTtlMs = options.stoppedRouteTtlMs ?? (routeTtlMs > 0 ? Math.max(routeTtlMs, 60_000) : 0);
   const aliveInRoom = (room: string): Set<string> => new Set(
     commands.getRoomState({ room_id: room, read_only: true }).members
@@ -137,8 +141,13 @@ export function createHeadlessLookups(
       const ttl = routeOptions?.stopped ? stoppedRouteTtlMs : routeTtlMs;
       const cached = routes.get(cwd);
       if (cached && now() - cached.at < ttl) return cached.room;
-      // Filesystem git-root detection matches resolveContextPath without spawning git subprocesses.
-      const peek = commands.peekRoomForPath({ context_path: cwd, git_roots: "filesystem" });
+      const exists = fs.existsSync(cwd);
+      let resolvedEntry = routeTtlMs > 0 ? resolvedPaths.get(cwd) : undefined;
+      if (!resolvedEntry || resolvedEntry.exists !== exists) {
+        resolvedEntry = { exists, resolved: resolvePath(cwd) };
+        if (routeTtlMs > 0) resolvedPaths.set(cwd, resolvedEntry);
+      }
+      const peek = commands.peekResolvedRoom(resolvedEntry.resolved);
       const room = { room_path: peek.room_path, room_id: peek.room?.room_id ?? null };
       routes.set(cwd, { at: now(), room });
       return room;
