@@ -633,7 +633,8 @@ body:not(.is-focused) .orb-working-arcs { --pulse-floor: 0.58; animation: softPu
   overflow: hidden;
 }
 
-body.has-sheet .dock { right: 488px; max-height: 24vh; }
+body.has-sheet .dock { right: 488px; }
+.dock.is-answering { max-height: min(46vh, 360px); }
 .dock.has-blocker { box-shadow: 0 0 0 1.5px var(--blocker), var(--shadow-float); }
 .dock.has-held:not(.has-blocker) { box-shadow: 0 0 0 1.5px var(--held), var(--shadow-float); }
 
@@ -665,8 +666,9 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .need {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 8px;
+  gap: 4px 10px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
   border-radius: 11px;
 }
 
@@ -674,24 +676,59 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .need.is-held { background: var(--held-soft); }
 .need.is-informational { opacity: 0.85; }
 
-.need-kind {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--text-3);
-  min-width: 62px;
+/* The summary opens the room; the adjacent actions never do. */
+.need-summary {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
 }
 
-.need.is-blocker .need-kind { color: var(--blocker); }
-.need.is-held .need-kind { color: var(--held); }
+button.need-summary {
+  min-height: 34px;
+  padding: 3px 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+}
 
-.need.is-long-tool .need-kind,
-.need.is-queued-input .need-kind { color: var(--working); }
+button.need-summary:hover .need-text { text-decoration: underline; text-underline-offset: 3px; }
 
-.need-text { flex: 1; min-width: 0; font-size: 13px; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
-.need-actions { display: flex; gap: 6px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+.need-glyph { flex: 0 0 14px; width: 14px; height: 14px; fill: currentColor; color: var(--text-3); }
+.need.is-blocker .need-glyph { color: var(--blocker); }
+.need.is-held .need-glyph { color: var(--held); }
+.need.is-long-tool .need-glyph,
+.need.is-queued-input .need-glyph { color: var(--working); }
+
+.need-caption { min-width: 0; overflow-wrap: anywhere; }
+.need-room-name { color: var(--text-2); font-size: 12px; }
+.need-text { font-size: 13px; line-height: 1.35; color: var(--text); overflow-wrap: anywhere; }
+.need-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 58%; }
+.need-detail { flex: 0 0 100%; min-width: 0; padding-inline-start: 23px; }
+.need-body { font-size: 12.5px; line-height: 1.4; overflow-wrap: anywhere; white-space: pre-wrap; }
+.need-body.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.need-more, .room-needs-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.need-more { margin-top: 4px; }
+.room-needs-link { align-self: flex-start; min-height: 34px; }
+.need-more:hover, .room-needs-link:hover { color: var(--text); }
 
 .pill-btn {
   height: 28px;
@@ -777,8 +814,6 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   gap: 10px;
 }
 .room-sheet-tools > * { flex: 0 0 auto; }
-.room-sheet-tools .alert { padding: 8px 10px; gap: 5px; }
-.room-sheet-tools .alert-text { font-size: 12px; }
 .room-goals { margin-top: 3px; }
 .room-goal-cards {
   display: grid;
@@ -849,40 +884,6 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   font-size: 12.5px;
 }
 
-.alert {
-  padding: 12px 14px;
-  border-radius: 14px;
-  background: var(--blocker-soft);
-  border: 1px solid var(--blocker);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.alert.is-held { background: var(--held-soft); border-color: var(--held); }
-.alert.is-attention { background: var(--accent-soft); border-color: var(--glass-edge-hi); }
-.alert-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; color: var(--blocker); }
-.alert.is-held .alert-head { color: var(--held); }
-.alert-text { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap; }
-.alert-text.is-clamped {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-}
-.alert-more {
-  align-self: flex-start;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 12px;
-  cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-.alert-more:hover { color: var(--text); }
-.alert-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .blocker-answer-box { display: flex; flex-direction: column; gap: 4px; }
 .blocker-answer-input { width: 100%; min-height: 44px; }
 
@@ -1132,22 +1133,23 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 
   .focus-layer { display: none; }
 
-  .dock {
+  .dock, .dock.is-answering {
     position: static;
     margin: 0 16px 16px;
     max-height: none;
   }
+
+  .need .pill-btn, button.need-summary { min-height: 44px; }
 
   body.has-sheet .dock { display: none; }
 
   /* Full screen here, so it is opaque: the list behind must not show through. */
   .sheet { position: fixed; inset: 0; width: auto; max-width: none; border-radius: 0; background: var(--bg-a); }
   .is-room-chat .sheet-body { overflow-y: auto; }
-  /* Keep each card and its actions intact; the sheet can scroll if they need more space. */
+  /* The member controls and conversation stay in a single scroll column. */
   .room-sheet-tools { max-height: none; overflow: visible; }
   .room-thread { min-height: 6rem; }
 
-  .need { flex-wrap: wrap; }
 }
 
 @media (prefers-reduced-motion: reduce) {

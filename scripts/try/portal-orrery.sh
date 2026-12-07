@@ -22,7 +22,7 @@ source "$TRY_CLONE/scripts/try-server-scratch.sh"
 unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
-if [ "${PORTAL_PANEL_E2E:-}" = 1 ] || [ "${PORTAL_ORRERY_FLEET_WORK:-}" = 1 ]; then
+if [ "${PORTAL_PANEL_E2E:-}" = 1 ] || [ "${PORTAL_NEEDS_E2E:-}" = 1 ] || [ "${PORTAL_ORRERY_FLEET_WORK:-}" = 1 ]; then
   export PORTAL_ORRERY_DENSE=1
 fi
 export HOME="$TRY_WORK/home"
@@ -199,7 +199,7 @@ try {
 }
 JS
 
-if [ "${PORTAL_PANEL_E2E:-}" = 1 ]; then
+if [ "${PORTAL_PANEL_E2E:-}" = 1 ] || [ "${PORTAL_NEEDS_E2E:-}" = 1 ]; then
   node "$TRY_CLONE/scripts/try/portal-panel-e2e.mjs"
   exit
 fi
@@ -220,13 +220,17 @@ must receive clicks above any room caps, orbit labels or rings behind them.
 Below 900px, check the two controls stay in the list and can still be used.
 Both panels close with ×, the opener, Escape, or a click outside. Outside
 clicks leave New keeper open when its name contains an unsaved draft.
-For an automated browser check, rerun with PORTAL_PANEL_E2E=1 (agent-browser).
+For automated browser checks, set PORTAL_PANEL_E2E=1 or PORTAL_NEEDS_E2E=1 (agent-browser).
 At 1280px, open "room": the latest sample update is visible at the bottom
 without scrolling. Only the orbit has Add member. Scroll up and send a test
 message, then check that the sheet returns to the bottom. Open "1 open goal" in
-the header: "Prepare the sample" is not listed. At 800x800 both needs cards
-and their Answer/Resume buttons are visible, and Members and Add remain. Tab to the orbit + or a member circle and press Enter
-in the wide layout to open the picker or select that member as recipient.
+the header: "Prepare the sample" is not listed. The sheet links to the needs
+dock instead of repeating it. Click a need summary or press Enter on it to
+open its room. Answer stays in the dock and does not open the room.
+At 800x800 the needs dock is above the fleet. Open a room and use its needs
+link to return to and focus that need. Members and Add remain in the sheet.
+Tab to the orbit + or a member circle and press Enter in the wide layout to
+open the picker or select that member as recipient.
 TEXT
 else
 cat <<'TEXT'
@@ -243,14 +247,14 @@ What to look for:
     with beta and gamma. Rooms are domed caps with
     one arc per member. "room" has a red outline, a red "1" badge and an amber "1" badge; beta has an amber badge.
     Rooms can be dragged onto another keeper's ring (do not drop one unless you mean to reassign it).
-  - Needs dock (always visible): "N things need you", in this order: the blocker "Choose which sample runs first",
+  - Needs dock (above the fleet on narrow screens): "N things need you", in this order: the blocker "Choose which sample runs first",
     "grok · beta is missing its folder", "codex · room is held: auth_required", then "claude · gamma is lost" as
     information. Each action the portal offers is an enabled button (Answer, Resume, Remove…); one the portal
     does not offer stays disabled. Restart, pause, stop and remove ask before they run.
   - Click "room" (or Tab to it and press Enter): members around a core, a spoke from the core to "claude 1a2b3"
     (the stick holder), "claude 1a2b9", and "codex" with an amber ring, a dotted outer ring and
-    "stale: held across 2 restarts". The sheet shows the keeper link "desk", the blocker raised by "codex"
-    with Answer, the "1 open goal" toggle and two messages labelled "claude 1a2b3" and "claude 1a2b9".
+    "stale: held across 2 restarts". The sheet shows the keeper link "desk", the link to the dock,
+    the "1 open goal" toggle and two messages labelled "claude 1a2b3" and "claude 1a2b9".
     Change keeper is in the room menu. The composer has no "To" dropdown: plain text goes to the room,
     @mentions and /commands open autocomplete above the box, and Send is enabled.
   - Escape, "All rooms" or a click on the dimmed backdrop returns to the fleet with focus back on the room.

@@ -555,8 +555,8 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   // A worker need of a known room is named as its member, not by worker id.
   expect(rendered[4]).toBe("claude 1a2b9 · alpha has run one tool for 20 minutes");
   expect(rendered[6]).toBe("Something new needs a look");
-  expect(needItems.map(item => findAll([item], hasClass("need-kind"))[0]!._text))
-    .toEqual(["blocker", "held", "held", "reconfirm", "long tool", "waiting input", "unknown", "lost"]);
+  expect(needItems.map(item => findAll([item], hasClass("need-glyph"))[0]!.attributes.get("aria-label")))
+    .toEqual(["Blocker", "Held", "Held", "Reconfirm", "Long tool", "Waiting input", "Unknown", "Lost"]);
   expect(dom.byId.get("needs-heading")!._text).toBe("7 things need you · 1 for information");
   expect(dom.byId.get("needs-reason")!._text).toBe(`${ACTIONS_LATER}.`);
   expect(dom.byId.get("needs")!.className).toContain("has-blocker");
@@ -609,14 +609,15 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(badges[0]!._text).toBe("2");
   expect(badges[0]!.title).toBe("2 waiting · oldest 5m");
 
-  // Stale hold: ring and line on the satellite, and the full reason in the sheet.
+  const sheetTexts = () => findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text);
+  // The focus orbit keeps the stale cue; the dock, not the sheet, owns room needs.
   expect(findAll([satellites[3]!], hasClass("ring-stale"))).toHaveLength(1);
   expect(findAll([satellites[3]!], hasClass("member-doing"))[0]!._text).toBe("stale: held across 2 restarts");
-  const sheetTexts = () => findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text);
-  expect(sheetTexts()).toContain("Stale: held across 2 restarts");
-  expect(sheetTexts()).toContain("Held: auth_required");
-  expect(sheetTexts()).toContain("Next: tt server resume w-codex");
-  expect(sheetTexts()).toContain("Blocker · raised by codex");
+  expect(byKey("room-needs")!.textContent).toBe("Needs attention (6) →");
+  expect(findAll([dom.byId.get("sheet-body")!], node => ["blocker.answer", "worker.resume"].includes(node.attributes.get("data-action") ?? ""))).toHaveLength(0);
+  await click(byKey("room-needs")!);
+  expect(dom.document.activeElement).toBe(byKey("need-open:blocker:room-a:b-1"));
+  expect(dom.byId.get("sheet")!.hidden).toBe(false);
 
   // Messages from the room, labelled by harness, people by the shared client's username rule.
   const memberLabel = portal.memberLabel as (member: unknown, room: unknown) => string;
@@ -661,7 +662,9 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(findAll([betaSatellites[1]!], hasClass("member-doing"))[0]!._text).toBe("folder missing");
   expect(findAll(roots(), hasClass("queued-badge"))).toHaveLength(0);
   expect(findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"))).toHaveLength(0);
-  expect(sheetTexts()).toContain("Folder missing: the worker's folder is gone, so it cannot run.");
+  await click(byKey("room-needs")!);
+  expect(dom.document.activeElement).toBe(byKey("need-open:held_worker:w-grok"));
+  expect(byKey("need-open:held_worker:w-grok")!.textContent).toContain("grok · beta is missing its folder");
   expect(dom.byId.get("sheet-sub")!.textContent).toBe("No keeper");
 
   // The keeper view targets the keeper directly; its rooms stay on the map, not repeated in the sheet.
@@ -711,16 +714,19 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   const before = calls.length;
   await click(needButton("blocker.answer"));
   expect(calls.length).toBe(before);
-  expect(dom.document.body.className).toContain("is-focused");
-  expect(byKey("open-blocker:b-1")).toBeUndefined();
-  expect(byKey("field-send:blocker:b-1")).toBeUndefined();
-  expect(byKey("field:blocker:b-1")).toBeDefined();
-  expect((dom.document.activeElement as MockNode | null)?.attributes.get("data-key")).toBe("field:blocker:b-1");
-  type(byKey("field:blocker:b-1")!, "Run the first sample");
-  for (const fn of byKey("field:blocker:b-1")!.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+  expect(dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(byKey("open-blocker:room-a:b-1")).toBeUndefined();
+  expect(byKey("field-send:blocker:room-a:b-1")).toBeUndefined();
+  expect(byKey("field:blocker:room-a:b-1")).toBeDefined();
+  expect((dom.document.activeElement as MockNode | null)?.attributes.get("data-key")).toBe("field:blocker:room-a:b-1");
+  type(byKey("field:blocker:room-a:b-1")!, "Run the first sample");
+  for (const fn of byKey("field:blocker:room-a:b-1")!.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {}, stopPropagation() {} });
   await sleep(20);
   expect(calls.at(-1)).toEqual(["blocker.answer", { room_id: "room-a", blocker_id: "b-1", body: "Run the first sample" }, { confirmed: false }]);
-  expect(byKey("field:blocker:b-1")).toBeUndefined();
+  expect(byKey("field:blocker:room-a:b-1")).toBeUndefined();
+
+  await click(byKey("need-open:blocker:room-a:b-1")!);
+  expect(dom.byId.get("sheet")!.hidden).toBe(false);
 
   // A failed action keeps what was typed and says why.
   answer = { ok: false, code: "goal_not_found", message: "No such goal." };
@@ -1034,20 +1040,32 @@ test("a client that can act but is offered nothing still says why the controls a
 test("a redraw while the operator types in an inline field keeps the focus and the caret where they were", async () => {
   const t = await themeWithActions();
   await t.click(t.needButton("blocker.answer"));
-  const field = t.byKey("field:blocker:b-1")!;
+  const field = t.byKey("field:blocker:room-a:b-1")!;
   field.value = "Run the first sample";
   t.fire(field, "input");
   field.selectionStart = 4;
   field.selectionEnd = 9;
   field.focus();
 
-  // A stream frame rebuilds the sheet, and with it the field.
+  // A stream frame rebuilds the dock, and with it the field.
   await t.pushFrame("room", t.roomFrame());
-  const rebuilt = t.byKey("field:blocker:b-1")!;
+  const rebuilt = t.byKey("field:blocker:room-a:b-1")!;
   expect(rebuilt).not.toBe(field);
   expect(t.dom.document.activeElement).toBe(rebuilt);
   expect(rebuilt.value).toBe("Run the first sample");
   expect([rebuilt.selectionStart, rebuilt.selectionEnd]).toEqual([4, 9]);
+});
+
+test("a resolved need closes its dock reply and returns focus to the needs heading", async () => {
+  const t = await themeWithActions();
+  await t.click(t.needButton("blocker.answer"));
+  const field = t.byKey("field:blocker:room-a:b-1")!;
+  field.value = "A private decision not sent";
+  t.fire(field, "input");
+  await t.pushFrame("needs", t.snapshot.needs.filter(need => need.kind !== "blocker"));
+  expect(t.byKey("field:blocker:room-a:b-1")).toBeUndefined();
+  expect(t.dom.document.activeElement).toBe(t.dom.byId.get("needs-heading"));
+  expect(t.calls).toHaveLength(0);
 });
 
 test("the compose box gives up the focus when its keeper inbox changes under the operator's hands", async () => {
@@ -1373,14 +1391,13 @@ test("drafts belong to their room or keeper inbox", async () => {
   expect(t.body.value).toBe("for keeper one");
   // Inline answers are drafts of their own too.
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("open-blocker:b-1")!);
-  const field = t.byKey("field:blocker:b-1")!;
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  const field = t.byKey("field:blocker:room-a:b-1")!;
   field.value = "half an answer";
   t.fire(field, "input");
   await t.click(t.byKey("room:room-b")!);
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("open-blocker:b-1")!);
-  expect(t.byKey("field:blocker:b-1")!.value).toBe("half an answer");
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("half an answer");
   expect(t.calls).toHaveLength(0);
 });
 
@@ -1407,18 +1424,18 @@ test("a late completion clears only its own unchanged draft", async () => {
 
   // The same rule for an inline blocker answer.
   await t.click(t.byKey("room:room-a")!);
-  await t.click(t.byKey("open-blocker:b-1")!);
-  const field = t.byKey("field:blocker:b-1")!;
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  const field = t.byKey("field:blocker:room-a:b-1")!;
   field.value = "Run the first";
   t.fire(field, "input");
   t.fire(field, "keydown", { key: "Enter", preventDefault() {}, stopPropagation() {} });
   await sleep(20);
-  expect(t.byKey("field:blocker:b-1")!.disabled).toBe(true);
-  const rebuilt = t.byKey("field:blocker:b-1")!;
+  expect(t.byKey("field:blocker:room-a:b-1")!.disabled).toBe(true);
+  const rebuilt = t.byKey("field:blocker:room-a:b-1")!;
   rebuilt.value = "Run the first, then the second";
   t.fire(rebuilt, "input");
   await t.answer({ ok: true, result: {}, request_id: "x-3" });
-  expect(t.byKey("field:blocker:b-1")!.value).toBe("Run the first, then the second");
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Run the first, then the second");
 });
 
 // ── Dragging a room to another keeper ───────────────────────────────────
@@ -1915,7 +1932,21 @@ test("the archive drawer and keeper panel are mutually exclusive and Escape retu
   expect(view.dom.document.activeElement).toBe(archive());
 });
 
-test("narrow room tools do not clip needs cards behind a nested scroller", () => {
+test("narrow Orrery places the needs list before the fleet and the sheet link returns to it", async () => {
+  const html = fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8");
+  expect(html.indexOf('id="needs"')).toBeLessThan(html.indexOf('id="stage"'));
+  const t = await themeWithActions({ width: 800 });
+  const row = () => t.byKey("need-open:blocker:room-a:b-1")!;
+  expect(row().tag).toBe("button");
+  expect(row().attributes.get("aria-label")).toContain("Open room alpha");
+  expect(row().textContent).not.toContain("Blocker");
+  expect(findAll([row()], node => node.tag === "button")).toHaveLength(1);
+  await t.click(row());
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  await t.click(t.byKey("room-needs")!);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(t.dom.document.activeElement).toBe(row());
+  expect(t.calls).toHaveLength(0);
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const narrow = /@media \(max-width: 899px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] || "";
   expect(narrow).toMatch(/\.is-room-chat \.sheet-body \{ overflow-y: auto; \}/);
@@ -2349,22 +2380,22 @@ test("Orrery blocker cards clamp long text on demand and answer in place with no
   await t.click(t.byKey("room:room-a")!);
 
   // Long blocker text starts clamped with a Show more toggle; clicking expands and switches to Show less.
-  const alertText = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("alert-text"))[0]!;
+  const alertText = () => findAll([t.dom.byId.get("needs-list")!], hasClass("need-body"))[0]!;
   expect(alertText().className).toContain("is-clamped");
-  expect(t.byKey("blocker-more:b-1")!._text).toBe("Show more");
-  await t.click(t.byKey("blocker-more:b-1")!);
+  expect(t.byKey("blocker-more:blocker:room-a:b-1")!._text).toBe("Show more");
+  await t.click(t.byKey("blocker-more:blocker:room-a:b-1")!);
   expect(alertText().className).not.toContain("is-clamped");
-  expect(t.byKey("blocker-more:b-1")!._text).toBe("Show less");
+  expect(t.byKey("blocker-more:blocker:room-a:b-1")!._text).toBe("Show less");
 
   // Clicking Answer hides the Answer button and opens one chat-style textarea in place (no Send/Cancel buttons).
-  await t.click(t.byKey("open-blocker:b-1")!);
-  expect(t.byKey("open-blocker:b-1")).toBeUndefined();
-  expect(t.byKey("field-send:blocker:b-1")).toBeUndefined();
-  const alertEl = findAll([t.dom.byId.get("sheet-body")!], hasClass("alert"))[0]!;
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  expect(t.byKey("open-blocker:room-a:b-1")).toBeUndefined();
+  expect(t.byKey("field-send:blocker:room-a:b-1")).toBeUndefined();
+  const alertEl = findAll([t.dom.byId.get("needs-list")!], hasClass("need"))[0]!;
   const alertButtons = findAll([alertEl], node => node.tag === "button").map(b => b._text);
   expect(alertButtons).not.toContain("Send");
   expect(alertButtons).not.toContain("Cancel");
-  const area = t.byKey("field:blocker:b-1")!;
+  const area = t.byKey("field:blocker:room-a:b-1")!;
   expect(area).toBeDefined();
 
   // Shift+Enter does not send; Escape cancels only the blocker box (leaving the room sheet open).
@@ -2374,21 +2405,21 @@ test("Orrery blocker cards clamp long text on demand and answer in place with no
   expect(held.calls).toHaveLength(0);
   for (const fn of area.listeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
   await sleep(10);
-  expect(t.byKey("field:blocker:b-1")).toBeUndefined();
-  expect(t.byKey("open-blocker:b-1")).toBeDefined();
+  expect(t.byKey("field:blocker:room-a:b-1")).toBeUndefined();
+  expect(t.byKey("open-blocker:room-a:b-1")).toBeDefined();
   expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
 
   // Typing then clearing the box back to empty cancels automatically and restores Answer.
-  await t.click(t.byKey("open-blocker:b-1")!);
-  const area2 = t.byKey("field:blocker:b-1")!;
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  const area2 = t.byKey("field:blocker:room-a:b-1")!;
   area2.value = "draft";
   for (const fn of area2.listeners.input ?? []) fn();
-  expect(t.byKey("field:blocker:b-1")).toBeDefined();
+  expect(t.byKey("field:blocker:room-a:b-1")).toBeDefined();
   area2.value = "";
   for (const fn of area2.listeners.input ?? []) fn();
   await sleep(10);
-  expect(t.byKey("field:blocker:b-1")).toBeUndefined();
-  expect(t.byKey("open-blocker:b-1")).toBeDefined();
+  expect(t.byKey("field:blocker:room-a:b-1")).toBeUndefined();
+  expect(t.byKey("open-blocker:room-a:b-1")).toBeDefined();
 });
 
 test("Orrery pins keeper inbox on room drafts, surfaces slash keeper outcomes, and wires /up confirmation", async () => {

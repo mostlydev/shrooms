@@ -20,6 +20,8 @@ changes will be called out under **Breaking changes**.
 
 ### Changed
 
+- Orrery keeps room alerts and actions in one needs dock. Room sheets link to the dock, need summaries open their rooms, and distinct shapes identify each kind of need. On narrow screens the dock comes before the fleet.
+
 - Portal chat sends with Enter, Command+Enter, or Ctrl+Enter. Use Shift+Enter for a new line.
 - Orrery's composer now mirrors `tt chat`: the **To** dropdown is replaced by `@mention` addressing with autocomplete (room members, registered keepers, `@everyone`), `!@` urgent mentions, and portal-supported slash commands (`/go`, `/rooms`, `/resolve`, `/invite`, `/keeper`, `/archive`, `/restore`, `/kick`, `/up`, `/help`). Blocker cards clamp long text to 3 lines with on-demand expand, and **Answer** opens a single chat-style reply box in place (Enter sends, Shift+Enter adds a line, Escape or emptying cancels, with no extra Send/Cancel pair).
 - Lens is shelved. The portal opens in Orrery instead of a previously selected Lens, and the theme switcher stays hidden. The Lens files remain available with `rooms portal --theme lens`.
