@@ -1337,20 +1337,23 @@
     if (renderQueued) return;
     renderQueued = true;
     var timer = null;
+    var frame = null;
     var drawn = false;
-    // Whichever of the frame and the timer comes first draws; the other does nothing.
+    // Whichever of the frame and the timer comes first draws; the other is cancelled and does nothing.
     var draw = function () {
       if (drawn) return;
       drawn = true;
       renderQueued = false;
       if (timer !== null && typeof root.clearTimeout === "function") root.clearTimeout(timer);
+      if (frame !== null && typeof root.cancelAnimationFrame === "function") root.cancelAnimationFrame(frame);
       if (ui.dragging || ui.pointersDown.size > 0) {
         ui.renderDeferred = true;
         return;
       }
       render();
     };
-    root.requestAnimationFrame(draw);
+    frame = root.requestAnimationFrame(draw);
+    if (drawn) frame = null;
     if (typeof root.setTimeout === "function") timer = root.setTimeout(draw, FRAME_WAIT_MS);
   }
 

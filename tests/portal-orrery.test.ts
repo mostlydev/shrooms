@@ -583,6 +583,36 @@ test("a page that is given no animation frames is still drawn, once per change",
   expect(waits()).toHaveLength(0);
 });
 
+test("each drawing made without a frame withdraws its frame request", async () => {
+  // A frame queue that honours cancellation, in a page that is never painted.
+  const frames = new Map<number, () => void>();
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let frameIds = 0;
+  let ids = 0;
+  const t = await loadTheme({ globals: {
+    requestAnimationFrame: (fn: () => void) => { frames.set(++frameIds, fn); return frameIds; },
+    cancelAnimationFrame: (id: number) => { frames.delete(id); },
+    setTimeout: (fn: () => void, ms: number) => { timers.set(++ids, { fn, ms }); return ids; },
+    clearTimeout: (id: number) => { timers.delete(id); }
+  } });
+  const runWait = () => {
+    const [id, wait] = [...timers.entries()].find(([, timer]) => timer.ms > 0)!;
+    timers.delete(id);
+    wait.fn();
+  };
+  expect(frames.size).toBe(1);
+  runWait();
+  expect(t.byKey("room:room-a")).toBeDefined();
+  expect(frames.size).toBe(0);
+  for (let i = 0; i < 5; i++) {
+    await t.pushFrame("snapshot", t.snapshot);
+    expect(frames.size).toBe(1);
+    runWait();
+    expect(frames.size).toBe(0);
+  }
+  expect(frameIds).toBe(6);
+});
+
 test("a frame that arrives in time draws and cancels the wait", async () => {
   const frames: Array<() => void> = [];
   const timers = new Map<number, { fn: () => void; ms: number }>();
