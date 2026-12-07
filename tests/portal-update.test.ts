@@ -97,6 +97,18 @@ test("an update goes check, build, confirm, install: the server restarts on the 
   expect((new PortalUpdater({ root: s.root, dataDir: s.dataDir }).view() as View).last).toMatchObject({ ok: true, to });
 });
 
+test("the panel stays while git rewrites the checkout's files", () => {
+  const s = setup();
+  expect(s.view()).toMatchObject({ phase: "idle" });
+  const manifest = path.join(s.root, "package.json");
+  fs.renameSync(manifest, manifest + ".moving");
+  try {
+    expect(s.view()).toMatchObject({ phase: "idle" });
+  } finally {
+    fs.renameSync(manifest + ".moving", manifest);
+  }
+});
+
 test("a server that does not come back on the new build is put back on the old one, and the portal stays", async () => {
   const s = setup({ serverComesBack: () => false });
   const from = s.head();

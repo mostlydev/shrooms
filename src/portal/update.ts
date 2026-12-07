@@ -138,12 +138,15 @@ export class PortalUpdater {
     if (reason) throw new ProtocolError("target_active", `${reason}.`);
   }
 
+  private plain = false;
+
   /** True while an install or its rollback is under way: nothing may restart the portal under it. */
   installing(): boolean { return this.phase === "installing"; }
 
   /** The update section of the portal's own state, or null where this installation is never updated this way. */
   view(): Record<string, unknown> | null {
-    if (!isPlainCheckout(this.options.root)) return null;
+    // Asked once it holds: git rewrites the checkout's files while an update installs.
+    if (!(this.plain ||= isPlainCheckout(this.options.root))) return null;
     const reason = this.unavailable();
     const plan = this.plan;
     const item = (action: string, args: Record<string, string>, label: string, effect: string, note = "") => ({

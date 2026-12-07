@@ -36,6 +36,8 @@ changes will be called out under **Breaking changes**.
 ### Fixed
 
 - A headless worker resumed after an enrolment turn that was cut short is prompted to join again, where it used to sit unprompted and stop after two minutes. A running enrolment turn gets up to ten minutes before the worker counts as never joined, so a harness that compacts a resumed conversation first can still join. A worker stopped for not joining is held as `bootstrap_failed` and shown with its remedy, where a second attempt used to end stopped with no reason.
+- The Orrery portal page draws when the browser gives it no animation frames, as for a page in a background tab or in some headless browsers. It waited for a frame that never came and stayed blank.
+- The portal's Update panel stays in place while an update is installing.
 - `tt room archive` and `tt room remove` clear ended and lost members by room id, name or path, even when the folder is gone. For running members the commands show a confirmation and use the same stop and removal flow as the portal.
 - The rooms server delivers unread requests after an earlier delivery is acknowledged or released unwritten, without waiting for another sender. `tt room replies` shows pending server delivery when the request is still unread.
 - **A mistyped acknowledgement no longer silences a worker.** A delivered message shows an ack token and, for a request, a reply id on the same line. Running `tt ack` with the reply id used to fail, the delivery stayed open, and the server sent that worker nothing further. `tt ack` now accepts the reply id of a request in the session's own open delivery and acknowledges that delivery.
