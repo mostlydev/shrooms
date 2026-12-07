@@ -102,7 +102,8 @@ type ActionInput =
         keeper_inbox?: string;
       };
     }
-  | { name: "room.archive" | "room.restore" | "room.reopen"; args: { room_id: string } }
+  | { name: "room.archive" | "room.restore"; args: { room_id: string } }
+  | { name: "room.reopen"; args: { room_id: string; attempt: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
@@ -255,8 +256,13 @@ function parseRequest(name: ActionName, value: unknown): Request {
       };
       break;
     }
+    case "room.reopen": {
+      // The shutdown the operator was shown: a later one is not what was confirmed.
+      const args = object(root.args, ["room_id", "attempt"]);
+      input = { name, args: { room_id: scope(args), attempt: string(args, "attempt", 128) } };
+      break;
+    }
     case "room.archive":
-    case "room.reopen":
     case "room.restore": {
       const args = object(root.args, ["room_id"]);
       input = { name, args: { room_id: scope(args) } };
@@ -576,7 +582,7 @@ export class PortalActions {
       return { room_id: room.room_id, archived_at: room.archived_at ?? null };
     }
     if (input.name === "room.reopen") {
-      const room = reopenDownRoom(this.roomCommands(), this.dataDir, this.operator, { room_id: input.args.room_id });
+      const room = reopenDownRoom(this.roomCommands(), this.dataDir, this.operator, input.args);
       return { room_id: room.room_id, lifecycle: room.lifecycle ?? null };
     }
     if (input.name === "room.delete") {

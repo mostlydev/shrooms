@@ -39,10 +39,11 @@ export function changeRoomArchive(commands: TalkingStickCommands, dataDir: strin
 /**
  * Opens a room that was shut down, as `rooms up` does before it starts anyone:
  * under the folder's launch lock, and only while the room is still down and
- * not moving. It starts no workers and restores no archive.
+ * not moving, and only for the shutdown the caller saw. It starts no workers
+ * and restores no archive.
  */
 export function reopenDownRoom(commands: TalkingStickCommands, dataDir: string, identity: DerivedIdentity,
-  input: { room_id: string }) {
+  input: { room_id: string; attempt: string }) {
   const { room } = commands.getRoomState({ room_id: input.room_id, read_only: true });
   const unlock = acquireLaunchLock(dataDir, room.canonical_path);
   try {
@@ -53,7 +54,8 @@ export function reopenDownRoom(commands: TalkingStickCommands, dataDir: string, 
       throw new ProtocolError("target_active", current.room.lifecycle
         ? "The room is still shutting down. Wait until it is down." : "The room is not down.");
     }
-    commands.activateRoom(room.room_id, identity.agent_id, identity.process_metadata);
+    // The room's own transaction refuses a shutdown other than the one that was confirmed.
+    commands.activateRoom(room.room_id, identity.agent_id, identity.process_metadata, input.attempt);
     return commands.getRoomState({ room_id: input.room_id, read_only: true }).room;
   } finally { unlock(); }
 }

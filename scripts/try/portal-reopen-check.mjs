@@ -114,5 +114,6 @@ assert(!find(after, beta).agents.some(agent => agent.worker_id === "fixture-beta
 assert(find(after, alpha).agents.some(agent => agent.worker_id === "fixture-alpha"), "alpha and its worker must be untouched");
 const again = await run(offer, true, 409);
 assert.equal(again.code, "target_active", "A second reopen of an open room is refused");
+assert.equal(typeof offer.args.attempt, "string", "The confirmation must name the shutdown it is for");
 console.log("PASS Reopen room: one confirmed step opened beta again with its keeper; no worker was started, " +
   "alpha was not touched, and a repeat is refused");

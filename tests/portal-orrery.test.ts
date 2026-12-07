@@ -1366,12 +1366,12 @@ test("a down room says so under its name and points at Reopen room in its menu",
   const snapshot = fixtureSnapshot();
   const down = snapshot.rooms[0] as Record<string, unknown>;
   down.state = "down";
-  down.management_menu = [{ action: "room.reopen", args: { room_id: "room-a" }, label: "Reopen room", enabled: true, reason: null,
+  down.management_menu = [{ action: "room.reopen", args: { room_id: "room-a", attempt: "attempt-1" }, label: "Reopen room", enabled: true, reason: null,
     effect: "Reopen alpha", note: "The room opens again. No members are started: add or resume them afterwards." }];
   const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "room.reopen", confirm: true }] });
   await t.click(t.byKey("room:room-a")!);
   expect(t.byKey("room-down-note")!._text).toBe(" · Room down · Reopen room in the ⋯ menu");
-  // The menu entry asks first, then sends the room's id and nothing else.
+  // The menu entry asks first, then sends the room and the shutdown it was shown for.
   await t.click(t.byKey("manage-trigger:room|room-a|room-a")!);
   const entry = () => findAll(t.roots(), node => node.tag === "button" && /Reopen/.test(node._text))[0]!;
   expect(entry()._text).toBe("Reopen room");
@@ -1379,7 +1379,7 @@ test("a down room says so under its name and points at Reopen room in its menu",
   expect(t.calls).toHaveLength(0);
   expect(entry()._text).toBe("Reopen alpha");
   await t.click(entry());
-  expect(t.calls).toEqual([{ name: "room.reopen", args: { room_id: "room-a" }, options: { confirmed: true } }]);
+  expect(t.calls).toEqual([{ name: "room.reopen", args: { room_id: "room-a", attempt: "attempt-1" }, options: { confirmed: true } }]);
 
   // An open room has no such line.
   await t.pushFrame("room", { ...down, state: "open", management_menu: [] });
