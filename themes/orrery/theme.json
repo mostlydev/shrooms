@@ -32,6 +32,7 @@
       "worker.pause",
       "worker.stop",
       "worker.remove",
+      "worker.stop_remove",
       "room.delete",
       "room.close",
       "room.archive",

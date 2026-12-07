@@ -1,3 +1,4 @@
+import { workerRemovalFingerprint } from "./portal/worker-removal.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
 import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
@@ -266,7 +267,17 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       const member = members.get(agent.id);
       if (record) {
         shownWorkers.add(record.worker_id);
-        return { ...agent, menu: workerManagementMenu(room.room_id, record) };
+        const menu = workerManagementMenu(room.room_id, record);
+        const run = record.generation;
+        if (member && record.desired !== "stopped" && run?.ended_at === null && record.generation_process_started_at && !record.pane_handoff) {
+          menu.push(menuItem("worker.stop_remove", { room_id: room.room_id, worker_id: record.worker_id,
+            agent_id: member.agent_id, joined_at: member.joined_at,
+            worker: workerRemovalFingerprint(record, run, record.generation_process_started_at) },
+          "Remove", server.kind === "ready" && server.daemon === "running" ? null : "Rooms server stopped",
+          `Stop and remove ${member.display_name || shortMemberLabel(member.agent_id)}`,
+          "This stops the worker, interrupting any work in progress, then removes it from this room."));
+        }
+        return { ...agent, menu };
       }
       const menu = member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },

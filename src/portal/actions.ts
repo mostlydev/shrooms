@@ -1,3 +1,4 @@
+import { stopAndRemovePortalWorker, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive } from "../room-archive.js";
 import { closePortalRoom, retirePortalRoom } from "./room-management.js";
@@ -52,6 +53,7 @@ const actionInfo = {
   "worker.pause": true,
   "worker.stop": true,
   "worker.remove": true,
+  "worker.stop_remove": true,
   "portal.restart": false,
   "portal.update.check": false,
   "portal.update.build": false,
@@ -119,6 +121,7 @@ type ActionInput =
   | { name: "portal.update.build" | "portal.update.discard"; args: { to: string } }
   | { name: "portal.update.install"; args: { from: string; to: string; confirm: string } }
   | { name: "worker.ack_reminder"; args: { room_id: string; worker_id: string; token: string } }
+  | { name: "worker.stop_remove"; args: WorkerRemoval }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
 
@@ -301,6 +304,17 @@ function parseRequest(name: ActionName, value: unknown): Request {
       const token = string(args, "token", 64);
       if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new ProtocolError("invalid_input", "Invalid token.");
       input = { name, args: { room_id: scope(args), worker_id, token } };
+      break;
+    }
+    case "worker.stop_remove": {
+      const args = object(root.args, ["room_id", "worker_id", "agent_id", "joined_at", "worker"]);
+      const worker_id = string(args, "worker_id", 48);
+      const worker = string(args, "worker", 16);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id) || !/^[a-f0-9]{16}$/.test(worker)) {
+        throw new ProtocolError("invalid_input", "Invalid worker confirmation.");
+      }
+      input = { name, args: { room_id: scope(args), worker_id, worker,
+        agent_id: string(args, "agent_id"), joined_at: string(args, "joined_at", 64) } };
       break;
     }
     case "worker.remove": {
@@ -570,6 +584,9 @@ export class PortalActions {
     }
     if (input.name === "worker.ack_reminder") {
       return steerHeldDeliveryFromPortal(this.dataDir, this.operator, input.args, { now: this.now });
+    }
+    if (input.name === "worker.stop_remove") {
+      return stopAndRemovePortalWorker(this.roomCommands(), this.dataDir, this.operator, input.args, { now: this.now });
     }
     if (input.name === "worker.remove") {
       const root = inspectServerState(this.dataDir);

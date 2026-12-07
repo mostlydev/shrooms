@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -13,12 +15,13 @@ import type { PortalStreamEnvelope } from "../src/portal/stream.js";
 import { discoverSwitchableBuiltinThemes, loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
 import { prepareServerRoot } from "../src/server/root.js";
-import { getCurrentProcessStartedAt } from "../src/process-utils.js";
+import { createSystemProcessInspector, getCurrentProcessStartedAt } from "../src/process-utils.js";
 
 import { serverPaths } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { readBuildInfo } from "../src/build-info.js";
 import { PortalUpdater } from "../src/portal/update.js";
+import { workerRemovalFingerprint } from "../src/portal/worker-removal.js";
 import { updateCheckoutFixture } from "./fixtures/update-checkout.js";
 
 const AT = "2026-12-05T10:00:00.000Z";
@@ -1500,6 +1503,72 @@ test("room management removes only the selected member or stopped worker and con
   expect(service.listRooms({ read_only: true }).rooms.some(item => item.room_id === beta.room_id)).toBe(true);
   expect(fs.readFileSync(path.join(cwd, "package.json"), "utf8")).toBe("{}");
 });
+
+test("confirmed member removal proves the exact worker exited before removing its record and member", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const peer = makeRoomDir("beta");
+  const otherRoom = service.openRoom({ context_path: peer }).room_id;
+  const processFixture = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const pid = processFixture.pid!;
+  const exit = once(processFixture, "exit");
+  cleanups.push(async () => { processFixture.kill(); await exit; });
+  const started = createSystemProcessInspector().inspect(pid)?.startTime;
+  expect(started).toBeTruthy();
+  const host = os.hostname();
+  const { room_id } = service.joinPath({ context_path: cwd, agent_id: "codex:exact", process_metadata: {
+    session_kind: "harness_cli", harness_name: "codex", harness_session_id: "harness:exact",
+    host_id: host, harness_host_id: host, harness_pid: pid, harness_process_started_at: started!
+  } });
+  const pathInfo = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(pathInfo.database);
+  cleanups.push(() => store.close());
+  for (const [worker_id, folder] of [["exact-worker", cwd], ["other-worker", peer]]) {
+    store.addWorker({ worker_id, harness: "codex", cwd: folder, env: [],
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" } }, "human:operator", AT);
+  }
+  store.recordGeneration({ worker_id: "exact-worker", generation: 1, pid, process_started_at: started!,
+    pgid: pid, session_id: "exact", state: "idle", started_at: AT });
+  const run = store.latestGeneration("exact-worker")!;
+  const member = service.getRoomState({ room_id, read_only: true }).members.find(row => row.agent_id === "codex:exact")!;
+  const args = { room_id, worker_id: "exact-worker", agent_id: member.agent_id, joined_at: member.joined_at,
+    worker: workerRemovalFingerprint(store.worker("exact-worker")!, run, run.process_started_at) };
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  let id = 0;
+  const post = (overrides = {}, confirmed = true) => rawRequest(portal.port, {
+    method: "POST", path: "/api/v1/actions/worker.stop_remove",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: String(++id), args: { ...args, ...overrides }, ...(confirmed ? { confirmed } : {}) })
+  });
+  expect((await post({}, false)).status).toBe(409);
+  expect((await post()).body).toContain("The rooms server is not running");
+  fs.writeFileSync(pathInfo.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt(), socket_path: null }));
+  expect((await post({ room_id: otherRoom })).status).toBe(409);
+  expect((await post({ worker: "0123456789abcdef" })).status).toBe(409);
+  store.recordGeneration({ ...run, worker_id: "other-worker", session_id: "other" });
+  expect((await post()).body).toContain("shares a process");
+  store.endGeneration("other-worker", 1, AT, { reason: "fixture" });
+  expect(store.worker("exact-worker")?.desired).toBe("running");
+
+  const removing = post();
+  for (let i = 0; store.worker("exact-worker")?.desired !== "stopped" && i < 200; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  expect(store.worker("exact-worker")?.desired).toBe("stopped");
+  expect(store.latestGeneration("exact-worker")?.ended_at).toBeNull();
+  expect(service.getRoomState({ room_id, read_only: true }).members).toEqual(expect.arrayContaining([expect.objectContaining({ agent_id: member.agent_id })]));
+  // Simulate the daemon's completion of the stop request. The portal must not send a signal itself.
+  store.endGeneration("exact-worker", 1, AT, { reason: "fixture stop" });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  expect(store.worker("exact-worker")).not.toBeNull();
+  processFixture.kill();
+  await exit;
+  expect(await removing).toMatchObject({ status: 200 });
+  expect(store.worker("exact-worker")).toBeNull();
+  expect(service.getRoomState({ room_id, read_only: true }).members).not.toEqual(expect.arrayContaining([expect.objectContaining({ agent_id: member.agent_id })]));
+  expect(store.worker("other-worker")?.desired).toBe("running");
+  expect(service.getRoomState({ room_id: otherRoom, read_only: true }).room.room_id).toBe(otherRoom);
+}, 10_000);
 
 test("room.close asks for confirmation, then closes the whole room and reports each member", async () => {
   const { service, dataDir, makeRoomDir } = makeFixture();

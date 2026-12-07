@@ -244,10 +244,10 @@ Archived rooms are listed under **Archived (n)**. Joining or starting an archive
 | **Resume** | On a held worker's line in the needs list | Continues the worker in the same session. |
 | **Restart** | On a **Long tool** or **Waiting input** line in the needs list | Restarts the worker in the same session. Asks first. |
 | **Stop** | The worker's menu | Ends the worker's process. Click twice to confirm. |
-| **Remove** | Same place, once the worker has stopped | Deletes the stopped worker's record. Click twice to confirm. |
+| **Remove** | The running member's own menu, or the worker menu once it has stopped | In Orrery, one confirmation stops and removes a running member. An already stopped worker's record can still be removed separately. |
 | **Remove from room** | The menu of an agent you started in your own terminal | Takes it out of the room. Its terminal stays open. Click twice to confirm. |
 
-A worker's menu shows **Stop** while it runs and **Remove** once it has stopped.
+Use **Stop** to end the worker without deleting its record. **Remove** from a running member's menu interrupts work and removes the member and record only after the exact process has exited.
 In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 
 **Close room** and **Delete room** stop and remove a room's workers for you.
