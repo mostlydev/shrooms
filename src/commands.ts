@@ -403,6 +403,10 @@ export class TalkingStickCommands {
 
   activateRoom(...args: Parameters<TalkingStickService["activateRoom"]>) { return this.service.activateRoom(...args); }
 
+  checkRoomCloseOperator(roomId: string, identity: DerivedIdentity) {
+    return this.service.checkRoomCloseOperator(roomId, identity.agent_id, identity.process_metadata);
+  }
+
   roomCloseRefusal(roomId: string, archive: boolean) { return this.service.roomCloseRefusal(roomId, archive); }
   roomCloseMembers(roomId: string, workerIds?: ReadonlySet<string>) { return this.service.roomCloseMembers(roomId, workerIds); }
   roomCloseRunning(roomId: string) { return this.service.roomCloseRunning(roomId); }

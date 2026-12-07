@@ -539,7 +539,7 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
         "1 open goal and 1 open blocker are discarded. " +
         "Messages, notes, goals and blockers are deleted for good. Folder files stay." }]);
   // The archive confirmation is bound to who is in the room; the delete one also to the open work it discards.
-  const pane = service.getRoomState({ room_id: room.room_id }).members.find(entry => entry.agent_id === "claude:pane")!;
+  const pane = service.roomCloseMembers(room.room_id, new Set(["w1"])).find(entry => entry.agent_id === "claude:pane")!;
   expect(menu()[0]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, run: { generation: 1, started_at: AT } }], [pane]));
   expect(menu()[1]!.args.members).toBe(roomCloseFingerprint([{ worker_id: "w1", created_at: AT, run: { generation: 1, started_at: AT } }], [pane], service.roomCloseOpen(room.room_id)));
   expect(service.roomCloseOpen(room.room_id)).toHaveLength(2);
@@ -564,7 +564,7 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
     expect.stringMatching(/^The room was not closed\. w1 did not stop/)]);
   expect(await close("delete", {}, 5_000)).toEqual({ room_id: room.room_id, outcome: "deleted", members: [
     { id: "claude:pane", label: "claude pane", result: "removed from the room", told: "not reached" },
-    { id: "w1", label: "claude worke", result: "stopped and removed", told: "not reached" }] });
+    { id: "w1", label: "claude worke", result: "stopped and removed" }] });
   expect(service.listRooms({ read_only: true, include_archived: true }).rooms.map(entry => entry.room_id)).toEqual([beta.room_id]);
   expect(store.worker("w1")).toBeNull();
   // Another room's worker and member are not touched, and no file in the folder is.
@@ -596,7 +596,7 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   expect(members()).not.toContain("claude:pane");
   expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 5, event_types: ["message_sent"] }))
     .toMatchObject([{ payload: { body: "Kept in the archive" } },
-      { from_agent_id: "human:fixture:chat:observer", payload: { recipients: ["claude:pane", "claude:worker"],
+      { from_agent_id: "human:fixture:chat:observer", to_agent_id: "claude:pane", payload: {
         body: expect.stringMatching(/^The operator is closing this room\. Its workers are about to be stopped/) } }]);
 });
 

@@ -10,6 +10,7 @@ import { detectVisitorReturnAddress } from "../native-wake.js";
 import { requestKeeperApproval, type ApprovalPrompter } from "../keeper-approval.js";
 import { approveRoomKeeper, approveSetKeeper, describeSetKeeperOutcome, fulfillKeeperApproval } from "./keeper-approval.js";
 import { setKeeperLines } from "./set-status.js";
+import { handleRoomClose } from "./room-close.js";
 import { handleRoomMove, ROOM_MOVE_USAGE } from "./room-move.js";
 import { formatRoomDown, handleRoomDown, ROOM_DOWN_USAGE } from "./room-down.js";
 import { randomUUID } from "node:crypto";
@@ -59,13 +60,14 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
       return hasOption(parsed, "all") ? listHostRooms(runtime, parsed) : listRooms(runtime, parsed, target);
     }
     case "archive":
+    case "remove": return handleRoomClose(runtime, parsed, action, target, rest);
     case "restore": {
       if (!target || rest.length || hasOption(parsed, "agent")) throw new Error(`Usage: tt room ${action} <room> (no --agent)`);
       const rooms = runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms;
       const room = resolveRoomSelector(rooms, target);
       const result = changeRoomArchive(runtime.commands, resolveDataDir(), deriveCliIdentity(parsed), {
-        room_id: room.room_id, archived: action === "archive" });
-      return printResult(parsed, result, () => `${action === "archive" ? "Archived" : "Restored"} ${roomShortName(room)}.`);
+        room_id: room.room_id, archived: false });
+      return printResult(parsed, result, () => `Restored ${roomShortName(room)}.`);
     }
     case "move": return handleRoomMove(runtime, parsed, target, () => briefTarget(runtime, parsed, undefined, true));
     case "up": {
@@ -78,7 +80,6 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
     case "down": return handleRoomDown(runtime, parsed, () => briefTarget(runtime, parsed, target, hasOption(parsed, "print")));
     case "brief": return briefRoom(runtime, parsed, target);
     case "adopt": return adoptRoom(runtime, parsed, target);
-    case "remove": return removeRoom(runtime, parsed, target);
     case "invite":
       return handleInviteCommand(
         runtime,
@@ -86,7 +87,7 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
         () => briefTarget(runtime, parsed, undefined)
       );
     default:
-      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all|--archived] | archive <room> | restore <room> | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [path] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all|--archived] | archive <room> [--confirm TOKEN] | restore <room> | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [room] [--confirm TOKEN] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
   }
 }
 
@@ -1107,16 +1108,3 @@ function adoptRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
 // notes, so later joins really do resolve to the parent. That matches the
 // existing lifecycle, where the last agent leaving deletes a room. Refuses
 // while any agent is still in the room.
-function removeRoom(runtime: Runtime, parsed: ParsedCommand, target: string | undefined): void {
-  const resolved = resolveContextPath(target ?? process.cwd());
-  const declaration = resolved.declaration;
-  if (!declaration) throw new Error(`No room declaration covers ${resolved.canonical_context_path}.`);
-  const room = runtime.commands.listRooms({}).rooms.find((candidate) =>
-    candidate.canonical_path === resolved.room_path || candidate.canonical_path === declaration.directory);
-  const retired = room ? runtime.commands.retireUnoccupiedRoom({ room_id: room.room_id }).retired : false;
-  const file = declarationFile(declaration.directory);
-  fs.rmSync(file);
-  try { fs.rmdirSync(path.dirname(file)); } catch { /* .talking-stick holds other files */ }
-  printResult(parsed, { status: "removed", declaration: file, retired_room_id: retired ? room?.room_id ?? null : null },
-    () => `Removed ${file}${retired ? ` and deleted room ${room?.room_id} with its events and notes (any chat console on it is detached)` : ""}. New joins use the parent room.`);
-}

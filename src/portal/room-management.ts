@@ -57,19 +57,43 @@ function daemonStatus(dataDir: string): string | null {
   return snapshot.kind === "ready" ? snapshot.daemon : null;
 }
 
+function namesList(names: readonly string[]): string {
+  return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * What a one-step close does to each member, in the sentences its confirmation shows. Members that are
+ * running are told first and interrupted; ones that have already ended are only cleared away. Empty for an empty room.
+ */
+export function closeNote(workers: ReadonlyArray<{ label: string; running: boolean }>, others: ReadonlyArray<{ label: string; live: boolean }>): string {
+  const names = (list: ReadonlyArray<{ label: string }>) => namesList(list.map(entry => entry.label));
+  const [running, stopped] = [workers.filter(worker => worker.running), workers.filter(worker => !worker.running)];
+  const [live, gone] = [others.filter(member => member.live), others.filter(member => !member.live)];
+  const parts: string[] = [];
+  if (running.length) {
+    parts.push(`${names(running)} ${running.length === 1 ? "is" : "are"} told, then stopped and removed; any work in progress is interrupted.`);
+  }
+  if (live.length) {
+    parts.push(`${names(live)} ${live.length === 1 ? "is" : "are"} told and removed from the room; ` +
+      `${live.length === 1 ? "its session stays" : "their sessions stay"} open.`);
+  }
+  if (stopped.length + gone.length) parts.push(`Removes ${names([...stopped, ...gone])}, no longer running.`);
+  return parts.length ? `${parts.join(" ")} ` : "";
+}
+
+export interface RoomCloseWorker { worker_id: string; created_at: string; run: { generation: number; started_at: string } | null }
+
 /**
  * What the operator confirmed: the room's workers, each by its record (an id can be removed and added
  * again, so the record is named by when it was added) and by the run it has going (none for one that has
  * ended; a run is named by its number and start, since numbering restarts with a new record), its other
  * members by the moment they joined, and, for a delete, the open goals and blockers it discards.
  */
-export interface RoomCloseWorker { worker_id: string; created_at: string; run: { generation: number; started_at: string } | null }
-
 export function roomCloseFingerprint(workers: readonly RoomCloseWorker[],
-  members: ReadonlyArray<{ agent_id: string; joined_at: string }>, discarded: readonly string[] = []): string {
+  members: ReadonlyArray<{ agent_id: string; joined_at: string; lost?: true; live?: boolean }>, discarded: readonly string[] = []): string {
   return createHash("sha256").update(JSON.stringify([
     workers.map(worker => JSON.stringify([worker.worker_id, worker.created_at, worker.run?.generation ?? null,
-      worker.run?.started_at ?? null])).sort(), members.map(member => `${member.agent_id}@${member.joined_at}`).sort(), [...discarded].sort()
+      worker.run?.started_at ?? null])).sort(), members.map(member => JSON.stringify([member.agent_id, member.joined_at, Boolean(member.lost), Boolean(member.live)])).sort(), [...discarded].sort()
   ])).digest("hex").slice(0, 16);
 }
 
@@ -78,7 +102,7 @@ export interface RoomCloseResult {
   outcome: "archived" | "deleted";
   /** Each member the close acted on, in the words the operator reads. */
   members: Array<{ id: string; label: string; result: "stopped and removed" | "removed from the room" | "stopped, record left behind";
-    /** Whether the closing notice reached the member. Absent for a worker record with no member in the room. */
+    /** Whether the closing notice reached the member. Absent when there was no running member to notify. */
     told?: RoomCloseTold }>;
   /** Set only when the room closed but some cleanup did not finish: what is left and how to clear it. */
   note?: string;
@@ -112,9 +136,9 @@ export const ROOM_CLOSE_WAIT_MS = 30_000;
  * in the room's folder is.
  */
 export async function closePortalRoom(commands: TalkingStickCommands, dataDir: string,
-  who: { operator: DerivedIdentity; observer: DerivedIdentity },
+  who: { operator: DerivedIdentity; observer?: DerivedIdentity },
   input: { room_id: string; name: string; then: "archive" | "delete"; members: string },
-  options: { now?: () => number; waitMs?: number; pollMs?: number; noticeMs?: number } = {}): Promise<RoomCloseResult> {
+  options: { now?: () => number; waitMs?: number; pollMs?: number; noticeMs?: number; inactiveOnly?: boolean } = {}): Promise<RoomCloseResult> {
   const now = options.now ?? Date.now;
   const at = () => new Date(now()).toISOString();
   const { room } = commands.getRoomState({ room_id: input.room_id, read_only: true });
@@ -154,6 +178,11 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
       // The room must still be what the operator confirmed. Checked now, again after the notice, and in the final write.
       const verify = (still = "") => {
         const current = commands.getRoomState({ room_id: input.room_id, read_only: true }).room;
+        commands.checkRoomCloseOperator(current.room_id, who.operator);
+        if (options.inactiveOnly && (runs().some(worker => worker.run !== null) ||
+            commands.roomCloseAudience(current.room_id).some(member => member.live))) {
+          throw new ProtocolError("invalid_input", "A member is running now. Preview the room again, then confirm.");
+        }
         if (current.canonical_path !== room.canonical_path || roomShortName(current) !== input.name) {
           throw new ProtocolError("invalid_input", `The room changed${still}. Check its name before closing it.`);
         }
@@ -184,12 +213,14 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         throw new ProtocolError("server_not_running",
           `The rooms server is not running, so ${running.map(worker => worker.worker_id).join(", ")} cannot be stopped. Start it, then close the room.`);
       }
-      // Everyone hears it first, through their usual wake path, so nobody just loses the room.
+      // Running members hear it first through their usual wake path. Ended and lost members are just cleared.
       const audience = commands.roomCloseAudience(input.room_id);
+      const noticeRecipients = audience.filter(member => member.live);
+      const observer = who.observer ?? who.operator;
       const toldBy = new Map<string, RoomCloseTold>();
-      const tell = async (body: string) => commands.sendMessageAndWake(who.observer,
-        { room_id: input.room_id, body, to_agent_ids: audience.slice(0, 64).map(member => member.agent_id) });
-      if (audience.length) {
+      const tell = async (body: string) => commands.sendMessageAndWake(observer,
+        { room_id: input.room_id, body, to_agent_ids: noticeRecipients.slice(0, 64).map(member => member.agent_id) });
+      if (noticeRecipients.length) {
         try {
           const sent = await tell(`The operator is ${input.then === "archive" ? "closing" : "deleting"} this room.` +
             " Its workers are about to be stopped and its other members removed. Save what you can now. No reply is needed.");
@@ -248,7 +279,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         // The room's side is one write: the members leave and the room is archived or deleted, or nothing changes.
         // It runs under the server's write lock, taken first as archive and delete do, with the stopped records
         // checked under that lock, so no worker of this room can change or start while the room commits.
-        const closeRoomSide = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: who.observer.agent_id,
+        const closeRoomSide = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: observer.agent_id,
           operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata, members: others, worker_ids: recordIds(),
           verify: () => verify(", so it is still open and nothing was removed") });
         if (store) {
@@ -265,7 +296,8 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
           });
         } else closeRoomSide();
         for (const member of others) {
-          results.push({ id: member.agent_id, label: member.label, result: "removed from the room", told: told(member.agent_id) });
+          results.push({ id: member.agent_id, label: member.label, result: "removed from the room",
+            ...(member.live ? { told: told(member.agent_id) } : {}) });
         }
       } catch (error) {
         // A refusal after stops began says exactly which workers this attempt stopped.
@@ -282,7 +314,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
       // separate step: one that fails is reported, and the record can be removed again later.
       for (const worker of workers) {
         const member = audience.find(entry => entry.worker_id === worker.worker_id);
-        const entry = { id: worker.worker_id, label: member?.label ?? worker.worker_id, ...(member ? { told: told(member.agent_id) } : {}) };
+        const entry = { id: worker.worker_id, label: member?.label ?? worker.worker_id, ...(member?.live ? { told: told(member.agent_id) } : {}) };
         try {
           if (!store || root.kind !== "ready") throw new Error("Worker state is unavailable.");
           removeStoppedWorker(store, workerStateDirectory(root.root), worker.worker_id, who.operator.agent_id, at(), current => {
