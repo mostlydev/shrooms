@@ -296,6 +296,7 @@ function makeDom() {
     get activeElement() { return active; },
     getElementById: (id: string) => byId.get(id) ?? null,
     createElement: (tag: string) => makeNode(tag),
+    createTextNode: (value: string) => { const node = makeNode("#text"); node._text = String(value); return node; },
     createElementNS: (ns: string, tag: string) => makeNode(tag, ns),
     addEventListener: (name: string, fn: (event: unknown) => void) => { (documentListeners[name] ??= []).push(fn); }
   };
@@ -400,6 +401,8 @@ async function loadTheme(options: {
   snapshot?: ReturnType<typeof fixtureSnapshot>; confirm?: () => boolean;
   metaThemes?: Array<{ name: string; title: string }>;
   initialHandoff?: Record<string, unknown>;
+  // Values already in the tab's storage when the page loads.
+  storage?: Record<string, string>;
   // Answers GET /api/v1/keepers/<alias>/messages; by default an empty conversation for the keeper's inbox.
   keeperHistory?: KeeperHistory;
   // Answers GET /api/v1/folders?q=...
@@ -496,6 +499,7 @@ async function loadTheme(options: {
   const storage = new Map<string, string>();
   if (token) storage.set("rooms.portal.token", token);
   if (options.initialHandoff) storage.set("rooms.portal.view", JSON.stringify(options.initialHandoff));
+  for (const [key, value] of Object.entries(options.storage ?? {})) storage.set(key, value);
   const replaced: string[] = [];
   const sandbox: Record<string, unknown> = {
     document: dom.document,
@@ -1573,9 +1577,10 @@ test("the keeper view shows the private conversation oldest first and follows th
   const bodies = () => rows().map(row => findAll([row], hasClass("msg-body"))[0]!);
   const delivery = () => rows().map(row => findAll([row], hasClass("msg-delivery")).map(node => node._text).join(""));
   expect(who()).toEqual(["you", "keeper-one", "you", "you", "you"]);
-  expect(bodies().map(node => node._text)).toEqual(["<b>Is the sample green?</b>", "It is green.", "Anything else?", "Still there?", "Last one"]);
-  // Bodies are text only: markup stays as written and makes no elements.
-  expect(bodies().every(node => node.children.length === 0)).toBe(true);
+  expect(bodies().map(node => node.textContent)).toEqual(["<b>Is the sample green?</b>", "It is green.", "Anything else?", "Still there?", "Last one"]);
+  // Bodies are text only: markup stays as written and makes no element of its own, only the paragraph holding it.
+  expect(bodies().every(node => node.children.length === 1 && node.children[0]!.tag === "p" &&
+    node.children[0]!.children.every(child => child.tag === "#text"))).toBe(true);
   // The operator's questions carry their delivery word; a null delivery shows nothing, and a reply none.
   expect(delivery()).toEqual(["delivered", "", "", "held", "refused"]);
   expect(rows().map(row => findAll([row], hasClass("msg-time"))[0]!._text))
@@ -1592,7 +1597,7 @@ test("the keeper view shows the private conversation oldest first and follows th
   // A reply on the stream is added at the end; nothing is read again.
   await t.pushFrame("keeper_message", { alias: "keeper-one", message: keeperMessage(6, "reply", "Now it is.", null, 0) });
   expect(who()).toEqual(["you", "keeper-one", "you", "you", "you", "keeper-one"]);
-  expect(bodies().at(-1)!._text).toBe("Now it is.");
+  expect(bodies().at(-1)!.textContent).toBe("Now it is.");
   expect(t.keeperReads).toEqual(["keeper-one"]);
   expect(t.threadCalls).toEqual(["load keeper-one"]);
   assertNoFullIdsInText(t.roots());
@@ -1621,7 +1626,7 @@ test("a conversation that cannot be read says so and leaves the keeper view work
   expect(t.dom.byId.get("compose-body")!.attributes.get("aria-label")).toBe("Private message to keeper keeper-one");
   // A reply that arrives on the stream still shows.
   await t.pushFrame("keeper_message", { alias: "keeper-one", message: keeperMessage(7, "reply", "Here now.", null, 0) });
-  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-msg")).map(row => findAll([row], hasClass("msg-body"))[0]!._text))
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-msg")).map(row => findAll([row], hasClass("msg-body"))[0]!.textContent))
     .toEqual(["Here now."]);
   expect(t.keeperReads).toEqual(["keeper-one"]);
 });
@@ -4976,4 +4981,134 @@ test("the update panel walks check, build and a confirmed install, and asks agai
   expect(view.byKey("portal-update:portal.update.check")!.disabled).toBe(true);
   await view.click(toggle());
   expect(panelOf(view)).toBeUndefined();
+});
+
+// ── Room chat: message text, sender colours and the sheet's width ─────────
+
+test("a room message is drawn from its text alone: marks become elements, tags stay text, links are fenced", async () => {
+  const t = await loadTheme();
+  await t.click(t.byKey("room:room-a")!);
+  const hostile = "## Plan\n\n- **one** `x<y>`\n- two\n\n<script>alert(1)</script> <img src=x onerror=alert(1)>\n" +
+    "[docs](https://example.test/a) [bad](javascript:alert(1)) @codex and @nobody\n\n```\n<b>raw</b>\n```";
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 9, from: "codex:5e6f7a8b", body: hostile } });
+  const row = findAll([t.dom.byId.get("sheet-body")!], node => node.attributes.get("data-message-seq") === "9")[0]!;
+  const body = findAll([row], hasClass("msg-body"))[0]!;
+  const tags = new Set<string>();
+  walk(body, node => { tags.add(node.tag); });
+  // Only the elements the renderer makes. Nothing a message says adds one.
+  expect([...tags].sort()).toEqual(["#text", "a", "br", "code", "div", "li", "p", "pre", "span", "strong", "ul"]);
+  expect(body.textContent).toContain("<script>alert(1)</script> <img src=x onerror=alert(1)>");
+  expect(body.textContent).toContain("[bad](javascript:alert(1))");
+  expect(findAll([body], node => node.tag === "pre")[0]!.textContent).toBe("<b>raw</b>");
+  expect(findAll([body], hasClass("md-code")).map(node => node.textContent)).toEqual(["x<y>"]);
+  expect(findAll([body], node => node.tag === "strong").map(node => node.textContent)).toEqual(["one"]);
+  expect(findAll([body], node => node.tag === "li").map(node => node.textContent)).toEqual(["one x<y>", "two"]);
+  // A heading in a message is a bold line, never a heading of the page.
+  expect(findAll([body], hasClass("md-h")).map(node => [node.tag, node.textContent])).toEqual([["p", "Plan"]]);
+  // One link, to the plain web address, opened apart from the portal and told nothing about it.
+  const links = findAll([body], node => node.tag === "a");
+  expect(links.map(link => [...link.attributes.entries()].sort())).toEqual([[["href", "https://example.test/a"],
+    ["rel", "noopener noreferrer"], ["target", "_blank"]]]);
+  // No attribute anywhere in the message is one a message could use to run something.
+  walk(body, node => { for (const name of node.attributes.keys()) expect(["href", "rel", "target"]).toContain(name); });
+  // The mention of a member here takes that member's colour. One that names nobody is plain text.
+  expect(findAll([body], hasClass("msg-mention")).map(node => [node.className, node.textContent])).toEqual([["msg-mention tone-codex", "@codex"]]);
+  expect(body.textContent).toContain("@nobody");
+});
+
+test("each sender has its own colour on its name and bar, and the operator's own messages stay filled", async () => {
+  const t = await loadTheme();
+  await t.click(t.byKey("room:room-a")!);
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 9, from: "codex:5e6f7a8b", body: "Reviewed." } });
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 10, from: "zed:00000001", body: "Hello." } });
+  const rows = findAll([t.dom.byId.get("sheet-body")!], hasClass("msg"));
+  expect(rows.map(row => row.className.replace(/^msg ?/, ""))).toEqual(["tone-claude", "is-human tone-human", "tone-codex",
+    expect.stringMatching(/^tone-spare-[123]$/)]);
+  // The time is its own quiet element beside the name.
+  expect(rows.map(row => findAll([row], hasClass("msg-time")).length)).toEqual([1, 1, 1, 1]);
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  for (const tone of ["claude", "codex", "grok", "agy", "opencode", "human", "spare-1", "spare-2", "spare-3"]) {
+    expect(css).toContain(`.tone-${tone} { --tone: var(--who-${tone}); }`);
+  }
+  expect(css).toMatch(/\.msg-from \{ color: var\(--tone\);/);
+  expect(css).toMatch(/\.msg-mention \{ color: var\(--tone\);/);
+  expect(css).toMatch(/\.msg \{[^}]*border-left: 3px solid var\(--tone\);/);
+});
+
+test("sender colours reach 4.5:1 on a message in both schemes", () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
+  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
+  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
+    const bgA = parseColor(vars["bg-a"]!);
+    const sheet = over(parseColor(vars["glass-strong"]!), bgA);
+    const fill = parseColor(vars["msg-fill"]!);
+    // A message sits on the sheet, or on the page itself in a narrow window. The operator's own is tinted.
+    const surfaces = [over(fill, sheet), over(fill, bgA), over(parseColor(vars["accent-soft"]!), sheet)];
+    for (const token of ["who-claude", "who-codex", "who-grok", "who-agy", "who-opencode", "who-human", "who-spare-1", "who-spare-2", "who-spare-3", "accent"]) {
+      const worst = Math.min(...surfaces.map(bg => contrast(vars[token]!, bg)));
+      expect(worst, `${scheme} ${token} on a message`).toBeGreaterThanOrEqual(4.5);
+    }
+    // The quiet time is text-3 on a member's message; the operator's own tinted one uses text-2, checked above.
+    expect(Math.min(...surfaces.slice(0, 2).map(bg => contrast(vars["text-3"]!, bg))), `${scheme} time`).toBeGreaterThanOrEqual(4.5);
+  }
+});
+
+test("the sheet is resized from its left edge by dragging or by keys, within limits, and the width is kept for the tab", async () => {
+  const t = await loadTheme();
+  await t.click(t.byKey("room:room-a")!);
+  const grip = findAll([t.dom.byId.get("sheet")!], hasClass("sheet-grip"))[0]!;
+  const width = () => t.dom.document.body.styles.get("--sheet-w");
+  const fire = (name: string, event: Record<string, unknown> = {}) => {
+    for (const fn of grip.listeners[name] ?? []) fn({ preventDefault() {}, ...event });
+  };
+  expect([grip.attributes.get("role"), grip.attributes.get("aria-orientation"), grip.attributes.get("tabindex"), grip.attributes.get("aria-label")])
+    .toEqual(["separator", "vertical", "0", "Panel width"]);
+  expect(width()).toBe("444px");
+  expect([grip.attributes.get("aria-valuemin"), grip.attributes.get("aria-valuenow"), grip.attributes.get("aria-valuemax")]).toEqual(["360", "444", "820"]);
+  // Dragging the edge left widens the sheet; nothing is kept until the drag ends.
+  fire("pointerdown", { clientX: 800, button: 0 });
+  fire("pointermove", { clientX: 700 });
+  expect(width()).toBe("544px");
+  expect(t.storage.get("rooms.portal.pref.orrery.sheet-width")).toBeUndefined();
+  fire("pointerup");
+  expect(t.storage.get("rooms.portal.pref.orrery.sheet-width")).toBe("544");
+  // A move after the drag ended does nothing.
+  fire("pointermove", { clientX: 100 });
+  expect(width()).toBe("544px");
+  // Keys move the edge the way the arrows point, and stop at the limits.
+  fire("keydown", { key: "ArrowLeft" });
+  expect(width()).toBe("568px");
+  fire("keydown", { key: "ArrowRight" });
+  fire("keydown", { key: "ArrowRight" });
+  expect(width()).toBe("520px");
+  fire("keydown", { key: "Home" });
+  expect(width()).toBe("820px");
+  fire("keydown", { key: "ArrowLeft" });
+  expect(width()).toBe("820px");
+  fire("keydown", { key: "End" });
+  expect(width()).toBe("360px");
+  fire("pointerdown", { clientX: 800, button: 0 });
+  fire("pointermove", { clientX: 2000 });
+  fire("pointerup");
+  expect(width()).toBe("360px");
+  expect(grip.attributes.get("aria-valuenow")).toBe("360");
+  fire("keydown", { key: "a" });
+  expect(width()).toBe("360px");
+  // A double click returns to the usual width.
+  fire("dblclick");
+  expect(width()).toBe("444px");
+  expect(t.storage.get("rooms.portal.pref.orrery.sheet-width")).toBe("444");
+});
+
+test("a kept sheet width is used on load, and one that is not a sensible number is ignored", async () => {
+  const kept = await loadTheme({ storage: { "rooms.portal.pref.orrery.sheet-width": "600" } });
+  expect(kept.dom.document.body.styles.get("--sheet-w")).toBe("600px");
+  // A narrower window holds the kept width within what leaves the map room.
+  const small = await loadTheme({ storage: { "rooms.portal.pref.orrery.sheet-width": "900" }, width: 1000 });
+  expect(small.dom.document.body.styles.get("--sheet-w")).toBe("540px");
+  for (const bad of ["wide", "-5", "99999", "<script>", ""]) {
+    const t = await loadTheme({ storage: { "rooms.portal.pref.orrery.sheet-width": bad } });
+    expect(t.dom.document.body.styles.get("--sheet-w"), bad).toBe("444px");
+  }
 });

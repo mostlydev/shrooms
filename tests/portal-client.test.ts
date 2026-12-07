@@ -1357,3 +1357,120 @@ test("chat completions keep short labels by default and disambiguate colliding h
   expect(globalKick.map(i => i.label)).toEqual(["claude aaaa1", "claude bbbb", "claude aaaa", "claude cccc"]);
   expect(new Set(globalKick.map(i => i.label.toLowerCase())).size).toBe(4);
 });
+
+// ── Message text ──────────────────────────────────────────────────────────
+
+type Inline = { t: string; v?: string; name?: string; href?: string; c?: Inline[] };
+type Block = { type: string; level?: number; text?: string; lang?: string; start?: number; inline?: Inline[];
+  items?: Array<{ depth: number; inline: Inline[] }> };
+const md = client as unknown as {
+  markdown(text: unknown): Block[]; safeLinkHref(href: unknown): string; senderTone(member: unknown): string;
+  mentionTone(name: string, room: Room | null): string;
+};
+/** Every node of a parsed message, however deeply nested. */
+function inlineParts(blocks: Block[]): Inline[] {
+  const out: Inline[] = [];
+  const visit = (parts: Inline[] = []) => { for (const part of parts) { out.push(part); visit(part.c); } };
+  for (const block of blocks) { visit(block.inline); for (const item of block.items ?? []) visit(item.inline); }
+  return out;
+}
+const plain = (blocks: Block[]) => inlineParts(blocks).filter(part => part.t === "text" || part.t === "code").map(part => part.v).join("");
+
+test("message text is parsed into the few marks chat uses", () => {
+  expect(md.markdown("Plain **bold** and *leaning* with `code` here.")).toEqual([{ type: "p", inline: [
+    { t: "text", v: "Plain " }, { t: "b", c: [{ t: "text", v: "bold" }] }, { t: "text", v: " and " },
+    { t: "i", c: [{ t: "text", v: "leaning" }] }, { t: "text", v: " with " }, { t: "code", v: "code" }, { t: "text", v: " here." }] }]);
+  expect(md.markdown("## Plan\n\n- one\n  - nested `x`\n- two\n\n3. third\n4) fourth\n\n> quoted\n\nfirst line\nsecond line")).toEqual([
+    { type: "h", level: 2, inline: [{ t: "text", v: "Plan" }] },
+    { type: "ul", items: [{ depth: 0, inline: [{ t: "text", v: "one" }] },
+      { depth: 1, inline: [{ t: "text", v: "nested " }, { t: "code", v: "x" }] }, { depth: 0, inline: [{ t: "text", v: "two" }] }] },
+    { type: "ol", start: 3, items: [{ depth: 0, inline: [{ t: "text", v: "third" }] }, { depth: 0, inline: [{ t: "text", v: "fourth" }] }] },
+    { type: "quote", inline: [{ t: "text", v: "quoted" }] },
+    // A single line break inside a paragraph is kept, as chat messages are written.
+    { type: "p", inline: [{ t: "text", v: "first line" }, { t: "br" }, { t: "text", v: "second line" }] }]);
+  // The dot bullets agents often write make a list too.
+  expect(md.markdown("• first\n• second").map(block => [block.type, block.items?.length])).toEqual([["ul", 2]]);
+  // A fence keeps its lines exactly, and one left open still ends with the message.
+  expect(md.markdown("```ts\nconst a = `<b>`;\n  **not bold**\n```\nafter")).toEqual([
+    { type: "code", lang: "ts", text: "const a = `<b>`;\n  **not bold**" }, { type: "p", inline: [{ t: "text", v: "after" }] }]);
+  expect(md.markdown("```\nleft open")).toEqual([{ type: "code", lang: "", text: "left open" }]);
+  // Marks that do not close, and names with underscores, stay as written.
+  expect(plain(md.markdown("a ** b * c _ d snake_case_name 2*3*4 `open"))).toBe("a ** b * c _ d snake_case_name 2*3*4 `open");
+  expect(md.markdown("\\*not leaning\\*")).toEqual([{ type: "p", inline: [{ t: "text", v: "*not leaning*" }] }]);
+  expect(md.markdown("")).toEqual([]);
+  expect(md.markdown(null)).toEqual([]);
+});
+
+test("message text never becomes markup: tags stay text and only plain web and mail links are kept", () => {
+  const hostile = [
+    "<script>alert(1)</script>", "<img src=x onerror=alert(1)>", "<a href=\"javascript:alert(1)\">x</a>",
+    "<iframe src=\"https://evil.example\"></iframe>", "<svg/onload=alert(1)>", "<b>bold</b>", "&lt;script&gt;",
+    "<style>body{display:none}</style>", "<!-- comment -->"
+  ];
+  for (const text of hostile) {
+    const blocks = md.markdown(text);
+    // The only node kinds a message can ever produce. None of them carries a tag name or an attribute.
+    const kinds = new Set(["text", "code", "b", "i", "link", "mention", "br"]);
+    expect(blocks.every(block => ["p", "h", "ul", "ol", "quote", "code"].includes(block.type)), text).toBe(true);
+    expect(inlineParts(blocks).every(part => kinds.has(part.t)), text).toBe(true);
+    for (const block of blocks) expect(Object.keys(block).every(key => ["type", "inline", "items", "level", "text", "lang", "start"].includes(key))).toBe(true);
+  }
+  expect(plain(md.markdown("<script>alert(1)</script>"))).toBe("<script>alert(1)</script>");
+  expect(plain(md.markdown("**<img src=x onerror=alert(1)>**"))).toBe("<img src=x onerror=alert(1)>");
+
+  // A link is kept only for http, https and mailto. Anything else is left as the text that was typed.
+  const links = (text: string) => inlineParts(md.markdown(text)).filter(part => part.t === "link").map(part => part.href);
+  expect(links("[docs](https://example.test/a?b=1) and [mail](mailto:someone@example.test)"))
+    .toEqual(["https://example.test/a?b=1", "mailto:someone@example.test"]);
+  for (const bad of ["javascript:alert(1)", "JaVaScRiPt:alert(1)", " javascript:alert(1)", "java\tscript:alert(1)",
+    "data:text/html,<script>alert(1)</script>", "vbscript:x", "file:///etc/passwd", "//evil.example", "/relative",
+    "ftp://example.test"]) {
+    expect(links(`[click](${bad})`), bad).toEqual([]);
+    expect(md.safeLinkHref(bad), bad).toBe("");
+  }
+  // An address with a quote or a bracket in it is refused whole. Typed bare, it links only up to that character.
+  expect(md.safeLinkHref("https://example.test/a b")).toBe("");
+  for (const bad of ["https://example.test/\"onmouseover=\"alert(1)", "https://example.test/<script>"]) {
+    expect(md.safeLinkHref(bad), bad).toBe("");
+    expect(links(`[click](${bad})`), bad).toEqual(["https://example.test/"]);
+  }
+  // Another scheme in front of a web address is not followed: only the plain address after it links.
+  expect(md.safeLinkHref("blob:https://example.test/1")).toBe("");
+  expect(links("[click](blob:https://example.test/1)")).toEqual(["https://example.test/1"]);
+  expect(plain(md.markdown("[click](javascript:alert(1))"))).toBe("[click](javascript:alert(1))");
+  expect(md.safeLinkHref("https://example.test/path")).toBe("https://example.test/path");
+  expect(md.safeLinkHref(undefined)).toBe("");
+  // A bare address links itself, without the sentence's closing punctuation.
+  expect(md.markdown("see https://example.test/x). Then")).toEqual([{ type: "p", inline: [{ t: "text", v: "see " },
+    { t: "link", href: "https://example.test/x", c: [{ t: "text", v: "https://example.test/x" }] }, { t: "text", v: "). Then" }] }]);
+  // A link's words are text: marks and addresses inside them are not parsed again.
+  expect(md.markdown("[**x** https://evil.example](https://example.test)")[0]!.inline).toEqual([
+    { t: "link", href: "https://example.test", c: [{ t: "text", v: "**x** https://evil.example" }] }]);
+  // Deep nesting stops rather than recursing without end.
+  expect(() => md.markdown("*".repeat(4000) + "x" + "*".repeat(4000))).not.toThrow();
+  expect(() => md.markdown("[".repeat(3000) + "](https://example.test)")).not.toThrow();
+});
+
+test("an @mention is found on its own, not inside an address or a path", () => {
+  const mentions = (text: string) => inlineParts(md.markdown(text)).filter(part => part.t === "mention").map(part => part.name);
+  expect(mentions("@codex please, and @claude:1a2b. Also (@grok)")).toEqual(["codex", "claude:1a2b", "grok"]);
+  expect(mentions("mail someone@example.test, path a/@b, code `@codex`, twice @@x")).toEqual([]);
+});
+
+test("a sender keeps one colour, and a mention takes the colour of the member it names", () => {
+  expect(["claude:1", "codex:2", "grok:3", "agy:4", "antigravity:5", "opencode:6", "human:someone"].map(id => md.senderTone(id)))
+    .toEqual(["claude", "codex", "grok", "agy", "agy", "opencode", "human"]);
+  // Anyone else gets one of the spare colours, the same one each time.
+  expect(md.senderTone("zed:9")).toMatch(/^spare-[123]$/);
+  expect(md.senderTone("zed:9")).toBe(md.senderTone({ id: "zed:9" }));
+  expect(md.senderTone("")).toBe("");
+  const here: Room = { id: "r", name: "r", agents: [{ id: "claude:aaaa1111" }, { id: "claude:bbbb2222" }, { id: "codex:cccc3333" }] };
+  expect(md.mentionTone("codex", here)).toBe("codex");
+  expect(md.mentionTone("claude", here)).toBe("claude");
+  expect(md.mentionTone("claude:aaaa", here)).toBe("claude");
+  expect(md.mentionTone("everyone", here)).toBe("all");
+  // A prefix that names members of different harnesses names no one colour.
+  expect(md.mentionTone("c", here)).toBe("all");
+  expect(md.mentionTone("grok", here)).toBe("");
+  expect(md.mentionTone("codex", null)).toBe("");
+});

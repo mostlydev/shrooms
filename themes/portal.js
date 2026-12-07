@@ -463,6 +463,29 @@
     };
   }
 
+  // A small display choice a theme keeps, such as a panel width. Themes hold no storage of their
+  // own: this is the one place, and it takes short plain values only. It lives where the portal's
+  // token does, so it lasts for this tab across reloads, theme switches and portal restarts.
+  var PREF_PREFIX = "rooms.portal.pref.";
+  var PREF_NAME_RE = /^[a-z][a-z0-9.-]{0,40}$/;
+
+  function preference(name) {
+    if (!PREF_NAME_RE.test(text(name))) return "";
+    try {
+      var stored = root.sessionStorage && root.sessionStorage.getItem(PREF_PREFIX + name);
+      return typeof stored === "string" && stored.length <= 64 ? stored : "";
+    } catch (error) { return ""; }
+  }
+
+  function setPreference(name, value) {
+    if (!PREF_NAME_RE.test(text(name)) || typeof value !== "string" || value.length > 64) return false;
+    try {
+      if (!root.sessionStorage) return false;
+      root.sessionStorage.setItem(PREF_PREFIX + name, value);
+      return true;
+    } catch (error) { return false; }
+  }
+
   function takeHandoff() {
     var storage = root.sessionStorage;
     if (!storage || typeof storage.getItem !== "function") return null;
@@ -2207,7 +2230,241 @@
     return results;
   }
 
+  // ── Message text ────────────────────────────────────────────────────────
+  // Message text is untrusted. It is parsed into a small tree of plain objects and a theme builds
+  // elements from that tree with createElement and textContent only. Nothing in a message is ever
+  // read as HTML: a tag in the text stays text, and a link is kept only for the schemes below.
+
+  var MD_MAX_DEPTH = 6;
+  var MD_LINK_RE = /^(?:https?:\/\/|mailto:)[^\s<>"'`\\\u0000-\u001f\u007f]+$/i;
+  var MD_BARE_URL_RE = /^https?:\/\/[^\s<>"'`\\\u0000-\u001f\u007f]+/i;
+  var MD_MENTION_RE = /^@([A-Za-z0-9][A-Za-z0-9_.:-]*)/;
+  var MD_FENCE_RE = /^ {0,3}(```+|~~~+)\s*([A-Za-z0-9_+.#-]*)\s*$/;
+  var MD_HEADING_RE = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+  var MD_BULLET_RE = /^(\s*)(?:[-*+•])\s+(.*)$/;
+  var MD_ORDERED_RE = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
+  var MD_QUOTE_RE = /^ {0,3}>\s?(.*)$/;
+
+  /** The address a link may open, or "" for anything that is not plain http, https or mailto. */
+  function safeLinkHref(value) {
+    var href = text(value).trim();
+    return MD_LINK_RE.test(href) ? href : "";
+  }
+
+  function mdPushText(out, value) {
+    if (!value) return;
+    var last = out[out.length - 1];
+    if (last && last.t === "text") last.v += value;
+    else out.push({ t: "text", v: value });
+  }
+
+  /** Where a run of `mark` that can close an emphasis begins at or after `from`, or -1. */
+  function mdClosing(source, mark, from) {
+    for (var at = source.indexOf(mark, from); at >= 0; at = source.indexOf(mark, at + 1)) {
+      if (source.charAt(at - 1) === "\\" || /\s/.test(source.charAt(at - 1))) continue;
+      if (mark.length === 1 && (source.charAt(at + 1) === mark || source.charAt(at - 1) === mark)) continue;
+      if (/[A-Za-z0-9]/.test(source.charAt(at + mark.length))) continue;
+      return at;
+    }
+    return -1;
+  }
+
+  /** Inline marks of one run of text: code, bold, italic, links, bare addresses and @mentions. */
+  function markdownInline(source, depth) {
+    var out = [];
+    var level = depth || 0;
+    var index = 0;
+    while (index < source.length) {
+      var ch = source.charAt(index);
+      var rest = source.slice(index);
+      var before = index > 0 ? source.charAt(index - 1) : "";
+      if (ch === "\\" && /[\\`*_\[\]()#@>~-]/.test(source.charAt(index + 1))) {
+        mdPushText(out, source.charAt(index + 1));
+        index += 2;
+        continue;
+      }
+      if (ch === "\n") { out.push({ t: "br" }); index += 1; continue; }
+      if (ch === "`") {
+        var ticks = /^`+/.exec(rest)[0];
+        var end = source.indexOf(ticks, index + ticks.length);
+        while (end >= 0 && source.charAt(end + ticks.length) === "`") end = source.indexOf(ticks, end + ticks.length + 1);
+        if (end >= 0) {
+          var code = source.slice(index + ticks.length, end).replace(/\n/g, " ");
+          if (/^ .* $/.test(code) && code.trim()) code = code.slice(1, -1);
+          out.push({ t: "code", v: code });
+          index = end + ticks.length;
+          continue;
+        }
+        mdPushText(out, ticks);
+        index += ticks.length;
+        continue;
+      }
+      if (level < MD_MAX_DEPTH && (ch === "*" || ch === "_")) {
+        var mark = rest.slice(0, 2) === ch + ch ? ch + ch : ch;
+        // A mark opens at the start of a word and closes at the end of one, so 2*3*4 and snake_case stay as typed.
+        var opens = !/\s/.test(source.charAt(index + mark.length)) && source.charAt(index + mark.length) !== "" &&
+          !/[A-Za-z0-9]/.test(before);
+        var close = opens ? mdClosing(source, mark, index + mark.length + 1) : -1;
+        if (close >= 0) {
+          out.push({ t: mark.length === 2 ? "b" : "i", c: markdownInline(source.slice(index + mark.length, close), level + 1) });
+          index = close + mark.length;
+          continue;
+        }
+        mdPushText(out, mark);
+        index += mark.length;
+        continue;
+      }
+      if (level < MD_MAX_DEPTH && ch === "[") {
+        var link = /^\[([^\[\]\n]{1,400})\]\(\s*([^\s()]{1,2000})\s*\)/.exec(rest);
+        var href = link ? safeLinkHref(link[2]) : "";
+        if (href) {
+          // A link's words are plain text: nothing inside them is read as a mark or another link.
+          out.push({ t: "link", href: href, c: [{ t: "text", v: link[1] }] });
+          index += link[0].length;
+          continue;
+        }
+      }
+      if ((ch === "h" || ch === "H") && !/[A-Za-z0-9]/.test(before)) {
+        var bare = MD_BARE_URL_RE.exec(rest);
+        var address = bare ? bare[0].replace(/[.,;:!?)\]}*_]+$/, "") : "";
+        if (address && safeLinkHref(address)) {
+          out.push({ t: "link", href: address, c: [{ t: "text", v: address }] });
+          index += address.length;
+          continue;
+        }
+      }
+      if (ch === "@" && !/[A-Za-z0-9_@/.]/.test(before)) {
+        var mention = MD_MENTION_RE.exec(rest);
+        var name = mention ? mention[1].replace(/[.:-]+$/, "") : "";
+        if (name) {
+          out.push({ t: "mention", v: "@" + name, name: name });
+          index += name.length + 1;
+          continue;
+        }
+      }
+      mdPushText(out, ch);
+      index += 1;
+    }
+    return out;
+  }
+
+  /**
+   * A message as blocks: paragraphs, headings, lists, quotes and code. Single line breaks inside a
+   * paragraph are kept, because chat messages are written that way.
+   */
+  function markdown(source) {
+    var lines = text(source).replace(/\r\n?/g, "\n").split("\n");
+    var blocks = [];
+    var paragraph = [];
+    function flush() {
+      if (paragraph.length) blocks.push({ type: "p", inline: markdownInline(paragraph.join("\n")) });
+      paragraph = [];
+    }
+    for (var index = 0; index < lines.length; index++) {
+      var line = lines[index];
+      var fence = MD_FENCE_RE.exec(line);
+      if (fence) {
+        flush();
+        var body = [];
+        var closed = false;
+        for (index += 1; index < lines.length; index++) {
+          var end = /^ {0,3}(```+|~~~+)\s*$/.exec(lines[index]);
+          if (end && end[1].charAt(0) === fence[1].charAt(0) && end[1].length >= fence[1].length) { closed = true; break; }
+          body.push(lines[index]);
+        }
+        blocks.push({ type: "code", text: body.join("\n"), lang: fence[2] || "" });
+        if (!closed) break;
+        continue;
+      }
+      if (!line.trim()) { flush(); continue; }
+      var heading = MD_HEADING_RE.exec(line);
+      if (heading) {
+        flush();
+        blocks.push({ type: "h", level: heading[1].length, inline: markdownInline(heading[2]) });
+        continue;
+      }
+      var bullet = MD_BULLET_RE.exec(line);
+      var ordered = bullet ? null : MD_ORDERED_RE.exec(line);
+      if (bullet || ordered) {
+        flush();
+        var kind = bullet ? "ul" : "ol";
+        var list = blocks[blocks.length - 1];
+        if (!list || list.type !== kind || list.open !== index - 1) {
+          list = { type: kind, items: [], open: index };
+          if (ordered) list.start = Number(ordered[2]);
+          blocks.push(list);
+        }
+        var indent = (bullet || ordered)[1].replace(/\t/g, "  ").length;
+        var item = { depth: Math.min(3, Math.floor(indent / 2)), lines: [bullet ? bullet[2] : ordered[3]] };
+        // A line indented under an item continues it.
+        while (index + 1 < lines.length && /^\s+\S/.test(lines[index + 1]) &&
+            !MD_BULLET_RE.test(lines[index + 1]) && !MD_ORDERED_RE.test(lines[index + 1])) {
+          index += 1;
+          item.lines.push(lines[index].trim());
+        }
+        list.items.push(item);
+        list.open = index;
+        continue;
+      }
+      var quote = MD_QUOTE_RE.exec(line);
+      if (quote) {
+        flush();
+        var quoted = [quote[1]];
+        while (index + 1 < lines.length && MD_QUOTE_RE.test(lines[index + 1])) {
+          index += 1;
+          quoted.push(MD_QUOTE_RE.exec(lines[index])[1]);
+        }
+        blocks.push({ type: "quote", inline: markdownInline(quoted.join("\n")) });
+        continue;
+      }
+      paragraph.push(line);
+    }
+    flush();
+    return blocks.map(function (block) {
+      if (block.type !== "ul" && block.type !== "ol") return block;
+      var clean = { type: block.type, items: block.items.map(function (entry) {
+        return { depth: entry.depth, inline: markdownInline(entry.lines.join("\n")) };
+      }) };
+      if (block.type === "ol" && block.start > 1) clean.start = block.start;
+      return clean;
+    });
+  }
+
+  // Who wrote a message, as one of a few fixed tones. A harness keeps its tone everywhere, as in
+  // `tt chat`; anyone else gets one of the spare tones from their id, the same one every time.
+  var SENDER_TONES = { claude: "claude", codex: "codex", grok: "grok", agy: "agy", antigravity: "agy", opencode: "opencode", human: "human" };
+  var SPARE_TONES = 3;
+
+  function senderTone(member) {
+    var id = memberId(member);
+    if (!id) return "";
+    var known = SENDER_TONES[splitId(id).kind.toLowerCase()];
+    if (known) return known;
+    var hash = 0;
+    for (var index = 0; index < id.length; index++) hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
+    return "spare-" + (hash % SPARE_TONES + 1);
+  }
+
+  /** The tone of the member an @mention names in this room, "all" for everyone, or "" when it names nobody here. */
+  function mentionTone(name, room) {
+    var needle = text(name).toLowerCase();
+    if (!needle) return "";
+    if (isBroadcastSelector(needle)) return "all";
+    var match = matchRoomMembers(needle, room);
+    var agents = match && match.agents ? match.agents : [];
+    if (!agents.length) return "";
+    var tone = senderTone(agents[0]);
+    for (var index = 1; index < agents.length; index++) if (senderTone(agents[index]) !== tone) return "all";
+    return tone;
+  }
+
   root.RoomsPortal = {
+    markdown: markdown,
+    preference: preference,
+    setPreference: setPreference,
+    safeLinkHref: safeLinkHref,
+    senderTone: senderTone,
+    mentionTone: mentionTone,
     bindComposerSend: bindComposerSend,
     parseChatInput: parseChatInput,
     resolveChatTargets: resolveChatTargets,
