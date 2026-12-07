@@ -142,9 +142,10 @@
         for (var k = 0; k < rowList[j].length; k++) {
           var i2 = rowList[j][k];
           var w = width * (needs[i2] + pad) / sumW;
-          var orbitH = Math.max(0, h - CAPTION_H);
+          var topLane = Math.min(CAPTION_H, h);
+          var orbitH = Math.max(0, h - topLane);
           var radius = Math.min(w, orbitH) / 2 - pad;
-          cells[i2] = { cx: x + w / 2, cy: y + orbitH / 2, R: radius, w: w };
+          cells[i2] = { cx: x + w / 2, cy: y + topLane + orbitH / 2, R: radius, w: w };
           score = Math.min(score, radius / needs[i2]);
           spare += Math.min(radius / needs[i2], 3);
           x += w;
@@ -194,14 +195,15 @@
           rooms.push({ x: point.x, y: point.y });
         }
       });
-      var captionTop = rooms.reduce(function (bottom, room) {
-        return Math.max(bottom, room.y - cell.cy + chosen.D / 2 + LABEL_H);
-      }, r + 6);
+      var topMost = rooms.reduce(function (top, room) {
+        return Math.min(top, room.y - cell.cy - chosen.D / 2);
+      }, -r);
+      var captionTop = topMost - 32;
       var capHalfW = chosen.D / 2;
       var chipHalfH = 16;
       var bestCenter = { y: 0, w: 0 };
       if (rooms.length === 0 && r >= 40) {
-        bestCenter = { y: 0, w: Math.floor(Math.min(220, Math.min(cell.w - 16, r * 2 + 16))) };
+        bestCenter = { y: 0, w: Math.floor(Math.min(220, Math.max(0, cell.w - 16))) };
       } else if (r >= 52) {
         var maxShiftY = Math.max(0, Math.floor(r * 0.36));
         var candidatesY = [0];

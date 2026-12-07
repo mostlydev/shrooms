@@ -3303,7 +3303,7 @@ test("keeper names center inside roomy rings with caption fallback when crowded,
   const tightOrbit = tight.orbits[0] as unknown as { centerWidth: number };
   expect(tightOrbit.centerWidth).toBeLessThan(84);
 
-  // Rendered tight fleet keeps the tight ring's keeper chip clickable as a fallback caption.
+  // Rendered tight fleet places the fallback keeper chip above the ring (never below) and keeps it clickable.
   const tightSnap = fixtureSnapshot();
   for (let i = 0; i < 6; i++) {
     const alias = `tight-k-${i}`;
@@ -3322,6 +3322,7 @@ test("keeper names center inside roomy rings with caption fallback when crowded,
   const fallbackChip = tightView.byKey("orbit:tight-k-0")!;
   expect(fallbackChip.tag).toBe("button");
   expect(fallbackChip.className).not.toContain("is-centered");
+  expect(parseFloat(fallbackChip.styles.get("--caption-top")!)).toBeLessThan(0);
   await tightView.click(fallbackChip);
   expect(tightView.dom.byId.get("sheet-title")!._text).toBe("tight-k-0");
 
