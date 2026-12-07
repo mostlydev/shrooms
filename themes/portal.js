@@ -1154,6 +1154,7 @@
     status.className = "keeper-open-note";
     status.setAttribute("role", "status");
     var buttons = [];
+    var startEntry = null;
     function alias() { return String(name.value || "").trim().toLowerCase(); }
     function problem() {
       var value = alias();
@@ -1181,6 +1182,13 @@
       view.note = "";
       refresh();
     });
+    name.addEventListener("keydown", function (event) {
+      if (!event || event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return;
+      if (!startEntry || startEntry.button.disabled) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      startEntry.trigger();
+    });
     var full = null;
     var desktopCaption = false;
     ways.forEach(function (way) {
@@ -1204,7 +1212,7 @@
       if (choice.reason || choice.effect) button.title = choice.reason || choice.effect;
       if (choice.reason && !way.server) button.setAttribute("aria-label", choice.label + ", " + choice.reason);
       if (retainFocus) retainFocus(button, way.server ? "start" : "app:" + harness);
-      button.addEventListener("click", async function () {
+      var triggerWay = async function () {
         var held = view.intent || null;
         // A repeat sends the same name, way and request id, so the portal answers
         // for the first request and does not start or open a second session.
@@ -1244,7 +1252,9 @@
           view.pending = false;
           redraw();
         }
-      });
+      };
+      button.addEventListener("click", triggerWay);
+      if (way.server && !startEntry) startEntry = { button: button, trigger: triggerWay };
       buttons.push({ button: button, choice: choice, way: way });
       choices.appendChild(button);
       if (way.server) {

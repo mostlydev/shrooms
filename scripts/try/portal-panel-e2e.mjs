@@ -48,6 +48,16 @@ async function checkPanel(toggle, close, width) {
   const focus = async () => assert.equal(await evalPage(`document.activeElement.matches(${str(toggle)})`), true);
   await ab("click", toggle);
   await check(true);
+  const panelSel = toggle === keeper ? ".keeper-open-panel" : ".archive-panel";
+  if (width >= 900) {
+    assert.equal(await evalPage(`(() => {
+      const panel = document.querySelector(${str(panelSel)});
+      const rect = panel.getBoundingClientRect();
+      const hitTop = document.elementFromPoint(rect.left + 12, rect.top + 12);
+      const hitBottom = document.elementFromPoint(rect.left + 12, rect.bottom - 12);
+      return Boolean(hitTop && panel.contains(hitTop) && hitBottom && panel.contains(hitBottom));
+    })()`), true);
+  }
   assert.equal(await evalPage(`(() => { const r = document.querySelector(${str(close)}).getBoundingClientRect(); return r.width >= 44 && r.height >= 44; })()`), true);
   await ab("click", close);
   await check(false);
@@ -128,14 +138,14 @@ async function verify(theme) {
       const needs = process.env.PORTAL_NEEDS_E2E === "1";
       const panels = process.env.PORTAL_PANEL_E2E === "1";
       await ab("wait", keeper);
-      for (const width of [1280, 1000, 800]) {
-        await ab("set", "viewport", String(width), "800");
-        await ab("wait", "--fn", `window.innerWidth === ${width}`);
+      for (const [width, height] of [[1280, 600], [1280, 800], [1000, 800], [800, 800]]) {
+        await ab("set", "viewport", String(width), String(height));
+        await ab("wait", "--fn", `window.innerWidth === ${width} && window.innerHeight === ${height}`);
         if (panels) {
           await checkPanel(keeper, key("keeper-open-panel:close"), width);
           await checkPanel(archive, key("archive-panel:close"), width);
         }
-        if (needs) await checkNeeds(width);
+        if (needs && height === 800) await checkNeeds(width);
       }
     } else {
       const toggle = '[data-focus-id="keeper-open|toggle"]';
