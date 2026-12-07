@@ -8841,6 +8841,18 @@ export class TalkingStickService {
    * deleted, or nothing changes. `verify` runs first, inside the write, and throws to refuse.
    * Caller holds the launch lock and the server's write lock, and has stopped every worker.
    */
+  /**
+   * The step before a close stops any worker: the caller's check and its stop
+   * requests run under the room write lock, so the room cannot change between
+   * them. The caller already holds the server's write lock.
+   */
+  closeRoomStops(input: { verify: () => void; stop: () => void }): void {
+    this.writeTransaction(() => {
+      input.verify();
+      input.stop();
+    });
+  }
+
   closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
     process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string }>;
     verify: () => void }): void {

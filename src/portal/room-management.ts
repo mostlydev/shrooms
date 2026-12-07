@@ -183,15 +183,31 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
       const stopRequested: string[] = [];
       try {
         // A join, a new goal or a blocker while the room was being told: nothing has been stopped yet.
-        verify(unchanged);
         if (store && root.kind === "ready" && workers.length) {
-          store.transaction(() => {
-            for (const worker of workers) {
-              if (store.worker(worker.worker_id)?.desired === "stopped") continue;
-              requestWorkerControl(store, "stop", worker.worker_id, who.operator.agent_id, at());
-              stopRequested.push(worker.worker_id);
-            }
-          });
+          // The check and the stop requests are one step under both write locks, the server's taken
+          // first: neither the room nor a worker record can change between them. A stop is named
+          // only once that step has committed.
+          stopRequested.push(...store.transaction(() => {
+            const requested: string[] = [];
+            commands.closeRoomStops({
+              verify: () => {
+                for (const worker of workers) {
+                  if (store.worker(worker.worker_id)?.spec_json !== worker.spec_json) {
+                    throw new ProtocolError("target_active", `${worker.worker_id} changed${unchanged}.`);
+                  }
+                }
+                verify(unchanged);
+              },
+              stop: () => {
+                for (const worker of workers) {
+                  if (store.worker(worker.worker_id)?.desired === "stopped") continue;
+                  requestWorkerControl(store, "stop", worker.worker_id, who.operator.agent_id, at());
+                  requested.push(worker.worker_id);
+                }
+              }
+            });
+            return requested;
+          }));
           // The request is durable. Waking the server makes it act now rather than on its next tick.
           try {
             const socket = resolveLiveServerSocket(serverPaths(root.root.dir), systemProcessLiveness());
@@ -199,7 +215,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
           } catch { /* the server acts on its next tick */ }
           const deadline = Date.now() + (options.waitMs ?? ROOM_CLOSE_WAIT_MS);
           while (unfinished().length && Date.now() < deadline) await sleep(options.pollMs ?? 250);
-        }
+        } else verify(unchanged);
         const left = unfinished();
         if (left.length) {
           throw new ProtocolError("target_active",

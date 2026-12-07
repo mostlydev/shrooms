@@ -1,4 +1,5 @@
 import { changeRoomArchive } from "../src/room-archive.js";
+import { ProtocolError } from "../src/errors.js";
 import { deriveHumanCliIdentity } from "../src/identity.js";
 import { PortalStream, type PortalStreamEnvelope } from "../src/portal/stream.js";
 import { TalkingStickCommands } from "../src/commands.js";
@@ -683,6 +684,70 @@ test("a failure part-way through the room's side of a close undoes all of it", a
   expect(members()).toContain("claude:pane");
   expect(store.worker("w1")).not.toBeNull();
   expect(service.listRooms({ read_only: true }).rooms.map(entry => entry.room_id)).toEqual([room.room_id]);
+});
+
+test("the check before any stop runs under the server and room write locks, server first", async () => {
+  const { store, service, commands, close, serverRuns } = closeFixture();
+  serverRuns();
+  const held: Array<{ server: boolean; room: boolean; desired: string | undefined }> = [];
+  // The close opens its own connection to the server state, so its write lock is read from there.
+  let serverWrites = 0;
+  const transaction = ServerStore.prototype.transaction;
+  const spy = vi.spyOn(ServerStore.prototype, "transaction").mockImplementation(function <T>(this: ServerStore, fn: () => T): T {
+    return transaction.call(this, () => {
+      serverWrites += 1;
+      try { return fn(); } finally { serverWrites -= 1; }
+    }) as T;
+  });
+  const stops = commands.closeRoomStops.bind(commands);
+  commands.closeRoomStops = (args) => {
+    // Entered with the server lock already held and the room lock not yet taken.
+    held.push({ server: serverWrites > 0, room: service.db.inTransaction, desired: store.worker("w1")?.desired });
+    return stops({ ...args, verify: () => {
+      held.push({ server: serverWrites > 0, room: service.db.inTransaction, desired: store.worker("w1")?.desired });
+      args.verify();
+    } });
+  };
+  try { await expect(close("archive")).rejects.toThrow(/did not stop/); } finally { spy.mockRestore(); }
+  expect(held).toEqual([
+    { server: true, room: false, desired: "running" },
+    { server: true, room: true, desired: "running" }
+  ]);
+  expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
+});
+
+test("a worker record that changed while the room was being told stops nothing", async () => {
+  const { store, commands, close, members, serverRuns } = closeFixture();
+  serverRuns();
+  const send = commands.sendMessageAndWake.bind(commands);
+  commands.sendMessageAndWake = async (identity, input) => {
+    const sent = await send(identity, input);
+    if (input.body.startsWith("The operator is closing")) {
+      store.db.prepare("UPDATE workers SET spec_json = json_set(spec_json, '$.env', json('[\"CHANGED\"]')) WHERE worker_id = 'w1'").run();
+    }
+    return sent;
+  };
+  await expect(close("archive")).rejects.toThrow(/w1 changed, so it is still open and nothing was stopped or removed/);
+  expect(store.worker("w1")).toMatchObject({ desired: "running" });
+  expect(members()).toContain("claude:worker");
+});
+
+test("a stop step that fails part-way rolls back and names no worker as told to stop", async () => {
+  const { store, cwd, close, addWorker, serverRuns } = closeFixture();
+  addWorker("w3", cwd, 203);
+  serverRuns();
+  const setDesired = ServerStore.prototype.setDesired;
+  const spy = vi.spyOn(ServerStore.prototype, "setDesired").mockImplementation(function (this: ServerStore, ...args: Parameters<ServerStore["setDesired"]>) {
+    if (args[0] === "w3") throw new ProtocolError("target_active", "w3 cannot be stopped right now.");
+    return setDesired.apply(this, args);
+  });
+  let message = "";
+  try { await close("archive"); } catch (error) { message = (error as Error).message; } finally { spy.mockRestore(); }
+  expect(message).toContain("w3 cannot be stopped right now.");
+  expect(message).not.toContain("told");
+  expect(message).not.toContain("w1");
+  expect(store.worker("w1")).toMatchObject({ desired: "running" });
+  expect(store.worker("w3")).toMatchObject({ desired: "running" });
 });
 
 test("the final close takes the server write lock before the room write lock", async () => {
