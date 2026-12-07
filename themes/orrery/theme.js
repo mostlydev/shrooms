@@ -1713,12 +1713,21 @@
     }
     portalBuildEl.hidden = false;
     portalBuildEl.textContent = "";
+    var restart = ui.portalRestart;
+    // Everything that comes and goes or changes width sits to the left of the Restart button, so the
+    // button never moves under the pointer: a note about the last restart, the build, then Update.
+    if (restart.note) {
+      var note = el("span", "portal-build-note", restart.note);
+      note.setAttribute("role", "status");
+      note.title = restart.note;
+      portalBuildEl.appendChild(note);
+    }
     var label = el("span", "portal-build-label", str(build.label));
     label.title = "The build this portal is running";
     keep(label, "portal-build:label");
     portalBuildEl.appendChild(label);
+    renderPortalUpdate(info.update);
     var item = list(info.menu).find(function (entry) { return entry && entry.action === "portal.restart"; });
-    var restart = ui.portalRestart;
     // A restart on the same build keeps this page: the new portal's first snapshot ends the wait.
     if (restart.pending && restart.launch && data.launch && data.launch !== restart.launch) restart.pending = false;
     if (item && catalogueEntry("portal.restart")) {
@@ -1745,13 +1754,6 @@
       });
       portalBuildEl.appendChild(button);
     }
-    if (restart.note) {
-      var note = el("span", "portal-build-note", restart.note);
-      note.setAttribute("role", "status");
-      note.title = restart.note;
-      portalBuildEl.appendChild(note);
-    }
-    renderPortalUpdate(info.update);
   }
 
   var UPDATE_BUTTON = { checking: "Checking…", available: "Update available", building: "Building…", ready: "Update ready",

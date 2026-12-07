@@ -119,6 +119,24 @@ test("a server that does not come back on the new build is put back on the old o
   expect(s.item("portal.update.check").enabled).toBe(true);
 });
 
+test("a portal that cannot restart after the update says so; the update itself stands", async () => {
+  const s = setup();
+  const from = s.head();
+  s.restartPortal.mockRejectedValue(new Error("The new portal exited during startup (code 1). The current portal is still running."));
+  const to = s.publish("Second", () => s.pack("1.0.1"));
+  await s.updater.check();
+  s.updater.build(to);
+  await s.until("ready");
+  s.updater.install(s.item("portal.update.install").args as { from: string; to: string; confirm: string });
+  await s.until("idle");
+  for (let i = 0; i < 100 && !/did not restart/.test(s.view().message); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  expect(s.view().message).toBe(`Updated to ${to.slice(0, 7)} and the rooms server runs it, but the portal did not restart: ` +
+    "The new portal exited during startup (code 1). The current portal is still running. Use Restart portal, or run rooms portal again.");
+  expect(s.head()).toBe(to);
+  expect(s.restarts).toHaveLength(1);
+  expect(s.view().last).toMatchObject({ ok: true, from, to });
+});
+
 test("a failed build shows the compiler's words and changes nothing; a refused check says why", async () => {
   const s = setup();
   const from = s.head();

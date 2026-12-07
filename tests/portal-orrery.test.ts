@@ -2483,6 +2483,9 @@ test("the header shows the portal's build and restarts it onto a newer build on 
   expect(calls).toEqual([["portal.restart", { build: "two" }, {}]]);
   expect(button().disabled).toBe(false);
   expect(findAll([box(view)], hasClass("portal-build-note"))[0]!.textContent).toMatch(/build on disk changed/);
+  // The note appears to the left, so the button the pointer is on does not move.
+  expect(box(view).children[0]!.className).toBe("portal-build-note");
+  expect(box(view).children[box(view).children.length - 1]).toBe(button());
 
   // An accepted restart waits, without a confirmation, until the restarted portal answers.
   answer = { ok: true, result: { restarting: true } };
@@ -4065,6 +4068,9 @@ test("the update panel walks check, build and a confirmed install, and asks agai
   const toggle = () => view.byKey("portal-update:toggle")!;
   expect(toggle().textContent).toBe("Update");
   expect(panelOf(view)).toBeUndefined();
+  // Update sits left of where Restart portal goes, so its changing words never move that button.
+  expect(view.dom.byId.get("portal-build")!.children.map(node => node.attributes.get("data-key")))
+    .toEqual(["portal-build:label", "portal-update:toggle"]);
   await view.click(toggle());
   expect(toggle().getAttribute("aria-expanded")).toBe("true");
   expect(panelOf(view)!.textContent).toContain("Check whether the main branch has something newer.");
