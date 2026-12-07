@@ -35,6 +35,20 @@ export function workerRemovalFingerprint(
   ])).digest("hex").slice(0, 16);
 }
 
+/**
+ * What a Start from a stopped worker's menu was offered for: this record, not
+ * a later one added under the same id, and its last run as it then was.
+ */
+export function workerStartFingerprint(
+  worker: Pick<WorkerRow, "worker_id" | "created_at" | "desired_version">,
+  generation: Pick<GenerationRow, "generation" | "started_at" | "session_id" | "ended_at"> | null
+): string {
+  return createHash("sha256").update(JSON.stringify([
+    worker.worker_id, worker.created_at, worker.desired_version,
+    generation ? [generation.generation, generation.started_at, generation.session_id, generation.ended_at] : null
+  ])).digest("hex").slice(0, 16);
+}
+
 export async function stopAndRemovePortalWorker(commands: TalkingStickCommands, dataDir: string,
   operator: DerivedIdentity, input: WorkerRemoval, options: { now?: () => number; waitMs?: number } = {}) {
   const at = () => new Date((options.now ?? Date.now)()).toISOString();

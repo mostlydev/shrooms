@@ -593,6 +593,11 @@ export class ServerStore {
       FROM generations g WHERE g.worker_id = ? ORDER BY g.generation DESC LIMIT 1`).get(workerId)?.reason ?? null;
   }
 
+  /** Whether the worker's latest run stopped because its room membership ended, which retires its conversation. */
+  stoppedByDeparture(workerId: string): boolean {
+    return this.membershipStopReason(workerId) !== null;
+  }
+
   private requireFreshAfterDeparture(workerId: string): void {
     if (this.membershipStopReason(workerId)) {
       throw new Error(`Worker ${workerId} stopped after its room membership ended. Run tt server restart ${workerId} --fresh.`);

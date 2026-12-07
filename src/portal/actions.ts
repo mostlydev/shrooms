@@ -1,4 +1,4 @@
-import { stopAndRemovePortalWorker, type WorkerRemoval } from "./worker-removal.js";
+import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
 import { closePortalRoom, retirePortalRoom } from "./room-management.js";
@@ -125,7 +125,7 @@ type ActionInput =
   | { name: "worker.ack_reminder"; args: { room_id: string; worker_id: string; token: string } }
   | { name: "worker.stop_remove"; args: WorkerRemoval }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
-  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
+  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number; fresh?: true; record?: string } };
 
 function object(value: unknown, allowed: string[]): Args {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -420,17 +420,29 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     default: {
-      const args = object(root.args, name === "worker.stop" ? ["worker_id", "room_id", "desired_version"] : ["worker_id"]);
+      const args = object(root.args, name === "worker.stop" ? ["worker_id", "room_id", "desired_version"]
+        : name === "worker.resume" ? ["worker_id", "room_id", "desired_version", "record"]
+          : name === "worker.restart" ? ["worker_id", "room_id", "desired_version", "record", "fresh"] : ["worker_id"]);
       const id = string(args, "worker_id", 48);
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
       let expected: { room_id?: string; desired_version?: number } = {};
       if (args.room_id !== undefined || args.desired_version !== undefined) {
         if (typeof args.desired_version !== "number" || !Number.isSafeInteger(args.desired_version) || args.desired_version < 0) {
-          throw new ProtocolError("invalid_input", "An exact worker stop needs a desired version.");
+          throw new ProtocolError("invalid_input", "An exact worker request needs a desired version.");
         }
         expected = { room_id: scope(args), desired_version: args.desired_version };
       }
-      input = { name, args: { worker_id: id, ...expected } };
+      // A start from a stopped worker's menu is an exact request: this record, in this room, in this state.
+      // A new conversation is asked for only that way.
+      const start = name === "worker.resume" ? expected.room_id !== undefined : args.fresh !== undefined;
+      if (name !== "worker.stop" && !start && (expected.room_id !== undefined || args.record !== undefined)) {
+        throw new ProtocolError("invalid_input", "Unexpected worker arguments.");
+      }
+      if (start && (expected.room_id === undefined || (args.fresh !== undefined && args.fresh !== 1))) {
+        throw new ProtocolError("invalid_input", "A start needs the worker's room, desired version and record.");
+      }
+      input = { name, args: { worker_id: id, ...expected, ...(start ? { record: string(args, "record", 64) } : {}),
+        ...(args.fresh === 1 ? { fresh: true as const } : {}) } };
     }
   }
   return { requestId, confirmed, input };
@@ -634,13 +646,33 @@ export class PortalActions {
             throw new ProtocolError("room_down", `${DOWN_ROOM_WORKER_REASON} Bring the room up first.`);
           }
         }
-        const requestControl = () => requestWorkerControl(store, action, worker_id, this.operator.agent_id, new Date(this.now()).toISOString());
+        const requestControl = () => requestWorkerControl(store, action, worker_id, this.operator.agent_id,
+          new Date(this.now()).toISOString(), args.fresh === true);
         const worker = args.room_id === undefined ? requestControl() : store.transaction(() => {
           const selected = store.worker(worker_id);
           const cwd = selected ? (JSON.parse(selected.spec_json) as WorkerSpec).cwd : "";
           const room = cwd ? this.roomCommands().peekRoomForPath({ context_path: cwd }).room : null;
           if (room?.room_id !== args.room_id || selected?.desired_version !== args.desired_version) {
             throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
+          }
+          // Started from its menu: the same record and last run it was offered for, still stopped,
+          // not held and with nothing of it running, and only into a room that is open. A worker whose
+          // conversation was retired shows no hold, as in its status, and a fresh start clears one as
+          // it does on the command line; a same-session Start never clears a hold.
+          const latest = store.latestGeneration(worker_id);
+          // A new conversation is only for a worker whose old one was retired with its room membership.
+          // Any other stopped worker keeps its conversation and its holds: that is Start, not this.
+          if (args.fresh && !store.stoppedByDeparture(worker_id)) {
+            throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
+          }
+          if (args.record !== undefined && (!selected || args.record !== workerStartFingerprint(selected, latest) ||
+              selected.desired !== "stopped" || (!args.fresh && selected.hold_reason) || selected.restart_next || latest?.ended_at === null ||
+              store.liveGenerations().some(row => row.worker_id === worker_id))) {
+            throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
+          }
+          if (args.record !== undefined && (room?.lifecycle || room?.move === "moving" || room?.move === "moved")) {
+            throw new ProtocolError("room_down", room.lifecycle === "down" ? "The room is down. Reopen it first."
+              : "The room is closing or moving. Try again when it is open.");
           }
           return requestControl();
         });

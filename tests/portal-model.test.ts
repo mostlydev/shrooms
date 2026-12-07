@@ -393,6 +393,175 @@ test("a room shut down cleanly offers Reopen room in its menu; reopening starts 
   expect(service.getRoomDown(room_id)?.phase).toBe("down");
 });
 
+test("a stopped worker in an open room offers Start, or Start fresh once its conversation was retired", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const folder = makeRoomFolder("start-room");
+  const { room_id } = service.openRoom({ context_path: folder });
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  const add = (worker_id: string, at = AT) => {
+    store.addWorker({ worker_id, cwd: folder, harness: "claude", env: [], permissions: { harness: "claude", mode: "default" } }, OPERATOR, at);
+    store.recordGeneration({ worker_id, generation: 1, pid: null, process_started_at: null, pgid: null,
+      session_id: worker_id + "-session", state: "idle", started_at: AT });
+    store.endGeneration(worker_id, 1, AT, { reason: "stopped" });
+    store.setDesired(worker_id, "stopped", OPERATOR, AT);
+  };
+  add("rested");     // stopped by the operator: its conversation can be resumed
+  add("departed");   // stopped because its room membership ended: its conversation was retired
+  store.audit(AT, "server", "membership_stop", "departed", { generation: 1, reason: "room_down" });
+  add("held");       // stopped and held: cleared from the needs list, not started from here
+  store.hold("held", "crash_loop", AT);
+  add("running");
+  store.setDesired("running", "running", OPERATOR, AT, true);
+
+  const view = (daemon: "running" | "stopped" = "running") =>
+    buildPortalSnapshot(service, { kind: "ready", daemon, workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
+  const menu = (id: string, daemon?: "running" | "stopped") =>
+    view(daemon).rooms.find(room => room.id === room_id)!.management_workers.find(worker => worker.id === id)!.menu;
+  const version = (id: string) => store.worker(id)!.desired_version;
+  expect(menu("rested")).toMatchObject([
+    { action: "worker.resume", label: "Start", enabled: true, reason: null, effect: "Start rested",
+      args: { worker_id: "rested", room_id, desired_version: version("rested"), record: expect.stringMatching(/^[a-f0-9]{16}$/) } },
+    { action: "worker.remove", label: "Remove", enabled: true }]);
+  expect(menu("departed")).toMatchObject([
+    { action: "worker.restart", label: "Start fresh", enabled: true, effect: "Start departed in a new conversation",
+      note: "Its earlier conversation ended when it left the room, so it starts a new one and joins again.",
+      args: { worker_id: "departed", room_id, desired_version: version("departed"), fresh: 1, record: expect.stringMatching(/^[a-f0-9]{16}$/) } },
+    { action: "worker.remove" }]);
+  expect(menu("held").map(item => item.action)).toEqual(["worker.remove"]);
+  expect(menu("running").map(item => item.action)).toEqual(["worker.stop"]);
+  expect(menu("rested", "stopped")[0]).toMatchObject({ enabled: false, reason: "Rooms server stopped" });
+
+  const actions = new PortalActions(dataDir, new Set(["worker.resume", "worker.restart"]), Date.now, 1000, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  let n = 0;
+  const run = (item: { action: string; args: Record<string, string | number> }, confirmed = false) =>
+    actions.run(item.action, { request_id: `start-${++n}`, args: item.args, ...(confirmed ? { confirmed: true } : {}) });
+
+  // While the room is down neither is offered, and a request sent anyway is refused.
+  const start = menu("rested")[0]!;
+  const fresh = menu("departed")[0]!;
+  const down = service.startRoomDown({ room_id, agent_id: OPERATOR, timeout_ms: 0 });
+  expect(menu("rested")[0]).toMatchObject({ enabled: false, reason: "Room closing" });
+  expect(await run(start)).toMatchObject({ status: 409, body: { code: "room_down" } });
+  service.prepareRoomDownStops(room_id, OPERATOR, down.attempt_id, []);
+  service.finishRoomDown(room_id, OPERATOR, down.attempt_id);
+  expect(menu("rested")[0]).toMatchObject({ enabled: false, reason: "Room down · Reopen room first" });
+  expect(menu("departed")[0]).toMatchObject({ enabled: false, reason: "Room down · Reopen room first" });
+  expect(await run(start)).toMatchObject({ status: 409, body: { code: "room_down" } });
+  expect(await run(fresh, true)).toMatchObject({ status: 409, body: { code: "room_down" } });
+  expect(store.worker("rested")).toMatchObject({ desired: "stopped" });
+  expect(store.worker("departed")).toMatchObject({ desired: "stopped", restart_next: 0 });
+  service.activateRoom(room_id, OPERATOR, undefined, down.attempt_id);
+
+  // A request for an earlier state of the worker, or for another room, is refused.
+  expect(await run({ ...start, args: { ...start.args, desired_version: version("rested") - 1 } }))
+    .toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(await run({ ...start, args: { ...start.args, room_id: "another-room" } })).toMatchObject({ status: 409, body: { code: "target_active" } });
+  // Start is one click and keeps the conversation.
+  expect(await run(start)).toMatchObject({ status: 200, body: { result: { worker_id: "rested", desired: "running", restart_pending: false } } });
+  expect(store.worker("rested")).toMatchObject({ desired: "running", fresh_next: 0, restart_next: 0 });
+  expect(await run(start)).toMatchObject({ status: 409, body: { code: "target_active" } });
+
+  // Start fresh asks first, needs the exact worker state, and begins a new conversation.
+  expect(await run(fresh)).toMatchObject({ status: 409, body: { code: "confirmation_required" } });
+  expect((await run({ ...fresh, args: { worker_id: "departed", fresh: 1 } }, true)).status).toBe(400);
+  expect(await run({ ...fresh, args: { ...fresh.args, desired_version: version("departed") - 1 } }, true))
+    .toMatchObject({ status: 409, body: { code: "target_active" } });
+  // The plain resume of a retired conversation stays refused, as on the command line.
+  expect((await run({ action: "worker.resume", args: { worker_id: "departed", room_id, desired_version: version("departed") } })).status)
+    .toBeGreaterThanOrEqual(400);
+  expect(store.worker("departed")).toMatchObject({ desired: "stopped" });
+  expect(await run(fresh, true)).toMatchObject({ status: 200, body: { result: { worker_id: "departed", desired: "running", restart_pending: true } } });
+  expect(store.worker("departed")).toMatchObject({ desired: "running", fresh_next: 1, restart_next: 1 });
+  expect(await run(fresh, true)).toMatchObject({ status: 409, body: { code: "target_active" } });
+  // A running worker is never started fresh from a stale menu.
+  expect(await run({ action: "worker.restart", args: { worker_id: "running", room_id, desired_version: version("running"), fresh: 1,
+    record: fresh.args.record! } }, true)).toMatchObject({ status: 409, body: { code: "target_active" } });
+  // The exact form is whole or absent: no record, or a record without the room, is not a request at all.
+  expect((await run({ action: "worker.restart", args: { worker_id: "running", room_id, desired_version: version("running"), fresh: 1 } }, true)).status).toBe(400);
+  expect((await run({ action: "worker.resume", args: { worker_id: "running", record: "0000000000000000" } })).status).toBe(400);
+});
+
+test("a Start offered for one worker record does not start a later one, or one that became held", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const folder = makeRoomFolder("fenced-room");
+  const { room_id } = service.openRoom({ context_path: folder });
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  const add = (worker_id: string, at: string, departed: boolean) => {
+    store.addWorker({ worker_id, cwd: folder, harness: "claude", env: [], permissions: { harness: "claude", mode: "default" } }, OPERATOR, at);
+    store.recordGeneration({ worker_id, generation: 1, pid: null, process_started_at: null, pgid: null,
+      session_id: worker_id + "-session", state: "idle", started_at: at });
+    store.endGeneration(worker_id, 1, at, { reason: "stopped" });
+    store.setDesired(worker_id, "stopped", OPERATOR, at);
+    if (departed) store.audit(at, "server", "membership_stop", worker_id, { generation: 1, reason: "room_down" });
+  };
+  const menu = (id: string) => buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) },
+    OPERATOR, new Date(AT)).rooms.find(room => room.id === room_id)!.management_workers.find(worker => worker.id === id)!.menu;
+  const actions = new PortalActions(dataDir, new Set(["worker.resume", "worker.restart"]), Date.now, 1000, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  let n = 0;
+  const run = (item: { action: string; args: Record<string, string | number> }, confirmed = false) =>
+    actions.run(item.action, { request_id: `fence-${++n}`, args: item.args, ...(confirmed ? { confirmed: true } : {}) });
+
+  // Removed and added again under the same id: the desired version repeats, the record does not.
+  for (const [id, departed] of [["seat", true], ["bench", false]] as const) {
+    add(id, AT, departed);
+    const offered = menu(id)[0]!;
+    const versionThen = store.worker(id)!.desired_version;
+    store.removeWorker(id);
+    add(id, "2026-12-05T09:30:00.000Z", departed);
+    expect(store.worker(id)!.desired_version).toBe(versionThen);
+    expect(await run(offered, true)).toMatchObject({ status: 409, body: { code: "target_active" } });
+    expect(store.worker(id)).toMatchObject({ desired: "stopped", restart_next: 0, fresh_next: 0 });
+    // What the menu offers now is for the new record, and works.
+    expect(menu(id)[0]!.args.record).not.toBe(offered.args.record);
+    expect((await run(menu(id)[0]!, true)).status).toBe(200);
+  }
+
+  // A hold set without a change of desired version: the earlier Start neither clears it nor starts the worker.
+  add("held-same", AT, false);
+  const beforeHold = menu("held-same")[0]!;
+  const versionThen = store.worker("held-same")!.desired_version;
+  store.hold("held-same", "crash_loop", AT);
+  expect(store.worker("held-same")!.desired_version).toBe(versionThen);
+  expect(await run(beforeHold)).toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("held-same")).toMatchObject({ desired: "stopped", hold_reason: "crash_loop", restart_next: 0 });
+  expect(menu("held-same").map(item => item.action)).toEqual(["worker.remove"]);
+  // Nor do the same arguments sent as a fresh start: a worker that did not leave its room has no
+  // new conversation to be given, held or not, and its hold is not cleared that way.
+  expect(await run({ action: "worker.restart", args: { ...beforeHold.args, fresh: 1 } }, true))
+    .toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("held-same")).toMatchObject({ desired: "stopped", hold_reason: "crash_loop", restart_next: 0, fresh_next: 0 });
+  add("plain", AT, false);
+  expect(await run({ action: "worker.restart", args: { ...menu("plain")[0]!.args, fresh: 1 } }, true))
+    .toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("plain")).toMatchObject({ desired: "stopped", restart_next: 0, fresh_next: 0 });
+  // Nor does a Start made up for a held worker, with its present record.
+  expect(await run({ action: "worker.resume", args: { ...beforeHold.args } })).toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("held-same")).toMatchObject({ desired: "stopped", hold_reason: "crash_loop" });
+
+  // A worker whose conversation was retired shows no hold, as in its status: Start fresh is still what its
+  // menu offers after a hold is recorded, and it does what the command line's fresh restart does.
+  add("held-fresh", AT, true);
+  const freshBefore = menu("held-fresh")[0]!;
+  store.hold("held-fresh", "crash_loop", AT);
+  expect(menu("held-fresh")[0]).toMatchObject({ action: "worker.restart", label: "Start fresh", enabled: true, args: freshBefore.args });
+  expect((await run(freshBefore, true)).status).toBe(200);
+  expect(store.worker("held-fresh")).toMatchObject({ desired: "running", hold_reason: null, fresh_next: 1 });
+
+  // A run still open under the stopped record: not started over it.
+  add("open-run", AT, false);
+  const offered = menu("open-run")[0]!;
+  store.recordGeneration({ worker_id: "open-run", generation: 2, pid: null, process_started_at: null, pgid: null,
+    session_id: "open-run-session", state: "idle", started_at: AT });
+  expect(await run(offered)).toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("open-run")).toMatchObject({ desired: "stopped" });
+});
+
 test("a down-room completed bootstrap offers Bring room up and retries only its saved session", async () => {
   const { service, dataDir, makeRoomFolder } = fixture();
   const folder = makeRoomFolder("down-room");
