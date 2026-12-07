@@ -690,7 +690,9 @@
     orbitRoomOrder: new Map(),
     fleetPositions: null,
     hoveredStartOrbit: null,
-    startHoverTimer: null,
+    startHoverOpenTarget: null,
+    startHoverOpenTimer: null,
+    startHoverCloseTimer: null,
     cancelGlide: null,
     dragging: false,
     layout: null,
@@ -2492,10 +2494,18 @@
   var START_HOVER_OPEN_MS = 110;
   var START_HOVER_CLOSE_MS = 180;
 
-  function clearStartHoverTimer() {
-    if (ui.startHoverTimer) {
-      clearTimeout(ui.startHoverTimer);
-      ui.startHoverTimer = null;
+  function clearStartHoverOpenTimer() {
+    if (ui.startHoverOpenTimer) {
+      clearTimeout(ui.startHoverOpenTimer);
+      ui.startHoverOpenTimer = null;
+    }
+    ui.startHoverOpenTarget = null;
+  }
+
+  function clearStartHoverCloseTimer() {
+    if (ui.startHoverCloseTimer) {
+      clearTimeout(ui.startHoverCloseTimer);
+      ui.startHoverCloseTimer = null;
     }
   }
 
@@ -2845,21 +2855,29 @@
         group.addEventListener("pointerenter", function (event) {
           if (event && event.pointerType === "touch") return;
           if (ui.dragging || viewport().w < 900) return;
-          clearStartHoverTimer();
-          if (ui.hoveredStartOrbit === orbitKey) return;
-          ui.startHoverTimer = setTimeout(function () {
-            ui.startHoverTimer = null;
+          if (ui.hoveredStartOrbit === orbitKey) {
+            clearStartHoverCloseTimer();
+            clearStartHoverOpenTimer();
+            return;
+          }
+          clearStartHoverOpenTimer();
+          ui.startHoverOpenTarget = orbitKey;
+          ui.startHoverOpenTimer = setTimeout(function () {
+            ui.startHoverOpenTimer = null;
+            ui.startHoverOpenTarget = null;
             if (ui.dragging || viewport().w < 900) return;
+            clearStartHoverCloseTimer();
             ui.hoveredStartOrbit = orbitKey;
             syncStartOpenClasses();
           }, START_HOVER_OPEN_MS);
         });
         group.addEventListener("pointerleave", function (event) {
           if (event && event.pointerType === "touch") return;
-          clearStartHoverTimer();
+          if (ui.startHoverOpenTarget === orbitKey) clearStartHoverOpenTimer();
           if (ui.hoveredStartOrbit !== orbitKey) return;
-          ui.startHoverTimer = setTimeout(function () {
-            ui.startHoverTimer = null;
+          clearStartHoverCloseTimer();
+          ui.startHoverCloseTimer = setTimeout(function () {
+            ui.startHoverCloseTimer = null;
             if (ui.hoveredStartOrbit === orbitKey) {
               ui.hoveredStartOrbit = null;
               syncStartOpenClasses();

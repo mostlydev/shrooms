@@ -4651,6 +4651,22 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   advanceTimers(200);
   expect(hasClass("is-start-open")(k1Group)).toBe(true);
 
+  // Cross-ring pass: hover A (keeper-one) until open, move to B (unassigned), leave B after 50ms,
+  // then wait 250ms off both rings: A must still close and B must stay closed.
+  const uGroup = orbitGroup("unassigned");
+  for (const fn of k1Group.listeners.pointerleave ?? []) fn({ pointerType: "mouse" });
+  for (const fn of uGroup.listeners.pointerenter ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(50);
+  for (const fn of uGroup.listeners.pointerleave ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(250);
+  expect(hasClass("is-start-open")(k1Group)).toBe(false);
+  expect(hasClass("is-start-open")(uGroup)).toBe(false);
+
+  // Re-hover keeper-one so it is expanded before clicking its + slot.
+  for (const fn of k1Group.listeners.pointerenter ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(120);
+  expect(hasClass("is-start-open")(k1Group)).toBe(true);
+
   // Start aaa-first via keeper-one's + slot (while hovered): pending badge takes the slot before +,
   // existing rooms keep order and glide from 4-slot open coords to 5-slot open coords.
   await view.click(view.byKey("room-start:keeper-one")!);
