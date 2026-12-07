@@ -422,8 +422,7 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
   // A dead-looking pane, with no trusted managed endpoint, remains a member.
   expect(view().management_menu).toMatchObject([
     { action: "room.close", label: "Close room", enabled: true, effect: "Close alpha",
-      note: expect.stringContaining("The room is told first. Removes claude ended from the room; its own session stays open."),
-      optional: { arg: "reason", label: "Reason for the room (optional)", max: 200 } },
+      note: "Removes claude ended, no longer running. The room is archived with its history; Restore brings it back." },
     { action: "room.close", label: "Delete room", enabled: true, effect: "Delete alpha and its history" }]);
   service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "claude:ended",
     transport: "server", address: "/unused.sock#w1@1", secret: "fixture", harness_session_id: "harness:ended", host_id: HOST });
@@ -435,7 +434,7 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
     OPERATOR, AT);
   store.setDesired("w1", "stopped", OPERATOR, AT);
   const commands = new TalkingStickCommands(service);
-  expect(view().management_menu[1]).toMatchObject({ enabled: true, note: expect.stringContaining("Stops and removes w1.") });
+  expect(view().management_menu[1]).toMatchObject({ enabled: true, note: expect.stringContaining("Removes w1, no longer running.") });
   expect(() => retirePortalRoom(commands, dataDir, scope)).toThrow(/Remove worker w1/);
   store.removeWorker("w1");
   // The stopped child is gone but the daemon does not erase its enrollment.
@@ -533,9 +532,10 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
     { action: "room.close", label: "Close room", args: { then: "archive" }, enabled: false, reason: "Open blockers" },
     { action: "room.close", label: "Delete room", args: { room_id: room.room_id, name: "alpha", then: "delete" }, enabled: true,
       effect: "Delete alpha and its history",
-      note: "The room is told first. Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
+      note: "w1 is told, then stopped and removed; any work in progress is interrupted. " +
+        "claude pane is told and removed from the room; its session stays open. " +
         "1 open goal and 1 open blocker are discarded. " +
-        "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay." }]);
+        "Messages, notes, goals and blockers are deleted for good. Folder files stay." }]);
   expect(menu()[1]!.args.members).toBe(roomCloseFingerprint(["w1"],
     [{ agent_id: "claude:pane", joined_at: service.getRoomState({ room_id: room.room_id }).members.find(entry => entry.agent_id === "claude:pane")!.joined_at }]));
   await expect(close("archive")).rejects.toThrow(/open blockers/);
@@ -554,9 +554,9 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
   // The room heard it was closing, and then that it was not.
   expect(notices()).toEqual([
     "The operator is deleting this room. Its workers are about to be stopped and its other members removed. " +
-      "Save or finish what you are doing now. No reply is needed.",
+      "Save what you can now. No reply is needed.",
     expect.stringMatching(/^The room was not closed\. w1 did not stop/)]);
-  expect(await close("delete", { reason: "Moving this work to beta" }, 5_000)).toEqual({ room_id: room.room_id, outcome: "deleted", members: [
+  expect(await close("delete", {}, 5_000)).toEqual({ room_id: room.room_id, outcome: "deleted", members: [
     { id: "claude:pane", label: "claude pane", result: "removed from the room", told: "not reached" },
     { id: "w1", label: "claude worke", result: "stopped and removed", told: "not reached" }] });
   expect(service.listRooms({ read_only: true, include_archived: true }).rooms.map(entry => entry.room_id)).toEqual([beta.room_id]);
@@ -579,9 +579,9 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   // An ended worker needs no server to stop it.
   store.endGeneration("w1", 1, AT, { code: 0 });
   expect(menu()).toMatchObject([{ label: "Close room", enabled: true, effect: "Close alpha",
-    note: "The room is told first. Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
-      "The room is archived with its history, notes and goals; Restore brings it back." }, { label: "Delete room", enabled: true }]);
-  expect(await close("archive", { reason: "Sprint over" })).toMatchObject({ outcome: "archived", members: [
+    note: "claude pane is told and removed from the room; its session stays open. Removes w1, no longer running. " +
+      "The room is archived with its history; Restore brings it back." }, { label: "Delete room", enabled: true }]);
+  expect(await close("archive")).toMatchObject({ outcome: "archived", members: [
     { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
   expect(store.worker("w1")).toBeNull();
   expect(service.listRooms({ read_only: true }).rooms).toEqual([]);
@@ -591,7 +591,7 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 5, event_types: ["message_sent"] }))
     .toMatchObject([{ payload: { body: "Kept in the archive" } },
       { from_agent_id: "human:fixture:chat:observer", payload: { recipients: ["claude:pane", "claude:worker"],
-        body: expect.stringMatching(/^The operator is closing this room\. Reason: Sprint over\. Its workers are about to be stopped/) } }]);
+        body: expect.stringMatching(/^The operator is closing this room\. Its workers are about to be stopped/) } }]);
 });
 
 test("archive is reversible, hides retained history, and refuses background joins", async () => {

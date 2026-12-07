@@ -1532,9 +1532,9 @@ test("room.close asks for confirmation, then closes the whole room and reports e
   expect(await post(args)).toMatchObject({ body: { ok: false, message: expect.stringContaining("members changed") } });
   service.leaveRoom({ room_id: late.room_id, agent_id: "grok:late" });
   expect(store.worker("w1")).toMatchObject({ desired: "running" });
-  expect(await post({ ...args, reason: "x".repeat(201) })).toMatchObject({ status: 400 });
+  expect(await post({ ...args, reason: "typed" })).toMatchObject({ status: 400 });
   vi.stubEnv("TT_ROOM_CLOSE_NOTICE_MS", "0");
-  expect(await post({ ...args, reason: "  Work moved\nto beta " })).toMatchObject({ status: 200, body: { ok: true, result: { room_id: room.room_id, outcome: "deleted", members: [
+  expect(await post(args)).toMatchObject({ status: 200, body: { ok: true, result: { room_id: room.room_id, outcome: "deleted", members: [
     { id: "claude:fixture", label: "claude fixtu", result: "removed from the room", told: expect.any(String) },
     { id: "w1", label: "w1", result: "stopped and removed" }] } } });
   expect(service.listRooms({ read_only: true }).rooms.map(item => item.room_id)).toEqual([beta.room_id]);

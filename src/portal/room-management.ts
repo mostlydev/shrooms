@@ -104,7 +104,7 @@ export const ROOM_CLOSE_WAIT_MS = 30_000;
  */
 export async function closePortalRoom(commands: TalkingStickCommands, dataDir: string,
   who: { operator: DerivedIdentity; observer: DerivedIdentity },
-  input: { room_id: string; name: string; then: "archive" | "delete"; members: string; reason?: string },
+  input: { room_id: string; name: string; then: "archive" | "delete"; members: string },
   options: { now?: () => number; waitMs?: number; pollMs?: number; noticeMs?: number } = {}): Promise<RoomCloseResult> {
   const now = options.now ?? Date.now;
   const at = () => new Date(now()).toISOString();
@@ -156,8 +156,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
       if (audience.length) {
         try {
           const sent = await tell(`The operator is ${input.then === "archive" ? "closing" : "deleting"} this room.` +
-            (input.reason ? ` Reason: ${input.reason}${/[.!?]$/.test(input.reason) ? "" : "."}` : "") +
-            " Its workers are about to be stopped and its other members removed. Save or finish what you are doing now. No reply is needed.");
+            " Its workers are about to be stopped and its other members removed. Save what you can now. No reply is needed.");
           for (const delivery of sent.deliveries ?? []) {
             toldBy.set(delivery.agent_id, delivery.status === "unreachable" || delivery.state === "failed" ? "not reached"
               : delivery.status === "pending" || delivery.state === "queued" ? "notice queued" : "told");

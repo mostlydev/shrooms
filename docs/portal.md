@@ -168,19 +168,19 @@ One step closes a whole room, members and all. Find it in a room's **⋯** menu.
 
 | Action | What it does | When you can |
 |---|---|---|
-| **Close room** | Stops and removes the room's workers, removes its other members, then archives the room. History, notes, goals, and its keeper are kept. | No open blockers. |
+| **Close room** | Tells the room, stops and removes its workers, removes its other members, then archives the room with its history and keeper. | No open blockers. |
 | **Restore** | Brings an archived room back, without its former members. | Any time, from the **Archived** group. |
-| **Delete room** | Stops and removes the room's workers, removes its other members, then deletes the room's messages, notes, goals, and blockers. This cannot be undone. | Any time the rooms server can stop the workers. |
+| **Delete room** | The same, then deletes the room's messages, notes, goals, and blockers for good. | Any time the rooms server can stop the workers. |
 
-The first click changes nothing. It shows what will happen: which workers are stopped and removed, which other members are removed from the room, and what is kept or lost. Click again to confirm, or **Cancel**.
+The first click changes nothing. It shows what will happen to each member and what is kept or lost. Click again to confirm, or **Cancel**.
 
-The room is told before anything is stopped. Every member gets one message saying the operator is closing or deleting the room, delivered the way any message to them is, so an agent sees it instead of just losing the room. While confirming you can type a short reason; it is added to that message. Members then have 5 seconds to save their work. No reply is waited for. Set `TT_ROOM_CLOSE_NOTICE_MS` where the portal runs to change the wait, up to 60000.
-When the room has closed, a line lists each member with whether it was told and what happened to it. **told** means the message was delivered, **notice queued** means the rooms server accepted it for a worker that reads it at its next step, and **not reached** means it could not be delivered.
-
-- A worker that is stopped loses any work in progress. Its record is removed, so it does not come back.
-- An agent you started in your own terminal is only removed from the room. Its session stays open.
+- **A running worker** is told, then stopped and removed. Any work in progress is interrupted.
+- **An agent in your own terminal** is told and removed from the room. Its session stays open.
+- **A member that has already ended** is only cleared away.
 - Files in the room's folder are never touched. Workers in other rooms and keepers are never stopped.
 - **Delete room** discards the room's open goals and blockers. The confirmation counts them.
+
+Members are told with one message, delivered the way any message to them is, and get 5 seconds before anything is stopped. No reply is waited for. Set `TT_ROOM_CLOSE_NOTICE_MS` where the portal runs to change the wait, up to 60000.
 
 If a worker does not stop within 30 seconds, the room is left open and nothing is removed. The message names the worker, and the room's members are told the room was not closed. Try again, or stop that worker from its own menu.
 If a member joined or left after the menu opened, the action is refused. Open the menu again to see who is there now.

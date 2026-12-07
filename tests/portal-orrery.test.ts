@@ -2409,11 +2409,10 @@ test("Orrery surfaces a refusal, then closes the context menu on a successful ac
   expect(status.hidden).toBe(true);
 });
 
-test("the room menu closes a room in one step: it says what happens to each member, then reports what happened", async () => {
+test("the room menu closes a room in one step: it says what happens to each member, then reports one quiet line", async () => {
   const snapshot = fixtureSnapshot();
   const base = { room_id: "room-a", name: "alpha", members: "0123456789abcdef" };
   const closeItem = { action: "room.close", args: { ...base, then: "archive" }, label: "Close room", effect: "Close alpha", enabled: true,
-    optional: { arg: "reason", label: "Reason for the room (optional)", max: 200 },
     reason: null, note: "Stops and removes w1. Removes codex 1a2b3 from the room; its own session stays open. The room is archived." };
   const deleteItem = { action: "room.close", args: { ...base, then: "delete" }, label: "Delete room", effect: "Delete alpha and its history",
     enabled: true, reason: null, note: "Stops and removes w1. Messages, notes, goals and blockers are deleted and cannot be brought back." };
@@ -2440,18 +2439,11 @@ test("the room menu closes a room in one step: it says what happens to each memb
   expect(button(closeItem).textContent).toBe("Close alpha");
   expect(box.textContent).toContain("Stops and removes w1. Removes codex 1a2b3 from the room; its own session stays open.");
   expect(requests).toHaveLength(0);
-  // While confirming, the operator may type one line for the room. Delete's confirmation had no such field.
-  const reason = () => findAll([box], hasClass("management-reason"))[0]!;
-  expect(reason().attributes.get("aria-label")).toBe("Reason for the room (optional)");
-  reason().value = "  Work moved to beta ";
-  for (const fn of reason().listeners.input ?? []) fn({});
-  await view.pushFrame("room", { ...snapshot.rooms[0] });
-  expect(reason().value).toBe("  Work moved to beta ");
   await view.click(button(closeItem));
-  expect(requests).toEqual([["room.close", { ...closeItem.args, reason: "Work moved to beta" }, { confirmed: true }]]);
+  expect(requests).toEqual([["room.close", closeItem.args, { confirmed: true }]]);
   expect(box.hidden).toBe(true);
   expect(status.hidden).toBe(false);
-  expect(status.textContent).toBe("Room closed · codex 1a2b3 told, removed from the room; w1 stopped and removed");
+  expect(status.textContent).toBe("Room closed");
 });
 
 test("/archive opens the Close room confirmation rather than acting at once", async () => {

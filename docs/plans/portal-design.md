@@ -278,7 +278,7 @@ and seat again before adding a worker. Success reports the invitation, not a
 completed join. The new member appears on the live stream when it joins.
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
-- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `keeper.start {alias, full}`, `keeper.restart {alias}`, `keeper.stop {alias}`, `keeper.remove {alias, inbox?}` (`inbox` refuses, with `keeper_changed`, a name whose registration is no longer the one with that snapshot `inbox` token; a server-run keeper is refused the same way and goes through `keeper.stop`), `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `room.close {room_id, name, then, members, reason?}` (`then` is `archive` or `delete`; `members` is the fingerprint the menu entry carries), `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
+- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `keeper.start {alias, full}`, `keeper.restart {alias}`, `keeper.stop {alias}`, `keeper.remove {alias, inbox?}` (`inbox` refuses, with `keeper_changed`, a name whose registration is no longer the one with that snapshot `inbox` token; a server-run keeper is refused the same way and goes through `keeper.stop`), `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `room.close {room_id, name, then, members}` (`then` is `archive` or `delete`; `members` is the fingerprint the menu entry carries), `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
 - **Message results.** `delivery_status` distinguishes queued, delivered, held and refused. A successful room send with an event sequence was posted regardless of delivery status. Held or refused can mean the recipient was not woken, not that the room message failed. For a private keeper message, refused means it did not go out and held means the outcome is uncertain. Render the operator's own messages and replies from the stream, not local echo. A keeper stream row may have null delivery before the action settles. The action answer gives the initiating tab its delivery result and a later history read includes the settled value.
 - **Private keeper replies.** The native envelope gives the registered session a `tt msg reply` command. The reply must come from that inbox's verified process. In chat, use `/keeper message <alias> <text>` and `/keeper messages <alias>` for the same private conversation. The portal stores both sides separately from room events, and a different harness session taking over the alias does not inherit that conversation.
 - **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.
@@ -425,21 +425,25 @@ or removes a pane member from the room without closing the pane. Unassign leaves
 the keeper inbox registered.
 
 A room's menu closes the whole room in one step with `room.close
-{room_id, name, then, members, reason?}`. `then` is `archive` (**Close room**) or
+{room_id, name, then, members}`. `then` is `archive` (**Close room**) or
 `delete` (**Delete room**). `members` is a fingerprint of the room's worker
 records and its other members at the moment the menu was built; the server
 refuses the action when they have changed, so the confirmation always
-describes who is acted on. The entry's `note` is that confirmation: the
-workers that are stopped and removed, the other members that are removed
-from the room, and what is kept or cannot be brought back.
+describes who is acted on. The entry's `note` is that confirmation. It
+says that running workers are told, stopped and removed with work in
+progress interrupted, that other live members are told and removed, that
+members which have already ended are only cleared away, and what is kept or
+deleted for good. The themes report the outcome as one line, **Room closed**
+or **Room deleted**; the answer still carries each member's result.
 
-The entry's `optional` names an argument the operator may type while
-confirming: `reason`, one line of at most 200 characters.
+This is the immediate speed. A graceful close, in which members answer the
+existing `tt down` request with `tt park` before anything stops, is planned
+as the default with this path as **Stop now**.
 
 The server takes the room's launch lock and first tells the room. One
 message, addressed to every member and delivered through each member's usual
-wake path, says the operator is closing or deleting the room, gives the
-reason if there is one, and asks members to save their work. It is a notice,
+wake path, says the operator is closing or deleting the room and asks members to
+save what they can. It is a notice,
 not a question: the server waits `TT_ROOM_CLOSE_NOTICE_MS` (5 seconds by
 default, at most 60) when the notice reached anyone and does not wait for
 replies. A notice that cannot be sent does not stop the close. If the close
@@ -463,7 +467,7 @@ second fingerprint check before anything is removed.
 
 Chat reads the same menu: `/archive`, `/delete` and a room's actions in
 `/rooms` open **Close room** and **Delete room** with the same confirmation,
-and print each member's result.
+and print one line when it is done.
 
 `room.delete` and `room.archive` remain for an already empty room. Delete
 confirms the room name, removes its room history and leaves the folder alone.

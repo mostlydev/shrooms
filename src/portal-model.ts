@@ -44,8 +44,6 @@ interface PortalMenuItem {
   note?: string;
   /** An argument the operator types before the action runs, such as a new name. */
   input?: string;
-  /** An argument the operator may type while confirming, such as a reason. Left out of the request when empty. */
-  optional?: { arg: string; label: string; max: number };
 }
 
 function menuItem(action: string, args: Record<string, string | number>, label: string,
@@ -63,17 +61,24 @@ function namesList(names: readonly string[]): string {
   return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-/** What a one-step close does to each member, in the sentences its confirmation shows. Empty for an empty room. */
-function closeNote(workers: ReadonlyArray<{ label: string; busy: boolean }>, others: readonly string[]): string {
+/**
+ * What a one-step close does to each member, in the sentences its confirmation shows. Members that are
+ * running are told first and interrupted; ones that have already ended are only cleared away. Empty for an empty room.
+ */
+function closeNote(workers: ReadonlyArray<{ label: string; running: boolean }>, others: ReadonlyArray<{ label: string; live: boolean }>): string {
+  const names = (list: ReadonlyArray<{ label: string }>) => namesList(list.map(entry => entry.label));
+  const [running, stopped] = [workers.filter(worker => worker.running), workers.filter(worker => !worker.running)];
+  const [live, gone] = [others.filter(member => member.live), others.filter(member => !member.live)];
   const parts: string[] = [];
-  if (workers.length) {
-    parts.push(`Stops and removes ${namesList(workers.map(worker => worker.label))}` +
-      `${workers.some(worker => worker.busy) ? "; work in progress is interrupted" : ""}.`);
+  if (running.length) {
+    parts.push(`${names(running)} ${running.length === 1 ? "is" : "are"} told, then stopped and removed; any work in progress is interrupted.`);
   }
-  if (others.length) {
-    parts.push(`Removes ${namesList(others)} from the room; ${others.length === 1 ? "its own session stays" : "their own sessions stay"} open.`);
+  if (live.length) {
+    parts.push(`${names(live)} ${live.length === 1 ? "is" : "are"} told and removed from the room; ` +
+      `${live.length === 1 ? "its session stays" : "their sessions stay"} open.`);
   }
-  return parts.length ? `The room is told first. ${parts.join(" ")} ` : "";
+  if (stopped.length + gone.length) parts.push(`Removes ${names([...stopped, ...gone])}, no longer running.`);
+  return parts.length ? `${parts.join(" ")} ` : "";
 }
 
 function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
@@ -308,21 +313,20 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         // A server-run member this room holds no running record for cannot be stopped from here.
         : !closing.some(worker => worker.generation?.ended_at === null) && service.roomCloseRunning(room.room_id).length
           ? "Worker still running" : null;
-    const leaving = closeNote(closing.map(worker => ({ label: workerLabel(worker, agents),
-      busy: agents.some(agent => agent.worker_id === worker.worker_id && agent.state === "working") })),
-      others.map(member => member.label));
+    const leaving = closeNote(
+      closing.map(worker => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null })),
+      others.map(member => ({ label: member.label, live: agents.some(agent => agent.id === member.agent_id && agent.state !== "lost") })));
     const openGoals = goals.filter(goal => goal.status === "open").length;
     const openBlockers = blockers.length;
     const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
       openBlockers ? `${openBlockers} open ${openBlockers === 1 ? "blocker" : "blockers"}` : ""].filter(Boolean).join(" and ");
-    const why = leaving ? { optional: { arg: "reason", label: "Reason for the room (optional)", max: 200 } } : {};
-    const archiveItem = { ...why, ...menuItem("room.close", { ...closeArgs, then: "archive" }, "Close room",
+    const archiveItem = menuItem("room.close", { ...closeArgs, then: "archive" }, "Close room",
       service.roomCloseRefusal(room.room_id, true) ?? cannotStop, `Close ${name}`,
-      `${leaving}The room is archived with its history, notes and goals; Restore brings it back.`) };
-    const deleteItem = { ...why, ...menuItem("room.close", { ...closeArgs, then: "delete" }, "Delete room",
+      `${leaving}The room is archived with its history; Restore brings it back.`);
+    const deleteItem = menuItem("room.close", { ...closeArgs, then: "delete" }, "Delete room",
       service.roomCloseRefusal(room.room_id, false) ?? cannotStop, `Delete ${name} and its history`,
       `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
-      "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay.") };
+      "Messages, notes, goals and blockers are deleted for good. Folder files stay.");
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
     const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";

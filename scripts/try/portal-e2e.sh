@@ -153,11 +153,12 @@ Disposable Close room rehearsal. Two fake workers and one fake keeper.
 1. Open alpha's room actions (Orrery right-click, Menu key or the sheet's ⋯).
    Close room is offered while alpha's worker is running.
 2. Select Close room. Nothing happens yet: the button reads "Close alpha"
-   and the line under it says fixture-alpha's member is stopped and removed
-   and that the room is archived and can be restored. Cancel once, then
-   select Close room again, type a reason in the field and confirm.
+   and the line under it says fixture-alpha's member is told, then stopped
+   and removed, that work in progress is interrupted, and that the room is
+   archived and can be restored. Cancel once, then select Close room again
+   and confirm.
 3. After the 5 second notice alpha leaves the fleet without a reload and a
-   line reports "Room closed" with the worker told, stopped and removed. The Archived
+   line reports "Room closed". The Archived
    group includes alpha. The keeper no longer lists alpha but still keeps beta.
 4. Select Restore from Archived. Alpha returns under fixture-keeper with no
    worker. Beta and fixture-beta were never touched. The declaration is still
@@ -174,11 +175,11 @@ Disposable Delete room rehearsal. Two fake workers and one fake keeper.
    alpha's worker is running.
 2. Select Delete room. Nothing happens yet: the button reads "Delete alpha
    and its history" and the line under it says fixture-alpha's member is
-   stopped and removed and that messages, notes, goals and blockers cannot
-   be brought back. Cancel once, then select Delete room again, type a
-   reason in the field and confirm.
+   told, then stopped and removed, that work in progress is interrupted, and
+   that messages, notes, goals and blockers are deleted for good. Cancel
+   once, then select Delete room again and confirm.
 3. After the 5 second notice alpha disappears with no reload and a line
-   reports "Room deleted" with the worker told, stopped and removed. Beta, fixture-beta
+   reports "Room deleted". Beta, fixture-beta
    and fixture-keeper remain. Files are untouched; check that
    $scratch/room/.talking-stick/room.toml still exists.
 Fail if anything is stopped or removed before the confirming click, if beta or

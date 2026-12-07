@@ -4336,7 +4336,7 @@ test.each([true, false])("chat room management (operator: %s) gates archive, res
     await until(() => out.includes("Delete room"));
     expect(state(alpha.room_id)).toBeDefined();
     input.write("\r");
-    await until(() => out.includes("Delete alpha and its history") && out.includes("cannot be brought back"));
+    await until(() => out.includes("Delete alpha and its history") && out.includes("deleted for good"));
     expect(state(alpha.room_id)).toBeDefined();
     input.write("\r");
     await until(() => !state(alpha.room_id));

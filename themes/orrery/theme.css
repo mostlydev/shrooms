@@ -1519,18 +1519,6 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   font-size: .8rem;
 }
 
-.management-reason {
-  font: inherit;
-  font-size: .8rem;
-  color: var(--text);
-  background: transparent;
-  border: 1px solid var(--glass-edge);
-  border-radius: 6px;
-  padding: .25rem .4rem;
-  max-width: 28ch;
-  min-width: 0;
-}
-.management-reason:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .management-member {
   display: flex;
