@@ -124,6 +124,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
   }
   const results: RoomCloseResult["members"] = [];
   const leftBehind: string[] = [];
+  const untouched: string[] = [];
   const unlock = acquireLaunchLock(dataDir, room.canonical_path);
   try {
     const store = root.kind === "ready" ? new ServerStore(serverDatabasePath(root.root.dir)) : null;
@@ -293,21 +294,27 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         } catch {
           // The record this close stopped may already be gone: removed by someone else, or removed and added
           // again under the same id. Nothing of it is left to clear, and a record now under that id is not it.
-          let gone = false;
+          // A record that changed after the room closed is left as it is, with no command that would remove it.
+          let now: "gone" | "replaced" | "changed" | "same" = "same";
           try {
             const current = store?.worker(worker.worker_id);
-            gone = Boolean(store) && (!current || current.created_at !== worker.created_at);
+            if (store) {
+              now = !current ? "gone" : current.created_at !== worker.created_at ? "replaced"
+                : current.spec_json !== worker.spec_json ? "changed" : "same";
+            }
           } catch { /* unreadable: report it as left behind */ }
-          if (gone) results.push({ ...entry, result: "stopped and removed" });
-          else {
-            results.push({ ...entry, result: "stopped, record left behind" });
-            leftBehind.push(worker.worker_id);
-          }
+          if (now === "gone" || now === "replaced") results.push({ ...entry, result: "stopped and removed" });
+          else results.push({ ...entry, result: "stopped, record left behind" });
+          if (now === "same") leftBehind.push(worker.worker_id);
+          else if (now !== "gone") untouched.push(worker.worker_id);
         }
       }
     } finally { store?.close(); }
   } finally { unlock(); }
   return { room_id: input.room_id, outcome: input.then === "archive" ? "archived" : "deleted", members: results,
-    ...(leftBehind.length ? { note: `The stopped record of ${leftBehind.join(", ")} could not be removed. Run ${
-      leftBehind.map(id => `tt server remove ${id}`).join(" and ")}.` } : {}) };
+    ...(leftBehind.length || untouched.length ? { note: [
+      leftBehind.length ? `The stopped record of ${leftBehind.join(", ")} could not be removed. Run ${
+        leftBehind.map(id => `tt server remove ${id}`).join(" and ")}.` : "",
+      untouched.length ? `${untouched.join(", ")} changed after the room closed and was left untouched.` : ""
+    ].filter(Boolean).join(" ") } : {}) };
 }

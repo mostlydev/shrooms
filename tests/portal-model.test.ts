@@ -800,8 +800,31 @@ test("a record added again under the same id after the room closed is not remove
   expect(replaced).toBe(true);
   // The record the close stopped is gone. The one now under its id is someone else's, and nobody is told to remove it.
   expect(result.members).toContainEqual(expect.objectContaining({ id: "w1", result: "stopped and removed" }));
-  expect(result.note).toBeUndefined();
+  expect(result.note).toBe("w1 changed after the room closed and was left untouched.");
+  expect(result.note).not.toContain("tt server remove w1");
   expect(store.worker("w1")).toMatchObject({ created_at: later, desired: "stopped" });
+});
+
+test("a stopped record whose settings changed after the room closed is left untouched, with no remove command", async () => {
+  const { service, store, close } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  const transaction = ServerStore.prototype.transaction;
+  let changed = false;
+  vi.spyOn(ServerStore.prototype, "transaction").mockImplementation(function (this: ServerStore, run: () => unknown) {
+    const result = transaction.call(this, run);
+    if (!changed && service.listRooms({ read_only: true, include_archived: true }).rooms.length === 0) {
+      changed = true;
+      const spec = JSON.parse(store.worker("w1")!.spec_json) as Record<string, unknown>;
+      store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'w1'").run(JSON.stringify({ ...spec, env: [{ name: "X", from: "literal", value: "1" }] }));
+    }
+    return result;
+  } as typeof transaction);
+  const result = await close("delete");
+  vi.restoreAllMocks();
+  expect(changed).toBe(true);
+  expect(result.members).toContainEqual(expect.objectContaining({ id: "w1", result: "stopped, record left behind" }));
+  expect(result.note).toBe("w1 changed after the room closed and was left untouched.");
+  expect(store.worker("w1")).not.toBeNull();
 });
 
 test("a stopped record someone else removed after the room closed is not reported as left behind", async () => {
