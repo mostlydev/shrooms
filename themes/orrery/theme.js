@@ -168,6 +168,103 @@
     return isKeeper ? 76 : 64;
   }
 
+  /** Fixed evenly-spaced slot lattice on a ring (and any concentric inner rings) for radius `outer`. */
+  function ringSlotLattice(cx, cy, outer, spacing) {
+    var pts = [];
+    var r = outer;
+    var inner = Math.max(spacing * 0.9, outer * 0.38);
+    var ringIndex = 0;
+    do {
+      var cap = ringCapacity(r, spacing);
+      var startDeg = cap === 1 ? (ringIndex === 0 ? 0 : 180) : -180 / cap + (ringIndex % 2 ? 180 / cap : 0);
+      for (var j = 0; j < cap; j++) {
+        var point = polar(cx, cy, Math.max(0, r), startDeg + 360 * j / cap);
+        pts.push({ x: point.x, y: point.y });
+      }
+      r -= spacing;
+      ringIndex++;
+    } while (r >= inner);
+    return pts;
+  }
+
+  function computeOrbitDecoration(cell, r, chosenD, ringItems, isKeeper) {
+    var topMost = ringItems.reduce(function (top, room) {
+      return Math.min(top, room.y - cell.cy - chosenD / 2);
+    }, -r);
+    var captionTop = topMost - 32;
+    var capHalfW = chosenD / 2;
+    var bestCenter = { y: 0, w: 0, compact: false };
+    if (ringItems.length === 0 && r >= 44) {
+      var innerW = Math.floor(Math.min(220, Math.max(0, r * 2 - 24)));
+      bestCenter = { y: 0, w: innerW, compact: innerW < 156 };
+    } else if (r >= 48) {
+      var findCenter = function (chipHalfH, edgePad, maxShiftRatio) {
+        var best = { y: 0, w: 0 };
+        var maxShiftY = Math.max(0, Math.floor(r * maxShiftRatio));
+        var candidatesY = [0];
+        for (var sy = 4; sy <= maxShiftY; sy += 4) {
+          candidatesY.push(sy);
+          candidatesY.push(-sy);
+        }
+        for (var ci = 0; ci < candidatesY.length; ci++) {
+          var cy = candidatesY[ci];
+          var farY = Math.abs(cy) + chipHalfH;
+          if (farY >= r - edgePad) continue;
+          var clearHalfW = Math.sqrt(Math.max(0, (r - edgePad) * (r - edgePad) - farY * farY));
+          for (var ri = 0; ri < ringItems.length; ri++) {
+            var rx = ringItems[ri].x - cell.cx;
+            var ry = ringItems[ri].y - cell.cy;
+            var roomTop = ry - chosenD / 2 - 3;
+            var roomBottom = ry + chosenD / 2 + LABEL_H + 3;
+            if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
+              var gap = Math.abs(rx) - capHalfW - 5;
+              if (gap < clearHalfW) clearHalfW = Math.max(0, gap);
+            }
+          }
+          var cw = Math.floor(Math.min(220, clearHalfW * 2));
+          if (cw > best.w + 6 || (cw >= 132 && Math.abs(cy) < Math.abs(best.y) && best.w >= 132)) {
+            best = { y: cy, w: cw };
+          }
+          if (cy === 0 && cw >= 132) break;
+        }
+        return best;
+      };
+      var normalFit = findCenter(15, 10, 0.36);
+      if (normalFit.w >= 132) {
+        bestCenter = { y: normalFit.y, w: normalFit.w, compact: false };
+      } else {
+        var compactFit = findCenter(12, 8, 0.44);
+        if (compactFit.w > normalFit.w) bestCenter = { y: compactFit.y, w: compactFit.w, compact: true };
+        else bestCenter = { y: normalFit.y, w: normalFit.w, compact: normalFit.w < 132 };
+      }
+    }
+    var captionWidth = Math.max(0, Math.min(170, cell.w - 12));
+    var isCentered = bestCenter.w >= orbitMinCenterWidth(isKeeper);
+    return {
+      captionTop: captionTop,
+      captionWidth: captionWidth,
+      isCentered: isCentered,
+      centerWidth: bestCenter.w,
+      centerY: bestCenter.y,
+      centerCompact: bestCenter.compact
+    };
+  }
+
+  function orbitCaptionBox(cell, deco) {
+    return deco.isCentered
+      ? { left: cell.cx - deco.centerWidth / 2, right: cell.cx + deco.centerWidth / 2,
+        top: cell.cy + deco.centerY - 15, bottom: cell.cy + deco.centerY + 15 }
+      : { left: cell.cx - deco.captionWidth / 2, right: cell.cx + deco.captionWidth / 2,
+        top: cell.cy + deco.captionTop, bottom: cell.cy + deco.captionTop + 26 };
+  }
+
+  function pointClearsRooms(pt, rooms, minGap) {
+    for (var i = 0; i < rooms.length; i++) {
+      if (Math.hypot(pt.x - rooms[i].x, pt.y - rooms[i].y) < minGap) return false;
+    }
+    return true;
+  }
+
   function circleBoxClearance(cx, cy, radius, box) {
     if (!box) return Infinity;
     var nearestX = Math.max(box.left, Math.min(cx, box.right));
@@ -282,91 +379,35 @@
       var rooms = [];
       var startSlot = null;
       var needsDetachedSlot = false;
+      var slotPoints = null;
       if (!hasSlot) {
         rooms = placeRingPoints(baseCount).points;
       } else {
-        var withSlot = placeRingPoints(baseCount + 1);
-        var slotPt = withSlot.points[baseCount];
-        var fitsOnRing = Boolean(slotPt) && withSlot.overflow === 0;
-        if (fitsOnRing) {
-          for (var si = 0; si < baseCount; si++) {
-            if (Math.hypot(slotPt.x - withSlot.points[si].x, slotPt.y - withSlot.points[si].y) < minSlotGap) {
-              fitsOnRing = false;
-              break;
-            }
+        var lattice = ringSlotLattice(cell.cx, cell.cy, r, chosen.S);
+        slotPoints = lattice;
+        if (baseCount <= lattice.length) {
+          rooms = lattice.slice(0, baseCount);
+          var slotPt = baseCount < lattice.length ? lattice[baseCount] : null;
+          if (slotPt && pointClearsRooms(slotPt, rooms, minSlotGap)) {
+            startSlot = { x: slotPt.x, y: slotPt.y, detached: false };
+          } else {
+            needsDetachedSlot = true;
           }
-        }
-        if (fitsOnRing) {
-          rooms = withSlot.points.slice(0, baseCount);
-          startSlot = { x: slotPt.x, y: slotPt.y, detached: false };
         } else {
           rooms = placeRingPoints(baseCount).points;
           needsDetachedSlot = true;
         }
       }
       var ringItems = startSlot && !startSlot.detached ? rooms.concat([startSlot]) : rooms;
-      var topMost = ringItems.reduce(function (top, room) {
-        return Math.min(top, room.y - cell.cy - chosen.D / 2);
-      }, -r);
-      var captionTop = topMost - 32;
-      var capHalfW = chosen.D / 2;
-      var bestCenter = { y: 0, w: 0, compact: false };
-      if (ringItems.length === 0 && r >= 44) {
-        var innerW = Math.floor(Math.min(220, Math.max(0, r * 2 - 24)));
-        bestCenter = { y: 0, w: innerW, compact: innerW < 156 };
-      } else if (r >= 48) {
-        var findCenter = function (chipHalfH, edgePad, maxShiftRatio) {
-          var best = { y: 0, w: 0 };
-          var maxShiftY = Math.max(0, Math.floor(r * maxShiftRatio));
-          var candidatesY = [0];
-          for (var sy = 4; sy <= maxShiftY; sy += 4) {
-            candidatesY.push(sy);
-            candidatesY.push(-sy);
-          }
-          for (var ci = 0; ci < candidatesY.length; ci++) {
-            var cy = candidatesY[ci];
-            var farY = Math.abs(cy) + chipHalfH;
-            if (farY >= r - edgePad) continue;
-            var clearHalfW = Math.sqrt(Math.max(0, (r - edgePad) * (r - edgePad) - farY * farY));
-            for (var ri = 0; ri < ringItems.length; ri++) {
-              var rx = ringItems[ri].x - cell.cx;
-              var ry = ringItems[ri].y - cell.cy;
-              var roomTop = ry - chosen.D / 2 - 3;
-              var roomBottom = ry + chosen.D / 2 + LABEL_H + 3;
-              if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
-                var gap = Math.abs(rx) - capHalfW - 5;
-                if (gap < clearHalfW) clearHalfW = Math.max(0, gap);
-              }
-            }
-            var cw = Math.floor(Math.min(220, clearHalfW * 2));
-            if (cw > best.w + 6 || (cw >= 132 && Math.abs(cy) < Math.abs(best.y) && best.w >= 132)) {
-              best = { y: cy, w: cw };
-            }
-            if (cy === 0 && cw >= 132) break;
-          }
-          return best;
-        };
-        var normalFit = findCenter(15, 10, 0.36);
-        if (normalFit.w >= 132) {
-          bestCenter = { y: normalFit.y, w: normalFit.w, compact: false };
-        } else {
-          var compactFit = findCenter(12, 8, 0.44);
-          if (compactFit.w > normalFit.w) bestCenter = { y: compactFit.y, w: compactFit.w, compact: true };
-          else bestCenter = { y: normalFit.y, w: normalFit.w, compact: normalFit.w < 132 };
-        }
-      }
-      var captionWidth = Math.max(0, Math.min(170, cell.w - 12));
       var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
-      var isCentered = bestCenter.w >= orbitMinCenterWidth(isKeeper);
+      var deco = computeOrbitDecoration(cell, r, chosen.D, ringItems, isKeeper);
       if (needsDetachedSlot) {
-        var capBox = isCentered
-          ? { left: cell.cx - bestCenter.w / 2, right: cell.cx + bestCenter.w / 2, top: cell.cy + bestCenter.y - 15, bottom: cell.cy + bestCenter.y + 15 }
-          : { left: cell.cx - captionWidth / 2, right: cell.cx + captionWidth / 2, top: cell.cy + captionTop, bottom: cell.cy + captionTop + 26 };
-        startSlot = placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, capBox);
+        startSlot = placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, orbitCaptionBox(cell, deco));
       }
       result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms, startSlot: startSlot,
-        captionTop: captionTop, captionWidth: captionWidth, isCentered: isCentered,
-        centerWidth: bestCenter.w, centerY: bestCenter.y, centerCompact: bestCenter.compact });
+        slotPoints: slotPoints, cell: cell,
+        captionTop: deco.captionTop, captionWidth: deco.captionWidth, isCentered: deco.isCentered,
+        centerWidth: deco.centerWidth, centerY: deco.centerY, centerCompact: deco.centerCompact });
     });
     return result;
   }
@@ -615,6 +656,7 @@
     startRoomPanelEl: null,
     startRoomQueryTimer: null,
     startingSlots: new Map(),
+    settledFleet: null,
     dragging: false,
     layout: null,
     area: null
@@ -2352,6 +2394,122 @@
     ]);
   }
 
+  /**
+   * Computes fleet orbit positions while preserving settled ring geometry and
+   * room-to-slot assignments whenever existing orbits still have room on their
+   * lattice, so adding a room puts it in a free slot and existing orbs stay put.
+   */
+  function resolveStableFleetLayout(orbits, startingByOrbit, startable, area) {
+    var orbitIds = orbits.map(function (orbit) { return orbit.id; }).join("|");
+    var prev = ui.settledFleet;
+    var canReuse = Boolean(
+      prev &&
+      Math.abs(prev.w - area.w) < 1 &&
+      Math.abs(prev.h - area.h) < 1 &&
+      prev.startable === startable &&
+      prev.orbitIds === orbitIds &&
+      prev.layout &&
+      prev.layout.orbits.length === orbits.length &&
+      orbits.every(function (orbit, index) {
+        var settledOrbit = prev.layout.orbits[index];
+        var orbitKey = orbit.alias || UNASSIGNED;
+        var total = orbit.rooms.length + (startingByOrbit.get(orbitKey) || []).length;
+        return Boolean(settledOrbit && Array.isArray(settledOrbit.slotPoints) && total <= settledOrbit.slotPoints.length);
+      })
+    );
+    var baseLayout = canReuse ? prev.layout : computeFleetLayout(orbits.map(function (orbit) {
+      var orbitKey = orbit.alias || UNASSIGNED;
+      var pendingCount = (startingByOrbit.get(orbitKey) || []).length;
+      return { id: orbit.id, count: orbit.rooms.length + pendingCount, hasStartSlot: startable, isKeeper: Boolean(orbit.alias) };
+    }), area.w, area.h);
+
+    var orbHalf = baseLayout.orbD / 2;
+    var slotD = startSlotDiameter(baseLayout.orbD);
+    var slotR = slotD / 2;
+    var minSlotGap = orbHalf + slotR + 4;
+    var nextRoomSlots = new Map();
+
+    var mappedOrbits = orbits.map(function (orbit, index) {
+      var base = baseLayout.orbits[index];
+      var orbitKey = orbit.alias || UNASSIGNED;
+      var pendingHere = startingByOrbit.get(orbitKey) || [];
+      var itemIds = orbit.rooms.map(function (room) { return room.id; })
+        .concat(pendingHere.map(function (slot) { return slot.roomId; }));
+      var lattice = base.slotPoints;
+      if (!Array.isArray(lattice) || itemIds.length > lattice.length) {
+        return base;
+      }
+
+      var prevSlots = prev && prev.roomSlots ? prev.roomSlots.get(orbit.id) : null;
+      var assigned = new Map();
+      var used = new Set();
+      if (prevSlots) {
+        itemIds.forEach(function (id) {
+          var idx = prevSlots.get(id);
+          if (typeof idx === "number" && idx >= 0 && idx < lattice.length && !used.has(idx)) {
+            assigned.set(id, idx);
+            used.add(idx);
+          }
+        });
+      }
+      var nextFree = function () {
+        for (var i = 0; i < lattice.length; i++) {
+          if (!used.has(i)) return i;
+        }
+        return -1;
+      };
+      itemIds.forEach(function (id) {
+        if (!assigned.has(id)) {
+          var freeIdx = nextFree();
+          if (freeIdx >= 0) {
+            assigned.set(id, freeIdx);
+            used.add(freeIdx);
+          }
+        }
+      });
+      nextRoomSlots.set(orbit.id, assigned);
+
+      var rooms = itemIds.map(function (id, itemIndex) {
+        var idx = assigned.get(id);
+        return idx !== undefined ? lattice[idx] : base.rooms[itemIndex];
+      });
+      var startSlot = null;
+      var needsDetached = false;
+      if (startable) {
+        var slotIdx = -1;
+        for (var s = 0; s < lattice.length; s++) {
+          if (!used.has(s) && pointClearsRooms(lattice[s], rooms, minSlotGap)) {
+            slotIdx = s;
+            break;
+          }
+        }
+        if (slotIdx >= 0) {
+          startSlot = { x: lattice[slotIdx].x, y: lattice[slotIdx].y, detached: false };
+        } else {
+          needsDetached = true;
+        }
+      }
+      var ringItems = startSlot && !startSlot.detached ? rooms.concat([startSlot]) : rooms;
+      var deco = computeOrbitDecoration(base.cell, base.r, baseLayout.orbD, ringItems, Boolean(orbit.alias));
+      if (needsDetached) {
+        startSlot = placeDetachedStartSlot(base.cell, base.r, rooms, orbHalf, slotR, area.w, area.h, orbitCaptionBox(base.cell, deco));
+      }
+      return {
+        id: base.id, x: base.x, y: base.y, r: base.r,
+        rooms: rooms, startSlot: startSlot, slotPoints: lattice, cell: base.cell,
+        captionTop: deco.captionTop, captionWidth: deco.captionWidth, isCentered: deco.isCentered,
+        centerWidth: deco.centerWidth, centerY: deco.centerY, centerCompact: deco.centerCompact
+      };
+    });
+
+    var resolved = { scale: baseLayout.scale, orbD: baseLayout.orbD, spacing: baseLayout.spacing, orbits: mappedOrbits };
+    ui.settledFleet = {
+      w: area.w, h: area.h, startable: startable, orbitIds: orbitIds,
+      layout: resolved, roomSlots: nextRoomSlots
+    };
+    return resolved;
+  }
+
   function renderStage(area) {
     var rooms = roomsList();
     var keepers = keepersList();
@@ -2381,6 +2539,7 @@
       fleetOverlaysEl.textContent = "";
       fleetOverlaysEl.hidden = true;
       ui.layout = null;
+      ui.settledFleet = null;
       ui.lastStageSig = "";
       ui.fleetPanX = 0;
       stageEl.style.setProperty("--fleet-pan-x", "0px");
@@ -2422,11 +2581,7 @@
       if (!startingByOrbit.has(k)) startingByOrbit.set(k, []);
       startingByOrbit.get(k).push(slot);
     });
-    var layout = computeFleetLayout(orbits.map(function (orbit) {
-      var orbitKey = orbit.alias || UNASSIGNED;
-      var pendingCount = (startingByOrbit.get(orbitKey) || []).length;
-      return { id: orbit.id, count: orbit.rooms.length + pendingCount, hasStartSlot: startable, isKeeper: Boolean(orbit.alias) };
-    }), area.w, area.h);
+    var layout = resolveStableFleetLayout(orbits, startingByOrbit, startable, area);
     ui.layout = { orbits: [] };
     orbits.forEach(function (orbit, index) {
       var pos = layout.orbits[index];
