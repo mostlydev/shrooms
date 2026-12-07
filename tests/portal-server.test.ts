@@ -1206,7 +1206,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
   const basic = resolveBuiltinThemeByName("basic");
   const portal = await startServer(dataDir, { theme: { ...basic, manifest: { ...basic.manifest, uses: {
-    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.start", "keeper.restart", "keeper.stop"] } } } });
+    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.start", "keeper.restart", "keeper.stop", "keeper.remove"] } } } });
   let request = 0;
   const post = async (name: string, args: unknown, confirmed = false) => {
     const response = await rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/${name}`,
@@ -1252,7 +1252,8 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
     server: { state: "starting", hold_reason: null, restricted: true, remote: "pending", remote_url: null },
     menu: [
       { action: "keeper.restart", args: { alias: "night-keeper" }, label: "Restart", enabled: true, reason: null, effect: "Restart night-keeper in the same session" },
-      { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Stop", enabled: true, reason: null, effect: "Stop night-keeper and remove its inbox" }
+      { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Remove keeper", enabled: true, reason: null, effect: "Stop and remove night-keeper",
+        note: "Its session ends. It stays in Claude’s session list until you archive it there." }
     ] }]);
 
   // Registered: the keeper itself carries the server line, the link and the same actions.
@@ -1269,7 +1270,7 @@ test("keeper.start, keeper.restart and keeper.stop run a keeper on the rooms ser
   expect(registered.starting_keepers).toEqual([]);
   expect(registered.keepers).toMatchObject([{ alias: "night-keeper",
     server: { state: "idle", restricted: true, remote: "on", remote_url: "https://remote.example/code/entry_1" },
-    menu: [{ action: "keeper.restart", label: "Restart" }, { action: "keeper.stop", label: "Stop" }] }]);
+    menu: [{ action: "keeper.restart", label: "Restart" }, { action: "keeper.stop", label: "Remove keeper" }] }]);
 
   // Restart and Stop ask first; a stopping keeper offers neither again.
   expect((await post("keeper.stop", { alias: "night-keeper" })).body).toMatchObject({ ok: false, code: "confirmation_required" });
@@ -1332,6 +1333,53 @@ test("keeper.assign can require a room that still has no keeper and the registra
     expect(await assign(args), JSON.stringify(args)).toMatchObject({ status: 400, body: { ok: false, code: "invalid_input" } });
   }
 });
+
+test("keeper.remove unregisters the keeper that was shown, frees its rooms and leaves a server-run keeper to keeper.stop", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const room = service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:a" });
+  const registrar = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  const register = (alias: string, session = alias) => registrar.registerKeeper({ alias, agent_id: `codex:${session}`, endpoint: {
+    transport: "codex_queue", address: session, secret: null, harness_session_id: `harness:${session}`, host_id: HOST,
+    pid: 4242, process_started_at: "exact start" } });
+  cleanups.push(() => registrar.close());
+  register("desk");
+  registrar.setRoomKeeper({ room_id: room.room_id, alias: "desk", agent_id: "human:try-lead" });
+  const basic = resolveBuiltinThemeByName("basic");
+  const portal = await startServer(dataDir, { theme: { ...basic, manifest: { ...basic.manifest, uses: {
+    data: [...basic.manifest.uses.data, "keepers"], actions: ["keeper.remove"] } } } });
+  let request = 0;
+  const remove = async (args: unknown, confirmed = true) => {
+    const response = await rawRequest(portal.port, { method: "POST", path: "/api/v1/actions/keeper.remove",
+      headers: { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url },
+      body: JSON.stringify({ request_id: `remove-${request++}`, args, ...(confirmed ? { confirmed: true } : {}) }) });
+    return { status: response.status, body: JSON.parse(response.body) };
+  };
+  const snapshot = async () => JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } })).body);
+
+  // The keeper's own menu offers it, in the words the confirmation shows. The portal cannot reach this fixture's session.
+  const shown = (await snapshot()).keepers[0];
+  expect(shown.reachable).toBe(false);
+  expect(shown.menu.at(-1)).toEqual({ action: "keeper.remove", args: { alias: "desk", inbox: shown.inbox }, label: "Remove keeper",
+    enabled: true, reason: null, effect: "Remove desk", note: "alpha moves to No keeper. Its session cannot be reached, so only its registration is removed." });
+
+  // It asks first, and a name that now belongs to another session is left alone.
+  expect((await remove({ alias: "desk", inbox: shown.inbox }, false)).body).toMatchObject({ ok: false, code: "confirmation_required" });
+  registrar.unregisterKeeper({ alias: "desk", agent_id: "human:try-lead" });
+  register("desk", "another");
+  registrar.setRoomKeeper({ room_id: room.room_id, alias: "desk", agent_id: "human:try-lead" });
+  expect((await remove({ alias: "desk", inbox: shown.inbox })).body).toMatchObject({ ok: false, code: "keeper_changed" });
+  expect(registrar.getRoomKeeper(room.room_id)?.alias).toBe("desk");
+
+  // The registration that is shown goes, and its room has no keeper.
+  const current = (await snapshot()).keepers[0];
+  expect((await remove({ alias: "desk", inbox: current.inbox })).body).toEqual({ ok: true, result: { alias: "desk", removed: true } });
+  expect(registrar.listKeepers()).toEqual([]);
+  expect(registrar.getRoomKeeper(room.room_id)).toBeNull();
+  expect((await snapshot()).keepers).toEqual([]);
+  expect((await remove({ alias: "desk" })).body).toMatchObject({ ok: false, code: "keeper_not_found" });
+});
+
 
 test("room management removes only the selected member or stopped worker and confirms exact room deletion", async () => {
   const { service, dataDir, makeRoomDir } = makeFixture();

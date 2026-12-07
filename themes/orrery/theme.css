@@ -1170,6 +1170,18 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 .keeper-open-access { display: inline-flex; align-items: center; gap: 4px; }
 .keeper-server { overflow-wrap: anywhere; }
 .keeper-server a { color: inherit; text-decoration: underline; }
+/* A keeper's state as a mark: the dot members use, ringed when the rooms server runs it. */
+.keeper-mark { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
+.sheet-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dot-server { box-shadow: 0 0 0 2px var(--glass-strong), 0 0 0 3px var(--text-3); }
+.keeper-mark .dot-working { animation: softPulse 1.6s ease-in-out infinite; }
+.keeper-hold { color: var(--held); font-weight: 600; }
+.keeper-lock { position: relative; display: inline-block; width: 9px; height: 7px; margin-top: 4px; border-radius: 2px; background: var(--text-3); }
+.keeper-lock::before { content: ""; position: absolute; left: 1.5px; top: -5px; width: 6px; height: 6px; box-sizing: border-box; border: 1.5px solid var(--text-3); border-bottom: 0; border-radius: 3px 3px 0 0; }
+.keeper-remote { color: var(--accent); text-decoration: none; }
+.keeper-remote:hover, .keeper-remote:focus-visible { text-decoration: underline; }
+.keeper-open-starting-note { flex-basis: 100%; }
+@media (prefers-reduced-motion: reduce) { .keeper-mark .dot-working { animation: none; } }
 .keeper-open-line code { flex: 1 1 100%; font-size: 12px; color: var(--text); overflow-wrap: anywhere; user-select: all; }
 .keeper-open-note, .keeper-open-waiting, .keeper-open-rooms span { margin: 0; color: var(--text-2); font-size: 0.85rem; }
 .keeper-open-waiting span::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; border: 1px dashed var(--text-3); }

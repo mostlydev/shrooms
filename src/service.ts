@@ -5729,10 +5729,17 @@ export class TalkingStickService {
         inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret, proofRoot);
   }
 
-  unregisterKeeper(input: { alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null }): boolean {
+  unregisterKeeper(input: {
+    alias: string; agent_id: string; harness_session_id?: string | null; host_id?: string | null;
+    /** The registration the caller was shown; another one under the same name is left alone. */
+    expected_inbox?: string;
+  }): boolean {
     return this.writeTransaction(() => {
       const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
       if (!inbox) return false;
+      if (input.expected_inbox !== undefined && this.keeperConversationInbox(inbox) !== input.expected_inbox) {
+        throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before removing it.");
+      }
       if (!input.agent_id.startsWith("human:") && (input.agent_id !== inbox.agent_id ||
           input.host_id !== inbox.host_id || input.harness_session_id !== inbox.harness_session_id)) {
         throw new ProtocolError("operator_only", "Only the registered session or operator can unregister this inbox.");

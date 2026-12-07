@@ -1192,6 +1192,14 @@
     var caret = activeCaret();
     keyed = new Map();
     if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; }
+    // A keeper that was here and is now removed or stopped takes its sheet with it.
+    if (ui.keeperAlias && data.keepers.has(ui.keeperAlias)) ui.keeperSeen = ui.keeperAlias;
+    else if (ui.keeperAlias && ui.keeperSeen === ui.keeperAlias) {
+      closeManagement();
+      ui.keeperAlias = null;
+      ui.keeperSeen = null;
+      ui.field = null;
+    } else if (!ui.keeperAlias) ui.keeperSeen = null;
     if (ui.memberId) {
       var openRoomNow = roomById(ui.roomId);
       if (!openRoomNow || !list(openRoomNow.agents).some(function (a) { return a.id === ui.memberId; })) ui.memberId = null;
@@ -2254,28 +2262,6 @@
     thread.jump = false;
   }
 
-  function keeperRoomsBlock(alias) {
-    var keeper = data.keepers.get(alias) || null;
-    var ids = keeper ? list(keeper.rooms) : [];
-    var rooms = roomsList().filter(function (room) { return room.keeper === alias || ids.indexOf(room.id) >= 0; });
-    var section = block("Rooms", String(rooms.length));
-    if (!rooms.length) section.appendChild(emptyNote("This keeper keeps no open rooms."));
-    rooms.forEach(function (room) {
-      var counts = roomCounts(room);
-      var link = el("button", "room-link");
-      link.type = "button";
-      link.setAttribute("aria-label", "Open " + roomSummary(room, counts));
-      keep(link, "keeper-room:" + room.id);
-      link.appendChild(el("span", null, str(room.name) || "room"));
-      var meta = counts.blockers ? plural(counts.blockers, "blocker", "blockers") :
-        counts.held ? counts.held + " held" : plural(counts.agents, "member", "members");
-      link.appendChild(el("span", "room-link-meta" + (counts.blockers ? " is-blocker" : counts.held ? " is-held" : ""), meta));
-      link.addEventListener("click", function () { openRoom(room.id); });
-      section.appendChild(link);
-    });
-    return section;
-  }
-
   // Keeper conversation. An older shared client has no keeper threads; the view then keeps a quiet placeholder.
   function keeperThreadsReady() {
     return Boolean(portal) && typeof portal.loadKeeperMessages === "function" && typeof portal.keeperMessages === "function";
@@ -2482,18 +2468,15 @@
       var keeper = data.keepers.get(alias) || null;
       sheetEl.setAttribute("aria-label", "Keeper " + alias);
       sheetTitle.textContent = alias;
-      var reach = !keeper ? "not registered" : keeper.reachable === false ? "unreachable" : keeper.reachable === true ? "reachable" : "unknown";
-      sheetSub.textContent = ["Keeper", keeper && str(keeper.harness), reach].filter(Boolean).join(" · ");
-      var reachBlock = block("Reachability");
-      reachBlock.appendChild(el("p", "reach" + (reach === "reachable" ? "" : " is-offline"),
-        reach === "reachable" ? "Reachable" : reach === "unreachable" ? "Unreachable" :
-        reach === "not registered" ? "Not registered on this machine" : "Unknown"));
-      var serverLine = keeper ? Portal.serverKeeperLine(keeper, "s-row keeper-server") : null;
-      if (serverLine) reachBlock.appendChild(serverLine);
-      var keeperMenu = managementTrigger({ kind: "keeper", id: alias, label: alias });
-      if (keeperMenu) reachBlock.appendChild(keeperMenu);
-      sheetBody.appendChild(reachBlock);
-      sheetBody.appendChild(keeperRoomsBlock(alias));
+      // One line says who this is: the harness, a state mark, and the keeper's own menu.
+      // The ring on the map already shows its rooms.
+      sheetSub.textContent = "";
+      if (keeper && str(keeper.harness)) sheetSub.appendChild(el("span", "reach", str(keeper.harness)));
+      var mark = keeper ? Portal.keeperMark(keeper, true) : null;
+      if (mark) sheetSub.appendChild(mark);
+      else sheetSub.appendChild(el("span", "reach is-offline", "not registered"));
+      var keeperMenu = keeper ? managementTrigger({ kind: "keeper", id: alias, label: alias }) : null;
+      if (keeperMenu) sheetSub.appendChild(keeperMenu);
       sheetBody.appendChild(keeperTalkBlock(alias));
       var sets = keeper ? list(keeper.sets).filter(function (name) { return typeof name === "string"; }) : [];
       if (sets.length) {

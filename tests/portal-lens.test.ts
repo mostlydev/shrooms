@@ -412,14 +412,14 @@ test("lens renders one label per room and keeps actions disabled until the share
   const nameBox = () => controls("input").find(node => node.type === "text")!;
   const app = (label: string) => buttons().find(button => button.textContent === label)!;
   expect(app("Claude desktop").disabled).toBe(true);
-  expect(app("Antigravity · No keeper inbox yet").disabled).toBe(true);
+  expect(app("Antigravity").disabled).toBe(true);
   nameBox().value = "keeper-a";
   (nameBox().listeners as { input: () => void }).input();
   expect(app("Claude desktop").disabled).toBe(true);
   expect(String(ids.page.textContent)).toContain("keeper-a is already registered");
   nameBox().value = "Night-Keeper";
   (nameBox().listeners as { input: () => void }).input();
-  expect(app("Antigravity · No keeper inbox yet").disabled).toBe(true);
+  expect(app("Antigravity").disabled).toBe(true);
   portal.act = async (name: string, args: Record<string, unknown>, options: Record<string, unknown>) => {
     calls.push({ name, args, options });
     return { ok: true, result: { alias: "night-keeper", harness: "codex", app: "Codex", opened: false, reason: "over SSH",

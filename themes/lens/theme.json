@@ -18,6 +18,7 @@
       "keeper.start",
       "keeper.restart",
       "keeper.stop",
+      "keeper.remove",
       "goal.confirm",
       "goal.close",
       "worker.resume",

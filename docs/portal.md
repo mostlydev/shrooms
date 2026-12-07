@@ -101,14 +101,15 @@ on the rooms server, with nothing to type.
 5. The keeper is listed as **not registered yet**, then appears by itself, usually within a minute.
    Click a room under **Keep:** to give it that room.
 
-A keeper the server runs has a **server-run** line with its state, its access, and Remote Control.
-**Open in Claude** on that line opens the same session in Claude on the web, and the session is in
-Claude's session list on your other devices as `keeper <name>`.
+Click a keeper's name to open it. Under the name is its harness and a dot for its state:
+grey when it is idle or reachable, blue and pulsing while it works, amber when it is held or unreachable,
+dotted while it starts. A ring around the dot means the rooms server runs the keeper, and a small lock
+means it is restricted. Hover the dot for the same in words. **Open in Claude** opens a server-run
+keeper's session in Claude on the web; the session is also in Claude's session list on your other
+devices as `keeper <name>`.
 
-| Action | Where | What it does |
-|---|---|---|
-| **Restart** | The keeper's menu (Orrery) or the line under it (Lens) | Restarts the keeper in the same session. Asks first. It reads **Resume** when the keeper is held or paused. |
-| **Stop** | Same place | Ends the session and removes the keeper's inbox. Asks first. The entry in Claude's session list stays until you archive it there. |
+**Restart** in the keeper's **⋯** menu restarts a server-run keeper in the same session. It asks first,
+and reads **Resume** when the keeper is held or paused.
 
 **Start** is greyed out when the server is not running. Start the server in a terminal
 (`rooms server run` on Linux; `rooms up --headless` starts it on macOS), or use a desktop app instead.
@@ -128,6 +129,17 @@ or stop a keeper already starting on the server. The same thing from a terminal:
 
 To change a room's keeper later, choose **Change keeper** in the room's **⋯** menu or drag the room onto another ring.
 **Unassign** in a keeper's menu takes a room away from it and leaves the keeper registered.
+
+## Remove a keeper
+
+Open the keeper, open its **⋯** menu, and choose **Remove keeper**. It asks once and says what will happen.
+The keeper leaves the map and its rooms move to **No keeper**.
+
+- **A keeper the server runs** is stopped. Its entry stays in Claude's session list until you archive it there.
+- **A keeper in a desktop app or your own session** is unregistered. Its session stays open; close it there.
+  A keeper that shows as unreachable is cleared the same way.
+
+The same thing from a terminal: `rooms keeper stop <name>` for a server-run keeper, `rooms keeper unregister <name>` for any other.
 
 ## Archive, restore, or delete a room
 
@@ -166,9 +178,9 @@ To empty a room before archiving or deleting it: stop each worker, then remove i
 | **Add:** agents are greyed out | The line under them says why: the server is stopped, the seat is taken, or the room is down. |
 | **Archive** or **Delete** is greyed out | The button names what is in the way. Stop and remove workers, and close open blockers and goals. |
 | A new keeper stays "waiting" | Press Enter in the session the app opened. If no session opened, paste the line the panel shows. |
-| A keeper stays "not registered yet" | Its line names the state. If it is held, fix the cause it names (for example, sign in to Claude Code), then **Resume** from its menu. **Stop** removes it. |
+| A keeper stays "not registered yet" | Its line names the state. If it is held, fix the cause it names (for example, sign in to Claude Code), then **Resume** from its menu. **Remove keeper** removes it. |
 | **Start** in New keeper is greyed out | The rooms server is not running. Start it, or open the keeper in a desktop app. |
-| Remote Control shows "unavailable" | Claude declined Remote Control for this session. The keeper still works; there is no link. |
+| A server-run keeper has no **Open in Claude** link | Remote Control is off, still starting, or Claude declined it for this session. Hover the dot to see which. The keeper still works. |
 | "Not confirmed" after an action | The portal could not tell whether it went through. Check the room, then use **Try again** or **Retry**. |
 | The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. |
 

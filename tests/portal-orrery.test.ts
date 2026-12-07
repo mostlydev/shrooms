@@ -53,7 +53,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
-    "keeper.start", "keeper.restart", "keeper.stop", "goal.confirm", "goal.close",
+    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
     "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign"
   ]);
@@ -663,11 +663,11 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(sheetTexts()).toContain("Folder missing: the worker's folder is gone, so it cannot run.");
   expect(dom.byId.get("sheet-sub")!.textContent).toBe("No keeper");
 
-  // The keeper view lists that keeper's rooms and targets the keeper.
+  // The keeper view targets the keeper; its rooms stay on the map, not repeated in the sheet.
   await click(byKey("orbit:keeper-one")!);
   expect(dom.byId.get("sheet-title")!._text).toBe("keeper-one");
   expect(dom.byId.get("focus-layer")!.hidden).toBe(true);
-  expect(byKey("keeper-room:room-a")).toBeDefined();
+  expect(byKey("keeper-room:room-a")).toBeUndefined();
   expect(dom.byId.get("compose-target")!.children.map(option => option.value)).toEqual(["keeper:keeper-one"]);
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
   // Reading the keeper's conversation needs no action: it is read, and here it is empty.
@@ -1326,7 +1326,6 @@ test("a conversation that cannot be read says so and leaves the keeper view work
   const sheetText = () => findAll([t.dom.byId.get("sheet-body")!], () => true).map(node => node._text);
   expect(sheetText()).toContain("The conversation could not be read.");
   expect(sheetText()).not.toContain("No messages with this keeper yet.");
-  expect(t.byKey("keeper-room:room-a")).toBeDefined();
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
   expect(t.dom.byId.get("compose-target")!.value).toBe("keeper:keeper-one");
   // A reply that arrives on the stream still shows.
@@ -1346,7 +1345,7 @@ test("a keeper conversation is closed exactly when its view is left", async () =
   t.type("a draft");
   expect(t.threadCalls).toEqual(["load keeper-one"]);
   // Opening a room from the keeper view.
-  await t.click(t.byKey("keeper-room:room-a")!);
+  await t.click(t.byKey("room:room-a")!);
   expect(t.threadCalls).toEqual(["load keeper-one", "close keeper-one"]);
   // Back to the keeper from the room's sheet, then straight to another keeper.
   await t.click(t.byKey("keeper-link")!);
@@ -1715,10 +1714,17 @@ test("Start runs a keeper on the server, lists it until it registers, and shows 
   const server = { state: "starting", hold_reason: null, restricted: true, remote: "pending", remote_url: null };
   const menu = [
     { action: "keeper.restart", args: { alias: "night-keeper" }, label: "Restart", enabled: true, reason: null, effect: "Restart night-keeper in the same session" },
-    { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Stop", enabled: true, reason: null, effect: "Stop night-keeper and remove its inbox" }
+    { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Remove keeper", enabled: true, reason: null, effect: "Stop and remove night-keeper",
+      note: "Its session ends. It stays in Claude’s session list until you archive it there." }
   ];
   await view.pushFrame("keeper_roster", { keeper_menu: SERVER_KEEPER_MENU, starting_keepers: [{ alias: "night-keeper", harness: "claude", server, menu }] });
-  expect(panelText()).toContain("night-keeper · not registered yet · server-run · starting · restricted · Remote Control pending");
+  expect(panelText()).toContain("night-keeper · not registered yet");
+  // Its state is a mark, with the words as the dot's name: dotted while starting, ringed for the server, a lock for restricted.
+  const startingRow = findAll([panel()], hasClass("keeper-open-starting-row"))[0]!;
+  const startingDot = findAll([startingRow], hasClass("dot"))[0]!;
+  expect(startingDot.className).toBe("dot dot-unknown dot-server");
+  expect(startingDot.attributes.get("aria-label")).toBe("server-run, starting, restricted, Remote Control pending");
+  expect(findAll([startingRow], hasClass("keeper-lock"))).toHaveLength(1);
   expect(findAll([panel()], hasClass("keeper-open-starting-row"))[0]!.children.some(node => hasClass("management-actions")(node))).toBe(true);
 
   // It registers: the panel says so, and the keeper carries its server line, link and menu.
@@ -1789,7 +1795,8 @@ test("the keeper plus starts a keeper by name, waits for it to register and then
 
   // Nothing can be started without a usable name, and Antigravity never.
   expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
-  expect(view.byKey("keeper-open:app:antigravity")?._text).toBe("Antigravity · No keeper inbox yet");
+  expect(view.byKey("keeper-open:app:antigravity")?._text).toBe("Antigravity");
+  expect(view.byKey("keeper-open:app:antigravity")!.attributes.get("aria-label")).toBe("Antigravity, No keeper inbox yet");
   type("keeper-one");
   expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(true);
   type("a b");
@@ -2141,4 +2148,49 @@ test("Orrery header keeps the theme switcher clear of All rooms and fleet pulse 
   expect(css).toMatch(/\.theme-switch \{[^}]*flex-shrink: 0;/);
   expect(css).toContain("@media (max-width: 1600px) { body.has-sheet .legend { display: none; } }");
   expect(css).toContain("@media (max-width: 1140px) { body.has-sheet .brand-sub { display: none; } }");
+});
+
+test("Remove keeper asks once in plain words, and the keeper's sheet closes when the keeper is gone", async () => {
+  const args = { alias: "keeper-one", inbox: "inbox-one" };
+  const remove = { action: "keeper.remove", args, label: "Remove keeper", enabled: true, reason: null,
+    effect: "Remove keeper-one", note: "alpha moves to No keeper. Its Claude session stays open; close it there." };
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ actions: () => [{ name: "keeper.remove", confirm: true }, { name: "keeper.message", confirm: false }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: true, result: { alias: "keeper-one", removed: true } }; } });
+  await view.pushFrame("keeper", { ...view.snapshot.keepers[0], menu: [remove] });
+  await view.click(view.byKey("orbit:keeper-one")!);
+
+  // One line says who this is: the harness, a state dot whose name carries the words, and the menu. No repeated room list.
+  const sub = view.dom.byId.get("sheet-sub")!;
+  expect(sub.children.map(node => node.className)).toEqual(["reach", "keeper-mark", "pill-btn management-trigger"]);
+  expect(sub.children[0]!._text).toBe("claude");
+  const dot = findAll([sub], hasClass("dot"))[0]!;
+  expect(dot.className).toBe("dot");
+  expect(dot.attributes.get("aria-label")).toBe("reachable");
+  expect(findAll([sub], hasClass("keeper-lock"))).toHaveLength(0);
+  expect(findAll([view.dom.byId.get("sheet-body")!], () => true).map(node => node._text)).not.toContain("Reachability");
+
+  // The menu's one removal control, then one confirmation that says what happens to its room and its session.
+  await view.click(view.byKey("manage-trigger:keeper||keeper-one")!);
+  const button = () => view.byKey("manage:keeper||keeper-one:keeper.remove|" + JSON.stringify(args))!;
+  const menu = () => findAll(view.roots(), hasClass("object-menu"))[0]!;
+  expect(button().textContent).toBe("Remove keeper");
+  await view.click(button());
+  expect(requests).toHaveLength(0);
+  expect(button().textContent).toBe("Remove keeper-one");
+  expect(menu().textContent).toContain("alpha moves to No keeper. Its Claude session stays open; close it there.");
+  await view.click(button());
+  expect(requests).toEqual([["keeper.remove", args, { confirmed: true }]]);
+
+  // The keeper leaves the map and takes its sheet with it; its room is on the No keeper ring, with no reload.
+  await view.pushFrame("room", { ...view.snapshot.rooms[0], keeper: null });
+  await view.pushFrame("removed", { kind: "keeper", id: "keeper-one" });
+  expect(view.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(view.byKey("orbit:keeper-one")).toBeUndefined();
+
+  // An unreachable keeper is amber, and one that never registered here still opens and says so.
+  await view.pushFrame("keeper", { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: false, rooms: [], sets: [], menu: [] });
+  await view.click(view.byKey("orbit:keeper-two")!);
+  expect(findAll([view.dom.byId.get("sheet-sub")!], hasClass("dot"))[0]!.className).toBe("dot dot-held");
 });

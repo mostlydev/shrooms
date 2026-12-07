@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A scratch rooms server, two scratch rooms and a portal, to try New keeper >
 # Start: a keeper the server runs, its Remote Control link, and Restart and
-# Stop from the keeper's menu.
+# Remove keeper from the keeper's menu.
 #
 # Start in the portal runs a real headless Claude Code session on your own
 # Claude login. It uses a few turns of tokens and leaves one Remote Control
@@ -33,7 +33,10 @@ export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_
 # The desktop route answers as if the app had opened; no app comes forward.
 unset TT_DISABLE_KEEPER_OPEN
 export TT_KEEPER_OPEN_REHEARSAL=1
-mkdir -p "$TT_SERVER_SOCKET_DIR" "$TRY_WORK/peer"
+mkdir -p "$TRY_WORK/peer"
+# The server refuses a socket folder other users can reach, whatever the umask.
+mkdir -p -m 700 "$TT_SERVER_SOCKET_DIR"
+chmod 700 "$TT_SERVER_SOCKET_DIR"
 
 ROOMS="$TRY_WORK/bin/rooms"
 daemon=""
@@ -88,15 +91,19 @@ tokens. No desktop app is opened.
 3. Within about a minute, without a reload, the panel says "try-keeper-1
    registered", the keeper appears, and "Keep:" offers alpha and beta. Choose
    alpha; it moves to try-keeper-1.
-4. Open the keeper (Orrery: click its name; Lens: "How things stand"). Its
-   line reads "server-run · idle · restricted · Remote Control on" with an
-   "Open in Claude" link. The link opens the session named "keeper
+4. Open the keeper (click its name). Under the name: "claude", a grey dot
+   with a ring around it, a small lock, "Open in Claude" and a "⋯" menu. No
+   line of words; hovering the dot says "server-run, idle, restricted,
+   Remote Control on". The link opens the session named "keeper
    try-keeper-1" in a new tab; the same entry is in Claude's session list on
    your phone.
-5. The keeper's menu has Restart and Stop. Restart asks first; within about
-   a minute the line changes while it restarts, then returns to idle with
-   the same link.
-6. Stop asks first. The keeper leaves the map and alpha returns to No keeper.
+5. The "⋯" menu has Unassign alpha, Restart and Remove keeper. Restart asks
+   first; within about a minute the dot changes while it restarts, then
+   returns to grey with the same link.
+6. Remove keeper asks once: "Stop and remove try-keeper-1", with "alpha
+   moves to No keeper. Its session ends. It stays in Claude's session list
+   until you archive it there." Confirm. Within about a minute the keeper
+   leaves the map, its sheet closes, and alpha is on the No keeper ring.
 7. Stop the scratch server from another terminal to see the other state:
      kill $daemon
    After a reload, Start is off and says the rooms server is not running;

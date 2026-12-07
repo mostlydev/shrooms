@@ -17,7 +17,7 @@ import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } f
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
-import { restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
+import { listServerKeepers, restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 
 const actionInfo = {
   "blocker.answer": false,
@@ -33,6 +33,7 @@ const actionInfo = {
   "keeper.start": false,
   "keeper.restart": true,
   "keeper.stop": true,
+  "keeper.remove": true,
   "keeper.unassign": false,
   "member.remove": true,
   "goal.confirm": false,
@@ -68,6 +69,7 @@ type ActionInput =
   | { name: "keeper.open"; args: { alias: string; harness: string } }
   | { name: "keeper.start"; args: { alias: string; full: boolean } }
   | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
+  | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
   | { name: "keeper.unassign"; args: { room_id: string; alias: string } }
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
@@ -193,6 +195,12 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "keeper.stop": {
       const args = object(root.args, ["alias"]);
       input = { name, args: { alias: string(args, "alias", 80) } };
+      break;
+    }
+    case "keeper.remove": {
+      const args = object(root.args, ["alias", "inbox"]);
+      input = { name, args: { alias: string(args, "alias", 80),
+        ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox") }) } };
       break;
     }
     case "goal.confirm": {
@@ -438,6 +446,18 @@ export class PortalActions {
         const keeper = change(this.dataDir, { alias: input.args.alias, actor: this.operator.agent_id,
           now: () => new Date(this.now()).toISOString() });
         return { alias: keeper.alias, desired: keeper.desired };
+      }
+      case "keeper.remove": {
+        // `rooms keeper unregister` from the operator's seat: the inbox goes and its rooms lose their keeper.
+        // A keeper the server runs has a session to end first, which is keeper.stop's job.
+        const name = input.args.alias.trim().toLowerCase();
+        if (listServerKeepers(this.dataDir).some(keeper => keeper.alias === name)) {
+          throw new ProtocolError("keeper_changed", "The rooms server runs this keeper. Stop it instead; that removes it too.");
+        }
+        if (!commands.unregisterKeeper(this.operator, name, input.args.inbox)) {
+          throw new ProtocolError("keeper_not_found", "No registered keeper matches that name.");
+        }
+        return { alias: name, removed: true };
       }
       case "keeper.unassign": {
         commands.setRoomKeeper(this.operator, { room_id: input.args.room_id, alias: null, expected_alias: input.args.alias });
