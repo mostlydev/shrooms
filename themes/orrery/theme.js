@@ -164,6 +164,10 @@
     return Math.min(48, Math.max(34, orbD * 0.72));
   }
 
+  function orbitMinCenterWidth(isKeeper) {
+    return isKeeper ? 76 : 64;
+  }
+
   function circleBoxClearance(cx, cy, radius, box) {
     if (!box) return Infinity;
     var nearestX = Math.max(box.left, Math.min(cx, box.right));
@@ -352,15 +356,16 @@
         }
       }
       var captionWidth = Math.max(0, Math.min(170, cell.w - 12));
+      var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
+      var isCentered = bestCenter.w >= orbitMinCenterWidth(isKeeper);
       if (needsDetachedSlot) {
-        var isCenteredGuess = bestCenter.w >= 64;
-        var capBox = isCenteredGuess
+        var capBox = isCentered
           ? { left: cell.cx - bestCenter.w / 2, right: cell.cx + bestCenter.w / 2, top: cell.cy + bestCenter.y - 15, bottom: cell.cy + bestCenter.y + 15 }
           : { left: cell.cx - captionWidth / 2, right: cell.cx + captionWidth / 2, top: cell.cy + captionTop, bottom: cell.cy + captionTop + 26 };
         startSlot = placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, capBox);
       }
       result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms, startSlot: startSlot,
-        captionTop: captionTop, captionWidth: captionWidth,
+        captionTop: captionTop, captionWidth: captionWidth, isCentered: isCentered,
         centerWidth: bestCenter.w, centerY: bestCenter.y, centerCompact: bestCenter.compact });
     });
     return result;
@@ -2226,7 +2231,7 @@
     var layout = computeFleetLayout(orbits.map(function (orbit) {
       var orbitKey = orbit.alias || UNASSIGNED;
       var pendingCount = (startingByOrbit.get(orbitKey) || []).length;
-      return { id: orbit.id, count: orbit.rooms.length + pendingCount, hasStartSlot: startable };
+      return { id: orbit.id, count: orbit.rooms.length + pendingCount, hasStartSlot: startable, isKeeper: Boolean(orbit.alias) };
     }), area.w, area.h);
     ui.layout = { orbits: [] };
     orbits.forEach(function (orbit, index) {
@@ -2272,8 +2277,7 @@
 
       var labelText = orbit.alias || "No keeper";
       var fullNeedW = labelText.length * 7.4 + (orbit.alias ? 36 : 16);
-      var minCenterW = orbit.alias ? 76 : 64;
-      var isCentered = pos.centerWidth >= minCenterW;
+      var isCentered = Boolean(pos.isCentered);
       var isCompact = isCentered && (Boolean(pos.centerCompact) || pos.centerWidth < fullNeedW);
       var label;
       if (orbit.alias) {

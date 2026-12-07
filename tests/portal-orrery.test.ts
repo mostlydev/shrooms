@@ -3960,3 +3960,29 @@ test("Story 23: crowded rings detach the + slot off the overfull ring without ov
     }
   }
 });
+
+test("Story 23: detached slot clears the displayed keeper caption at the 64-76px fallback threshold", async () => {
+  const api = await layoutApi();
+  const aliases = ["tall-crowded-keeper-caption-0", "keeper-one", "keeper-two", "keeper-three", "keeper-four"];
+  const layout = api.computeFleetLayout([6, 3, 3, 3, 3].map((count, i) =>
+    ({ id: `keeper:${aliases[i]}`, count, hasStartSlot: true })), 900, 300);
+  const ring = layout.orbits[0]! as FleetLayout["orbits"][number] & {
+    centerWidth: number; centerY: number; centerCompact: boolean; isCentered: boolean;
+    startSlot: { x: number; y: number; detached: boolean };
+  };
+  const slot = ring.startSlot;
+  expect(slot.detached).toBe(true);
+  expect(ring.centerWidth).toBeGreaterThanOrEqual(64);
+  expect(ring.centerWidth).toBeLessThan(76);
+  expect(ring.isCentered).toBe(false);
+  const left = ring.x - ring.captionWidth / 2;
+  const right = ring.x + ring.captionWidth / 2;
+  const top = ring.y + ring.captionTop;
+  const bottom = top + 26;
+  const distance = Math.hypot(Math.max(0, left - slot.x, slot.x - right), Math.max(0, top - slot.y, slot.y - bottom));
+  const radius = Math.min(48, Math.max(34, layout.orbD * 0.72)) / 2;
+  expect(distance - radius).toBeGreaterThanOrEqual(0);
+  for (const room of ring.rooms) {
+    expect(Math.hypot(slot.x - room.x, slot.y - room.y)).toBeGreaterThanOrEqual(layout.orbD / 2 + radius);
+  }
+});
