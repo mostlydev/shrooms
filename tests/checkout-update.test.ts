@@ -7,7 +7,7 @@ import { readBuildInfo } from "../src/build-info.js";
 import { updateCheckoutFixture } from "./fixtures/update-checkout.js";
 import {
   buildCandidate, candidateCommit, candidateDir, checkForUpdate, discardCandidate, installCandidate, isPlainCheckout,
-  systemCommand, UpdateFailed, UpdateRefused, type CommandRunner, type UpdatePlan
+  systemCommand, UpdateFailed, UpdateRefused, withoutGitRedirects, type CommandRunner, type UpdatePlan
 } from "../src/checkout-update.js";
 
 const cleanup: string[] = [];
@@ -102,6 +102,44 @@ test("the new commit is built apart from the running build, then moved in, and c
   expect(readBuildInfo(f.root)).toMatchObject({ commit: from, version: "1.0.0" });
   expect(fs.readFileSync(path.join(f.root, "node_modules", "marker"), "utf8")).toBe("old");
   expect(f.git(f.root, "status", "--porcelain")).toBe("");
+  // The build that was undone is gone: it is not offered as built and waiting.
+  expect(candidateCommit(f.root)).toBeNull();
+  expect(fs.existsSync(candidateDir(f.root))).toBe(false);
+});
+
+test("git is asked about this checkout only, whatever repository the environment points at", async () => {
+  const f = updateCheckoutFixture(cleanup);
+  const other = updateCheckoutFixture(cleanup);
+  const from = f.head();
+  const to = f.publish("Second", () => f.pack("1.0.1"));
+  const names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
+  const saved = names.map(name => [name, process.env[name]] as const);
+  // As when the portal is started from a git hook or a tool that exports its own repository.
+  process.env.GIT_DIR = path.join(other.root, ".git");
+  process.env.GIT_WORK_TREE = other.root;
+  process.env.GIT_INDEX_FILE = path.join(other.root, ".git", "index");
+  process.env.GIT_COMMON_DIR = path.join(other.root, ".git");
+  process.env.GIT_OBJECT_DIRECTORY = path.join(other.root, ".git", "objects");
+  process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES = path.join(other.root, ".git", "objects");
+  try {
+    expect(withoutGitRedirects()).not.toHaveProperty("GIT_DIR");
+    const found = await checkForUpdate(f.root);
+    expect(found).toMatchObject({ kind: "available", plan: { from, to } });
+    if (found.kind !== "available") throw new Error("expected an update");
+    await buildCandidate(f.root, found.plan, process.execPath);
+    // The candidate's stamp names the commit that was built, not the other repository's.
+    expect(candidateCommit(f.root)).toBe(to);
+    const undo = await installCandidate(f.root, found.plan);
+    expect(readBuildInfo(f.root).commit).toBe(to);
+    await undo();
+  } finally {
+    for (const [name, value] of saved) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
+  expect(f.head()).toBe(from);
+  // The other repository was never moved, fetched into or written to.
+  expect(other.head()).not.toBe(to);
+  expect(other.git(other.root, "status", "--porcelain")).toBe("");
+  expect(fs.existsSync(path.join(other.root, ".git", "rooms-update"))).toBe(false);
 });
 
 test("unchanged dependencies are shared with the build and left where they are", async () => {

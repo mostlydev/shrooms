@@ -31,6 +31,20 @@ export function readUpdateResult(dataDir: string): UpdateResult | null {
   }
 }
 
+/**
+ * The build the rooms server is running, with its process. Null unless that process is alive now:
+ * a record left by a server that started and died says nothing about what runs.
+ */
+export function readRunningServerBuild(dataDir: string, liveness?: ProcessLivenessReader): { pid: number; build: ServerBuild } | null {
+  try {
+    const state = inspectServerState(dataDir);
+    if (state.kind !== "ready" || readServerDaemonStatus(path.join(state.root.dir, "owner.lock"), liveness) !== "running") return null;
+    return readServerBuild(state.root.dir);
+  } catch {
+    return null;
+  }
+}
+
 /** Which build runs, which is installed, and how the last update from the portal went. Read only. */
 export interface UpdateStatus {
   /** The build the running server loaded; null when it is not running or does not say. */
@@ -45,14 +59,7 @@ export interface UpdateStatus {
 export function readUpdateStatus(dataDir: string, options: { packageRoot?: string; liveness?: ProcessLivenessReader } = {}): UpdateStatus {
   const packageRoot = options.packageRoot ?? resolvePackageRoot();
   const installed = readBuildInfo(packageRoot);
-  let server: ServerBuild | null = null;
-  try {
-    const state = inspectServerState(dataDir);
-    // A record left by a server that died says nothing about what runs now.
-    if (state.kind === "ready" && readServerDaemonStatus(path.join(state.root.dir, "owner.lock"), options.liveness) === "running") {
-      server = readServerBuild(state.root.dir)?.build ?? null;
-    }
-  } catch { /* no server state to read */ }
+  const server = readRunningServerBuild(dataDir, options.liveness)?.build ?? null;
   let prepared: string | null = null;
   try {
     prepared = isPlainCheckout(packageRoot) ? candidateCommit(packageRoot) : null;

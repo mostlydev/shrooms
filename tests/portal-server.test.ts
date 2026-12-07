@@ -1960,12 +1960,16 @@ test("the update actions drive one updater: check, build, a confirmed install, a
   const restarts: string[] = [];
   let serverPid = 100;
   let server = { id: readBuildInfo(checkout.root).id, pid: serverPid };
+  // The server restart waits here, so the test can act while the install is under way.
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
   const restartPortal = vi.fn();
   const updater = new PortalUpdater({ root: checkout.root, dataDir, restartPortal, platform: "darwin",
     readServerProgram: () => [process.execPath, path.join(checkout.root, "dist", "cli.js"), "server", "run"],
-    restartServer: async () => { server = { id: readBuildInfo(checkout.root).id, pid: ++serverPid }; restarts.push(server.id); },
+    restartServer: async () => { await held; server = { id: readBuildInfo(checkout.root).id, pid: ++serverPid }; restarts.push(server.id); },
     readServerBuild: () => server, readActivity: () => ({ busy: ["claude-a"], running: 1 }), serverWaitMs: 300, pollMs: 10 });
-  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), restart: () => {}, updater,
+  const portalRestarted = vi.fn();
+  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), restart: portalRestarted, updater,
     streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
   const headers = { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url };
   let request = 0;
@@ -2005,6 +2009,14 @@ test("the update actions drive one updater: check, build, a confirmed install, a
   expect(restarts).toEqual([]);
   expect(checkout.head()).toBe(from);
   expect(await post("portal.update.install", install.args, true)).toMatchObject({ status: 200, body: { result: { phase: "installing" } } });
+  // The new build is on disk but the server does not run it yet: Restart portal is off and refused, so it cannot cut the install short.
+  await until("installing");
+  const during = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body).portal;
+  expect(during.menu).toMatchObject([{ action: "portal.restart", enabled: false, reason: "Update installing" }]);
+  const early = await post("portal.restart", during.menu[0].args);
+  expect(early).toMatchObject({ status: 409, body: { code: "target_active", message: expect.stringMatching(/update is being installed/) } });
+  expect(portalRestarted).not.toHaveBeenCalled();
+  release();
   await until("idle");
   expect(checkout.head()).toBe(to);
   expect(restarts).toEqual([readBuildInfo(checkout.root).id]);

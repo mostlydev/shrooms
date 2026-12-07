@@ -9,9 +9,9 @@ import {
 } from "../checkout-update.js";
 import { ProtocolError } from "../errors.js";
 import { LAUNCHD_LABEL, launchdDomain, readInstalledLaunchAgent } from "../server/launchd.js";
-import { inspectServerState } from "../server/root.js";
-import { readServerBuild, readServerSnapshot } from "../server/snapshot.js";
-import { readUpdateResult, updateResultPath, type UpdateResult } from "../update-status.js";
+import { readServerSnapshot } from "../server/snapshot.js";
+import type { ProcessLivenessReader } from "../server/daemon.js";
+import { readRunningServerBuild, readUpdateResult, updateResultPath, type UpdateResult } from "../update-status.js";
 
 export type UpdatePhase = "idle" | "checking" | "current" | "available" | "building" | "ready" | "installing" | "failed";
 
@@ -32,6 +32,8 @@ export interface PortalUpdaterOptions {
   restartServer?: () => Promise<void>;
   /** The id and process of the build the running server loaded; null while it is down or does not say. */
   readServerBuild?: () => { id: string; pid: number } | null;
+  /** How the default server-build read tells a live server from a dead one's leftovers. */
+  processLiveness?: ProcessLivenessReader;
   readActivity?: () => ServerActivity;
   now?: () => Date;
   /** How long a restarted server has to come back on the expected build. */
@@ -105,14 +107,9 @@ export class PortalUpdater {
 
   private serverBuild(): { id: string; pid: number } | null {
     if (this.options.readServerBuild) return this.options.readServerBuild();
-    try {
-      const state = inspectServerState(this.options.dataDir);
-      if (state.kind !== "ready") return null;
-      const found = readServerBuild(state.root.dir);
-      return found ? { id: found.build.id, pid: found.pid } : null;
-    } catch {
-      return null;
-    }
+    // Only a server that is alive now counts: one that wrote its record and died has not come back.
+    const found = readRunningServerBuild(this.options.dataDir, this.options.processLiveness);
+    return found ? { id: found.build.id, pid: found.pid } : null;
   }
 
   /** What the operator confirms: these two commits, and exactly these workers interrupted. */
@@ -140,6 +137,9 @@ export class PortalUpdater {
     const reason = this.unavailable();
     if (reason) throw new ProtocolError("target_active", `${reason}.`);
   }
+
+  /** True while an install or its rollback is under way: nothing may restart the portal under it. */
+  installing(): boolean { return this.phase === "installing"; }
 
   /** The update section of the portal's own state, or null where this installation is never updated this way. */
   view(): Record<string, unknown> | null {

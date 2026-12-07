@@ -98,8 +98,19 @@ function workDir(root: string): string {
 export function candidateDir(root: string): string { return path.join(workDir(root), "candidate"); }
 export function previousDir(root: string): string { return path.join(workDir(root), "previous"); }
 
+/** Variables that point git at a repository other than the one named on its command line. */
+const GIT_REDIRECTS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SUPER_PREFIX", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CEILING_DIRECTORIES"];
+
+/** The environment without anything that could send git, or a build that asks git, to another checkout. */
+export function withoutGitRedirects(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const name of GIT_REDIRECTS) delete clean[name];
+  return clean;
+}
+
 function gitEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
+  return { ...withoutGitRedirects(), GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" };
 }
 
 async function git(run: CommandRunner, root: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<CommandResult> {
@@ -206,7 +217,7 @@ async function buildCandidateSteps(root: string, plan: UpdatePlan, node: string,
   } finally {
     fs.rmSync(archive, { force: true });
   }
-  const env = pathWith(path.dirname(node), { ...process.env, TT_BUILD_COMMIT: plan.to });
+  const env = pathWith(path.dirname(node), { ...withoutGitRedirects(), TT_BUILD_COMMIT: plan.to });
   const step = async (label: string, program: string, args: string[], timeoutMs: number) => {
     onOutput?.(`\n$ ${label}\n`);
     const result = await run(program, args, { cwd: dir, env, timeoutMs, ...(onOutput ? { onOutput } : {}) });
@@ -298,5 +309,7 @@ export async function installCandidate(root: string, plan: UpdatePlan, run: Comm
       fs.renameSync(path.join(previous, "node_modules"), path.join(root, "node_modules"));
     }
     await undo();
+    // The build that was undone is not offered again: a later check starts from a fresh one.
+    discardCandidate(root);
   };
 }

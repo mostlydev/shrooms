@@ -506,6 +506,9 @@ export class PortalActions {
       }
       // The operator restarts onto the build they were shown. A different one on disk is shown first.
       const disk = portal.diskBuild();
+      if (portal.update?.installing()) {
+        throw new ProtocolError("target_active", "An update is being installed. The portal restarts by itself when it is done.");
+      }
       if (disk.id !== input.args.build) {
         throw new ProtocolError("invalid_input", "The build on disk changed. Look at what is there now, then restart.");
       }

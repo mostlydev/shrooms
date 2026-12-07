@@ -280,7 +280,9 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       disk_build: changed ? buildView(disk) : null,
       update: updater ? updater.view() : null,
       menu: runtime.restart ? [{
-        action: "portal.restart", args: { build: disk.id }, label: "Restart portal", enabled: true, reason: null,
+        action: "portal.restart", args: { build: disk.id }, label: "Restart portal",
+        // An install swaps the build on disk before the server runs it: a restart then would cut the install short.
+        enabled: !updater?.installing(), reason: updater?.installing() ? "Update installing" : null,
         effect: changed ? `Restart the portal on ${disk.label}` : "Restart the portal",
         note: "This page reconnects by itself. Rooms, workers and the rooms server are not touched."
       }] : []

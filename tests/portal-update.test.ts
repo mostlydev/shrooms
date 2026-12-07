@@ -4,6 +4,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { readBuildInfo } from "../src/build-info.js";
 import { candidateCommit } from "../src/checkout-update.js";
 import { PortalUpdater, type ServerActivity } from "../src/portal/update.js";
+import { prepareServerRoot } from "../src/server/root.js";
 import { updateCheckoutFixture } from "./fixtures/update-checkout.js";
 
 const cleanup: string[] = [];
@@ -117,6 +118,56 @@ test("a server that does not come back on the new build is put back on the old o
   expect(s.view().last).toMatchObject({ ok: false, from, to });
   expect(s.git(s.root, "status", "--porcelain")).toBe("");
   expect(s.item("portal.update.check").enabled).toBe(true);
+  // The undone build is not kept as ready: the next check offers a fresh build.
+  expect(candidateCommit(s.root)).toBeNull();
+  expect((await s.updater.check()).phase).toBe("available");
+});
+
+test("a server that wrote its record and died has not come back: the update is undone", async () => {
+  const f = updateCheckoutFixture(cleanup);
+  const dataDir = path.join(f.base, "data");
+  fs.mkdirSync(dataDir);
+  const state = prepareServerRoot(dataDir).dir;
+  const DEAD = 2000000099;
+  const from = f.head();
+  const old = readBuildInfo(f.root);
+  // What a server leaves in its state folder: who holds the lock, and which build that process loaded.
+  const serverIs = (pid: number) => {
+    const build = readBuildInfo(f.root);
+    const owner = { pid, process_started_at: `started ${pid}` };
+    fs.writeFileSync(path.join(state, "owner.lock"), JSON.stringify({ ...owner, socket_path: null }));
+    fs.writeFileSync(path.join(state, "build.json"), JSON.stringify({ ...owner,
+      build: { id: build.id, label: build.label, version: build.version, commit: build.commit } }));
+  };
+  serverIs(100);
+  let restarts = 0;
+  const restartPortal = vi.fn();
+  const updater = new PortalUpdater({ root: f.root, dataDir, restartPortal, platform: "darwin", serverWaitMs: 300, pollMs: 10,
+    readServerProgram: () => [process.execPath, path.join(f.root, "dist", "cli.js"), "server", "run"],
+    // The new build's server records itself and crashes; the earlier build's server then starts and stays.
+    restartServer: async () => { serverIs(++restarts === 1 ? DEAD : 300); },
+    readActivity: () => ({ busy: [], running: 0 }),
+    processLiveness: pid => pid === DEAD ? "gone" : "alive" });
+  const view = () => updater.view() as View;
+  const until = async (phase: string) => {
+    for (let i = 0; i < 600 && view().phase !== phase; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    expect(view().phase, view().message).toBe(phase);
+  };
+  const to = f.publish("Second", () => f.pack("1.0.1"));
+  await updater.check();
+  updater.build(to);
+  await until("ready");
+  updater.install(view().menu[0]!.args as { from: string; to: string; confirm: string });
+  // While installing, nothing else may restart the portal.
+  expect(updater.installing()).toBe(true);
+  await until("failed");
+  expect(updater.installing()).toBe(false);
+  expect(view().message).toBe("The rooms server did not come back on the new build. " +
+    "The earlier build is back in place and the rooms server was restarted on it.");
+  expect(restarts).toBe(2);
+  expect(f.head()).toBe(from);
+  expect(readBuildInfo(f.root).id).toBe(old.id);
+  expect(restartPortal).not.toHaveBeenCalled();
 });
 
 test("a portal that cannot restart after the update says so; the update itself stands", async () => {
