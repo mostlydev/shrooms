@@ -28,6 +28,7 @@ if (chrome) flags.push("--executable-path", chrome);
 const run = promisify(execFile);
 const ab = async (...args) => (await run(browser, [...flags, ...args], { env, timeout: 20_000 })).stdout.trim();
 const evalPage = async expr => JSON.parse(await ab("eval", expr));
+const settleFrame = () => evalPage(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
 const str = JSON.stringify;
 const key = id => `[data-key="${id}"]`;
 const keeper = key("keeper-plus");
@@ -127,6 +128,59 @@ async function checkNeeds(width) {
   }
 }
 
+async function checkRoomStartSlots(width) {
+  const keys = await evalPage(`Array.from(document.querySelectorAll(".room-start-orb")).map(el => el.dataset.key)`);
+  for (const required of ["room-start:desk", "room-start:spare", "room-start:unassigned"]) {
+    assert.equal(keys.includes(required), true, `Missing start-room slot ${required} at ${width}px (saw ${keys.join(", ")})`);
+  }
+  if (process.env.PORTAL_ORRERY_DENSE !== "1") {
+    assert.equal(await evalPage(`(() => {
+      const slot = document.querySelector(${str(key("room-start:spare"))});
+      const group = slot && slot.closest(".orbit-group");
+      return Boolean(group && group.classList.contains("is-offline") && group.querySelectorAll(".room-orb").length === 0);
+    })()`), true, "Expected spare to be an empty offline keeper ring");
+  }
+  for (const slotKey of keys) {
+    const sel = key(slotKey);
+    const expectedKeeper = slotKey === "room-start:unassigned" ? "" : slotKey.slice("room-start:".length);
+    const hitCheck = await evalPage(`(() => {
+      const slot = document.querySelector(${str(sel)});
+      if (!slot) return { ok: false, reason: "missing" };
+      if (window.innerWidth < 900) slot.scrollIntoView({ block: "center" });
+      const rect = slot.getBoundingClientRect();
+      const inView = rect.width > 0 && rect.height > 0 &&
+        rect.left >= 0 && rect.top >= 0 && rect.right <= window.innerWidth && rect.bottom <= window.innerHeight;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const dx = Math.min(12, Math.max(0, rect.width / 2 - 4));
+      const pts = [[cx, cy], [cx + dx, cy], [cx - dx, cy]];
+      const hits = pts.map(([x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        return { ok: Boolean(hit && slot.contains(hit)), tag: hit ? hit.tagName + "." + String(hit.className) : null, x: Math.round(x), y: Math.round(y) };
+      });
+      return { ok: inView && hits.every(h => h.ok), inView, hits };
+    })()`);
+    assert.equal(hitCheck.ok, true, `Hit-test failed for ${slotKey} at ${width}px: ${JSON.stringify(hitCheck)}`);
+    await ab("click", sel);
+    await settleFrame();
+    const opened = await evalPage(`(() => {
+      const panel = document.querySelector(".room-start-panel");
+      const sheet = document.querySelector("#sheet");
+      const selEl = document.querySelector(${str(key("room-start:keeper"))});
+      const restrictedChip = document.querySelector(${str(key("room-start:restricted"))});
+      const dupAccess = Boolean(restrictedChip && restrictedChip.classList.contains("room-start-chip") && panel && panel.textContent.includes("Full access"));
+      return { open: Boolean(panel), sheetHidden: Boolean(sheet && sheet.hidden), keeper: selEl ? selEl.value : null, dupAccess };
+    })()`);
+    assert.deepEqual(opened, { open: true, sheetHidden: true, keeper: expectedKeeper, dupAccess: false },
+      `Real click on ${slotKey} at ${width}px did not open Start room card cleanly`);
+    await ab("press", "Escape");
+    await settleFrame();
+    assert.equal(await evalPage(`!document.querySelector(".room-start-panel") && document.querySelector("#sheet").hidden`), true,
+      `Escape did not dismiss Start room card for ${slotKey} at ${width}px`);
+  }
+  console.log(`PASS ${width}px start-room slots (${keys.length}): elementFromPoint + real click + keeper default + Escape`);
+}
+
 async function verify(theme) {
   const portal = spawn(path.join(scratch, "bin", "rooms"), ["portal", "--theme", theme, "--no-open"],
     { stdio: "inherit" });
@@ -137,14 +191,17 @@ async function verify(theme) {
     if (theme === "orrery") {
       const needs = process.env.PORTAL_NEEDS_E2E === "1";
       const panels = process.env.PORTAL_PANEL_E2E === "1";
+      const startRooms = panels || process.env.PORTAL_START_ROOM_E2E === "1";
       await ab("wait", keeper);
       for (const [width, height] of [[1280, 600], [1280, 800], [1000, 800], [800, 800]]) {
         await ab("set", "viewport", String(width), String(height));
         await ab("wait", "--fn", `window.innerWidth === ${width} && window.innerHeight === ${height}`);
+        await settleFrame();
         if (panels) {
           await checkPanel(keeper, key("keeper-open-panel:close"), width);
           await checkPanel(archive, key("archive-panel:close"), width);
         }
+        if (startRooms) await checkRoomStartSlots(width);
         if (needs && height === 800) await checkNeeds(width);
       }
     } else {
