@@ -11,15 +11,7 @@ import { ProtocolError } from "../errors.js";
 import { LAUNCHD_LABEL, launchdDomain, readInstalledLaunchAgent } from "../server/launchd.js";
 import { inspectServerState } from "../server/root.js";
 import { readServerBuild, readServerSnapshot } from "../server/snapshot.js";
-
-/** One update the portal carried out or gave up on, kept for the portal that starts afterwards. */
-export interface UpdateResult {
-  at: string;
-  ok: boolean;
-  from: string;
-  to: string;
-  message: string;
-}
+import { readUpdateResult, updateResultPath, type UpdateResult } from "../update-status.js";
 
 export type UpdatePhase = "idle" | "checking" | "current" | "available" | "building" | "ready" | "installing" | "failed";
 
@@ -73,7 +65,7 @@ export class PortalUpdater {
     this.now = options.now ?? (() => new Date());
   }
 
-  private resultPath(): string { return path.join(this.options.dataDir, "portal-update.json"); }
+  private resultPath(): string { return updateResultPath(this.options.dataDir); }
 
   private serverProgram(): string[] | null {
     if (this.options.readServerProgram) return this.options.readServerProgram();
@@ -128,15 +120,7 @@ export class PortalUpdater {
     return createHash("sha256").update(JSON.stringify([plan.from, plan.to, [...busy].sort()])).digest("hex").slice(0, 16);
   }
 
-  private last(): UpdateResult | null {
-    try {
-      const value = JSON.parse(fs.readFileSync(this.resultPath(), "utf8")) as Partial<UpdateResult> | null;
-      return value && typeof value.at === "string" && typeof value.ok === "boolean" && typeof value.from === "string" &&
-        typeof value.to === "string" && typeof value.message === "string" ? value as UpdateResult : null;
-    } catch {
-      return null;
-    }
-  }
+  private last(): UpdateResult | null { return readUpdateResult(this.options.dataDir); }
 
   private record(ok: boolean, plan: UpdatePlan, message: string): void {
     const result: UpdateResult = { at: this.now().toISOString(), ok, from: plan.from, to: plan.to, message };

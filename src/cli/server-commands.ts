@@ -1,3 +1,4 @@
+import { readUpdateStatus, updateStatusLines } from "../update-status.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
 import { withDownRoomRecovery, withHeldDeliveries } from "../server/snapshot.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "../held-delivery.js";
@@ -1116,8 +1117,9 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
         const { turn: _turn, ...generation } = w.generation;
         return { ...w, generation };
       });
+      const update = readUpdateStatus(dataDir, { liveness });
       const result = action === "approvals" ? { recent_requests: status.recent_requests }
-        : { daemon, socket_path: socketPath, ...status, workers };
+        : { daemon, socket_path: socketPath, ...status, workers, update };
       printResult(parsed, result, () => {
         if (action === "approvals") {
           return status.recent_requests.map((a) => `${a.approval_id}  ${a.worker_id}#${a.generation}  ${a.status}  ${displayText(a.tool, 80)}: ${displayText(a.summary, 500)}`)
@@ -1142,6 +1144,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           ...(w.held_delivery ? [`  next: ${heldDeliveryRemedy(w.worker_id, w.held_delivery.token)}`] : [])]);
         const lines = [
           ...(socketPath ? [`Socket: ${socketPath}`] : []),
+          ...updateStatusLines(update),
           ...(status.workers.length ? [workerTotalsLine(status.summary)] : []),
           ...(workerLines.length ? workerLines : ["No workers."])
         ];
