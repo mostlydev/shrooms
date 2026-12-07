@@ -406,6 +406,8 @@ async function loadTheme(options: {
   folders?: (query: string) => unknown;
   // An older shared client: connect() returns no keeper-thread functions.
   withoutKeeperThreads?: boolean;
+  // Extra or replaced globals of the page, such as its timers.
+  globals?: Record<string, unknown>;
 } = {}) {
   const dom = makeDom();
   const snapshot = options.snapshot ?? fixtureSnapshot();
@@ -512,7 +514,8 @@ async function loadTheme(options: {
     innerHeight: 800,
     confirm: options.confirm ?? (() => true),
     addEventListener: (name: string, fn: () => void) => { (windowListeners[name] ??= []).push(fn); },
-    Map, Set, Promise, Date, Math, JSON, Array, Object, String, Number
+    Map, Set, Promise, Date, Math, JSON, Array, Object, String, Number,
+    ...options.globals
   };
   const context = vm.createContext(sandbox);
   vm.runInContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), context);
@@ -548,6 +551,52 @@ async function loadTheme(options: {
   };
   return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced };
 }
+
+test("a page that is given no animation frames is still drawn, once per change", async () => {
+  // A browser that never calls back, as for a page it does not paint.
+  const frames: Array<() => void> = [];
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let ids = 0;
+  const t = await loadTheme({ globals: {
+    requestAnimationFrame: (fn: () => void) => { frames.push(fn); return frames.length; },
+    setTimeout: (fn: () => void, ms: number) => { timers.set(++ids, { fn, ms }); return ids; },
+    clearTimeout: (id: number) => { timers.delete(id); }
+  } });
+  const waits = () => [...timers.values()].filter(timer => timer.ms > 0);
+  expect(frames.length).toBeGreaterThan(0);
+  expect(t.byKey("room:room-a")).toBeUndefined();
+  // Several changes before the wait ends still queue one drawing.
+  await t.pushFrame("snapshot", t.snapshot);
+  expect(waits()).toHaveLength(1);
+  expect(waits()[0].ms).toBeLessThanOrEqual(250);
+  const [id, wait] = [...timers.entries()].find(([, timer]) => timer.ms > 0)!;
+  timers.delete(id);
+  wait.fn();
+  expect(t.byKey("room:room-a")).toBeDefined();
+  // A frame that arrives late for a drawing already made does not draw again.
+  const drawnNode = t.byKey("room:room-a");
+  const queued = frames.length;
+  for (const frame of frames.splice(0)) frame();
+  expect(frames).toHaveLength(0);
+  expect(queued).toBeGreaterThan(0);
+  expect(t.byKey("room:room-a")).toBe(drawnNode);
+  expect(waits()).toHaveLength(0);
+});
+
+test("a frame that arrives in time draws and cancels the wait", async () => {
+  const frames: Array<() => void> = [];
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  let ids = 0;
+  const t = await loadTheme({ globals: {
+    requestAnimationFrame: (fn: () => void) => { frames.push(fn); return frames.length; },
+    setTimeout: (fn: () => void, ms: number) => { timers.set(++ids, { fn, ms }); return ids; },
+    clearTimeout: (id: number) => { timers.delete(id); }
+  } });
+  expect(t.byKey("room:room-a")).toBeUndefined();
+  for (const frame of frames.splice(0)) frame();
+  expect(t.byKey("room:room-a")).toBeDefined();
+  expect([...timers.values()].filter(timer => timer.ms > 0)).toHaveLength(0);
+});
 
 function assertNoFullIdsInText(roots: MockNode[]) {
   const texts: string[] = [];
