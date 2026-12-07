@@ -1493,8 +1493,10 @@
   function closeSummary(result) {
     if (!result || (result.outcome !== "archived" && result.outcome !== "deleted") || !Array.isArray(result.members)) return "";
     var head = result.outcome === "deleted" ? "Room deleted" : "Room closed";
-    var parts = result.members.map(function (member) { return text(member.label) + " " + text(member.result); });
-    return parts.length ? head + " · " + parts.join(", ") : head;
+    var parts = result.members.map(function (member) {
+      return text(member.label) + " " + (member.told ? text(member.told) + ", " : "") + text(member.result);
+    });
+    return parts.length ? head + " · " + parts.join("; ") : head;
   }
 
   function managementActions(items, view, redraw, retainFocus, settled) {
@@ -1546,12 +1548,20 @@
         }
         var options = { confirmed: Boolean(catalogue.confirm) };
         if (retry) options.requestId = view.retry.id;
+        // What the operator typed while confirming goes with the request; a retry repeats the same request.
+        var args = retry && view.sent ? view.sent : item.args;
+        var typed = !retry && item.optional && typeof view.typed === "string" ? view.typed.replace(/\s+/g, " ").trim() : "";
+        if (typed) {
+          args = Object.assign({}, item.args);
+          args[item.optional.arg] = typed.slice(0, item.optional.max);
+        }
+        view.sent = args;
         view.pending = true;
         view.note = "";
         redraw();
         var result;
         try {
-          result = await portal.act(item.action, item.args, options);
+          result = await portal.act(item.action, args, options);
           if (result && result.code === "theme_changed") return;
           view.retry = result.retry && result.request_id ? { key: key, id: result.request_id } : null;
           view.note = result.ok ? closeSummary(result.result) : view.retry ? "Not confirmed · retry checks the same request" :
@@ -1562,11 +1572,30 @@
         } finally {
           view.confirm = null;
           view.pending = false;
+          view.typed = "";
+          if (!view.retry) view.sent = null;
           if (settled) settled(result, view.note);
           redraw();
         }
       });
       row.appendChild(button);
+      if (confirmed && item.optional && !view.pending) {
+        var field = doc.createElement("input");
+        field.type = "text";
+        field.className = "management-reason";
+        field.maxLength = item.optional.max;
+        field.placeholder = text(item.optional.label);
+        field.setAttribute("aria-label", text(item.optional.label));
+        field.value = typeof view.typed === "string" ? view.typed : "";
+        field.addEventListener("input", function () { view.typed = field.value; });
+        field.addEventListener("keydown", function (event) {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          button.click();
+        });
+        if (retainFocus) retainFocus(field, key + ":optional");
+        row.appendChild(field);
+      }
     });
     if ((view.confirm || view.retry) && !view.pending) {
       var cancel = doc.createElement("button");
@@ -1578,6 +1607,7 @@
         if (view.retry) dismissRetry(view.retry.id);
         view.confirm = view.retry = null;
         view.note = "";
+        view.typed = "";
         redraw();
       });
       row.appendChild(cancel);

@@ -174,12 +174,15 @@ One step closes a whole room, members and all. Find it in a room's **⋯** menu.
 
 The first click changes nothing. It shows what will happen: which workers are stopped and removed, which other members are removed from the room, and what is kept or lost. Click again to confirm, or **Cancel**.
 
+The room is told before anything is stopped. Every member gets one message saying the operator is closing or deleting the room, delivered the way any message to them is, so an agent sees it instead of just losing the room. While confirming you can type a short reason; it is added to that message. Members then have 5 seconds to save their work. No reply is waited for. Set `TT_ROOM_CLOSE_NOTICE_MS` where the portal runs to change the wait, up to 60000.
+When the room has closed, a line lists each member with whether it was told and what happened to it. **told** means the message was delivered, **notice queued** means the rooms server accepted it for a worker that reads it at its next step, and **not reached** means it could not be delivered.
+
 - A worker that is stopped loses any work in progress. Its record is removed, so it does not come back.
 - An agent you started in your own terminal is only removed from the room. Its session stays open.
 - Files in the room's folder are never touched. Workers in other rooms and keepers are never stopped.
 - **Delete room** discards the room's open goals and blockers. The confirmation counts them.
 
-If a worker does not stop within 30 seconds, the room is left open and nothing is removed. The message names the worker. Try again, or stop that worker from its own menu.
+If a worker does not stop within 30 seconds, the room is left open and nothing is removed. The message names the worker, and the room's members are told the room was not closed. Try again, or stop that worker from its own menu.
 If a member joined or left after the menu opened, the action is refused. Open the menu again to see who is there now.
 
 Archived rooms are listed under **Archived (n)**. Joining or starting an archived room also restores it.

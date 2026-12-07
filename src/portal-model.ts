@@ -44,6 +44,8 @@ interface PortalMenuItem {
   note?: string;
   /** An argument the operator types before the action runs, such as a new name. */
   input?: string;
+  /** An argument the operator may type while confirming, such as a reason. Left out of the request when empty. */
+  optional?: { arg: string; label: string; max: number };
 }
 
 function menuItem(action: string, args: Record<string, string | number>, label: string,
@@ -71,7 +73,7 @@ function closeNote(workers: ReadonlyArray<{ label: string; busy: boolean }>, oth
   if (others.length) {
     parts.push(`Removes ${namesList(others)} from the room; ${others.length === 1 ? "its own session stays" : "their own sessions stay"} open.`);
   }
-  return parts.length ? `${parts.join(" ")} ` : "";
+  return parts.length ? `The room is told first. ${parts.join(" ")} ` : "";
 }
 
 function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
@@ -313,13 +315,14 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const openBlockers = blockers.length;
     const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
       openBlockers ? `${openBlockers} open ${openBlockers === 1 ? "blocker" : "blockers"}` : ""].filter(Boolean).join(" and ");
-    const archiveItem = menuItem("room.close", { ...closeArgs, then: "archive" }, "Close room",
+    const why = leaving ? { optional: { arg: "reason", label: "Reason for the room (optional)", max: 200 } } : {};
+    const archiveItem = { ...why, ...menuItem("room.close", { ...closeArgs, then: "archive" }, "Close room",
       service.roomCloseRefusal(room.room_id, true) ?? cannotStop, `Close ${name}`,
-      `${leaving}The room is archived with its history, notes and goals; Restore brings it back.`);
-    const deleteItem = menuItem("room.close", { ...closeArgs, then: "delete" }, "Delete room",
+      `${leaving}The room is archived with its history, notes and goals; Restore brings it back.`) };
+    const deleteItem = { ...why, ...menuItem("room.close", { ...closeArgs, then: "delete" }, "Delete room",
       service.roomCloseRefusal(room.room_id, false) ?? cannotStop, `Delete ${name} and its history`,
       `${leaving}${discarded ? `${discarded} ${openGoals + openBlockers === 1 ? "is" : "are"} discarded. ` : ""}` +
-      "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay.");
+      "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay.") };
     const [message] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1, event_types: ["message_sent"] });
     const [activity] = service.getRecentRoomEvents({ room_id: room.room_id, limit: 1 });
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";

@@ -422,7 +422,8 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
   // A dead-looking pane, with no trusted managed endpoint, remains a member.
   expect(view().management_menu).toMatchObject([
     { action: "room.close", label: "Close room", enabled: true, effect: "Close alpha",
-      note: expect.stringContaining("Removes claude ended from the room; its own session stays open.") },
+      note: expect.stringContaining("The room is told first. Removes claude ended from the room; its own session stays open."),
+      optional: { arg: "reason", label: "Reason for the room (optional)", max: 200 } },
     { action: "room.close", label: "Delete room", enabled: true, effect: "Delete alpha and its history" }]);
   service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "claude:ended",
     transport: "server", address: "/unused.sock#w1@1", secret: "fixture", harness_session_id: "harness:ended", host_id: HOST });
@@ -513,7 +514,7 @@ function closeFixture() {
     .find(entry => entry.id === room.room_id)!.management_menu;
   const members = () => service.getRoomState({ room_id: room.room_id }).members.map(entry => entry.agent_id).sort();
   const close = (then: "archive" | "delete", args: Record<string, string> = {}, waitMs = 40) => closePortalRoom(commands, dataDir, who,
-    { room_id: room.room_id, name: "alpha", then, members: String(menu()[0]!.args.members), ...args }, { waitMs, pollMs: 5 });
+    { room_id: room.room_id, name: "alpha", then, members: String(menu()[0]!.args.members), ...args }, { waitMs, pollMs: 5, noticeMs: 0 });
   const serverRuns = () => cleanup.push(acquireOwnerLock(paths.lock,
     { pid: process.pid, process_started_at: getCurrentProcessStartedAt() }, systemProcessLiveness()));
   return { ...made, cwd, room, store, commands, menu, members, close, addWorker, serverRuns };
@@ -532,7 +533,7 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
     { action: "room.close", label: "Close room", args: { then: "archive" }, enabled: false, reason: "Open blockers" },
     { action: "room.close", label: "Delete room", args: { room_id: room.room_id, name: "alpha", then: "delete" }, enabled: true,
       effect: "Delete alpha and its history",
-      note: "Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
+      note: "The room is told first. Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
         "1 open goal and 1 open blocker are discarded. " +
         "Messages, notes, goals and blockers are deleted and cannot be brought back. Folder files stay." }]);
   expect(menu()[1]!.args.members).toBe(roomCloseFingerprint(["w1"],
@@ -548,9 +549,16 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
   expect(service.listGoals({ room_id: room.room_id })).toHaveLength(1);
   // It ends a moment into the next try, as it does when the server stops it.
   setTimeout(() => store.endGeneration("w1", 1, AT, { code: 0 }), 20);
-  expect(await close("delete", {}, 5_000)).toEqual({ room_id: room.room_id, outcome: "deleted", members: [
-    { id: "claude:pane", label: "claude pane", result: "removed from the room" },
-    { id: "w1", label: "w1", result: "stopped and removed" }] });
+  const notices = () => service.getRecentRoomEvents({ room_id: room.room_id, limit: 10, event_types: ["message_sent"] })
+    .map(event => String((event.payload as { body: string }).body));
+  // The room heard it was closing, and then that it was not.
+  expect(notices()).toEqual([
+    "The operator is deleting this room. Its workers are about to be stopped and its other members removed. " +
+      "Save or finish what you are doing now. No reply is needed.",
+    expect.stringMatching(/^The room was not closed\. w1 did not stop/)]);
+  expect(await close("delete", { reason: "Moving this work to beta" }, 5_000)).toEqual({ room_id: room.room_id, outcome: "deleted", members: [
+    { id: "claude:pane", label: "claude pane", result: "removed from the room", told: "not reached" },
+    { id: "w1", label: "claude worke", result: "stopped and removed", told: "not reached" }] });
   expect(service.listRooms({ read_only: true, include_archived: true }).rooms.map(entry => entry.room_id)).toEqual([beta.room_id]);
   expect(store.worker("w1")).toBeNull();
   // Another room's worker and member are not touched, and no file in the folder is.
@@ -571,9 +579,9 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   // An ended worker needs no server to stop it.
   store.endGeneration("w1", 1, AT, { code: 0 });
   expect(menu()).toMatchObject([{ label: "Close room", enabled: true, effect: "Close alpha",
-    note: "Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
+    note: "The room is told first. Stops and removes w1. Removes claude pane from the room; its own session stays open. " +
       "The room is archived with its history, notes and goals; Restore brings it back." }, { label: "Delete room", enabled: true }]);
-  expect(await close("archive")).toMatchObject({ outcome: "archived", members: [
+  expect(await close("archive", { reason: "Sprint over" })).toMatchObject({ outcome: "archived", members: [
     { id: "claude:pane", result: "removed from the room" }, { id: "w1", result: "stopped and removed" }] });
   expect(store.worker("w1")).toBeNull();
   expect(service.listRooms({ read_only: true }).rooms).toEqual([]);
@@ -581,7 +589,9 @@ test("closing a room needs the rooms server to stop a running worker, then archi
   expect(service.listRooms({ read_only: true }).rooms).toMatchObject([{ room_id: room.room_id }]);
   expect(members()).not.toContain("claude:pane");
   expect(service.getRecentRoomEvents({ room_id: room.room_id, limit: 5, event_types: ["message_sent"] }))
-    .toMatchObject([{ payload: { body: "Kept in the archive" } }]);
+    .toMatchObject([{ payload: { body: "Kept in the archive" } },
+      { from_agent_id: "human:fixture:chat:observer", payload: { recipients: ["claude:pane", "claude:worker"],
+        body: expect.stringMatching(/^The operator is closing this room\. Reason: Sprint over\. Its workers are about to be stopped/) } }]);
 });
 
 test("archive is reversible, hides retained history, and refuses background joins", async () => {

@@ -79,7 +79,7 @@ type ActionInput =
     }
   | { name: "room.archive" | "room.restore"; args: { room_id: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
-  | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
+  | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string; reason?: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
@@ -229,12 +229,14 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "room.close": {
-      const args = object(root.args, ["room_id", "name", "then", "members"]);
+      const args = object(root.args, ["room_id", "name", "then", "members", "reason"]);
       const then = string(args, "then", 16);
       if (then !== "archive" && then !== "delete") throw new ProtocolError("invalid_input", "Invalid then.");
       const members = string(args, "members", 16);
       if (!/^[0-9a-f]{16}$/.test(members)) throw new ProtocolError("invalid_input", "Invalid members.");
-      input = { name, args: { room_id: scope(args), name: string(args, "name", 512), then, members } };
+      // One line the operator may type, passed on to the room's members.
+      const reason = args.reason === undefined ? "" : string(args, "reason", 200).replace(/\s+/g, " ").trim();
+      input = { name, args: { room_id: scope(args), name: string(args, "name", 512), then, members, ...(reason ? { reason } : {}) } };
       break;
     }
     case "worker.remove": {

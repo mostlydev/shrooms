@@ -65,17 +65,29 @@ assert.deepEqual(alpha.management_menu.map(item => item.label), ["Close room", "
 assert(alpha.agents.some(agent => agent.worker_id === "fixture-alpha"), "alpha's worker must be running and joined");
 const close = menu(alpha, then);
 assert.equal(close?.enabled, true, `${close?.label} is disabled: ${close?.reason}`);
-assert.match(close.note, /^Stops and removes /, "The confirmation must say the worker is stopped and removed");
+assert.match(close.note, /^The room is told first\. Stops and removes /, "The confirmation must say the room is told and the worker stopped and removed");
+assert.equal(close.optional?.arg, "reason", "The confirmation offers an optional reason");
 assert.match(close.note, archiveRun ? /Restore brings it back\.$/ : /cannot be brought back\. Folder files stay\.$/);
 await run(close, false, 409);
 const untouched = findAlpha(await snapshot());
 assert(untouched?.agents.some(agent => agent.worker_id === "fixture-alpha"), "An unconfirmed close must leave alpha and its worker alone");
 const began = Date.now();
-const answer = await run(close, true);
+const answer = await run({ ...close, args: { ...close.args, reason: "Rehearsal over" } }, true);
 const took = `${((Date.now() - began) / 1000).toFixed(1)}s`;
 assert.equal(answer.ok, true);
 assert.equal(answer.result.outcome, archiveRun ? "archived" : "deleted");
-assert.deepEqual(answer.result.members, [{ id: "fixture-alpha", label: "fixture-alpha", result: "stopped and removed" }]);
+assert.equal(answer.result.members.length, 1);
+const [stoppedWorker] = answer.result.members;
+assert.equal(stoppedWorker.id, "fixture-alpha");
+assert.equal(stoppedWorker.result, "stopped and removed");
+// The server accepts a worker's notice into its input queue; the worker reads it at its next step.
+assert(["told", "notice queued"].includes(stoppedWorker.told), `The worker's member must be told before it is stopped: ${stoppedWorker.told}`);
+const heard = path.join(root, "alpha.heard-closing");
+assert(fs.existsSync(heard), "alpha's worker must receive the closing notice in its prompt before it is stopped");
+assert.match(fs.readFileSync(heard, "utf8"), /Reason: Rehearsal over\./, "The notice must carry the operator's reason");
+assert(!fs.existsSync(path.join(root, "beta.heard-closing")), "Another room's worker must not be told");
+const waited = Date.now() - began;
+assert(waited >= Number(process.env.TT_ROOM_CLOSE_NOTICE_MS ?? 5000), `Members must get the notice period before the stop (took ${waited}ms)`);
 const after = await snapshot();
 assert(!findAlpha(after), "A confirmed close must take alpha off the fleet");
 assert(!after.workers.some(worker => worker.id === "fixture-alpha"), "alpha's worker record must be gone");
@@ -94,10 +106,10 @@ if (archiveRun) {
   assert(restored, "Restore must bring back the exact room ID");
   assert.equal(restored.keeper, "fixture-keeper");
   assert.equal(restored.management_workers.length, 0, "Restore must not bring the removed worker back");
-  console.log(`PASS Close room (${took}): one confirmed step stopped and removed alpha's worker and archived alpha; ` +
+  console.log(`PASS Close room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, with the reason, then stopped and removed it and archived alpha; ` +
     `Restore brought it back with its keeper. Beta, its worker and the room file were not touched.`);
 } else {
   assert(!after.archived_rooms.some(room => room.id === alpha.id), "A deleted room is not archived");
-  console.log(`PASS Delete room (${took}): one confirmed step stopped and removed alpha's worker and deleted alpha. ` +
+  console.log(`PASS Delete room (${took}, worker ${stoppedWorker.told}): one confirmed step told alpha's worker, with the reason, then stopped and removed it and deleted alpha. ` +
     "Beta, its worker, the keeper and the room file were not touched.");
 }

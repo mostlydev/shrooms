@@ -155,9 +155,9 @@ Disposable Close room rehearsal. Two fake workers and one fake keeper.
 2. Select Close room. Nothing happens yet: the button reads "Close alpha"
    and the line under it says fixture-alpha's member is stopped and removed
    and that the room is archived and can be restored. Cancel once, then
-   select Close room again and confirm.
-3. Within a few seconds alpha leaves the fleet without a reload and a line
-   reports "Room closed" with the worker stopped and removed. The Archived
+   select Close room again, type a reason in the field and confirm.
+3. After the 5 second notice alpha leaves the fleet without a reload and a
+   line reports "Room closed" with the worker told, stopped and removed. The Archived
    group includes alpha. The keeper no longer lists alpha but still keeps beta.
 4. Select Restore from Archived. Alpha returns under fixture-keeper with no
    worker. Beta and fixture-beta were never touched. The declaration is still
@@ -175,9 +175,10 @@ Disposable Delete room rehearsal. Two fake workers and one fake keeper.
 2. Select Delete room. Nothing happens yet: the button reads "Delete alpha
    and its history" and the line under it says fixture-alpha's member is
    stopped and removed and that messages, notes, goals and blockers cannot
-   be brought back. Cancel once, then select Delete room again and confirm.
-3. Within a few seconds alpha disappears with no reload and a line reports
-   "Room deleted" with the worker stopped and removed. Beta, fixture-beta
+   be brought back. Cancel once, then select Delete room again, type a
+   reason in the field and confirm.
+3. After the 5 second notice alpha disappears with no reload and a line
+   reports "Room deleted" with the worker told, stopped and removed. Beta, fixture-beta
    and fixture-keeper remain. Files are untouched; check that
    $scratch/room/.talking-stick/room.toml still exists.
 Fail if anything is stopped or removed before the confirming click, if beta or

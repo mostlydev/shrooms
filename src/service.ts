@@ -8822,6 +8822,14 @@ export class TalkingStickService {
       .map(member => ({ agent_id: member.agent_id, joined_at: member.joined_at, label: member.display_name || shortMemberLabel(member.agent_id) }));
   }
 
+  /** Everyone a closing room tells first, and the worker record each server-run member belongs to. */
+  roomCloseAudience(roomId: string): Array<{ agent_id: string; label: string; worker_id: string | null }> {
+    return this.getMembers(roomId).filter(member => !isObserverMember(member)).map(member => ({
+      agent_id: member.agent_id, label: member.display_name || shortMemberLabel(member.agent_id),
+      worker_id: /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? "")?.[1] ?? null
+    }));
+  }
+
   /** The server-run members of the room whose process has not ended, by the name the operator reads. */
   roomCloseRunning(roomId: string): string[] {
     return this.getMembers(roomId)
