@@ -4227,6 +4227,170 @@ test("Story 23: detached slot clears the displayed keeper caption at the 64-76px
   }
 });
 
+test("Story 23: computeFleetLayout keeps existing ring slots fixed when a room is added", async () => {
+  const api = await layoutApi();
+  const base = [
+    { id: "keeper:desk", count: 1, hasStartSlot: true },
+    { id: "keeper:spare", count: 0, hasStartSlot: true },
+    { id: "unassigned", count: 2, hasStartSlot: true }
+  ];
+  let prev = api.computeFleetLayout(base, 1280, 560);
+  for (const targetIdx of [0, 0, 2, 2]) {
+    const nextSpec = base.map((entry, idx) => idx === targetIdx ? { ...entry, count: entry.count + 1 } : entry);
+    base[targetIdx]!.count += 1;
+    const next = api.computeFleetLayout(nextSpec, 1280, 560);
+    for (let oi = 0; oi < prev.orbits.length; oi++) {
+      const o1 = prev.orbits[oi]!;
+      const o2 = next.orbits[oi]!;
+      for (let ri = 0; ri < o1.rooms.length; ri++) {
+        expect(Math.hypot(o1.rooms[ri]!.x - o2.rooms[ri]!.x, o1.rooms[ri]!.y - o2.rooms[ri]!.y)).toBeLessThan(0.01);
+      }
+    }
+    const prevSlot = prev.orbits[targetIdx]!.startSlot!;
+    const addedRoom = next.orbits[targetIdx]!.rooms.at(-1)!;
+    expect(Math.hypot(addedRoom.x - prevSlot.x, addedRoom.y - prevSlot.y)).toBeLessThan(0.01);
+    prev = next;
+  }
+});
+
+test("Story 23: adding a room to a keeper ring or No keeper leaves existing orbs put even when sorted earlier or on dense rings", async () => {
+  const baseSnap = fixtureSnapshot();
+  const makeRoom = (id: string, name: string, keeper: string | null) => ({
+    ...baseSnap.rooms[0]!,
+    id, name, path: `/tmp/fixture/${name}`, keeper,
+    agents: [], goals: [], blockers: [],
+    counts: { agents: 0, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 },
+    last_message: null
+  });
+  const snap = {
+    ...baseSnap,
+    needs: [],
+    rooms: [
+      makeRoom("room-alpha", "alpha", "keeper-one"),
+      makeRoom("room-beta", "beta", null),
+      makeRoom("room-gamma", "gamma", null)
+    ]
+  };
+  const actions = () => [{ name: "room.start", confirm: false }];
+  const loadFolders = async () => ({
+    api: 1,
+    home_display: "~",
+    server_running: true,
+    server_reason: null,
+    defaults: { agents: ["codex"], restricted: false, source: "default" },
+    harnesses: [
+      { harness: "claude", label: "claude", available: true, reason: null },
+      { harness: "codex", label: "codex", available: true, reason: null }
+    ],
+    folders: [{ path: "aaa-first", display: "~/aaa-first", source: "dir", existing_room: null }],
+    creatable: null,
+    error: null
+  });
+  const act = vi.fn(async (_name: unknown, rawArgs: unknown) => {
+    const args = rawArgs as { path: string; keeper?: string | null };
+    return { ok: true, result: { status: "started", room_id: "room-aaa", room: "aaa-first", path: args.path, keeper: args.keeper ?? null } };
+  });
+  const view = await loadTheme({ snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>, actions, folders: loadFolders, act, width: 1280 });
+
+  const stagePos = (node: MockNode) => {
+    const stage = view.dom.byId.get("stage")!;
+    const group = stage.children.find(g => findAll([g], n => n === node).length > 0)!;
+    return {
+      x: parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!),
+      y: parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!)
+    };
+  };
+  const roomPositions = () => new Map(
+    findAll([view.dom.byId.get("stage")!], hasClass("room-orb")).map(orb => [orb.attributes.get("data-key")!, stagePos(orb)])
+  );
+
+  const before = roomPositions();
+  const keeperOnePlusBefore = stagePos(view.byKey("room-start:keeper-one")!);
+
+  // Start aaa-first on keeper-one via the + slot: Starting badge takes +, existing rooms stay put.
+  await view.click(view.byKey("room-start:keeper-one")!);
+  await Promise.resolve();
+  await view.click(view.byKey("room-start:folder:aaa-first")!);
+  await view.click(view.byKey("room-start:submit")!);
+
+  for (const [roomKey, pos] of before) {
+    const after = roomPositions().get(roomKey)!;
+    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `pending shift on ${roomKey}`).toBeLessThan(0.1);
+  }
+  const pendingBadge = findAll([view.dom.byId.get("stage")!], hasClass("room-start-pending"))[0]!;
+  const pendingPos = stagePos(pendingBadge);
+  expect(Math.hypot(pendingPos.x - keeperOnePlusBefore.x, pendingPos.y - keeperOnePlusBefore.y)).toBeLessThan(0.1);
+
+  // Live SSE delivers room-aaa: every existing room stays at 0px shift, and aaa-first stays in the exact + slot position.
+  await view.pushFrame("room", makeRoom("room-aaa", "aaa-first", "keeper-one"));
+  for (const [roomKey, pos] of before) {
+    const after = roomPositions().get(roomKey)!;
+    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `keeper-ring shift on ${roomKey}`).toBeLessThan(0.1);
+  }
+  const aaaPos = roomPositions().get("room:room-aaa")!;
+  expect(Math.hypot(aaaPos.x - keeperOnePlusBefore.x, aaaPos.y - keeperOnePlusBefore.y)).toBeLessThan(0.1);
+
+  // Even a full snapshot reset that lists aaa-first alphabetically BEFORE alpha keeps alpha and aaa-first in their slots.
+  snap.rooms.unshift(makeRoom("room-aaa", "aaa-first", "keeper-one"));
+  await view.pushFrame("reset", { rev: 2 });
+  for (const [roomKey, pos] of before) {
+    const after = roomPositions().get(roomKey)!;
+    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `reset shift on ${roomKey}`).toBeLessThan(0.1);
+  }
+  expect(Math.hypot(roomPositions().get("room:room-aaa")!.x - keeperOnePlusBefore.x,
+    roomPositions().get("room:room-aaa")!.y - keeperOnePlusBefore.y)).toBeLessThan(0.1);
+
+  // Now add a room to No keeper (unassigned), sorting before beta/gamma: every existing room stays put.
+  const beforeUnassigned = roomPositions();
+  const unassignedPlusBefore = stagePos(view.byKey("room-start:unassigned")!);
+  await view.pushFrame("room", makeRoom("room-abb", "abb-unassigned", null));
+  for (const [roomKey, pos] of beforeUnassigned) {
+    const after = roomPositions().get(roomKey)!;
+    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `unassigned shift on ${roomKey}`).toBeLessThan(0.1);
+  }
+  const abbPos = roomPositions().get("room:room-abb")!;
+  expect(Math.hypot(abbPos.x - unassignedPlusBefore.x, abbPos.y - unassignedPlusBefore.y)).toBeLessThan(0.1);
+
+  // Dense fleet: adding a 5th room to unassigned (4->5) and a 10th to keeper-one (9->10) keeps all 15 existing rooms put.
+  const denseSnap = {
+    ...baseSnap,
+    needs: [],
+    rooms: [
+      ...Array.from({ length: 9 }, (_, i) => makeRoom(`d-${i}`, `d-${i}`, "keeper-one")),
+      ...Array.from({ length: 2 }, (_, i) => makeRoom(`s-${i}`, `s-${i}`, "keeper-two")),
+      ...Array.from({ length: 4 }, (_, i) => makeRoom(`u-${i}`, `u-${i}`, null))
+    ]
+  };
+  const dense = await loadTheme({ snapshot: denseSnap as unknown as ReturnType<typeof fixtureSnapshot>, actions, folders: loadFolders, width: 1280 });
+  const denseStagePos = (node: MockNode) => {
+    const stage = dense.dom.byId.get("stage")!;
+    const group = stage.children.find(g => findAll([g], n => n === node).length > 0)!;
+    return {
+      x: parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!),
+      y: parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!)
+    };
+  };
+  const densePositions = () => new Map(
+    findAll([dense.dom.byId.get("stage")!], hasClass("room-orb")).map(orb => [orb.attributes.get("data-key")!, denseStagePos(orb)])
+  );
+  const denseBefore = densePositions();
+  const denseUnassignedPlus = denseStagePos(dense.byKey("room-start:unassigned")!);
+  const denseKeeperPlus = denseStagePos(dense.byKey("room-start:keeper-one")!);
+  await dense.pushFrame("room", makeRoom("u-new", "a-u-new", null));
+  await dense.pushFrame("room", makeRoom("d-new", "a-d-new", "keeper-one"));
+  for (const [roomKey, pos] of denseBefore) {
+    const after = densePositions().get(roomKey)!;
+    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `dense shift on ${roomKey}`).toBeLessThan(0.1);
+  }
+  expect(Math.hypot(densePositions().get("room:u-new")!.x - denseUnassignedPlus.x, densePositions().get("room:u-new")!.y - denseUnassignedPlus.y)).toBeLessThan(0.1);
+  expect(Math.hypot(densePositions().get("room:d-new")!.x - denseKeeperPlus.x, densePositions().get("room:d-new")!.y - denseKeeperPlus.y)).toBeLessThan(0.1);
+  // The + slot remains available on keeper-one without colliding with any room orb.
+  const nextKeeperPlus = denseStagePos(dense.byKey("room-start:keeper-one")!);
+  for (const [, pos] of densePositions()) {
+    expect(Math.hypot(nextKeeperPlus.x - pos.x, nextKeeperPlus.y - pos.y)).toBeGreaterThanOrEqual(40);
+  }
+});
+
 test("the update panel walks check, build and a confirmed install, and asks again when the busy workers change", async () => {
   const running = { id: "one", label: "0.50.0 · aaaaaaa", version: "0.50.0", commit: null };
   const from = "a".repeat(40);
