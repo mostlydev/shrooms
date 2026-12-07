@@ -29,6 +29,8 @@ export type ProtocolErrorCode =
   | "observer_cannot_hold_turn"
   | "unknown_target"
   | "target_active"
+  | "portal_restart_in_progress"
+  | "portal_restart_failed"
   | "cannot_kick_self"
   | "invalid_handoff"
   | "stale_lease"

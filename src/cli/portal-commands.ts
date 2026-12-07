@@ -4,10 +4,11 @@ import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { resolveDataDir } from "../config.js";
+import { ProtocolError } from "../errors.js";
 import { runningInsideHarness } from "../identity.js";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
 import { createPortalServer } from "../portal/server.js";
-import { isPortalStartMessage, PORTAL_CHILD_ENV, runPortalSupervisor, type PortalChildMessage, type PortalStartMessage } from "../portal/supervisor.js";
+import { isPortalStartMessage, PORTAL_CHILD_ENV, runPortalSupervisor, type PortalChildMessage, type PortalRestartReply } from "../portal/supervisor.js";
 import { isStandalone } from "../standalone-mode.js";
 import {
   discoverBuiltinThemes,
@@ -108,23 +109,35 @@ async function openLaunchFileInBrowser(
   }
 }
 
-/** The port and session token from the parent, sent once over the private channel as this process starts. */
-function receivePortalStart(timeoutMs = 10_000): Promise<PortalStartMessage> {
+/** Attach the receiver before sending the message that can produce a reply. */
+function waitForPortalParent<T>(signal: AbortSignal, accepts: (value: unknown) => value is T,
+  notify: PortalChildMessage): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const finish = () => {
       process.off("message", onMessage);
-      reject(new Error("The portal's parent process did not say what to serve on."));
-    }, timeoutMs);
+      signal.removeEventListener("abort", abort);
+    };
+    const fail = (error: Error) => { finish(); reject(error); };
+    const abort = () => fail(new Error("The portal is shutting down."));
     const onMessage = (message: unknown) => {
-      if (!isPortalStartMessage(message)) return;
-      clearTimeout(timer);
-      process.off("message", onMessage);
-      resolve(message);
+      if (accepts(message)) { finish(); resolve(message); }
     };
     process.on("message", onMessage);
-    const ready: PortalChildMessage = { type: "ready" };
-    process.send!(ready);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted || !process.connected) { abort(); return; }
+    try { process.send!(notify, error => { if (error) fail(error); }); }
+    catch (error) { fail(error instanceof Error ? error : new Error(String(error))); }
   });
+}
+
+function isPortalRestartReply(value: unknown): value is PortalRestartReply {
+  if (!value || typeof value !== "object") return false;
+  const reply = value as Partial<{ type: string; ok: boolean; message: string }>;
+  return reply.type === "restart-result" && (reply.ok === true || (reply.ok === false && typeof reply.message === "string"));
+}
+
+function isPortalActivation(value: unknown): value is { type: "activate" } {
+  return !!value && typeof value === "object" && (value as { type?: unknown }).type === "activate";
 }
 
 export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> {
@@ -219,34 +232,57 @@ export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> 
     return;
   }
 
-  const start = supervised ? await receivePortalStart() : null;
   const stop = new AbortController();
-  let restarting = false;
-  const handle = await createPortalServer({
-    dataDir,
-    theme,
-    themes: switchableThemes,
-    port: start ? start.port || (port ?? 0) : port ?? 0,
-    ...(start ? {
-      token: start.token,
-      resumed: start.resumed,
-      // Let the answer to the restart request reach the page before the listener closes.
-      restart: () => { restarting = true; setTimeout(() => stop.abort(), 200); }
-    } : {})
-  });
-  if (supervised) {
-    const listening: PortalChildMessage = { type: "listening", port: handle.port };
-    process.send!(listening);
-    // Without its parent nothing holds the port and token for it, so it stops.
-    process.once("disconnect", () => stop.abort());
-  }
-
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   const abort = () => stop.abort();
-  // Kept for the whole run: under a parent a terminal's Ctrl+C can arrive twice, and the second must not skip cleanup.
   for (const signal of signals) process.on(signal, abort);
+  // Register before the first await. If IPC is already gone, never bind.
+  if (supervised) {
+    process.once("disconnect", abort);
+    if (!process.connected) abort();
+  }
 
+  let handle: Awaited<ReturnType<typeof createPortalServer>> | undefined;
+  let preparingRestart = false;
   try {
+    const start = supervised ? await waitForPortalParent(stop.signal, isPortalStartMessage, { type: "ready" }) : null;
+    if (stop.signal.aborted) return;
+    handle = await createPortalServer({
+      dataDir,
+      theme,
+      themes: switchableThemes,
+      port: start?.staged ? 0 : start?.port || (port ?? 0),
+      ...(start ? {
+        token: start.token,
+        resumed: start.resumed,
+        staged: start.staged,
+        restart: async (build: string) => {
+          if (preparingRestart) throw new ProtocolError("portal_restart_in_progress", "A portal restart is already in progress.");
+          preparingRestart = true;
+          try {
+            const result = await waitForPortalParent(stop.signal, isPortalRestartReply, { type: "restart", build });
+            if (!result.ok) throw new ProtocolError("portal_restart_failed", result.message);
+            // Let the HTTP action reply reach the page before we drop the old listener.
+            setTimeout(abort, 200).unref();
+          } catch (error) {
+            preparingRestart = false;
+            throw error;
+          }
+        }
+      } : {})
+    });
+    if (stop.signal.aborted) return;
+    if (start?.staged) {
+      await waitForPortalParent(stop.signal, isPortalActivation, { type: "staged", build: handle.build.id });
+      if (stop.signal.aborted) return;
+      await handle.activate(start.port);
+      if (stop.signal.aborted) return;
+    }
+    if (supervised && process.connected) {
+      const listening: PortalChildMessage = { type: "listening", port: handle.port };
+      process.send!(listening, error => { if (error) abort(); });
+    }
+
     if (start?.resumed) {
       process.stdout.write(`Portal restarted on ${handle.build.label} (${handle.theme}), still on ${handle.url}\n`);
     } else {
@@ -271,15 +307,16 @@ export async function handlePortalCommand(parsed: ParsedCommand): Promise<void> 
       }
       stop.signal.addEventListener("abort", () => resolve(), { once: true });
     });
+  } catch (error) {
+    if (!stop.signal.aborted) throw error;
   } finally {
-    await handle.close();
-    for (const signal of signals) process.off(signal, abort);
-    if (supervised) {
-      if (restarting && process.connected) {
-        const message: PortalChildMessage = { type: "restart" };
-        await new Promise<void>(resolve => process.send!(message, () => resolve()));
+    try { await handle?.close(); }
+    finally {
+      for (const signal of signals) process.off(signal, abort);
+      if (supervised) {
+        process.off("disconnect", abort);
+        if (process.connected) process.disconnect?.();
       }
-      if (process.connected) process.disconnect?.();
     }
   }
 }

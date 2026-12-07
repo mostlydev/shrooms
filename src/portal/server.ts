@@ -56,7 +56,9 @@ export interface PortalServerOptions {
   token?: string;
   resumed?: boolean;
   /** Starts the portal again from the build on disk. Absent when nothing can do that. */
-  restart?: () => void;
+  restart?: (build: string) => void | Promise<void>;
+  /** Keep the test listener private until the supervisor activates it. */
+  staged?: boolean;
   /** The build this process loaded and the one on disk now. Defaults to this installation's. */
   build?: BuildInfo;
   readDiskBuild?: () => BuildInfo;
@@ -77,6 +79,7 @@ export interface PortalServerHandle {
   readonly token: string;
   readonly theme: string;
   readonly stream: PortalStream;
+  activate(port: number): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -861,7 +864,9 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     }
   };
 
+  let staged = options.staged === true;
   const server = http.createServer((req, res) => {
+    if (staged) { res.writeHead(503, { Connection: "close" }).end(); return; }
     void handleRequest(req, res).catch(error => {
       if (!res.headersSent) {
         sendJson(res, 500, {
@@ -875,29 +880,35 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => {
-      server.off("listening", onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.off("error", onError);
-      resolve();
-    };
-    server.once("error", onError);
-    server.once("listening", onListening);
-    server.listen(requestedPort, "127.0.0.1");
-  });
-
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    server.close();
-    throw new Error("Portal server failed to bind a TCP port on 127.0.0.1.");
+  async function bind(port: number): Promise<number> {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.off("listening", onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off("error", onError);
+        resolve();
+      };
+      server.once("error", onError);
+      server.once("listening", onListening);
+      server.listen(port, "127.0.0.1");
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("Portal server failed to bind a TCP port on 127.0.0.1.");
+    }
+    expectedHost = `127.0.0.1:${address.port}`;
+    expectedOrigin = `http://${expectedHost}`;
+    return address.port;
   }
 
-  const boundPort = address.port;
-  expectedHost = `127.0.0.1:${boundPort}`;
-  expectedOrigin = `http://${expectedHost}`;
+  const closeListener = () => new Promise<void>(resolve => {
+    server.close(() => resolve());
+    server.closeAllConnections?.();
+  });
+  let boundPort = await bind(requestedPort);
 
   if (!resumed) {
     try {
@@ -916,9 +927,9 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   }
 
   return {
-    port: boundPort,
-    host: expectedHost,
-    url: expectedOrigin,
+    get port() { return boundPort; },
+    get host() { return expectedHost; },
+    get url() { return expectedOrigin; },
     launch: stream.launch,
     launchFilePath,
     build: runtime.build,
@@ -927,16 +938,20 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       return activeTheme.manifest.name;
     },
     stream,
+    async activate(port: number): Promise<void> {
+      if (!staged || closed || !resumed) throw new Error("Only a staged replacement portal can be activated.");
+      await closeListener();
+      if (closed) return;
+      boundPort = await bind(port);
+      staged = false;
+    },
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
       expireLaunch();
       closeOpenStreams();
       stream.close();
-      await new Promise<void>(resolve => {
-        server.close(() => resolve());
-        server.closeAllConnections?.();
-      });
+      await closeListener();
       await actions.close();
     }
   };

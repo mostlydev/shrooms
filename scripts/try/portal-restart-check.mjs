@@ -12,9 +12,14 @@ import { setTimeout as pause } from "node:timers/promises";
 const scratch = fs.realpathSync(process.env.TRY_WORK ?? "");
 assert.match(scratch, /^(?:\/private)?\/tmp\/shrooms-try-[^/]+$/);
 const clone = fs.realpathSync(process.env.TRY_CLONE ?? "");
+assert.equal(clone, path.join(scratch, "clone"), "restart rehearsal must mutate only the scratch checkout");
 assert.equal(fs.realpathSync(process.env.TALKING_STICK_DATA_DIR), path.join(scratch, "data"));
 const stamp = path.join(clone, "dist", "build.json");
 const original = fs.readFileSync(stamp, "utf8");
+const entry = path.join(clone, "dist", "cli.js");
+const originalEntry = fs.readFileSync(entry, "utf8");
+const breakBuild = () => fs.writeFileSync(entry, originalEntry + "\nconst = broken;\n");
+const repairBuild = () => fs.writeFileSync(entry, originalEntry);
 const launchDir = path.join(scratch, "data", "portal-launch");
 const launchFiles = () => fs.existsSync(launchDir) ? fs.readdirSync(launchDir).filter(name => /^launch-[a-f0-9]+\.html$/.test(name)) : [];
 
@@ -85,7 +90,41 @@ try {
   assert.equal((await get("/api/v1/snapshot")).launch, before.launch, "the refused restart did not restart anything");
 
   const filesBefore = launchFiles().length;
-  const accepted = await act(item.args, "try-restart-1");
+  breakBuild();
+  try {
+    const failed = await act(item.args, "try-broken");
+    assert.equal(failed.status, 409);
+    const failure = await failed.json();
+    assert.equal(failure.ok, false);
+    assert.match(failure.message, /still running/);
+    assert.equal((await get("/api/v1/snapshot")).launch, before.launch);
+    assert.equal(portal.exitCode, null);
+    assert.equal(launchFiles().length, filesBefore);
+    console.log("PASS a syntax error on disk returns a restart error and the old portal still serves on the same port");
+  } finally { repairBuild(); }
+
+  // Slow only the new child so there is time to send an independent restart
+  // while it is still loading. The old child's code is already in memory.
+  const waiting = path.join(scratch, "restart-preflight-waiting");
+  const proceed = path.join(scratch, "restart-preflight-proceed");
+  const gate = `{
+    const { writeFileSync, existsSync } = await import("node:fs");
+    writeFileSync(${JSON.stringify(waiting)}, "");
+    while (!existsSync(${JSON.stringify(proceed)})) await new Promise(resolve => setTimeout(resolve, 25));
+  }\n`;
+  fs.writeFileSync(entry, originalEntry.replace(/^(#![^\n]*\n)?/, head => head + gate));
+  const acceptedRequest = act(item.args, "try-restart-1");
+  try {
+    await until("the candidate to begin startup", () => fs.existsSync(waiting));
+    assert.equal((await get("/api/v1/snapshot")).launch, before.launch);
+    const duplicate = await act(item.args, "try-concurrent-restart");
+    assert.equal(duplicate.status, 409);
+    assert.equal((await duplicate.json()).code, "portal_restart_in_progress");
+  } finally {
+    fs.writeFileSync(proceed, "");
+  }
+  const accepted = await acceptedRequest;
+  repairBuild();
   assert.equal(accepted.status, 200);
   assert.equal((await accepted.json()).result.restarting, true);
   const after = await until("the portal to come back on the same port with the same token", async () => {
@@ -111,7 +150,27 @@ try {
   const [exitCode] = await exited;
   await assert.rejects(fetch(`${origin}/api/v1/meta`, { headers }), "the port is closed once the portal is stopped");
   console.log(`PASS stopping the terminal process stopped the portal (exit ${exitCode})`);
+
+  // Lose the parent just after the child has installed its startup receiver.
+  // Without the early disconnect hook this waits for startup or lingers.
+  const disconnected = spawn(process.execPath, [entry, "portal", "--no-open"], {
+    stdio: ["ignore", "ignore", "ignore", "ipc"], env: { ...process.env, TT_PORTAL_CHILD: "1" }
+  });
+  const disconnectedExit = once(disconnected, "exit");
+  try {
+    let ready = false;
+    disconnected.on("message", message => { if (message?.type === "ready") ready = true; });
+    await until("the child to await its startup settings", () => ready, 5000);
+    disconnected.disconnect();
+    await until("the disconnected child to exit", () => disconnected.exitCode !== null, 3000);
+    assert.equal((await disconnectedExit)[0], 0);
+    console.log("PASS losing the parent while waiting for startup stopped the child");
+  } finally {
+    if (disconnected.exitCode === null && disconnected.signalCode === null) disconnected.kill("SIGKILL");
+    await disconnectedExit;
+  }
 } finally {
+  repairBuild();
   fs.writeFileSync(stamp, original);
   if (portal.exitCode === null && portal.signalCode === null) { portal.kill("SIGKILL"); await exited; }
 }
@@ -171,6 +230,15 @@ async function browserCheck() {
     console.log(`PASS browser: a newer build on disk turns the button into "${named}"`);
 
     await evalPage("(window.__beforeRestart = true)");
+    breakBuild();
+    try {
+      await ab("click", '[data-key="portal-build:restart"]');
+      await waitPage("the failed build error", `document.querySelector(".portal-build-note")?.textContent?.includes("still running")`);
+      assert.equal(await evalPage("window.__beforeRestart === true"), true);
+      assert.equal(await evalPage("location.href"), address);
+      console.log("PASS browser: a broken build shows the error beside Restart and keeps the old page connected");
+    } finally { repairBuild(); }
+
     await ab("click", '[data-key="portal-build:restart"]');
     // The mark dies with the old page, so its absence means the page loaded again.
     await waitPage("the page to load again on the new build",

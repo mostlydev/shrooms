@@ -39,10 +39,11 @@ seconds, and loads again when the portal comes back on another build, with the r
 open. Rooms, workers and the rooms server are not touched. The terminal prints a line when
 the portal is back.
 
-The restart runs whatever build is on disk; it does not fetch or build anything. If that
-build cannot start, the terminal says so and the portal stops: fix the build, then run
-`rooms portal` again. The read-only Basic theme shows no button, and neither does a portal
-run from the standalone binary yet.
+The restart checks the build on disk in a replacement process before closing the current
+portal. It does not fetch or build anything. If the replacement cannot start, the current
+portal stays open and the error appears beside the restart button. Fix the build and try
+again. The read-only Basic theme shows no button, and neither does a portal run from the
+standalone binary yet.
 
 ## Orrery
 

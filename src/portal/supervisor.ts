@@ -5,45 +5,42 @@ import os from "node:os";
 /** Set for the process that serves the portal under a parent that can restart it. */
 export const PORTAL_CHILD_ENV = "TT_PORTAL_CHILD";
 
-/** Parent to child, once, over the private channel: what to serve on. Never passed in arguments or environment. */
-export interface PortalStartMessage { type: "start"; token: string; port: number; resumed: boolean }
-/**
- * Child to parent: that it is listening on the channel, the port it bound, and
- * a request to be started again from the build on disk.
- */
-export type PortalChildMessage = { type: "ready" } | { type: "listening"; port: number } | { type: "restart" };
+/** The address and token travel only over the private channel, never in arguments or environment. */
+export interface PortalStartMessage { type: "start"; token: string; port: number; resumed: boolean; staged?: true }
+export type PortalRestartReply = { type: "restart-result" } & ({ ok: true } | { ok: false; message: string });
+export type PortalParentMessage = PortalStartMessage | PortalRestartReply | { type: "activate" };
+export type PortalChildMessage =
+  | { type: "ready" }
+  | { type: "listening"; port: number }
+  | { type: "restart"; build: string }
+  | { type: "staged"; build: string };
 
 export function isPortalStartMessage(value: unknown): value is PortalStartMessage {
   const message = value as Partial<PortalStartMessage> | null;
   return Boolean(message) && typeof message === "object" && message!.type === "start" &&
     typeof message!.token === "string" && /^[0-9a-f]{64}$/.test(message!.token) &&
-    Number.isInteger(message!.port) && message!.port! >= 0 && message!.port! <= 65535 && typeof message!.resumed === "boolean";
+    Number.isInteger(message!.port) && message!.port! >= 0 && message!.port! <= 65535 &&
+    typeof message!.resumed === "boolean" && (message!.staged === undefined || (message!.staged === true && message!.resumed));
 }
 
 export interface PortalSupervisorOptions {
-  /** The program and leading arguments that run this CLI again. */
   command: string[];
-  /** Arguments for the first start, and for every start after a restart. */
   firstArgs: string[];
   restartArgs: string[];
-  /** The operator's chosen port, or 0 for any free one. Later starts reuse whatever the first one bound. */
   port: number;
   env?: NodeJS.ProcessEnv;
   spawnChild?: (command: string, args: string[], env: NodeJS.ProcessEnv) => ChildProcess;
   write?: (text: string) => void;
+  startupMs?: number;
+  shutdownMs?: number;
 }
 
 const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+type Phase = "starting" | "serving" | "preflight" | "staged" | "activating" | "retiring" | "terminating";
+interface PortalChild { process: ChildProcess; phase: Phase; ready: boolean; timer?: NodeJS.Timeout }
 
-/**
- * Runs the portal as a child and starts it again, from whatever build is on
- * disk, each time it asks. This parent keeps what must outlive a restart: the
- * terminal, the port and the session token, so the open page reconnects
- * without a new launch. It does nothing else, because it keeps running the
- * code it started with until the operator runs `rooms portal` again.
- *
- * Resolves with the exit code for the command.
- */
+/** Hold the port and token across handoffs. Do not ask the serving child to
+ * retire until the replacement has loaded the requested build and bound a test listener. */
 export async function runPortalSupervisor(options: PortalSupervisorOptions): Promise<number> {
   const [program, ...leading] = options.command;
   if (!program) throw new Error("No program to run the portal with.");
@@ -52,48 +49,151 @@ export async function runPortalSupervisor(options: PortalSupervisorOptions): Pro
   const spawnChild = options.spawnChild ?? ((command, args, childEnv) =>
     spawn(command, args, { env: childEnv, stdio: ["inherit", "inherit", "inherit", "ipc"] }));
   const token = randomBytes(32).toString("hex");
+  const startupMs = options.startupMs ?? 10_000;
+  const shutdownMs = options.shutdownMs ?? 3_000;
   let port = options.port;
-  let resumed = false;
+  let stopping = false;
+  let exitCode = 0;
+  let active: PortalChild | undefined;
+  let candidate: { child: PortalChild; build: string } | undefined;
+  const children = new Set<PortalChild>();
+  let finish!: (code: number) => void;
+  const done = new Promise<number>(resolve => { finish = resolve; });
 
-  for (;;) {
-    const child = spawnChild(program, [...leading, ...(resumed ? options.restartArgs : options.firstArgs)], env);
-    let listening = false;
-    let restart = false;
-    child.on("message", (raw: unknown) => {
-      const message = raw as Partial<PortalChildMessage> | null;
-      if (!message || typeof message !== "object") return;
-      if (message.type === "ready") {
-        // Sent only once the child is listening, so the start message cannot arrive unheard.
+  function kill(child: PortalChild, signal: NodeJS.Signals): void {
+    try { child.process.kill(signal); } catch { /* the exit event reaps it */ }
+  }
+
+  function stopChild(child: PortalChild, signal: NodeJS.Signals = "SIGTERM"): void {
+    clearTimeout(child.timer);
+    child.phase = "terminating";
+    child.timer = setTimeout(() => kill(child, "SIGKILL"), shutdownMs);
+    kill(child, signal);
+  }
+
+  function send(child: PortalChild, message: PortalParentMessage, failed: () => void): void {
+    try { child.process.send(message, error => { if (error && children.has(child)) failed(); }); }
+    catch { if (children.has(child)) failed(); }
+  }
+
+  function rejectRestart(message: string): void {
+    if (!stopping && active?.phase === "serving") {
+      send(active, { type: "restart-result", ok: false, message }, () => {});
+    }
+  }
+
+  function childFailed(child: PortalChild, message: string): void {
+    if (child.phase === "terminating") return;
+    const preflight = child === candidate?.child && active?.phase === "serving";
+    if (!stopping && !preflight) {
+      exitCode = 1;
+      write(`${message}\n`);
+    }
+    stopChild(child);
+    if (preflight) rejectRestart(message);
+  }
+
+  function armStartup(child: PortalChild, message: string): void {
+    clearTimeout(child.timer);
+    child.timer = setTimeout(() => childFailed(child, message), startupMs);
+  }
+
+  function exited(child: PortalChild, code: number): void {
+    if (!children.delete(child)) return;
+    clearTimeout(child.timer);
+    if (child === candidate?.child) {
+      candidate = undefined;
+      if (child.phase === "preflight") {
+        rejectRestart(`The new portal exited during startup (code ${code}). The current portal is still running. See the terminal for details.`);
+      }
+    }
+    if (child === active) {
+      if (!stopping && child.phase === "retiring" && candidate?.child.phase === "staged") {
+        const next = candidate.child;
+        candidate = undefined;
+        active = next;
+        next.phase = "activating";
+        armStartup(next, "The replacement portal did not take over the browser port.");
+        send(next, { type: "activate" }, () => childFailed(next, "Could not activate the replacement portal."));
+      } else {
+        active = undefined;
+        if (exitCode === 0) exitCode = code;
+        stopping = true;
+        for (const other of children) if (other.phase !== "terminating") stopChild(other);
+      }
+    }
+    if (!children.size) finish(exitCode);
+  }
+
+  function launch(staged: boolean): PortalChild {
+    const process = spawnChild(program!, [...leading, ...(staged ? options.restartArgs : options.firstArgs)], env);
+    const child: PortalChild = { process, phase: staged ? "preflight" : "starting", ready: false };
+    children.add(child);
+    process.on("error", error => {
+      if (staged) write(`Could not start the replacement portal: ${error.message}\n`);
+      childFailed(child, staged ? "Could not start the new portal. The current portal is still running. See the terminal for details."
+        : `Could not start the portal: ${error.message}`);
+      if (process.pid === undefined) exited(child, 1);
+    });
+    process.once("exit", (code, signal) => exited(child, code ?? (128 + (signal ? os.constants.signals[signal] ?? 0 : 0))));
+    process.on("message", (raw: unknown) => {
+      if (stopping || !children.has(child) || child.phase === "terminating" || !raw || typeof raw !== "object") return;
+      const message = raw as PortalChildMessage;
+      if (message.type === "ready" && !child.ready && ["starting", "preflight"].includes(child.phase)) {
+        child.ready = true;
+        send(child, { type: "start", token, port, resumed: staged, ...(staged ? { staged: true } : {}) },
+          () => childFailed(child, "Could not send startup settings to the portal."));
+      } else if (message.type === "listening" && child === active && child.ready &&
+          (child.phase === "starting" || child.phase === "activating") &&
+          Number.isInteger(message.port) && message.port > 0 && message.port <= 65535 && (!port || message.port === port)) {
+        port = message.port;
+        child.phase = "serving";
+        clearTimeout(child.timer);
+      } else if (message.type === "restart" && child === active && child.phase === "serving" && typeof message.build === "string") {
+        if (candidate) {
+          rejectRestart("A previous replacement portal is still shutting down. Try again in a moment.");
+          return;
+        }
         try {
-          const start: PortalStartMessage = { type: "start", token, port, resumed };
-          child.send(start, error => { if (error) { try { child.kill("SIGTERM"); } catch { /* already gone */ } } });
-        } catch { /* the exit below reports it */ }
-      } else if (message.type === "listening" && Number.isInteger(message.port) && message.port! > 0) {
-        port = message.port!;
-        listening = true;
-      } else if (message.type === "restart") restart = true;
+          candidate = { child: launch(true), build: message.build };
+        } catch (error) {
+          write(`Could not start the replacement portal: ${String(error)}\n`);
+          rejectRestart("Could not start the new portal. The current portal is still running. See the terminal for details.");
+        }
+      } else if (message.type === "staged" && child === candidate?.child && child.phase === "preflight" &&
+          child.ready && active?.phase === "serving") {
+        if (message.build !== candidate.build) {
+          childFailed(child, "The build on disk changed during startup. Look at the current build, then try again.");
+          return;
+        }
+        child.phase = "staged";
+        clearTimeout(child.timer);
+        const previous = active;
+        previous.phase = "retiring";
+        // The old child allows the HTTP reply to flush, then closes. If it
+        // wedges, escalate after the same bounded grace as terminal shutdown.
+        previous.timer = setTimeout(() => kill(previous, "SIGKILL"), shutdownMs);
+        send(previous, { type: "restart-result", ok: true }, () => stopChild(previous));
+      }
     });
-    // A terminal's Ctrl+C reaches the child directly as well; it handles a repeat.
-    const forward = FORWARDED.map(signal => {
-      const handler = () => { try { child.kill(signal); } catch { /* already gone */ } };
-      process.on(signal, handler);
-      return [signal, handler] as const;
-    });
-    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>(resolve => {
-      child.once("error", error => resolve({ code: 1, signal: null, error }));
-      child.once("exit", (code, signal) => resolve({ code, signal }));
-    });
-    const outcome = await exited;
-    for (const [signal, handler] of forward) process.off(signal, handler);
-    if (outcome.error) write(`Could not start the portal: ${outcome.error.message}\n`);
-    if (restart) {
-      resumed = true;
-      continue;
-    }
-    if (resumed && !listening && outcome.code !== 0) {
-      write("The portal did not start again on the build on disk, so it has stopped. Fix the build, then run `rooms portal`.\n");
-    }
-    if (outcome.code !== null) return outcome.code;
-    return 128 + (outcome.signal ? os.constants.signals[outcome.signal] ?? 0 : 0);
+    armStartup(child, staged ? "The new portal timed out during startup. The current portal is still running."
+      : "The portal timed out during startup.");
+    return child;
+  }
+
+  const handlers = FORWARDED.map(signal => {
+    const handler = () => {
+      if (stopping) return;
+      stopping = true;
+      for (const child of children) stopChild(child, signal);
+    };
+    process.on(signal, handler);
+    return [signal, handler] as const;
+  });
+  try {
+    active = launch(false);
+    return await done;
+  } finally {
+    for (const [signal, handler] of handlers) process.off(signal, handler);
   }
 }

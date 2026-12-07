@@ -65,7 +65,7 @@ export type PortalActionReply = { status: number; body:
 export interface PortalRuntime {
   build: BuildInfo;
   diskBuild: () => BuildInfo;
-  restart?: () => void;
+  restart?: (build: string) => void | Promise<void>;
 }
 
 export function actionFailure(status: number, code: string, message: string): PortalActionReply {
@@ -474,7 +474,7 @@ export class PortalActions {
       if (disk.id !== input.args.build) {
         throw new ProtocolError("invalid_input", "The build on disk changed. Look at what is there now, then restart.");
       }
-      portal.restart();
+      await portal.restart(disk.id);
       return { restarting: true, from: portal.build.label, to: disk.label };
     }
     if (input.name === "room.invite") {
