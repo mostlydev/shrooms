@@ -422,5 +422,5 @@ export function readServerSnapshot(dataDir: string, options: {
   const liveness = options.liveness ?? systemProcessLiveness();
   const daemon = readServerDaemonStatus(paths.lock, liveness);
   const capabilities = daemon === "running" ? readLiveServerCapabilities(paths.lock, liveness) : [];
-  return { kind: "ready", daemon, workers, capabilities };
+  return { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}) };
 }
