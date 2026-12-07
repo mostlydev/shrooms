@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { chatManagementKey, renderChatManagement, type ChatManagementItem, type ChatManagementMenu } from "./chat-management.js";
 import { PortalActions, PORTAL_ACTIONS } from "../portal/actions.js";
+import { formatPortalRoomStart, parseChatRoomStartArgs, startPortalRoom } from "../portal/room-start.js";
 import { bringWorkerRoomUp } from "../server/down-room-recovery.js";
 import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
@@ -2598,13 +2599,45 @@ export async function runChatSession(
         return;
       }
       case "rooms": {
-        if (args.trim() === "up" && runtime.commands.getRoomDown(roomId)?.phase === "down") {
+        const trimmedRoomsArgs = args.trim();
+        if (trimmedRoomsArgs === "up" && runtime.commands.getRoomDown(roomId)?.phase === "down") {
           print("Type /up to reopen this room.");
           return;
         }
-        if (args.trim()) {
+        if (trimmedRoomsArgs === "start" || /^start\s+/.test(trimmedRoomsArgs)) {
+          if (!isManagementOperator()) {
+            print("! Starting a room requires a local operator session.");
+            return;
+          }
+          const startTail = trimmedRoomsArgs.slice("start".length).trim();
+          let startInput;
           try {
-            const room = resolveRoomSelector(runtime.commands.listRooms({}).rooms.filter(room => room.state !== "closed"), args.trim(), consoleState?.anchor ?? options.context_path);
+            startInput = parseChatRoomStartArgs(startTail);
+          } catch (error) {
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+            return;
+          }
+          void (async () => {
+            try {
+              const started = await startPortalRoom(runtime.commands, resolveDataDir(), identity, startInput);
+              print(sanitizeChatText(formatPortalRoomStart(started)));
+              if (consoleState) {
+                try {
+                  const target = runtime.commands.getRoomState({ room_id: started.room_id, read_only: true }).room;
+                  switchTo(target, true);
+                } catch {
+                  // Room summary is already printed.
+                }
+              }
+            } catch (error) {
+              print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+            }
+          })();
+          return;
+        }
+        if (trimmedRoomsArgs) {
+          try {
+            const room = resolveRoomSelector(runtime.commands.listRooms({}).rooms.filter(room => room.state !== "closed"), trimmedRoomsArgs, consoleState?.anchor ?? options.context_path);
             switchTo(room, true);
           } catch (error) { print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`); }
           return;

@@ -1,6 +1,7 @@
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive } from "../room-archive.js";
 import { retirePortalRoom } from "./room-management.js";
+import { startPortalRoom } from "./room-start.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
 import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
 import { bringWorkerRoomUp, DOWN_ROOM_WORKER_REASON } from "../server/down-room-recovery.js";
@@ -28,6 +29,7 @@ const actionInfo = {
   "room.archive": false,
   "room.restore": false,
   "room.invite": false,
+  "room.start": false,
   "keeper.message": false,
   "keeper.assign": false,
   "keeper.open": false,
@@ -63,6 +65,17 @@ type ActionInput =
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
   | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string; to_agent_ids?: string[]; delivery_hint?: "normal" | "interrupt" } }
   | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
+  | {
+      name: "room.start";
+      args: {
+        path: string;
+        agents?: LaunchAgent[];
+        restricted: boolean;
+        create_folder: boolean;
+        keeper?: string | null;
+        keeper_inbox?: string;
+      };
+    }
   | { name: "room.archive" | "room.restore"; args: { room_id: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
@@ -154,6 +167,52 @@ function parseRequest(name: ActionName, value: unknown): Request {
         throw new ProtocolError("invalid_input", "Choose a supported harness and a boolean restricted mode.");
       }
       input = { name, args: { room_id: scope(args), harness, restricted: args.restricted === true } };
+      break;
+    }
+    case "room.start": {
+      const args = object(root.args, ["path", "agents", "restricted", "create_folder", "keeper", "keeper_inbox"]);
+      const folderPath = string(args, "path", 1024);
+      if (args.restricted !== undefined && typeof args.restricted !== "boolean") {
+        throw new ProtocolError("invalid_input", "When present, restricted must be true or false.");
+      }
+      if (args.create_folder !== undefined && typeof args.create_folder !== "boolean") {
+        throw new ProtocolError("invalid_input", "When present, create_folder must be true or false.");
+      }
+      let agents: LaunchAgent[] | undefined;
+      if (args.agents !== undefined) {
+        if (!Array.isArray(args.agents) || args.agents.length === 0 || args.agents.length > LAUNCH_AGENTS.length) {
+          throw new ProtocolError("invalid_input", "agents must be a non-empty list of supported harnesses.");
+        }
+        const seen = new Set<string>();
+        agents = [];
+        for (const item of args.agents) {
+          if (typeof item !== "string" || !LAUNCH_AGENTS.includes(item as LaunchAgent)) {
+            throw new ProtocolError("invalid_input", `Unsupported harness ${JSON.stringify(item)}.`);
+          }
+          if (!seen.has(item)) {
+            seen.add(item);
+            agents.push(item as LaunchAgent);
+          }
+        }
+      }
+      let keeper: string | null | undefined;
+      if (args.keeper !== undefined) {
+        keeper = args.keeper === null ? null : string(args, "keeper", 80);
+      }
+      if ((keeper === null || keeper === undefined) && args.keeper_inbox !== undefined) {
+        throw new ProtocolError("invalid_input", "keeper_inbox requires a keeper alias.");
+      }
+      input = {
+        name,
+        args: {
+          path: folderPath,
+          ...(agents ? { agents } : {}),
+          restricted: args.restricted === true,
+          create_folder: args.create_folder === true,
+          ...(keeper !== undefined ? { keeper } : {}),
+          ...(args.keeper_inbox !== undefined ? { keeper_inbox: string(args, "keeper_inbox", 128) } : {})
+        }
+      };
       break;
     }
     case "room.archive":
@@ -280,8 +339,8 @@ function parseRequest(name: ActionName, value: unknown): Request {
 
 function errorReply(error: unknown): PortalActionReply {
   if (isProtocolError(error)) {
-    const status = error.code.endsWith("_not_found") ? 404 :
-      error.code === "operator_only" || error.code === "unknown_member" ? 403 :
+    const status = error.code.endsWith("_not_found") || error.code === "folder_missing" ? 404 :
+      error.code === "operator_only" || error.code === "unknown_member" || error.code === "outside_home" ? 403 :
         error.code === "invalid_input" || error.code === "invalid_body" || error.code === "message_too_large" ? 400 : 409;
     return actionFailure(status, error.code, error.message);
   }
@@ -389,6 +448,9 @@ export class PortalActions {
       const { room_id, harness, worker_id, worker_action, restricted, event_seq } =
         await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args);
       return { room_id, harness, worker_id, worker_action, restricted, event_seq };
+    }
+    if (input.name === "room.start") {
+      return startPortalRoom(this.roomCommands(), this.dataDir, this.operator, input.args);
     }
     if (input.name === "room.archive" || input.name === "room.restore") {
       const room = changeRoomArchive(this.roomCommands(), this.dataDir, this.operator, {

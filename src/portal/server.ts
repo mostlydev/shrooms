@@ -4,6 +4,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { isProtocolError } from "../errors.js";
 import { PORTAL_ACTIONS, PortalActions, actionFailure, type PortalActionReply } from "./actions.js";
+import { listPortalFolders } from "./folders.js";
 import { PORTAL_API, readPortalProfile } from "../portal-model.js";
 import {
   eventToPortalMessage,
@@ -552,6 +553,36 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
       if (rawPathname === "/api/v1/snapshot") {
         const snapshot = stream.getSnapshot(currentTheme.allowedData);
         sendJson(res, 200, snapshot, { "X-Portal-Theme": currentTheme.manifest.name });
+        return;
+      }
+
+      if (rawPathname === "/api/v1/folders") {
+        if (!currentTheme.allowedData.has("folders")) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "undeclared_data",
+            message: "Theme does not declare access to folders."
+          }, { "X-Portal-Theme": currentTheme.manifest.name });
+          return;
+        }
+        const query = parsedUrl.searchParams.get("q") ?? "";
+        if (query.length > 1024 || query.includes("\0")) {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: "Folder query is invalid." },
+            { "X-Portal-Theme": currentTheme.manifest.name });
+          return;
+        }
+        try {
+          const listing = listPortalFolders({ dataDir: options.dataDir, query });
+          sendJson(res, 200, { api: PORTAL_API, ...listing }, { "X-Portal-Theme": currentTheme.manifest.name });
+        } catch (error) {
+          if (isProtocolError(error)) {
+            const status = error.code === "outside_home" ? 403 : 400;
+            sendJson(res, status, { ok: false, code: error.code, message: error.message },
+              { "X-Portal-Theme": currentTheme.manifest.name });
+            return;
+          }
+          throw error;
+        }
         return;
       }
 

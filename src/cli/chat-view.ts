@@ -107,7 +107,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "gc", usage: "/gc [apply|vacuum]", description: "preview profile cleanup, apply it, or clean and compact the databases" },
   { name: "keeper", usage: "/keeper [list|set|clear|start|stop|restart|rename|actions|message|messages]", description: "show or change the room’s keeper, start, stop or rename one, or open a private keeper conversation" },
   { name: "up", usage: "/up [held-worker]", description: "reopen this room, optionally retry its held worker" },
-  { name: "rooms", usage: "/rooms [room]", description: "browse host rooms or folders; / filter, Tab views (Ctrl+T)" },
+  { name: "rooms", usage: "/rooms [room | start <path> [--agents ...] [--keeper ...] [--create] [--restricted]]", description: "browse host rooms, switch to one, or start a new room; / filter, Tab views (Ctrl+T)" },
   { name: "archive", usage: "/archive [room]", description: "hide a room without removing its history" },
   { name: "restore", usage: "/restore [room]", description: "restore a room or choose from the archived group" },
   { name: "delete", usage: "/delete [room]", description: "open the confirmation to delete a room and its history" },

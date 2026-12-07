@@ -32,6 +32,7 @@ import {
   type LaunchAgent
 } from "../workspace-launch.js";
 import { holdRemedy } from "../server/hold-remedy.js";
+import type { DerivedIdentity } from "../identity.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, hasOption, type ParsedCommand } from "./parser.js";
@@ -55,6 +56,7 @@ export interface HeadlessUpOptions {
   platform?: NodeJS.Platform;
   launchctl?: LaunchctlRunner;
   liveness?: ProcessLivenessReader;
+  caller?: DerivedIdentity;
   /** Replaces installing the macOS user agent (tests); returns the plist path. */
   installService?: (dataDir: string, root: ServerRoot, options: { searchPath?: string; replace: false }) => string;
 }
@@ -352,7 +354,7 @@ export async function runHeadlessRoom(
   const prefix = prefixOption ?? headlessPrefix(roomName);
 
   const dataDir = resolveDataDir({ env });
-  const caller = deriveCliIdentity(parsed);
+  const caller = options.caller ?? deriveCliIdentity(parsed);
   const actor = caller.agent_id;
   if (!preview && (room?.lifecycle || room?.archived_at)) {
     const unlock = acquireLaunchLock(dataDir, roomPath);
