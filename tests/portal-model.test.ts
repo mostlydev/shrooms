@@ -42,7 +42,7 @@ function fixture() {
   vi.stubEnv("HOME", homeDir);
   const service = new TalkingStickService({
     dataDir, hostId: HOST, now: () => new Date(AT),
-    processLivenessChecker: metadata => metadata.harness_pid === 401 ? "gone" : "alive"
+    processLivenessChecker: metadata => metadata.harness_pid === 401 || metadata.harness_pid === 409 ? "gone" : "alive"
   });
   cleanup.push(() => service.close());
   const makeRoomFolder = (name: string) => {
@@ -626,6 +626,29 @@ test("closing a room removes the member of each running worker it stops, so Rest
   // The stopped worker's session cannot slip back into the room it was closed out of.
   expect(() => service.joinPath({ context_path: room.canonical_path, agent_id: "claude:worker", process_metadata: member("worker", 401) }))
     .toThrow(/removed|revoked/i);
+});
+
+test("an ended member that appears after the preview, tied to another room's worker, is not removed under the old confirmation", async () => {
+  const { service, makeRoomFolder, cwd, room, store, menu, members, close, addWorker } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  addWorker("w2", makeRoomFolder("beta"), 201);
+  const confirmed = String(menu()[0]!.args.members);
+  // An ended server-run enrollment joins alpha; its endpoint names w2, whose record belongs to beta.
+  service.joinPath({ context_path: cwd, agent_id: "codex:stray", process_metadata: member("stray", 409) });
+  service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "codex:stray", transport: "server",
+    address: "/unused.sock#w2@1", secret: "fixture", harness_session_id: "harness:stray", host_id: HOST });
+  // The confirmation the operator gave did not cover it: nothing is removed.
+  expect(menu()[0]!.args.members).not.toBe(confirmed);
+  await expect(close("archive", { members: confirmed })).rejects.toThrow(/members or open work changed/);
+  expect(members()).toEqual(["claude:pane", "claude:worker", "codex:stray", "human:fixture:chat:observer"]);
+  expect(store.worker("w1")).not.toBeNull();
+  expect(service.listRooms({ read_only: true }).rooms.map(entry => entry.room_id)).toContain(room.room_id);
+  // The menu now names it, and a confirmation of that removes it with the room. Beta's worker is not touched.
+  expect(menu()[0]!.note).toMatch(/Removes [^.]*codex stray[^.]*, no longer running\./);
+  expect(await close("archive")).toMatchObject({ outcome: "archived" });
+  expect(members()).toEqual(["human:fixture:chat:observer"]);
+  expect(store.worker("w2")).toMatchObject({ desired: "running" });
+  expect(store.liveGenerations().map(row => row.worker_id)).toEqual(["w2"]);
 });
 
 test("a blocker raised while the room is being told refuses the close with members and records intact", async () => {

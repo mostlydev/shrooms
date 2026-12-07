@@ -305,9 +305,10 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     // One step closes the whole room: its workers are stopped and removed, its other members removed, then it is archived or deleted.
     // A keeper belongs to no room, so closing one never stops it.
     const closing = records.filter(worker => !worker.keeper);
-    // With the server's records readable, an ended worker's member that has no record left is named and removed too.
+    // With the server's records readable, every ended server-run member that is not one of this room's own
+    // workers is named and removed too, so the confirmation covers each member the close takes out.
     const others = service.roomCloseMembers(room.room_id, workersUnavailable ? undefined
-      : new Set(server.kind === "ready" ? server.workers.map(worker => worker.worker_id) : []));
+      : new Set(closing.map(worker => worker.worker_id)));
     const closeArgs = { room_id: room.room_id, name };
     const closeMembers = (discarded: readonly string[] = []) =>
       roomCloseFingerprint(closing.map(worker => ({ worker_id: worker.worker_id, created_at: worker.created_at,

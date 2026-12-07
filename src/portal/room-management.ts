@@ -130,12 +130,13 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
     const store = root.kind === "ready" ? new ServerStore(serverDatabasePath(root.root.dir)) : null;
     try {
       const resolve = roomResolver(context_path => commands.peekRoomForPath({ context_path }));
-      // Every worker record the server has. A server-run member that has ended and has no record left is removed with the room.
-      const recordIds = () => new Set(store ? store.workers().map(row => row.worker_id) : []);
       const roomWorkers = () => store ? store.workers().filter(row => {
         const spec = JSON.parse(row.spec_json) as WorkerSpec;
         return !spec.keeper && workerBelongsToRoom(spec.cwd, room.canonical_path, resolve);
       }) : [];
+      // The room's own worker records. An ended server-run member that belongs to none of them is named in the
+      // confirmation and removed with the room; the member of one of them leaves when that worker is removed.
+      const recordIds = () => new Set(roomWorkers().map(row => row.worker_id));
       // Each of the room's workers with the run it has going, the scope a stop would interrupt.
       const runs = (): RoomCloseWorker[] => {
         const running = new Map(store ? store.liveGenerations().map(row =>

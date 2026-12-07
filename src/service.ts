@@ -8845,7 +8845,7 @@ export class TalkingStickService {
     });
   }
 
-  /** A server-run member whose process has ended and whose worker record the server no longer has. */
+  /** A server-run member whose process has ended and that belongs to none of the given worker records. */
   private isEndedWorkerMember(member: RoomMemberRow, workerIds: ReadonlySet<string>): boolean {
     const worker = /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")?.address ?? "")?.[1];
     return (!worker || !workerIds.has(worker)) && this.getMemberProcessLiveness(member) === "gone";
@@ -8876,7 +8876,7 @@ export class TalkingStickService {
 
   closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
     process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string; ended_worker?: true }>;
-    /** Every worker record the server still has; an ended worker's member is removed only while its record is not among them. */
+    /** The room's own worker records. A named ended member is removed only while it belongs to none of them. */
     worker_ids?: ReadonlySet<string>;
     verify: () => void }): void {
     const now = this.now();
@@ -8897,8 +8897,12 @@ export class TalkingStickService {
       }
       // The member of each worker this close stopped leaves with it, so a restored room has nobody in it
       // and no ended worker to clear away. One that is somehow still running is left for the checks below to refuse.
+      // Only a member of one of the room's own workers leaves here. Any other ended member was named in the
+      // confirmation and removed above; one that was not is left for the checks below to refuse.
       for (const member of this.getMembers(input.room_id)) {
         if (isObserverMember(member) || !this.isManagedRoomMember(member) || !this.isGoneManagedEnrollment(member)) continue;
+        const worker = /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")?.address ?? "")?.[1];
+        if (!worker || !input.worker_ids?.has(worker)) continue;
         this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
           preserve_room: true }, now);
       }
