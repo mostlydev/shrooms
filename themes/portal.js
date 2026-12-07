@@ -211,7 +211,7 @@
 
   function emptyState() {
     return {
-      launch: null, rev: 0, operator: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
+      launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
       sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       starting_keepers: [],
       keeper_arrivals: new Map(), keeper_dropped: new Set()
@@ -248,6 +248,7 @@
     state.launch = snapshot.launch || null;
     state.rev = snapshot.rev || 0;
     state.operator = snapshot.operator || null;
+    state.portal = snapshot.portal || null;
     state.needs = snapshot.needs || [];
     state.archived_rooms = Array.isArray(snapshot.archived_rooms) ? snapshot.archived_rooms : [];
     state.rooms = new Map((snapshot.rooms || []).map(function (room) { return [room.id, room]; }));
@@ -324,6 +325,9 @@
       case "needs":
         state.needs = Array.isArray(payload) ? payload : [];
         break;
+      case "portal":
+        state.portal = payload || null;
+        break;
       case "message":
         if (payload && payload.room_id && payload.message) {
           state.messages.set(payload.room_id, mergeMessages(state.messages.get(payload.room_id), [payload.message]));
@@ -366,6 +370,8 @@
     inFlight: 0,
     switching: false,
     switchWaiters: [],
+    // The portal build this page's code came from. A portal restarted on another build serves newer code.
+    build: null,
     checkThemeChanged: null,
     stopConnection: null
   };
@@ -398,6 +404,11 @@
 
   function activeTheme() {
     return session.theme;
+  }
+
+  /** The id of the build a portal reports, or null from a portal that reports none. */
+  function buildOf(meta) {
+    return meta && meta.build && typeof meta.build.id === "string" && meta.build.id ? meta.build.id : null;
   }
 
   function reloadForThemeChange() {
@@ -654,8 +665,15 @@
    *
    *   var portal = RoomsPortal.connect({
    *     onChange: function (state) { ... },   // after the snapshot and after every event
-   *     onStatus: function (status) { ... }   // { phase, detail }
+   *     onStatus: function (status) { ... },  // { phase, detail }
+   *     handoff: function () { ... }          // optional: the view to restore if the page must load again
    *   });
+   *
+   * state.portal describes the portal itself: { build, disk_build, menu }.
+   * disk_build is set when a different build has replaced the running one on
+   * disk, and menu holds what can be done about it. When the portal comes back
+   * on another build, the page loads again by itself; handoff() says what to
+   * reopen, in the shape switchTheme takes.
    *
    * phase is one of "no_token", "connecting", "live", "reconnecting", "failed".
    */
@@ -829,6 +847,7 @@
         }
         session.offered = readOffer(meta);
         session.themes = readThemes(meta);
+        if (session.build === null) session.build = buildOf(meta);
         if (!servedTheme && active) session.theme = active;
       } catch (error) {
         session.offered = [];
@@ -844,6 +863,17 @@
         var current = meta && meta.theme && typeof meta.theme.name === "string" ? meta.theme.name : null;
         if (current && current !== session.theme) {
           if (handoff) storeHandoff(handoff);
+          reloadForThemeChange();
+          return true;
+        }
+        // The portal was restarted on another build: load its page, keeping what the operator had open.
+        var build = buildOf(meta);
+        if (build && session.build && build !== session.build) {
+          var view = handoff || null;
+          if (!view && handlers && typeof handlers.handoff === "function") {
+            try { view = handlers.handoff(); } catch (error) { view = null; }
+          }
+          if (view) storeHandoff(view);
           reloadForThemeChange();
           return true;
         }

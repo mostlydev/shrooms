@@ -4392,6 +4392,9 @@ export class TalkingStickService {
               AND n.consumed_at IS NULL
           )
       `).run(this.hostId, socketPath, socketPath);
+      // A released or acknowledged batch can leave new work pending without
+      // clearing its last-attempt history. Only the reservation and receipt
+      // fence determine whether that pending work has already been offered.
       return this.db.prepare<[string, string, string], { room_id: string; agent_id: string }>(`
         SELECT DISTINCT e.room_id, e.agent_id
         FROM member_wake_endpoints e
@@ -4401,8 +4404,7 @@ export class TalkingStickService {
           AND EXISTS (
             SELECT 1 FROM native_event_receipts n
             WHERE n.room_id = e.room_id AND n.agent_id = e.agent_id AND n.consumed_at IS NULL
-              AND ((e.last_status IS NULL AND e.last_attempt_at IS NULL AND e.batch_id IS NULL
-                AND ${UNFENCED_WAKE_RECEIPT})
+              AND ((e.batch_id IS NULL AND ${UNFENCED_WAKE_RECEIPT})
                 OR (e.last_status = 'failed' AND e.last_error_detail LIKE 'connect:%'))
           )
       `).all(this.hostId, socketPath, socketPath);
@@ -7010,12 +7012,18 @@ export class TalkingStickService {
       .run(row.request_id, row.event_seq).changes)));
   }
 
-  // The endpoint row holds only its latest attempt. Report it only when that
-  // attempt dispatched this request; a later request may have replaced it, so
-  // anything else is unknown, never "pending".
+  // The endpoint row holds only its latest attempt. Report it only when it
+  // dispatched this request. Independently, an unread receipt on a current
+  // server endpoint can prove that this exact request is still pending.
   private requestDelivery(roomId: string, agentId: AgentId, eventSeq: number): MessageDelivery | null {
     const delivery = this.describeDelivery(roomId, agentId, eventSeq, "normal");
-    return delivery.state ? delivery : null;
+    if (delivery.state) return delivery;
+    if (delivery.status !== "pending") return null;
+    const member = this.getMember(roomId, agentId);
+    if (!member || !this.usableNativeWakeEndpoints(roomId, member).some(endpoint => endpoint.transport === "server")) return null;
+    const unread = this.db.prepare(`SELECT 1 FROM native_event_receipts WHERE room_id = ? AND agent_id = ?
+      AND event_seq = ? AND consumed_at IS NULL`).get(roomId, agentId, eventSeq);
+    return unread ? { agent_id: agentId, status: "pending", transport: "server" } : null;
   }
 
   private requireVisitorRequest(requestId: string): VisitorRequestRow {

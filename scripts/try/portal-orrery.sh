@@ -199,7 +199,7 @@ try {
 }
 JS
 
-if [ "${PORTAL_PANEL_E2E:-}" = 1 ] || [ "${PORTAL_NEEDS_E2E:-}" = 1 ]; then
+if [ "${PORTAL_PANEL_E2E:-}" = 1 ] || [ "${PORTAL_NEEDS_E2E:-}" = 1 ] || [ "${PORTAL_START_ROOM_E2E:-}" = 1 ]; then
   node "$TRY_CLONE/scripts/try/portal-panel-e2e.mjs"
   exit
 fi

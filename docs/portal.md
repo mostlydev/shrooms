@@ -27,6 +27,24 @@ Press Ctrl+C in the terminal to stop it.
 The portal listens only on `127.0.0.1` and stops when you stop the command.
 It does not start the server or install anything.
 
+## Restart the portal
+
+The header shows the build the portal is running, for example `0.50.0 · 6f06b84`.
+**Restart portal** beside it starts the portal again without touching your terminal.
+When a different build has been put on disk since the portal started, for example after an
+update, the button names it: **Restart on 0.50.0 · 9c1d2e3**.
+
+A restart keeps the address and your session. The page reconnects by itself within a few
+seconds, and loads again when the portal comes back on another build, with the room you had
+open. Rooms, workers and the rooms server are not touched. The terminal prints a line when
+the portal is back.
+
+The restart checks the build on disk in a replacement process before closing the current
+portal. It does not fetch or build anything. If the replacement cannot start, the current
+portal stays open and the error appears beside the restart button. Fix the build and try
+again. The read-only Basic theme shows no button, and neither does a portal run from the
+standalone binary yet.
+
 ## Orrery
 
 Orrery is the active theme. Lens is shelved and no longer appears in the portal switcher.
@@ -47,6 +65,7 @@ Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms po
 - **Right-click** a room, member, or keeper for its actions. On touch, press and hold.
   On a keyboard, use the Menu key or Shift+F10. The **⋯** button in the sheet opens the same menu.
 - **Drag a room** onto another keeper's ring to hand it to that keeper.
+- **Click the dashed `+` on any ring** (or **+ Start room** on narrow screens) to start a room right from the fleet: pick a recent/known folder, type to browse one level at a time inside your home directory, or explicitly opt in to create one new folder level (confirming the exact path), choose agents (defaulting to your saved `tt up` selection), keep or change the ring's keeper, and select **Start**. The top-left `+` remains **New keeper**.
 
 Below 900 pixels wide, Orrery becomes a plain list. The room sheet includes a Members list
 and **+ Add member** because the member orbit is hidden.
@@ -218,7 +237,9 @@ In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 | **Start** in New keeper is greyed out | The rooms server is not running. Start it, or open the keeper in a desktop app. |
 | A server-run keeper has no **Open in Claude** link | Remote Control is off, still starting, or Claude declined it for this session. Hover the dot to see which. The keeper still works. |
 | "Not confirmed" after an action | The portal could not tell whether it went through. Check the room, then use **Try again** or **Retry**. |
-| The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. |
+| The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. A restart from the header is the exception: that page reconnects by itself. |
+| The page still shows the old version after an update | The portal keeps running the build it started with. Click **Restart on …** in the header. |
+| No **Restart portal** button | The theme is read-only, the portal runs from the standalone binary, or it was started with `TT_PORTAL_NO_RESTART=1`. Stop it and run `rooms portal` again. |
 
 What the portal cannot do: answer a worker's permission prompt, change a worker's permissions,
 start the rooms server, install or update shrooms, or run commands. Use the terminal for those.

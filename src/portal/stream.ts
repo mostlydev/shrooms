@@ -28,6 +28,7 @@ export type PortalStreamEventKind =
   | "set"
   | "shared_goal"
   | "needs"
+  | "portal"
   | "message"
   | "keeper_message"
   | "removed"
@@ -48,6 +49,8 @@ export interface PortalStreamOptions {
   modelPollMs?: number;
   maxBuffer?: number;
   launchId?: string;
+  /** The portal process itself: its build and what can be done to it. Read on every model poll; omitted when absent. */
+  readPortal?: () => unknown;
   readSnapshot?: () => PortalSnapshot;
   readRoomEvents?: (afterEventSeq: number, limit: number) => RoomEvent[];
   readEventCursor?: () => number;
@@ -88,7 +91,8 @@ export function filterPortalSnapshot(
   snapshot: PortalSnapshot,
   allowedData: ReadonlySet<PortalDataSection>,
   launch: string,
-  rev: number
+  rev: number,
+  portal?: unknown
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {
     api: PORTAL_API,
@@ -97,6 +101,8 @@ export function filterPortalSnapshot(
     generated_at: snapshot.generated_at,
     operator: snapshot.operator
   };
+  // About the portal itself, not a room or worker: every theme receives it.
+  if (portal !== undefined) out.portal = portal;
   if (allowedData.has("needs")) out.needs = snapshot.needs;
   if (allowedData.has("keepers")) {
     out.keepers = snapshot.keepers;
@@ -129,6 +135,7 @@ export function eventMatchesAllowedData(
 ): boolean {
   switch (event.kind) {
     case "reset": return true;
+    case "portal": return true;
     case "archived_rooms":
     case "room": return allowedData.has("rooms");
     case "keeper_roster":
@@ -159,6 +166,7 @@ export class PortalStream {
   private evictedUpToRev = 0;
   private readonly ring: PortalStreamEnvelope[] = [];
   private lastSnapshot: PortalSnapshot | null = null;
+  private lastPortal: unknown;
   private lastEventCursor: number | null = null;
   private keeperMessageCursor: number | null = null;
   private readonly subscribers = new Set<Subscriber>();
@@ -201,7 +209,7 @@ export class PortalStream {
     } else {
       this.syncModelAndEvents();
     }
-    return filterPortalSnapshot(this.lastSnapshot!, allowedData, this.launch, this.rev);
+    return filterPortalSnapshot(this.lastSnapshot!, allowedData, this.launch, this.rev, this.lastPortal);
   }
 
   subscribe(options: PortalSubscribeOptions): () => void {
@@ -271,6 +279,7 @@ export class PortalStream {
   private initializeBaseline(): void {
     const snapshot = this.readSnapshotFn();
     this.lastSnapshot = snapshot;
+    this.diffPortal(false);
     this.lastEventCursor = snapshot.rev;
     this.refreshKeeperMessageCursor();
   }
@@ -401,6 +410,7 @@ export class PortalStream {
   private handleOverflow(): void {
     const snapshot = this.readSnapshotFn();
     this.lastSnapshot = snapshot;
+    this.diffPortal(false);
     this.lastEventCursor = snapshot.rev;
     this.refreshKeeperMessageCursor();
     this.rev += 1;
@@ -416,6 +426,7 @@ export class PortalStream {
     const prev = this.lastSnapshot;
     const next = this.readSnapshotFn();
     this.lastSnapshot = next;
+    this.diffPortal(prev !== null);
     if (this.lastEventCursor === null) {
       this.lastEventCursor = next.rev;
     }
@@ -436,6 +447,16 @@ export class PortalStream {
     if (JSON.stringify(prev.needs) !== JSON.stringify(next.needs)) {
       this.pushEvent("needs", next.needs);
     }
+  }
+
+  /** The portal's own state is small and read from this process and one file, so it is compared whole. */
+  private diffPortal(announce: boolean): void {
+    if (!this.options.readPortal) return;
+    let next: unknown;
+    try { next = this.options.readPortal(); } catch { return; }
+    const changed = JSON.stringify(next) !== JSON.stringify(this.lastPortal);
+    this.lastPortal = next;
+    if (changed && announce) this.pushEvent("portal", next);
   }
 
   private diffCollection<T>(
