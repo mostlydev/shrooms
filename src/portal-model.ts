@@ -268,7 +268,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       }
       const menu = member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
-          "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`)] : [];
+          "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`,
+          "Removing this member does not stop the agent. To stop it, exit the agent session in the terminal or app where it was started.")] : [];
       return { ...agent, menu };
     });
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
