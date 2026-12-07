@@ -1,9 +1,10 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
+import { heldDeliveryLabel, heldDeliveryRemedy, type HeldDelivery } from "../held-delivery.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { TalkingStickCommands } from "../commands.js";
 import { holdRemedy, staleLabel, staleRemedy, type StaleReason } from "../server/hold-remedy.js";
-import { isRunningWorker, snapshotProblem, withRoomStaleness, type ServerDaemonStatus, type ServerSnapshot,
+import { isRunningWorker, snapshotProblem, withHeldDeliveries, withRoomStaleness, type ServerDaemonStatus, type ServerSnapshot,
   type ServerWorkerStatus, type WorkerTurnStatus } from "../server/snapshot.js";
 import type { DesiredState, GenerationState, HoldReason } from "../server/state.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
@@ -71,6 +72,8 @@ export interface HeadlessWorker {
   oldest_queued_at?: string | null;
   long_tool_at?: string;
   overdue_queue_at?: string;
+  /** Idle with an unacknowledged delivery, so newer room work is held back from it. */
+  held_delivery?: NonNullable<ServerWorkerStatus["held_delivery"]>;
   denied_requests: number;
   uncertain_inputs: number;
 }
@@ -90,6 +93,8 @@ export interface HeadlessLookups {
   memberAlive(roomId: string, agentId: string): boolean;
   /** The room a join from this exact directory would use; throws when it can't be resolved. */
   roomForPath(cwd: string): { room_path: string; room_id: string | null };
+  /** Unacknowledged server deliveries with unread work behind them. */
+  heldDeliveries?(): HeldDelivery[];
 }
 
 export const EMPTY_HEADLESS_VIEW: HeadlessView = { workers: [], notice: null };
@@ -102,6 +107,7 @@ export function createHeadlessLookups(commands: TalkingStickCommands, routeTtlMs
   const routes = new Map<string, { at: number; room: { room_path: string; room_id: string | null } }>();
   return {
     membersForSession: (harness, session) => commands.findMembersForSession({ harness_name: harness, harness_session_id: session }),
+    heldDeliveries: () => commands.heldDeliveries(),
     // Only a process the room has seen alive counts; unknown liveness never labels a member headless.
     memberAlive: (room, agent) => commands.getRoomState({ room_id: room }).members.some((member) =>
       member.agent_id === agent && member.process_liveness === "alive"),
@@ -185,7 +191,9 @@ function joinedMember(worker: ServerWorkerStatus, lookups: HeadlessLookups) {
 export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: HeadlessLookups): HeadlessView {
   if (snapshot.kind === "none") return EMPTY_HEADLESS_VIEW;
   if (snapshot.kind !== "ready") return { workers: [], notice: snapshotProblem(snapshot) };
-  const workers = snapshot.workers.map((read): HeadlessWorker => {
+  let held: HeldDelivery[] = [];
+  try { held = lookups.heldDeliveries?.() ?? []; } catch { /* shown without that detail */ }
+  const workers = withHeldDeliveries(snapshot.workers, held).map((read): HeadlessWorker => {
     let member: ReturnType<typeof joinedMember> = null;
     try { member = joinedMember(read, lookups); } catch { /* treated as not joined */ }
     let room: { room_path: string; room_id: string | null };
@@ -231,6 +239,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       oldest_queued_at: worker.oldest_queued_at ?? null,
       ...(busy && worker.long_tool_at ? { long_tool_at: worker.long_tool_at } : {}),
       ...(busy && worker.overdue_queue_at ? { overdue_queue_at: worker.overdue_queue_at } : {}),
+      ...(worker.held_delivery ? { held_delivery: worker.held_delivery } : {}),
       denied_requests: worker.denied_requests,
       uncertain_inputs: worker.uncertain_inputs
     };
@@ -328,6 +337,7 @@ export function headlessWhoLines(
       worker.start_error ?? "",
       waitingLabel(worker.queued_inputs, worker.oldest_queued_at, now),
       worker.waiting_steers ? `${worker.waiting_steers} steer waiting` : "",
+      worker.held_delivery ? `${heldDeliveryLabel(worker.held_delivery)} (${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)})` : "",
       worker.denied_requests ? `${worker.denied_requests} denied (tt server approvals)` : "",
       worker.uncertain_inputs ? `${worker.uncertain_inputs} uncertain` : ""
     ].filter(Boolean);

@@ -1,4 +1,5 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
+import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
 import { resolveDatabasePath } from "./db.js";
@@ -73,7 +74,7 @@ interface PortalAgent {
 
 interface PortalNeed {
   id: string;
-  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "queued_input";
+  kind: "blocker" | "held_worker" | "reconfirm" | "lost_agent" | "long_tool" | "queued_input" | "held_delivery";
   room_id: string | null;
   subject_id: string;
   summary: string;
@@ -227,6 +228,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       harness_name: harness, harness_session_id: session
     }),
     memberAlive: (room, agent) => aliveByRoom.get(room)?.has(agent) ?? false,
+    heldDeliveries: () => service.heldDeliveries(),
     roomForPath: cwd => {
       const match = service.peekRoomForPath({ context_path: cwd });
       return { room_path: match.room_path, room_id: match.room?.room_id ?? null };
@@ -355,6 +357,14 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
       attention.push({ id: `${kind}:${worker.worker_id}`, kind, room_id: worker.room_id, subject_id: worker.worker_id,
         summary: `${summary}. If stuck, run tt server restart ${worker.worker_id} (same session).`,
         actions: ["worker.restart"], informational: false });
+    }
+    if (worker.held_delivery) {
+      const held = worker.held_delivery;
+      attention.push({ id: `held_delivery:${worker.worker_id}`, kind: "held_delivery", room_id: worker.room_id, subject_id: worker.worker_id,
+        summary: `${worker.worker_id} ${heldDeliveryLabel({ token: held.token, since: null })}` +
+          `${held.since ? ` for ${durationLabel(ageMs(held.since, now.getTime()))}` : ""} · ${held.unread} unread behind it. ` +
+          `Run ${heldDeliveryRemedy(worker.worker_id, held.token)}`,
+        actions: [], informational: false });
     }
     const hold = holdView(worker);
     if (!hold || !cannotRun(worker)) continue;

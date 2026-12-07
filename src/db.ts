@@ -1026,6 +1026,12 @@ const migrations: Migration[] = [
     id: 58,
     name: "room_archive",
     up: "ALTER TABLE path_rooms ADD COLUMN archived_at TEXT;"
+  }, {
+    id: 59,
+    name: "held_delivery_reminder",
+    // When the server reminded a worker about this unacknowledged delivery. Kept on the
+    // delivery itself, so the reminder is sent once for as long as the delivery is held.
+    up: "ALTER TABLE native_delivery_batches ADD COLUMN reminded_at TEXT;"
   }
 ];
 

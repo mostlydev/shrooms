@@ -414,6 +414,10 @@ export class TalkingStickCommands {
     return this.service.peekRoomForPath(input);
   }
 
+  heldDeliveries() {
+    return this.service.heldDeliveries();
+  }
+
   findMembersForSession(input: { harness_name: string; harness_session_id: string }) {
     return this.service.findMembersForSession(input);
   }

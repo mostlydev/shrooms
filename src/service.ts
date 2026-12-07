@@ -1,4 +1,5 @@
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
+import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
 import { registeredByProcess } from "./keeper-link.js";
 import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
@@ -1564,6 +1565,22 @@ export class TalkingStickService {
     });
     if ("stale" in result) throw new ProtocolError("stale_batch", result.stale);
     return result;
+  }
+
+  /** Server-written deliveries still unacknowledged with unread work waiting behind them. */
+  heldDeliveries(endpointAddress?: string): HeldDelivery[] {
+    return readHeldDeliveries(this.db, endpointAddress);
+  }
+
+  /**
+   * Claims the one reminder a held delivery gets. True only for the caller that
+   * claimed it; the mark lives on the delivery, so nothing prunes it while the
+   * delivery is still held.
+   */
+  claimHeldDeliveryReminder(endpointAddress: string, token: string): boolean {
+    return this.writeTransaction(() => readHeldDeliveries(this.db, endpointAddress).some(held => held.token === token) &&
+      this.db.prepare("UPDATE native_delivery_batches SET reminded_at = ? WHERE token = ? AND reminded_at IS NULL AND acknowledged_at IS NULL")
+        .run(this.now().toISOString(), token).changes === 1);
   }
 
   /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */

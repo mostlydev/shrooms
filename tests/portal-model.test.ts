@@ -448,6 +448,38 @@ test("a stopped and removed worker's gone enrollment does not block explicit Por
 });
 
 
+test("a held delivery and the command that clears it show in tt server status and tt brief text", async () => {
+  const { service, dataDir, makeRoomFolder } = fixture();
+  const cwd = makeRoomFolder("alpha");
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:pane", process_metadata: member("pane", 300) });
+  service.joinPath({ context_path: cwd, agent_id: "claude:worker", process_metadata: member("worker", 402) });
+  service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: "claude:worker", transport: "server",
+    address: "/unused.sock#w1@1", secret: "fixture", harness_session_id: "harness:worker", host_id: HOST });
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanup.push(() => store.close());
+  store.addWorker({ worker_id: "w1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, OPERATOR, AT);
+  store.recordGeneration({ worker_id: "w1", generation: 1, pid: 200, process_started_at: AT, pgid: 200, session_id: "w1",
+    state: "idle", started_at: AT });
+  // The worker's delivery was written but never acknowledged, and a newer message waits behind it.
+  const held = service.sendMessage({ agent_id: "claude:pane", room_id: room.room_id, to_agent_id: "claude:worker", body: "first" }).event_seq;
+  service.sendMessage({ agent_id: "claude:pane", room_id: room.room_id, to_agent_id: "claude:worker", body: "second" });
+  service.db.prepare(`INSERT INTO native_delivery_batches (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+    VALUES ('heldtok1', ?, 'claude:worker', 'harness:worker', ?, ?, 'managed_written')`).run(room.room_id, HOST, JSON.stringify([held]));
+  service.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 1, batch_id = 'heldtok1', batch_started_at = ?
+    WHERE agent_id = 'claude:worker' AND transport = 'server'`).run(AT);
+  expect(service.heldDeliveries()).toMatchObject([{ worker_id: "w1", generation: 1, token: "heldtok1", unread: 1 }]);
+
+  const output = capture();
+  await runCli(["server", "status", "--text"]);
+  await runCli(["room", "brief", cwd, "--text"]);
+  const label = `delivery held: waiting for ack of heldtok1 since ${AT}`;
+  const remedy = 'tt server steer w1 "Run: tt ack heldtok1"';
+  // Once on the worker's status line and once on the member's brief line, each with the command.
+  expect(output().split(label)).toHaveLength(3);
+  expect(output()).toContain(`  next: ${remedy}`);
+  expect(output()).toContain(`  claude:worker · ${label}. Run ${remedy}`);
+});
+
 test("archive is reversible, hides retained history, and refuses background joins", async () => {
   const { service, dataDir, makeRoomFolder } = fixture();
   const cwd = makeRoomFolder("alpha");

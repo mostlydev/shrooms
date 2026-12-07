@@ -538,6 +538,18 @@ function assertNoFullIdsInText(roots: MockNode[]) {
   return titles;
 }
 
+test("a held delivery shows in the needs dock with its own tag and the command that clears it", async () => {
+  const snapshot = fixtureSnapshot();
+  const summary = 'w-codex delivery held: waiting for ack of abcd2345 for 40m · 3 unread behind it. Run tt server steer w-codex "Run: tt ack abcd2345"';
+  snapshot.needs = [{ id: "held_delivery:w-codex", kind: "held_delivery", room_id: "room-a", subject_id: "w-codex",
+    summary, actions: [], informational: false }] as never;
+  const { dom } = await loadTheme({ snapshot });
+  const [item] = dom.byId.get("needs-list")!.children;
+  expect(findAll([item], hasClass("need-glyph"))[0]!.attributes.get("aria-label")).toBe("Delivery held");
+  // The shared client names the worker as its room member; the command keeps the worker id.
+  expect(findAll([item], hasClass("need-text"))[0]!._text).toBe(summary.replace(/^w-codex/, "codex · alpha"));
+});
+
 test("orrery renders needs, labels, the stick spoke, holds, queues and unknown states from a snapshot", async () => {
   const { dom, portal, roots, click, byKey, snapshot } = await loadTheme();
   const needText = portal.needText as (need: unknown, state: unknown) => string;

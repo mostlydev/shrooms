@@ -1,4 +1,5 @@
 import { RoomDownStore } from "../room-down.js";
+import { readHeldDeliveries, type HeldDelivery } from "../held-delivery.js";
 import { completedBootstrapHoldAt, heldSinceRoomDown, isDownRoomRecovery } from "./down-room-recovery.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -214,7 +215,24 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   });
 }
 
-export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & { down_room_id?: string; can_bring_room_up?: true };
+export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & { down_room_id?: string; can_bring_room_up?: true;
+  /** An idle worker's delivery that it never acknowledged, with unread work held behind it. */
+  held_delivery?: { token: string; since: string | null; unread: number; room_id: string; agent_id: string } };
+
+/** Marks each idle live generation whose last delivery is unacknowledged while newer work waits. */
+export function withHeldDeliveries<T extends Pick<ServerWorkerStatus, "worker_id" | "desired" | "hold_reason" | "generation" | "queued_inputs">>(
+  workers: readonly T[], held: readonly HeldDelivery[]
+): Array<T & Pick<ServerWorkerStatus, "held_delivery">> {
+  return workers.map(worker => {
+    const generation = worker.generation;
+    // A busy worker may still be reading that delivery; only an idle one has passed it by.
+    if (worker.desired !== "running" || worker.hold_reason || !generation || generation.state !== "idle" ||
+        generation.turn || worker.queued_inputs) return worker;
+    const match = held.find(entry => entry.worker_id === worker.worker_id && entry.generation === generation.generation);
+    return match ? { ...worker, held_delivery: { token: match.token, since: match.since, unread: match.unread,
+      room_id: match.room_id, agent_id: match.agent_id } } : worker;
+  });
+}
 
 export function withDownRoomRecovery(workers: readonly ServerWorkerStatus[], downRoom: (cwd: string) => { id: string; at: string | null } | null): ServerWorkerStatus[] {
   return workers.map(worker => {
@@ -253,7 +271,8 @@ export function withRoomStaleness<T extends Pick<ServerWorkerStatus, "hold_reaso
  * have no room service: the deepest room on the folder's path, as join uses,
  * open unless it is closed. Null for every folder when there is no database.
  */
-export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; downRoom(cwd: string): { id: string; at: string | null } | null; close(): void } {
+export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; downRoom(cwd: string): { id: string; at: string | null } | null;
+  heldDeliveries(): HeldDelivery[]; close(): void } {
   const dbPath = resolveDatabasePath({ dataDir });
   let db: SqliteDatabase | null = null;
   try {
@@ -284,6 +303,7 @@ export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; dow
       const progress = new RoomDownStore(db).progress(room.room_id);
       return progress?.phase === "down" ? { id: room.room_id, at: progress.started_at } : null;
     },
+    heldDeliveries: () => db ? readHeldDeliveries(db) : [],
     close: () => { if (db?.open) db.close(); } };
 }
 
