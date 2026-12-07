@@ -3937,6 +3937,64 @@ describe("tt room", () => {
     }
   });
 
+  test("archive clears ended managed enrollments without joining the CLI operator or stopping a worker elsewhere", async () => {
+    const { dataDir, project } = setupIsolatedCli([]);
+    process.env.TT_SERVER_STATE_DIR = path.join(dataDir, "server");
+    const service = new TalkingStickService();
+    const store = new ServerStore(serverDatabasePath(prepareServerRoot(dataDir).dir));
+    try {
+      const pid = 2_000_000_000;
+      const at = new Date().toISOString();
+      const host_id = os.hostname();
+      const session = "harness:stopped-fixture";
+      const agent_id = "claude:stopped-fixture";
+      const room = service.joinPath({ context_path: project, agent_id, process_metadata: {
+        pid, host_id, process_started_at: at, harness_pid: pid, harness_host_id: host_id,
+        harness_process_started_at: at, harness_session_id: session, display_name: "Stopped fixture"
+      } });
+      service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id, transport: "server",
+        address: "/unused.sock#stopped-fixture@1", secret: "fixture", harness_session_id: session, host_id });
+      store.addWorker({ worker_id: "stopped-fixture", harness: "claude", cwd: project,
+        permissions: { harness: "claude", mode: "default" }, env: [] }, "human:test", at);
+      store.recordGeneration({ worker_id: "stopped-fixture", generation: 1, pid, process_started_at: at,
+        pgid: pid, session_id: session, state: "idle", started_at: at });
+      store.setDesired("stopped-fixture", "stopped", "human:test", at);
+      store.endGeneration("stopped-fixture", 1, at, { code: 0 });
+
+      const beta = path.join(dataDir, "beta");
+      fs.mkdirSync(beta);
+      fs.writeFileSync(path.join(beta, "package.json"), "{}");
+      store.addWorker({ worker_id: "beta-worker", harness: "codex", cwd: beta,
+        permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, "human:test", at);
+      const liveStart = getCurrentProcessStartedAt()!;
+      store.recordGeneration({ worker_id: "beta-worker", generation: 2, pid: process.pid, process_started_at: liveStart,
+        pgid: process.pid, session_id: "beta", state: "idle", started_at: at });
+      const stray = "codex:old-beta-member";
+      service.joinPath({ room_id: room.room_id, context_path: project, agent_id: stray, process_metadata: {
+        pid: pid + 1, host_id, process_started_at: at, harness_pid: pid + 1, harness_host_id: host_id,
+        harness_process_started_at: at, harness_session_id: "harness:old-beta", display_name: "Old beta"
+      } });
+      service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: stray, transport: "server",
+        address: "/unused.sock#beta-worker@1", secret: "old-beta-fixture", harness_session_id: "harness:old-beta", host_id });
+
+      expect(JSON.parse(await captureStdout(["room", "archive", room.room_id, "--json"]))).toMatchObject({
+        status: "archived", members: [
+          { id: stray, label: "Old beta", result: "removed from the room" },
+          { id: "stopped-fixture", label: "Stopped fixture", result: "stopped and removed" }
+        ]
+      });
+      expect(store.worker("stopped-fixture")).toBeNull();
+      expect(store.worker("beta-worker")).toMatchObject({ desired: "running" });
+      expect(store.liveGenerations()).toMatchObject([{ worker_id: "beta-worker", generation: 2 }]);
+      await captureStdout(["room", "restore", room.room_id, "--json"]);
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).members).toEqual([]);
+    } finally {
+      store.close();
+      service.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   test("room removal previews live members, rejects stale confirmation, and leaves the terminal process running", async () => {
     const { project } = setupIsolatedCli([]);
     process.env.TT_ROOM_CLOSE_NOTICE_MS = "0";
