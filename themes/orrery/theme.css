@@ -299,6 +299,14 @@ body.is-focused .stage {
 .orbit-group {
   position: absolute;
   list-style: none;
+  transform: translate3d(var(--fleet-pan-x, 0px), 0, 0);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.orbit-group:has(.room-orb.is-dragging) { z-index: var(--fleet-drag-z); }
+
+@media (prefers-reduced-motion: reduce) {
+  .orbit-group { transition: none; }
 }
 
 .orbit-ring {
@@ -308,41 +316,166 @@ body.is-focused .stage {
   background: var(--orbit-fill);
   border: 2.5px dotted var(--orbit-ring);
   pointer-events: none;
+  z-index: 1;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.orbit-group.is-keeper > .orbit-ring {
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 .orbit-group.is-offline .orbit-ring { border-color: var(--orbit-offline); }
 .orbit-group.is-unassigned .orbit-ring { border: 1px dashed var(--orbit-ring); background: transparent; }
 .orbit-group.is-selected .orbit-ring,
-.orbit-group.is-drop-target .orbit-ring { border-color: var(--orbit-ring-hover); background: var(--accent-soft); }
+.orbit-group.is-drop-target .orbit-ring,
+.orbit-group.is-keeper > .orbit-ring:hover { border-color: var(--orbit-ring-hover); background: var(--accent-soft); }
+.orbit-group.is-keeper:has(> .orbit-ring:hover, > .orbit-label:hover, > .orbit-label:focus-visible) > .orbit-ring {
+  border-color: var(--orbit-ring-hover);
+  background: var(--accent-soft);
+}
 
 .orbit-label {
   position: absolute;
   top: var(--caption-top);
   left: 50%;
   transform: translateX(-50%);
-  display: flex;
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
+  gap: 6px;
   max-width: var(--caption-w, 170px);
-  padding: 4px 8px;
-  border-radius: 12px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
   background: transparent;
-  border: 0;
-  cursor: pointer;
+  border: 1px solid transparent;
+  cursor: default;
   text-align: center;
   z-index: 4;
 }
 
-.orbit-label:hover .orbit-title { color: var(--text); }
+.orbit-label.is-centered {
+  top: var(--center-y, 50%);
+  left: 50%;
+  transform: translate(-50%, -50%);
+  max-width: var(--center-w, 170px);
+  height: 30px;
+}
+
+div.orbit-label.is-centered {
+  pointer-events: none;
+}
+
+button.orbit-label.is-centered {
+  padding: 0 12px 0 10px;
+}
+
+button.orbit-label.is-centered .orbit-title {
+  font-size: 13.5px;
+}
+
+.orbit-label.is-centered.is-compact {
+  height: 24px;
+  gap: 5px;
+}
+
+button.orbit-label.is-centered.is-compact {
+  padding: 0 8px 0 7px;
+}
+
+button.orbit-label.is-centered.is-compact .orbit-title {
+  font-size: 11.5px;
+}
+
+.orbit-label.is-centered.is-compact .orbit-mark {
+  width: 9px;
+  height: 9px;
+}
+
+.orbit-label.is-centered.is-compact .orbit-mark::after {
+  width: 4px;
+  height: 4px;
+}
+
+button.orbit-label {
+  padding: 0 10px 0 8px;
+  background: var(--glass);
+  border-color: var(--glass-edge-hi);
+  box-shadow: var(--label-shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.orbit-group.is-offline > button.orbit-label { border-color: var(--orbit-offline); }
+
+button.orbit-label:hover,
+button.orbit-label:focus-visible,
+.orbit-group.is-selected > button.orbit-label,
+.orbit-group.is-drop-target > button.orbit-label {
+  border-color: var(--orbit-ring-hover);
+  background: var(--glass-strong);
+}
+
+.orbit-group.is-keeper:has(> .orbit-ring:hover, > .orbit-label:hover, > .orbit-label:focus-visible) > button.orbit-label {
+  border-color: var(--orbit-ring-hover);
+  background: var(--glass-strong);
+}
+
+button.orbit-label:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.orbit-mark {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--orbit-ring-hover);
+}
+
+.orbit-mark::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.orbit-mark.is-working { border-color: var(--working); }
+.orbit-mark.is-working::after {
+  background: var(--working);
+  animation: softPulse 1.6s ease-in-out infinite;
+}
+.orbit-mark.is-held { border-color: var(--orbit-offline); }
+.orbit-mark.is-held::after { background: var(--held); }
+.orbit-mark.is-unknown { border: 1.5px dotted var(--lost); }
+.orbit-mark.is-unknown::after { display: none; }
+@media (prefers-reduced-motion: reduce) { .orbit-mark.is-working::after { animation: none; } }
 
 .orbit-title {
   font-size: 13px;
   font-weight: 500;
   letter-spacing: 0.02em;
-  color: var(--text-2);
+  color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
   max-width: 100%;
+}
+
+button.orbit-label .orbit-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .orbit-group.is-offline .orbit-title { color: var(--held); }
@@ -520,8 +653,35 @@ body:not(.is-focused) .orb-working-arcs { --pulse-floor: 0.58; animation: softPu
 
 .core-svg { position: absolute; inset: 4px; width: calc(100% - 8px); height: calc(100% - 8px); pointer-events: none; }
 .core-name { position: relative; font-size: 14.5px; font-weight: 500; max-width: calc(var(--core-d) * 0.78); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.core-keeper { position: relative; font-size: 11px; color: var(--text-3); max-width: calc(var(--core-d) * 0.78); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.core-keeper { position: relative; font-size: 11px; color: var(--text-3); max-width: calc(var(--core-d) * 0.82); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .core-keeper.is-offline { color: var(--held); }
+button.core-keeper.is-clickable {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
+  border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--glass-edge-hi);
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+button.core-keeper.is-clickable.is-offline { color: var(--held); border-color: var(--orbit-offline); }
+button.core-keeper.is-clickable:hover,
+button.core-keeper.is-clickable:focus-visible {
+  border-color: var(--orbit-ring-hover);
+  background: var(--glass-strong);
+}
+button.core-keeper.is-clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+button.core-keeper.is-clickable .orbit-mark { width: 9px; height: 9px; }
+button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
+.core-keeper-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .core-status { position: relative; font-size: 10.5px; color: var(--text-2); max-width: calc(var(--core-d) * 0.8); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .core-status.is-held { color: var(--held); font-weight: 600; }
 .core-status.is-blocker { color: var(--blocker); font-weight: 600; }
@@ -1143,15 +1303,33 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
     position: static !important;
     width: auto !important;
     height: auto !important;
+    transform: none;
     padding: 12px;
     border-radius: 16px;
     border: 2px dotted var(--orbit-ring);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
   }
 
+  .orbit-group.is-keeper { cursor: pointer; transition: border-color 140ms ease, background 140ms ease; }
+  .orbit-group.is-keeper:hover:not(:has(.room-orb:hover)) { border-color: var(--orbit-ring-hover); background: var(--accent-soft); }
   .orbit-group.is-offline { border-color: var(--orbit-offline); }
   .orbit-ring { display: none; }
-  .orbit-label { position: static; transform: none; justify-content: flex-start; max-width: 100%; padding: 2px 0 8px; }
-  .orbit-rooms { display: flex; flex-wrap: wrap; gap: 14px; }
+  .orbit-label,
+  .orbit-label.is-centered,
+  .orbit-label.is-centered.is-compact { position: static; top: auto; left: auto; transform: none; justify-content: flex-start; max-width: 100%; height: 26px; gap: 6px; }
+  button.orbit-label.is-centered,
+  button.orbit-label.is-centered.is-compact { padding: 0 10px 0 8px; }
+  button.orbit-label.is-centered .orbit-title,
+  button.orbit-label.is-centered.is-compact .orbit-title { font-size: 12.5px; }
+  .orbit-label.is-centered.is-compact .orbit-mark { width: 11px; height: 11px; }
+  .orbit-label.is-centered.is-compact .orbit-mark::after { width: 5px; height: 5px; }
+  div.orbit-label,
+  div.orbit-label.is-centered { height: auto; padding: 2px 0; pointer-events: auto; }
+  .orbit-rooms { display: flex; flex-wrap: wrap; gap: 14px; width: 100%; }
+  .orbit-rooms:empty { display: none; }
   .room-orb { --orb-d: 64px !important; --label-w: 130px !important; position: static; transform: none; }
   .room-orb.is-small .orb-cue { display: inline; }
 
