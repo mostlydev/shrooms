@@ -272,7 +272,7 @@ In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 | "Not confirmed" after an action | The portal could not tell whether it went through. Check the room, then use **Try again** or **Retry**. |
 | The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. A restart from the header is the exception: that page reconnects by itself. |
 | The page still shows the old version after an update | The portal keeps running the build it started with. Click **Restart on …** if offered, or stop and reopen `rooms portal`. |
-| A held delivery has a command but no **Send ack reminder…** button | Restart the rooms server on the updated build if it is still running an older version. The button also stays hidden when the worker is not idle in the held delivery’s room. |
+| A held delivery has a command but no **Send ack reminder…** button | The rooms server is stopped, it is running an older build, or the worker’s folder no longer routes to the room with the held delivery. Use the command shown when appropriate, or start or restart the server on the updated build. A non-idle worker does not show a held-delivery row. |
 | No **Restart portal** button | The theme is read-only, the portal runs from the standalone binary, or it was started with `TT_PORTAL_NO_RESTART=1`. Stop it and run `rooms portal` again. |
 | No **Update** button | shrooms is not running from a git checkout (use `rooms update`), or the portal cannot restart itself (see the row above). |
 | **Update** is off | The panel says why: the rooms server is not installed as a service, runs from another installation, or this is not macOS. Run `rooms server install` from this checkout, or update in a terminal. |
