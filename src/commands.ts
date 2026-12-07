@@ -426,7 +426,7 @@ export class TalkingStickCommands {
     return this.service.listRooms(input);
   }
 
-  peekRoomForPath(input: { context_path: string }): { room_path: string; room: PathRoom | null } {
+  peekRoomForPath(input: { context_path: string; git_roots?: "git" | "filesystem" }): { room_path: string; room: PathRoom | null } {
     return this.service.peekRoomForPath(input);
   }
 
@@ -436,6 +436,14 @@ export class TalkingStickCommands {
 
   findMembersForSession(input: { harness_name: string; harness_session_id: string }) {
     return this.service.findMembersForSession(input);
+  }
+
+  findAllSessionMembers() {
+    return this.service.findAllSessionMembers();
+  }
+
+  getHostEventCursor(): number {
+    return this.service.getHostEventCursor();
   }
 
   getRoomActivity(input: { room_id: string }): RoomActivity {

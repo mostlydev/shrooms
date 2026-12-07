@@ -1032,6 +1032,15 @@ const migrations: Migration[] = [
     // When the server reminded a worker about this unacknowledged delivery. Kept on the
     // delivery itself, so the reminder is sent once for as long as the delivery is held.
     up: "ALTER TABLE native_delivery_batches ADD COLUMN reminded_at TEXT;"
+  }, {
+    id: 60,
+    name: "room_events_type_created_indexes",
+    // Avoid full room_events scans on room reconfirmation lookups (event_type + event_seq)
+    // and read-horizon MAX(created_at) queries in long-lived rooms.
+    up: `CREATE INDEX IF NOT EXISTS room_events_room_type_seq_idx
+      ON room_events (room_id, event_type, event_seq);
+    CREATE INDEX IF NOT EXISTS room_events_room_created_idx
+      ON room_events (room_id, created_at);`
   }
 ];
 

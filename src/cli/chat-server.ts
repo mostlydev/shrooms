@@ -84,15 +84,24 @@ export interface HeadlessView {
   notice: string | null;
 }
 
+export interface HeadlessSessionMember {
+  room_id: string;
+  agent_id: string;
+  canonical_path: string;
+  harness_pid: number | null;
+  harness_process_started_at: string | null;
+}
+
 export interface HeadlessLookups {
-  membersForSession(harness: string, harnessSessionId: string): ReadonlyArray<{
-    room_id: string; agent_id: string; canonical_path: string;
-    harness_pid: number | null; harness_process_started_at: string | null;
-  }>;
+  membersForSession(harness: string, harnessSessionId: string): ReadonlyArray<HeadlessSessionMember>;
+  /** Optional batched membership lookup for one routing pass, avoiding one query per worker. */
+  allSessionMembers?(): ReadonlyArray<HeadlessSessionMember & { harness_name: string; harness_session_id: string }>;
   /** Whether that member's process is still present in its room. */
   memberAlive(roomId: string, agentId: string): boolean;
+  /** Optional per-room alive-member lookup so one routing pass inspects each room at most once. */
+  aliveMembersInRoom?(roomId: string): ReadonlySet<string>;
   /** The room a join from this exact directory would use; throws when it can't be resolved. */
-  roomForPath(cwd: string): { room_path: string; room_id: string | null };
+  roomForPath(cwd: string, options?: { stopped?: boolean }): { room_path: string; room_id: string | null };
   /** Unacknowledged server deliveries with unread work behind them. */
   heldDeliveries?(): HeldDelivery[];
 }
@@ -101,20 +110,35 @@ export const EMPTY_HEADLESS_VIEW: HeadlessView = { workers: [], notice: null };
 
 /**
  * Lookups against the room database, all read-only. A worker's resolved room
- * is reused until `routeTtlMs` passes, so chat doesn't resolve paths on every refresh.
+ * is reused until `routeTtlMs` passes (longer for stopped workers), so chat
+ * doesn't resolve paths on every refresh.
  */
-export function createHeadlessLookups(commands: TalkingStickCommands, routeTtlMs: number, now = () => Date.now()): HeadlessLookups {
+export function createHeadlessLookups(
+  commands: TalkingStickCommands,
+  routeTtlMs: number,
+  now = () => Date.now(),
+  options: { stoppedRouteTtlMs?: number } = {}
+): HeadlessLookups {
   const routes = new Map<string, { at: number; room: { room_path: string; room_id: string | null } }>();
+  const stoppedRouteTtlMs = options.stoppedRouteTtlMs ?? (routeTtlMs > 0 ? Math.max(routeTtlMs, 60_000) : 0);
+  const aliveInRoom = (room: string): Set<string> => new Set(
+    commands.getRoomState({ room_id: room, read_only: true }).members
+      .filter((member) => member.process_liveness === "alive")
+      .map((member) => member.agent_id)
+  );
   return {
+    allSessionMembers: () => commands.findAllSessionMembers(),
     membersForSession: (harness, session) => commands.findMembersForSession({ harness_name: harness, harness_session_id: session }),
     heldDeliveries: () => commands.heldDeliveries(),
     // Only a process the room has seen alive counts; unknown liveness never labels a member headless.
-    memberAlive: (room, agent) => commands.getRoomState({ room_id: room }).members.some((member) =>
-      member.agent_id === agent && member.process_liveness === "alive"),
-    roomForPath: (cwd) => {
+    aliveMembersInRoom: aliveInRoom,
+    memberAlive: (room, agent) => aliveInRoom(room).has(agent),
+    roomForPath: (cwd, routeOptions) => {
+      const ttl = routeOptions?.stopped ? stoppedRouteTtlMs : routeTtlMs;
       const cached = routes.get(cwd);
-      if (cached && now() - cached.at < routeTtlMs) return cached.room;
-      const peek = commands.peekRoomForPath({ context_path: cwd });
+      if (cached && now() - cached.at < ttl) return cached.room;
+      // Filesystem git-root detection matches resolveContextPath without spawning git subprocesses.
+      const peek = commands.peekRoomForPath({ context_path: cwd, git_roots: "filesystem" });
       const room = { room_path: peek.room_path, room_id: peek.room?.room_id ?? null };
       routes.set(cwd, { at: now(), room });
       return room;
@@ -174,18 +198,92 @@ export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStat
   return { state, held: null, blocked: false, remedy: null };
 }
 
+interface PassLookupCache {
+  membersForSession(harness: string, harnessSessionId: string): ReadonlyArray<HeadlessSessionMember>;
+  memberAlive(roomId: string, agentId: string): boolean;
+  roomForPath(cwd: string, stopped: boolean): { room: { room_path: string; room_id: string | null }; roomOpen: boolean | null };
+}
+
+function createPassLookupCache(lookups: HeadlessLookups): PassLookupCache {
+  let allSessions: Map<string, HeadlessSessionMember[]> | null = null;
+  let allSessionsFailed = false;
+  const perSession = new Map<string, ReadonlyArray<HeadlessSessionMember>>();
+  const aliveByRoom = new Map<string, ReadonlySet<string>>();
+  const aliveByMember = new Map<string, boolean>();
+  const routes = new Map<string, { room: { room_path: string; room_id: string | null }; roomOpen: boolean | null }>();
+
+  return {
+    membersForSession(harness, harnessSessionId) {
+      const key = `${harness}\0${harnessSessionId}`;
+      if (lookups.allSessionMembers) {
+        if (allSessionsFailed) throw new Error("session membership lookup failed");
+        if (!allSessions) {
+          try {
+            const grouped = new Map<string, HeadlessSessionMember[]>();
+            for (const row of lookups.allSessionMembers()) {
+              const rowKey = `${row.harness_name}\0${row.harness_session_id}`;
+              const bucket = grouped.get(rowKey);
+              if (bucket) bucket.push(row);
+              else grouped.set(rowKey, [row]);
+            }
+            allSessions = grouped;
+          } catch (error) {
+            allSessionsFailed = true;
+            throw error;
+          }
+        }
+        return allSessions.get(key) ?? [];
+      }
+      const cached = perSession.get(key);
+      if (cached !== undefined) return cached;
+      const rows = lookups.membersForSession(harness, harnessSessionId);
+      perSession.set(key, rows);
+      return rows;
+    },
+    memberAlive(roomId, agentId) {
+      if (lookups.aliveMembersInRoom) {
+        let alive = aliveByRoom.get(roomId);
+        if (!alive) {
+          alive = lookups.aliveMembersInRoom(roomId);
+          aliveByRoom.set(roomId, alive);
+        }
+        return alive.has(agentId);
+      }
+      const key = `${roomId}\0${agentId}`;
+      const cached = aliveByMember.get(key);
+      if (cached !== undefined) return cached;
+      const value = lookups.memberAlive(roomId, agentId);
+      aliveByMember.set(key, value);
+      return value;
+    },
+    roomForPath(cwd, stopped) {
+      const cached = routes.get(cwd);
+      if (cached) return cached;
+      let resolved: { room: { room_path: string; room_id: string | null }; roomOpen: boolean | null };
+      try {
+        const room = lookups.roomForPath(cwd, stopped ? { stopped: true } : undefined);
+        resolved = { room, roomOpen: room.room_id !== null };
+      } catch {
+        resolved = { room: { room_path: cwd, room_id: null }, roomOpen: null };
+      }
+      routes.set(cwd, resolved);
+      return resolved;
+    }
+  };
+}
+
 /**
  * The member this worker's current process joined as. The session must match
  * and so must the exact process, so a terminal peer reusing a session id is
  * never taken for a headless worker.
  */
-function joinedMember(worker: ServerWorkerStatus, lookups: HeadlessLookups) {
+function joinedMember(worker: ServerWorkerStatus, cache: PassLookupCache) {
   const generation = worker.generation;
   const startedAt = worker.generation_process_started_at?.trim();
   if (!generation || generation.ended_at !== null || !generation.session_id || generation.pid === null || !startedAt) return null;
-  return lookups.membersForSession(worker.harness, `harness:${generation.session_id}`).find((member) =>
+  return cache.membersForSession(worker.harness, `harness:${generation.session_id}`).find((member) =>
     member.harness_pid === generation.pid && member.harness_process_started_at?.trim() === startedAt &&
-    lookups.memberAlive(member.room_id, member.agent_id)) ?? null;
+    cache.memberAlive(member.room_id, member.agent_id)) ?? null;
 }
 
 export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: HeadlessLookups): HeadlessView {
@@ -193,20 +291,28 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
   if (snapshot.kind !== "ready") return { workers: [], notice: snapshotProblem(snapshot) };
   let held: HeldDelivery[] = [];
   try { held = lookups.heldDeliveries?.() ?? []; } catch { /* shown without that detail */ }
-  const workers = withHeldDeliveries(snapshot.workers, held).map((read): HeadlessWorker => {
+  const cache = createPassLookupCache(lookups);
+  const workersWithHeld = withHeldDeliveries(snapshot.workers, held);
+  const activeCwds = new Set<string>();
+  for (const worker of workersWithHeld) {
+    if (!worker.keeper && worker.desired !== "stopped") activeCwds.add(worker.cwd);
+  }
+  const workers = workersWithHeld.map((read): HeadlessWorker => {
     let member: ReturnType<typeof joinedMember> = null;
-    try { member = joinedMember(read, lookups); } catch { /* treated as not joined */ }
     let room: { room_path: string; room_id: string | null };
     // Whether an open room matches its folder; unknown when the lookup failed.
     let roomOpen: boolean | null = true;
-    if (member) room = { room_path: member.canonical_path, room_id: member.room_id };
-    else {
-      try {
-        room = lookups.roomForPath(read.cwd);
-        roomOpen = room.room_id !== null;
-      } catch {
-        room = { room_path: read.cwd, room_id: null };
-        roomOpen = null;
+    if (read.keeper) {
+      // Keepers belong to no room, so skip room membership and path resolution.
+      room = { room_path: read.cwd, room_id: null };
+      roomOpen = null;
+    } else {
+      try { member = joinedMember(read, cache); } catch { /* treated as not joined */ }
+      if (member) room = { room_path: member.canonical_path, room_id: member.room_id };
+      else {
+        const routed = cache.roomForPath(read.cwd, !activeCwds.has(read.cwd));
+        room = routed.room;
+        roomOpen = routed.roomOpen;
       }
     }
     const [worker] = withRoomStaleness([read], () => roomOpen);

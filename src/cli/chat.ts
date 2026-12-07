@@ -44,6 +44,8 @@ import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../p
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
 import { RoomNavigator, type NavigatorRoom, type NavigatorSet } from "./room-navigator.js";
 import { readServerSnapshot, type ServerSnapshot } from "../server/snapshot.js";
+import { serverRootFor } from "../server/root.js";
+import { serverPaths } from "../server/run.js";
 import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, requestWorkerSteer } from "./server-commands.js";
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
@@ -138,6 +140,7 @@ const STRIP_REFRESH_MS = 2_000;
 // Server worker state is read at most this often, and a worker's room
 // path is resolved again after the route expires.
 const HEADLESS_REFRESH_MS = 2_000;
+const HEADLESS_IDLE_RECHECK_MS = 30_000;
 const HEADLESS_ROUTE_TTL_MS = 10_000;
 // A running console delivers wakes that a restricted sender (a desktop app
 // denied the agents' sockets) left pending, and retries unconfirmed ones.
@@ -466,6 +469,42 @@ export async function runChatSession(
   let headlessMarkerForms: string[] = [];
   let lastBusySignature = "";
   let lastHeadlessRefresh = 0;
+  let lastHeadlessFullRefresh = 0;
+  let lastHeadlessFingerprint: string | null = null;
+  const statStamp = (filePath: string): string => {
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    return stat ? `${stat.ino}:${stat.size}:${stat.mtimeMs}` : "-";
+  };
+  let lastAttentionStamp: string | null = null;
+  const roomDbStamp = (): string | null => {
+    try {
+      const dataDir = resolveDataDir();
+      return [roomId, statStamp(path.join(dataDir, "rooms.sqlite")), statStamp(path.join(dataDir, "rooms.sqlite-wal"))].join("|");
+    } catch {
+      return null;
+    }
+  };
+  const headlessRefreshFingerprint = (): string | null => {
+    try {
+      const dataDir = resolveDataDir();
+      const paths = serverPaths(serverRootFor(dataDir).dir);
+      const cursor = runtime.commands.getHostEventCursor();
+      return [
+        roomId,
+        cursor,
+        statStamp(paths.lock),
+        statStamp(paths.database),
+        statStamp(`${paths.database}-wal`),
+        statStamp(path.join(dataDir, "server.root.json")),
+        statStamp(path.join(dataDir, "supervisor.root.json")),
+        statStamp(path.join(dataDir, "supervisor.sqlite")),
+        statStamp(path.join(dataDir, "rooms.sqlite")),
+        statStamp(path.join(dataDir, "rooms.sqlite-wal"))
+      ].join("|");
+    } catch {
+      return null;
+    }
+  };
   let blockerCounts = new Map<string, number>();
   const blockerCount = (id: string) => blockerCounts.get(id) ?? 0;
   const headlessLookups = createHeadlessLookups(runtime.commands, HEADLESS_ROUTE_TTL_MS);
@@ -508,7 +547,7 @@ export async function runChatSession(
     blockerCounts = new Map(runtime.commands.getBlockerCounts().map(row => [row.room_id, row.count]));
     const blockerChanged = previousCount !== blockerCount(roomId) || previousReconfirmCount !== reconfirmCount;
     if (!consoleState) { composeStrip(); return blockerChanged; }
-    const rooms = runtime.commands.listRooms({}).rooms.filter((room) =>
+    const rooms = runtime.commands.listRooms({ read_only: true }).rooms.filter((room) =>
       room.state !== "closed" && room.room_id !== roomId && isWithinOrSame(room.canonical_path, consoleState.anchor) &&
       !insideNestedRepository(room.canonical_path, consoleState.anchor));
     const activity = new Map(runtime.commands.summarizeRoomActivity(selfId, rooms.map((room) => ({
@@ -594,7 +633,7 @@ export async function runChatSession(
       if (room.archived_at) return { id: room.room_id, path: room.canonical_path, name: roomShortName(room),
         archived: true, agents: 0, consoles: 0, unread: 0, active: false, last_activity_at: room.archived_at };
       // Agentless reads never join or refresh presence in another room.
-      const members = runtime.commands.getRoomState({ room_id: room.room_id }).members.filter(member =>
+      const members = runtime.commands.getRoomState({ room_id: room.room_id, read_only: true }).members.filter(member =>
         member.process_liveness !== "gone" && (member.status === "active" || member.process_liveness === "alive"));
       const agents = members.filter(member => member.session_kind !== HUMAN_CHAT_SESSION_KIND).length;
       const consoles = members.length - agents;
@@ -1694,13 +1733,14 @@ export async function runChatSession(
     redraw();
   };
 
-  // getRoomState is a read RPC that also refreshes this observer's presence,
-  // which keeps it addressable by agents replying with `tt msg send`.
-  const refreshMembers = () => {
+  // getRoomState is a read RPC that also refreshes this observer's presence
+  // when touchPresence is set, keeping it addressable by agents replying with `tt msg send`.
+  const refreshMembers = (touchPresence = false) => {
     const state = runtime.commands.getRoomState({
       room_id: roomId,
       agent_id: selfId,
-      process_metadata: identity.process_metadata
+      process_metadata: identity.process_metadata,
+      read_only: !touchPresence
     });
     members = state.members;
     keeper = state.keeper;
@@ -1750,7 +1790,7 @@ export async function runChatSession(
       namesSignature = signature;
       transcript.invalidate();
     }
-    lastPresenceRefresh = Date.now();
+    if (touchPresence) lastPresenceRefresh = Date.now();
   };
 
   const render = (event: RoomEvent) => formatChatEvent(event, formatContext());
@@ -1875,8 +1915,19 @@ export async function runChatSession(
   };
 
   const refreshHeadless = (force = false): boolean => {
-    if (!force && Date.now() - lastHeadlessRefresh < HEADLESS_REFRESH_MS) return false;
-    lastHeadlessRefresh = Date.now();
+    const nowMs = Date.now();
+    if (!force && nowMs - lastHeadlessRefresh < HEADLESS_REFRESH_MS) return false;
+    lastHeadlessRefresh = nowMs;
+    const fingerprint = headlessRefreshFingerprint();
+    if (!force && lastHeadlessFullRefresh > 0 && fingerprint !== null && fingerprint === lastHeadlessFingerprint) {
+      const hasActiveWork = headless.workers.some((worker) =>
+        worker.state === "working" || worker.state === "denying a prompt" ||
+        worker.state === "starting" || worker.state === "restarting" || worker.queued_inputs > 0);
+      const recheckMs = hasActiveWork ? STATUS_REFRESH_MS : HEADLESS_IDLE_RECHECK_MS;
+      if (nowMs - lastHeadlessFullRefresh < recheckMs) return false;
+    }
+    lastHeadlessFullRefresh = nowMs;
+    lastHeadlessFingerprint = fingerprint;
     let snapshot: ServerSnapshot;
     try { snapshot = readServerSnapshot(resolveDataDir()); }
     catch { snapshot = { kind: "unavailable", reason: "state" }; }
@@ -1999,8 +2050,11 @@ export async function runChatSession(
     .catch(() => { if (!closed) print("! Message delivery could not be confirmed."); });
   };
 
-  const refreshAttention = () => {
+  const refreshAttention = (force = true) => {
     if (!selfId.startsWith("human:")) return;
+    const stamp = roomDbStamp();
+    if (!force && stamp !== null && stamp === lastAttentionStamp) return;
+    lastAttentionStamp = stamp;
     const next = runtime.commands.getHumanAttention({ room_id: roomId, human_id: selfId });
     const changed = next.total !== attention.total || next.messages.map(event => event.event_seq).join(",") !== attention.messages.map(event => event.event_seq).join(",");
     const acknowledgementsChanged = next.acknowledged.join(",") !== [...humanAcknowledged].join(",");
@@ -3207,7 +3261,7 @@ export async function runChatSession(
         closed = true;
       });
     }
-    refreshMembers();
+    refreshMembers(true);
     if (owner) {
       const [lastGrant] = runtime.commands.getRecentRoomEvents({
         room_id: roomId,
@@ -3301,12 +3355,9 @@ export async function runChatSession(
         );
         const statusStale = Date.now() - lastStatusDraw >= STATUS_REFRESH_MS;
         if (statusStale) refreshReleaseStatus();
-        if (
-          stateChanged ||
-          statusStale ||
-          Date.now() - lastPresenceRefresh >= PRESENCE_REFRESH_MS
-        ) {
-          refreshMembers();
+        const presenceStale = Date.now() - lastPresenceRefresh >= PRESENCE_REFRESH_MS;
+        if (stateChanged || statusStale || presenceStale) {
+          refreshMembers(stateChanged || presenceStale);
         }
         const headlessChanged = refreshHeadless();
         if (Date.now() - lastStripRefresh >= STRIP_REFRESH_MS || result.events.some(event => event.payload?.resolves ||
@@ -3338,7 +3389,8 @@ export async function runChatSession(
         }
         if (!closed) {
           checkReceipts();
-          if (result.events.some(event => event.event_type === "message_sent") || statusStale) refreshAttention();
+          const hasMessage = result.events.some(event => event.event_type === "message_sent");
+          if (hasMessage || statusStale) refreshAttention(hasMessage);
           syncVisibleRead();
         }
         const interruptChanged = (interruptIndicators.size > 0 || interruptHint !== null) &&

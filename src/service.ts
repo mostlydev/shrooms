@@ -42,6 +42,7 @@ import {
   isWithinOrSame,
   readDeclaration,
   resolveContextPath,
+  resolveGitRootsFromFilesystem,
   roomCandidatePaths,
   type ResolvedContextPath
 } from "./path-resolution.js";
@@ -769,9 +770,12 @@ export class TalkingStickService {
    * reopening or joining anything: the deepest existing room on its path, else
    * the room path a join would create. `room` is null unless that room is open.
    */
-  peekRoomForPath(input: { context_path: string }): { room_path: string; room: PathRoom | null } {
+  peekRoomForPath(input: { context_path: string; git_roots?: "git" | "filesystem" }): { room_path: string; room: PathRoom | null } {
     assertNonEmpty(input.context_path, "context_path");
-    const resolved = resolveContextPath(input.context_path);
+    const resolved = resolveContextPath(
+      input.context_path,
+      input.git_roots === "filesystem" ? { gitRoots: resolveGitRootsFromFilesystem } : {}
+    );
     const existing = this.findDeepestRoom(roomCandidatePaths(resolved));
     return {
       room_path: existing?.canonical_path ?? resolved.room_path,
@@ -1599,6 +1603,42 @@ export class TalkingStickService {
       AND harness_session_id = ? AND harness_host_id = ?`).all(input.harness_name, input.harness_session_id, this.hostId)
       .map((member) => ({ room_id: member.room_id, agent_id: member.agent_id, canonical_path: this.requireRoom(member.room_id).canonical_path,
         harness_pid: member.harness_pid, harness_process_started_at: member.harness_process_started_at?.trim() ?? null }));
+  }
+
+  /** Every present harness-session membership on this host, joined with its room path in one query. */
+  findAllSessionMembers():
+    Array<{
+      room_id: string;
+      agent_id: AgentId;
+      canonical_path: string;
+      harness_name: string;
+      harness_session_id: string;
+      harness_pid: number | null;
+      harness_process_started_at: string | null;
+    }> {
+    return this.db.prepare<[string], {
+      room_id: string;
+      agent_id: AgentId;
+      canonical_path: string;
+      harness_name: string;
+      harness_session_id: string;
+      harness_pid: number | null;
+      harness_process_started_at: string | null;
+    }>(`SELECT m.room_id, m.agent_id, r.canonical_path, m.harness_name, m.harness_session_id,
+      m.harness_pid, m.harness_process_started_at
+      FROM room_members m
+      JOIN path_rooms r ON r.room_id = m.room_id
+      WHERE m.harness_host_id = ? AND m.harness_name IS NOT NULL AND m.harness_session_id IS NOT NULL`)
+      .all(this.hostId)
+      .map((row) => ({
+        room_id: row.room_id,
+        agent_id: row.agent_id,
+        canonical_path: row.canonical_path,
+        harness_name: row.harness_name,
+        harness_session_id: row.harness_session_id,
+        harness_pid: row.harness_pid,
+        harness_process_started_at: row.harness_process_started_at?.trim() ?? null
+      }));
   }
 
   /**
@@ -3270,11 +3310,16 @@ export class TalkingStickService {
   /** Derives the open items that predate the last restart and have no later confirmation. */
   getRoomReconfirmation(roomId: string): { restart_seq: number; goals: string[]; blockers: string[] } {
     if (this.getRoomRow(roomId)?.archived_at) return { restart_seq: 0, goals: [], blockers: [] };
-    const restart = this.db.prepare<[string], { event_seq: number }>(`
-      SELECT event_seq FROM room_events WHERE room_id = ? AND event_type IN ('room_reopened', 'room_resumed')
-      ORDER BY event_seq DESC LIMIT 1
-    `).get(roomId);
-    if (!restart) return { restart_seq: 0, goals: [], blockers: [] };
+    // Split by equality on event_type so SQLite uses the covering (room_id, event_type, event_seq)
+    // index instead of scanning every room event backwards on (room_id, event_seq).
+    const restart = this.db.prepare<[string, string], { event_seq: number | null }>(`
+      SELECT MAX(event_seq) AS event_seq FROM (
+        SELECT MAX(event_seq) AS event_seq FROM room_events WHERE room_id = ? AND event_type = 'room_reopened'
+        UNION ALL
+        SELECT MAX(event_seq) AS event_seq FROM room_events WHERE room_id = ? AND event_type = 'room_resumed'
+      )
+    `).get(roomId, roomId);
+    if (!restart?.event_seq) return { restart_seq: 0, goals: [], blockers: [] };
     const restart_seq = restart.event_seq;
     const cleared = this.db.prepare<[string, number], { id: string }>(`
       SELECT CASE WHEN event_type IN ('goal_added', 'goal_confirmed') THEN json_extract(payload_json, '$.goal_id')
