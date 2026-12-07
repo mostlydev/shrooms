@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ProtocolError } from "./errors.js";
 import { readKeeperRegistrations, registeredByProcess, type KeeperProcess, type KeeperRegistration } from "./keeper-link.js";
@@ -91,20 +92,20 @@ interface Queryable {
  * rename commits in the rooms database alone, so a record that has not caught
  * up yet is still shown under the keeper's one current name.
  */
-function keeperViews(db: Queryable, rows: KeeperRow[], registrations: KeeperRegistration[]): ServerKeeper[] {
+function keeperViews(db: Queryable, rows: KeeperRow[], registrations: KeeperRegistration[], hostId: string): ServerKeeper[] {
   const processes = new Map<string, KeeperProcess[]>();
   for (const row of db.prepare<[], KeeperProcess & { worker_id: string }>(KEEPER_PROCESSES).all()) {
     processes.set(row.worker_id, [...(processes.get(row.worker_id) ?? []), row]);
   }
   return rows.map((row) => {
     const own = processes.get(row.worker_id) ?? [];
-    const registration = own.length ? registrations.find(entry => registeredByProcess(entry, own)) : undefined;
+    const registration = own.length ? registrations.find(entry => registeredByProcess(entry, hostId, own)) : undefined;
     return view(row, registration?.alias ?? null);
   }).filter((keeper): keeper is ServerKeeper => keeper !== null);
 }
 
 /** Every keeper the server runs. Read-only: it creates no server state and answers nothing when there is none. */
-export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = process.env): ServerKeeper[] {
+export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = process.env, hostId: string = os.hostname()): ServerKeeper[] {
   let database: string;
   try {
     const snapshot = readServerSnapshot(dataDir, { env });
@@ -123,7 +124,7 @@ export function listServerKeepers(dataDir: string, env: NodeJS.ProcessEnv = proc
         // A server that has not restarted since the update has no title column yet.
         rows = db.prepare<[], KeeperRow>(KEEPER_ROWS.replace(" k.remote_title,", "")).all();
       }
-      return keeperViews(db, rows, readKeeperRegistrations(dataDir));
+      return keeperViews(db, rows, readKeeperRegistrations(dataDir), hostId);
     } finally {
       db.close();
     }
@@ -143,14 +144,21 @@ function openStore(dataDir: string, env: NodeJS.ProcessEnv): ServerStore {
   return new ServerStore(serverDatabasePath(prepareServerRoot(dataDir, env).dir));
 }
 
+/** Where the registrations are read, and which machine's count as the server's own. */
+interface Where { dataDir: string; hostId: string }
+
+function here(dataDir: string, hostId?: string): Where {
+  return { dataDir, hostId: hostId ?? os.hostname() };
+}
+
 /**
  * The server's keepers inside a server write, with each record brought up to
  * the name its registration carries: a rename that was interrupted after the
  * rooms database took it is finished here.
  */
-function keepersInStore(store: ServerStore, dataDir: string): ServerKeeper[] {
+function keepersInStore(store: ServerStore, where: Where): ServerKeeper[] {
   const rows = store.db.prepare<[], KeeperRow>(KEEPER_ROWS).all();
-  const keepers = keeperViews(store.db, rows, readKeeperRegistrations(dataDir));
+  const keepers = keeperViews(store.db, rows, readKeeperRegistrations(where.dataDir), where.hostId);
   for (const keeper of keepers) {
     const recorded = recordedAlias(rows.find(row => row.worker_id === keeper.worker_id)!);
     if (recorded && recorded !== keeper.alias) store.renameKeeper(keeper.worker_id, recorded, keeper.alias, "server", new Date().toISOString());
@@ -159,9 +167,9 @@ function keepersInStore(store: ServerStore, dataDir: string): ServerKeeper[] {
 }
 
 /** The keeper with this name. A renamed keeper keeps the record it started with, so the name is never read from the record's id. */
-function current(store: ServerStore, dataDir: string, alias: string): ServerKeeper | null {
+function current(store: ServerStore, where: Where, alias: string): ServerKeeper | null {
   const name = keeperOpenAlias(alias);
-  return keepersInStore(store, dataDir).find(keeper => keeper.alias === name) ?? null;
+  return keepersInStore(store, where).find(keeper => keeper.alias === name) ?? null;
 }
 
 function ensureFolder(folder: string): void {
@@ -183,6 +191,8 @@ export interface StartServerKeeperInput {
   remote?: boolean;
   /** The alias's registered inbox, if any: whether its session is alive. */
   registration: { reachable: boolean } | null;
+  /** This machine's id in the rooms database; the system's own by default. */
+  hostId?: string;
   roomCovers: (folder: string) => boolean;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
@@ -201,9 +211,6 @@ export function startServerKeeper(dataDir: string, input: StartServerKeeperInput
     throw new ProtocolError("invalid_input",
       `The server can start a Claude keeper only. For ${input.harness}, open a session yourself: rooms keeper open ${alias} --harness ${input.harness}.`);
   }
-  if (alias.length > MAX_ALIAS) {
-    throw new ProtocolError("invalid_input", `A server-run keeper's name holds up to ${MAX_ALIAS} characters.`);
-  }
   const at = (input.now ?? (() => new Date().toISOString()))();
   const store = openStore(dataDir, env);
   try {
@@ -217,17 +224,23 @@ export function startServerKeeper(dataDir: string, input: StartServerKeeperInput
 function startInStore(store: ServerStore, dataDir: string, input: StartServerKeeperInput, env: NodeJS.ProcessEnv,
   alias: string, at: string): { status: "started" | "resumed" | "running"; keeper: ServerKeeper } {
   {
-    const workerId = serverKeeperWorkerId(alias);
-    const existing = current(store, dataDir, alias);
+    const where = here(dataDir, input.hostId);
+    const existing = current(store, where, alias);
     if (existing) {
       if (existing.desired === "stopped") {
         throw new ProtocolError("target_active", `Keeper ${alias} is still stopping. Try again in a few seconds.`);
       }
       if (existing.desired === "running" && !existing.hold_reason) return { status: "running", keeper: existing };
       // Paused or held: the same session and remote entry continue.
-      requestWorkerControl(store, "resume", workerId, input.actor, at);
-      return { status: "resumed", keeper: current(store, dataDir, alias)! };
+      // A renamed keeper keeps the record it started with, so the record is the one found, never one named after the alias.
+      requestWorkerControl(store, "resume", existing.worker_id, input.actor, at);
+      return { status: "resumed", keeper: current(store, where, alias)! };
     }
+    // Only a new record is named after its alias, so only a new name has to fit a worker name.
+    if (alias.length > MAX_ALIAS) {
+      throw new ProtocolError("invalid_input", `A server-run keeper's name holds up to ${MAX_ALIAS} characters.`);
+    }
+    const workerId = serverKeeperWorkerId(alias);
     if (store.worker(workerId)) {
       // Either some other worker, or the record of a keeper that started with this name and was renamed since.
       throw new ProtocolError("invalid_input", `The server already has a record named ${workerId}. Choose another name.`);
@@ -256,12 +269,12 @@ function startInStore(store: ServerStore, dataDir: string, input: StartServerKee
     };
     preflightWorkerExecutable(spec);
     store.addWorker(spec, input.actor, at);
-    return { status: "started", keeper: current(store, dataDir, alias)! };
+    return { status: "started", keeper: current(store, where, alias)! };
   }
 }
 
-function existingKeeper(store: ServerStore, dataDir: string, alias: string): ServerKeeper {
-  const keeper = current(store, dataDir, alias);
+function existingKeeper(store: ServerStore, where: Where, alias: string): ServerKeeper {
+  const keeper = current(store, where, alias);
   if (!keeper) {
     throw new ProtocolError("unknown_target",
       `The server runs no keeper named ${keeperOpenAlias(alias)}. \`rooms keeper list\` shows every keeper; a desktop keeper is stopped by closing its session.`);
@@ -270,11 +283,11 @@ function existingKeeper(store: ServerStore, dataDir: string, alias: string): Ser
 }
 
 /** Asks the server to stop a keeper. Once its process is gone the server unregisters its inbox and forgets it. */
-export function stopServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string }): ServerKeeper {
+export function stopServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string; hostId?: string }): ServerKeeper {
   const store = openStore(dataDir, input.env ?? process.env);
   try {
     return store.transaction(() => {
-      const keeper = existingKeeper(store, dataDir, input.alias);
+      const keeper = existingKeeper(store, here(dataDir, input.hostId), input.alias);
       requestWorkerControl(store, "stop", keeper.worker_id, input.actor, (input.now ?? (() => new Date().toISOString()))());
       return { ...keeper, desired: "stopped" as const };
     });
@@ -284,11 +297,11 @@ export function stopServerKeeper(dataDir: string, input: { alias: string; actor:
 }
 
 /** Restarts a keeper in the same session, so its conversation and remote entry continue. */
-export function restartServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string }): ServerKeeper {
+export function restartServerKeeper(dataDir: string, input: { alias: string; actor: string; env?: NodeJS.ProcessEnv; now?: () => string; hostId?: string }): ServerKeeper {
   const store = openStore(dataDir, input.env ?? process.env);
   try {
     return store.transaction(() => {
-      const keeper = existingKeeper(store, dataDir, input.alias);
+      const keeper = existingKeeper(store, here(dataDir, input.hostId), input.alias);
       // A keeper being stopped is about to be forgotten; bringing it back here would race that.
       if (keeper.desired === "stopped") {
         throw new ProtocolError("target_active", `Keeper ${keeper.alias} is stopping. Start it again with rooms keeper start ${keeper.alias} once it is gone.`);
@@ -296,7 +309,7 @@ export function restartServerKeeper(dataDir: string, input: { alias: string; act
       const at = (input.now ?? (() => new Date().toISOString()))();
       if (keeper.desired !== "running" || keeper.hold_reason) requestWorkerControl(store, "resume", keeper.worker_id, input.actor, at);
       else requestWorkerControl(store, "restart", keeper.worker_id, input.actor, at);
-      return current(store, dataDir, input.alias)!;
+      return current(store, here(dataDir, input.hostId), input.alias)!;
     });
   } finally {
     store.close();
@@ -329,7 +342,7 @@ function storeForRename(dataDir: string, env: NodeJS.ProcessEnv): ServerStore | 
  */
 export function renameKeeperRecord(dataDir: string, input: {
   alias: string; newAlias: string; actor: string; renameRegistration: (from: string, to: string) => void;
-  env?: NodeJS.ProcessEnv; now?: () => string;
+  env?: NodeJS.ProcessEnv; now?: () => string; hostId?: string;
 }): ServerKeeper | null {
   const from = input.alias.trim().toLowerCase();
   const next = keeperOpenAlias(input.newAlias);
@@ -340,7 +353,8 @@ export function renameKeeperRecord(dataDir: string, input: {
   }
   try {
     return store.transaction(() => {
-      const keepers = keepersInStore(store, dataDir);
+      const where = here(dataDir, input.hostId);
+      const keepers = keepersInStore(store, where);
       const keeper = keepers.find(entry => entry.alias === from) ?? null;
       if (keeper && next === keeper.alias) throw new ProtocolError("invalid_input", `The keeper is already called ${next}.`);
       if (keepers.some(entry => entry.alias === next)) throw new ProtocolError("keeper_alias_in_use", `Another keeper is already called ${next}.`);
@@ -359,7 +373,7 @@ export function renameKeeperRecord(dataDir: string, input: {
       input.renameRegistration(from, next);
       if (!keeper) return null;
       store.renameKeeper(keeper.worker_id, keeper.alias, next, input.actor, (input.now ?? (() => new Date().toISOString()))());
-      return keepersInStore(store, dataDir).find(entry => entry.worker_id === keeper.worker_id)!;
+      return keepersInStore(store, where).find(entry => entry.worker_id === keeper.worker_id)!;
     });
   } finally {
     store.close();

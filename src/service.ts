@@ -5795,7 +5795,7 @@ export class TalkingStickService {
   /** Whether one of these local Claude processes, each paired with its own session, made this registration. */
   private serverKeeperProcess(inbox: KeeperInboxRow,
     processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): boolean {
-    return inbox.host_id === this.hostId && registeredByProcess(inbox, processes);
+    return registeredByProcess(inbox, this.hostId, processes);
   }
 
   /** The alias on the inbox one of these server processes registered, or null when none of them has registered. */

@@ -14,15 +14,19 @@ export interface KeeperProcess {
 
 export interface KeeperRegistration {
   alias: string;
+  host_id: string;
   transport: string;
   harness_session_id: string;
   pid: number | null;
   process_started_at: string | null;
 }
 
-/** Whether one of these Claude processes, each paired with its own session, made this registration. */
-export function registeredByProcess(inbox: Omit<KeeperRegistration, "alias">, processes: ReadonlyArray<KeeperProcess>): boolean {
-  if (inbox.transport !== "claude_inbox") return false;
+/**
+ * Whether one of this machine's Claude processes, each paired with its own session, made this registration.
+ * A registration from another machine is never the server's own, whatever its session and process say.
+ */
+export function registeredByProcess(inbox: Omit<KeeperRegistration, "alias">, hostId: string, processes: ReadonlyArray<KeeperProcess>): boolean {
+  if (inbox.host_id !== hostId || inbox.transport !== "claude_inbox") return false;
   const started = (inbox.process_started_at ?? "").trim();
   return processes.some(process => inbox.harness_session_id === `harness:${process.session_id}` &&
     inbox.pid === process.pid && started !== "" && started === process.process_started_at.trim());
@@ -37,7 +41,7 @@ export function readKeeperRegistrations(dataDir: string): KeeperRegistration[] {
     const table = db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'keeper_inboxes'").get();
     if (!table) return [];
     return db.prepare<[], KeeperRegistration>(
-      "SELECT alias, transport, harness_session_id, pid, process_started_at FROM keeper_inboxes").all();
+      "SELECT alias, host_id, transport, harness_session_id, pid, process_started_at FROM keeper_inboxes").all();
   } finally {
     db.close();
   }

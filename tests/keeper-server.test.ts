@@ -20,7 +20,8 @@ import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { TalkingStickService } from "../src/service.js";
 
-const HOST = "fixture-host";
+// The server counts a registration as its own only on this machine, so the fixture is this machine.
+const HOST = os.hostname();
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
@@ -273,6 +274,40 @@ describe("renaming a keeper", () => {
     stopServerKeeper(f.dataDir, { alias: "gamma", actor: "human:op", env: f.env });
     expect(() => rename(f, "gamma", "delta")).toThrow("is stopping and cannot be renamed");
     expect(() => f.service.renameKeeper({ alias: "fresh-desk", new_alias: "bureau", agent_id: "claude:other" })).toThrow("Only the operator renames");
+  });
+
+  test("a renamed keeper that is held is taken up again by Start under its new name, however long that name is", () => {
+    const f = setup();
+    const workerId = serverRun(f, "night-desk", 4301);
+    const long = "a-keeper-name-that-is-forty-eight-characters-lon";
+    expect(long.length).toBeGreaterThan(41);
+    expect(rename(f, "night-desk", long).alias).toBe(long);
+    f.store.hold(workerId, "bootstrap_failed", "t");
+    expect(listServerKeepers(f.dataDir, f.env)[0]).toMatchObject({ alias: long, hold_reason: "bootstrap_failed" });
+    // Start finds the record the keeper started with; it neither looks for one named after the new alias nor measures it as a new one.
+    const resumed = f.start(long);
+    expect(resumed).toMatchObject({ status: "resumed", keeper: { alias: long, worker_id: workerId } });
+    expect(f.store.worker(workerId)).toMatchObject({ desired: "running", hold_reason: null });
+    expect(f.store.worker(`keeper-${long}`)).toBeNull();
+    // A new keeper's name still has to fit a worker name.
+    expect(() => f.start("another-keeper-name-of-forty-five-characters-")).toThrow("holds up to 41 characters");
+  });
+
+  test("a registration from another machine is never the server's own, and its name still counts as taken", () => {
+    const f = setup();
+    const workerId = serverRun(f, "night-desk", 4301);
+    // The same Claude session, pid and start stamp, registered on another machine under another name.
+    f.service.db.prepare("UPDATE keeper_inboxes SET host_id = 'another-machine', alias = 'elsewhere' WHERE alias = 'night-desk'").run();
+    expect(f.service.serverKeeperAlias(f.store.generationProcesses(workerId))).toBeNull();
+    expect(listServerKeepers(f.dataDir, f.env)).toMatchObject([{ alias: "night-desk", registered: false }]);
+    // A server write does not copy the foreign name into the record either.
+    expect(restartServerKeeper(f.dataDir, { alias: "night-desk", actor: "human:op", env: f.env })).toMatchObject({ alias: "night-desk", registered: false });
+    expect(recorded(f, workerId)).toBe("night-desk");
+    expect(() => rename(f, "night-desk", "day-desk")).toThrow("has not registered yet");
+    // The foreign registration's name is still a keeper's name: nothing is started under it or renamed to it.
+    expect(() => f.start("elsewhere")).toThrow("A keeper named elsewhere is already registered");
+    desktop(f, "desk");
+    expect(() => rename(f, "desk", "elsewhere")).toThrow("Another keeper is already called elsewhere");
   });
 
   test("server records that cannot be read refuse the rename instead of passing for no server", () => {
