@@ -1089,6 +1089,8 @@ test("shared chat addressing mirrors tt chat mentions, interrupts, code spans, k
   };
   const atAll = client.getChatCompletions({ line: "@", cursor: 1 }, ctx);
   expect(atAll.map(item => item.label)).toEqual(["@claude", "@codex", "@desk", "@spare", "@everyone"]);
+  // Live members drop the redundant "message agent" hint text.
+  expect(atAll.filter(item => item.kind === "member").map(item => item.description)).toEqual(["", ""]);
   expect(client.getChatCompletions({ line: "user@c", cursor: 6 }, ctx)).toEqual([]);
   expect(client.getChatCompletions({ line: "`@c", cursor: 3 }, ctx)).toEqual([]);
   expect(client.getChatCompletions({ line: "!@co", cursor: 4 }, ctx).map(item => item.draft.line)).toEqual(["!@codex "]);
@@ -1164,15 +1166,17 @@ test("shared chat addressing matches tt chat roster parity and enforces prefix/b
   expect(client.resolveChatTargets(["claude"], livePlusLost, [])).toEqual({ kind: "members", agent_ids: ["claude:1111aaaa"] });
   expect(client.resolveChatTargets(["claude:2222bbbb"], livePlusLost, [])).toEqual({ kind: "members", agent_ids: ["claude:2222bbbb"] });
   expect(client.resolveChatTargets(["grok"], livePlusLost, [])).toEqual({ kind: "members", agent_ids: ["grok:3333cccc"] });
-  // Completions disambiguate without changing destinations.
+  // Completions display short portal labels while inserting exact unambiguous tokens without changing destinations.
   const liveLostComp = client.getChatCompletions({ line: "@", cursor: 1 }, { room: livePlusLost, rooms: [livePlusLost], archivedRooms: [], keepers: [] });
-  expect(liveLostComp.filter(item => item.kind === "member").map(item => item.label)).toEqual(["@claude", "@claude:2222bbbb", "@grok"]);
+  expect(liveLostComp.filter(item => item.kind === "member").map(item => item.label)).toEqual(["@claude 1111", "@claude 2222", "@grok"]);
+  expect(liveLostComp.filter(item => item.kind === "member").map(item => item.draft.line)).toEqual(["@claude ", "@claude:2222bbbb ", "@grok "]);
+  expect(liveLostComp.filter(item => item.kind === "member").map(item => item.description)).toEqual(["", "lost · message held", "lost · message held"]);
   for (const item of liveLostComp.filter(i => i.kind === "member")) {
     const parsed = client.parseChatInput(item.draft.line + "hi") as { to: string[] };
     expect(client.resolveChatTargets(parsed.to, livePlusLost, [])).toEqual({ kind: "members", agent_ids: [item.agentId] });
   }
 
-  // 2 live claudes -> @claude fans out to both (identical to resolveChatRecipients), while completions disambiguate to exact ids.
+  // 2 live claudes -> @claude fans out to both (identical to resolveChatRecipients), while completions display short labels and insert exact ids.
   const twoLiveRoom: Room = {
     id: "room-two",
     name: "two",
@@ -1187,7 +1191,8 @@ test("shared chat addressing matches tt chat roster parity and enforces prefix/b
     agent_ids: (resolveChatRecipients(["claude"], consoleMembers, "human:op") as { agent_ids: string[] }).agent_ids
   });
   const twoLiveComp = client.getChatCompletions({ line: "@", cursor: 1 }, { room: twoLiveRoom, rooms: [twoLiveRoom], archivedRooms: [], keepers: [] });
-  expect(twoLiveComp.filter(item => item.kind === "member").map(item => item.label)).toEqual(["@claude:1111aaaa", "@claude:2222bbbb"]);
+  expect(twoLiveComp.filter(item => item.kind === "member").map(item => item.label)).toEqual(["@claude 1111", "@claude 2222"]);
+  expect(twoLiveComp.filter(item => item.kind === "member").map(item => item.draft.line)).toEqual(["@claude:1111aaaa ", "@claude:2222bbbb "]);
   for (const item of twoLiveComp.filter(i => i.kind === "member")) {
     const parsed = client.parseChatInput(item.draft.line + "hi") as { to: string[] };
     expect(client.resolveChatTargets(parsed.to, twoLiveRoom, [])).toEqual({ kind: "members", agent_ids: [item.agentId] });
@@ -1203,4 +1208,92 @@ test("shared chat addressing matches tt chat roster parity and enforces prefix/b
     ]
   };
   expect(client.resolveChatTargets(["claude"], twoLostRoom, [])).toMatchObject({ error: expect.stringContaining("More than one lost member") });
+});
+
+test("chat completions keep short labels by default and disambiguate colliding human or display_name labels", () => {
+  // Single human session stays short ("@alex", "alex").
+  const singleHuman: Room = {
+    id: "room-h1",
+    name: "alpha",
+    agents: [{ id: "human:alex:chat:aaaa1111", harness: "human", state: "idle" }]
+  };
+  const h1Ctx = { room: singleHuman, rooms: [singleHuman], archivedRooms: [], keepers: [] };
+  expect(client.getChatCompletions({ line: "@h", cursor: 2 }, h1Ctx).map(i => i.label)).toEqual(["@alex"]);
+  expect(client.getChatCompletions({ line: "/to h", cursor: 5 }, h1Ctx).map(i => i.label)).toEqual(["alex"]);
+  expect(client.getChatCompletions({ line: "/kick a", cursor: 7 }, h1Ctx).map(i => i.label)).toEqual(["alex"]);
+
+  // Two distinct sessions for the same person append the shortest unique session suffix across @, /to, and /kick.
+  const twoHumans: Room = {
+    id: "room-h2",
+    name: "alpha",
+    agents: [
+      { id: "human:alex:chat:aaaa1111", harness: "human", state: "idle" },
+      { id: "human:alex:chat:bbbb2222", harness: "human", state: "idle" }
+    ]
+  };
+  const h2Ctx = { room: twoHumans, rooms: [twoHumans], archivedRooms: [], keepers: [] };
+  const atHumans = client.getChatCompletions({ line: "@human", cursor: 6 }, h2Ctx);
+  expect(atHumans.map(i => i.label)).toEqual(["@alex aaaa", "@alex bbbb"]);
+  expect(atHumans.map(i => i.draft.line)).toEqual(["@human:alex:chat:aaaa1111 ", "@human:alex:chat:bbbb2222 "]);
+  for (const item of atHumans) {
+    const parsed = client.parseChatInput(item.draft.line + "hi") as { to: string[] };
+    expect(client.resolveChatTargets(parsed.to, twoHumans, [])).toEqual({ kind: "members", agent_ids: [item.agentId] });
+  }
+  const toHumans = client.getChatCompletions({ line: "/to human", cursor: 9 }, h2Ctx);
+  expect(toHumans.map(i => i.label)).toEqual(["alex aaaa", "alex bbbb"]);
+  expect(toHumans.map(i => i.draft.line)).toEqual(["/to human:alex:chat:aaaa1111 ", "/to human:alex:chat:bbbb2222 "]);
+  const kickHumans = client.getChatCompletions({ line: "/kick alex", cursor: 10 }, h2Ctx);
+  expect(kickHumans.map(i => i.label)).toEqual(["alex aaaa", "alex bbbb"]);
+  expect(kickHumans.map(i => i.draft.line)).toEqual(["/kick human:alex:chat:aaaa1111 ", "/kick human:alex:chat:bbbb2222 "]);
+
+  // Same trailing hash on different session kinds falls back to the session-kind remainder; base + session stays minimal.
+  const mixedHumans: Room = {
+    id: "room-h3",
+    name: "alpha",
+    agents: [
+      { id: "human:alex:chat:aaaa1111", harness: "human", state: "idle" },
+      { id: "human:alex:portal:aaaa1111", harness: "human", state: "idle" }
+    ]
+  };
+  const mixedAt = client.getChatCompletions({ line: "@human", cursor: 6 }, { room: mixedHumans, rooms: [mixedHumans], archivedRooms: [], keepers: [] });
+  expect(mixedAt.map(i => i.label)).toEqual(["@alex chat", "@alex port"]);
+
+  // Colliding display_name vs human username also disambiguates.
+  const displayClash: Room = {
+    id: "room-h4",
+    name: "alpha",
+    agents: [
+      { id: "claude:1111aaaa", harness: "claude", display_name: "alex", state: "idle" },
+      { id: "human:alex:chat:2222bbbb", harness: "human", state: "idle" }
+    ]
+  };
+  const clashAt = client.getChatCompletions({ line: "@", cursor: 1 }, { room: displayClash, rooms: [displayClash], archivedRooms: [], keepers: [] })
+    .filter(i => i.kind === "member");
+  expect(clashAt.map(i => i.label)).toEqual(["@alex 1111", "@alex 2222"]);
+
+  // Global reservation prevents generated suffixes from colliding with existing multi-agent harness labels across @, /to, and /kick.
+  const globalClash: Room = {
+    id: "room-h5",
+    name: "alpha",
+    agents: [
+      { id: "human:claude:chat:aaaa1111", harness: "human", state: "idle" },
+      { id: "human:claude:chat:bbbb2222", harness: "human", state: "idle" },
+      { id: "claude:aaaa3333", harness: "claude", state: "idle" },
+      { id: "claude:cccc4444", harness: "claude", state: "idle" }
+    ]
+  };
+  const globalCtx = { room: globalClash, rooms: [globalClash], archivedRooms: [], keepers: [] };
+  const globalAt = client.getChatCompletions({ line: "@", cursor: 1 }, globalCtx).filter(i => i.kind === "member");
+  expect(globalAt.map(i => i.label)).toEqual(["@claude aaaa1", "@claude bbbb", "@claude aaaa", "@claude cccc"]);
+  expect(new Set(globalAt.map(i => i.label.toLowerCase())).size).toBe(4);
+  for (const item of globalAt) {
+    const parsed = client.parseChatInput(item.draft.line + "hi") as { to: string[] };
+    expect(client.resolveChatTargets(parsed.to, globalClash, [])).toEqual({ kind: "members", agent_ids: [item.agentId] });
+  }
+  const globalTo = client.getChatCompletions({ line: "/to ", cursor: 4 }, globalCtx).filter(i => i.kind === "member");
+  expect(globalTo.map(i => i.label)).toEqual(["claude aaaa1", "claude bbbb", "claude aaaa", "claude cccc"]);
+  expect(new Set(globalTo.map(i => i.label.toLowerCase())).size).toBe(4);
+  const globalKick = client.getChatCompletions({ line: "/kick ", cursor: 6 }, globalCtx).filter(i => i.kind === "member");
+  expect(globalKick.map(i => i.label)).toEqual(["claude aaaa1", "claude bbbb", "claude aaaa", "claude cccc"]);
+  expect(new Set(globalKick.map(i => i.label.toLowerCase())).size).toBe(4);
 });

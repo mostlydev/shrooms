@@ -1709,20 +1709,124 @@
     return exact;
   }
 
+  function sessionDisambiguator(agentId, baseLabel) {
+    var exact = String(agentId || "");
+    var parts = splitId(exact);
+    var rest = parts.rest || "";
+    var baseLower = String(baseLabel || "").toLowerCase();
+    var afterBase = rest;
+    if (baseLower && rest.toLowerCase() === baseLower) {
+      afterBase = "";
+    } else if (baseLower && rest.toLowerCase().indexOf(baseLower + ":") === 0) {
+      afterBase = rest.slice(baseLabel.length + 1);
+    }
+    var segs = afterBase ? afterBase.split(":").filter(Boolean) : [];
+    var tail = segs.length > 0 ? segs[segs.length - 1] : "";
+    return { exact: exact, rest: afterBase, tail: tail };
+  }
+
+  function findUniqueLabel(baseLabel, value, peerValues, reserved) {
+    if (!value) return "";
+    for (var length = Math.min(MIN_SUFFIX, value.length); length <= value.length; length += 1) {
+      var prefix = value.slice(0, length);
+      var candidate = baseLabel + " " + prefix;
+      if (reserved[candidate.toLowerCase()]) continue;
+      var clash = false;
+      for (var i = 0; i < peerValues.length; i += 1) {
+        if (peerValues[i] && peerValues[i].slice(0, length).toLowerCase() === prefix.toLowerCase()) {
+          clash = true;
+          break;
+        }
+      }
+      if (!clash) return candidate;
+    }
+    return "";
+  }
+
+  function disambiguateMemberLabels(items) {
+    var groups = Object.create(null);
+    items.forEach(function (item) {
+      var key = String(item.baseLabel || "").toLowerCase();
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(item);
+    });
+    var result = Object.create(null);
+    var reserved = Object.create(null);
+    var collidingKeys = [];
+    // Reserve all stable (non-colliding) labels globally before generating suffixes.
+    Object.keys(groups).forEach(function (key) {
+      var group = groups[key];
+      if (group.length <= 1) {
+        if (group[0]) {
+          result[group[0].agentId] = group[0].baseLabel;
+          reserved[String(group[0].baseLabel || "").toLowerCase()] = true;
+        }
+      } else {
+        collidingKeys.push(key);
+      }
+    });
+    collidingKeys.forEach(function (key) {
+      var group = groups[key];
+      var infos = group.map(function (item) {
+        return { item: item, info: sessionDisambiguator(item.agentId, item.baseLabel) };
+      });
+      infos.forEach(function (entry, idx) {
+        var peers = infos.filter(function (_, otherIdx) { return otherIdx !== idx; });
+        var label = findUniqueLabel(
+          entry.item.baseLabel,
+          entry.info.tail,
+          peers.map(function (p) { return p.info.tail; }),
+          reserved
+        );
+        if (!label) {
+          label = findUniqueLabel(
+            entry.item.baseLabel,
+            entry.info.rest,
+            peers.map(function (p) { return p.info.rest; }),
+            reserved
+          );
+        }
+        if (!label && !reserved[String(entry.item.baseLabel || "").toLowerCase()]) {
+          label = entry.item.baseLabel;
+        }
+        if (!label || reserved[label.toLowerCase()]) {
+          label = entry.item.agentId;
+        }
+        reserved[label.toLowerCase()] = true;
+        result[entry.item.agentId] = label;
+      });
+    });
+    return result;
+  }
+
   function memberCompletionNames(room) {
     var agents = room && Array.isArray(room.agents) ? room.agents : [];
-    var entries = [];
+    var prepared = [];
     agents.forEach(function (agent) {
       var exact = String(agent.id || "");
       if (!exact) return;
       var token = memberMentionName(agent, room);
-      var desc = agent.state === "lost" ? "lost member · message held" : "message agent";
+      var baseLabel = (agent.display_name && token.toLowerCase() === String(agent.display_name).toLowerCase())
+        ? String(agent.display_name)
+        : memberLabel(agent, room);
+      prepared.push({ agent: agent, exact: exact, token: token, baseLabel: baseLabel || token || exact });
+    });
+    var labels = disambiguateMemberLabels(prepared.map(function (item) {
+      return { agentId: item.exact, baseLabel: item.baseLabel };
+    }));
+    var entries = [];
+    prepared.forEach(function (item) {
+      var agent = item.agent;
+      var exact = item.exact;
+      var token = item.token;
+      var displayLabel = labels[exact] || item.baseLabel;
+      var desc = agent.state === "lost" ? "lost · message held" : "";
       var hasShort = Boolean(token) && token.toLowerCase() !== exact.toLowerCase();
       if (token) {
-        entries.push({ name: token, shortName: token, agentId: exact, kind: "member", description: desc });
+        entries.push({ name: token, shortName: token, displayLabel: displayLabel || token, agentId: exact, kind: "member", description: desc });
       }
       if (hasShort && CHAT_VALID_NAME_RE.test(exact)) {
-        entries.push({ name: exact, shortName: token, agentId: exact, kind: "member", fullOnly: true, description: desc });
+        entries.push({ name: exact, shortName: token, displayLabel: displayLabel || token, agentId: exact, kind: "member", fullOnly: true, description: desc });
       }
     });
     return entries;
@@ -1945,11 +2049,18 @@
     if (kick && room) {
       var kmTyped = kick[2].toLowerCase();
       var kmTail = after.replace(/^\S*/, "");
-      return (Array.isArray(room.agents) ? room.agents : []).filter(function (a) {
-        return String(a.id || "").toLowerCase().indexOf(kmTyped) === 0 || memberLabel(a, room).toLowerCase().indexOf(kmTyped) === 0;
+      var kickAgents = Array.isArray(room.agents) ? room.agents : [];
+      var kickLabels = disambiguateMemberLabels(kickAgents.map(function (a) {
+        return { agentId: String(a.id || ""), baseLabel: memberLabel(a, room) };
+      }));
+      return kickAgents.filter(function (a) {
+        var id = String(a.id || "");
+        var display = String(kickLabels[id] || memberLabel(a, room));
+        return id.toLowerCase().indexOf(kmTyped) === 0 || display.toLowerCase().indexOf(kmTyped) === 0;
       }).map(function (a) {
-        var text = kick[1] + a.id + (/^\s/.test(kmTail) ? "" : " ");
-        return { label: String(a.id), description: memberLabel(a, room), kind: "member", agentId: a.id, draft: { line: text + kmTail, cursor: text.length } };
+        var id = String(a.id || "");
+        var text = kick[1] + id + (/^\s/.test(kmTail) ? "" : " ");
+        return { label: kickLabels[id] || memberLabel(a, room), description: a.state === "lost" ? "lost" : "", kind: "member", agentId: id, draft: { line: text + kmTail, cursor: text.length } };
       });
     }
 
@@ -1966,7 +2077,7 @@
         if (toSeen[lower] || lower.indexOf(toTyped) !== 0) return;
         toSeen[lower] = true;
         var text = toArg[1] + entry.name + (/^\s/.test(toTail) ? "" : " ");
-        toOut.push({ label: entry.name, description: entry.description, kind: "member", agentId: entry.agentId, draft: { line: text + toTail, cursor: text.length } });
+        toOut.push({ label: entry.displayLabel, description: entry.description, kind: "member", agentId: entry.agentId, draft: { line: text + toTail, cursor: text.length } });
       });
       keepers.forEach(function (k) {
         var alias = String(k.alias || "");
@@ -2010,7 +2121,7 @@
       if (seen[lower] || lower.indexOf(typed) !== 0) return;
       seen[lower] = true;
       var text = head + entry.name + (/^[\s,.;:!?)-]/.test(tail) ? "" : " ");
-      results.push({ label: mention[2] + entry.name, description: entry.description, kind: "member", agentId: entry.agentId, draft: { line: text + tail, cursor: text.length } });
+      results.push({ label: mention[2] + entry.displayLabel, description: entry.description, kind: "member", agentId: entry.agentId, draft: { line: text + tail, cursor: text.length } });
     });
     // Room's keeper first, then other registered keepers not shadowed by any room member or broadcast word.
     var sortedKeepers = keepers.slice().sort(function (a, b) {

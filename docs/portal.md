@@ -133,7 +133,7 @@ If the app cannot be opened, the panel shows the line to paste into a session yo
 **Start over** stops waiting for a keeper; it does not close a session that already opened
 or stop a keeper already starting on the server. The same thing from a terminal: `rooms keeper open <name>`.
 
-To change a room's keeper later, choose **Change keeper** in the room's **⋯** menu or drag the room onto another ring.
+To change a room's keeper later, choose a keeper under **Change keeper** in the room's **⋯** menu (choosing assigns at once and moves the room on the map) or drag the room onto another ring.
 **Unassign** in a keeper's menu takes a room away from it and leaves the keeper registered.
 
 ## Remove a keeper

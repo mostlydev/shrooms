@@ -440,9 +440,11 @@
   function holdLines(hold) {
     if (!hold) return [];
     var lines = [];
-    if (hold.reason) lines.push({ text: "Held: " + hold.reason, cls: "is-held" });
     if (hold.folder_missing) lines.push({ text: "Folder missing: the worker's folder is gone, so it cannot run.", cls: "is-folder-missing" });
-    if (hold.stale) lines.push({ text: "Stale: " + staleText(hold).replace(/^stale: /, ""), cls: "is-held" });
+    var parts = [];
+    if (hold.reason) parts.push(hold.reason);
+    if (hold.stale) parts.push(staleText(hold).replace(/^stale:\s*/i, ""));
+    if (parts.length) lines.push({ text: parts.join(" · "), cls: "is-held" });
     if (!lines.length) lines.push({ text: "Held", cls: "is-held" });
     return lines;
   }
@@ -971,8 +973,24 @@
     return list(list(objects).find(function (entry) { return entry.id === target.id; })?.menu);
   }
 
+  function managementRemedy(target) {
+    if (!target) return "";
+    if (target.kind === "member") {
+      var room = roomById(target.room);
+      var agent = room ? list(room.agents).find(function (entry) { return entry.id === target.id; }) : null;
+      var worker = agent ? workerFor(agent) : null;
+      return agent && worker && (agent.hold || worker.hold) && str(worker.remedy) ? str(worker.remedy) : "";
+    }
+    if (target.kind === "worker") {
+      var w = data.workers.get(target.id) || null;
+      return w && w.hold && str(w.remedy) ? str(w.remedy) : "";
+    }
+    return "";
+  }
+
   function hasManagement(target) {
-    return managementItems(target).length > 0 || (target.kind === "room" && target.sheet && Boolean(roomById(target.room)));
+    return managementItems(target).length > 0 || Boolean(managementRemedy(target)) ||
+      (target.kind === "room" && target.sheet && Boolean(roomById(target.room)));
   }
 
   function managementKey(target) {
@@ -993,9 +1011,10 @@
     var target = ui.manage.target;
     var key = managementKey(target);
     var items = managementItems(target);
+    var remedyCmd = managementRemedy(target);
     var room = target.kind === "room" && (items.length || target.sheet) ? roomById(target.room) : null;
     var opener = keyed.get(ui.manage.opener);
-    if ((!items.length && !room) || (ui.manage.opener && !opener)) {
+    if ((!items.length && !room && !remedyCmd) || (ui.manage.opener && !opener)) {
       closeManagement();
       managementBox.hidden = true;
       renderManagementNotice();
@@ -1010,8 +1029,40 @@
       if (result?.ok && ui.manage && managementKey(ui.manage.target) === key) closeManagement();
     }) : null;
     renderManagementNotice();
-    managementBox.hidden = !actions && !room;
+    managementBox.hidden = !actions && !room && !remedyCmd;
     if (actions) managementBox.appendChild(actions);
+    if (remedyCmd) {
+      var copyBtn = el("button", "pill-btn", "Copy CLI command");
+      copyBtn.type = "button";
+      copyBtn.title = remedyCmd;
+      copyBtn.setAttribute("aria-label", "Copy CLI command: " + remedyCmd);
+      keep(copyBtn, "copy-remedy:" + key);
+      copyBtn.addEventListener("click", function () {
+        var startedMenu = ui.manage;
+        var openerKey = startedMenu ? startedMenu.opener : null;
+        function finish(notice) {
+          ui.managementNotice = notice;
+          if (startedMenu && ui.manage === startedMenu) {
+            closeManagement();
+            renderManagement();
+            if (openerKey) focusKey(openerKey);
+          } else {
+            renderManagementNotice();
+          }
+        }
+        var clip = root.navigator && root.navigator.clipboard;
+        if (clip && typeof clip.writeText === "function") {
+          Promise.resolve(clip.writeText(remedyCmd)).then(function () {
+            finish("Copied CLI command");
+          }, function () {
+            finish("CLI command: " + remedyCmd);
+          });
+        } else {
+          finish("CLI command: " + remedyCmd);
+        }
+      });
+      managementBox.appendChild(copyBtn);
+    }
     if (room && ui.roomId !== target.room && items.some(function (item) {
       return (item.action === "room.delete" || item.action === "room.archive") && /members?|workers?/.test(item.reason || "");
     })) {
@@ -1107,12 +1158,12 @@
     return show;
   }
 
-  function managementTrigger(target) {
+  function managementTrigger(target, keyPrefix) {
     var button = el("button", "pill-btn management-trigger", "⋯");
     button.type = "button";
     button.title = target.label + " actions";
     button.setAttribute("aria-label", button.title);
-    keep(button, "manage-trigger:" + managementKey(target));
+    keep(button, (keyPrefix || "manage-trigger:") + managementKey(target));
     var show = wireManagement(button, target);
     if (!show) return null;
     button.addEventListener("click", function (event) {
@@ -1340,6 +1391,7 @@
       var kind = NEED_KINDS[need.kind] || UNKNOWN_NEED;
       var item = el("li", "need is-" + kind.cls + (need.informational ? " is-informational" : ""));
       item.setAttribute("data-need", String(index));
+      keep(item, "need-row:" + need.id);
       var room = roomById(need.room_id);
       var row = el(room ? "button" : "div", "need-summary");
       var glyph = svgEl("svg", { "class": "need-glyph", "viewBox": "0 0 16 16", "role": "img", "aria-label": kind.tag });
@@ -1364,6 +1416,8 @@
       item.appendChild(row);
 
       var blocker = dockBlocker(need, room);
+      var heldWorker = need.kind === "held_worker" ? data.workers.get(need.subject_id) || null : null;
+      if (heldWorker && str(heldWorker.remedy)) item.title = str(heldWorker.remedy);
       var fieldKey = blocker ? need.id : null;
       var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
       var actions = el("span", "need-actions");
@@ -1382,6 +1436,16 @@
         keep(button, name === "blocker.answer" && fieldKey ? "open-" + fieldKey : "need-action:" + need.id + ":" + name);
         actions.appendChild(button);
       });
+      if (heldWorker) {
+        var heldAgent = room ? list(room.agents).find(function (agent) {
+          return agent.worker_id === heldWorker.id;
+        }) || null : null;
+        var heldTarget = heldAgent
+          ? { kind: "member", room: room.id, id: heldAgent.id, label: Portal.memberLabel(heldAgent, room) }
+          : { kind: "worker", room: room ? room.id : "", id: heldWorker.id, label: heldWorker.id };
+        var heldMenu = managementRemedy(heldTarget) ? managementTrigger(heldTarget, "dock-manage:") : null;
+        if (heldMenu) actions.appendChild(heldMenu);
+      }
       if (actions.children.length) item.appendChild(actions);
       if (blocker) {
         var detail = dockBlockerBody(fieldKey, blocker, summary);
@@ -1400,8 +1464,20 @@
   }
 
   function dockBlockerBody(key, blocker, summary) {
-    var bodyText = str(blocker.body);
-    if (!bodyText || bodyText === summary) return null;
+    var bodyText = str(blocker.body).trim();
+    var summaryText = str(summary).trim();
+    if (!bodyText || bodyText === summaryText) return null;
+    if (summaryText && bodyText.indexOf(summaryText) === 0) {
+      var tail = bodyText.slice(summaryText.length);
+      if (/^[ \t]*[\r\n]/.test(tail)) {
+        bodyText = tail.replace(/^\s+/, "");
+      } else if (/^[\s.:;—–\-·]+/.test(tail)) {
+        bodyText = tail.replace(/^[\s.:;—–\-·]+/, "");
+      } else {
+        bodyText = "…" + tail.trim();
+      }
+      if (!bodyText) return null;
+    }
     var longText = bodyText.length > 180 || bodyText.split("\n").length > 3;
     var expanded = ui.expandedBlockers.has(key);
     var detail = el("div", "need-detail");
@@ -1415,6 +1491,7 @@
         if (expanded) ui.expandedBlockers.delete(key);
         else ui.expandedBlockers.add(key);
         render();
+        focusKey("blocker-more:" + key);
       });
       detail.appendChild(more);
     }
@@ -1899,6 +1976,10 @@
     }
     if (roomState(room) !== "open") status.textContent += " · room " + roomState(room);
     core.appendChild(status);
+    // Keep "← All rooms", Escape, and the backdrop for leaving the room; the core does not navigate.
+    core.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
     wireManagement(core, { kind: "room", room: room.id, id: room.id, label: room.name });
     focusLayer.appendChild(core);
 
@@ -1906,12 +1987,13 @@
       var spot = layout.members[i];
       var state = agentState(agent);
       var hold = agent.hold || null;
+      var isHeld = state === "held" || Boolean(hold);
       var label = Portal.memberLabel(agent, room);
       var line = memberLine(agent);
       var orb = el("button", "member-orb is-" + state + (hold && hold.folder_missing ? " is-folder-missing" : "") +
         (ui.memberId === agent.id ? " is-selected" : ""));
       orb.type = "button";
-      orb.title = Portal.memberDetail(agent);
+      orb.title = Portal.memberDetail(agent) + (isHeld && line ? " · " + line : "");
       orb.setAttribute("aria-pressed", ui.memberId === agent.id ? "true" : "false");
       orb.setAttribute("aria-label", label + ", " + state + (line ? ": " + line : ""));
       orb.style.setProperty("--sat-d", px(layout.satD));
@@ -1921,7 +2003,8 @@
       var disc = el("span", "member-disc");
       disc.appendChild(memberRing(agent));
       disc.appendChild(el("span", "member-label", label));
-      disc.appendChild(el("span", "member-state", state));
+      // For a held member, the amber ring carries the state on the orbit; the reason lives in the sheet.
+      if (!isHeld) disc.appendChild(el("span", "member-state", state));
       var queued = queuedOf(agent);
       if (queued) {
         var badge = el("span", "queued-badge", queued.count);
@@ -1929,7 +2012,7 @@
         disc.appendChild(badge);
       }
       orb.appendChild(disc);
-      if (line) orb.appendChild(el("span", "member-doing", line));
+      if (line && !isHeld) orb.appendChild(el("span", "member-doing", line));
       orb.addEventListener("click", function () { selectMember(agent.id); });
       focusLayer.appendChild(orb);
     });
@@ -1993,33 +2076,54 @@
     select.value = ui.keeperChoice !== null ? ui.keeperChoice : current;
     var chosenArgs = function () { return keeperAssignArgs(room.id, select.value || null); };
     var allowed = actionAvailable("keeper.assign");
-    var assign = el("button", "pill-btn", "Assign");
-    assign.type = "button";
-    keep(assign, "keeper-assign");
+    var assignArgs = chosenArgs();
+    var assignIntent = allowed ? intentOf("keeper.assign", assignArgs) : null;
+    var pending = Boolean(assignIntent && assignIntent.pending);
+    var canRetry = Boolean(allowed && retryFor("keeper.assign", assignArgs));
     if (allowed) {
-      showIntent(assign, "keeper.assign", chosenArgs(), "Assign");
+      select.disabled = pending;
       select.addEventListener("change", function () {
         ui.keeperChoice = select.value;
-        // "Try again" is offered only for the keeper that was asked for.
-        showIntent(assign, "keeper.assign", chosenArgs(), "Assign");
-      });
-      assign.addEventListener("click", function () {
         var args = chosenArgs();
-        if (args.alias === (room.keeper || null) && !retryFor("keeper.assign", args)) return;
-        requestAction("keeper.assign", args, function () { ui.keeperChoice = null; });
+        if (args.alias === (room.keeper || null) && !retryFor("keeper.assign", args)) {
+          renderManagement();
+          return;
+        }
+        requestAction("keeper.assign", args, function () {
+          ui.keeperChoice = null;
+          if (ui.manage && ui.manage.target.kind === "room" && ui.manage.target.room === room.id) closeManagement();
+        });
       });
-      var assignNote = noteFor("keeper.assign", chosenArgs());
+      if (canRetry) {
+        var retryBtn = el("button", "pill-btn", "Try again");
+        retryBtn.type = "button";
+        keep(retryBtn, "keeper-assign");
+        showIntent(retryBtn, "keeper.assign", assignArgs, "Try again");
+        retryBtn.addEventListener("click", function () {
+          var args = chosenArgs();
+          requestAction("keeper.assign", args, function () {
+            ui.keeperChoice = null;
+            if (ui.manage && ui.manage.target.kind === "room" && ui.manage.target.room === room.id) closeManagement();
+          });
+        });
+        change.appendChild(selectLabel);
+        change.appendChild(select);
+        change.appendChild(retryBtn);
+      } else {
+        change.appendChild(selectLabel);
+        change.appendChild(select);
+      }
+      section.appendChild(change);
+      var assignNote = pending ? "Assigning…" : noteFor("keeper.assign", assignArgs);
       if (assignNote) section.appendChild(el("p", "reason", assignNote));
     } else {
       select.disabled = true;
-      assign.disabled = true;
-      assign.title = ACTIONS_LATER;
+      select.title = ACTIONS_LATER;
+      change.appendChild(selectLabel);
+      change.appendChild(select);
+      section.appendChild(change);
+      section.appendChild(el("p", "reason", ACTIONS_LATER + "."));
     }
-    change.appendChild(selectLabel);
-    change.appendChild(select);
-    change.appendChild(assign);
-    section.appendChild(change);
-    if (!allowed) section.appendChild(el("p", "reason", ACTIONS_LATER + "."));
     return section;
   }
 
@@ -2165,8 +2269,6 @@
     holdLines(agent.hold).forEach(function (line) {
       section.appendChild(el("p", "detail-line " + line.cls, line.text));
     });
-    var worker = workerFor(agent);
-    if (agent.hold && worker && worker.remedy) section.appendChild(el("p", "detail-line", "Next: " + worker.remedy));
     var queued = queuedOf(agent);
     if (queued) section.appendChild(el("p", "detail-line", queuedText(queued)));
     return section;
@@ -2289,7 +2391,7 @@
       var card = el("div", "goal");
       var top = el("div", "goal-top");
       top.appendChild(el("span", null, str(goal.id)));
-      top.appendChild(el("span", null, (str(goal.status) || "unknown") + (goal.needs_reconfirm ? " · reconfirm" : "")));
+      if (goal.needs_reconfirm) top.appendChild(el("span", null, "reconfirm"));
       card.appendChild(top);
       card.appendChild(el("p", "goal-body", str(goal.title)));
       if (goal.done_when) card.appendChild(el("p", "goal-done", "Done when: " + goal.done_when));
@@ -3261,12 +3363,55 @@
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
     dismissFleetPanel(false);
   });
+  function containsNode(container, node) {
+    if (!container || !node) return false;
+    if (container === node) return true;
+    if (typeof container.contains === "function") return container.contains(node);
+    var kids = container.children;
+    if (!kids) return false;
+    for (var i = 0; i < kids.length; i += 1) {
+      if (containsNode(kids[i], node)) return true;
+    }
+    return false;
+  }
+
+  function dockAnswerOwnsEscape(event) {
+    var ans = ui.dockAnswer;
+    if (!ans) return false;
+    if (sheetOpen() && viewport().w < 900) return false;
+    var row = keyed.get("need-row:" + ans.needId);
+    if (!row) return false;
+    var source = (event && event.target && event.target !== doc && event.target !== body)
+      ? event.target
+      : doc.activeElement;
+    return containsNode(row, source);
+  }
+
+  function dismissDockAnswer() {
+    var ans = ui.dockAnswer;
+    if (!ans) return false;
+    ui.drafts.delete(fieldDraftKey(ans.roomId, ans.key));
+    ui.blockerTouched.delete(ans.key);
+    ui.dockAnswer = null;
+    render();
+    focusKey("open-" + ans.key);
+    return true;
+  }
+
   doc.addEventListener("keydown", function (event) {
     if (event.defaultPrevented || event.key !== "Escape" || ui.dragging) return;
     if (completionOpen()) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       ui.completionDismissed = true;
       renderCompletions();
+      return;
+    }
+    if (ui.manage) {
+      var opener = ui.manage.opener;
+      closeManagement();
+      renderManagement();
+      if (opener) focusKey(opener);
+      if (typeof event.preventDefault === "function") event.preventDefault();
       return;
     }
     if (ui.field) {
@@ -3277,12 +3422,9 @@
       focusKey("open-" + fieldKey);
       return;
     }
-    if (ui.manage) {
-      var opener = ui.manage.opener;
-      closeManagement();
-      renderManagement();
-      if (opener) focusKey(opener);
+    if (dockAnswerOwnsEscape(event)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
+      dismissDockAnswer();
       return;
     }
     if ((ui.archiveOpen || ui.keeperOpen) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {
