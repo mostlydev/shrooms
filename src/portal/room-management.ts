@@ -176,13 +176,17 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
       }
       const told = (agentId: string): RoomCloseTold => toldBy.get(agentId) ?? "not reached";
       const unchanged = ", so it is still open and nothing was stopped or removed";
+      // The workers this attempt told to stop, named in any later refusal.
+      const stopRequested: string[] = [];
       try {
         // A join, a new goal or a blocker while the room was being told: nothing has been stopped yet.
         verify(unchanged);
         if (store && root.kind === "ready" && workers.length) {
           store.transaction(() => {
             for (const worker of workers) {
-              if (store.worker(worker.worker_id)?.desired !== "stopped") requestWorkerControl(store, "stop", worker.worker_id, who.operator.agent_id, at());
+              if (store.worker(worker.worker_id)?.desired === "stopped") continue;
+              requestWorkerControl(store, "stop", worker.worker_id, who.operator.agent_id, at());
+              stopRequested.push(worker.worker_id);
             }
           });
           // The request is durable. Waking the server makes it act now rather than on its next tick.
@@ -195,11 +199,8 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         }
         const left = unfinished();
         if (left.length) {
-          const alive = live();
-          const stopped = workers.filter(worker => !alive.has(worker.worker_id) && !left.includes(worker.worker_id)).map(worker => worker.worker_id);
           throw new ProtocolError("target_active",
-            `${left.join(", ")} did not stop, so the room is still open and nothing was removed.` +
-            (stopped.length ? ` Stopped: ${stopped.join(", ")}.` : "") + " Try again in a moment, or stop it from its own menu.");
+            `${left.join(", ")} did not stop, so the room is still open and nothing was removed. Try again in a moment, or stop it from its own menu.`);
         }
         // One write: the members leave and the room is archived or deleted, or none of it happens.
         // The stopped workers' records go last inside it, so a refusal there undoes the room's side too.
@@ -230,10 +231,15 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
           results.push({ id, label: member?.label ?? id, result: "stopped and removed", ...(member ? { told: told(member.agent_id) } : {}) });
         }
       } catch (error) {
+        // A refusal after stops began says exactly which workers this attempt stopped.
+        const refusal = error instanceof ProtocolError && stopRequested.length
+          ? new ProtocolError(error.code, `${error.message} This attempt told ${stopRequested.join(", ")} to stop; start ${
+            stopRequested.length === 1 ? "it" : "them"} again from the room if the room is to stay open.`, error.details)
+          : error;
         if (toldBy.size) {
-          try { await tell(`The room was not closed. ${error instanceof Error ? error.message : String(error)}`); } catch { /* best effort */ }
+          try { await tell(`The room was not closed. ${refusal instanceof Error ? refusal.message : String(refusal)}`); } catch { /* best effort */ }
         }
-        throw error;
+        throw refusal;
       }
     } finally { store?.close(); }
   } finally { unlock(); }

@@ -547,7 +547,8 @@ test("one step closes a whole room: its workers stop, its members leave, and onl
   await expect(close("delete", { members: "0".repeat(16) })).rejects.toThrow(/members or open work changed/);
   expect(store.worker("w1")).toMatchObject({ desired: "running" });
   // The worker is told to stop but does not: the room stays whole.
-  await expect(close("delete")).rejects.toThrow(/w1 did not stop, so the room is still open and nothing was removed/);
+  await expect(close("delete")).rejects.toThrow(
+    /w1 did not stop, so the room is still open and nothing was removed\..* This attempt told w1 to stop; start it again from the room/);
   expect(members()).toEqual(["claude:pane", "claude:worker", "human:fixture:chat:observer"]);
   expect(store.worker("w1")).toMatchObject({ desired: "stopped" });
   expect(service.listGoals({ room_id: room.room_id })).toHaveLength(1);
