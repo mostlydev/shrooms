@@ -360,6 +360,55 @@ describe("crashes", () => {
     expect(second.submitted).toHaveLength(1);
   });
 
+  test("a stale queued envelope rearms unread asks without a new sender", async () => {
+    const { service, store, roomId, socketPath, workerJoins, startWorker, direct } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    handle.emit({ type: "turn_started", native_turn_id: "busy" });
+    const read = await direct("read just this one");
+    const other = "human:other:chat:2";
+    service.joinPath({ agent_id: other, context_path: handle.spec.cwd });
+    const ask = await service.askRoom({ agent_id: other, room_id: roomId, to: ["claude:wk"], body: "wait behind it" });
+    expect(handle.submitted).toEqual([]);
+    const seen = await service.waitForEvents({ room_id: roomId, agent_id: "claude:wk",
+      after_event_seq: read - 1, event_type: "message_sent", from_agent_id: OP, max_wait_ms: 0 });
+    expect(seen.events.map(event => event.event_seq)).toEqual([read]);
+    expect(ask.event_seq).toBeGreaterThan(read);
+    expect(service.getRequestReplies({ request_id: ask.request_id }).recipient_status).toMatchObject([
+      { delivery: { status: "pending", transport: "server" }, received_at: null }
+    ]);
+    handle.emit({ type: "turn_completed", native_turn_id: "busy", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => store.auditRows("w1").some(row => row.action === "intake_refused"));
+    expect(handle.submitted).toEqual([]);
+    expect(await service.flushServerWakes(socketPath)).toBe(1);
+    await until(() => handle.submitted.length === 1);
+    expect(handle.submitted[0].text).toContain("wait behind it");
+    expect(handle.submitted[0].text).not.toContain("read just this one");
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+  });
+
+  test("acknowledging a managed envelope rearms the next ask while its worker still finishes the turn", async () => {
+    const { service, roomId, socketPath, workerJoins, startWorker, batches, direct } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    await direct("first batch");
+    await until(() => handle.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    const ask = await service.askRoom({ agent_id: OP, room_id: roomId, to: ["claude:wk"], body: "next ask" });
+    expect(service.getRequestReplies({ request_id: ask.request_id }).recipient_status[0].delivery)
+      .toMatchObject({ status: "pending", transport: "server" });
+    const token = /tt ack (\S+)/.exec(handle.submitted[0].text)![1];
+    service.acknowledgeNativeDelivery({ agent_id: "claude:wk", token, harness_session_id: "harness:native-1", host_id: HOST });
+    expect(await service.flushServerWakes(socketPath)).toBe(1);
+    expect(handle.submitted).toHaveLength(1);
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => handle.submitted.length === 2);
+    expect(handle.submitted[1].text).toContain("next ask");
+    expect(handle.submitted[1].text).not.toContain("first batch");
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+  });
+
   test("after the write: uncertain, fenced, and never offered to the next generation", async () => {
     const { service, store, adapter, workerJoins, startWorker, direct, batches, server, advance, socketPath } = await setup();
     const first = await startWorker();
