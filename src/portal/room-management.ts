@@ -124,6 +124,8 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
     const store = root.kind === "ready" ? new ServerStore(serverDatabasePath(root.root.dir)) : null;
     try {
       const resolve = roomResolver(context_path => commands.peekRoomForPath({ context_path }));
+      // Every worker record the server has. A server-run member that has ended and has no record left is removed with the room.
+      const recordIds = () => new Set(store ? store.workers().map(row => row.worker_id) : []);
       const roomWorkers = () => store ? store.workers().filter(row => {
         const spec = JSON.parse(row.spec_json) as WorkerSpec;
         return !spec.keeper && workerBelongsToRoom(spec.cwd, room.canonical_path, resolve);
@@ -140,7 +142,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
             ? `Answer the room's open blockers before closing it, or delete the room instead${still}.`
             : `${refusal}${still}. Try again when that has finished.`);
         }
-        if (roomCloseFingerprint(roomWorkers().map(worker => worker.worker_id), commands.roomCloseMembers(input.room_id),
+        if (roomCloseFingerprint(roomWorkers().map(worker => worker.worker_id), commands.roomCloseMembers(input.room_id, recordIds()),
           input.then === "delete" ? commands.roomCloseOpen(input.room_id) : []) !== input.members) {
           throw new ProtocolError("invalid_input", `The room's members or open work changed${still}.` +
             " Open the room's menu again to see what is there now.");
@@ -148,7 +150,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
       };
       verify();
       const workers = roomWorkers();
-      const others = commands.roomCloseMembers(input.room_id);
+      const others = commands.roomCloseMembers(input.room_id, recordIds());
       const live = () => new Set(store ? store.liveGenerations().map(row => row.worker_id) : []);
       // A worker is done when its process has ended and the room sees its member as gone.
       const unfinished = () => {
@@ -225,7 +227,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         // It runs under the server's write lock, taken first as archive and delete do, with the stopped records
         // checked under that lock, so no worker of this room can change or start while the room commits.
         const closeRoomSide = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: who.observer.agent_id,
-          operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata, members: others,
+          operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata, members: others, worker_ids: recordIds(),
           verify: () => verify(", so it is still open and nothing was removed") });
         if (store) {
           store.transaction(() => {

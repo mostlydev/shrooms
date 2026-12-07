@@ -686,6 +686,30 @@ test("a failure part-way through the room's side of a close undoes all of it", a
   expect(service.listRooms({ read_only: true }).rooms.map(entry => entry.room_id)).toEqual([room.room_id]);
 });
 
+test.each(["archive", "delete"] as const)("%s names and removes an ended worker's member whose server record is gone", async (then) => {
+  const { service, room, store, menu, members, close } = closeFixture();
+  // The worker ended and its record was removed earlier; only its member row is left in the room.
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  store.db.exec("DELETE FROM generations WHERE worker_id = 'w1'; DELETE FROM workers WHERE worker_id = 'w1';");
+  expect(store.workers()).toEqual([]);
+  expect(members()).toContain("claude:worker");
+  const item = menu()[then === "archive" ? 0 : 1]!;
+  expect(item.enabled).toBe(true);
+  // The label is the member's short name, as everywhere in the menu.
+  expect(item.note).toContain("Removes claude worke, no longer running.");
+
+  const result = await close(then);
+  expect(result.members).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: "claude:worker", result: "removed from the room" })]));
+  if (then === "delete") {
+    expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toEqual([]);
+    return;
+  }
+  // Restore does not bring the ended member back.
+  service.setRoomArchived({ room_id: room.room_id, agent_id: OPERATOR, archived: false });
+  expect(members()).not.toContain("claude:worker");
+});
+
 test("the check before any stop runs under the server and room write locks, server first", async () => {
   const { store, service, commands, close, serverRuns } = closeFixture();
   serverRuns();
