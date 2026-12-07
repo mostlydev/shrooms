@@ -508,6 +508,7 @@ body:not(.is-focused) .orb-working-arcs { --pulse-floor: 0.58; animation: softPu
   text-align: center;
   gap: 3px;
   padding: 16px;
+  cursor: default;
 }
 
 .core-svg { position: absolute; inset: 4px; width: calc(100% - 8px); height: calc(100% - 8px); pointer-events: none; }

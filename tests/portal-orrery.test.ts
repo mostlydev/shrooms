@@ -594,9 +594,12 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   const satellites = findAll([layer], hasClass("member-orb"));
   expect(satellites.map(s => findAll([s], hasClass("member-label"))[0]!._text))
     .toEqual(["agy", "claude 1a2b3", "claude 1a2b9", "codex"]);
-  expect(satellites.map(s => findAll([s], hasClass("member-state"))[0]!._text))
-    .toEqual(["unknown", "stick", "working", "held"]);
-  expect(satellites.map(s => s.title)).toEqual(["agy:1111aaaa", "claude:1a2b3c4d", "claude:1a2b9f00", "codex:5e6f7a8b"]);
+  // Held members rely on their amber ring on the orbit instead of repeating "held" or the hold line there.
+  expect(satellites.map(s => findAll([s], hasClass("member-state"))[0]?._text ?? null))
+    .toEqual(["unknown", "stick", "working", null]);
+  expect(satellites.map(s => s.title)).toEqual([
+    "agy:1111aaaa", "claude:1a2b3c4d", "claude:1a2b9f00", "codex:5e6f7a8b · stale: held across 2 restarts"
+  ]);
   const spokes = findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"));
   expect(spokes).toHaveLength(1);
   const holder = satellites[1]!;
@@ -610,9 +613,9 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(badges[0]!.title).toBe("2 waiting · oldest 5m");
 
   const sheetTexts = () => findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text);
-  // The focus orbit keeps the stale cue; the dock, not the sheet, owns room needs.
+  // Stale hold: amber ring on the orbit (no repeated text under it); the dock owns room needs.
   expect(findAll([satellites[3]!], hasClass("ring-stale"))).toHaveLength(1);
-  expect(findAll([satellites[3]!], hasClass("member-doing"))[0]!._text).toBe("stale: held across 2 restarts");
+  expect(findAll([satellites[3]!], hasClass("member-doing"))).toHaveLength(0);
   expect(byKey("room-needs")!.textContent).toBe("Needs attention (6) →");
   expect(findAll([dom.byId.get("sheet-body")!], node => ["blocker.answer", "worker.resume"].includes(node.attributes.get("data-action") ?? ""))).toHaveLength(0);
   await click(byKey("room-needs")!);
@@ -627,13 +630,13 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg-from")).map(node => node._text))
     .toEqual(["claude 1a2b3", `${person} → claude 1a2b9`]);
 
-  // Keeper assignment moved into the room menu; no "To" select remains in the composer.
+  // Keeper assignment moved into the room menu (choosing assigns directly, no Assign button); no "To" select remains in the composer.
   expect(byKey("keeper-choice")).toBeUndefined();
   await click(byKey("manage-trigger:room|room-a|room-a")!);
   const keeperSelect = byKey("keeper-choice")!;
   expect(keeperSelect.disabled).toBe(true);
   expect(keeperSelect.children.map(option => option.value)).toEqual(["keeper-one", "keeper-two", ""]);
-  expect(byKey("keeper-assign")!.disabled).toBe(true);
+  expect(byKey("keeper-assign")).toBeUndefined();
   await click(byKey("manage-trigger:room|room-a|room-a")!);
   expect(dom.byId.get("compose-target")).toBeUndefined();
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
@@ -659,7 +662,7 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(betaSatellites.map(s => findAll([s], hasClass("member-label"))[0]!._text)).toEqual(["claude", "grok"]);
   expect(betaSatellites[1]!.className).toContain("is-folder-missing");
   expect(findAll([betaSatellites[1]!], hasClass("ring-folder-missing"))).toHaveLength(1);
-  expect(findAll([betaSatellites[1]!], hasClass("member-doing"))[0]!._text).toBe("folder missing");
+  expect(findAll([betaSatellites[1]!], hasClass("member-doing"))).toHaveLength(0);
   expect(findAll(roots(), hasClass("queued-badge"))).toHaveLength(0);
   expect(findAll([layer], node => node.tag === "line" && node.className.includes("spoke-stick"))).toHaveLength(0);
   await click(byKey("room-needs")!);
@@ -742,19 +745,23 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   expect(byKey("field:goal:g-1")!.value).toBe("Checks are green");
   answer = { ok: true, result: { event_seq: 7 } };
 
-  // Keeper change without dragging.
+  // Keeper change without dragging: choosing assigns immediately and closes the menu.
   await click(byKey("manage-trigger:room|room-a|room-a")!);
   const select = byKey("keeper-choice")!;
   expect(select.disabled).toBe(false);
+  expect(byKey("keeper-assign")).toBeUndefined();
   select.value = "keeper-two";
   for (const fn of select.listeners.change ?? []) fn();
-  await click(byKey("keeper-assign")!);
+  await sleep(20);
   expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: "keeper-two" }, { confirmed: false }]);
+  // Menu closed on success; reopen to clear keeper.
+  expect(findAll(roots(), hasClass("object-menu"))[0]!.hidden).toBe(true);
+  await click(byKey("manage-trigger:room|room-a|room-a")!);
   byKey("keeper-choice")!.value = "";
   for (const fn of byKey("keeper-choice")!.listeners.change ?? []) fn();
-  await click(byKey("keeper-assign")!);
+  await sleep(20);
   expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: null }, { confirmed: false }]);
-  await click(byKey("manage-trigger:room|room-a|room-a")!);
+  expect(findAll(roots(), hasClass("object-menu"))[0]!.hidden).toBe(true);
 
   // Messages to the room, to one member and to the keeper via console-style addressing; nothing is echoed locally.
   const body = dom.byId.get("compose-body")!;
@@ -1099,17 +1106,15 @@ test("an assignment is offered again only for the keeper that was asked for", as
   const t = await themeWithActions();
   await t.click(t.byKey("room:room-a")!);
   await t.click(t.byKey("manage-trigger:room|room-a|room-a")!);
-  const choose = (alias: string) => { const select = t.byKey("keeper-choice")!; select.value = alias; t.fire(select, "change"); };
-  choose("keeper-two");
-  await t.click(t.byKey("keeper-assign")!);
+  const choose = async (alias: string) => { const select = t.byKey("keeper-choice")!; select.value = alias; t.fire(select, "change"); await sleep(20); };
+  await choose("keeper-two");
   expect(t.calls[0]).toEqual({ name: "keeper.assign", args: { room_id: "room-a", alias: "keeper-two" }, options: { confirmed: false } });
   await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "k-1", retry: true });
   expect(t.byKey("keeper-assign")!._text).toBe("Try again");
-  choose("");
-  expect(t.byKey("keeper-assign")!._text).toBe("Assign");
-  await t.click(t.byKey("keeper-assign")!);
-  // "none" was chosen, so "none" is what is asked for, as a new request.
+  await choose("");
+  // Choosing another keeper sends immediately as a new request (no separate Assign click).
   expect(t.calls[1]).toEqual({ name: "keeper.assign", args: { room_id: "room-a", alias: null }, options: { confirmed: false } });
+  expect(t.byKey("keeper-assign")).toBeUndefined();
 });
 
 test("a private message needs a keeper whose inbox the portal identifies, and a draft does not follow a reused alias", async () => {
@@ -2527,4 +2532,234 @@ test("Orrery pins keeper inbox on room drafts, surfaces slash keeper outcomes, a
   });
   await t.answer({ ok: true, result: { room_id: "room-a", worker_id: "w-down" } });
   expect(t.body.value).toBe("");
+});
+
+test("Orrery room sheet F2: dock and member menus copy held CLI command, open goal drops 'open', core stays put, immediate keeper assign, and short completion labels", async () => {
+  const copied: string[] = [];
+  const snapshot = fixtureSnapshot();
+  const strayHold = { reason: "crash_loop", folder_missing: false, stale: "held", boots_held: 1 };
+  (snapshot.workers as Array<Record<string, unknown>>).push({
+    id: "w-stray", harness: "codex", room_id: "room-a", agent_id: null, desired: "running",
+    hold_reason: "crash_loop", hold: strayHold, remedy: "tt server resume w-stray", generation_state: null, queued_inputs: 0
+  });
+  snapshot.needs.push({
+    id: "held_worker:w-stray", kind: "held_worker", room_id: "room-a", subject_id: "w-stray",
+    summary: "w-stray is held: crash_loop", actions: ["worker.resume"], informational: false, hold: strayHold
+  });
+  const t = await loadTheme({
+    snapshot,
+    act: async (name: unknown) => ({ ok: true, result: { action: name } }),
+    actions: FULL_CATALOGUE
+  });
+  (t.context as Record<string, unknown>).navigator = {
+    clipboard: { writeText: (text: string) => { copied.push(text); return Promise.resolve(); } }
+  };
+
+  // Item 10 + 11: Held dock rows omit printed CLI commands, carry hover title, and expose Copy CLI command via ··· (for both room members and stray held workers with no member orb).
+  const codexRow = findAll([t.dom.byId.get("needs-list")!], hasClass("is-held")).find(node => node.title === "tt server resume w-codex")!;
+  expect(codexRow).toBeTruthy();
+  expect(findAll([codexRow], () => true).map(node => node._text).join(" ")).not.toContain("tt server resume");
+  const dockMemberMenuBtn = t.byKey("dock-manage:member|room-a|codex:5e6f7a8b")!;
+  await t.click(dockMemberMenuBtn);
+  const copyBtn = t.byKey("copy-remedy:member|room-a|codex:5e6f7a8b")!;
+  expect(copyBtn._text).toBe("Copy CLI command");
+  expect(copyBtn.title).toBe("tt server resume w-codex");
+  await t.click(copyBtn);
+  expect(copied).toEqual(["tt server resume w-codex"]);
+  expect(t.dom.document.activeElement).toBe(dockMemberMenuBtn);
+  expect(findAll(t.roots(), hasClass("management-notice"))[0]!._text).toBe("Copied CLI command");
+
+  const strayMenuBtn = t.byKey("dock-manage:worker|room-a|w-stray")!;
+  await t.click(strayMenuBtn);
+  const strayCopyBtn = t.byKey("copy-remedy:worker|room-a|w-stray")!;
+  expect(strayCopyBtn.title).toBe("tt server resume w-stray");
+  await t.click(strayCopyBtn);
+  expect(copied).toEqual(["tt server resume w-codex", "tt server resume w-stray"]);
+  expect(t.dom.document.activeElement).toBe(strayMenuBtn);
+
+  // Member orb context menu also retains Copy CLI command inside the room.
+  await t.click(t.byKey("room:room-a")!);
+  const heldOrb = t.byKey("member:codex:5e6f7a8b")!;
+  for (const fn of heldOrb.listeners.contextmenu ?? []) fn({ clientX: 200, clientY: 200, preventDefault() {} });
+  await sleep(10);
+  expect(t.byKey("copy-remedy:member|room-a|codex:5e6f7a8b")!.title).toBe("tt server resume w-codex");
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+
+  // Item 12: Open goal card under "1 open goal" drops the redundant "open" status word (keeps "reconfirm" when needed).
+  await t.click(t.byKey("room-goals")!);
+  const goalTops = () => findAll([t.dom.byId.get("sheet-goals")!], hasClass("goal-top"));
+  expect(goalTops()).toHaveLength(1);
+  expect(goalTops()[0]!.children.map(child => child._text)).toEqual(["g-1", "reconfirm"]);
+  await t.pushFrame("room", {
+    ...snapshot.rooms[0],
+    goals: snapshot.rooms[0]!.goals.map(g => ({ ...g, needs_reconfirm: false }))
+  });
+  expect(goalTops()[0]!.children.map(child => child._text)).toEqual(["g-1"]);
+
+  // Item 13: Clicking the focus core does NOT leave the room; "← All rooms" and backdrop still do.
+  const core = findAll([t.dom.byId.get("focus-layer")!], hasClass("focus-core"))[0]!;
+  let stopped = false;
+  for (const fn of core.listeners.click ?? []) fn({ stopPropagation() { stopped = true; } });
+  await sleep(10);
+  expect(stopped).toBe(true);
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
+
+  // B208 non-blocking: completion popup shows short portal member labels and omits "message agent", with zero full IDs in visible text.
+  const compose = t.dom.byId.get("compose-body")!;
+  compose.value = "@c";
+  compose.selectionStart = 2;
+  compose.selectionEnd = 2;
+  for (const fn of compose.listeners.input ?? []) fn();
+  const compPopup = t.dom.byId.get("compose-completions")!;
+  expect(compPopup.hidden).toBe(false);
+  const labels = findAll([compPopup], hasClass("compose-completion-label")).map(node => node._text);
+  const descs = findAll([compPopup], hasClass("compose-completion-desc")).map(node => node._text);
+  expect(labels).toEqual(["@claude 1a2b3", "@claude 1a2b9", "@codex"]);
+  expect(descs).toEqual([]);
+  assertNoFullIdsInText(t.roots().filter(node => node.id !== "compose-body"));
+
+  // Backdrop click leaves the room cleanly.
+  const backdrop = findAll([t.dom.byId.get("focus-layer")!], hasClass("focus-backdrop"))[0]!;
+  await t.click(backdrop);
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(true);
+});
+
+test("Copy CLI command fences async clipboard settlement to its own menu instance and restores opener focus on self-close", async () => {
+  let resolveWrite: (() => void) | null = null;
+  const writes: string[] = [];
+  const t = await themeWithActions();
+  (t.context as Record<string, unknown>).navigator = {
+    clipboard: {
+      writeText: (text: string) => {
+        writes.push(text);
+        return new Promise<void>(resolve => { resolveWrite = resolve; });
+      }
+    }
+  };
+  await t.click(t.byKey("room:room-a")!);
+
+  // Start Copy CLI on the held worker's dock menu, leave writeText pending, then open the room's menu.
+  const dockMenuBtn = t.byKey("dock-manage:member|room-a|codex:5e6f7a8b")!;
+  await t.click(dockMenuBtn);
+  await t.click(t.byKey("copy-remedy:member|room-a|codex:5e6f7a8b")!);
+  expect(writes).toEqual(["tt server resume w-codex"]);
+  const roomMenuBtn = t.byKey("manage-trigger:room|room-a|room-a")!;
+  await t.click(roomMenuBtn);
+  const menuBox = findAll(t.roots(), hasClass("object-menu"))[0]!;
+  expect(menuBox.hidden).toBe(false);
+  expect(t.byKey("keeper-choice")).toBeTruthy();
+
+  // Settling the earlier copy MUST NOT close the newly opened room menu or steal its focus.
+  resolveWrite!();
+  await sleep(10);
+  expect(menuBox.hidden).toBe(false);
+  expect(t.byKey("keeper-choice")).toBeTruthy();
+
+  // Opening the held worker's menu and settling without switching menus closes it and restores opener focus.
+  await t.click(dockMenuBtn);
+  await t.click(t.byKey("copy-remedy:member|room-a|codex:5e6f7a8b")!);
+  resolveWrite!();
+  await sleep(10);
+  expect(menuBox.hidden).toBe(true);
+  expect(t.dom.document.activeElement).toBe(dockMenuBtn);
+});
+
+test("dock blocker shows its question once while keeping distinct details, and document Escape dismisses dock reply without closing the room sheet", async () => {
+  const snapshot = fixtureSnapshot();
+  // Default fixture has body === summary -> no repeated body paragraph.
+  const t = await loadTheme({ snapshot, act: async () => ({ ok: true, result: {} }), actions: FULL_CATALOGUE });
+  expect(findAll([t.dom.byId.get("needs-list")!], hasClass("need-body"))).toHaveLength(0);
+
+  // Multi-line blocker whose body starts with its title strips the repeated title and keeps distinct details.
+  const detailRoom = {
+    ...snapshot.rooms[0],
+    blockers: [{
+      ...snapshot.rooms[0]!.blockers[0],
+      body: "Choose which sample runs first\nBoth are ready; only one can go first."
+    }]
+  };
+  await t.pushFrame("room", detailRoom);
+  const bodyNodes = findAll([t.dom.byId.get("needs-list")!], hasClass("need-body"));
+  expect(bodyNodes).toHaveLength(1);
+  expect(bodyNodes[0]!._text).toBe("Both are ready; only one can go first.");
+
+  // Long multi-line body starting with its title stays clamped on the remaining lines and supports Show more + document Escape.
+  const longDetailRoom = {
+    ...snapshot.rooms[0],
+    blockers: [{
+      ...snapshot.rooms[0]!.blockers[0],
+      body: "Choose which sample runs first\nLine 2: alpha runs fast.\nLine 3: beta checks dense state.\nLine 4: gamma covers narrow layout.\nLine 5: extra context."
+    }]
+  };
+  await t.pushFrame("room", longDetailRoom);
+  const longBodyNode = findAll([t.dom.byId.get("needs-list")!], hasClass("need-body"))[0]!;
+  expect(longBodyNode._text.startsWith("Line 2: alpha runs fast.")).toBe(true);
+  expect(longBodyNode._text).not.toContain("Choose which sample runs first");
+  expect(longBodyNode.className).toContain("is-clamped");
+
+  // Open room sheet, open dock Answer, type draft, move focus to Show more, then press document Escape.
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  const field = t.byKey("field:blocker:room-a:b-1")!;
+  field.value = "Run alpha first";
+  for (const fn of field.listeners.input ?? []) fn();
+  const moreBtn = t.byKey("blocker-more:blocker:room-a:b-1")!;
+  moreBtn.focus();
+  await t.click(moreBtn);
+  expect(t.byKey("blocker-more:blocker:room-a:b-1")!._text).toBe("Show less");
+
+  // Document-level Escape dismisses the dock reply, restores Answer with focus, and keeps the room sheet open.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(t.byKey("field:blocker:room-a:b-1")).toBeUndefined();
+  expect(t.byKey("open-blocker:room-a:b-1")).toBeTruthy();
+  expect(t.dom.document.activeElement).toBe(t.byKey("open-blocker:room-a:b-1"));
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
+
+  // Reopening Answer starts with a cleared draft; pressing Escape from inside the dock row dismisses reply while keeping sheet open.
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("");
+  t.byKey("blocker-more:blocker:room-a:b-1")!.focus();
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(10);
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
+  expect(t.byKey("field:blocker:room-a:b-1")).toBeUndefined();
+
+  // When focus is inside the room sheet (outside the active dock row), Escape closes the room sheet and preserves the dock reply draft.
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  const desktopField = t.byKey("field:blocker:room-a:b-1")!;
+  desktopField.value = "Keep desktop draft";
+  for (const fn of desktopField.listeners.input ?? []) fn();
+  t.dom.byId.get("compose-body")!.focus();
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", target: t.dom.byId.get("compose-body"), preventDefault() {} });
+  await sleep(10);
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(true);
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep desktop draft");
+});
+
+test("narrow Orrery Escape from a room sheet closes the sheet without erasing a hidden dock reply draft", async () => {
+  const snapshot = fixtureSnapshot();
+  const t = await loadTheme({
+    snapshot,
+    width: 800,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+  await t.click(t.byKey("open-blocker:room-a:b-1")!);
+  const field = t.byKey("field:blocker:room-a:b-1")!;
+  field.value = "Keep narrow draft";
+  for (const fn of field.listeners.input ?? []) fn();
+
+  // Clicking the need summary opens the room sheet (hiding the dock at 800px and focusing sheet-close).
+  await t.click(t.byKey("need-open:blocker:room-a:b-1")!);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+
+  // Escape from the room sheet closes the sheet and leaves the dock reply open with its draft intact.
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", target: t.byKey("sheet-close"), preventDefault() {} });
+  await sleep(10);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(t.byKey("field:blocker:room-a:b-1")!.value).toBe("Keep narrow draft");
 });
