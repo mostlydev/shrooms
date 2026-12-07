@@ -47,6 +47,7 @@ GET /api/v1/snapshot          rooms snapshot --json
   "rev": 412,                 // position in the change stream at the moment of the snapshot
   "generated_at": "…",
   "operator": { "id": "human:…" },
+  "portal":  { "build": { … }, "disk_build": null, "menu": [ … ] },   // the portal process itself; sent to every theme
   "needs":   [ … ],           // what needs the operator, in order
   "keepers": [ … ],
   "rooms":   [ … ],
@@ -283,7 +284,11 @@ completed join. The new member appears on the live stream when it joins.
 - **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.
 - **Levels.** "confirm" means the request must carry `"confirmed": true`, and the catalogue tells themes which actions need it, so every theme asks before the same things.
 - **Double sends.** A theme sends a request id with each action; the portal remembers the answer for a minute from completion. Retry only the same intent with the same id, within the shared client’s short retry window. Do not reuse an id across a portal restart. If the retry window expired, check the conversation or current state before making a new request.
+| `portal.restart` | starts the portal again on the build on disk, keeping its port and session token; `build` must be the disk build that was shown | none: stop and run `rooms portal` again | normal |
+
 - **Errors** use the existing error codes and messages, so a theme can show the same words the command line prints.
+- **The portal itself.** `portal.build` is the build this portal process loaded (`id`, `label`, `version`, `commit`), read from the stamp `npm run build` writes to `dist/build.json`. `portal.disk_build` is set while a different build is on disk, and `portal.menu` holds `portal.restart` when the portal can start itself again. A change is sent as a `portal` stream event to every theme, whatever data it declares. `GET /api/v1/meta` reports the same `build`.
+- **Restart.** `rooms portal` runs the web server as a child process and keeps the terminal, the port and the session token in the small parent. Once the child says it is listening on the private channel between the two processes, the parent gives it the port and token there, never in arguments or the environment. On `portal.restart` the parent starts one replacement from the build on disk and waits for it to load the requested build and bind a private test listener. A failed check returns an action error without closing the old child. Once the replacement is ready, the old child answers and exits, and the parent activates the same replacement on the old port with the same token and no launch file. The page's stream ends, its reconnect finds a new `launch` and reads the snapshot again; when `meta.build.id` differs from the build the page loaded with, the page loads again and restores the view the theme hands over. The parent keeps running its original code until `rooms portal` is run again, so it does nothing but this. Startup and shutdown have deadlines. A terminal stop cancels any restart; a child that will not exit is killed after the shutdown grace period. `TT_PORTAL_NO_RESTART=1` runs the portal in one process with no restart, and so does the compiled standalone binary for now.
 
 ### What can never be done through the portal
 

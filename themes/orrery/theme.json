@@ -35,7 +35,8 @@
       "room.archive",
       "room.restore",
       "member.remove",
-      "keeper.unassign"
+      "keeper.unassign",
+      "portal.restart"
     ]
   }
 }

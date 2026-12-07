@@ -8,6 +8,7 @@ import { bringWorkerRoomUp, DOWN_ROOM_WORKER_REASON } from "../server/down-room-
 import { folderMissing } from "../server/snapshot.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { createHash } from "node:crypto";
+import type { BuildInfo } from "../build-info.js";
 import { TalkingStickCommands } from "../commands.js";
 import { isProtocolError, isSqliteBusy, ProtocolError } from "../errors.js";
 import { createChatIdentity, deriveHumanCliIdentity } from "../identity.js";
@@ -46,7 +47,8 @@ const actionInfo = {
   "worker.restart": true,
   "worker.pause": true,
   "worker.stop": true,
-  "worker.remove": true
+  "worker.remove": true,
+  "portal.restart": false
 } as const;
 type ActionName = keyof typeof actionInfo;
 
@@ -54,6 +56,17 @@ export const PORTAL_ACTIONS = Object.entries(actionInfo).map(([name, confirm]) =
 
 export type PortalActionReply = { status: number; body:
   { ok: true; result: unknown } | { ok: false; code: string; message: string } };
+
+/**
+ * The portal process as its own actions see it: the build it loaded, the
+ * build on disk now, and how to start again on that one. `restart` is absent
+ * when nothing can start the portal again (it was not launched by `rooms portal`).
+ */
+export interface PortalRuntime {
+  build: BuildInfo;
+  diskBuild: () => BuildInfo;
+  restart?: (build: string) => void | Promise<void>;
+}
 
 export function actionFailure(status: number, code: string, message: string): PortalActionReply {
   return { status, body: { ok: false, code, message } };
@@ -90,6 +103,7 @@ type ActionInput =
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
+  | { name: "portal.restart"; args: { build: string } }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
 
@@ -224,6 +238,11 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "room.delete": {
       const args = object(root.args, ["room_id", "name"]);
       input = { name, args: { room_id: scope(args), name: string(args, "name", 512) } };
+      break;
+    }
+    case "portal.restart": {
+      const args = object(root.args, ["build"]);
+      input = { name, args: { build: string(args, "build", 200) } };
       break;
     }
     case "worker.remove": {
@@ -364,7 +383,8 @@ export class PortalActions {
   constructor(private readonly dataDir: string, private readonly declared: ReadonlySet<string>,
     private readonly now: () => number = Date.now, private readonly idleMs = OBSERVER_IDLE_MS,
     private readonly openKeeper: typeof openKeeperSession = openKeeperSession,
-    private readonly operator: DerivedIdentity = deriveHumanCliIdentity()) {}
+    private readonly operator: DerivedIdentity = deriveHumanCliIdentity(),
+    private readonly portal?: PortalRuntime) {}
 
   async run(name: string, value: unknown, allowed: ReadonlySet<string> = this.declared): Promise<PortalActionReply> {
     if (this.closed) return actionFailure(503, "portal_closed", "Portal is shutting down.");
@@ -444,6 +464,19 @@ export class PortalActions {
   }
 
   private async execute(input: ActionInput): Promise<unknown> {
+    if (input.name === "portal.restart") {
+      const portal = this.portal;
+      if (!portal?.restart) {
+        throw new ProtocolError("unknown_target", "This portal cannot restart itself. Stop it and run `rooms portal` again.");
+      }
+      // The operator restarts onto the build they were shown. A different one on disk is shown first.
+      const disk = portal.diskBuild();
+      if (disk.id !== input.args.build) {
+        throw new ProtocolError("invalid_input", "The build on disk changed. Look at what is there now, then restart.");
+      }
+      await portal.restart(disk.id);
+      return { restarting: true, from: portal.build.label, to: disk.label };
+    }
     if (input.name === "room.invite") {
       const { room_id, harness, worker_id, worker_action, restricted, event_seq } =
         await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args);

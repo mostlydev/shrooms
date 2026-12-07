@@ -14,7 +14,7 @@ interface Need {
 }
 interface State { rooms: Map<string, Room>; workers: Map<string, Worker> }
 interface StreamState {
-  launch: string | null; rev: number; needs: unknown[]; rooms: Map<string, { id: string; name?: string }>;
+  launch: string | null; rev: number; portal: unknown; needs: unknown[]; rooms: Map<string, { id: string; name?: string }>;
   sets: Array<{ name: string; members?: unknown[] }>; shared_goals: Array<{ id: string; status?: string }>;
 }
 interface Client {
@@ -189,6 +189,20 @@ test("a held worker's need is named through its room member, without the workers
   expect(client.needText(need("w-one", undefined), withoutWorkers)).toBe("claude 1a2b · alpha is held");
 });
 
+test("the portal's own build and menu arrive with the snapshot and follow the stream", () => {
+  const live = client.emptyState();
+  expect(live.portal).toBeNull();
+  const running = { build: { id: "one", label: "1.0 · aaaaaaa" }, disk_build: null, menu: [] };
+  client.applySnapshot(live, { launch: "launch-1", rev: 10, portal: running });
+  expect(live.portal).toEqual(running);
+  const newer = { ...running, disk_build: { id: "two", label: "1.0 · bbbbbbb" }, menu: [{ action: "portal.restart", args: { build: "two" } }] };
+  expect(client.applyEvent(live, { launch: "launch-1", rev: 11, kind: "portal", payload: newer })).toBe("applied");
+  expect(live.portal).toEqual(newer);
+  // A portal that says nothing about itself leaves nothing behind.
+  client.applySnapshot(live, { launch: "launch-2", rev: 1 });
+  expect(live.portal).toBeNull();
+});
+
 test("sets and shared goals follow the stream: replaced whole, added, and removed", () => {
   const live = client.emptyState();
   client.applySnapshot(live, { launch: "launch-1", rev: 10,
@@ -267,6 +281,10 @@ interface ConnectedOptions {
   snapshot?: () => unknown;
   /** Answers each read of a keeper's history, at once or later. */
   history?: (url: string) => unknown;
+  /** Receives each page load the client asks for, and what it stores for the next page. */
+  replaced?: string[];
+  stored?: Record<string, string>;
+  handoff?: () => unknown;
 }
 
 const DESK = { alias: "desk", harness: "claude" };
@@ -282,7 +300,9 @@ function connected(options: ConnectedOptions = {}) {
   const gets: string[] = [];
   const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
   const sandbox: Record<string, unknown> = {
-    sessionStorage: { getItem: () => options.token === undefined ? "fixture-token" : options.token },
+    sessionStorage: { getItem: () => options.token === undefined ? "fixture-token" : options.token,
+      setItem: (key: string, value: string) => { if (options.stored) options.stored[key] = value; } },
+    location: { replace: (url: string) => { options.replaced?.push(url); } },
     crypto: { getRandomValues: (bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i++) bytes[i] = (posts.length * 16 + i) % 256; return bytes; } },
     setTimeout: () => 0, URLSearchParams, TextDecoder, encodeURIComponent,
     Date: { now: () => clock.now },
@@ -310,7 +330,7 @@ function connected(options: ConnectedOptions = {}) {
   vm.runInNewContext(fs.readFileSync(path.resolve("themes/portal.js"), "utf8"), sandbox);
   const portalClient = sandbox.RoomsPortal as ActionClient;
   const changes: unknown[] = [];
-  const portal = portalClient.connect({ onChange: next => changes.push(next) });
+  const portal = portalClient.connect({ onChange: next => changes.push(next), ...(options.handoff ? { handoff: options.handoff } : {}) });
   const feed = (envelope: unknown) => {
     const frame = new TextEncoder().encode("data: " + JSON.stringify(envelope) + "\n\n");
     const reader = waiting.shift();
@@ -457,6 +477,46 @@ test("a retry does not survive a new connection or another launch of the portal"
   await g.settle();
   expect(await g.client.act("room.message", HELLO, { requestId: lost.request_id })).toMatchObject({ code: "retry_expired" });
   expect(g.posts).toHaveLength(1);
+  g.portal.stop();
+});
+
+test("a portal that comes back on another build loads its page again, keeping the operator's view", async () => {
+  const meta = { ...META, build: { id: "one" } };
+  let launch = "launch-1";
+  const replaced: string[] = [];
+  const stored: Record<string, string> = {};
+  const f = connected({ meta, replaced, stored, handoff: () => ({ roomId: "room-a", draft: "half a thought" }),
+    snapshot: () => ({ api: 1, launch, rev: 3, rooms: [], keepers: [], needs: [] }) });
+  await f.settle();
+
+  // Restarted on the same build: a new launch, so the snapshot is read again and the page stays.
+  launch = "launch-2";
+  f.feed({ api: 1, launch: "launch-2", rev: 1, kind: "needs", payload: [] });
+  await f.settle();
+  await f.settle();
+  expect(replaced).toEqual([]);
+  expect(f.gets.filter(url => url === "/api/v1/snapshot")).toHaveLength(2);
+
+  // Restarted on another build: the page this code came from is out of date.
+  meta.build = { id: "two" };
+  launch = "launch-3";
+  f.feed({ api: 1, launch: "launch-3", rev: 1, kind: "needs", payload: [] });
+  await f.settle();
+  await f.settle();
+  expect(replaced).toEqual(["/"]);
+  expect(Object.values(stored).map(value => JSON.parse(value))).toEqual([expect.objectContaining({ roomId: "room-a", draft: "half a thought" })]);
+  f.portal.stop();
+
+  // A portal that reports no build never causes a reload.
+  const quiet: string[] = [];
+  let other = "launch-1";
+  const g = connected({ replaced: quiet, snapshot: () => ({ api: 1, launch: other, rev: 3, rooms: [], keepers: [], needs: [] }) });
+  await g.settle();
+  other = "launch-2";
+  g.feed({ api: 1, launch: "launch-2", rev: 1, kind: "needs", payload: [] });
+  await g.settle();
+  await g.settle();
+  expect(quiet).toEqual([]);
   g.portal.stop();
 });
 

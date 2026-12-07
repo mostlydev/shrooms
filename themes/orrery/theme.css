@@ -216,6 +216,45 @@ body.has-sheet .top-bar { right: 488px; }
 }
 .theme-switch-btn:disabled { opacity: 0.55; cursor: default; }
 
+.portal-build {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 1;
+  min-width: 0;
+  gap: 6px;
+}
+.portal-build[hidden] { display: none; }
+.portal-build-label {
+  font-size: 11.5px;
+  color: var(--text-3, var(--text-2));
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.portal-build-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-edge);
+  background: var(--glass);
+  color: var(--text-2);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+.portal-build-btn:hover { color: var(--text); }
+.portal-build-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.portal-build-btn.is-newer { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+.portal-build-btn:disabled { opacity: 0.55; cursor: default; }
+.portal-build-note {
+  font-size: 11.5px;
+  color: var(--held);
+  max-width: 260px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .theme-switch-note {
   font-size: 11.5px;
   color: var(--held);

@@ -21,9 +21,9 @@
     "README.md"
   ],
   "scripts": {
-    "build": "node scripts/clean-dist.cjs && tsc -p tsconfig.build.json && node scripts/mark-executable.cjs",
+    "build": "node scripts/clean-dist.cjs && tsc -p tsconfig.build.json && node scripts/mark-executable.cjs && node scripts/stamp-build.cjs",
     "postinstall": "node scripts/postinstall.cjs",
-    "prepare": "node scripts/clean-dist.cjs && tsc -p tsconfig.build.json && node scripts/mark-executable.cjs",
+    "prepare": "node scripts/clean-dist.cjs && tsc -p tsconfig.build.json && node scripts/mark-executable.cjs && node scripts/stamp-build.cjs",
     "test": "vitest run",
     "test:bun": "bun test tests/bun",
     "version": "node scripts/prepare-release.mjs --from-package",
