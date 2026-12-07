@@ -70,12 +70,9 @@
     </div>
     <div class="sheet-body" id="sheet-body"></div>
     <form class="compose" id="compose" aria-label="Write a message">
+      <div class="compose-completions" id="compose-completions" role="listbox" aria-label="Suggestions" hidden></div>
       <div class="compose-row">
-        <label class="compose-label" for="compose-target">To</label>
-        <select class="compose-target" id="compose-target"></select>
-      </div>
-      <div class="compose-row">
-        <textarea class="compose-body" id="compose-body" rows="2" placeholder="Write a message…" aria-label="Message"></textarea>
+        <textarea class="compose-body" id="compose-body" rows="2" placeholder="Message room, @mention, or /command…" aria-label="Message"></textarea>
         <button class="compose-send" id="compose-send" type="submit" disabled>Send</button>
       </div>
       <p class="reason" id="compose-reason"></p>

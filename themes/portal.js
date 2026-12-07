@@ -1572,8 +1572,474 @@
     });
   }
 
+  // ── Console-parity chat addressing and completions (mirrors src/cli/chat-format.ts & chat-view.ts) ──
+  var CHAT_NAME = "[\\p{L}\\p{N}_][\\p{L}\\p{N}_:.-]*";
+  var CHAT_MENTION_RE = new RegExp("(^|[^\\p{L}\\p{N}_@.!])(!?)@(" + CHAT_NAME + ")?", "gu");
+  var CHAT_LEADING_MENTIONS_RE = new RegExp("^(?:!?@(?:" + CHAT_NAME + ")?[,;:]?(?:\\s+|$))+", "u");
+  var CHAT_ADJACENT_MENTIONS_RE = new RegExp("(?:^|[^\\p{L}\\p{N}_@.!])!?@" + CHAT_NAME + "!?@", "u");
+  var CHAT_COMPLETE_MENTION_RE = /(^|[^\p{L}\p{N}_@])(!?@)([\p{L}\p{N}_:.-]*)$/u;
+  var CHAT_COMPLETE_REMAINDER_RE = /^[\p{L}\p{N}_:.-]*/u;
+  var CHAT_VALID_NAME_RE = /^[\p{L}\p{N}_:.-]+$/u;
+  var CHAT_EVERYONE = ["everyone", "all"];
+
+  function parseChatMessage(text, interrupt, requireRecipient) {
+    var withoutCode = text.replace(/`[^`]*`/g, function (span) { return " ".repeat(span.length); });
+    if (CHAT_ADJACENT_MENTIONS_RE.test(withoutCode)) {
+      return { kind: "error", message: "Separate mentions with spaces, like @claude @codex." };
+    }
+    var selectors = [];
+    var urgent = Boolean(interrupt);
+    var mentioned = false;
+    CHAT_MENTION_RE.lastIndex = 0;
+    var match;
+    while ((match = CHAT_MENTION_RE.exec(withoutCode)) !== null) {
+      var bang = match[2] === "!";
+      var selector = (match[3] || "").replace(/[.:-]+$/, "").toLowerCase();
+      if (!bang && !selector) continue;
+      mentioned = true;
+      if (bang) urgent = true;
+      if (selector && selectors.indexOf(selector) < 0) selectors.push(selector);
+    }
+    if (/^!?@/.test(text) && !mentioned) {
+      return { kind: "error", message: "Usage: @agent <message>" };
+    }
+    if (requireRecipient && selectors.length === 0) {
+      return { kind: "error", message: "Usage: /to <agent> <message>" };
+    }
+    var body = text.replace(CHAT_LEADING_MENTIONS_RE, "").trim();
+    if (!body.length) {
+      return { kind: "error", message: "Usage: @agent <message>" };
+    }
+    return { kind: "send", to: selectors, body: body, interrupt: urgent };
+  }
+
+  function parseChatInput(line) {
+    var trimmed = String(line || "").trim();
+    if (!trimmed.length) return { kind: "empty" };
+    if (trimmed.charAt(0) !== "/" || trimmed.indexOf("//") === 0) {
+      var text = trimmed.indexOf("//") === 0 ? trimmed.slice(1) : trimmed;
+      return parseChatMessage(text, false, false);
+    }
+    var rawName = trimmed.slice(1).split(/\s+/, 1)[0] || "";
+    var name = rawName.toLowerCase();
+    var args = trimmed.slice(1 + rawName.length).trim();
+    if (name === "to" || name === "dm" || name === "msg") {
+      var selector = args.split(/\s+/, 1)[0] || "";
+      if (!selector || selector.charAt(0) === "@") return parseChatMessage(args, false, true);
+      return parseChatMessage("@" + args, false, true);
+    }
+    if (name === "all" || name === "room") {
+      return args.length > 0
+        ? { kind: "send", to: [], body: args, interrupt: false }
+        : { kind: "error", message: "Usage: /" + name + " <message>" };
+    }
+    if (name === "interrupt" || name === "int") {
+      return args.length > 0
+        ? parseChatMessage(args, true, false)
+        : { kind: "error", message: "Usage: /interrupt [@agent] <message>" };
+    }
+    return { kind: "command", name: name, args: args };
+  }
+
+  function isBroadcastSelector(name) {
+    return CHAT_EVERYONE.indexOf(String(name || "").toLowerCase()) >= 0;
+  }
+
+  function agentPrefix(agentId) {
+    var id = String(agentId || "");
+    var idx = id.indexOf(":");
+    return idx > 0 ? id.slice(0, idx) : id;
+  }
+
+  function agentMatchesSelector(agent, needle) {
+    if (!agent || !needle) return false;
+    var id = String(agent.id || "").toLowerCase();
+    var display = String(agent.display_name || "").toLowerCase();
+    return id.indexOf(needle) === 0 || (display.length > 0 && display.indexOf(needle) === 0);
+  }
+
+  // Mirrors src/cli/chat-format.ts (resolveChatRecipient) + src/cli/chat.ts (lost fallback):
+  // live matches always win over lost members and can fan out across matching live prefixes;
+  // lost members only match when no live member matches and exactly one lost member matches.
+  function matchRoomMembers(selector, room) {
+    var needle = String(selector || "").toLowerCase();
+    if (!needle) return null;
+    var agents = room && Array.isArray(room.agents) ? room.agents : [];
+    var liveMatches = agents.filter(function (agent) {
+      return agent && agent.state !== "lost" && agentMatchesSelector(agent, needle);
+    });
+    if (liveMatches.length > 0) return { agents: liveMatches, lost: false };
+    var lostMatches = agents.filter(function (agent) {
+      return agent && agent.state === "lost" && agentMatchesSelector(agent, needle);
+    });
+    if (lostMatches.length === 1) return { agents: lostMatches, lost: true };
+    if (lostMatches.length > 1) return { ambiguousLost: lostMatches };
+    return null;
+  }
+
+  // Shared member-wins + reserved-broadcast rule used by both completions and routing.
+  function keeperBlockedByRoom(alias, room) {
+    var text = String(alias || "");
+    var lower = text.toLowerCase();
+    if (!text || !CHAT_VALID_NAME_RE.test(text)) return true;
+    if (isBroadcastSelector(lower)) return true;
+    return matchRoomMembers(lower, room) !== null;
+  }
+
+  // Returns a mention token whose matchRoomMembers(token, room) resolves to ONLY this agent.
+  function memberMentionName(agent, room) {
+    if (!agent) return "";
+    var exact = String(agent.id || "");
+    var candidates = [];
+    if (agent.display_name && CHAT_VALID_NAME_RE.test(String(agent.display_name))) {
+      candidates.push(String(agent.display_name));
+    }
+    var prefix = agentPrefix(exact);
+    if (prefix && CHAT_VALID_NAME_RE.test(prefix) && candidates.indexOf(prefix) < 0) {
+      candidates.push(prefix);
+    }
+    for (var i = 0; i < candidates.length; i += 1) {
+      var candidate = candidates[i];
+      if (isBroadcastSelector(candidate)) continue;
+      var hit = matchRoomMembers(candidate, room);
+      if (hit && hit.agents && hit.agents.length === 1 && hit.agents[0].id === exact) {
+        return candidate;
+      }
+    }
+    return exact;
+  }
+
+  function memberCompletionNames(room) {
+    var agents = room && Array.isArray(room.agents) ? room.agents : [];
+    var entries = [];
+    agents.forEach(function (agent) {
+      var exact = String(agent.id || "");
+      if (!exact) return;
+      var token = memberMentionName(agent, room);
+      var desc = agent.state === "lost" ? "lost member · message held" : "message agent";
+      var hasShort = Boolean(token) && token.toLowerCase() !== exact.toLowerCase();
+      if (token) {
+        entries.push({ name: token, shortName: token, agentId: exact, kind: "member", description: desc });
+      }
+      if (hasShort && CHAT_VALID_NAME_RE.test(exact)) {
+        entries.push({ name: exact, shortName: token, agentId: exact, kind: "member", fullOnly: true, description: desc });
+      }
+    });
+    return entries;
+  }
+
+  function keepersArray(keepers) {
+    if (!keepers) return [];
+    if (Array.isArray(keepers)) return keepers.filter(Boolean);
+    if (typeof keepers.values === "function") return Array.from(keepers.values()).filter(Boolean);
+    return [];
+  }
+
+  function resolveChatTargets(selectors, room, keepers) {
+    var list = Array.isArray(selectors) ? selectors : [];
+    if (!list.length) return { kind: "room", agent_ids: [] };
+    var keeperList = keepersArray(keepers);
+    var hasBroadcast = false;
+    var agentIds = [];
+    var keeperAliases = [];
+    var unmatched = [];
+    for (var i = 0; i < list.length; i += 1) {
+      var selector = String(list[i] || "").toLowerCase();
+      if (isBroadcastSelector(selector)) {
+        hasBroadcast = true;
+        continue;
+      }
+      var memberHit = matchRoomMembers(selector, room);
+      if (memberHit && memberHit.ambiguousLost) {
+        return {
+          error: "More than one lost member matches '@" + selector + "': " +
+            memberHit.ambiguousLost.map(function (a) { return String(a.id); }).join(", ") + "."
+        };
+      }
+      if (memberHit && memberHit.agents) {
+        memberHit.agents.forEach(function (agent) {
+          if (agentIds.indexOf(agent.id) < 0) agentIds.push(agent.id);
+        });
+        continue;
+      }
+      // Stated difference from tt chat: a registered keeper alias resolves when no room member matches.
+      var keeperHit = keeperList.find(function (k) {
+        return String(k.alias || "").toLowerCase() === selector && !keeperBlockedByRoom(k.alias, room);
+      });
+      if (keeperHit) {
+        if (keeperAliases.indexOf(keeperHit.alias) < 0) keeperAliases.push(keeperHit.alias);
+        continue;
+      }
+      unmatched.push(selector);
+    }
+    if (keeperAliases.length && (agentIds.length || hasBroadcast)) {
+      return { error: "Send to the room and a keeper separately; keeper messages are private." };
+    }
+    if (hasBroadcast) {
+      return { kind: "room", agent_ids: [] };
+    }
+    if (unmatched.length) {
+      return { error: "No room member or keeper matches " + unmatched.map(function (s) { return "'@" + s + "'"; }).join(", ") + "." };
+    }
+    if (keeperAliases.length > 1) {
+      return { error: "Message one keeper at a time." };
+    }
+    if (keeperAliases.length === 1) {
+      return { kind: "keeper", alias: keeperAliases[0] };
+    }
+    return { kind: "members", agent_ids: agentIds };
+  }
+
+  function addLeadingMention(text, mentionName) {
+    var raw = String(text || "");
+    var name = String(mentionName || "").trim();
+    if (!name) return raw;
+    var trimmedStart = raw.replace(/^\s+/, "");
+    var leadingMatch = CHAT_LEADING_MENTIONS_RE.exec(trimmedStart);
+    if (leadingMatch) {
+      var leading = leadingMatch[0];
+      var existing = [];
+      CHAT_MENTION_RE.lastIndex = 0;
+      var m;
+      while ((m = CHAT_MENTION_RE.exec(leading)) !== null) {
+        var sel = (m[3] || "").replace(/[.:-]+$/, "").toLowerCase();
+        if (sel) existing.push(sel);
+      }
+      if (existing.indexOf(name.toLowerCase()) >= 0) return raw;
+      var rest = trimmedStart.slice(leading.length);
+      var prefix = leading.replace(/\s+$/, "");
+      return prefix + " @" + name + " " + rest;
+    }
+    return "@" + name + " " + trimmedStart;
+  }
+
+  function portalChatCommands(context) {
+    var ctx = context || {};
+    var available = ctx.availableActions || {};
+    var has = function (name) {
+      if (typeof available.has === "function") return available.has(name);
+      return Boolean(available[name]);
+    };
+    if (!ctx.room) {
+      return [
+        { name: "go", usage: "/go <room>", description: "open another room" },
+        { name: "rooms", usage: "/rooms", description: "return to all rooms" },
+        { name: "help", usage: "/help", description: "list addressing and commands" }
+      ];
+    }
+    var cmds = [
+      { name: "to", usage: "/to <agent> <text>", description: "message matching agents (same as @agent)" },
+      { name: "all", usage: "/all <text>", description: "send to the whole room" },
+      { name: "interrupt", usage: "/interrupt [@agent] <text>", description: "urgent message that wakes the recipient" },
+      { name: "go", usage: "/go <room>", description: "open another room" },
+      { name: "rooms", usage: "/rooms", description: "return to all rooms" },
+      { name: "bottom", usage: "/bottom", description: "jump to the latest messages" }
+    ];
+    if (has("blocker.answer")) cmds.push({ name: "resolve", usage: "/resolve <ID> <answer>", description: "post a room message and close a blocker" });
+    if (has("room.invite")) cmds.push({ name: "invite", usage: "/invite [harness]", description: "add a headless member to this room" });
+    if (has("keeper.assign") || has("keeper.unassign") || has("keeper.message")) {
+      cmds.push({ name: "keeper", usage: "/keeper [set <alias>|clear|message <alias> <text>]", description: "assign, clear, or message a keeper" });
+    }
+    if (has("room.archive")) cmds.push({ name: "archive", usage: "/archive", description: "archive this room" });
+    if (has("room.restore")) cmds.push({ name: "restore", usage: "/restore <room>", description: "restore an archived room" });
+    if (has("member.remove")) cmds.push({ name: "kick", usage: "/kick <member>", description: "remove an unmanaged member from this room" });
+    if (has("room.up")) cmds.push({ name: "up", usage: "/up [worker]", description: "reopen a down room" });
+    cmds.push({ name: "help", usage: "/help", description: "list addressing and commands" });
+    return cmds;
+  }
+
+  function getChatCompletions(draft, context) {
+    var line = String((draft && draft.line) || "");
+    var cursor = typeof (draft && draft.cursor) === "number" ? Math.max(0, Math.min(draft.cursor, line.length)) : line.length;
+    var before = line.slice(0, cursor);
+    var after = line.slice(cursor);
+    var ctx = context || {};
+    var room = ctx.room || null;
+    var rooms = Array.isArray(ctx.rooms) ? ctx.rooms : [];
+    var archived = Array.isArray(ctx.archivedRooms) ? ctx.archivedRooms : [];
+    var keepers = keepersArray(ctx.keepers);
+
+    var go = /^(\/go)(?:\s+#?([^\s]*))?$/i.exec(before);
+    if (go && (go[2] !== undefined || /\s$/.test(before))) {
+      var goTyped = (go[2] || "").toLowerCase();
+      var goTail = after.replace(/^\S*/, "");
+      var matchedRooms = rooms.filter(function (r) {
+        var n = String(r.name || "").toLowerCase();
+        return n.indexOf(goTyped) === 0 || n.split("/").some(function (part) { return part.indexOf(goTyped) === 0; });
+      });
+      if (goTyped) {
+        matchedRooms.sort(function (a, b) {
+          return Number(String(b.name || "").toLowerCase() === goTyped) - Number(String(a.name || "").toLowerCase() === goTyped);
+        });
+      }
+      return matchedRooms.map(function (r) {
+        var text = "/go " + r.name + (/^\s/.test(goTail) ? "" : " ");
+        return { label: "#" + r.name, description: r.keeper ? "keeper " + r.keeper : "open room", kind: "room", draft: { line: text + goTail, cursor: text.length } };
+      });
+    }
+
+    var restore = /^(\/restore\s+)([^\s]*)$/i.exec(before);
+    if (restore) {
+      var rTyped = restore[2].toLowerCase();
+      var rTail = after.replace(/^\S*/, "");
+      return archived.filter(function (r) { return String(r.name || "").toLowerCase().indexOf(rTyped) === 0; }).map(function (r) {
+        var text = restore[1] + r.name + (/^\s/.test(rTail) ? "" : " ");
+        return { label: r.name, description: "archived room", kind: "room", draft: { line: text + rTail, cursor: text.length } };
+      });
+    }
+
+    var resolve = /^(\/resolve\s+)([^\s]*)$/i.exec(before);
+    if (resolve && room) {
+      var bTyped = resolve[2].toLowerCase();
+      var bTail = after.replace(/^\S*/, "");
+      return (Array.isArray(room.blockers) ? room.blockers : []).filter(function (b) {
+        return String(b.id || "").toLowerCase().indexOf(bTyped) === 0;
+      }).map(function (b) {
+        var text = resolve[1] + b.id + (/^\s/.test(bTail) ? "" : " ");
+        var snippet = String(b.title || b.body || "").replace(/\s+/g, " ").slice(0, 60);
+        return { label: String(b.id), description: snippet || "open blocker", kind: "blocker", draft: { line: text + bTail, cursor: text.length } };
+      });
+    }
+
+    var invite = /^(\/invite\s+)([^\s]*)$/i.exec(before);
+    if (invite && room) {
+      var iTyped = invite[2].toLowerCase();
+      var iTail = after.replace(/^\S*/, "");
+      var inviteMenu = memberInviteMenu(room);
+      var choices = inviteMenu ? inviteMenu.choices : [];
+      return choices.filter(function (c) {
+        var h = String(c.args && c.args.harness || "").toLowerCase();
+        return h.indexOf(iTyped) === 0;
+      }).map(function (c) {
+        var h = String(c.args.harness);
+        var text = invite[1] + h + (/^\s/.test(iTail) ? "" : " ");
+        return { label: h, description: c.enabled ? c.label : (c.reason || "unavailable"), kind: "command", draft: { line: text + iTail, cursor: text.length } };
+      });
+    }
+
+    var keeperArg = /^(\/keeper\s+(?:set|message)\s+)([^\s]*)$/i.exec(before);
+    if (keeperArg && room) {
+      var kTyped = keeperArg[2].toLowerCase();
+      var kTail = after.replace(/^\S*/, "");
+      return keepers.filter(function (k) { return String(k.alias || "").toLowerCase().indexOf(kTyped) === 0; }).map(function (k) {
+        var text = keeperArg[1] + k.alias + (/^\s/.test(kTail) ? "" : " ");
+        return { label: k.alias, description: k.reachable === false ? "keeper · unreachable" : "keeper", kind: "keeper", draft: { line: text + kTail, cursor: text.length } };
+      });
+    }
+
+    var keeperSub = /^(\/keeper\s+)([^\s]*)$/i.exec(before);
+    if (keeperSub && room) {
+      var ksTyped = keeperSub[2].toLowerCase();
+      var ksTail = after.replace(/^\S*/, "");
+      return [
+        { name: "set", description: "assign a keeper to this room" },
+        { name: "clear", description: "clear this room's keeper" },
+        { name: "message", description: "send a private keeper message" }
+      ].filter(function (sub) { return sub.name.indexOf(ksTyped) === 0; }).map(function (sub) {
+        var text = keeperSub[1] + sub.name + (/^\s/.test(ksTail) ? "" : " ");
+        return { label: sub.name, description: sub.description, kind: "command", draft: { line: text + ksTail, cursor: text.length } };
+      });
+    }
+
+    var kick = /^(\/kick\s+@?)([^\s]*)$/i.exec(before);
+    if (kick && room) {
+      var kmTyped = kick[2].toLowerCase();
+      var kmTail = after.replace(/^\S*/, "");
+      return (Array.isArray(room.agents) ? room.agents : []).filter(function (a) {
+        return String(a.id || "").toLowerCase().indexOf(kmTyped) === 0 || memberLabel(a, room).toLowerCase().indexOf(kmTyped) === 0;
+      }).map(function (a) {
+        var text = kick[1] + a.id + (/^\s/.test(kmTail) ? "" : " ");
+        return { label: String(a.id), description: memberLabel(a, room), kind: "member", agentId: a.id, draft: { line: text + kmTail, cursor: text.length } };
+      });
+    }
+
+    var toArg = /^(\/(?:to|dm|msg)\s+)([^\s@]*)$/i.exec(before);
+    if (toArg && room) {
+      var toTyped = toArg[2].toLowerCase();
+      var toTail = after.replace(/^\S*/, "");
+      var toMembers = memberCompletionNames(room);
+      var toOut = [];
+      var toSeen = Object.create(null);
+      toMembers.forEach(function (entry) {
+        if (entry.fullOnly && toTyped.indexOf(":") < 0) return;
+        var lower = entry.name.toLowerCase();
+        if (toSeen[lower] || lower.indexOf(toTyped) !== 0) return;
+        toSeen[lower] = true;
+        var text = toArg[1] + entry.name + (/^\s/.test(toTail) ? "" : " ");
+        toOut.push({ label: entry.name, description: entry.description, kind: "member", agentId: entry.agentId, draft: { line: text + toTail, cursor: text.length } });
+      });
+      keepers.forEach(function (k) {
+        var alias = String(k.alias || "");
+        var lower = alias.toLowerCase();
+        if (keeperBlockedByRoom(alias, room) || toSeen[lower] || lower.indexOf(toTyped) !== 0) return;
+        toSeen[lower] = true;
+        var text = toArg[1] + alias + (/^\s/.test(toTail) ? "" : " ");
+        toOut.push({ label: alias, description: k.reachable === false ? "keeper · unreachable" : "keeper", kind: "keeper", draft: { line: text + toTail, cursor: text.length } });
+      });
+      return toOut;
+    }
+
+    var cmd = /^\/([a-z]*)$/i.exec(before);
+    if (cmd) {
+      var cTyped = cmd[1].toLowerCase();
+      var cTail = after.replace(/^[a-z]*/i, "");
+      return portalChatCommands(ctx).filter(function (entry) {
+        return entry.name.indexOf(cTyped) === 0;
+      }).map(function (entry) {
+        var text = "/" + entry.name + (/^\s/.test(cTail) ? "" : " ");
+        return { label: entry.usage, description: entry.description, kind: "command", draft: { line: text + cTail, cursor: text.length } };
+      });
+    }
+
+    if (!room) return [];
+    // Skip mentions inside backtick code spans (same rule as chat-view.ts:923).
+    if (((before.match(/`/g) || []).length % 2) !== 0) return [];
+    var mention = CHAT_COMPLETE_MENTION_RE.exec(before);
+    if (!mention) return [];
+    var typed = mention[3].toLowerCase();
+    var head = before.slice(0, before.length - mention[3].length);
+    var remMatch = CHAT_COMPLETE_REMAINDER_RE.exec(after);
+    var remainder = (remMatch ? remMatch[0] : "").replace(/[.:-]+$/, "");
+    var tail = after.slice(remainder.length);
+    var memberEntries = memberCompletionNames(room);
+    var results = [];
+    var seen = Object.create(null);
+    memberEntries.forEach(function (entry) {
+      if (entry.fullOnly && typed.indexOf(":") < 0) return;
+      var lower = entry.name.toLowerCase();
+      if (seen[lower] || lower.indexOf(typed) !== 0) return;
+      seen[lower] = true;
+      var text = head + entry.name + (/^[\s,.;:!?)-]/.test(tail) ? "" : " ");
+      results.push({ label: mention[2] + entry.name, description: entry.description, kind: "member", agentId: entry.agentId, draft: { line: text + tail, cursor: text.length } });
+    });
+    // Room's keeper first, then other registered keepers not shadowed by any room member or broadcast word.
+    var sortedKeepers = keepers.slice().sort(function (a, b) {
+      return Number(b.alias === room.keeper) - Number(a.alias === room.keeper);
+    });
+    sortedKeepers.forEach(function (k) {
+      var alias = String(k.alias || "");
+      var lower = alias.toLowerCase();
+      if (keeperBlockedByRoom(alias, room) || seen[lower] || lower.indexOf(typed) !== 0) return;
+      seen[lower] = true;
+      var text = head + alias + (/^[\s,.;:!?)-]/.test(tail) ? "" : " ");
+      var desc = k.alias === room.keeper ? (k.reachable === false ? "room keeper · unreachable" : "room keeper") : (k.reachable === false ? "keeper · unreachable" : "keeper");
+      results.push({ label: mention[2] + alias, description: desc, kind: "keeper", draft: { line: text + tail, cursor: text.length } });
+    });
+    if (!seen.everyone && "everyone".indexOf(typed) === 0) {
+      var text = head + "everyone" + (/^[\s,.;:!?)-]/.test(tail) ? "" : " ");
+      results.push({ label: mention[2] + "everyone", description: "all available agents", kind: "everyone", draft: { line: text + tail, cursor: text.length } });
+    }
+    return results;
+  }
+
   root.RoomsPortal = {
     bindComposerSend: bindComposerSend,
+    parseChatInput: parseChatInput,
+    resolveChatTargets: resolveChatTargets,
+    memberMentionName: memberMentionName,
+    addLeadingMention: addLeadingMention,
+    portalChatCommands: portalChatCommands,
+    getChatCompletions: getChatCompletions,
     connect: connect,
     keeperOpenMenu: keeperOpenMenu,
     keeperOpenPicker: keeperOpenPicker,

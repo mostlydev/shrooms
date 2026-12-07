@@ -221,8 +221,8 @@ What to look for:
     (the stick holder), "claude 1a2b9", and "codex" with an amber ring, a dotted outer ring and
     "stale: held across 2 restarts". The sheet shows the keeper link "desk", the blocker raised by "codex"
     with Answer, the "1 open goal" toggle and two messages labelled "claude 1a2b3" and "claude 1a2b9".
-    Change keeper is in the room menu. The compose "To" list holds the room, each member and
-    "Keeper · desk"; Send is enabled.
+    Change keeper is in the room menu. The composer has no "To" dropdown: plain text goes to the room,
+    @mentions and /commands open autocomplete above the box, and Send is enabled.
   - Escape, "All rooms" or a click on the dimmed backdrop returns to the fleet with focus back on the room.
   - beta: "grok" has a broken red ring and "folder missing"; its detail says the folder is gone.
   - Click "desk" or "spare" on its ring (or the keeper name in the sheet): the keeper view lists its rooms,
@@ -232,16 +232,17 @@ What to look for:
     the Members list and Add member button.
 
 Steps to try by hand:
-  1. Open "room", keep "To" on "Room · room", type a line, press Shift+Enter, then type a second line.
-     Press Enter to send both lines. Send reads "Sending…" and cannot be clicked twice. The box empties,
+  1. Open "room", type a line with no @mention, press Shift+Enter, then type a second line.
+     Press Enter to send both lines to the room. Send reads "Sending…" and cannot be clicked twice. The box empties,
      a line under Send starts with "Posted", and the message then appears under
      "Recent messages" from the stream as yours. Typing in the box again clears the "Posted…" line.
-  2. Still in "room", choose "To: claude 1a2b9" (a scratch member with no real harness behind it, so nothing
-     can wake it), type a message and press Cmd+Enter. The box empties and the line reads "Posted · recipient not woken".
-     Send says "Send", not "Try again", and the message appears in the room from the stream. If the line
-     reads another "Posted…" status instead, note which; the box must still be empty. Sending to "codex"
-     (the held worker) may read "Posted · delivery held", also with an empty box.
-  3. Close the room, click "spare" (the unreachable keeper), type a private message and press Ctrl+Enter. The line reads
+  2. Still in "room", type "@cl" to open the completion list, pick "claude:1a2b9f00" with Tab or Enter (does not send),
+     type a message and press Cmd+Enter (or click a member circle to insert its @mention). The box empties and the line reads
+     "Posted · recipient not woken". Send says "Send", not "Try again", and the message appears in the room from the stream.
+     Type "/" to see portal slash commands; try "/go beta" to switch rooms and "/go room" to return.
+  3. On the blocker card in "room", press Answer: the Answer button disappears and a single chat-style reply box opens
+     in place with no Send/Cancel pair. Press Escape (or type and clear the box) to cancel without closing the sheet.
+  4. Close the room, click "spare" (the unreachable keeper), type a private message and press Ctrl+Enter. The line reads
      "Not sent: the keeper could not be reached", the words stay in the box, and Send says "Send". If the
      conversation shows your question, its delivery word is "refused".
 Fail if:

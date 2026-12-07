@@ -1705,3 +1705,101 @@ test("theme-specific assets stay loadable across switches, GET/SSE are fenced, a
   expect(JSON.parse(interleavedResponse.body)).toMatchObject({ ok: false, code: "theme_changed", theme: "lens" });
   expect(service.getRecentRoomEvents({ room_id: room.room_id, event_types: ["message_sent"], limit: 10 })).toEqual([]);
 });
+
+test("room.message supports deduped to_agent_ids, delivery_hint, and enforces member validation server-side", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const dir = makeRoomDir("multi");
+  const joinedA = service.joinPath({ context_path: dir, agent_id: "claude:1111aaaa" });
+  service.joinPath({ context_path: dir, agent_id: "codex:2222bbbb" });
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const post = (requestId: string, args: Record<string, unknown>) => rawRequest(portal.port, {
+    method: "POST",
+    path: "/api/v1/actions/room.message",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, args })
+  });
+
+  // Multi-recipient send dedupes ids and accepts delivery_hint: "interrupt".
+  const okMulti = await post("multi-1", {
+    room_id: joinedA.room_id,
+    body: "check both",
+    to_agent_ids: ["claude:1111aaaa", "codex:2222bbbb", "claude:1111aaaa"],
+    delivery_hint: "interrupt"
+  });
+  expect(okMulti.status).toBe(200);
+  expect(JSON.parse(okMulti.body)).toMatchObject({ ok: true, result: { event_seq: expect.any(Number) } });
+  const events = service.getRecentRoomEvents({ room_id: joinedA.room_id, event_types: ["message_sent"], limit: 5 });
+  expect(events.at(-1)?.to_agent_id).toBeNull();
+  expect(events.at(-1)?.payload).toMatchObject({
+    body: "check both",
+    recipients: ["claude:1111aaaa", "codex:2222bbbb"],
+    delivery_hint: "interrupt"
+  });
+
+  // Mutually exclusive to_agent_id + to_agent_ids, empty array, bad delivery_hint, and unknown member are refused.
+  expect((await post("bad-both", {
+    room_id: joinedA.room_id, body: "nope", to_agent_id: "claude:1111aaaa", to_agent_ids: ["codex:2222bbbb"]
+  })).status).toBe(400);
+  expect((await post("bad-empty", { room_id: joinedA.room_id, body: "nope", to_agent_ids: [] })).status).toBe(400);
+  expect((await post("bad-hint", { room_id: joinedA.room_id, body: "nope", delivery_hint: "urgent" })).status).toBe(400);
+  const badMember = await post("bad-member", { room_id: joinedA.room_id, body: "nope", to_agent_ids: ["claude:departed"] });
+  expect(badMember.status).toBe(409);
+  expect(JSON.parse(badMember.body)).toMatchObject({ ok: false, code: "unknown_recipient" });
+});
+
+test("keeper.message rejects a replaced keeper inbox in the same transaction without recording the message", async () => {
+  const { dataDir, makeRoomDir } = makeFixture();
+  const service = new TalkingStickService({
+    dataDir, hostId: HOST, keeperSessionProof: () => true,
+    processLivenessChecker: () => "alive",
+    nativeWakeTransport: { deliver: () => ({ outcome: "queued" }) }
+  });
+  cleanups.push(() => service.close());
+  service.joinPath({ context_path: makeRoomDir("alpha"), agent_id: "claude:1111aaaa", process_metadata: { display_name: "reviewer" } });
+  const register = (session: string) => service.registerKeeper({
+    alias: "desk",
+    agent_id: `claude:${session}`,
+    endpoint: {
+      harness_session_id: `harness:${session}`, host_id: HOST, pid: 5001, process_started_at: AT,
+      transport: "claude_inbox", address: path.join(dataDir, `${session}.sock`), secret: "s"
+    }
+  });
+  register("first");
+  const firstInbox = service.readKeeperConversation("desk", 10).inbox!;
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const snap = JSON.parse((await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  })).body);
+  expect(snap.rooms[0].agents[0]).toMatchObject({ id: "claude:1111aaaa", display_name: "reviewer" });
+
+  const postKeeper = (requestId: string, args: Record<string, unknown>) => rawRequest(portal.port, {
+    method: "POST",
+    path: "/api/v1/actions/keeper.message",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, args })
+  });
+
+  // Matching inbox succeeds and records the message on the first session's conversation.
+  const ok = await postKeeper("km-1", { alias: "desk", body: "for first session", inbox: firstInbox });
+  expect(ok.status).toBe(200);
+  expect(JSON.parse(ok.body)).toMatchObject({ ok: true, result: { request_id: expect.any(String) } });
+  expect(service.readKeeperConversation("desk", 10).messages.map(m => m.body)).toEqual(["for first session"]);
+
+  // Replace the alias with a new session before the next POST arrives with the old inbox.
+  service.unregisterKeeper({ alias: "desk", agent_id: "human:tester" });
+  register("second");
+  const secondInbox = service.readKeeperConversation("desk", 10).inbox!;
+  expect(secondInbox).not.toBe(firstInbox);
+
+  const stale = await postKeeper("km-2", { alias: "desk", body: "do not leak to second", inbox: firstInbox });
+  expect(stale.status).toBe(409);
+  expect(JSON.parse(stale.body)).toMatchObject({ ok: false, code: "keeper_changed" });
+  // Zero messages were recorded on the replacement session's conversation.
+  expect(service.readKeeperConversation("desk", 10).messages).toEqual([]);
+
+  // Current inbox succeeds.
+  const fresh = await postKeeper("km-3", { alias: "desk", body: "for second session", inbox: secondInbox });
+  expect(fresh.status).toBe(200);
+  expect(service.readKeeperConversation("desk", 10).messages.map(m => m.body)).toEqual(["for second session"]);
+});

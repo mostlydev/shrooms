@@ -57,7 +57,7 @@ The list of things that need you is always on screen. Each line names the room a
 
 | Line | What happened | What to do |
 |---|---|---|
-| **Blocker** | An agent needs a decision from you. | **Answer**, type your reply, and send. The answer closes the blocker. |
+| **Blocker** | An agent needs a decision from you. | **Answer** opens a reply box in place (Enter sends, Shift+Enter adds a line, Escape or clearing cancels). Long text expands on demand. |
 | **Held** | A headless worker stopped and is waiting, for example to be signed in again. | Fix the cause the line names, then **Resume**. The worker keeps its session. |
 | **Held · missing its folder** | The worker's project folder is gone. | Put the folder back, or stop and remove the worker. |
 | **Reconfirm** | A goal or blocker predates a restart. | **Keep** it if it still applies. |
@@ -69,9 +69,13 @@ A button that is greyed out names its reason, for example **Archive · 3 members
 
 ## Send a message
 
-Open a room, choose who it is for under **To** (the room, one member, or the room's keeper),
-type, and press **Enter** or click **Send**. **Shift+Enter** adds a line.
-**Command+Enter** and **Ctrl+Enter** also send, including in a keeper's private conversation.
+Orrery's composer mirrors `tt chat` (see [Orrery theme rules](../themes/orrery/README.md)):
+
+- Plain text, or `@everyone`, sends one message to the room.
+- `@name` directs to a member (or multiple `@name` mentions share one message). `!@name` or `/interrupt` marks it urgent.
+- `@keeper-alias` sends a private message to a registered keeper when no room member shares that name. Clicking a member circle adds its `@mention` to the composer.
+- Typing `@` or `/` opens autocomplete above the composer (`↑`/`↓` select, `Tab`/`Enter` accept, `Escape` closes the list). Supported slash commands include `/to`, `/all`, `/interrupt`, `/go`, `/rooms`, `/bottom`, `/resolve`, `/invite`, `/keeper`, `/archive`, `/restore`, `/kick`, `/up`, and `/help`.
+- Press **Enter**, **Command+Enter**, or **Ctrl+Enter** to send; **Shift+Enter** adds a line. In a keeper's sheet, plain text sends directly to that keeper.
 Your message appears in the conversation when it has been posted.
 A short line beside Send says whether the recipient was woken.
 

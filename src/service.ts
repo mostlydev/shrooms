@@ -5368,7 +5368,7 @@ export class TalkingStickService {
   }
 
   /** Direct questions use the registered keeper inbox, not an arbitrary room. */
-  async messageKeeper(input: { alias: string; body: string; agent_id: string }): Promise<{
+  async messageKeeper(input: { alias: string; body: string; agent_id: string; expected_inbox?: string }): Promise<{
     request_id: string; delivery_status: "queued" | "delivered" | "held" | "refused";
   }> {
     if (!input.body.trim()) throw new ProtocolError("invalid_body", "Message body must not be empty.");
@@ -5378,6 +5378,9 @@ export class TalkingStickService {
     const inbox = this.writeTransaction(() => {
       const keeper = this.keeperInbox(alias);
       if (!keeper) throw new ProtocolError("keeper_not_found", "No keeper inbox has that alias.");
+      if (input.expected_inbox !== undefined && this.keeperConversationInbox(keeper) !== input.expected_inbox) {
+        throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before sending.");
+      }
       this.db.prepare(`INSERT INTO keeper_conversation_messages (
         inbox_id, keeper_agent_id, keeper_session_id, keeper_host_id, request_id, direction, from_agent_id, body, created_at
       ) VALUES (?, ?, ?, ?, ?, 'question', ?, ?, ?)`).run(

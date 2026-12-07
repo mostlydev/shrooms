@@ -789,7 +789,7 @@ export class TalkingStickCommands {
     });
   }
 
-  messageKeeper(identity: DerivedIdentity, input: { alias: string; body: string }) {
+  messageKeeper(identity: DerivedIdentity, input: { alias: string; body: string; expected_inbox?: string }) {
     if (!identity.agent_id.startsWith("human:")) {
       throw new ProtocolError("operator_only", "Only the operator may start a private keeper conversation.");
     }

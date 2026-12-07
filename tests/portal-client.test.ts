@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { expect, test, vi } from "vitest";
+import { resolveChatRecipients } from "../src/cli/chat-format.js";
+import type { RoomMember } from "../src/types.js";
 
-interface Member { id: string; harness?: string; worker_id?: string | null }
+interface Member { id: string; harness?: string; display_name?: string | null; state?: string; worker_id?: string | null }
 interface Room { id: string; name: string; agents: Member[] }
 interface Worker { id: string; harness: string; room_id: string | null; agent_id: string | null; hold_reason?: string | null }
 interface Need {
@@ -20,6 +22,14 @@ interface Client {
     textarea: { addEventListener(type: "keydown", callback: (event: Record<string, unknown>) => void): void },
     button: { click(): void; disabled: boolean }
   ): void;
+  parseChatInput(line: string): Record<string, unknown>;
+  resolveChatTargets(selectors: string[], room: Room | null, keepers?: Array<{ alias: string; reachable?: boolean }>): Record<string, unknown>;
+  memberMentionName(member: Member, room?: Room | null): string;
+  addLeadingMention(text: string, mentionName: string): string;
+  portalChatCommands(context: Record<string, unknown>): Array<{ name: string; usage: string; description: string }>;
+  getChatCompletions(draft: { line: string; cursor: number }, context: Record<string, unknown>): Array<{
+    label: string; description: string; kind: string; agentId?: string; draft: { line: string; cursor: number };
+  }>;
   memberLabel(member: Member | string, room?: Room | null): string;
   memberLabelAcrossRooms(member: Member | string, room?: Room | null): string;
   memberDetail(member: Member | string): string;
@@ -1035,4 +1045,162 @@ test("stale document boot reloads before rendering snapshot, and initiating tab 
   expect(refusedSwitch.replaced).toEqual([]);
   expect(refusedSwitch.storage.has("rooms.portal.view")).toBe(false);
   refusedSwitch.conn.stop();
+});
+
+test("shared chat addressing mirrors tt chat mentions, interrupts, code spans, keeper member-wins, and completions", () => {
+  expect(client.parseChatInput("   ")).toEqual({ kind: "empty" });
+  expect(client.parseChatInput("hello room")).toEqual({ kind: "send", to: [], body: "hello room", interrupt: false });
+  expect(client.parseChatInput("//literal slash")).toEqual({ kind: "send", to: [], body: "/literal slash", interrupt: false });
+  expect(client.parseChatInput("@claude @codex check this")).toEqual({ kind: "send", to: ["claude", "codex"], body: "check this", interrupt: false });
+  expect(client.parseChatInput("!@codex urgent now")).toEqual({ kind: "send", to: ["codex"], body: "urgent now", interrupt: true });
+  expect(client.parseChatInput("/interrupt @everyone wake up")).toEqual({ kind: "send", to: ["everyone"], body: "wake up", interrupt: true });
+  expect(client.parseChatInput("/to claude please review")).toEqual({ kind: "send", to: ["claude"], body: "please review", interrupt: false });
+  expect(client.parseChatInput("/all hi everyone")).toEqual({ kind: "send", to: [], body: "hi everyone", interrupt: false });
+  expect(client.parseChatInput("email user@example.com and `@claude` stay text")).toEqual({
+    kind: "send", to: [], body: "email user@example.com and `@claude` stay text", interrupt: false
+  });
+  expect(client.parseChatInput("@claude@codex hi")).toEqual({ kind: "error", message: "Separate mentions with spaces, like @claude @codex." });
+  expect(client.parseChatInput("/go beta")).toEqual({ kind: "command", name: "go", args: "beta" });
+
+  // Member wins over keeper on alias collision; mixed member+keeper refused; @everyone sends room-wide.
+  const here = Object.assign(room("alpha", "claude:1111aaaa", "codex:2222bbbb"), { keeper: "desk" });
+  const keepers = [{ alias: "desk", reachable: true }, { alias: "codex", reachable: true }, { alias: "spare", reachable: false }];
+  expect(client.resolveChatTargets([], here, keepers)).toEqual({ kind: "room", agent_ids: [] });
+  expect(client.resolveChatTargets(["everyone"], here, keepers)).toEqual({ kind: "room", agent_ids: [] });
+  expect(client.resolveChatTargets(["codex"], here, keepers)).toEqual({ kind: "members", agent_ids: ["codex:2222bbbb"] });
+  expect(client.resolveChatTargets(["claude", "codex"], here, keepers)).toEqual({ kind: "members", agent_ids: ["claude:1111aaaa", "codex:2222bbbb"] });
+  expect(client.resolveChatTargets(["desk"], here, keepers)).toEqual({ kind: "keeper", alias: "desk" });
+  expect(client.resolveChatTargets(["claude", "desk"], here, keepers)).toMatchObject({ error: expect.stringContaining("separately") });
+  expect(client.resolveChatTargets(["desk", "spare"], here, keepers)).toMatchObject({ error: expect.stringContaining("one keeper") });
+  expect(client.resolveChatTargets(["ghost"], here, keepers)).toMatchObject({ error: expect.stringContaining("@ghost") });
+
+  // Adding leading mentions appends and dedupes instead of replacing.
+  expect(client.addLeadingMention("", "claude")).toBe("@claude ");
+  expect(client.addLeadingMention("@claude check this", "codex")).toBe("@claude @codex check this");
+  expect(client.addLeadingMention("@claude @codex check this", "claude")).toBe("@claude @codex check this");
+
+  // Completions: @ offers unique short member names, non-colliding keepers (room keeper first), and @everyone; skips backticks/emails.
+  const ctx = {
+    room: Object.assign(here, { blockers: [{ id: "B1", title: "Decide" }] }),
+    rooms: [here, room("beta", "grok:3333cccc")],
+    archivedRooms: [{ id: "room-old", name: "legacy" }],
+    keepers,
+    availableActions: new Set(["blocker.answer", "room.invite", "keeper.assign", "room.archive", "room.restore", "member.remove"])
+  };
+  const atAll = client.getChatCompletions({ line: "@", cursor: 1 }, ctx);
+  expect(atAll.map(item => item.label)).toEqual(["@claude", "@codex", "@desk", "@spare", "@everyone"]);
+  expect(client.getChatCompletions({ line: "user@c", cursor: 6 }, ctx)).toEqual([]);
+  expect(client.getChatCompletions({ line: "`@c", cursor: 3 }, ctx)).toEqual([]);
+  expect(client.getChatCompletions({ line: "!@co", cursor: 4 }, ctx).map(item => item.draft.line)).toEqual(["!@codex "]);
+  expect(client.getChatCompletions({ line: "/go b", cursor: 5 }, ctx).map(item => item.draft.line)).toEqual(["/go beta "]);
+  expect(client.getChatCompletions({ line: "/resolve b", cursor: 10 }, ctx).map(item => item.draft.line)).toEqual(["/resolve B1 "]);
+  expect(client.getChatCompletions({ line: "/keeper set d", cursor: 13 }, ctx).map(item => item.draft.line)).toEqual(["/keeper set desk "]);
+});
+
+test("shared chat addressing matches tt chat roster parity and enforces prefix/broadcast keeper rules", () => {
+  // 1. Prefix collision and reserved broadcast words (cod vs codex, everyone/all, @desk @everyone).
+  const collisionRoom: Room & { keeper: string } = {
+    id: "room-c",
+    name: "alpha",
+    keeper: "desk",
+    agents: [
+      { id: "codex:2222bbbb", harness: "codex", state: "idle" },
+      { id: "claude:1111aaaa", harness: "claude", display_name: "reviewer", state: "working" }
+    ]
+  };
+  const keepers = [
+    { alias: "desk", reachable: true },
+    { alias: "cod", reachable: true },
+    { alias: "everyone", reachable: true },
+    { alias: "all", reachable: true }
+  ];
+  const ctx = { room: collisionRoom, rooms: [collisionRoom], archivedRooms: [], keepers, availableActions: new Set<string>() };
+
+  // @ and /to completions MUST exclude keepers shadowed by member prefix ("cod") or broadcast ("everyone", "all").
+  const atLabels = client.getChatCompletions({ line: "@", cursor: 1 }, ctx).map(item => ({ label: item.label, kind: item.kind }));
+  expect(atLabels).toEqual([
+    { label: "@codex", kind: "member" },
+    { label: "@reviewer", kind: "member" },
+    { label: "@desk", kind: "keeper" },
+    { label: "@everyone", kind: "everyone" }
+  ]);
+  const toLabels = client.getChatCompletions({ line: "/to ", cursor: 4 }, ctx).map(item => ({ label: item.label, kind: item.kind }));
+  expect(toLabels).toEqual([
+    { label: "codex", kind: "member" },
+    { label: "reviewer", kind: "member" },
+    { label: "desk", kind: "keeper" }
+  ]);
+  // Explicit /keeper message still offers colliding keeper aliases.
+  expect(client.getChatCompletions({ line: "/keeper message c", cursor: 17 }, ctx).map(item => item.label)).toEqual(["cod"]);
+  expect(client.getChatCompletions({ line: "/keeper message e", cursor: 17 }, ctx).map(item => item.label)).toEqual(["everyone"]);
+
+  // Routing agrees with completion: @cod targets codex, @everyone broadcasts, @desk @everyone is refused as mixed private+room.
+  expect(client.resolveChatTargets(["cod"], collisionRoom, keepers)).toEqual({ kind: "members", agent_ids: ["codex:2222bbbb"] });
+  expect(client.resolveChatTargets(["everyone"], collisionRoom, keepers)).toEqual({ kind: "room", agent_ids: [] });
+  expect(client.resolveChatTargets(["all"], collisionRoom, keepers)).toEqual({ kind: "room", agent_ids: [] });
+  expect(client.resolveChatTargets(["desk", "everyone"], collisionRoom, keepers)).toMatchObject({ error: expect.stringContaining("separately") });
+  expect(client.resolveChatTargets(["everyone", "desk"], collisionRoom, keepers)).toMatchObject({ error: expect.stringContaining("separately") });
+  expect(client.resolveChatTargets(["rev"], collisionRoom, keepers)).toEqual({ kind: "members", agent_ids: ["claude:1111aaaa"] });
+
+  // 2. Live/lost and multi-live prefix parity against src/cli/chat-format.ts resolveChatRecipients.
+  const mkConsoleMember = (agent_id: string, display_name: string | null = null) => ({
+    agent_id,
+    display_name,
+    session_kind: "agent",
+    status: "active",
+    process_liveness: "alive"
+  }) as unknown as RoomMember;
+
+  // 1 live claude + 1 lost claude -> @claude routes ONLY to the live one; lost member still reachable by full id.
+  const livePlusLost: Room = {
+    id: "room-p",
+    name: "parity",
+    agents: [
+      { id: "claude:1111aaaa", harness: "claude", state: "idle" },
+      { id: "claude:2222bbbb", harness: "claude", state: "lost" },
+      { id: "grok:3333cccc", harness: "grok", state: "lost" }
+    ]
+  };
+  expect(client.resolveChatTargets(["claude"], livePlusLost, [])).toEqual({ kind: "members", agent_ids: ["claude:1111aaaa"] });
+  expect(client.resolveChatTargets(["claude:2222bbbb"], livePlusLost, [])).toEqual({ kind: "members", agent_ids: ["claude:2222bbbb"] });
+  expect(client.resolveChatTargets(["grok"], livePlusLost, [])).toEqual({ kind: "members", agent_ids: ["grok:3333cccc"] });
+  // Completions disambiguate without changing destinations.
+  const liveLostComp = client.getChatCompletions({ line: "@", cursor: 1 }, { room: livePlusLost, rooms: [livePlusLost], archivedRooms: [], keepers: [] });
+  expect(liveLostComp.filter(item => item.kind === "member").map(item => item.label)).toEqual(["@claude", "@claude:2222bbbb", "@grok"]);
+  for (const item of liveLostComp.filter(i => i.kind === "member")) {
+    const parsed = client.parseChatInput(item.draft.line + "hi") as { to: string[] };
+    expect(client.resolveChatTargets(parsed.to, livePlusLost, [])).toEqual({ kind: "members", agent_ids: [item.agentId] });
+  }
+
+  // 2 live claudes -> @claude fans out to both (identical to resolveChatRecipients), while completions disambiguate to exact ids.
+  const twoLiveRoom: Room = {
+    id: "room-two",
+    name: "two",
+    agents: [
+      { id: "claude:1111aaaa", harness: "claude", state: "idle" },
+      { id: "claude:2222bbbb", harness: "claude", state: "working" }
+    ]
+  };
+  const consoleMembers = [mkConsoleMember("claude:1111aaaa"), mkConsoleMember("claude:2222bbbb")];
+  expect(client.resolveChatTargets(["claude"], twoLiveRoom, [])).toEqual({
+    kind: "members",
+    agent_ids: (resolveChatRecipients(["claude"], consoleMembers, "human:op") as { agent_ids: string[] }).agent_ids
+  });
+  const twoLiveComp = client.getChatCompletions({ line: "@", cursor: 1 }, { room: twoLiveRoom, rooms: [twoLiveRoom], archivedRooms: [], keepers: [] });
+  expect(twoLiveComp.filter(item => item.kind === "member").map(item => item.label)).toEqual(["@claude:1111aaaa", "@claude:2222bbbb"]);
+  for (const item of twoLiveComp.filter(i => i.kind === "member")) {
+    const parsed = client.parseChatInput(item.draft.line + "hi") as { to: string[] };
+    expect(client.resolveChatTargets(parsed.to, twoLiveRoom, [])).toEqual({ kind: "members", agent_ids: [item.agentId] });
+  }
+
+  // 2 lost claudes with no live claude -> refused (matches console lost.every(m => m.length === 1)).
+  const twoLostRoom: Room = {
+    id: "room-lost",
+    name: "lost",
+    agents: [
+      { id: "claude:1111aaaa", harness: "claude", state: "lost" },
+      { id: "claude:2222bbbb", harness: "claude", state: "lost" }
+    ]
+  };
+  expect(client.resolveChatTargets(["claude"], twoLostRoom, [])).toMatchObject({ error: expect.stringContaining("More than one lost member") });
 });
