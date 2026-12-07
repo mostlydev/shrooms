@@ -7730,9 +7730,22 @@ export class TalkingStickService {
 
   acknowledgeNativeDelivery(input: { agent_id: string; token: string; harness_session_id?: string | null; host_id?: string | null; process_metadata?: ProcessMetadata }) {
     return this.writeTransaction(() => {
-      const batch = this.db.prepare<[string], { room_id: string; agent_id: string; harness_session_id: string;
-        host_id: string; event_seqs_json: string; acknowledged_at: string | null }>(
-        "SELECT * FROM native_delivery_batches WHERE token = ?").get(input.token);
+      type Batch = { token: string; room_id: string; agent_id: string; harness_session_id: string;
+        host_id: string; event_seqs_json: string; acknowledged_at: string | null };
+      let batch = this.db.prepare<[string], Batch>("SELECT * FROM native_delivery_batches WHERE token = ?").get(input.token);
+      if (!batch && !this.db.prepare("SELECT 1 FROM keeper_deliveries WHERE token = ? UNION ALL SELECT 1 FROM visitor_reply_deliveries WHERE token = ?")
+        .get(input.token, input.token)) {
+        // An envelope prints its ack token and a request's reply id side by
+        // side. A reply id given here names exactly one open delivery to this
+        // same session, so acknowledge that one instead of leaving it held.
+        const named = this.db.prepare<[string, string, string, string], Batch>(`SELECT DISTINCT b.*
+          FROM native_delivery_batches b, json_each(b.event_seqs_json) j
+          JOIN room_events e ON e.room_id = b.room_id AND e.event_seq = j.value
+          WHERE b.agent_id = ? AND b.harness_session_id = ? AND b.host_id = ? AND b.acknowledged_at IS NULL
+            AND json_extract(e.payload_json, '$.request_id') = ? LIMIT 2`)
+          .all(input.agent_id, input.harness_session_id ?? `member:${input.agent_id}`, input.host_id ?? this.hostId, input.token);
+        if (named.length === 1) batch = named[0];
+      }
       if (!batch) {
         const keeper = this.db.prepare<[string], KeeperDeliveryRow>("SELECT * FROM keeper_deliveries WHERE token = ?").get(input.token);
         if (keeper) {
@@ -7780,7 +7793,7 @@ export class TalkingStickService {
         .run(this.now().toISOString(), batch.room_id, input.agent_id, event.event_seq);
       this.recordDelivered(batch.room_id, input.agent_id, events);
       this.db.prepare("UPDATE native_delivery_batches SET acknowledged_at = ? WHERE token = ?")
-        .run(this.now().toISOString(), input.token);
+        .run(this.now().toISOString(), batch.token);
       // The exact delivered set closes only its own events. In-flight arrivals
       // remain pending and get a fresh wake rather than disappearing behind a cursor.
       const pending = this.db.prepare<[string, string], { seq: number | null }>(`SELECT MAX(event_seq) AS seq
@@ -7788,7 +7801,7 @@ export class TalkingStickService {
         .get(batch.room_id, input.agent_id)?.seq;
       this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, wake_pending = ?, batch_id = NULL,
         wake_event_seq = ?, wake_reason = ?, wake_from_agent_id = NULL WHERE room_id = ? AND agent_id = ? AND batch_id = ?`)
-        .run(pending ? 1 : 0, pending ?? null, pending ? "room_update" : null, batch.room_id, input.agent_id, input.token);
+        .run(pending ? 1 : 0, pending ?? null, pending ? "room_update" : null, batch.room_id, input.agent_id, batch.token);
       if (!pending) {
         // A hook batch has no endpoint batch_id. Clear leftover pending flags
         // after its exact receipts are consumed, preserving native reservations.
