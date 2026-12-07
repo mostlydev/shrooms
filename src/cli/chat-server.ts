@@ -151,13 +151,28 @@ export function createHeadlessLookups(
   now = () => Date.now(),
   options: { stoppedRouteTtlMs?: number; resolveTtlMs?: number; resolvePath?: (cwd: string) => ResolvedContextPath } = {}
 ): HeadlessLookups {
-  const routes = new Map<string, { at: number; room: { room_path: string; room_id: string | null } }>();
-  const resolvedPaths = new Map<string, { at: number; stamp: string; resolved: ResolvedContextPath }>();
+  const routes = new Map<string, { at: number; ttl: number; room: { room_path: string; room_id: string | null } }>();
+  const resolvedPaths = new Map<string, { at: number; seenAt: number; stamp: string; resolved: ResolvedContextPath }>();
   const resolvePath = options.resolvePath ?? resolveContextPath;
   const stoppedRouteTtlMs = options.stoppedRouteTtlMs ?? (routeTtlMs > 0 ? Math.max(routeTtlMs, 60_000) : 0);
   const resolveTtlMs = options.resolveTtlMs ?? (routeTtlMs > 0 ? Math.max(routeTtlMs, 60_000) : 0);
+  const activeSeenWindowMs = Math.max(resolveTtlMs, stoppedRouteTtlMs);
   const agedRevalidateSpacingMs = Math.min(routeTtlMs, 1_000);
   let lastAgedRevalidateAt = -Infinity;
+  const hasOlderDueEntry = (cwd: string, entryAt: number, currentNow: number): boolean => {
+    for (const [otherCwd, other] of resolvedPaths) {
+      if (otherCwd === cwd) continue;
+      if (currentNow - other.seenAt > activeSeenWindowMs) {
+        resolvedPaths.delete(otherCwd);
+        routes.delete(otherCwd);
+        continue;
+      }
+      if (other.at >= entryAt) continue;
+      const otherRoute = routes.get(otherCwd);
+      if (!otherRoute || currentNow - otherRoute.at >= otherRoute.ttl) return true;
+    }
+    return false;
+  };
   const aliveInRoom = (room: string): Set<string> => new Set(
     commands.getRoomState({ room_id: room, read_only: true }).members
       .filter((member) => member.process_liveness === "alive")
@@ -173,16 +188,18 @@ export function createHeadlessLookups(
     roomForPath: (cwd, routeOptions) => {
       const currentNow = now();
       const ttl = routeOptions?.stopped ? stoppedRouteTtlMs : routeTtlMs;
+      let resolvedEntry = routeTtlMs > 0 ? resolvedPaths.get(cwd) : undefined;
+      if (resolvedEntry) resolvedEntry.seenAt = currentNow;
       const cached = routes.get(cwd);
       if (cached && currentNow - cached.at < ttl) return cached.room;
       const stamp = routeTtlMs > 0 ? pathBoundaryStamp(cwd) : "";
-      let resolvedEntry = routeTtlMs > 0 ? resolvedPaths.get(cwd) : undefined;
       const boundaryChanged = !resolvedEntry || resolvedEntry.stamp !== stamp;
       const isAged = Boolean(resolvedEntry) && currentNow - resolvedEntry!.at >= resolveTtlMs;
-      const aged = isAged && currentNow - lastAgedRevalidateAt >= agedRevalidateSpacingMs;
+      const aged = isAged && currentNow - lastAgedRevalidateAt >= agedRevalidateSpacingMs
+        && !hasOlderDueEntry(cwd, resolvedEntry!.at, currentNow);
       const deferredAged = isAged && !aged;
       if (boundaryChanged || aged) {
-        resolvedEntry = { at: currentNow, stamp, resolved: resolvePath(cwd) };
+        resolvedEntry = { at: currentNow, seenAt: currentNow, stamp, resolved: resolvePath(cwd) };
         if (routeTtlMs > 0) {
           resolvedPaths.set(cwd, resolvedEntry);
           if (!boundaryChanged && aged) lastAgedRevalidateAt = currentNow;
@@ -191,7 +208,7 @@ export function createHeadlessLookups(
       const peek = commands.peekResolvedRoom(resolvedEntry!.resolved);
       const room = { room_path: peek.room_path, room_id: peek.room?.room_id ?? null };
       // A staggered entry retries on the next routeTtlMs tick so it never starves behind earlier workers.
-      routes.set(cwd, { at: deferredAged ? currentNow - ttl + routeTtlMs : currentNow, room });
+      routes.set(cwd, { at: deferredAged ? currentNow - ttl + routeTtlMs : currentNow, ttl, room });
       return room;
     }
   };

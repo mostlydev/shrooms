@@ -473,4 +473,57 @@ describe("headless routing lookup batching and caching", () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("oldest-first aged revalidation refreshes every worker in a 34-worker fleet without starvation", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "chat-fleet-fifo-")));
+    const dataDir = path.join(root, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const cwds = Array.from({ length: 34 }, (_, i) => {
+      const dir = path.join(root, `w-${String(i).padStart(2, "0")}`);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+    const service = new TalkingStickService({ dataDir });
+    try {
+      const commands = new TalkingStickCommands(service);
+      const resolvePathSpy = vi.fn((cwd: string) => ({
+        requested_path: cwd,
+        canonical_context_path: cwd,
+        workspace_root: cwd,
+        checkout_root: null,
+        declaration: null,
+        room_path: cwd
+      }));
+      let nowMs = 1_000_000;
+      const fleetLookups = createHeadlessLookups(commands, 10_000, () => nowMs, { resolvePath: resolvePathSpy });
+      const snapshot = {
+        kind: "ready" as const,
+        daemon: "running" as const,
+        workers: cwds.map((cwd, i) => worker({
+          worker_id: `w-${i}`, cwd, desired: "running", generation: null, generation_process_started_at: null
+        }))
+      };
+
+      // Startup pass resolves all 34 paths once.
+      routeHeadlessWorkers(snapshot, fleetLookups);
+      expect(resolvePathSpy).toHaveBeenCalledTimes(34);
+
+      // Over 10 simulated minutes of 10s sweeps, at most 1 path revalidates per pass and every
+      // one of the 34 paths revalidates (no starvation behind the first six workers).
+      resolvePathSpy.mockClear();
+      const revalidated = new Set<string>();
+      for (let tick = 1; tick <= 60; tick++) {
+        nowMs += 10_000;
+        const before = resolvePathSpy.mock.calls.length;
+        routeHeadlessWorkers(snapshot, fleetLookups);
+        const calls = resolvePathSpy.mock.calls.slice(before);
+        expect(calls.length).toBeLessThanOrEqual(1);
+        for (const [cwd] of calls) revalidated.add(cwd);
+      }
+      expect(revalidated.size).toBe(34);
+    } finally {
+      service.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
