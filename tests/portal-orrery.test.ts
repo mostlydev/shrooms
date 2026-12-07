@@ -3395,6 +3395,52 @@ test("opening and closing a keeper sheet keeps fleet geometry fixed without re-f
   expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
 });
 
+test("top-left New keeper and Archived controls pan with the fleet and toggle inert only when panned off-screen", async () => {
+  const snapshot = {
+    ...fixtureSnapshot(),
+    archived_rooms: [{ id: "room-arch", name: "old-room", management_menu: [] }],
+    keeper_menu: SERVER_KEEPER_MENU
+  };
+  snapshot.keepers.push(
+    { alias: "keeper-three", inbox: "claude:k3", harness: "claude", reachable: true, sets: [], menu: [] } as never,
+    { alias: "keeper-four", inbox: "claude:k4", harness: "claude", reachable: true, sets: [], menu: [] } as never
+  );
+  const t = await loadTheme({
+    snapshot,
+    width: 1000,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+  const stage = t.dom.byId.get("stage")!;
+  const plus = t.byKey("keeper-plus")!;
+  const archiveBox = findAll([stage], hasClass("archive-box"))[0]!;
+  expect(plus.getAttribute("data-pan-left")).toBe("18");
+  expect(archiveBox.getAttribute("data-pan-left")).toBe("74");
+  expect(plus.inert).toBe(false);
+  expect(archiveBox.inert).toBe(false);
+
+  // Pan by selecting the rightmost keeper at 1000px.
+  const orbits = stage.children.filter(c => c.getAttribute("data-orbit"));
+  const rightmost = [...orbits].sort((a, b) => parseFloat(b.styles.get("left")!) - parseFloat(a.styles.get("left")!))[0]!;
+  await t.click(t.byKey(`orbit:${rightmost.getAttribute("data-orbit")!}`)!);
+  const panX = parseFloat(stage.styles.get("--fleet-pan-x")!);
+  expect(panX).toBeLessThan(-62);
+  expect(plus.inert).toBe(true);
+  expect(archiveBox.inert).toBe(74 + 110 + panX <= 0);
+
+  // Closing the keeper sheet restores both controls cleanly.
+  await t.click(t.byKey("sheet-close")!);
+  expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
+  expect(plus.inert).toBe(false);
+  expect(archiveBox.inert).toBe(false);
+
+  // CSS pans .keeper-plus and .archive-box using the shared --fleet-pan-x variable, resetting on narrow and reduced motion.
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.keeper-plus,\s*\.archive-box\s*\{[^}]*transform:\s*translate3d\(var\(--fleet-pan-x,\s*0px\),\s*0,\s*0\);/);
+  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.keeper-plus,\s*\.archive-box\s*\{\s*transition:\s*none;\s*\}/);
+  expect(css).toMatch(/@media \(max-width: 899px\)\s*\{[\s\S]*?\.keeper-plus,\s*\.archive-box\s*\{\s*transform:\s*none;\s*transition:\s*none;\s*\}/);
+});
+
 test("pointer-down defers background stream redraws and unchanged/message frames leave fleet and focus DOM nodes intact", async () => {
   const t = await themeWithActions();
   const stage = t.dom.byId.get("stage")!;
