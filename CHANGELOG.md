@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Fixed
+
+- The portal no longer hides an AI member while it holds the talking stick. A per-turn lease guardian marks the member's `session_kind` as `human_guardian`, which the portal's human-member filter previously mistook for a human operator and dropped from `room.agents` while the room core still showed `stick: <agent>`.
+
 ## [0.51.0] — 2026-12-07
 
 Full notes: [`docs/releases/0.51.0.md`](docs/releases/0.51.0.md).
