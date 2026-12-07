@@ -1,4 +1,4 @@
-import { stopAndRemovePortalWorker, type WorkerRemoval } from "./worker-removal.js";
+import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
 import { closePortalRoom, retirePortalRoom } from "./room-management.js";
@@ -125,7 +125,7 @@ type ActionInput =
   | { name: "worker.ack_reminder"; args: { room_id: string; worker_id: string; token: string } }
   | { name: "worker.stop_remove"; args: WorkerRemoval }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
-  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number; fresh?: true } };
+  | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number; fresh?: true; record?: string } };
 
 function object(value: unknown, allowed: string[]): Args {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -420,8 +420,9 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     default: {
-      const args = object(root.args, name === "worker.stop" || name === "worker.resume" ? ["worker_id", "room_id", "desired_version"]
-        : name === "worker.restart" ? ["worker_id", "room_id", "desired_version", "fresh"] : ["worker_id"]);
+      const args = object(root.args, name === "worker.stop" ? ["worker_id", "room_id", "desired_version"]
+        : name === "worker.resume" ? ["worker_id", "room_id", "desired_version", "record"]
+          : name === "worker.restart" ? ["worker_id", "room_id", "desired_version", "record", "fresh"] : ["worker_id"]);
       const id = string(args, "worker_id", 48);
       if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
       let expected: { room_id?: string; desired_version?: number } = {};
@@ -431,11 +432,17 @@ function parseRequest(name: ActionName, value: unknown): Request {
         }
         expected = { room_id: scope(args), desired_version: args.desired_version };
       }
-      // A new conversation is asked for only by an exact request: this worker, in this room, in this state.
-      if (args.fresh !== undefined && (args.fresh !== 1 || expected.room_id === undefined)) {
-        throw new ProtocolError("invalid_input", "A fresh start needs the worker's room and desired version.");
+      // A start from a stopped worker's menu is an exact request: this record, in this room, in this state.
+      // A new conversation is asked for only that way.
+      const start = name === "worker.resume" ? expected.room_id !== undefined : args.fresh !== undefined;
+      if (name !== "worker.stop" && !start && (expected.room_id !== undefined || args.record !== undefined)) {
+        throw new ProtocolError("invalid_input", "Unexpected worker arguments.");
       }
-      input = { name, args: { worker_id: id, ...expected, ...(args.fresh === 1 ? { fresh: true as const } : {}) } };
+      if (start && (expected.room_id === undefined || (args.fresh !== undefined && args.fresh !== 1))) {
+        throw new ProtocolError("invalid_input", "A start needs the worker's room, desired version and record.");
+      }
+      input = { name, args: { worker_id: id, ...expected, ...(start ? { record: string(args, "record", 64) } : {}),
+        ...(args.fresh === 1 ? { fresh: true as const } : {}) } };
     }
   }
   return { requestId, confirmed, input };
@@ -648,11 +655,17 @@ export class PortalActions {
           if (room?.room_id !== args.room_id || selected?.desired_version !== args.desired_version) {
             throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
           }
-          // Started from its menu: only into a room that is open, and only while it is stopped.
-          if (args.fresh && selected?.desired !== "stopped") {
+          // Started from its menu: the same record and last run it was offered for, still stopped,
+          // not held and with nothing of it running, and only into a room that is open. A worker whose
+          // conversation was retired shows no hold, as in its status, and a fresh start clears one as
+          // it does on the command line; a same-session Start never clears a hold.
+          const latest = store.latestGeneration(worker_id);
+          if (args.record !== undefined && (!selected || args.record !== workerStartFingerprint(selected, latest) ||
+              selected.desired !== "stopped" || (!args.fresh && selected.hold_reason) || selected.restart_next || latest?.ended_at === null ||
+              store.liveGenerations().some(row => row.worker_id === worker_id))) {
             throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
           }
-          if ((action === "resume" || args.fresh) && (room?.lifecycle || room?.move === "moving" || room?.move === "moved")) {
+          if (args.record !== undefined && (room?.lifecycle || room?.move === "moving" || room?.move === "moved")) {
             throw new ProtocolError("room_down", room.lifecycle === "down" ? "The room is down. Reopen it first."
               : "The room is closing or moving. Try again when it is open.");
           }

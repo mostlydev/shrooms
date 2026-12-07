@@ -1,4 +1,4 @@
-import { workerRemovalFingerprint } from "./portal/worker-removal.js";
+import { workerRemovalFingerprint, workerStartFingerprint } from "./portal/worker-removal.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
 import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
@@ -75,16 +75,19 @@ function workerManagementMenu(roomId: string, worker: ServerWorkerStatus,
       "Stop", null, `Stop ${worker.worker_id}`)];
   }
   const reason = worker.generation?.ended_at === null ? "Still stopping" : null;
+  // The request names this record and its last run, so it cannot start a worker added later under the same id.
+  const exact = { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version,
+    record: workerStartFingerprint(worker, worker.generation) };
   return [
     // A worker that is stopped and not held is started again. One the operator stopped keeps its saved
     // conversation, as `tt server resume` does. One that stopped because its room membership ended, as in a
     // room shutdown, had that conversation retired, so it starts a new one, as `tt server restart --fresh` does.
     // A held one is cleared from the needs list, where its hold names what to fix first.
     ...(worker.hold_reason ? [] : [worker.stop_reason
-      ? menuItem("worker.restart", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version, fresh: 1 },
+      ? menuItem("worker.restart", { ...exact, fresh: 1 },
         "Start fresh", workerStartRefusal(worker, room, daemonRunning), `Start ${worker.worker_id} in a new conversation`,
         "Its earlier conversation ended when it left the room, so it starts a new one and joins again.")
-      : menuItem("worker.resume", { worker_id: worker.worker_id, room_id: roomId, desired_version: worker.desired_version },
+      : menuItem("worker.resume", exact,
         "Start", workerStartRefusal(worker, room, daemonRunning), `Start ${worker.worker_id}`)]),
     menuItem("worker.remove", { room_id: roomId, worker_id: worker.worker_id }, "Remove", reason,
       `Remove ${worker.worker_id}`)];
