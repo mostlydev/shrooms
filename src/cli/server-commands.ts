@@ -1,6 +1,6 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
 import { withDownRoomRecovery, withHeldDeliveries } from "../server/snapshot.js";
-import { heldDeliveryLabel } from "../held-delivery.js";
+import { heldDeliveryLabel, heldDeliveryRemedy } from "../held-delivery.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -1138,7 +1138,8 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
           ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :
-            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired)}`] : [])]);
+            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired)}`] : []),
+          ...(w.held_delivery ? [`  next: ${heldDeliveryRemedy(w.worker_id, w.held_delivery.token)}`] : [])]);
         const lines = [
           ...(socketPath ? [`Socket: ${socketPath}`] : []),
           ...(status.workers.length ? [workerTotalsLine(status.summary)] : []),

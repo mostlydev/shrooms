@@ -914,7 +914,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
   const heldByAgent = new Map((serverState.kind === "ready" ? withHeldDeliveries(serverState.workers, runtime.commands.heldDeliveries()) : [])
     .flatMap(worker => worker.held_delivery && worker.held_delivery.room_id === room.room_id ? [[worker.held_delivery.agent_id, {
       token: worker.held_delivery.token, since: worker.held_delivery.since, unread: worker.held_delivery.unread,
-      note: `${heldDeliveryLabel(worker.held_delivery)}. ${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)}` }] as const] : []));
+      note: `${heldDeliveryLabel(worker.held_delivery)}. Run ${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)}` }] as const] : []));
   const brief = {
     name: roomShortName(room),
     room_id: room.room_id,
@@ -959,7 +959,8 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
 
 function formatBrief(brief: {
   name: string; canonical_path: string; room_id: string; state: string; owner: string | null; reserved_for: string | null;
-  members: { agent_id: string; kind: string; live: boolean; process_liveness: string; invited_by?: string | null }[];
+  members: { agent_id: string; kind: string; live: boolean; process_liveness: string; invited_by?: string | null;
+    delivery_held?: { note: string } }[];
   lost_members: ListedLostMember[];
   last_handoff: RoomActivity["last_handoff"];
   room_handoff: ReturnType<Runtime["commands"]["roomHandoffPointer"]>;
@@ -980,6 +981,9 @@ function formatBrief(brief: {
   lines.push(`stick: ${stick}`);
   lines.push(`members: ${brief.members.map((member) =>
     `${member.agent_id}${member.kind === "console" ? " (console)" : ""}${memberPresence(member)}${member.invited_by ? ` (invited by ${member.invited_by})` : ""}`).join(", ") || "none"}`);
+  for (const member of brief.members) {
+    if (member.delivery_held) lines.push(`  ${member.agent_id} · ${sanitizeChatText(member.delivery_held.note)}`);
+  }
   lines.push(...formatLostMembers(brief.lost_members));
   if (brief.keeper) lines.push(formatKeeper(brief.keeper));
   if (brief.shutdown && brief.shutdown.phase !== "cancelled") lines.push(...formatRoomDown(brief.shutdown));

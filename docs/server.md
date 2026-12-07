@@ -179,7 +179,7 @@ delivery still unacknowledged and unread room work behind it, the server writes
 it one reminder naming that command. The reminder never repeats the delivery's
 content and is sent once per delivery. The state is shown as
 `delivery held: waiting for ack of <token> since <time>` in `tt server status`
-(`held_delivery` in JSON), in `tt brief` (`delivery_held` on the member), in
+(`held_delivery` in JSON), in `tt room brief` (`delivery_held` on the member), in
 `tt chat`'s `/who`, and as a `held_delivery` need in the portal. If the worker
 ignores its reminder, the operator runs
 `tt server steer <worker> "Run: tt ack <token>"`.
