@@ -1809,7 +1809,7 @@
     }
     var log = str(update.log).replace(/\s+$/, "");
     if (log) {
-      var pre = el("pre", "portal-update-log", log.split("\n").slice(-UPDATE_LOG_LINES).join("\n"));
+      var pre = el("pre", "portal-update-log", log.split("\n").slice(-UPDATE_LOG_LINES).join("\n").replace(/^\s+/, ""));
       pre.setAttribute("aria-label", "Build output");
       panel.appendChild(pre);
     }

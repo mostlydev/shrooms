@@ -166,7 +166,7 @@ try {
     console.log(`PASS built ${short(to)} apart from the running build: checkout, installed build and server untouched`);
 
     const install = ready.menu.find(item => item.action === "portal.update.install");
-    assert.match(install.note, /^No worker is mid-turn\. 0 running workers restart/);
+    assert.match(install.note, /^No workers are running\. If the server does not come back/);
     assert.equal((await act("portal.update.install", install.args)).status, 409, "installing needs a confirmation");
     assert.equal((await act("portal.update.install", { ...install.args, confirm: "0".repeat(16) }, true)).status, 400);
     assert.equal(head(), from);
@@ -283,7 +283,7 @@ try {
 
       await click("portal-update:portal.update.install");
       const question = await waitPage("the confirmation", `(document.querySelector(".portal-update-confirm")?.textContent ?? null)`);
-      assert.match(question, new RegExp(`^Install ${short(to)} and restart the rooms server and this portal\\? No worker is mid-turn\\.`));
+      assert.match(question, new RegExp(`^Install ${short(to)} and restart the rooms server and this portal\\? No workers are running\\.`));
       await shot("confirm");
       assert.equal(head(), from, "nothing is installed before the confirmation");
       await click("portal-update:cancel");

@@ -1868,7 +1868,7 @@ export async function runChatSession(
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
       ...(headless.notice ? [sanitizeChatText(headless.notice)] : []),
       // Which build the server runs and how the last update from the portal went; the portal alone starts one.
-      ...(here.length || elsewhere ? updateStatusLines(readUpdateStatus(resolveDataDir())).map((line) => sanitizeChatText(line)) : [])
+      ...updateStatusLines(readUpdateStatus(resolveDataDir())).map((line) => sanitizeChatText(line))
     ];
   };
 

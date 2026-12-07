@@ -45,6 +45,36 @@ portal stays open and the error appears beside the restart button. Fix the build
 again. The read-only Basic theme shows no button, and neither does a portal run from the
 standalone binary yet.
 
+## Update and restart
+
+When shrooms runs from a git checkout and the rooms server is the macOS service installed
+from that same checkout, the header also has an **Update** button. It brings the checkout up
+to its main branch and restarts the rooms server and the portal on the new build, in three
+steps you start yourself:
+
+1. **Check for update** fetches and compares. It refuses anything but a clean checkout of
+   the main branch that can simply move forward, and says why: nothing is stashed, merged
+   or rebased for you.
+2. **Build** builds the new commit in a folder of its own inside the checkout's `.git`
+   folder, with the Node the server runs. The panel shows the build's output. Nothing running
+   is touched: if the build fails, or the built program does not start, the panel shows the
+   error and the running version stays exactly as it was.
+3. **Install and restart** asks first. The question names the workers that are mid-turn,
+   which the restart interrupts, and how many running workers restart in their saved
+   sessions. If that set changes before you answer, you are asked again. Then the checkout
+   moves forward, the new build takes the old one's place, the rooms server is restarted and,
+   once it reports the new build, the portal restarts and the page loads again.
+
+If the server does not come back on the new build, the earlier build and commit are put back
+and the server is restarted on them; the panel says so and the portal stays as it was. The
+panel also shows how the last update went. `rooms server status` and `/who` in chat show the
+build the server is running and the same result, so a keeper can see it; an update is started
+only from the portal.
+
+The button is absent for an installation that is not a git checkout (use `rooms update`), and
+off, with the reason, where the server is not installed as a service from this checkout or
+the portal cannot restart itself. **Discard build** drops a build you decided not to install.
+
 ## Orrery
 
 Orrery is the active theme. Lens is shelved and no longer appears in the portal switcher.
@@ -225,6 +255,10 @@ To empty a room before archiving or deleting it: stop each worker, then remove i
 | The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. A restart from the header is the exception: that page reconnects by itself. |
 | The page still shows the old version after an update | The portal keeps running the build it started with. Click **Restart on …** in the header. |
 | No **Restart portal** button | The theme is read-only, the portal runs from the standalone binary, or it was started with `TT_PORTAL_NO_RESTART=1`. Stop it and run `rooms portal` again. |
+| No **Update** button | shrooms is not running from a git checkout (use `rooms update`), or the portal cannot restart itself (see the row above). |
+| **Update** is off | The panel says why: the rooms server is not installed as a service, runs from another installation, or this is not macOS. Run `rooms server install` from this checkout, or update in a terminal. |
+| The update check refuses | The checkout has uncommitted changes to tracked files, is not on the main branch, or has commits its remote does not. Sort that out in a terminal, then check again. |
+| "The rooms server did not come back on the new build" | The earlier build was put back and the server restarted on it. Read the server's log (`rooms server logs`), fix the cause, then check again. |
 
 What the portal cannot do: answer a worker's permission prompt, change a worker's permissions,
 start the rooms server, install or update shrooms, or run commands. Use the terminal for those.

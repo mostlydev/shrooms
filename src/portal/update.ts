@@ -153,12 +153,13 @@ export class PortalUpdater {
     let activity: ServerActivity | null = null;
     if (this.phase === "ready" && plan) {
       activity = this.activity();
-      const interrupts = activity.busy.length
-        ? `Interrupts ${activity.busy.join(", ")} mid-turn. ` : "No worker is mid-turn. ";
+      const interrupts = activity.busy.length ? `Interrupts ${activity.busy.join(", ")} mid-turn. `
+        : activity.running ? "No worker is mid-turn. " : "";
+      const restarted = activity.running === 0 ? "No workers are running. "
+        : `${activity.running} running ${activity.running === 1 ? "worker restarts in the same session" : "workers restart in the same sessions"}. `;
       menu.push(item("portal.update.install", { from: plan.from, to: plan.to, confirm: this.confirmation(plan, activity.busy) },
         "Install and restart", `Install ${short(plan.to)} and restart the rooms server and this portal`,
-        `${interrupts}${activity.running} running ${activity.running === 1 ? "worker restarts" : "workers restart"} in the same ${
-          activity.running === 1 ? "session" : "sessions"}. If the server does not come back on the new build, the old one is put back.`));
+        `${interrupts}${restarted}If the server does not come back on the new build, the old one is put back.`));
       menu.push(item("portal.update.discard", { to: plan.to }, "Discard build", `Discard the built ${short(plan.to)}`));
     } else if (this.phase === "available" && plan) {
       menu.push(item("portal.update.build", { to: plan.to }, `Build ${short(plan.to)}`, `Build ${short(plan.to)} apart from the running version`,
