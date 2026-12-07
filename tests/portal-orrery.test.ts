@@ -3105,11 +3105,21 @@ test("keeper rings open their keeper on click and right-click, while No keeper s
       server: { state: "working", access: "restricted", restricted: true },
       sets: [],
       menu: []
+    } as never,
+    {
+      alias: "held-keeper",
+      harness: "claude",
+      reachable: true,
+      server: { state: "held", hold_reason: "deny_undelivered", access: "restricted", restricted: true },
+      sets: [],
+      menu: []
     } as never
   );
-  // Add a room assigned to an unregistered keeper alias and an unassigned room.
+  // Add a room assigned to an unregistered keeper alias, a busy keeper, a held keeper, and an unassigned room.
   snapshot.rooms.push(
     { ...snapshot.rooms[1]!, id: "room-unreg", name: "ghost-room", keeper: "ghost-keeper" } as never,
+    { ...snapshot.rooms[1]!, id: "room-busy", name: "busy-room", keeper: "busy-keeper" } as never,
+    { ...snapshot.rooms[1]!, id: "room-held", name: "held-room", keeper: "held-keeper" } as never,
     { ...snapshot.rooms[1]!, id: "room-free", name: "free-room", keeper: null } as never
   );
 
@@ -3161,14 +3171,15 @@ test("keeper rings open their keeper on click and right-click, while No keeper s
   expect(menuBox().hidden).toBe(true);
   expect(t.dom.document.activeElement).toBe(t.byKey("orbit:empty-keeper"));
 
-  // Keeper chips show miniature status marks matching state and carry only the alias (no "Keeper:" words).
+  // Keeper chips show miniature status marks matching state, expose the same state in title/aria-label, and carry only the alias (no "Keeper:" words).
   const collectText = (root: MockNode) => {
     const parts: string[] = [];
     walk(root, n => { if (n._text) parts.push(n._text); });
     return parts.join("").trim();
   };
-  const checkChip = (alias: string, expectedTone: string) => {
+  const checkChip = (alias: string, expectedTone: string, expectedStateWord?: string) => {
     const chip = t.byKey(`orbit:${alias}`)!;
+    const ring = t.byKey(`orbit-ring:${alias}`)!;
     expect(chip.tag).toBe("button");
     const marks = findAll([chip], hasClass("orbit-mark"));
     expect(marks).toHaveLength(1);
@@ -3177,11 +3188,30 @@ test("keeper rings open their keeper on click and right-click, while No keeper s
     const visibleText = collectText(chip);
     expect(visibleText).toBe(alias);
     expect(visibleText).not.toMatch(/Keeper:/i);
+    if (expectedStateWord) {
+      expect(chip.title).toContain(expectedStateWord);
+      expect(ring.title).toContain(expectedStateWord);
+      expect(chip.getAttribute("aria-label")).toContain(expectedStateWord);
+    }
   };
   checkChip("keeper-one", "is-live");
-  checkChip("keeper-two", "is-held");
-  checkChip("busy-keeper", "is-working");
-  checkChip("ghost-keeper", "is-unknown");
+  checkChip("keeper-two", "is-held", "unreachable");
+  checkChip("busy-keeper", "is-working", "working");
+  checkChip("held-keeper", "is-held", "held: deny undelivered");
+  checkChip("ghost-keeper", "is-unknown", "not registered");
+
+  // Room focus core keeper chips also expose working/held state in title and aria-label while keeping the mark decorative.
+  await t.click(t.byKey("room:room-busy")!);
+  const busyCore = t.byKey("core-keeper:room-busy")!;
+  expect(busyCore.title).toContain("working");
+  expect(busyCore.getAttribute("aria-label")).toContain("working");
+  expect(findAll([busyCore], hasClass("orbit-mark"))[0]!.getAttribute("aria-hidden")).toBe("true");
+  await t.click(t.byKey("back")!);
+  await t.click(t.byKey("room:room-held")!);
+  const heldCore = t.byKey("core-keeper:room-held")!;
+  expect(heldCore.title).toContain("held: deny undelivered");
+  expect(heldCore.getAttribute("aria-label")).toContain("held: deny undelivered");
+  await t.click(t.byKey("back")!);
 
   // Unassigned "No keeper" orbit is not clickable and has no button chip or status mark.
   const stage = t.dom.byId.get("stage")!;

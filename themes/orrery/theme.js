@@ -1911,28 +1911,39 @@
     return orb;
   }
 
-  function orbitMeta(orbit) {
-    var count = plural(orbit.rooms.length, "room", "rooms");
-    if (!orbit.alias) return count;
-    if (!orbit.keeper) return "not registered · " + count;
-    var harness = str(orbit.keeper.harness);
-    if (orbit.keeper.reachable === false) return "unreachable" + (harness ? " · " + harness : "") + " · " + count;
-    return (harness ? harness + " · " : "") + count;
-  }
-
-  function orbitMark(orbit) {
-    var keeper = orbit.keeper;
-    var server = keeper && keeper.server || null;
-    var state = !keeper ? "unregistered"
-      : server ? server.state
+  function keeperStateInfo(keeper) {
+    if (!keeper) return { tone: "is-unknown", label: "not registered", server: false };
+    var server = keeper.server || null;
+    var state = server ? str(server.state)
       : keeper.reachable === false ? "unreachable"
       : keeper.reachable === true ? "reachable"
       : "unknown";
-    var tone = state === "busy" || state === "working" ? "is-working"
-      : state === "held" || state === "paused" || state === "unreachable" ? "is-held"
-      : state === "idle" || state === "reachable" ? "is-live"
-      : "is-unknown";
-    var mark = el("span", "orbit-mark " + tone + (server ? " is-server" : ""));
+    if (state === "busy" || state === "working") return { tone: "is-working", label: "working", server: Boolean(server) };
+    if (state === "held") {
+      var reason = server && server.hold_reason ? String(server.hold_reason).replace(/_/g, " ") : "";
+      return { tone: "is-held", label: reason ? "held: " + reason : "held", server: Boolean(server) };
+    }
+    if (state === "paused") return { tone: "is-held", label: "paused", server: Boolean(server) };
+    if (state === "unreachable") return { tone: "is-held", label: "unreachable", server: Boolean(server) };
+    if (state === "idle" || state === "reachable") return { tone: "is-live", label: "", server: Boolean(server) };
+    return { tone: "is-unknown", label: state && state !== "unknown" ? state : "", server: Boolean(server) };
+  }
+
+  function orbitMeta(orbit) {
+    var count = plural(orbit.rooms.length, "room", "rooms");
+    if (!orbit.alias) return count;
+    var state = keeperStateInfo(orbit.keeper);
+    var parts = [];
+    if (state.label) parts.push(state.label);
+    var harness = orbit.keeper ? str(orbit.keeper.harness) : "";
+    if (harness) parts.push(harness);
+    parts.push(count);
+    return parts.join(" · ");
+  }
+
+  function orbitMark(orbit) {
+    var state = keeperStateInfo(orbit.keeper);
+    var mark = el("span", "orbit-mark " + state.tone + (state.server ? " is-server" : ""));
     mark.setAttribute("aria-hidden", "true");
     return mark;
   }
@@ -1978,7 +1989,7 @@
     for (var i = 0; i < orbits.length; i++) {
       var o = orbits[i];
       var k = o.keeper;
-      var ks = k && k.server ? (k.server.state + ":" + (k.server.restricted ? 1 : 0)) : "";
+      var ks = k && k.server ? (k.server.state + ":" + str(k.server.hold_reason) + ":" + (k.server.restricted ? 1 : 0)) : "";
       parts.push("O:" + (o.alias || "") + ":" + (k ? (k.reachable === false ? "0" : k.reachable === true ? "1" : "?") : "-") + ":" + (k ? str(k.harness) : "") + ":" + ks);
       for (var j = 0; j < o.rooms.length; j++) {
         var r = o.rooms[j];
@@ -2373,7 +2384,7 @@
       area.x, area.y, area.w, area.h,
       room.id, str(room.name), str(room.keeper),
       keeper ? (keeper.reachable === false ? "0" : keeper.reachable === true ? "1" : "?") : "-",
-      keeper && keeper.server ? str(keeper.server.state) : "",
+      keeper && keeper.server ? str(keeper.server.state) + ":" + str(keeper.server.hold_reason) : "",
       roomState(room), str(room.stick_holder), str(ui.memberId),
       counts.agents, counts.blockers, counts.held, counts.working,
       add ? 1 : 0, holder ? holder.id : ""
@@ -2447,10 +2458,11 @@
     core.appendChild(coreSvg);
     core.appendChild(el("span", "core-name", str(room.name) || "room"));
     if (room.keeper) {
-      var keeperBtn = el("button", "core-keeper is-clickable" + (keeper && keeper.reachable === false ? " is-offline" : ""));
+      var kState = keeperStateInfo(keeper);
+      var keeperBtn = el("button", "core-keeper is-clickable" + (kState.tone === "is-held" ? " is-offline" : ""));
       keeperBtn.type = "button";
-      keeperBtn.title = "Open keeper " + room.keeper + (keeper && keeper.reachable === false ? " (unreachable)" : "");
-      keeperBtn.setAttribute("aria-label", "Open keeper " + room.keeper + (keeper && keeper.reachable === false ? ", unreachable" : ""));
+      keeperBtn.title = "Open keeper " + room.keeper + (kState.label ? " · " + kState.label : "");
+      keeperBtn.setAttribute("aria-label", "Open keeper " + room.keeper + (kState.label ? ", " + kState.label : ""));
       keep(keeperBtn, "core-keeper:" + room.id);
       keeperBtn.appendChild(orbitMark({ keeper: keeper }));
       keeperBtn.appendChild(el("span", "core-keeper-text", room.keeper));
