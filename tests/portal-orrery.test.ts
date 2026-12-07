@@ -53,7 +53,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
-    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "goal.confirm", "goal.close",
+    "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
     "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign"
   ]);
@@ -2227,6 +2227,80 @@ test("Orrery header keeps the theme switcher clear of All rooms when a sheet is 
   expect(css).toMatch(/\.theme-switch \{[^}]*flex-shrink: 0;/);
   expect(css).toContain("@media (max-width: 1600px) { body.has-sheet .legend { display: none; } }");
   expect(fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8")).not.toContain("fleet-pulse");
+});
+
+test("Rename turns the keeper's name into a field: Enter renames in place, Escape leaves it, and the sheet follows the new name", async () => {
+  const args = { alias: "keeper-one", inbox: "inbox-one" };
+  const rename = { action: "keeper.rename", args, label: "Rename", enabled: true, reason: null, input: "new_alias" };
+  const requests: unknown[][] = [];
+  let answer: unknown = { ok: true, result: { alias: "desk", previous_alias: "keeper-one" } };
+  const view = await loadTheme({ actions: () => [{ name: "keeper.rename", confirm: false }, { name: "keeper.message", confirm: false }],
+    confirm: () => { throw new Error("Renaming asks nothing"); },
+    act: (...call) => { requests.push(call); return answer; } });
+  await view.pushFrame("keeper", { ...view.snapshot.keepers[0], menu: [rename] });
+  await view.pushFrame("keeper", { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: true, rooms: [], sets: [], menu: [] });
+  await view.click(view.byKey("orbit:keeper-one")!);
+  const title = view.dom.byId.get("sheet-title")!;
+  const field = () => view.byKey("keeper-rename") as unknown as { value: string; disabled: boolean; listeners: Record<string, Array<(event: unknown) => void>>;
+    attributes: Map<string, string> } | undefined;
+  const open = async () => {
+    await view.click(view.byKey("manage-trigger:keeper||keeper-one")!);
+    await view.click(view.byKey("manage:keeper||keeper-one:keeper.rename|" + JSON.stringify(args))!);
+  };
+  const enter = async (value: string) => {
+    const input = field()!;
+    input.value = value;
+    for (const fn of input.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {} });
+    await sleep(20);
+  };
+  const note = () => findAll([view.dom.byId.get("sheet-sub")!], hasClass("keeper-rename-note")).map(node => node._text);
+
+  // The menu entry is one word; choosing it closes the menu and puts the name itself in a field. Nothing is sent yet.
+  await view.click(view.byKey("manage-trigger:keeper||keeper-one")!);
+  expect(view.byKey("manage:keeper||keeper-one:keeper.rename|" + JSON.stringify(args))!.textContent).toBe("Rename");
+  await view.click(view.byKey("manage:keeper||keeper-one:keeper.rename|" + JSON.stringify(args))!);
+  expect(findAll(view.roots(), hasClass("object-menu"))[0]!.hidden).toBe(true);
+  expect(field()!.value).toBe("keeper-one");
+  expect(field()!.attributes.get("aria-label")).toBe("New name for keeper-one. Enter renames, Escape cancels");
+  expect(requests).toHaveLength(0);
+
+  // Escape leaves the name alone, and so does Enter on the same name.
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  await sleep(20);
+  expect(field()).toBeUndefined();
+  expect(title.textContent).toBe("keeper-one");
+  expect(view.dom.byId.get("sheet")!.hidden).toBe(false);
+  await open();
+  await enter("keeper-one");
+  expect(field()).toBeUndefined();
+
+  // A name that cannot be used is said beside the field, before anything is sent.
+  await open();
+  await enter("Not a name");
+  expect(note()).toEqual(["Use up to 48 lowercase letters, digits, - or _"]);
+  await enter("keeper-two");
+  expect(note()).toEqual(["keeper-two is already a keeper"]);
+  expect(requests).toHaveLength(0);
+
+  // A refusal from the server stays beside the field with the typed name kept.
+  answer = { ok: false, code: "keeper_changed", message: "keeper-one is no longer the keeper that was shown" };
+  await enter("Desk");
+  expect(requests).toEqual([["keeper.rename", { alias: "keeper-one", new_alias: "desk", inbox: "inbox-one" }, { confirmed: false }]]);
+  expect(note()).toEqual(["keeper-one is no longer the keeper that was shown"]);
+  expect(field()!.value).toBe("Desk");
+
+  // Enter renames with no second step. The stream drops the old name and adds the new one; the sheet stays open on it.
+  answer = { ok: true, result: { alias: "desk", previous_alias: "keeper-one" } };
+  await enter("desk");
+  expect(requests).toHaveLength(2);
+  await view.pushFrame("removed", { kind: "keeper", id: "keeper-one" });
+  await view.pushFrame("keeper", { ...view.snapshot.keepers[0], alias: "desk", menu: [] });
+  for (const room of view.snapshot.rooms.filter(room => room.keeper === "keeper-one")) await view.pushFrame("room", { ...room, keeper: "desk" });
+  expect(field()).toBeUndefined();
+  expect(view.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(title.textContent).toBe("desk");
+  expect(view.byKey("orbit:keeper-one")).toBeUndefined();
+  expect(view.byKey("orbit:desk")).toBeDefined();
 });
 
 test("Remove keeper asks once in plain words, and the keeper's sheet closes when the keeper is gone", async () => {

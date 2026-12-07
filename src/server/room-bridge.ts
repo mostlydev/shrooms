@@ -52,6 +52,8 @@ export interface RoomBridge {
     endpoint_address: string }): boolean;
   /** Whether a keeper the server runs has registered its inbox from this native session. */
   keeperRegistered?(input: { alias: string; session_id: string; pid: number; process_started_at: string }): boolean;
+  /** The name on the inbox one of these processes registered: the keeper's name, whatever the server's record says. */
+  serverKeeperAlias?(processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): string | null;
   /** Removes the inbox a stopped server-run keeper registered, unless the alias has moved to another session. */
   unregisterKeeper?(input: { alias: string; processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }> }): boolean;
   /**
@@ -321,6 +323,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     },
     keeperRegistered(input) { return service.keeperRegisteredTo(input); },
     unregisterKeeper(input) { return service.unregisterServerKeeper(input); },
+    serverKeeperAlias(processes) { return service.serverKeeperAlias(processes); },
     withUnenrolled(input, stop) {
       return withImmediateTransaction(service.db, () => this.isEnrolled(input) ? false : stop());
     },

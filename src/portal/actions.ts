@@ -17,6 +17,7 @@ import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } f
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
+import { renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 
 const actionInfo = {
@@ -34,6 +35,7 @@ const actionInfo = {
   "keeper.restart": true,
   "keeper.stop": true,
   "keeper.remove": true,
+  "keeper.rename": false,
   "keeper.unassign": false,
   "member.remove": true,
   "goal.confirm": false,
@@ -70,6 +72,7 @@ type ActionInput =
   | { name: "keeper.start"; args: { alias: string; full: boolean } }
   | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
   | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
+  | { name: "keeper.rename"; args: { alias: string; new_alias: string; inbox?: string } }
   | { name: "keeper.unassign"; args: { room_id: string; alias: string } }
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
@@ -231,6 +234,12 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "keeper.stop": {
       const args = object(root.args, ["alias"]);
       input = { name, args: { alias: string(args, "alias", 80) } };
+      break;
+    }
+    case "keeper.rename": {
+      const args = object(root.args, ["alias", "new_alias", "inbox"]);
+      input = { name, args: { alias: string(args, "alias", 80), new_alias: string(args, "new_alias", 80),
+        ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox") }) } };
       break;
     }
     case "keeper.remove": {
@@ -486,6 +495,13 @@ export class PortalActions {
         const keeper = change(this.dataDir, { alias: input.args.alias, actor: this.operator.agent_id,
           now: () => new Date(this.now()).toISOString() });
         return { alias: keeper.alias, desired: keeper.desired };
+      }
+      case "keeper.rename": {
+        // `rooms keeper rename`: the same keeper under a new name, and its own session is told.
+        const renamed = renameKeeper(this.dataDir, commands, this.operator, { alias: input.args.alias, newAlias: input.args.new_alias,
+          ...(input.args.inbox === undefined ? {} : { expectedInbox: input.args.inbox }) });
+        const notice = await tellRenamedKeeper(commands, this.operator, renamed);
+        return { ...renamed, keeper_told: notice === "delivered", notice };
       }
       case "keeper.remove": {
         // `rooms keeper unregister` from the operator's seat: the inbox goes and its rooms lose their keeper.

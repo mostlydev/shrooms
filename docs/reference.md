@@ -543,6 +543,7 @@ into it:
 tt keeper start launch-manager     # a headless Claude Code session, kept alive by the rooms server
 tt keeper list                     # shows it as "server-run", with its Remote Control link
 tt keeper restart launch-manager   # same session, same conversation
+tt keeper rename launch-manager release-desk   # same session, rooms and conversation under a new name
 tt keeper stop launch-manager      # ends the session and removes its inbox
 ```
 
@@ -569,6 +570,22 @@ whenever it handles a notice or a message.
 - **Holds.** A keeper that cannot sign in or register is held like any worker
   and shows in `tt server status` as `keeper-<alias>`. Fix the cause, then run
   `tt keeper start <alias>` or `tt keeper restart <alias>`.
+- **Rename.** `tt keeper rename <alias> <new-alias>` renames any keeper from
+  an operator shell. Its rooms, saved sets and conversation carry over, and
+  a note with the new name is sent to that same session; the command says
+  whether its inbox took the note. The keeper's registration is its name, so
+  the rename is one change: the server's record of a keeper it runs follows
+  it, also after an interruption. A server-run keeper is not restarted: the
+  server asks Claude to retitle its Remote Control entry to
+  `keeper <new-alias>`. If Claude refuses, `tt keeper list` says which title
+  Claude's session list still shows; if Claude does not answer, the server
+  asks again a minute later. The server's worker id stays
+  `keeper-<first alias>`, so no other keeper can be started under or renamed
+  to that first name while the keeper exists. A name a server-run keeper
+  has, registered or still starting, is refused for every keeper. A keeper
+  in a desktop app or your own session keeps the title it has in that app. A
+  keeper the server started cannot be renamed until it has registered, or
+  while it is stopping.
 - **Stop.** `tt keeper stop` ends the process, unregisters the inbox with its
   room designations, and removes the server's record. The Remote Control entry
   stays in Claude's session list until you archive it there.
@@ -1161,7 +1178,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/restore [room]` | Restore an archived room, or choose from the archive |
 | `/delete [room]` | Open Delete for the named room; confirm the name and loss of history in place |
 | `/who actions [member-or-worker]` | Open the room's member and worker actions |
-| `/keeper [list\|set [alias]\|clear\|start <alias>\|stop <alias>\|restart <alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, and `restart` restarts it in the same session. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
+| `/keeper [list\|set [alias]\|clear\|start <alias>\|stop <alias>\|restart <alias>\|rename <alias> <new-alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, `restart` restarts it in the same session, and `rename` renames any keeper with its rooms and conversation carried over. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |
 | `/kick [--force] <agent> [reason]` | Remove one exact ID or unique prefix from the room. Live or unconfirmed processes require `--force`; consoles cannot be kicked. A kicked native session cannot rejoin this room. Use `/kick --stop <agent>` to preview and confirm a stop |
 | `/events` | Toggle turn and handoff events, hidden by default |

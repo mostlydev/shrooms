@@ -73,6 +73,11 @@ export function keeperServerLine(alias: string): string {
   return `Use the rooms-keeper skill. Run this one command exactly as written, on its own, with nothing added before or after it: ${command}`;
 }
 
+/** The name a server-run keeper's remote entry carries in the harness's own session list. */
+export function keeperRemoteTitle(alias: string): string {
+  return `keeper ${alias}`;
+}
+
 export function keeperOpenUrl(harness: KeeperOpenHarness, alias: string, folder: string): string {
   const line = encodeURIComponent(keeperOpenLine(alias));
   const dir = encodeURIComponent(folder);

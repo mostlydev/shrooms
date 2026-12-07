@@ -184,6 +184,7 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `keeper.start` | starts a Claude keeper on the rooms server; it registers itself | `rooms keeper start <alias>` | normal |
 | `keeper.restart` | restarts a server-run keeper in the same session | `rooms keeper restart <alias>` | confirm |
 | `keeper.stop` | stops a server-run keeper and removes its inbox | `rooms keeper stop <alias>` | confirm |
+| `keeper.rename` | renames a keeper; its rooms and conversation carry over | `rooms keeper rename <alias> <new-alias>` | normal |
 | `keeper.remove` | unregisters a keeper the server does not run; its rooms lose their keeper | `rooms keeper unregister <alias>` | confirm |
 | `member.remove` | removes an unmanaged pane member without closing its pane or retiring the room | `rooms kick --force` (preserving the room) | confirm |
 | `goal.confirm` | keeps a goal after a restart | `rooms goal confirm` | normal |
@@ -241,6 +242,23 @@ its confirmation. `keeper.remove` answers `{alias, removed: true}`. The
 built-in theme shows a keeper's state as a mark, not a sentence; the shared
 client's `keeperMark(keeper, registered)` builds it and keeps the words as
 the dot's accessible name.
+
+A registered keeper's `menu` has **Rename** just before the removal entry:
+`keeper.rename {alias, inbox}` with `input: "new_alias"`. A menu item with
+`input` needs one typed value under that argument name before it is sent, so
+a theme shows a field in place of running it; the shared client's
+`managementActions` leaves such items out unless the view passes `ask(item)`.
+`keeper.rename {alias, new_alias, inbox?}` answers `{alias, previous_alias,
+inbox, server_run, remote_title, keeper_told, notice}`: `notice` is
+`delivered`, `queued` or `unsent` for the note sent to the renamed session,
+and `keeper_told` is true only for `delivered`. It refuses with
+`keeper_changed` when `inbox` is no longer that keeper's,
+`keeper_alias_in_use` or `invalid_input` for the name (a name any server-run
+keeper has or started with is in use), and `target_active` for a server-run
+keeper that has not registered or is stopping. The stream then removes the old
+alias and adds the keeper under the new one. For a server-run keeper,
+`server.remote_title` is the title Claude's session list is known to still
+show while it differs from `keeper <alias>`, otherwise `null`.
 
 For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
 button on narrow screens. Lens shows **Add:** below the member list. The

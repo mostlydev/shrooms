@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A scratch rooms server, two scratch rooms and a portal, to try New keeper >
-# Start: a keeper the server runs, its Remote Control link, and Restart and
-# Remove keeper from the keeper's menu.
+# Start: a keeper the server runs, its Remote Control link, and Rename, Restart
+# and Remove keeper from the keeper's menu.
 #
 # Start in the portal runs a real headless Claude Code session on your own
 # Claude login. It uses a few turns of tokens and leaves one Remote Control
@@ -97,21 +97,29 @@ tokens. No desktop app is opened.
    Remote Control on". The link opens the session named "keeper
    try-keeper-1" in a new tab; the same entry is in Claude's session list on
    your phone.
-5. The "⋯" menu has Unassign alpha, Restart and Remove keeper. Restart asks
-   first; within about a minute the dot changes while it restarts, then
-   returns to grey with the same link.
-6. Remove keeper asks once: "Stop and remove try-keeper-1", with "alpha
+5. The "⋯" menu has Unassign alpha, Rename, Restart and Remove keeper.
+   Choose Rename. The menu closes and the keeper's name is a field. Type
+   try-keeper-1-renamed and press Enter; no confirm. Without a reload the
+   ring and the sheet show try-keeper-1-renamed, alpha stays on its ring and
+   the same "Open in Claude" link is there. Within about ten seconds the
+   entry in Claude's session list reads "keeper try-keeper-1-renamed" (reload
+   that tab). Rename again and press Escape: the name is unchanged.
+   Rename it back to try-keeper-1 the same way.
+6. Restart asks first; within about a minute the dot changes while it
+   restarts, then returns to grey with the same link.
+7. Remove keeper asks once: "Stop and remove try-keeper-1", with "alpha
    moves to No keeper. Its session ends. It stays in Claude's session list
    until you archive it there." Confirm. Within about a minute the keeper
    leaves the map, its sheet closes, and alpha is on the No keeper ring.
-7. Stop the scratch server from another terminal to see the other state:
+8. Stop the scratch server from another terminal to see the other state:
      kill $daemon
    After a reload, Start is off and says the rooms server is not running;
    the desktop apps still work.
 Fail on an extra confirmation for Start, a keeper shown as registered before
-it is, a reload needed in steps 2 to 6, a link that is not https, any desktop
-app coming forward, or a claude process for this scenario left running after
-Ctrl+C (pgrep -fl "$TRY_WORK"). Ctrl+C stops the portal, any keeper still
+it is, a reload needed in steps 2 to 7, a rename that restarts the keeper or
+loses its room or link, a dot that still names an old title a minute after a
+rename, a link that is not https, any desktop app coming forward, or a claude
+process for this scenario left running after Ctrl+C (pgrep -fl "$TRY_WORK"). Ctrl+C stops the portal, any keeper still
 running and the scratch server. Archive the "keeper try-keeper-…" entries in
 Claude's session list when you have looked.
 TEXT

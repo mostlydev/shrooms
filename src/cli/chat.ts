@@ -46,6 +46,7 @@ import { formatInterruptOutcome, formatSteerOutcome, requestWorkerInterrupt, req
 import { readSeatSnapshot, seatHarnessLabel } from "../seat-census.js";
 import { readSetStatus, renderSetStatusText, setStatusReader } from "./set-status.js";
 import { refreshSetPanelView, renderSetPanel, setPanelKey, setPanelText, type SetPanel } from "./set-panel.js";
+import { keeperRenameLines, keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
 import { listServerKeepers, restartServerKeeper, serverKeeperLine, startServerKeeper, stopServerKeeper } from "../keeper-server.js";
 import { createKeeperPicker, keeperListLines, keeperPickerKey, refreshKeeperPicker, renderKeeperPicker, type KeeperPicker } from "./keeper-picker.js";
 import {
@@ -2380,6 +2381,19 @@ export async function runChatSession(
               const keeper = restartServerKeeper(resolveDataDir(), { alias, actor: selfId });
               print(`Keeper ${sanitizeChatText(keeper.alias)} restarts in the same session; /keeper list shows it when it is back.`);
             }
+          } catch (error) {
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          }
+        } else if (verb === "rename") {
+          if (!alias || rest.length !== 1) {
+            print("Usage: /keeper rename <alias> <new-alias>");
+            return;
+          }
+          try {
+            const renamed = renameKeeper(resolveDataDir(), runtime.commands, identity, { alias, newAlias: rest[0]! });
+            print(keeperRenameLines(renamed).map(sanitizeChatText).join("\n"));
+            refreshMembers();
+            void tellRenamedKeeper(runtime.commands, identity, renamed).then(notice => print(keeperRenameNoticeLine(notice)));
           } catch (error) {
             print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
           }

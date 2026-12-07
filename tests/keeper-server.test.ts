@@ -7,8 +7,11 @@ import { parseCommand } from "../src/cli/parser.js";
 import { handleKeeperCommand, serverKeeper } from "../src/cli/room-admin.js";
 import type { Runtime } from "../src/cli/runtime.js";
 import {
-  listServerKeepers, restartServerKeeper, serverKeeperLine, serverKeeperWorkerId, startServerKeeper, stopServerKeeper
+  listServerKeepers, renameKeeperRecord, restartServerKeeper, serverKeeperLine, serverKeeperWorkerId, startServerKeeper, stopServerKeeper
 } from "../src/keeper-server.js";
+import { keeperRenameNoticeLine, renameKeeper, tellRenamedKeeper } from "../src/keeper-rename.js";
+import { renameKeeperCommand } from "../src/cli/room-admin.js";
+import { createChatIdentity } from "../src/identity.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock } from "../src/server/daemon.js";
@@ -17,7 +20,8 @@ import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { TalkingStickService } from "../src/service.js";
 
-const HOST = "fixture-host";
+// The server counts a registration as its own only on this machine, so the fixture is this machine.
+const HOST = os.hostname();
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
@@ -67,8 +71,8 @@ describe("starting a keeper on the server", () => {
     const f = setup();
     const result = f.start("Night-Desk");
     expect(result.status).toBe("started");
-    expect(result.keeper).toEqual({ alias: "night-desk", harness: "claude", worker_id: "keeper-night-desk", desired: "running", hold_reason: null,
-      state: null, restricted: true, remote: "pending", remote_url: null });
+    expect(result.keeper).toEqual({ alias: "night-desk", harness: "claude", worker_id: "keeper-night-desk", desired: "running", registered: false, hold_reason: null,
+      state: null, restricted: true, remote: "pending", remote_url: null, remote_title: null });
     const folder = path.join(f.home, ".local", "share", "rooms-keepers");
     expect(f.spec("night-desk")).toEqual({ worker_id: "keeper-night-desk", harness: "claude", cwd: folder,
       permissions: { harness: "claude", mode: "default" }, env: [{ name: "PATH", from: "literal", value: f.bin }],
@@ -155,6 +159,197 @@ describe("stopping and restarting a server-run keeper", () => {
     const f = setup();
     expect(() => stopServerKeeper(f.dataDir, { alias: "desk", actor: "human:op", env: f.env })).toThrow("The server runs no keeper named desk");
     expect(() => restartServerKeeper(f.dataDir, { alias: "desk", actor: "human:op", env: f.env })).toThrow("The server runs no keeper named desk");
+  });
+});
+
+describe("renaming a keeper", () => {
+  const operator = createChatIdentity("human:op");
+  const desktop = (f: ReturnType<typeof setup>, alias: string, session = alias) => f.service.registerKeeper({ alias, agent_id: `codex:${session}`,
+    endpoint: { transport: "codex_queue", address: session, secret: null, harness_session_id: `harness:${session}`, host_id: HOST,
+      pid: 4242, process_started_at: "exact start" } });
+  /** A keeper the server started, with the process that registered its inbox: the tie between the two stores. */
+  const serverRun = (f: ReturnType<typeof setup>, alias: string, pid: number) => {
+    f.start(alias);
+    const workerId = serverKeeperWorkerId(alias);
+    f.store.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, session_id, state, started_at)
+      VALUES (?, 1, ?, 'exact start', ?, 'idle', 't')`).run(workerId, pid, `session-${alias}`);
+    f.service.registerKeeper({ alias, agent_id: `claude:${alias}`, endpoint: { transport: "claude_inbox", address: `/tmp/fixture-${alias}.sock`,
+      secret: "fixture", harness_session_id: `harness:session-${alias}`, host_id: HOST, pid, process_started_at: "exact start" } });
+    return workerId;
+  };
+  const withEnv = <T>(f: ReturnType<typeof setup>, fn: () => T): T => {
+    const previous = Object.fromEntries(Object.keys(f.env).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, f.env, { PATH: [f.bin, "/usr/bin", "/bin"].join(path.delimiter) });
+    try { return fn(); } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]; else process.env[name] = value;
+      }
+    }
+  };
+  const rename = (f: ReturnType<typeof setup>, alias: string, newAlias: string) =>
+    withEnv(f, () => renameKeeper(f.dataDir, f.runtime.commands, operator, { alias, newAlias }));
+  const recorded = (f: ReturnType<typeof setup>, workerId: string) => (JSON.parse(f.store.worker(workerId)!.spec_json) as WorkerSpec).keeper?.alias;
+
+  test("keeps a server-run keeper's record, session entry, rooms and conversation under the new name", () => {
+    const f = setup();
+    const workerId = serverRun(f, "night-desk", 4301);
+    const room = f.service.joinPath({ context_path: fs.mkdtempSync(path.join(f.root, "room-")), agent_id: "claude:member" });
+    f.service.setRoomKeeper({ room_id: room.room_id, alias: "night-desk", agent_id: "human:op" });
+    f.store.recordKeeperRemote(workerId, "night-desk", 1, "t", { remote_session_id: "entry_1", remote_url: "https://remote.example/code/entry_1" });
+    f.store.recordKeeperRemoteTitle(workerId, "https://remote.example/code/entry_1", "keeper night-desk", "taken");
+    const before = f.service.listKeepers({ conversationTokens: true })[0]!.conversation_inbox;
+
+    expect(rename(f, "night-desk", "Day-Desk")).toEqual({ alias: "day-desk", previous_alias: "night-desk", inbox: before,
+      server_run: true, remote_title: "keeper day-desk" });
+    // The same worker record and remote entry; the old title is on record until the harness takes the new one.
+    expect(recorded(f, workerId)).toBe("day-desk");
+    expect(f.store.keeperSession(workerId)).toMatchObject({ alias: "day-desk", remote_session_id: "entry_1", remote_title: "keeper night-desk" });
+    const [listed] = listServerKeepers(f.dataDir, f.env);
+    expect(listed).toMatchObject({ alias: "day-desk", worker_id: workerId, registered: true, remote: "on", remote_title: "keeper night-desk" });
+    expect(serverKeeperLine(listed!)).toContain(`Claude's session list still shows "keeper night-desk"`);
+    // The registration, its conversation and its room follow.
+    expect(f.service.listKeepers({ conversationTokens: true })).toMatchObject([{ alias: "day-desk", conversation_inbox: before }]);
+    expect(f.service.getRoomKeeper(room.room_id)?.alias).toBe("day-desk");
+    // Stop and restart find it by its new name; the old name is no longer a keeper.
+    expect(restartServerKeeper(f.dataDir, { alias: "day-desk", actor: "human:op", env: f.env }).alias).toBe("day-desk");
+    expect(() => stopServerKeeper(f.dataDir, { alias: "night-desk", actor: "human:op", env: f.env })).toThrow("runs no keeper named night-desk");
+  });
+
+  test("the registration is the keeper's one name: a rename cut short after the rooms commit shows nothing split", () => {
+    const f = setup();
+    const workerId = serverRun(f, "night-desk", 4301);
+    const room = f.service.joinPath({ context_path: fs.mkdtempSync(path.join(f.root, "room-")), agent_id: "claude:member" });
+    f.service.setRoomKeeper({ room_id: room.room_id, alias: "night-desk", agent_id: "human:op" });
+    // The rename's one commit, with the process gone before the server's copy was written.
+    expect(() => renameKeeperRecord(f.dataDir, { alias: "night-desk", newAlias: "day-desk", actor: "human:op", env: f.env,
+      renameRegistration: (from, to) => {
+        f.service.renameKeeper({ alias: from, new_alias: to, agent_id: "human:op" });
+        throw new Error("interrupted");
+      } })).toThrow("interrupted");
+    expect(recorded(f, workerId)).toBe("night-desk");
+    expect(f.service.getRoomKeeper(room.room_id)?.alias).toBe("day-desk");
+    // Every reader already shows the keeper under its one name, and nothing under the old one.
+    expect(listServerKeepers(f.dataDir, f.env).map(keeper => [keeper.alias, keeper.worker_id])).toEqual([["day-desk", workerId]]);
+    // The next server write finishes the copy; nothing can be started or addressed under the old name meanwhile.
+    expect(() => stopServerKeeper(f.dataDir, { alias: "night-desk", actor: "human:op", env: f.env })).toThrow("runs no keeper named night-desk");
+    expect(restartServerKeeper(f.dataDir, { alias: "day-desk", actor: "human:op", env: f.env })).toMatchObject({ alias: "day-desk", worker_id: workerId });
+    expect(recorded(f, workerId)).toBe("day-desk");
+
+    // A refusal before the commit changes neither store.
+    expect(() => renameKeeperRecord(f.dataDir, { alias: "day-desk", newAlias: "dusk-desk", actor: "human:op", env: f.env,
+      renameRegistration: () => { throw new Error("no"); } })).toThrow("no");
+    expect(listServerKeepers(f.dataDir, f.env).map(keeper => keeper.alias)).toEqual(["day-desk"]);
+    expect(f.service.listKeepers().map(keeper => keeper.alias)).toEqual(["day-desk"]);
+  });
+
+  test("a name the server holds is refused for every keeper, and Start cannot take a name a rename just took", () => {
+    const f = setup();
+    desktop(f, "desktop-desk");
+    // A keeper the server is still starting has no inbox yet, and its name is taken all the same.
+    f.start("night-desk");
+    expect(() => rename(f, "desktop-desk", "night-desk")).toThrow("Another keeper is already called night-desk");
+    expect(() => rename(f, "night-desk", "dawn-desk")).toThrow("has not registered yet");
+    expect(f.service.listKeepers().map(keeper => keeper.alias)).toEqual(["desktop-desk"]);
+
+    // A renamed keeper keeps the record it started with, so its first name stays reserved for it.
+    const first = serverRun(f, "alpha", 4301);
+    serverRun(f, "gamma", 4302);
+    expect(rename(f, "alpha", "beta").alias).toBe("beta");
+    expect(() => rename(f, "gamma", "alpha")).toThrow("The server keeps the name alpha for keeper beta, which started with it");
+    expect(() => rename(f, "desktop-desk", "alpha")).toThrow("The server keeps the name alpha for keeper beta");
+    expect(() => f.start("alpha")).toThrow("already has a record named keeper-alpha");
+    // Its own first name is its to take back.
+    expect(rename(f, "beta", "alpha")).toMatchObject({ alias: "alpha", server_run: true });
+    expect(recorded(f, first)).toBe("alpha");
+
+    // Start reads the registration inside its own write, so a name a rename took after the caller looked is refused.
+    expect(rename(f, "desktop-desk", "fresh-desk").server_run).toBe(false);
+    expect(() => f.start("fresh-desk", { registration: null })).toThrow("A keeper named fresh-desk is already registered");
+    expect(f.store.worker("keeper-fresh-desk")).toBeNull();
+
+    // Other refusals leave everything as it was.
+    expect(() => rename(f, "alpha", "gamma")).toThrow("Another keeper is already called gamma");
+    expect(() => rename(f, "alpha", "alpha")).toThrow("already called alpha");
+    expect(() => rename(f, "alpha", "not a name")).toThrow("up to 48 letters");
+    stopServerKeeper(f.dataDir, { alias: "gamma", actor: "human:op", env: f.env });
+    expect(() => rename(f, "gamma", "delta")).toThrow("is stopping and cannot be renamed");
+    expect(() => f.service.renameKeeper({ alias: "fresh-desk", new_alias: "bureau", agent_id: "claude:other" })).toThrow("Only the operator renames");
+  });
+
+  test("a renamed keeper that is held is taken up again by Start under its new name, however long that name is", () => {
+    const f = setup();
+    const workerId = serverRun(f, "night-desk", 4301);
+    const long = "a-keeper-name-that-is-forty-eight-characters-lon";
+    expect(long.length).toBeGreaterThan(41);
+    expect(rename(f, "night-desk", long).alias).toBe(long);
+    f.store.hold(workerId, "bootstrap_failed", "t");
+    expect(listServerKeepers(f.dataDir, f.env)[0]).toMatchObject({ alias: long, hold_reason: "bootstrap_failed" });
+    // Start finds the record the keeper started with; it neither looks for one named after the new alias nor measures it as a new one.
+    const resumed = f.start(long);
+    expect(resumed).toMatchObject({ status: "resumed", keeper: { alias: long, worker_id: workerId } });
+    expect(f.store.worker(workerId)).toMatchObject({ desired: "running", hold_reason: null });
+    expect(f.store.worker(`keeper-${long}`)).toBeNull();
+    // A new keeper's name still has to fit a worker name.
+    expect(() => f.start("another-keeper-name-of-forty-five-characters-")).toThrow("holds up to 41 characters");
+  });
+
+  test("a registration from another machine is never the server's own, and its name still counts as taken", () => {
+    const f = setup();
+    const workerId = serverRun(f, "night-desk", 4301);
+    // The same Claude session, pid and start stamp, registered on another machine under another name.
+    f.service.db.prepare("UPDATE keeper_inboxes SET host_id = 'another-machine', alias = 'elsewhere' WHERE alias = 'night-desk'").run();
+    expect(f.service.serverKeeperAlias(f.store.generationProcesses(workerId))).toBeNull();
+    expect(listServerKeepers(f.dataDir, f.env)).toMatchObject([{ alias: "night-desk", registered: false }]);
+    // A server write does not copy the foreign name into the record either.
+    expect(restartServerKeeper(f.dataDir, { alias: "night-desk", actor: "human:op", env: f.env })).toMatchObject({ alias: "night-desk", registered: false });
+    expect(recorded(f, workerId)).toBe("night-desk");
+    expect(() => rename(f, "night-desk", "day-desk")).toThrow("has not registered yet");
+    // The foreign registration's name is still a keeper's name: nothing is started under it or renamed to it.
+    expect(() => f.start("elsewhere")).toThrow("A keeper named elsewhere is already registered");
+    desktop(f, "desk");
+    expect(() => rename(f, "desk", "elsewhere")).toThrow("Another keeper is already called elsewhere");
+  });
+
+  test("server records that cannot be read refuse the rename instead of passing for no server", () => {
+    const f = setup();
+    desktop(f, "desk");
+    const database = serverPaths(prepareServerRoot(f.dataDir, f.env).dir).database;
+    f.store.close();
+    const good = fs.readFileSync(database);
+    for (const suffix of ["-wal", "-shm"]) fs.rmSync(database + suffix, { force: true });
+    fs.writeFileSync(database, "not a database");
+    expect(() => rename(f, "desk", "bureau")).toThrow("records cannot be read right now");
+    expect(f.service.listKeepers().map(keeper => keeper.alias)).toEqual(["desk"]);
+    fs.writeFileSync(database, good);
+  });
+
+  test("the notice goes to the renamed registration only, and only a delivery its inbox took counts as told", async () => {
+    const f = setup();
+    desktop(f, "desk");
+    const renamed = rename(f, "desk", "bureau");
+    expect(keeperRenameNoticeLine(await tellRenamedKeeper(f.runtime.commands, operator, renamed))).not.toContain("has been told");
+    expect(f.service.readKeeperConversation("bureau", 5).messages.map(message => message.body).join(" ")).toContain("renamed this keeper from desk to bureau");
+    // Another session takes the name after the commit: it is not sent the note.
+    f.service.unregisterKeeper({ alias: "bureau", agent_id: "human:op" });
+    desktop(f, "bureau", "someone-else");
+    expect(await tellRenamedKeeper(f.runtime.commands, operator, renamed)).toBe("unsent");
+    expect(f.service.readKeeperConversation("bureau", 5).messages).toEqual([]);
+  });
+
+  test("rooms keeper rename renames a keeper in the operator's own session and says what does not follow", async () => {
+    const f = setup();
+    desktop(f, "desk");
+    const run = (argv: string[], deps = { insideHarness: () => false }) =>
+      cli(f, () => renameKeeperCommand(f.runtime, parseCommand(argv), argv[2], argv.slice(3).filter(word => !word.startsWith("--") && word !== "human:op"), deps));
+    const text = await run(["keeper", "rename", "desk", "bureau", "--agent", "human:op", "--text"]);
+    expect(text).toContain("Keeper desk is now bureau. Its rooms and conversation are unchanged.");
+    expect(text).toContain("Its own session keeps the title it has in its app; shrooms cannot change that.");
+    expect(text).not.toContain("has been told");
+    expect(f.service.listKeepers().map(keeper => keeper.alias)).toEqual(["bureau"]);
+    expect(f.service.readKeeperConversation("bureau", 5).messages.map(message => message.body).join(" "))
+      .toContain("renamed this keeper from desk to bureau");
+    await expect(run(["keeper", "rename", "bureau", "desk", "--agent", "human:op"], { insideHarness: () => true })).rejects.toThrow("from an operator shell");
+    await expect(run(["keeper", "rename", "bureau", "--agent", "human:op"])).rejects.toThrow("rename <alias> <new-alias>");
   });
 });
 

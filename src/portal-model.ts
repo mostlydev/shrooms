@@ -39,6 +39,8 @@ interface PortalMenuItem {
   effect?: string;
   /** What the action leaves behind, in a sentence or two, shown while it waits for its confirmation. */
   note?: string;
+  /** An argument the operator types before the action runs, such as a new name. */
+  input?: string;
 }
 
 function menuItem(action: string, args: Record<string, string | number>, label: string,
@@ -380,7 +382,9 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
 function serverKeeperView(keeper: ServerKeeper) {
   return {
     state: keeper.desired === "stopped" ? "stopping" : keeper.hold_reason ? "held" : keeper.desired === "paused" ? "paused" : keeper.state ?? "starting",
-    hold_reason: keeper.hold_reason, restricted: keeper.restricted, remote: keeper.remote, remote_url: keeper.remote_url
+    hold_reason: keeper.hold_reason, restricted: keeper.restricted, remote: keeper.remote, remote_url: keeper.remote_url,
+    // The name Claude's session list still shows after a rename it has not taken.
+    ...(keeper.remote_title ? { remote_title: keeper.remote_title } : {})
   };
 }
 
@@ -402,6 +406,12 @@ function serverKeeperMenu(keeper: ServerKeeper, rooms: readonly string[] = []): 
 }
 
 const KEEPER_APPS: Record<string, string> = { claude: "Claude", codex: "Codex" };
+
+/** Renaming keeps the keeper, its rooms and its conversation; the operator types the new name. */
+function renameKeeperMenu(keeper: { alias: string; conversation_inbox?: string | null }, reason: string | null = null): PortalMenuItem {
+  return { ...menuItem("keeper.rename", { alias: keeper.alias, ...(keeper.conversation_inbox ? { inbox: keeper.conversation_inbox } : {}) },
+    "Rename", reason), input: "new_alias" };
+}
 
 /** Removing a keeper that runs in a session of the operator's own: only its registration goes. */
 function ownKeeperMenu(keeper: { alias: string; harness: string; reachable: boolean; conversation_inbox?: string | null },
@@ -465,6 +475,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
             return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
               `Unassign ${visible.name}`)] : [];
           }),
+          renameKeeperMenu(keeper, run?.desired === "stopped" ? "Stopping" : null),
           ...(run ? serverKeeperMenu(run, keeper.rooms.map(room => room.name)) : [ownKeeperMenu(keeper, keeper.rooms.map(room => room.name))])
         ]
       };

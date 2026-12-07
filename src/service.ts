@@ -1,4 +1,5 @@
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
+import { registeredByProcess } from "./keeper-link.js";
 import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
 import { enableRoomHandoff, RoomHandoffStore, type RoomHandoffDeclarationChange, type RoomHandoffLogbook, type RoomHandoffPointer } from "./room-handoff.js";
@@ -5753,6 +5754,35 @@ export class TalkingStickService {
   }
 
   /**
+   * Gives a registered keeper a new name. The inbox, its conversation and the
+   * rooms it keeps are the same ones; only the name changes. The operator
+   * alone renames, and only the registration they were shown.
+   */
+  renameKeeper(input: { alias: string; new_alias: string; agent_id: string; expected_inbox?: string }): KeeperInboxSummary & { previous_alias: string; conversation_inbox: string } {
+    if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator renames a keeper.");
+    const next = input.new_alias.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(next)) {
+      throw new ProtocolError("invalid_input", "Choose a keeper alias of up to 48 letters, digits, underscores or hyphens.");
+    }
+    return this.writeTransaction(() => {
+      const inbox = this.keeperInbox(input.alias.trim().toLowerCase());
+      if (!inbox) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
+      if (input.expected_inbox !== undefined && this.keeperConversationInbox(inbox) !== input.expected_inbox) {
+        throw new ProtocolError("keeper_changed", "That keeper name now belongs to a different session. Check the keeper before renaming it.");
+      }
+      if (next === inbox.alias) throw new ProtocolError("invalid_input", `The keeper is already called ${next}.`);
+      if (this.keeperInbox(next)) throw new ProtocolError("keeper_alias_in_use", `Another keeper is already called ${next}.`);
+      this.db.prepare("UPDATE keeper_inboxes SET alias = ? WHERE inbox_id = ?").run(next, inbox.inbox_id);
+      const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
+        JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
+      for (const room of rooms) {
+        this.roomLifecycleEvent(room, input.agent_id, "keeper_changed", this.now(), null, `Keeper ${inbox.alias} is now called ${next}`, next);
+      }
+      return { ...this.publicKeeper({ ...inbox, alias: next }), previous_alias: inbox.alias, conversation_inbox: this.keeperConversationInbox(inbox) };
+    });
+  }
+
+  /**
    * Whether this alias is registered by this exact process of this native
    * session. A resumed session keeps its id, so the process is what tells one
    * start's registration from an earlier one's.
@@ -5765,10 +5795,14 @@ export class TalkingStickService {
   /** Whether one of these local Claude processes, each paired with its own session, made this registration. */
   private serverKeeperProcess(inbox: KeeperInboxRow,
     processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): boolean {
-    if (inbox.host_id !== this.hostId || inbox.transport !== "claude_inbox") return false;
-    const started = inbox.process_started_at.trim();
-    return processes.some(process => inbox.harness_session_id === `harness:${process.session_id}` &&
-      inbox.pid === process.pid && started !== "" && started === process.process_started_at.trim());
+    return registeredByProcess(inbox, this.hostId, processes);
+  }
+
+  /** The alias on the inbox one of these server processes registered, or null when none of them has registered. */
+  serverKeeperAlias(processes: ReadonlyArray<{ session_id: string; pid: number; process_started_at: string }>): string | null {
+    if (!processes.length) return null;
+    return this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes WHERE transport = 'claude_inbox'").all()
+      .find(inbox => this.serverKeeperProcess(inbox, processes))?.alias ?? null;
   }
 
   /**

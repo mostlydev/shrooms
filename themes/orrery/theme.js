@@ -836,8 +836,104 @@
     focusKey(from ? "back" : "sheet-close");
   }
 
+  // ── Renaming a keeper, in place of its name in the sheet ──────────────
+  function startRename(item) {
+    var alias = str(item.args && item.args.alias);
+    if (!alias) return;
+    ui.inviteRoom = null;
+    ui.roomId = null;
+    ui.memberId = null;
+    ui.keeperAlias = alias;
+    ui.rename = { alias: alias, inbox: item.args.inbox, value: alias, note: "", pending: false, select: true };
+    render();
+    focusKey("keeper-rename");
+  }
+
+  function cancelRename() {
+    if (!ui.rename || ui.rename.pending) return;
+    ui.rename = null;
+    render();
+    focusKey("manage-trigger:" + managementKey({ kind: "keeper", id: ui.keeperAlias }));
+  }
+
+  async function submitRename() {
+    var rename = ui.rename;
+    if (!rename || rename.pending) return;
+    var name = str(rename.value).trim().toLowerCase();
+    if (name === rename.alias) { cancelRename(); return; }
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/.test(name)) {
+      rename.note = "Use up to 48 lowercase letters, digits, - or _";
+      render();
+      focusKey("keeper-rename");
+      return;
+    }
+    if (data.keepers.has(name)) {
+      rename.note = name + " is already a keeper";
+      render();
+      focusKey("keeper-rename");
+      return;
+    }
+    rename.pending = true;
+    rename.note = "";
+    render();
+    var args = { alias: rename.alias, new_alias: name };
+    if (typeof rename.inbox === "string") args.inbox = rename.inbox;
+    var result;
+    try {
+      result = await Portal.act("keeper.rename", args, { confirmed: false });
+    } catch (e) {
+      result = { ok: false, message: "Not confirmed \u00b7 check the keeper's name" };
+    }
+    if (ui.rename !== rename) return;
+    if (result && result.ok) {
+      // The sheet follows the keeper to its new name; the map catches up from the stream.
+      ui.rename = null;
+      if (ui.keeperAlias === rename.alias) { ui.keeperAlias = name; ui.keeperSeen = null; }
+      render();
+      focusKey("sheet-close");
+      return;
+    }
+    rename.pending = false;
+    rename.note = (result && result.message) || "The keeper was not renamed";
+    render();
+    focusKey("keeper-rename");
+  }
+
+  function renameField(alias) {
+    var rename = ui.rename;
+    var field = el("input", "keeper-rename");
+    field.type = "text";
+    field.value = rename.value;
+    field.maxLength = 48;
+    field.autocomplete = "off";
+    field.spellcheck = false;
+    field.disabled = rename.pending;
+    field.setAttribute("aria-label", "New name for " + alias + ". Enter renames, Escape cancels");
+    if (rename.note) field.setAttribute("aria-invalid", "true");
+    keep(field, "keeper-rename");
+    field.addEventListener("input", function () { rename.value = field.value; });
+    field.addEventListener("keydown", function (event) {
+      if (event.isComposing) return;
+      if (event.key === "Enter") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        rename.value = field.value;
+        submitRename();
+      }
+    });
+    field.addEventListener("blur", function () {
+      // Leaving the field without Enter leaves the name as it was. A redraw that replaces the field is not leaving it.
+      setTimeout(function () { if (ui.rename === rename && !rename.pending && keyed.get("keeper-rename") === field) cancelRename(); }, 0);
+    });
+    if (rename.select) {
+      rename.select = false;
+      setTimeout(function () { if (typeof field.select === "function") field.select(); }, 0);
+    }
+    return field;
+  }
+
   function closeAll() {
     closeManagement();
+    ui.rename = null;
     ui.inviteRoom = null;
     var returnKey = ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "orbit:" + ui.keeperAlias : null;
     ui.roomId = null;
@@ -1021,6 +1117,8 @@
       return;
     }
     if (!ui.managementViews.has(key)) ui.managementViews.set(key, {});
+    // Rename is typed in place, where the keeper's name is shown.
+    if (target.kind === "keeper") ui.managementViews.get(key).ask = function (item) { closeManagement(); startRename(item); };
     managementBox.setAttribute("aria-label", target.label + " actions");
     var actions = items.length ? Portal.managementActions(items, ui.managementViews.get(key), render, function (node, id) {
       keep(node, "manage:" + key + ":" + id);
@@ -1314,9 +1412,10 @@
     ui.roomKeeperBindings.forEach(function (binding, roomId) {
       validateRoomKeeperBinding(roomById(roomId), binding);
     });
-    // A keeper that was here and is now removed or stopped takes its sheet with it.
+    if (ui.rename && (ui.roomId || ui.keeperAlias !== ui.rename.alias)) ui.rename = null;
+    // A keeper that was here and is now removed or stopped takes its sheet with it. One being renamed is about to return under its new name.
     if (ui.keeperAlias && data.keepers.has(ui.keeperAlias)) ui.keeperSeen = ui.keeperAlias;
-    else if (ui.keeperAlias && ui.keeperSeen === ui.keeperAlias) {
+    else if (ui.keeperAlias && ui.keeperSeen === ui.keeperAlias && !(ui.rename && ui.rename.pending)) {
       closeManagement();
       ui.keeperAlias = null;
       ui.keeperSeen = null;
@@ -3220,7 +3319,10 @@
     if (alias) {
       var keeper = data.keepers.get(alias) || null;
       sheetEl.setAttribute("aria-label", "Keeper " + alias);
-      sheetTitle.textContent = alias;
+      sheetTitle.textContent = "";
+      if (ui.rename && ui.rename.alias !== alias) ui.rename = null;
+      if (ui.rename) sheetTitle.appendChild(renameField(alias));
+      else sheetTitle.textContent = alias;
       // One line says who this is: the harness, a state mark, and the keeper's own menu.
       // The ring on the map already shows its rooms.
       sheetSub.textContent = "";
@@ -3230,6 +3332,11 @@
       else sheetSub.appendChild(el("span", "reach is-offline", "not registered"));
       var keeperMenu = keeper ? managementTrigger({ kind: "keeper", id: alias, label: alias }) : null;
       if (keeperMenu) sheetSub.appendChild(keeperMenu);
+      if (ui.rename && ui.rename.note) {
+        var renameNote = el("span", "keeper-rename-note", ui.rename.note);
+        renameNote.setAttribute("role", "alert");
+        sheetSub.appendChild(renameNote);
+      }
       sheetBody.appendChild(keeperTalkBlock(alias));
       var sets = keeper ? list(keeper.sets).filter(function (name) { return typeof name === "string"; }) : [];
       if (sets.length) {
@@ -3404,6 +3511,12 @@
       if (typeof event.preventDefault === "function") event.preventDefault();
       ui.completionDismissed = true;
       renderCompletions();
+      return;
+    }
+    if (ui.rename) {
+      // Escape gives up the rename and leaves the keeper's sheet open.
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      cancelRename();
       return;
     }
     if (ui.manage) {
