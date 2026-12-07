@@ -1496,6 +1496,54 @@ test("room management removes only the selected member or stopped worker and con
   expect(fs.readFileSync(path.join(cwd, "package.json"), "utf8")).toBe("{}");
 });
 
+test("room.close asks for confirmation, then closes the whole room and reports each member", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const betaDir = makeRoomDir("beta");
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:fixture" });
+  const beta = service.joinPath({ context_path: betaDir, agent_id: "codex:fixture" });
+  const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
+  cleanups.push(() => store.close());
+  for (const [worker_id, folder] of [["w1", cwd], ["w2", betaDir]] as const) {
+    store.addWorker({ worker_id, harness: "codex", cwd: folder,
+      permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, "human:operator", AT);
+  }
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  let counter = 0;
+  const post = async (args: unknown, confirmed = true) => {
+    const response = await rawRequest(portal.port, {
+      method: "POST", path: "/api/v1/actions/room.close",
+      headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+      body: JSON.stringify({ request_id: `close-${++counter}`, args, ...(confirmed ? { confirmed: true } : {}) })
+    });
+    return { status: response.status, body: JSON.parse(response.body) };
+  };
+  const snapshot = await rawRequest(portal.port, { path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  const menu = JSON.parse(snapshot.body).rooms.find((entry: { id: string }) => entry.id === room.room_id).management_menu;
+  expect(menu.map((item: { label: string }) => item.label)).toEqual(["Close room", "Delete room"]);
+  const args = menu[1].args;
+  expect(args).toMatchObject({ room_id: room.room_id, name: "alpha", then: "delete" });
+  expect(await post(args, false)).toMatchObject({ status: 409, body: { code: "confirmation_required" } });
+  expect(await post({ ...args, then: "shred" })).toMatchObject({ status: 400 });
+  expect(await post({ ...args, members: "not-a-fingerprint" })).toMatchObject({ status: 400 });
+  // Someone joins between the menu and the click: the confirmation no longer says who is there.
+  const late = service.joinPath({ context_path: cwd, agent_id: "grok:late" });
+  expect(await post(args)).toMatchObject({ body: { ok: false, message: expect.stringContaining("members or open work changed") } });
+  service.leaveRoom({ room_id: late.room_id, agent_id: "grok:late" });
+  expect(store.worker("w1")).toMatchObject({ desired: "running" });
+  expect(await post({ ...args, reason: "typed" })).toMatchObject({ status: 400 });
+  vi.stubEnv("TT_ROOM_CLOSE_NOTICE_MS", "0");
+  expect(await post(args)).toMatchObject({ status: 200, body: { ok: true, result: { room_id: room.room_id, outcome: "deleted", members: [
+    { id: "claude:fixture", label: "claude fixtu", result: "removed from the room", told: expect.any(String) },
+    { id: "w1", label: "w1", result: "stopped and removed" }] } } });
+  expect(service.listRooms({ read_only: true }).rooms.map(item => item.room_id)).toEqual([beta.room_id]);
+  expect(store.worker("w1")).toBeNull();
+  expect(store.worker("w2")).toMatchObject({ desired: "running" });
+  expect(service.getRoomState({ room_id: beta.room_id }).members.some(item => item.agent_id === "codex:fixture")).toBe(true);
+  expect(fs.readFileSync(path.join(cwd, "package.json"), "utf8")).toBe("{}");
+});
+
 test("the shipped theme offer shelves Lens and disables the switcher in Orrery", async () => {
   const { dataDir } = makeFixture();
   const themes = discoverSwitchableBuiltinThemes();

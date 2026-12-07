@@ -1804,6 +1804,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   font-size: .8rem;
 }
 
+
 .management-member {
   display: flex;
   align-items: center;

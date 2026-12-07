@@ -505,10 +505,10 @@ export function parseEnvReference(raw: string): EnvReference {
 
 function describeStatus(store: ServerStore, dataDir: string) {
   const rooms = readRoomPresence(dataDir);
-  let workers: Array<Omit<ServerWorkerStatus, "generation_process_started_at">>;
+  let workers: Array<Omit<ServerWorkerStatus, "generation_process_started_at" | "created_at">>;
   try {
     workers = withHeldDeliveries(withDownRoomRecovery(withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen), rooms.downRoom), rooms.heldDeliveries())
-      .map(({ generation_process_started_at: _startedAt, bootstrap_hold_at: _heldAt, ...worker }) => worker);
+      .map(({ generation_process_started_at: _startedAt, bootstrap_hold_at: _heldAt, created_at: _createdAt, ...worker }) => worker);
   } finally {
     rooms.close();
   }

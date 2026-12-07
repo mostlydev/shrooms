@@ -130,3 +130,21 @@ test("chat uses the catalogue's single confirmation and refuses disabled actions
   expect(renderChatManagement(menu, 12, {})).toContain("Room history is removed. Folder files stay.");
   expect(chatManagementKey(menu, "enter")).toEqual({ kind: "submit", confirmed: true, item: menu.items[1] });
 });
+
+test("chat shows what a one-step close does, a sentence to a line, and always how to confirm", () => {
+  const close = { action: "room.close", args: { room_id: "a", name: "alpha", then: "archive", members: "0123456789abcdef" },
+    label: "Close room", enabled: true, reason: null, effect: "Close alpha",
+    note: "Stops and removes w1; work in progress is interrupted. Removes codex 1a2b3 from the room; its own session stays open. " +
+      "The room is archived with its history, notes and goals; Restore brings it back." };
+  const menu: ChatManagementMenu = { title: "#alpha", selected: 0, confirm: null, items: [close] };
+  expect(renderChatManagement(menu, 12, {})).toContain("› Close room");
+  expect(chatManagementKey(menu, "enter")).toEqual({ kind: "none" });
+  expect(renderChatManagement(menu, 12, {})).toEqual(["Close alpha",
+    "Stops and removes w1; work in progress is interrupted.",
+    "Removes codex 1a2b3 from the room; its own session stays open.",
+    "The room is archived with its history, notes and goals; Restore brings it back.",
+    "Enter confirm · Esc cancel"]);
+  expect(renderChatManagement(menu, 3, {})).toEqual(["Close alpha", "Stops and removes w1; work in progress is interrupted.",
+    "Enter confirm · Esc cancel"]);
+  expect(chatManagementKey(menu, "enter")).toEqual({ kind: "submit", confirmed: true, item: close });
+});

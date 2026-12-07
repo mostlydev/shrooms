@@ -10,6 +10,8 @@ export interface ChatManagementItem {
   enabled: boolean;
   reason: string | null;
   effect?: string;
+  /** What confirming does, in sentences. Shown one to a line under the effect. */
+  note?: string;
 }
 
 export interface ChatManagementMenu {
@@ -51,8 +53,11 @@ export function renderChatManagement(menu: ChatManagementMenu, height: number,
   };
   if (menu.confirm) {
     const item = menu.confirm;
-    const extra = item.action === "room.delete" ? ["Room history is removed. Folder files stay."] : [];
-    return [style("warn", item.effect ?? item.label), ...extra, style("muted", "Enter confirm · Esc cancel")].slice(0, height);
+    const extra = item.note ? item.note.match(/[^.]+\.?\s*/g)!.map(line => line.trim()).filter(Boolean)
+      : item.action === "room.delete" ? ["Room history is removed. Folder files stay."] : [];
+    // The last line always says how to confirm, however short the panel.
+    return [style("warn", item.effect ?? item.label), ...extra].slice(0, Math.max(1, height - 1))
+      .concat(style("muted", "Enter confirm · Esc cancel"));
   }
   const limit = Math.max(1, height - 2);
   const start = Math.max(0, menu.selected - limit + 1);

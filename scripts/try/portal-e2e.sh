@@ -138,52 +138,52 @@ if [ "${PORTAL_E2E_MANAGEMENT:-0}" = 1 ]; then
       const alpha = rooms.find(room => room.name === "alpha");
       const member = alpha?.agents.find(agent => agent.worker_id === "fixture-alpha");
       const keeper = keepers.find(entry => entry.alias === "fixture-keeper");
-      if (!alpha?.management_menu.some(item => item.action === "room.delete" && !item.enabled) ||
+      if (!alpha?.management_menu.some(item => item.action === "room.close" && item.args.then === "delete" && item.enabled) ||
           !member?.menu.some(item => item.action === "worker.stop" && item.enabled) ||
           !keeper?.menu.some(item => item.action === "keeper.unassign" && item.args.room_id === alpha.id)) {
-        console.error("Expected a blocked Delete and enabled Stop and Unassign actions in the scratch snapshot.");
+        console.error("Expected Delete room, Stop and Unassign actions in the scratch snapshot.");
         process.exitCode = 1;
       } else {
-        console.log("PASS scratch menu snapshot: Delete blocked, Stop and Unassign offered.");
+        console.log("PASS scratch menu snapshot: Delete room, Stop and Unassign offered.");
       }
     });'
   if [ "${PORTAL_E2E_ARCHIVE:-0}" = 1 ]; then
     cat <<TEXT
-Disposable archive rehearsal. Two fake workers and one fake keeper.
-1. Open alpha's room actions (Orrery right-click or Menu, Lens action line).
-   Archive is disabled with a reason while its worker is joined. Stop
-   fixture-alpha from its member actions, and confirm once. Wait for the
-   stopped record; do NOT remove it. Beta remains running.
-2. Activate Archive. Alpha leaves the fleet without a second confirm or
-   reload. The Archived group includes alpha. The keeper no longer lists
-   alpha but still keeps beta.
-3. Select Restore from Archived. Alpha returns to the fleet, again under
-   fixture-keeper and without a reload. fixture-alpha stays stopped. The
-   declaration is still on disk. Delete still refuses the worker record.
-4. Optional terminal: run rooms room list --archived from the same scratch
-   profile at step 2, or enter any scratch chat console and open /rooms.
-   The Archived group offers room actions without auto-opening the room.
+Disposable Close room rehearsal. Two fake workers and one fake keeper.
+1. Open alpha's room actions (Orrery right-click, Menu key or the sheet's ⋯).
+   Close room is offered while alpha's worker is running.
+2. Select Close room. Nothing happens yet: the button reads "Close alpha"
+   and the line under it says fixture-alpha's member is told, then stopped
+   and removed, that work in progress is interrupted, and that the room is
+   archived and can be restored. Cancel once, then select Close room again
+   and confirm.
+3. After the 5 second notice alpha leaves the fleet without a reload and a
+   line reports "Room closed". The Archived
+   group includes alpha. The keeper no longer lists alpha but still keeps beta.
+4. Select Restore from Archived. Alpha returns under fixture-keeper with no
+   worker. Beta and fixture-beta were never touched. The declaration is still
+   on disk at $scratch/room/.talking-stick/room.toml.
+Fail if anything is stopped or removed before the confirming click, if beta or
+its worker changes, or if a file is removed.
 Ctrl+C stops the scratch portal, daemon and fake peers. No live state.
 TEXT
   else
   cat <<TEXT
-Disposable room management rehearsal. Two fake workers and one fake keeper.
+Disposable Delete room rehearsal. Two fake workers and one fake keeper.
 1. Orrery: right-click alpha (or long-press on touch); keyboard: Menu or
-   Shift+F10 on the orb. Lens: open alpha and read its action line.
-   Delete is disabled while alpha has a member. Open alpha and find its member.
-2. In Orrery open the member's context menu or use its sheet ⋯. In Lens use
-   the member's action line. Stop asks once in place. Confirm "Stop fixture-alpha".
-   Wait for the daemon tick (up to 60s). The worker remains listed as stopped.
-3. Delete is still disabled. Open the stopped worker's actions. Confirm
-   "Remove fixture-alpha". The room remains on screen; the worker disappears.
-4. Unassign alpha from fixture-keeper. Orrery: the keeper's context menu.
-   Lens: alpha's Keeper section. The keeper inbox and beta assignment stay.
-5. Open alpha's room actions. Select Delete, read the effect and Cancel once.
-   Try again and confirm "Delete alpha and its history". Alpha disappears with
-   no reload. Beta and the fixture-keeper remain. Files are untouched; check
-   that $scratch/room/.talking-stick/room.toml still exists.
-Fail if any action targets beta, deletion cascades into workers or files, or
-the room disappears before the explicit delete confirmation.
+   Shift+F10 on the orb. The menu offers Close room and Delete room while
+   alpha's worker is running.
+2. Select Delete room. Nothing happens yet: the button reads "Delete alpha
+   and its history" and the line under it says fixture-alpha's member is
+   told, then stopped and removed, that work in progress is interrupted, and
+   that messages, notes, goals and blockers are deleted for good. Cancel
+   once, then select Delete room again and confirm.
+3. After the 5 second notice alpha disappears with no reload and a line
+   reports "Room deleted". Beta, fixture-beta
+   and fixture-keeper remain. Files are untouched; check that
+   $scratch/room/.talking-stick/room.toml still exists.
+Fail if anything is stopped or removed before the confirming click, if beta or
+its worker changes, if alpha is listed under Archived, or if a file is removed.
 Ctrl+C stops the scratch portal, daemon, workers and fake keeper.
 TEXT
   fi

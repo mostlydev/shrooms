@@ -669,7 +669,7 @@ export async function runChatSession(
   let chatManagement: ChatManagementMenu | null = null;
   const chatActions: { current?: PortalActions } = {};
   let managementBusy = false;
-  const managementAllowed = new Set(["room.archive", "room.restore", "room.delete", "worker.stop", "worker.remove", "member.remove", "keeper.unassign"]);
+  const managementAllowed = new Set(["room.close", "room.archive", "room.restore", "room.delete", "worker.stop", "worker.remove", "member.remove", "keeper.unassign"]);
   const isManagementOperator = () => selfId.startsWith("human:") && (options.room_management ?? (runningInsideHarness() === null));
   const closeChatManagement = () => { chatManagement = null; editor?.setModal(null); redraw(); };
   const runChatManagement = async (item: ChatManagementItem, confirmed: boolean) => {
@@ -692,7 +692,9 @@ export async function runChatSession(
       }
       if (chatManagement) closeChatManagement();
       print(sanitizeChatText(item.effect ?? item.label) + " · done");
-      if (item.args.room_id === roomId && (item.action === "room.archive" || item.action === "room.delete")) {
+      const leftover = (response.body.result as { note?: unknown } | undefined)?.note;
+      if (item.action === "room.close" && typeof leftover === "string" && leftover) print(`! ${sanitizeChatText(leftover)}`);
+      if (item.args.room_id === roomId && (item.action === "room.close" || item.action === "room.archive" || item.action === "room.delete")) {
         const replacement = runtime.commands.listRooms({ read_only: true }).rooms.find(room => room.room_id !== roomId && room.state !== "closed");
         if (replacement && consoleState) switchTo(replacement, true);
         else stop();
@@ -722,10 +724,10 @@ export async function runChatSession(
     const snapshot = readPortalSnapshot();
     return snapshot.rooms.find(room => room.id === id) ?? snapshot.archived_rooms.find(room => room.id === id);
   };
-  const openRoomManagement = (id: string, only?: string) => {
+  const openRoomManagement = (id: string, only?: (item: ChatManagementItem) => boolean) => {
     const room = findManagedRoom(id);
     if (!room) { print("Room no longer available."); return; }
-    const items = room.management_menu.filter(item => !only || item.action === only);
+    const items = room.management_menu.filter(item => !only || only(item));
     openChatManagement("#" + room.name, items);
   };
   const openMemberManagement = (which?: string) => {
@@ -2589,12 +2591,15 @@ export async function runChatSession(
           ? resolveRoomSelector(runtime.commands.listRooms({ read_only: true, include_archived: true }).rooms, wanted)
           : runtime.commands.getRoomState({ room_id: roomId, read_only: true }).room;
         const room = findManagedRoom(target.room_id);
-        const item = room?.management_menu.find(item => item.action === "room." + name);
+        // An open room is closed in one step, members and all; an archived one is only restored or deleted.
+        const matches = (item: ChatManagementItem) => item.action === "room." + name ||
+          (item.action === "room.close" && item.args.then === name);
+        const item = room?.management_menu.find(matches);
         if (!item) { print("Action unavailable for this room."); return; }
         if (!item.enabled) { print(`! ${sanitizeChatText(item.reason || "Action unavailable")}`); return; }
-        if (name === "delete") {
-          if (!editor) { print("Use the chat menu in a terminal to confirm Delete."); return; }
-          openRoomManagement(target.room_id, item.action);
+        if (name === "delete" || item.action === "room.close") {
+          if (!editor) { print(`Use the chat menu in a terminal to confirm ${item.label}.`); return; }
+          openRoomManagement(target.room_id, matches);
         } else void runChatManagement(item, false);
         return;
       }
