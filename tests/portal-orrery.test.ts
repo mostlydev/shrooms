@@ -56,7 +56,7 @@ test("orrery manifest validates and declares only what it reads", () => {
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove",
-    "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
+    "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
   expect(resolveBuiltinThemeByName("orrery").manifest.name).toBe("orrery");
@@ -2441,6 +2441,111 @@ test("Orrery surfaces a refusal, then closes the context menu on a successful ac
   expect(calls).toBe(2);
   expect(box.hidden).toBe(true);
   expect(status.hidden).toBe(true);
+});
+
+test("the room menu closes a room in one step: it says what happens to each member, then reports one quiet line", async () => {
+  const snapshot = fixtureSnapshot();
+  const base = { room_id: "room-a", name: "alpha", members: "0123456789abcdef" };
+  const closeItem = { action: "room.close", args: { ...base, then: "archive" }, label: "Close room", effect: "Close alpha", enabled: true,
+    reason: null, note: "Stops and removes w1. Removes codex 1a2b3 from the room; its own session stays open. The room is archived." };
+  const deleteItem = { action: "room.close", args: { ...base, then: "delete" }, label: "Delete room", effect: "Delete alpha and its history",
+    enabled: true, reason: null, note: "Stops and removes w1. Messages, notes, goals and blockers are deleted and cannot be brought back." };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [closeItem, deleteItem] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.close", confirm: true }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: true, result: { room_id: "room-a", outcome: "archived", members: [
+      { id: "codex:1a2b3c4d", label: "codex 1a2b3", result: "removed from the room", told: "told" },
+      { id: "w1", label: "w1", result: "stopped and removed" }] } }; } });
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  const status = findAll(view.roots(), hasClass("management-notice"))[0]!;
+  const button = (item: { args: unknown }) => view.byKey("manage:room|room-a|room-a:room.close|" + JSON.stringify(item.args))!;
+  view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 60, preventDefault() {} });
+  expect(button(closeItem).textContent).toBe("Close room");
+  expect(button(deleteItem).textContent).toBe("Delete room");
+  // The first click only shows what Delete would do; the other entry waits while it is being confirmed.
+  await view.click(button(deleteItem));
+  expect(button(deleteItem).textContent).toBe("Delete alpha and its history");
+  expect(box.textContent).toContain("cannot be brought back");
+  expect(button(closeItem).disabled).toBe(true);
+  await view.click(findAll([box], node => node.textContent === "Cancel")[0]!);
+  await view.click(button(closeItem));
+  expect(button(closeItem).textContent).toBe("Close alpha");
+  expect(box.textContent).toContain("Stops and removes w1. Removes codex 1a2b3 from the room; its own session stays open.");
+  expect(requests).toHaveLength(0);
+  await view.click(button(closeItem));
+  expect(requests).toEqual([["room.close", closeItem.args, { confirmed: true }]]);
+  expect(box.hidden).toBe(true);
+  expect(status.hidden).toBe(false);
+  expect(status.textContent).toBe("Room closed");
+});
+
+test("/archive opens the Close room confirmation rather than acting at once", async () => {
+  const snapshot = fixtureSnapshot();
+  const closeItem = { action: "room.close", args: { room_id: "room-a", name: "alpha", members: "0123456789abcdef", then: "archive" },
+    label: "Close room", effect: "Close alpha", enabled: true, reason: null, note: "Stops and removes w1. The room is archived." };
+  Object.assign(snapshot.rooms[0]!, { management_menu: [closeItem] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.close", confirm: true }, { name: "room.message", confirm: false }],
+    confirm: () => { throw new Error("Use the in-place confirmation"); },
+    act: (...call) => { requests.push(call); return { ok: true }; } });
+  await view.click(view.byKey("room:room-a")!);
+  const body = view.dom.byId.get("compose-body")!;
+  body.value = "/archive";
+  for (const fn of body.listeners.input ?? []) fn({});
+  for (const fn of view.dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
+  await sleep(25);
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain("Close alpha");
+  expect(box.textContent).toContain("Stops and removes w1. The room is archived.");
+  expect(requests).toHaveLength(0);
+});
+
+test("a Close room confirmation that goes stale says so, and a refusal stays until the menu is opened again", async () => {
+  const snapshot = fixtureSnapshot();
+  const closeItem = (members: string, note: string) => ({ action: "room.close", args: { room_id: "room-a", name: "alpha", members, then: "archive" },
+    label: "Close room", effect: "Close alpha", enabled: true, reason: null, note });
+  const first = closeItem("0123456789abcdef", "Removes w1, no longer running.");
+  const second = closeItem("fedcba9876543210", "w1 is told, then stopped and removed.");
+  Object.assign(snapshot.rooms[0]!, { management_menu: [first] });
+  const requests: unknown[][] = [];
+  const refusal = "The room's members or open work changed. Open the room's menu again to see what is there now.";
+  const view = await loadTheme({ snapshot, actions: () => [{ name: "room.close", confirm: true }],
+    act: (...call) => { requests.push(call); return { ok: false, code: "invalid_input", message: refusal }; } });
+  const box = findAll(view.roots(), hasClass("object-menu"))[0]!;
+  const open = () => view.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 50, clientY: 50, preventDefault() {} });
+  const button = (item: typeof first) => view.byKey("manage:room|room-a|room-a:room.close|" + JSON.stringify(item.args))!;
+  open();
+  await view.click(button(first));
+  expect(box.textContent).toContain("Removes w1, no longer running.");
+
+  // The worker starts again while the question is on screen: the question is withdrawn with a reason, not silently.
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [second] });
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain("This changed before you confirmed, so nothing was done.");
+  expect(box.textContent).not.toContain("Removes w1, no longer running.");
+  expect(requests).toHaveLength(0);
+  // It stays through later redraws.
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [second] });
+  expect(box.textContent).toContain("This changed before you confirmed, so nothing was done.");
+
+  // Confirming what is offered now is refused by the portal: its words are shown and stay through redraws.
+  await view.click(button(second));
+  expect(box.textContent).toContain("w1 is told, then stopped and removed.");
+  await view.click(button(second));
+  expect(requests).toHaveLength(1);
+  expect(box.textContent).toContain(refusal);
+  await view.pushFrame("room", { ...snapshot.rooms[0], management_menu: [closeItem("0000000000000000", "Removes w1, no longer running.")] });
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).toContain(refusal);
+
+  // Opening the menu again starts clean.
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  open();
+  expect(box.hidden).toBe(false);
+  expect(box.textContent).not.toContain(refusal);
+  expect(box.textContent).not.toContain("This changed before you confirmed");
 });
 
 test("the header shows the portal's build and restarts it onto a newer build on disk in one click", async () => {

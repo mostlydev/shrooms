@@ -1889,10 +1889,15 @@ export class TalkingStickService {
     }
 
     const now = this.now();
-    const timestamp = now.toISOString();
     this.purgeExpiredIdleRooms(now);
 
-    return this.writeTransaction(() => {
+    return this.writeTransaction(() => this.kickMemberWrite(input, now));
+  }
+
+  /** The body of a kick. The caller holds the write transaction. */
+  private kickMemberWrite(input: KickMemberInput, now: Date): KickMemberResult {
+    const timestamp = now.toISOString();
+    {
       const room = this.requireRoom(input.room_id);
       this.touchMember(input.room_id, input.agent_id, timestamp);
 
@@ -2037,7 +2042,7 @@ export class TalkingStickService {
         target_was_owner: targetWasOwner,
         target_was_reserved_for: targetWasReservedFor
       };
-    });
+    }
   }
 
   async waitForTurn(input: WaitForTurnInput): Promise<WaitForTurnResult> {
@@ -4808,16 +4813,21 @@ export class TalkingStickService {
         throw new ProtocolError("room_closing", "The room moved. Open its menu again.");
       }
       if (input.archived && !room.archived_at) {
-        this.assertRoomArchivable(room);
-        const now = this.now();
-        this.db.prepare("UPDATE path_rooms SET archived_at = ?, updated_at = ? WHERE room_id = ?")
-          .run(now.toISOString(), now.toISOString(), room.room_id);
-        this.roomLifecycleEvent(room, input.agent_id, "room_archived", now);
+        this.archiveRoomWrite(room, input.agent_id);
       } else if (!input.archived && room.archived_at) {
         this.restoreRoomLocked(room, input.agent_id);
       }
       return this.mapRoomForList(this.requireRoom(room.room_id), this.now());
     });
+  }
+
+  /** Archives an eligible room. The caller holds the write transaction and has checked who is asking. */
+  private archiveRoomWrite(room: PathRoomRow, actor: string): void {
+    this.assertRoomArchivable(room);
+    const now = this.now();
+    this.db.prepare("UPDATE path_rooms SET archived_at = ?, updated_at = ? WHERE room_id = ?")
+      .run(now.toISOString(), now.toISOString(), room.room_id);
+    this.roomLifecycleEvent(room, actor, "room_archived", now);
   }
 
   private restoreRoomLocked(room: PathRoomRow, actor: string): void {
@@ -8786,7 +8796,7 @@ export class TalkingStickService {
     });
   }
 
-  private assertRoomRetirable(room: PathRoomRow, allowGoneManaged = false): void {
+  private assertRoomRetirable(room: PathRoomRow, allowGoneManaged = false, discardOpen = false): void {
     const lifecycle = this.roomDown.phase(room.room_id);
     if (lifecycle === "closing" || lifecycle === "stopping") this.assertRoomAdmission(room.room_id);
     const members = this.getMembers(room.room_id);
@@ -8799,11 +8809,126 @@ export class TalkingStickService {
         `Room ${room.room_id} still has members (${agents.map((member) => member.agent_id).join(", ") || room.owner}). Ask them to leave first.`,
         { supplied: agents.length || 1 });
     }
-    if (this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.", { reason: "Open blockers" });
-    if (this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.", { reason: "Open goals" });
+    if (!discardOpen && this.hasOpenBlockers(room.room_id)) throw new ProtocolError("room_blocked", "Resolve open blockers before removing the room.", { reason: "Open blockers" });
+    if (!discardOpen && this.hasOpenGoals(room.room_id)) throw new ProtocolError("room_blocked", "Close open goals before removing the room.", { reason: "Open goals" });
     if (this.roomMoves.retainRoom(room.room_id)) {
       throw new ProtocolError("room_blocked", "Finish the move before removing the room.", { reason: "Room moving" });
     }
+  }
+
+  /**
+   * Why a room cannot be closed in one step right now, members aside: closing stops and removes them itself.
+   * `archive` keeps the room, so its open blockers still stand in the way; deleting discards them.
+   */
+  roomCloseRefusal(roomId: string, archive: boolean): string | null {
+    const room = this.requireRoom(roomId);
+    const phase = this.roomDown.phase(room.room_id);
+    if (phase === "closing" || phase === "stopping") return "Room closing";
+    if (this.roomMoves.retainRoom(room.room_id)) return "Room moving";
+    if (archive && this.hasOpenBlockers(room.room_id)) return "Open blockers";
+    return null;
+  }
+
+  /**
+   * The members a one-step close removes from the room itself: everyone but the portal's own
+   * observers and the server's workers, which are stopped through their worker records.
+   * `workerIds` names every worker record the server still has. A server-run member whose
+   * process has ended and whose record is no longer among them has nothing left to stop,
+   * so it is removed here like any other ended member.
+   */
+  roomCloseMembers(roomId: string, workerIds?: ReadonlySet<string>): Array<{ agent_id: string; joined_at: string; label: string; ended_worker?: true }> {
+    return this.getMembers(roomId).flatMap(member => {
+      if (isObserverMember(member)) return [];
+      const entry = { agent_id: member.agent_id, joined_at: member.joined_at, label: member.display_name || shortMemberLabel(member.agent_id) };
+      if (!this.isManagedRoomMember(member)) return [entry];
+      return workerIds && this.isEndedWorkerMember(member, workerIds) ? [{ ...entry, ended_worker: true as const }] : [];
+    });
+  }
+
+  /** A server-run member whose process has ended and that belongs to none of the given worker records. */
+  private isEndedWorkerMember(member: RoomMemberRow, workerIds: ReadonlySet<string>): boolean {
+    const worker = /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")?.address ?? "")?.[1];
+    return (!worker || !workerIds.has(worker)) && this.getMemberProcessLiveness(member) === "gone";
+  }
+
+  /** The open goals and blockers a deleted room takes with it, by id. */
+  roomCloseOpen(roomId: string): string[] {
+    return [...this.listGoals({ room_id: roomId, all: true }).filter(goal => goal.status === "open").map(goal => goal.goal_id),
+      ...this.listBlockers({ room_id: roomId }).map(blocker => blocker.blocker_id)];
+  }
+
+  /**
+   * The room's side of a one-step close, as one write: its other members leave and it is archived or
+   * deleted, or nothing changes. `verify` runs first, inside the write, and throws to refuse.
+   * Caller holds the launch lock and the server's write lock, and has stopped every worker.
+   */
+  /**
+   * The step before a close stops any worker: the caller's check and its stop
+   * requests run under the room write lock, so the room cannot change between
+   * them. The caller already holds the server's write lock.
+   */
+  closeRoomStops(input: { verify: () => void; stop: () => void }): void {
+    this.writeTransaction(() => {
+      input.verify();
+      input.stop();
+    });
+  }
+
+  closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
+    process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string; ended_worker?: true }>;
+    /** The room's own worker records. A named ended member is removed only while it belongs to none of them. */
+    worker_ids?: ReadonlySet<string>;
+    verify: () => void }): void {
+    const now = this.now();
+    this.purgeExpiredIdleRooms(now);
+    this.writeTransaction(() => {
+      input.verify();
+      this.requireRoomLifecycleOperator(input.room_id, input.operator_id, input.process_metadata);
+      for (const member of input.members) {
+        if (member.ended_worker) {
+          // Still the same ended member, with no worker record to stop instead.
+          const current = this.getMember(input.room_id, member.agent_id);
+          if (!current || current.joined_at !== member.joined_at || !this.isEndedWorkerMember(current, input.worker_ids ?? new Set())) {
+            throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
+          }
+        }
+        this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
+          preserve_room: true, ...(member.agent_id.startsWith("human:") || member.ended_worker ? {} : { unmanaged_joined_at: member.joined_at }) }, now);
+      }
+      // The member of each worker this close stopped leaves with it, so a restored room has nobody in it
+      // and no ended worker to clear away. One that is somehow still running is left for the checks below to refuse.
+      // Only a member of one of the room's own workers leaves here. Any other ended member was named in the
+      // confirmation and removed above; one that was not is left for the checks below to refuse.
+      for (const member of this.getMembers(input.room_id)) {
+        if (isObserverMember(member) || !this.isManagedRoomMember(member) || !this.isGoneManagedEnrollment(member)) continue;
+        const worker = /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")?.address ?? "")?.[1];
+        if (!worker || !input.worker_ids?.has(worker)) continue;
+        this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
+          preserve_room: true }, now);
+      }
+      const room = this.requireRoom(input.room_id);
+      if (input.then === "archive") {
+        this.archiveRoomWrite(room, input.operator_id);
+      } else {
+        this.assertRoomRetirable(room, true, true);
+        this.deleteRoom(room.room_id);
+      }
+    });
+  }
+
+  /** Everyone a closing room tells first, and the worker record each server-run member belongs to. */
+  roomCloseAudience(roomId: string): Array<{ agent_id: string; label: string; worker_id: string | null }> {
+    return this.getMembers(roomId).filter(member => !isObserverMember(member)).map(member => ({
+      agent_id: member.agent_id, label: member.display_name || shortMemberLabel(member.agent_id),
+      worker_id: /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? "")?.[1] ?? null
+    }));
+  }
+
+  /** The server-run members of the room whose process has not ended, by the name the operator reads. */
+  roomCloseRunning(roomId: string): string[] {
+    return this.getMembers(roomId)
+      .filter(member => !isObserverMember(member) && this.isManagedRoomMember(member) && !this.isGoneManagedEnrollment(member))
+      .map(member => member.display_name || shortMemberLabel(member.agent_id));
   }
 
   /** Advisory read for management menus. Retirement repeats these checks in its write transaction. */
@@ -11497,6 +11622,14 @@ function parseRoles(json: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** "codex 1a2b3" for codex:1a2b3c4d, and the bare name for a person. */
+export function shortMemberLabel(agentId: string): string {
+  const [kind, ...rest] = agentId.split(":");
+  if (kind === "human") return rest[0] || agentId;
+  const session = rest.join(":");
+  return session ? `${kind} ${session.slice(0, 5)}` : agentId;
 }
 
 function isObserverMember(member: { session_kind: SessionKind }): boolean {

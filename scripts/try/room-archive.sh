@@ -16,12 +16,14 @@ rooms="$scratch/bin/rooms"
 "$rooms" room create "$scratch/archive-peer" --name beta --json >/dev/null
 cat <<TEXT
 Two empty, declared scratch rooms. Chat opens in alpha.
-1. Type /archive beta. The active room list no longer contains beta.
+1. Type /archive beta. Select Close room once: "Close beta" appears with what
+   happens to the room and nothing changes. Esc cancels. Repeat and press
+   Enter; the active room list no longer contains beta.
 2. Type /rooms, choose beta under Archived, then use Enter or m for its actions.
    Confirm that the archive picker does not itself restore or open beta.
 3. Select Restore. No confirm. Open /rooms again; beta is in the normal room list
    (toggle active/all with a if needed).
-4. Type /delete beta. Select Delete once: its history warning appears and
+4. Type /delete beta. Select Delete room once: its history warning appears and
    nothing is removed. Esc cancels. Repeat and accept the warning; beta
    disappears and alpha stays. Its declaration remains at
    $scratch/archive-peer/.talking-stick/room.toml.

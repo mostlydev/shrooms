@@ -164,6 +164,7 @@ export interface SendMessageCommandInput {
   room_id: string;
   body: string;
   to_agent_id?: string | null;
+  to_agent_ids?: string[];
   delivery_hint?: "normal" | "interrupt";
   attachments?: MessageAttachment[];
   resolves?: string;
@@ -401,6 +402,14 @@ export class TalkingStickCommands {
   }
 
   activateRoom(...args: Parameters<TalkingStickService["activateRoom"]>) { return this.service.activateRoom(...args); }
+
+  roomCloseRefusal(roomId: string, archive: boolean) { return this.service.roomCloseRefusal(roomId, archive); }
+  roomCloseMembers(roomId: string, workerIds?: ReadonlySet<string>) { return this.service.roomCloseMembers(roomId, workerIds); }
+  roomCloseRunning(roomId: string) { return this.service.roomCloseRunning(roomId); }
+  roomCloseAudience(roomId: string) { return this.service.roomCloseAudience(roomId); }
+  roomCloseOpen(roomId: string) { return this.service.roomCloseOpen(roomId); }
+  closeRoom(input: Parameters<TalkingStickService["closeRoom"]>[0]) { return this.service.closeRoom(input); }
+  closeRoomStops(input: Parameters<TalkingStickService["closeRoomStops"]>[0]) { return this.service.closeRoomStops(input); }
 
   retireUnoccupiedRoom(input: Parameters<TalkingStickService["retireUnoccupiedRoom"]>[0]): { retired: boolean } {
     return this.service.retireUnoccupiedRoom(input);

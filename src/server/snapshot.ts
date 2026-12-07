@@ -19,6 +19,7 @@ import { MEMBERSHIP_STOP_REASON_SQL, WAITING_INPUT_FILTER, type DesiredState, ty
 interface WorkerStatusRow {
   worker_id: string;
   spec_json: string;
+  created_at: string;
   desired: DesiredState;
   desired_version: number;
   hold_reason: HoldReason | null;
@@ -91,7 +92,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   // One statement keeps worker, generation and request counts from the same
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
-    SELECT w.worker_id, w.spec_json, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
+    SELECT w.worker_id, w.spec_json, w.created_at, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
            ${bootCount} AS hold_boot_count,
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
            g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns},
@@ -168,6 +169,8 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       ...(hasUnrestrictedPermissions(spec.permissions) ? { unrestricted: true as const } : {}),
       cwd: spec.cwd,
       ...(spec.keeper ? { keeper: spec.keeper.alias } : {}),
+      /** When this record was added. A worker removed and added again under the same id is a different record. */
+      created_at: row.created_at,
       desired: row.desired,
       desired_version: row.desired_version,
       hold_reason: effectiveHold,

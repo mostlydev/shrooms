@@ -1174,9 +1174,9 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/keeper message <alias> <text>`, `/keeper messages <alias>` | Send or read a private keeper conversation, separate from room messages |
 | `/handoff [clear]` | Read or clear the active room handoff |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
-| `/archive [room]` | Archive an unused room without removing history or keeper assignment |
+| `/archive [room]` | Open **Close room** for the named room. One confirmation lists the workers that are stopped and removed and the other members that are removed; the room is then archived with its history and keeper assignment |
 | `/restore [room]` | Restore an archived room, or choose from the archive |
-| `/delete [room]` | Open Delete for the named room; confirm the name and loss of history in place |
+| `/delete [room]` | Open **Delete room** for the named room. One confirmation lists the workers that are stopped and removed, the other members that are removed, and the history that cannot be brought back |
 | `/who actions [member-or-worker]` | Open the room's member and worker actions |
 | `/keeper [list\|set [alias]\|clear\|start <alias>\|stop <alias>\|restart <alias>\|rename <alias> <new-alias>]` | Show this room's keeper. `list` prints every registered inbox and marks the ones the server runs. `start <alias> [--restricted\|--full] [--no-remote]` starts a Claude keeper on the server, `stop` ends it and removes its inbox, `restart` restarts it in the same session, and `rename` renames any keeper with its rooms and conversation carried over. `set <alias>` designates one; `set` alone opens a picker that marks the current keeper and labels unreachable inboxes: ↑/↓ choose, Enter designates, `u` then `y` unregisters an unreachable inbox, Esc closes. `clear` removes the designation |
 | `/invite [harness]` | Add a harness to this room. With no harness, open the picker. Uses a pane in Herdr or tmux and starts headless elsewhere |

@@ -1519,6 +1519,16 @@
 
   // The server supplies eligibility, arguments and labels. The catalogue
   // supplies the confirmation level. Both themes render and invoke this list.
+  /** One line for a finished one-step close. Empty for any other action's result. */
+  function closeSummary(result) {
+    if (!result) return "";
+    var line = result.outcome === "deleted" ? "Room deleted" : result.outcome === "archived" ? "Room closed" : "";
+    // Quiet unless some cleanup did not finish.
+    return line && typeof result.note === "string" && result.note ? line + " · " + text(result.note) : line;
+  }
+
+  var STALE_CONFIRM_NOTE = "This changed before you confirmed, so nothing was done. Check what is offered now, then choose again.";
+
   function managementActions(items, view, redraw, retainFocus, settled) {
     var portal = root.RoomsPortal;
     if (!Array.isArray(items) || !items.length || typeof portal.actions !== "function") return null;
@@ -1532,8 +1542,10 @@
       return items.some(function (item) { return keyOf(item) === key && eligible(item); });
     }
     if (view.confirm && !stillEligible(view.confirm)) {
+      // What was about to be confirmed is no longer what is on offer. Say so, and keep saying it
+      // until the menu is opened again, so the question does not just vanish.
       view.confirm = null;
-      view.note = "";
+      view.note = STALE_CONFIRM_NOTE;
     }
     if (view.retry && !stillEligible(view.retry.key)) {
       view.retry = null;
@@ -1561,8 +1573,8 @@
         if (item.input) { view.ask(item); return; }
         if (catalogue.confirm && view.confirm !== key && !retry) {
           view.confirm = key;
-          view.note = item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay."
-            : typeof item.note === "string" ? item.note : "";
+          view.note = typeof item.note === "string" ? item.note
+            : item.action === "room.delete" ? "Messages, notes, goals and blockers are removed. Folder files stay." : "";
           redraw();
           return;
         }
@@ -1576,7 +1588,7 @@
           result = await portal.act(item.action, item.args, options);
           if (result && result.code === "theme_changed") return;
           view.retry = result.retry && result.request_id ? { key: key, id: result.request_id } : null;
-          view.note = result.ok ? "" : view.retry ? "Not confirmed · retry checks the same request" :
+          view.note = result.ok ? closeSummary(result.result) : view.retry ? "Not confirmed · retry checks the same request" :
             result.message || "Action refused";
         } catch (e) {
           view.retry = null;
@@ -1996,7 +2008,7 @@
     if (has("keeper.assign") || has("keeper.unassign") || has("keeper.message")) {
       cmds.push({ name: "keeper", usage: "/keeper [set <alias>|clear|message <alias> <text>]", description: "assign, clear, or message a keeper" });
     }
-    if (has("room.archive")) cmds.push({ name: "archive", usage: "/archive", description: "archive this room" });
+    if (has("room.close") || has("room.archive")) cmds.push({ name: "archive", usage: "/archive", description: "close and archive this room" });
     if (has("room.restore")) cmds.push({ name: "restore", usage: "/restore <room>", description: "restore an archived room" });
     if (has("member.remove")) cmds.push({ name: "kick", usage: "/kick <member>", description: "remove an unmanaged member from this room" });
     if (has("room.up")) cmds.push({ name: "up", usage: "/up [worker]", description: "reopen a down room" });

@@ -36,6 +36,9 @@ exports.handlePrompt = (text, session, update) => {
   }
   const ack = /^\[talking-stick\] room .+ · ack: tt ack ([a-z0-9]+)\r?$/m.exec(text)?.[1];
   if (ack) cli("ack", ack);
+  // Proof for the close rehearsal that the notice reached this worker's prompt before it was stopped.
+  const closing = /^  (The operator is (?:closing|deleting) this room\..*)$/m.exec(text)?.[1];
+  if (closing) fs.writeFileSync(path.join(root, `${name}.heard-closing`), closing + "\n", { mode: 0o600 });
   if (/^#\d+ down_requested /m.test(text)) {
     const attempt = /^  Room shutdown requested\..*? --attempt ([a-zA-Z0-9_-]+) with /m.exec(text)?.[1];
     if (attempt) cli("park", "--attempt", attempt, "--git-state", "clean", "--unpushed", "none");
