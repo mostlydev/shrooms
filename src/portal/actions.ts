@@ -660,6 +660,11 @@ export class PortalActions {
           // conversation was retired shows no hold, as in its status, and a fresh start clears one as
           // it does on the command line; a same-session Start never clears a hold.
           const latest = store.latestGeneration(worker_id);
+          // A new conversation is only for a worker whose old one was retired with its room membership.
+          // Any other stopped worker keeps its conversation and its holds: that is Start, not this.
+          if (args.fresh && !store.stoppedByDeparture(worker_id)) {
+            throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
+          }
           if (args.record !== undefined && (!selected || args.record !== workerStartFingerprint(selected, latest) ||
               selected.desired !== "stopped" || (!args.fresh && selected.hold_reason) || selected.restart_next || latest?.ended_at === null ||
               store.liveGenerations().some(row => row.worker_id === worker_id))) {

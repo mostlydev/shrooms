@@ -531,6 +531,15 @@ test("a Start offered for one worker record does not start a later one, or one t
   expect(await run(beforeHold)).toMatchObject({ status: 409, body: { code: "target_active" } });
   expect(store.worker("held-same")).toMatchObject({ desired: "stopped", hold_reason: "crash_loop", restart_next: 0 });
   expect(menu("held-same").map(item => item.action)).toEqual(["worker.remove"]);
+  // Nor do the same arguments sent as a fresh start: a worker that did not leave its room has no
+  // new conversation to be given, held or not, and its hold is not cleared that way.
+  expect(await run({ action: "worker.restart", args: { ...beforeHold.args, fresh: 1 } }, true))
+    .toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("held-same")).toMatchObject({ desired: "stopped", hold_reason: "crash_loop", restart_next: 0, fresh_next: 0 });
+  add("plain", AT, false);
+  expect(await run({ action: "worker.restart", args: { ...menu("plain")[0]!.args, fresh: 1 } }, true))
+    .toMatchObject({ status: 409, body: { code: "target_active" } });
+  expect(store.worker("plain")).toMatchObject({ desired: "stopped", restart_next: 0, fresh_next: 0 });
   // Nor does a Start made up for a held worker, with its present record.
   expect(await run({ action: "worker.resume", args: { ...beforeHold.args } })).toMatchObject({ status: 409, body: { code: "target_active" } });
   expect(store.worker("held-same")).toMatchObject({ desired: "stopped", hold_reason: "crash_loop" });
