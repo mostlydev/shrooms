@@ -58,13 +58,14 @@ function daemonStatus(dataDir: string): string | null {
 }
 
 /**
- * What the operator confirmed: the room's workers by record, its other members by the moment they joined,
- * and, for a delete, the open goals and blockers it discards.
+ * What the operator confirmed: the room's workers by record and by the run each has going (none for one
+ * that has ended), its other members by the moment they joined, and, for a delete, the open goals and
+ * blockers it discards.
  */
-export function roomCloseFingerprint(workerIds: readonly string[], members: ReadonlyArray<{ agent_id: string; joined_at: string }>,
-  discarded: readonly string[] = []): string {
+export function roomCloseFingerprint(workers: ReadonlyArray<{ worker_id: string; generation: number | null }>,
+  members: ReadonlyArray<{ agent_id: string; joined_at: string }>, discarded: readonly string[] = []): string {
   return createHash("sha256").update(JSON.stringify([
-    [...workerIds].sort(), members.map(member => `${member.agent_id}@${member.joined_at}`).sort(), [...discarded].sort()
+    workers.map(worker => worker.generation === null ? worker.worker_id : `${worker.worker_id}@${worker.generation}`).sort(), members.map(member => `${member.agent_id}@${member.joined_at}`).sort(), [...discarded].sort()
   ])).digest("hex").slice(0, 16);
 }
 
@@ -130,6 +131,17 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         const spec = JSON.parse(row.spec_json) as WorkerSpec;
         return !spec.keeper && workerBelongsToRoom(spec.cwd, room.canonical_path, resolve);
       }) : [];
+      // Each of the room's workers with the run it has going, the scope a stop would interrupt.
+      const runs = () => {
+        const running = new Map(store ? store.liveGenerations().map(row => [row.worker_id, row.generation]) : []);
+        return roomWorkers().map(worker => ({ worker_id: worker.worker_id, generation: running.get(worker.worker_id) ?? null }));
+      };
+      // Set once this close has asked the workers to stop: the runs it confirmed and stopped. Later checks
+      // compare the roster against these, so the close is not refused for the stops it made itself.
+      let stopped: Map<string, number | null> | null = null;
+      const confirmedRuns = () => stopped
+        ? roomWorkers().map(worker => ({ worker_id: worker.worker_id, generation: stopped!.get(worker.worker_id) ?? null }))
+        : runs();
       // The room must still be what the operator confirmed. Checked now, again after the notice, and in the final write.
       const verify = (still = "") => {
         const current = commands.getRoomState({ room_id: input.room_id, read_only: true }).room;
@@ -142,7 +154,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
             ? `Answer the room's open blockers before closing it, or delete the room instead${still}.`
             : `${refusal}${still}. Try again when that has finished.`);
         }
-        if (roomCloseFingerprint(roomWorkers().map(worker => worker.worker_id), commands.roomCloseMembers(input.room_id, recordIds()),
+        if (roomCloseFingerprint(confirmedRuns(), commands.roomCloseMembers(input.room_id, recordIds()),
           input.then === "delete" ? commands.roomCloseOpen(input.room_id) : []) !== input.members) {
           throw new ProtocolError("invalid_input", `The room's members or open work changed${still}.` +
             " Open the room's menu again to see what is there now.");
@@ -201,6 +213,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
                 verify(unchanged);
               },
               stop: () => {
+                stopped = new Map(runs().map(worker => [worker.worker_id, worker.generation]));
                 for (const worker of workers) {
                   if (store.worker(worker.worker_id)?.desired === "stopped") continue;
                   requestWorkerControl(store, "stop", worker.worker_id, who.operator.agent_id, at());
