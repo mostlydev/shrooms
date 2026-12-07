@@ -197,8 +197,44 @@
       var captionTop = rooms.reduce(function (bottom, room) {
         return Math.max(bottom, room.y - cell.cy + chosen.D / 2 + LABEL_H);
       }, r + 6);
+      var capHalfW = chosen.D / 2;
+      var chipHalfH = 16;
+      var bestCenter = { y: 0, w: 0 };
+      if (rooms.length === 0 && r >= 40) {
+        bestCenter = { y: 0, w: Math.floor(Math.min(220, Math.min(cell.w - 16, r * 2 + 16))) };
+      } else if (r >= 52) {
+        var maxShiftY = Math.max(0, Math.floor(r * 0.36));
+        var candidatesY = [0];
+        for (var sy = 6; sy <= maxShiftY; sy += 6) {
+          candidatesY.push(sy);
+          candidatesY.push(-sy);
+        }
+        for (var ci = 0; ci < candidatesY.length; ci++) {
+          var cy = candidatesY[ci];
+          // Chord half-width of the ring circle at the chip's farthest vertical edge.
+          var farY = Math.abs(cy) + chipHalfH;
+          if (farY >= r - 6) continue;
+          var clearHalfW = Math.sqrt(Math.max(0, (r - 8) * (r - 8) - farY * farY));
+          for (var ri = 0; ri < rooms.length; ri++) {
+            var rx = rooms[ri].x - cell.cx;
+            var ry = rooms[ri].y - cell.cy;
+            var roomTop = ry - chosen.D / 2 - 4;
+            var roomBottom = ry + chosen.D / 2 + LABEL_H + 4;
+            if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
+              var gap = Math.abs(rx) - capHalfW - 6;
+              if (gap < clearHalfW) clearHalfW = Math.max(0, gap);
+            }
+          }
+          var cw = Math.floor(Math.min(220, clearHalfW * 2));
+          if (cw > bestCenter.w + 8 || (cw >= 132 && Math.abs(cy) < Math.abs(bestCenter.y) && bestCenter.w >= 132)) {
+            bestCenter = { y: cy, w: cw };
+          }
+          if (cy === 0 && cw >= 132) break;
+        }
+      }
       result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms,
-        captionTop: captionTop, captionWidth: Math.max(0, Math.min(170, cell.w - 12)) });
+        captionTop: captionTop, captionWidth: Math.max(0, Math.min(170, cell.w - 12)),
+        centerWidth: bestCenter.w, centerY: bestCenter.y });
     });
     return result;
   }
@@ -416,6 +452,16 @@
     notes: new Map(),
     // Notes that only report what a finished send did; typing or sending again clears them.
     passing: new Set(),
+    // Pointer-down render guard + fleet/focus render signatures to keep clicks & pans rock-solid.
+    pointersDown: new Set(),
+    pointerFlushTimer: null,
+    pointerSafetyTimer: null,
+    fleetPanX: 0,
+    fleetDockH: null,
+    fleetDockViewportW: 0,
+    fleetDockNeedsCount: -1,
+    lastStageSig: "",
+    lastFocusSig: "",
     // The keeper conversation the sheet has open, and how reading it went ("loading", "loaded", "failed").
     keeperThread: null,
     keeperThreadState: null,
@@ -1100,12 +1146,58 @@
   }
 
   // ── Rendering ─────────────────────────────────────────────────────────
+  function retainKeys(node) {
+    if (!node) return;
+    var key = typeof node.getAttribute === "function" ? node.getAttribute("data-key") : null;
+    if (key) keyed.set(key, node);
+    var kids = node.children || [];
+    for (var i = 0; i < kids.length; i++) retainKeys(kids[i]);
+  }
+
+  function flushDeferredRender() {
+    if (ui.pointerFlushTimer !== null) {
+      if (typeof root.clearTimeout === "function") root.clearTimeout(ui.pointerFlushTimer);
+      ui.pointerFlushTimer = null;
+    }
+    if (ui.renderDeferred && !ui.dragging && ui.pointersDown.size === 0) {
+      ui.renderDeferred = false;
+      render();
+    }
+  }
+
+  function clearPointerGuard(pointerId) {
+    if (pointerId !== undefined) ui.pointersDown.delete(pointerId);
+    else ui.pointersDown.clear();
+    if (ui.pointersDown.size === 0) {
+      if (ui.pointerSafetyTimer !== null) {
+        if (typeof root.clearTimeout === "function") root.clearTimeout(ui.pointerSafetyTimer);
+        ui.pointerSafetyTimer = null;
+      }
+      if (ui.renderDeferred && !ui.dragging && ui.pointerFlushTimer === null) {
+        // Flush on the next macrotask so mouseup + click land on the live DOM node first.
+        if (typeof root.setTimeout === "function") ui.pointerFlushTimer = root.setTimeout(flushDeferredRender, 0);
+        else flushDeferredRender();
+      }
+    }
+  }
+
   var renderQueued = false;
   function scheduleRender() {
+    if (ui.dragging || ui.pointersDown.size > 0) {
+      ui.renderDeferred = true;
+      return;
+    }
     if (typeof root.requestAnimationFrame !== "function") { render(); return; }
     if (renderQueued) return;
     renderQueued = true;
-    root.requestAnimationFrame(function () { renderQueued = false; render(); });
+    root.requestAnimationFrame(function () {
+      renderQueued = false;
+      if (ui.dragging || ui.pointersDown.size > 0) {
+        ui.renderDeferred = true;
+        return;
+      }
+      render();
+    });
   }
 
   function viewport() {
@@ -1114,15 +1206,39 @@
 
   function sheetOpen() { return Boolean(ui.roomId || ui.keeperAlias); }
 
+  function measureDockH() {
+    if (dockEl && typeof dockEl.getBoundingClientRect === "function") {
+      var rect = dockEl.getBoundingClientRect();
+      if (rect && rect.height > 0) return rect.height + 22 + 14;
+    }
+    return 0;
+  }
+
+  /** Full-viewport stage area so opening or closing a sheet never re-flows the fleet rings. */
+  function fleetArea() {
+    var view = viewport();
+    var top = 70;
+    var needsCount = list(data.needs).length;
+    var dockH;
+    if (sheetOpen() && ui.fleetDockH !== null &&
+        ui.fleetDockViewportW === view.w && ui.fleetDockNeedsCount === needsCount) {
+      dockH = ui.fleetDockH;
+    } else {
+      dockH = measureDockH();
+      if (!sheetOpen()) {
+        ui.fleetDockH = dockH;
+        ui.fleetDockViewportW = view.w;
+        ui.fleetDockNeedsCount = needsCount;
+      }
+    }
+    return { x: 0, y: top, w: Math.max(0, view.w), h: Math.max(0, view.h - top - dockH) };
+  }
+
   function freeArea() {
     var view = viewport();
     var top = 70;
     var sheetW = sheetOpen() && view.w >= 900 ? 484 : 0;
-    var dockH = 0;
-    if (dockEl && typeof dockEl.getBoundingClientRect === "function") {
-      var rect = dockEl.getBoundingClientRect();
-      if (rect && rect.height > 0) dockH = rect.height + 22 + 14;
-    }
+    var dockH = measureDockH();
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
   }
 
@@ -1488,6 +1604,7 @@
       ui.renderDeferred = true;
       return;
     }
+    ui.renderDeferred = false;
     applyThemeHandoff();
     var previous = activeKey();
     var caret = activeCaret();
@@ -1518,8 +1635,9 @@
     renderThemeSwitch();
 
     renderNeeds();
+    ui.fleetArea = fleetArea();
     ui.area = freeArea();
-    renderStage(ui.area);
+    renderStage(ui.fleetArea);
     renderFocus(ui.area);
     syncKeeperThread();
     renderSheet();
@@ -1819,15 +1937,59 @@
     return mark;
   }
 
+  function computeFleetPan() {
+    var view = viewport();
+    if (!ui.keeperAlias || ui.roomId || view.w < 900 || !ui.layout) return 0;
+    var selected = null;
+    for (var i = 0; i < ui.layout.orbits.length; i++) {
+      if (ui.layout.orbits[i].alias === ui.keeperAlias) { selected = ui.layout.orbits[i]; break; }
+    }
+    if (!selected) return 0;
+    var sheetW = Math.min(460, Math.max(0, view.w - 32));
+    var safeRight = view.w - sheetW - 16 - 24;
+    if (selected.right <= safeRight) return 0;
+    var needed = selected.right - safeRight;
+    var maxShift = Math.max(0, selected.left - 16);
+    return -Math.round(Math.min(needed, maxShift));
+  }
+
+  function syncFleetSelectionAndPan() {
+    ui.fleetPanX = computeFleetPan();
+    stageEl.style.setProperty("--fleet-pan-x", px(ui.fleetPanX));
+    var kids = stageEl.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      var child = kids[i];
+      if (!child || typeof child.getAttribute !== "function") continue;
+      var alias = child.getAttribute("data-orbit");
+      if (alias && child.classList && typeof child.classList.toggle === "function") {
+        child.classList.toggle("is-selected", Boolean(ui.keeperAlias) && alias === ui.keeperAlias);
+      }
+    }
+  }
+
+  function stageSignature(area, rooms, keepers, orbits, draggable, attentionRooms) {
+    if (ui.archiveOpen || ui.keeperOpen) return null;
+    var archived = list(data.archived_rooms);
+    var parts = [
+      ui.phase, ui.detail, ui.loaded ? 1 : 0, area.w, area.h, draggable ? 1 : 0,
+      archived.length,
+      typeof Portal.keeperOpenMenu === "function" && Portal.keeperOpenMenu(data) ? 1 : 0
+    ];
+    for (var i = 0; i < orbits.length; i++) {
+      var o = orbits[i];
+      var k = o.keeper;
+      var ks = k && k.server ? (k.server.state + ":" + (k.server.restricted ? 1 : 0)) : "";
+      parts.push("O:" + (o.alias || "") + ":" + (k ? (k.reachable === false ? "0" : k.reachable === true ? "1" : "?") : "-") + ":" + (k ? str(k.harness) : "") + ":" + ks);
+      for (var j = 0; j < o.rooms.length; j++) {
+        var r = o.rooms[j];
+        var c = roomCounts(r);
+        parts.push("R:" + r.id + ":" + str(r.name) + ":" + roomState(r) + ":" + c.agents + ":" + c.blockers + ":" + c.held + ":" + c.working + ":" + (attentionRooms.has(r.id) ? 1 : 0) + ":" + str(r.stick_holder));
+      }
+    }
+    return parts.join("|");
+  }
+
   function renderStage(area) {
-    var archiveScroll = ui.archiveOpen && ui.archivePanelEl ? (ui.archivePanelEl.scrollTop || 0) : 0;
-    var keeperScroll = ui.keeperOpen && ui.keeperPanelEl ? (ui.keeperPanelEl.scrollTop || 0) : 0;
-    ui.archivePanelEl = null;
-    ui.keeperPanelEl = null;
-    stageEl.textContent = "";
-    fleetOverlaysEl.textContent = "";
-    fleetOverlaysEl.hidden = true;
-    ui.layout = null;
     var rooms = roomsList();
     var keepers = keepersList();
     var emptyTitle = "";
@@ -1849,23 +2011,58 @@
     stageEmptyDetail.textContent = emptyDetail;
     stageEl.inert = Boolean(ui.roomId);
     fleetOverlaysEl.inert = Boolean(ui.roomId);
-    if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) return;
+    if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) {
+      stageEl.textContent = "";
+      fleetOverlaysEl.textContent = "";
+      fleetOverlaysEl.hidden = true;
+      ui.layout = null;
+      ui.lastStageSig = "";
+      ui.fleetPanX = 0;
+      stageEl.style.setProperty("--fleet-pan-x", "0px");
+      return;
+    }
 
     var orbits = fleetOrbits(rooms, keepers);
-    var layout = computeFleetLayout(orbits.map(function (orbit) {
-      return { id: orbit.id, count: orbit.rooms.length };
-    }), area.w, area.h);
     var draggable = actionAvailable("keeper.assign");
     // A hold can belong to a worker that has not joined yet. A long tool can still look busy in the roster.
     var attentionRooms = new Set(list(data.needs).filter(function (need) {
       return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "queued_input");
     }).map(function (need) { return need.room_id; }));
+    var sig = stageSignature(area, rooms, keepers, orbits, draggable, attentionRooms);
+    if (sig !== null && sig === ui.lastStageSig && ui.layout && (stageEl.children || []).length > 0) {
+      retainKeys(stageEl);
+      retainKeys(fleetOverlaysEl);
+      fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || Boolean(ui.roomId);
+      syncFleetSelectionAndPan();
+      return;
+    }
+
+    var archiveScroll = ui.archiveOpen && ui.archivePanelEl ? (ui.archivePanelEl.scrollTop || 0) : 0;
+    var keeperScroll = ui.keeperOpen && ui.keeperPanelEl ? (ui.keeperPanelEl.scrollTop || 0) : 0;
+    ui.archivePanelEl = null;
+    ui.keeperPanelEl = null;
+    stageEl.textContent = "";
+    fleetOverlaysEl.textContent = "";
+    fleetOverlaysEl.hidden = true;
+    ui.layout = null;
+
+    var layout = computeFleetLayout(orbits.map(function (orbit) {
+      return { id: orbit.id, count: orbit.rooms.length };
+    }), area.w, area.h);
     ui.layout = { orbits: [] };
     orbits.forEach(function (orbit, index) {
       var pos = layout.orbits[index];
       var x = area.x + pos.x;
       var y = area.y + pos.y;
-      ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r });
+      var orbHalf = layout.orbD / 2;
+      var leftBound = x - pos.r - 8;
+      var rightBound = x + pos.r + 8;
+      for (var ri = 0; ri < pos.rooms.length; ri++) {
+        var rSpot = pos.rooms[ri];
+        leftBound = Math.min(leftBound, area.x + rSpot.x - orbHalf - 8);
+        rightBound = Math.max(rightBound, area.x + rSpot.x + orbHalf + 8);
+      }
+      ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r, left: leftBound, right: rightBound });
       var group = el("section", "orbit-group" +
         (orbit.alias ? " is-keeper" : " is-unassigned") +
         (orbit.keeper && orbit.keeper.reachable === false ? " is-offline" : "") +
@@ -1888,9 +2085,12 @@
       }
       group.appendChild(ring);
 
+      var labelText = orbit.alias || "No keeper";
+      var minCenterW = Math.min(132, Math.max(84, labelText.length * 7 + (orbit.alias ? 34 : 16)));
+      var isCentered = pos.centerWidth >= minCenterW;
       var label;
       if (orbit.alias) {
-        label = el("button", "orbit-label");
+        label = el("button", "orbit-label" + (isCentered ? " is-centered" : ""));
         label.type = "button";
         label.title = orbit.alias + " · " + orbitMeta(orbit);
         label.setAttribute("aria-label", "Keeper " + orbit.alias + ", " + orbitMeta(orbit) + ". Open keeper view");
@@ -1899,12 +2099,14 @@
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
         label.appendChild(orbitMark(orbit));
       } else {
-        label = el("div", "orbit-label");
+        label = el("div", "orbit-label" + (isCentered ? " is-centered" : ""));
         label.title = "No keeper · " + orbitMeta(orbit);
       }
       label.style.setProperty("--caption-top", px(pos.r + pos.captionTop));
       label.style.setProperty("--caption-w", px(pos.captionWidth));
-      label.appendChild(el("span", "orbit-title", orbit.alias || "No keeper"));
+      label.style.setProperty("--center-w", px(pos.centerWidth));
+      label.style.setProperty("--center-y", px(pos.r + (pos.centerY || 0)));
+      label.appendChild(el("span", "orbit-title", labelText));
       group.appendChild(label);
 
       var roomsUl = el("ul", "orbit-rooms");
@@ -1931,6 +2133,8 @@
     fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || Boolean(ui.roomId);
     if (ui.archivePanelEl && archiveScroll) ui.archivePanelEl.scrollTop = archiveScroll;
     if (ui.keeperPanelEl && keeperScroll) ui.keeperPanelEl.scrollTop = keeperScroll;
+    ui.lastStageSig = sig || "";
+    syncFleetSelectionAndPan();
   }
 
   function dismissFleetPanel(returnFocus) {
@@ -2050,8 +2254,10 @@
   function hitOrbit(x, y) {
     var best = null;
     var bestDistance = Infinity;
+    var panX = ui.fleetPanX || 0;
     list(ui.layout && ui.layout.orbits).forEach(function (orbit) {
-      var distance = Math.sqrt((x - orbit.x) * (x - orbit.x) + (y - orbit.y) * (y - orbit.y));
+      var ox = orbit.x + panX;
+      var distance = Math.sqrt((x - ox) * (x - ox) + (y - orbit.y) * (y - orbit.y));
       if (distance <= orbit.r + 36 && distance < bestDistance) {
         bestDistance = distance;
         best = orbit;
@@ -2106,6 +2312,7 @@
       var moved = drag.moved;
       drag = null;
       ui.dragging = false;
+      clearPointerGuard(event.pointerId);
       if (moved) {
         // A drop is followed by a click on the same orb, which must not open the room.
         swallowClick = !cancelled;
@@ -2161,26 +2368,56 @@
     return doing;
   }
 
+  function focusSignature(area, room, agents, add, counts, keeper, holder) {
+    var parts = [
+      area.x, area.y, area.w, area.h,
+      room.id, str(room.name), str(room.keeper),
+      keeper ? (keeper.reachable === false ? "0" : keeper.reachable === true ? "1" : "?") : "-",
+      keeper && keeper.server ? str(keeper.server.state) : "",
+      roomState(room), str(room.stick_holder), str(ui.memberId),
+      counts.agents, counts.blockers, counts.held, counts.working,
+      add ? 1 : 0, holder ? holder.id : ""
+    ];
+    for (var i = 0; i < agents.length; i++) {
+      var a = agents[i];
+      var h = a.hold || null;
+      parts.push(a.id + ":" + Portal.memberLabel(a, room) + ":" + agentState(a) + ":" +
+        (h ? str(h.reason) + ":" + (h.folder_missing ? 1 : 0) : "") + ":" +
+        str(a.doing) + ":" + (a.queued ? 1 : 0));
+    }
+    return parts.join("|");
+  }
+
   function renderFocus(area) {
-    focusLayer.textContent = "";
     var room = roomById(ui.roomId);
     focusLayer.hidden = !room;
-    if (!room) return;
+    if (!room) {
+      if ((focusLayer.children || []).length > 0) focusLayer.textContent = "";
+      ui.lastFocusSig = "";
+      return;
+    }
     var agents = list(room.agents);
     var add = roomInviteMenu(room);
+    var counts = roomCounts(room);
+    var keeper = room.keeper ? data.keepers.get(room.keeper) : null;
+    var holder = stickHolder(room);
+    var sig = focusSignature(area, room, agents, add, counts, keeper, holder);
+    if (sig === ui.lastFocusSig && (focusLayer.children || []).length > 0) {
+      retainKeys(focusLayer);
+      return;
+    }
+    focusLayer.textContent = "";
+    ui.lastFocusSig = sig;
     var layout = computeFocusLayout(agents.length + (add ? 1 : 0), area.w, area.h);
     var cx = area.x + layout.cx;
     var cy = area.y + layout.cy;
-    var counts = roomCounts(room);
 
     var backdrop = el("button", "focus-backdrop");
     backdrop.type = "button";
-    backdrop.title = "Return to all rooms";
     backdrop.setAttribute("aria-label", "Return to all rooms");
     backdrop.addEventListener("click", closeAll);
     focusLayer.appendChild(backdrop);
 
-    var holder = stickHolder(room);
     var spokes = svgEl("svg", { "class": "focus-spokes", "aria-hidden": "true" });
     var positions = new Map();
     agents.forEach(function (agent, i) {
@@ -2209,9 +2446,22 @@
     coreSvg.appendChild(gillBand(68, 68, 53.5, 62.5, 51, 56));
     core.appendChild(coreSvg);
     core.appendChild(el("span", "core-name", str(room.name) || "room"));
-    var keeper = room.keeper ? data.keepers.get(room.keeper) : null;
-    var keeperText = !room.keeper ? "no keeper" : keeper && keeper.reachable === false ? room.keeper + " · unreachable" : room.keeper;
-    core.appendChild(el("span", "core-keeper" + (keeper && keeper.reachable === false ? " is-offline" : ""), keeperText));
+    if (room.keeper) {
+      var keeperBtn = el("button", "core-keeper is-clickable" + (keeper && keeper.reachable === false ? " is-offline" : ""));
+      keeperBtn.type = "button";
+      keeperBtn.title = "Open keeper " + room.keeper + (keeper && keeper.reachable === false ? " (unreachable)" : "");
+      keeperBtn.setAttribute("aria-label", "Open keeper " + room.keeper + (keeper && keeper.reachable === false ? ", unreachable" : ""));
+      keep(keeperBtn, "core-keeper:" + room.id);
+      keeperBtn.appendChild(orbitMark({ keeper: keeper }));
+      keeperBtn.appendChild(el("span", "core-keeper-text", room.keeper));
+      keeperBtn.addEventListener("click", function (event) {
+        if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        openKeeper(room.keeper);
+      });
+      core.appendChild(keeperBtn);
+    } else {
+      core.appendChild(el("span", "core-keeper", "no keeper"));
+    }
     var status = el("span", "core-status");
     if (counts.blockers) {
       status.className = "core-status is-blocker";
@@ -3613,6 +3863,28 @@
       if (roomAtSend && ui.roomThread?.roomId === roomAtSend) ui.roomThread.jump = true;
     });
   });
+  // Defer background stream redraws while a pointer is held down so clicks never straddle a DOM swap.
+  doc.addEventListener("pointerdown", function (event) {
+    var pid = event && event.pointerId !== undefined ? event.pointerId : 0;
+    ui.pointersDown.add(pid);
+    if (ui.pointerSafetyTimer !== null && typeof root.clearTimeout === "function") root.clearTimeout(ui.pointerSafetyTimer);
+    if (typeof root.setTimeout === "function") {
+      ui.pointerSafetyTimer = root.setTimeout(function () {
+        ui.pointerSafetyTimer = null;
+        if (!ui.dragging) clearPointerGuard();
+      }, 1500);
+    }
+  }, true);
+  ["pointerup", "pointercancel"].forEach(function (name) {
+    doc.addEventListener(name, function (event) {
+      clearPointerGuard(event && event.pointerId !== undefined ? event.pointerId : 0);
+    }, true);
+  });
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("blur", function () {
+      if (!ui.dragging) clearPointerGuard();
+    });
+  }
   doc.addEventListener("pointerdown", function (event) {
     if (!ui.manage || managementBox.contains?.(event.target) || keyed.get(ui.manage.opener)?.contains?.(event.target)) return;
     closeManagement();

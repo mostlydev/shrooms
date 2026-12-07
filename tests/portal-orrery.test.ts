@@ -1464,7 +1464,7 @@ test("a drag survives stream frames and resizes and assigns once on drop", async
   t.fire(orb, "pointerdown", { button: 0, pointerId: 7, clientX: 100, clientY: 100 });
   t.fire(orb, "pointermove", { pointerId: 7, clientX: drop.x, clientY: drop.y });
   expect(orb.className).toContain("is-dragging");
-  await t.pushFrame("room", t.roomFrame());
+  await t.pushFrame("room", { ...t.roomFrame(), name: "alpha-v2" });
   await t.resize();
   // The stage was not rebuilt under the dragged orb.
   expect(stage.children[0]).toBe(firstGroup);
@@ -1494,7 +1494,7 @@ test("losing pointer capture ends a drag without assigning", async () => {
   const drop = orbitCenter(stage, "keeper-two");
   t.fire(orb, "pointerdown", { button: 0, pointerId: 3, clientX: 100, clientY: 100 });
   t.fire(orb, "pointermove", { pointerId: 3, clientX: drop.x, clientY: drop.y });
-  await t.pushFrame("room", t.roomFrame());
+  await t.pushFrame("room", { ...t.roomFrame(), name: "alpha-1" });
   expect(stage.children[0]).toBe(firstGroup);
   t.fire(orb, "lostpointercapture", { pointerId: 3 });
   await sleep(10);
@@ -1502,9 +1502,9 @@ test("losing pointer capture ends a drag without assigning", async () => {
   expect(orb.className).not.toContain("is-dragging");
   expect(orb.styles.has("translate")).toBe(false);
   expect(stage.children[0]).not.toBe(firstGroup);
-  // Not dragging any more: the next frame rebuilds the stage at once, and a click opens the room.
+  // Not dragging any more: the next visible frame rebuilds the stage at once, and a click opens the room.
   const after = stage.children[0];
-  await t.pushFrame("room", t.roomFrame());
+  await t.pushFrame("room", { ...t.roomFrame(), name: "alpha-2" });
   expect(stage.children[0]).not.toBe(after);
   await t.click(t.byKey("room:room-a")!);
   expect(t.dom.document.body.className).toContain("is-focused");
@@ -3223,4 +3223,167 @@ test("narrow Orrery keeper cards open their keeper when clicking empty card spac
   // Clicking a room orb inside the card opens the room instead of the keeper.
   await t.click(t.byKey("room:room-a")!);
   expect(t.dom.byId.get("sheet-title")!._text).toBe("alpha");
+});
+
+test("keeper names center inside roomy rings with caption fallback when crowded, and focus core keeper chip opens its keeper without stray backdrop tooltip", async () => {
+  const snapshot = fixtureSnapshot();
+  snapshot.keepers.push({
+    alias: "empty-keeper",
+    inbox: "claude:empty",
+    harness: "claude",
+    reachable: true,
+    sets: [],
+    menu: []
+  } as never);
+  snapshot.rooms.push(
+    { ...snapshot.rooms[1]!, id: "room-free-1", name: "free-a", keeper: null } as never,
+    { ...snapshot.rooms[1]!, id: "room-free-2", name: "free-b", keeper: null } as never,
+    { ...snapshot.rooms[1]!, id: "room-free-3", name: "free-c", keeper: null } as never
+  );
+
+  const t = await loadTheme({
+    snapshot,
+    width: 1280,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+
+  // Empty keeper ring, 1-room keeper ring with clear interior, and roomy 3-room No keeper ring center their labels inside the ring.
+  const emptyChip = t.byKey("orbit:empty-keeper")!;
+  expect(emptyChip.className).toContain("is-centered");
+  const singleChip = t.byKey("orbit:keeper-one")!;
+  expect(singleChip.tag).toBe("button");
+  expect(singleChip.className).toContain("is-centered");
+  const stage = t.dom.byId.get("stage")!;
+  const unassignedGroup = stage.children.find(g => g.getAttribute("data-orbit") === "unassigned")!;
+  const unassignedLabel = findAll([unassignedGroup], hasClass("orbit-label"))[0]!;
+  expect(unassignedLabel.tag).toBe("div");
+  expect(unassignedLabel.className).toContain("is-centered");
+
+  // Layout falls back to bottom caption when rings pack too tightly for an interior chip.
+  const api = await layoutApi();
+  const tight = api.computeFleetLayout([
+    { id: "keeper:a", count: 2 },
+    { id: "keeper:b", count: 2 },
+    { id: "keeper:c", count: 2 },
+    { id: "keeper:d", count: 2 },
+    { id: "keeper:e", count: 2 },
+    { id: "keeper:f", count: 2 }
+  ], 920, 340);
+  const tightOrbit = tight.orbits[0] as unknown as { centerWidth: number };
+  expect(tightOrbit.centerWidth).toBeLessThan(84);
+
+  // Rendered tight fleet keeps the tight ring's keeper chip clickable as a fallback caption.
+  const tightSnap = fixtureSnapshot();
+  for (let i = 0; i < 6; i++) {
+    const alias = `tight-k-${i}`;
+    tightSnap.keepers.push({ alias, inbox: `claude:${alias}`, harness: "claude", reachable: true, sets: [], menu: [] } as never);
+    tightSnap.rooms.push(
+      { ...tightSnap.rooms[1]!, id: `room-t-${i}-a`, name: `rt-${i}a`, keeper: alias } as never,
+      { ...tightSnap.rooms[1]!, id: `room-t-${i}-b`, name: `rt-${i}b`, keeper: alias } as never
+    );
+  }
+  const tightView = await loadTheme({
+    snapshot: tightSnap,
+    width: 920,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+  const fallbackChip = tightView.byKey("orbit:tight-k-0")!;
+  expect(fallbackChip.tag).toBe("button");
+  expect(fallbackChip.className).not.toContain("is-centered");
+  await tightView.click(fallbackChip);
+  expect(tightView.dom.byId.get("sheet-title")!._text).toBe("tight-k-0");
+
+  // Room focus view: core keeper is a clickable chip that opens the keeper sheet, and backdrop has no native title tooltip.
+  await t.click(t.byKey("room:room-a")!);
+  const focus = t.dom.byId.get("focus-layer")!;
+  const backdrop = findAll([focus], hasClass("focus-backdrop"))[0]!;
+  expect(backdrop.title).toBe("");
+  expect(backdrop.getAttribute("aria-label")).toBe("Return to all rooms");
+  const coreKeeper = t.byKey("core-keeper:room-a")!;
+  expect(coreKeeper.tag).toBe("button");
+  expect(coreKeeper.className).toContain("is-clickable");
+  await t.click(coreKeeper);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+  expect(focus.hidden).toBe(true);
+
+  // Unassigned room keeps "no keeper" as plain non-clickable text on the core.
+  await t.click(t.byKey("room:room-free-1")!);
+  expect(t.byKey("core-keeper:room-free-1")).toBeUndefined();
+  const plainKeeper = findAll([focus], hasClass("core-keeper"))[0]!;
+  expect(plainKeeper.tag).toBe("span");
+  expect(plainKeeper._text).toBe("no keeper");
+});
+
+test("opening and closing a keeper sheet keeps fleet geometry fixed without re-flow and pans only when the selected ring would sit under the sheet", async () => {
+  const snapshot = fixtureSnapshot();
+  snapshot.keepers.push(
+    { alias: "keeper-three", inbox: "claude:k3", harness: "claude", reachable: true, sets: [], menu: [] } as never,
+    { alias: "keeper-four", inbox: "claude:k4", harness: "claude", reachable: true, sets: [], menu: [] } as never
+  );
+  const t = await loadTheme({
+    snapshot,
+    width: 1280,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+  const stage = t.dom.byId.get("stage")!;
+  const geometry = () => stage.children
+    .filter(c => c.getAttribute("data-orbit"))
+    .map(c => [c.getAttribute("data-orbit"), c.styles.get("left"), c.styles.get("top"), c.styles.get("width"), c.styles.get("height")]);
+  const nodesBefore = stage.children.filter(c => c.getAttribute("data-orbit"));
+  const geoBefore = geometry();
+  expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
+
+  // Pick the rightmost keeper (guaranteed to sit under the 460px right-side sheet at 1280px).
+  const rightmost = [...nodesBefore].sort((a, b) => parseFloat(b.styles.get("left")!) - parseFloat(a.styles.get("left")!))[0]!;
+  const rightmostAlias = rightmost.getAttribute("data-orbit")!;
+  await t.click(t.byKey(`orbit:${rightmostAlias}`)!);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe(rightmostAlias);
+  // Zero re-flow: exact same DOM nodes and exact same left/top/width/height on every ring!
+  expect(stage.children.filter(c => c.getAttribute("data-orbit"))).toEqual(nodesBefore);
+  expect(geometry()).toEqual(geoBefore);
+  // Fleet pans left as one piece so the rightmost ring clears the sheet, and highlights it.
+  expect(parseFloat(stage.styles.get("--fleet-pan-x")!)).toBeLessThan(0);
+  expect(rightmost.className).toContain("is-selected");
+
+  // Pick the leftmost keeper: already clear of the sheet -> pan returns to 0px, still zero re-flow!
+  const leftmost = [...nodesBefore].sort((a, b) => parseFloat(a.styles.get("left")!) - parseFloat(b.styles.get("left")!))[0]!;
+  const leftmostAlias = leftmost.getAttribute("data-orbit")!;
+  await t.click(t.byKey(`orbit:${leftmostAlias}`)!);
+  expect(stage.children.filter(c => c.getAttribute("data-orbit"))).toEqual(nodesBefore);
+  expect(geometry()).toEqual(geoBefore);
+  expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
+  expect(leftmost.className).toContain("is-selected");
+  expect(rightmost.className).not.toContain("is-selected");
+
+  // Closing the keeper sheet restores pan to 0px with zero re-flow.
+  await t.click(t.byKey("sheet-close")!);
+  expect(geometry()).toEqual(geoBefore);
+  expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
+});
+
+test("pointer-down defers background stream redraws and unchanged/message frames leave fleet and focus DOM nodes intact", async () => {
+  const t = await themeWithActions();
+  const stage = t.dom.byId.get("stage")!;
+  const firstGroup = stage.children[0]!;
+  // A message frame in a room does not rebuild fleet stage DOM nodes.
+  await t.pushFrame("message", { room_id: "room-a", message: { seq: 99, sender: "codex:1", body: "ping", created_at: "2026-12-07T00:00:00Z" } });
+  expect(stage.children[0]).toBe(firstGroup);
+
+  // While a pointer is pressed down, even a visible room rename is deferred so clicks never straddle a DOM swap.
+  const resumeBtn = t.needButton("worker.resume");
+  for (const fn of t.dom.documentListeners.pointerdown ?? []) fn({ pointerId: 11 });
+  await t.pushFrame("room", { ...t.roomFrame(), name: "alpha-busy" });
+  expect(stage.children[0]).toBe(firstGroup);
+  expect(t.needButton("worker.resume")).toBe(resumeBtn);
+
+  // Releasing pointer and firing click on the original Resume button registers cleanly, then deferred update flushes.
+  for (const fn of t.dom.documentListeners.pointerup ?? []) fn({ pointerId: 11 });
+  await t.click(resumeBtn);
+  expect(t.calls).toHaveLength(1);
+  expect(t.calls[0]!.name).toBe("worker.resume");
+  await sleep(20);
+  expect(stage.children[0]).not.toBe(firstGroup);
 });
