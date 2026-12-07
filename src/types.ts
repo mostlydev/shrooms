@@ -179,6 +179,7 @@ export type EventType =
   | "worker_held"
   | "worker_attention"
   | "worker_interrupted"
+  | "worker_approval_denied"
   | "worker_steered"
   | "pane_handoff"
   | "message_sent";
@@ -194,6 +195,8 @@ export interface MessagePayload {
   sent_to?: AgentId[];
   // Stored images, in the order the message numbers them.
   attachments?: MessageAttachment[];
+  // Server approval audit ID, never a reply token.
+  approval_id?: string;
   // A visitor's question (tt room ask), and an answer to one (tt msg reply).
   request_id?: string;
   in_reply_to?: string;

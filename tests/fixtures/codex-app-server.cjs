@@ -17,7 +17,11 @@ input.on("line", line => {
   const m = JSON.parse(line);
   trace(m);
   if (!m.method) {
-    if (m.id === 0 && approval) { approval = false; notify("serverRequest/resolved", { requestId: 0 }); complete("completed"); }
+    if (m.id === 0 && approval) {
+      approval = false;
+      notify("serverRequest/resolved", { requestId: 0 });
+      complete(m.result?.decision === "cancel" ? "interrupted" : "completed");
+    }
     if (pendingPair.delete(m.id)) {
       notify("serverRequest/resolved", { requestId: m.id });
       if (!pendingPair.size) complete("completed");
@@ -100,8 +104,11 @@ input.on("line", line => {
       }
     } else if (text === "approval") {
       approval = true;
+      const amendment = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["synthetic"] } };
+      const choices = mode === "cancel-only" ? ["accept", amendment, "cancel"]
+        : mode === "no-refusal" ? ["accept", amendment] : ["accept", "decline", "cancel"];
       output({ id: 0, method: "item/commandExecution/requestApproval", params: { threadId: thread,
-        turnId: turn, command: "synthetic harmless command", availableDecisions: ["accept", "decline", "cancel"] } });
+        turnId: turn, command: "synthetic command private-argument", ...(mode === "legacy-approval" ? {} : { availableDecisions: choices }) } });
     } else if (text === "unload" || text === "busy-unload") {
       if (text === "unload") complete("completed");
       unloaded = true;

@@ -536,6 +536,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "worker_held",
   "worker_attention",
   "worker_interrupted",
+  "worker_approval_denied",
   "worker_steered",
   "pane_handoff",
   "message_sent",
@@ -1531,11 +1532,13 @@ export class TalkingStickService {
       // The envelope's text holds every event it was built with. If any is gone,
       // already read, or held by another managed batch, writing it would repeat
       // that event: the batch is released unwritten, so tt builds a new
-      // envelope from what remains unread.
+      // envelope from what remains unread. A denial notice is pre-consumed
+      // only to keep it out of the wake queue, not because the member read it.
       if (input.transition === "writing") {
         const stale = (JSON.parse(batch.event_seqs_json) as number[]).some((seq) => !this.db.prepare(`SELECT 1
           FROM native_event_receipts n JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
-          WHERE n.room_id = ? AND n.agent_id = ? AND n.event_seq = ? AND n.consumed_at IS NULL
+          WHERE n.room_id = ? AND n.agent_id = ? AND n.event_seq = ?
+            AND (n.consumed_at IS NULL OR (e.event_type = 'worker_approval_denied' AND n.acknowledged_at IS NULL))
             AND NOT EXISTS (SELECT 1 FROM native_delivery_batches mb, json_each(mb.event_seqs_json) mj
               WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq AND mb.token != ?
                 AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`)
@@ -6458,6 +6461,33 @@ export class TalkingStickService {
     });
   }
 
+  /** An informational event for the exact enrolled generation, without a wake or keeper delivery. */
+  recordWorkerApprovalDenied(input: {
+    session_id: string; pid: number; process_started_at: string; endpoint_address: string;
+    approval_id: string; body: string;
+  }): void {
+    this.writeTransaction(() => {
+      const target = this.db.prepare<[string, string, string, string, number, string], { room_id: string; agent_id: string; turn_id: number }>(`
+        SELECT m.room_id, m.agent_id, r.turn_id FROM member_wake_endpoints e
+        JOIN room_members m ON m.room_id = e.room_id AND m.agent_id = e.agent_id
+        JOIN path_rooms r ON r.room_id = m.room_id
+        WHERE e.transport = 'server' AND e.address = ? AND e.host_id = ?
+          AND m.harness_host_id = ? AND m.harness_name = 'codex'
+          AND m.harness_session_id = ? AND e.harness_session_id = m.harness_session_id AND m.harness_pid = ?
+          AND trim(m.harness_process_started_at) = ? AND r.archived_at IS NULL AND r.state != 'closed'
+        LIMIT 2`).all(input.endpoint_address, this.hostId, this.hostId, `harness:${input.session_id}`,
+        input.pid, input.process_started_at.trim());
+      if (target.length !== 1) return;
+      const exists = this.db.prepare(`SELECT 1 FROM room_events WHERE event_type = 'worker_approval_denied'
+        AND json_extract(payload_json, '$.approval_id') = ? LIMIT 1`).get(input.approval_id);
+      if (exists) return;
+      const { room_id, agent_id, turn_id } = target[0];
+      this.appendEvent({ room_id, turn_id, event_type: "worker_approval_denied", from_agent_id: null,
+        to_agent_id: agent_id, handoff: null, reason: null, created_at: this.now().toISOString(),
+        payload: { body: input.body, delivery_hint: "normal", approval_id: input.approval_id } });
+    });
+  }
+
   /** One line in the room for each agent `rooms up --panes` moved, or failed to move, from a headless worker into a pane. */
   recordPaneHandoff(input: { room_id: string; actor: string; body: string }): number {
     return this.writeTransaction(() => {
@@ -7543,10 +7573,21 @@ export class TalkingStickService {
           ORDER BY e.event_seq LIMIT ${NATIVE_EVENT_MAX_COUNT + (managed ? 0 : 1)}`)
           .all(roomId, agentId, new Date(this.now().getTime() - 5 * 60_000).toISOString());
     if (exactSeqs && !rows.length) return null;
+    // Only piggyback on an ordinary managed wake that already has work.
+    // Before that wake there is no receipt, batch or queued input for a denial.
+    if (managed && !exactSeqs && rows.length && rows.length < NATIVE_EVENT_MAX_COUNT) {
+      const notices = this.db.prepare<[string, string, number], RoomEventRow>(`
+        SELECT e.* FROM room_events e WHERE e.room_id = ? AND e.to_agent_id = ?
+          AND e.event_type = 'worker_approval_denied' AND NOT EXISTS (
+            SELECT 1 FROM native_event_receipts n WHERE n.room_id = e.room_id
+              AND n.agent_id = e.to_agent_id AND n.event_seq = e.event_seq)
+        ORDER BY e.event_seq LIMIT ?`).all(roomId, agentId, Math.min(4, NATIVE_EVENT_MAX_COUNT - rows.length));
+      rows.push(...notices);
+    }
     const path = this.requireRoom(roomId).canonical_path;
     const events = rows.map(row => this.mapEvent(row));
     const format = (count: number) => formatNativeEventText({ token, room_id: roomId, path, recipient: agentId,
-      events: events.slice(0, count) });
+      events: events.slice(0, count).sort((a, b) => a.event_seq - b.event_seq) });
     let included = events.length;
     let text = format(included);
     if (managed && !text) {
@@ -7566,9 +7607,14 @@ export class TalkingStickService {
         } else high = count - 1;
       }
     }
-    const seqs = rows.slice(0, included).map(row => row.event_seq);
-    for (const seq of seqs) this.db.prepare(`INSERT OR IGNORE INTO native_event_receipts
-      (room_id, agent_id, event_seq) VALUES (?, ?, ?)`).run(roomId, agentId, seq);
+    const includedRows = rows.slice(0, included);
+    const seqs = includedRows.map(row => row.event_seq).sort((a, b) => a - b);
+    // A borrowed envelope can fail or be partially consumed. A notice is
+    // still readable in the room log, but must never re-arm a wake on its own.
+    const recordReceipt = this.db.prepare(`INSERT OR IGNORE INTO native_event_receipts
+      (room_id, agent_id, event_seq, consumed_at) VALUES (?, ?, ?, ?)`);
+    for (const row of includedRows) recordReceipt.run(roomId, agentId, row.event_seq,
+      row.event_type === "worker_approval_denied" ? this.now().toISOString() : null);
     this.db.prepare(`INSERT INTO native_delivery_batches
       (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json) VALUES (?, ?, ?, ?, ?, ?)`)
       .run(token, roomId, agentId, member.harness_session_id ?? `member:${agentId}`,
@@ -7578,7 +7624,7 @@ export class TalkingStickService {
       // reserves no event, but still has a token for the managed input journal.
       this.db.prepare(`UPDATE member_wake_endpoints SET dispatch_event_seq = ?
         WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND batch_id = ?`)
-        .run(seqs.at(-1) ?? null, roomId, agentId, token);
+        .run(includedRows.filter(row => row.event_type !== "worker_approval_denied").at(-1)?.event_seq ?? null, roomId, agentId, token);
     }
     return text;
   }
@@ -11044,7 +11090,7 @@ export class TalkingStickService {
     const payload = row.event_type === "message_sent" || row.event_type === "down_requested" ||
       row.event_type.startsWith("room_") || row.event_type === "keeper_changed" ||
       row.event_type === "worker_held" || row.event_type === "worker_attention" ||
-      row.event_type === "worker_interrupted" || row.event_type === "worker_steered" || row.event_type === "pane_handoff" ? stored
+      row.event_type === "worker_interrupted" || row.event_type === "worker_approval_denied" || row.event_type === "worker_steered" || row.event_type === "pane_handoff" ? stored
       : stored?.keeper_alias ? { body: "", delivery_hint: "normal" as const, keeper_alias: stored.keeper_alias } : null;
 
     return {

@@ -694,6 +694,10 @@ another base finds either the old state or the marker, never an empty data direc
     `deny_undelivered` and stops it, since it may still be waiting on the prompt. Its turn is
     left uncertain and nothing is resent. A second request under an id whose denial is still on
     its way is a protocol error, and holds the worker.
+  - Codex receives Decline when offered (or when no choices were supplied). If Cancel is the
+    only offered refusal, the server sends it to request cancellation of the turn without
+    stopping the worker. Successful refusals appear in the room log and in `tt chat`, without
+    posting the command or waking the worker. A later ordinary room wake can carry the notice.
   - Each keeps the whole native request as `detail`, with its SHA-256, beside a one-line summary.
     The detail is indented JSON. Every control, format (bidi marks and overrides included),
     separator and default-ignorable character is escaped, in the detail, the summary and the tool

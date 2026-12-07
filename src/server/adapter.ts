@@ -196,6 +196,9 @@ export type WorkerEvent =
   | { type: "overflow" }
   | { type: "exited"; code: number | null; signal: string | null };
 
+/** Native refusal forms that do not carry a denial explanation. */
+export type ApprovalRefusal = "decline" | "cancel";
+
 export interface WorkerHandle {
   readonly pid: number;
   readonly processStartedAt: string;
@@ -219,7 +222,7 @@ export interface WorkerHandle {
    * Answers the request with this native id on this handle's generation only.
    * It rejects when the harness no longer has that request pending.
    */
-  answerApproval(nativeRequestId: string, decision: "allow" | "deny", note?: string): Promise<void>;
+  answerApproval(nativeRequestId: string, decision: "allow" | "deny", note?: string): Promise<ApprovalRefusal | void>;
   /**
    * Turns the harness's own remote access for this session on or off, where it
    * has one. Resolves with the remote entry, or null when it was turned off.
