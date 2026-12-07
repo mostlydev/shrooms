@@ -754,6 +754,13 @@
       return state.messages.get(roomId);
     }
 
+    async function loadFolders(query) {
+      var params = new URLSearchParams();
+      if (typeof query === "string" && query.length) params.set("q", query);
+      var suffix = params.toString();
+      return get("/api/v1/folders" + (suffix ? "?" + suffix : ""));
+    }
+
     var keeperLoads = new Map();
 
     /**
@@ -922,6 +929,7 @@
     var portal = {
       state: state,
       loadMessages: loadMessages,
+      loadFolders: loadFolders,
       messages: function (roomId) { return state.messages.get(roomId) || []; },
       loadKeeperMessages: loadKeeperMessages,
       closeKeeperMessages: closeKeeperMessages,

@@ -51,6 +51,7 @@ export type ProtocolErrorCode =
   | "room_down"
   | "room_moving"
   | "folder_missing"
+  | "outside_home"
   | "harness_unavailable"
   | "server_not_running"
   | "seat_occupied"
