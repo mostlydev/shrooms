@@ -1300,6 +1300,51 @@ test("an assignment is offered again only for the keeper that was asked for", as
   expect(t.byKey("keeper-assign")).toBeUndefined();
 });
 
+test("a room with a keeper shows a way to message it privately; the message goes to the keeper's inbox, not the room", async () => {
+  const t = await themeWithActions();
+  const button = t.dom.byId.get("compose-private")!;
+  await t.click(t.byKey("room:room-a")!);
+  expect(button.hidden).toBe(false);
+  expect(button._text).toBe("Message keeper-one privately");
+  expect(button.attributes.get("aria-pressed")).toBe("false");
+
+  // Words already written become the private message.
+  t.type("unique-private-check");
+  await t.click(button);
+  expect(t.body.value).toBe("/keeper message keeper-one unique-private-check");
+  expect(button.attributes.get("aria-pressed")).toBe("true");
+  expect(button._text).toBe("Private to keeper-one · not posted in the room");
+  await t.submit();
+  expect(t.calls).toEqual([{ name: "keeper.message",
+    args: { alias: "keeper-one", body: "unique-private-check", inbox: "inbox-one" }, options: { confirmed: false } }]);
+  expect(t.calls.some(call => call.name === "room.message")).toBe(false);
+
+  // Pressed again, the words go back to being a room message.
+  t.type("");
+  await t.click(button);
+  expect(t.body.value).toBe("/keeper message keeper-one ");
+  t.type("/keeper message keeper-one for the room after all");
+  await t.click(button);
+  expect(t.body.value).toBe("for the room after all");
+  expect(button.attributes.get("aria-pressed")).toBe("false");
+
+  // A keeper the portal cannot reach: the route is shown, and off.
+  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
+  await t.pushFrame("keeper", { ...keepers[0], inbox: null });
+  expect(button.hidden).toBe(false);
+  expect(button.disabled).toBe(true);
+  expect(button.title).toBe("keeper-one cannot be messaged right now.");
+});
+
+test("a room with no keeper, and a keeper's own conversation, show no private route", async () => {
+  const t = await themeWithActions();
+  const button = t.dom.byId.get("compose-private")!;
+  await t.click(t.byKey("room:room-b")!);
+  expect(button.hidden).toBe(true);
+  await t.click(t.byKey("orbit:keeper-one")!);
+  expect(button.hidden).toBe(true);
+});
+
 test("a private message needs a keeper whose inbox the portal identifies, and a draft does not follow a reused alias", async () => {
   const t = await themeWithActions();
   await t.click(t.byKey("orbit:keeper-one")!);

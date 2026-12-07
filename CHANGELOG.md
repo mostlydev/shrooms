@@ -26,6 +26,7 @@ changes will be called out under **Breaking changes**.
 
 ### Changed
 
+- A room in the Orrery portal whose keeper is known shows **Message <keeper> privately** above the message box. It addresses the words to that keeper's inbox, the same way `/keeper message <keeper> …` does, and nothing is posted in the room. A room with no keeper shows nothing.
 - Orrery keeps room alerts and actions in one needs dock. Room sheets link to the dock, need summaries open their rooms, and distinct shapes identify each kind of need. On narrow screens the dock comes before the fleet.
 
 - Portal chat sends with Enter, Command+Enter, or Ctrl+Enter. Use Shift+Enter for a new line.
