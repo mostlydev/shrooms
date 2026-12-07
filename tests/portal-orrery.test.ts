@@ -3620,7 +3620,86 @@ test("Story 23: each keeper ring and No keeper offers a dashed + orbital slot th
   expect(realOrb.className).toContain("has-held");
 });
 
-test("Story 23: omits Restricted toggle when it would wrap (5 harnesses or narrow card) while naming access in summary, disables Start when server is down, and renders narrow Start room row", async () => {
+test("Story 23: keeps Restricted reachable via the footer access toggle when 5 harnesses fill the agent row, filters unavailable defaults, guards typed-path click-away, and clamps max-height inside the viewport", async () => {
+  const acts: Array<{ name: string; args: unknown }> = [];
+  const twelveFolders = Array.from({ length: 12 }, (_, i) => ({
+    path: `dev/proj-${i + 1}`,
+    display: `~/dev/proj-${i + 1}`,
+    source: "dir",
+    existing_room: null
+  }));
+  const t = await loadTheme({
+    snapshot: fixtureSnapshot(),
+    width: 1000,
+    actions: () => [{ name: "room.start", confirm: false }],
+    folders: (q: string) => ({
+      api: 1,
+      home_display: "~",
+      server_running: true,
+      server_reason: null,
+      // Includes an unavailable harness (grok) alongside available claude.
+      defaults: { agents: ["claude", "grok"], restricted: false, source: "default" },
+      harnesses: [
+        { harness: "claude", label: "claude", available: true, reason: null },
+        { harness: "codex", label: "codex", available: true, reason: null },
+        { harness: "grok", label: "grok", available: false, reason: "not installed" },
+        { harness: "antigravity", label: "agy", available: true, reason: null },
+        { harness: "opencode", label: "opencode", available: true, reason: null }
+      ],
+      folders: twelveFolders,
+      creatable: q === "dev/new-one" ? { path: "dev/new-one", display: "~/dev/new-one", full_path: "/home/user/dev/new-one" } : null,
+      error: null
+    }),
+    act: async (name: unknown, args: unknown) => {
+      acts.push({ name: String(name), args });
+      return { ok: true, result: { status: "started", room_id: "room-n", room: "new-one", keeper: "keeper-one" } };
+    }
+  });
+  await t.click(t.byKey("room-start:keeper-one")!);
+  await Promise.resolve();
+
+  // 5 harnesses -> Restricted omitted from .room-start-agents, but reachable as the footer toggle button.
+  const panel = findAll(t.roots(), hasClass("room-start-panel"))[0]!;
+  const agentsRow = findAll([panel], hasClass("room-start-agents"))[0]!;
+  expect(findAll([agentsRow], hasClass("is-restricted"))).toHaveLength(0);
+  const footerToggle = t.byKey("room-start:restricted")!;
+  expect(footerToggle).toBeDefined();
+  expect(footerToggle.className).toContain("room-start-summary-btn");
+  expect(footerToggle.textContent).toBe("Full access");
+
+  // Panel top + max-height always stays inside the 800px sandbox viewport (top + maxHeight <= 788).
+  const topPx = parseFloat(panel.styles.get("top")!);
+  const maxH = parseFloat(panel.styles.get("max-height")!);
+  expect(topPx).toBeGreaterThanOrEqual(12);
+  expect(topPx + maxH).toBeLessThanOrEqual(800 - 12);
+
+  // Typing a path activates the click-away draft guard.
+  const input = t.byKey("room-start:path")!;
+  input.value = "dev/new-one";
+  for (const fn of input.listeners.input ?? []) fn({});
+  await Promise.resolve();
+  for (const fn of t.dom.documentListeners.click ?? []) fn({ target: t.dom.byId.get("brand-glyph") });
+  expect(t.byKey("room-start:path")).toBeDefined();
+
+  // Toggle Restricted via footer button, opt into create, and submit: unavailable grok is filtered out!
+  await t.click(t.byKey("room-start:restricted")!);
+  expect(t.byKey("room-start:restricted")!.textContent).toBe("Restricted");
+  await t.click(t.byKey("room-start:create")!);
+  await t.click(t.byKey("room-start:submit")!);
+  expect(acts).toEqual([{
+    name: "room.start",
+    args: {
+      path: "dev/new-one",
+      agents: ["claude"],
+      restricted: true,
+      create_folder: true,
+      keeper: "keeper-one",
+      keeper_inbox: "inbox-one"
+    }
+  }]);
+});
+
+test("Story 23: disables Start when server is down and renders narrow Start room row", async () => {
   const t = await loadTheme({
     snapshot: fixtureSnapshot(),
     width: 720,
@@ -3647,8 +3726,6 @@ test("Story 23: omits Restricted toggle when it would wrap (5 harnesses or narro
   expect(plus.textContent).toContain("Start room");
   await t.click(plus);
   await Promise.resolve();
-  // 5 harnesses -> Restricted toggle omitted, but summary explicitly states "Full access".
-  expect(t.byKey("room-start:restricted")).toBeUndefined();
   const panel = findAll(t.roots(), hasClass("room-start-panel"))[0]!;
   expect(panel.textContent).toContain("Full access");
   expect(panel.textContent).toContain("Start the rooms server");

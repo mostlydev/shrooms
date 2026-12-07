@@ -2365,6 +2365,34 @@
     return null;
   }
 
+  function availableStartHarnesses(listing) {
+    var harnessesRaw = list(listing && listing.harnesses);
+    var defaultOrder = [
+      { harness: "claude", label: "Claude", available: true, reason: null },
+      { harness: "codex", label: "Codex", available: true, reason: null },
+      { harness: "grok", label: "Grok", available: true, reason: null },
+      { harness: "antigravity", label: "Agy", available: true, reason: null }
+    ];
+    var byHarness = new Map();
+    harnessesRaw.forEach(function (h) { if (h && h.harness) byHarness.set(h.harness, h); });
+    var choices = defaultOrder.map(function (base) {
+      var liveH = byHarness.get(base.harness);
+      return liveH ? { harness: base.harness, label: base.label, available: Boolean(liveH.available), reason: liveH.reason || null } : base;
+    });
+    var opencode = byHarness.get("opencode");
+    if (opencode && opencode.available) {
+      choices.push({ harness: "opencode", label: "OpenCode", available: true, reason: null });
+    }
+    return choices;
+  }
+
+  function selectedAvailableAgents(state) {
+    var choices = availableStartHarnesses(state && state.listing);
+    var availableSet = new Set(choices.filter(function (c) { return c.available; }).map(function (c) { return c.harness; }));
+    var chosen = state && state.agents ? Array.from(state.agents) : ["claude", "codex"];
+    return chosen.filter(function (h) { return availableSet.has(h); });
+  }
+
   async function submitStartRoom() {
     var state = ui.startRoom;
     if (!state || state.pending) return;
@@ -2387,9 +2415,9 @@
       render();
       return;
     }
-    var selectedAgents = state.agents ? Array.from(state.agents) : [];
+    var selectedAgents = selectedAvailableAgents(state);
     if (!existing && selectedAgents.length === 0) {
-      state.error = "Choose at least one agent.";
+      state.error = "Choose at least one available agent.";
       render();
       return;
     }
@@ -2476,9 +2504,10 @@
       var desiredLeft = state.anchorX + panX + 28;
       if (desiredLeft + panelW > view.w - 12) desiredLeft = state.anchorX + panX - panelW - 28;
       var clampedLeft = Math.max(12, Math.min(view.w - panelW - 12, desiredLeft));
-      var estH = 320;
+      var estH = Math.min(440, Math.max(240, view.h - 24));
       var clampedTop = Math.max(12, Math.min(view.h - estH - 12, state.anchorY - 36));
       place(panel, clampedLeft, clampedTop);
+      panel.style.setProperty("max-height", px(Math.max(160, view.h - clampedTop - 12)));
     }
     panel.appendChild(fleetPanelHeader("room-start-panel", "Start room"));
 
@@ -2597,27 +2626,12 @@
     }
     panel.appendChild(fieldWrap);
 
-    // Part 2: agent toggles (+ Restricted only when it fits on one line with the agent toggles)
-    var harnessesRaw = list(listing && listing.harnesses);
-    var defaultOrder = [
-      { harness: "claude", label: "Claude", available: true, reason: null },
-      { harness: "codex", label: "Codex", available: true, reason: null },
-      { harness: "grok", label: "Grok", available: true, reason: null },
-      { harness: "antigravity", label: "Agy", available: true, reason: null }
-    ];
-    var byHarness = new Map();
-    harnessesRaw.forEach(function (h) { if (h && h.harness) byHarness.set(h.harness, h); });
-    var harnessChoices = defaultOrder.map(function (base) {
-      var liveH = byHarness.get(base.harness);
-      return liveH ? { harness: base.harness, label: base.label, available: Boolean(liveH.available), reason: liveH.reason || null } : base;
-    });
-    var opencode = byHarness.get("opencode");
-    if (opencode && opencode.available) {
-      harnessChoices.push({ harness: "opencode", label: "OpenCode", available: true, reason: null });
-    }
-    var showRestricted = harnessChoices.length <= 4 && panelW >= 340;
+    // Part 2: agent toggles (+ Restricted on the same row when it fits; otherwise toggled via the footer access pill)
+    var harnessChoices = availableStartHarnesses(listing);
+    var showRestrictedOnRow = harnessChoices.length <= 4 && panelW >= 340;
     var agentsRow = el("div", "room-start-agents");
-    var selectedSet = state.agents || new Set(["claude", "codex"]);
+    var availableSelected = selectedAvailableAgents(state);
+    var selectedSet = new Set(availableSelected);
     harnessChoices.forEach(function (choice) {
       var pressed = selectedSet.has(choice.harness) && choice.available;
       var chip = el("button", "room-start-chip", choice.label);
@@ -2636,7 +2650,7 @@
       });
       agentsRow.appendChild(chip);
     });
-    if (showRestricted) {
+    if (showRestrictedOnRow) {
       var resChip = el("button", "room-start-chip is-restricted", "Restricted");
       resChip.type = "button";
       resChip.disabled = state.pending;
@@ -2652,7 +2666,7 @@
     }
     panel.appendChild(agentsRow);
 
-    // Part 3: keeper choice + explicit access summary + Start button
+    // Part 3: keeper choice + explicit access summary (interactive toggle when Restricted didn't fit on the agent row) + Start button
     var footer = el("div", "room-start-footer");
     var meta = el("div", "room-start-meta");
     if (keepers.length > 0) {
@@ -2678,7 +2692,23 @@
       meta.appendChild(select);
     }
     var accessText = state.restricted ? "Restricted" : "Full access";
-    meta.appendChild(el("span", "room-start-summary", keepers.length > 0 ? accessText : "No keeper · " + accessText));
+    if (showRestrictedOnRow) {
+      meta.appendChild(el("span", "room-start-summary", keepers.length > 0 ? accessText : "No keeper · " + accessText));
+    } else {
+      if (keepers.length === 0) meta.appendChild(el("span", "room-start-summary", "No keeper"));
+      var accessBtn = el("button", "room-start-summary-btn", accessText);
+      accessBtn.type = "button";
+      accessBtn.disabled = state.pending;
+      accessBtn.setAttribute("aria-pressed", state.restricted ? "true" : "false");
+      accessBtn.title = state.restricted ? "Restricted permissions (click for full access)" : "Full access (click for restricted)";
+      keep(accessBtn, "room-start:restricted");
+      accessBtn.addEventListener("click", function () {
+        state.restricted = !state.restricted;
+        render();
+        focusKey("room-start:restricted");
+      });
+      meta.appendChild(accessBtn);
+    }
     footer.appendChild(meta);
 
     var submitLabel = state.pending ? "Starting…"
@@ -2686,7 +2716,7 @@
       : "Start";
     var needsCreateConfirm = Boolean(!existing && listing && listing.creatable && !state.createFolder);
     var submitDisabled = state.pending || serverDown || !str(state.path).trim() ||
-      (state.loading && !listing) || needsCreateConfirm || (!existing && selectedSet.size === 0);
+      (state.loading && !listing) || needsCreateConfirm || (!existing && availableSelected.length === 0);
     var submit = el("button", "room-start-submit", submitLabel);
     submit.type = "button";
     submit.disabled = submitDisabled;
@@ -4463,7 +4493,7 @@
     if ((!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) || ui.dragging ||
         event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
-    if (ui.startRoom && ui.startRoom.pending) return;
+    if (ui.startRoom && (ui.startRoom.pending || str(ui.startRoom.path).trim())) return;
     dismissFleetPanel(false);
   });
   function containsNode(container, node) {

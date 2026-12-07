@@ -1428,7 +1428,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .fleet-overlays > .room-start-panel {
   position: absolute;
   pointer-events: auto;
-  max-height: calc(100vh - 156px);
+  max-height: calc(100vh - 24px);
   overflow-y: auto;
 }
 .fleet-overlays > .archive-panel {
@@ -1477,7 +1477,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   background: var(--glass-strong);
   -webkit-backdrop-filter: blur(16px);
   backdrop-filter: blur(16px);
-  border: 1px solid var(--border);
+  border: 1px solid var(--glass-edge-hi);
   box-shadow: var(--shadow-float);
 }
 .room-start-field-wrap { display: grid; gap: 6px; }
@@ -1486,7 +1486,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   min-height: 36px;
   padding: 6px 10px;
   border-radius: 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--glass-edge-hi);
   background: var(--bg-a);
   color: var(--text);
   font: inherit;
@@ -1502,7 +1502,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   display: grid;
   gap: 2px;
   border-radius: 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--glass-edge);
   background: var(--bg-a);
 }
 .room-start-option {
@@ -1530,7 +1530,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   color: var(--text-2);
   padding: 1px 6px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--glass-edge-hi);
 }
 .room-start-create {
   display: grid;
@@ -1551,7 +1551,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   font-size: 12px;
   cursor: pointer;
 }
-.room-start-create-btn[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.room-start-create-btn[aria-pressed="true"] { background: var(--text); color: var(--bg-b); border-color: transparent; font-weight: 600; }
 .room-start-create-path {
   margin: 0;
   font-size: 11.5px;
@@ -1571,7 +1571,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   min-height: 30px;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--glass-edge-hi);
   background: var(--bg-a);
   color: var(--text-2);
   font: inherit;
@@ -1608,7 +1608,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   min-height: 28px;
   padding: 2px 6px;
   border-radius: 6px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--glass-edge-hi);
   background: var(--bg-a);
   color: var(--text);
   font: inherit;
@@ -1621,14 +1621,27 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.room-start-summary-btn {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-edge-hi);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.room-start-summary-btn:hover:not(:disabled) { color: var(--text); border-color: var(--text-3); }
+.room-start-summary-btn[aria-pressed="true"] { border-color: var(--held); color: var(--text); background: var(--held-soft); }
 .room-start-submit {
   flex: none;
   min-height: 32px;
   padding: 5px 14px;
   border-radius: 999px;
-  border: 1px solid var(--accent);
-  background: var(--accent);
-  color: #fff;
+  border: 1px solid transparent;
+  background: var(--text);
+  color: var(--bg-b);
   font: inherit;
   font-size: 12.5px;
   font-weight: 600;
