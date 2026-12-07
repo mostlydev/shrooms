@@ -52,7 +52,8 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.data).toEqual(["keeper_messages"]);
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
-    "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open", "goal.confirm", "goal.close",
+    "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
+    "keeper.start", "keeper.restart", "keeper.stop", "goal.confirm", "goal.close",
     "worker.resume", "worker.restart", "room.up", "room.invite", "worker.pause", "worker.stop", "worker.remove",
     "room.delete", "room.archive", "room.restore", "member.remove", "keeper.unassign"
   ]);
@@ -1673,6 +1674,91 @@ const KEEPER_MENU = [{ action: "keeper.open", label: "New keeper", choices: [
   { args: { harness: "codex" }, label: "Codex desktop", enabled: true, reason: null },
   { args: { harness: "antigravity" }, label: "Antigravity", enabled: false, reason: "No keeper inbox yet" }
 ] }];
+
+const SERVER_KEEPER_MENU = [{ action: "keeper.start", label: "Start", choices: [
+  { args: { harness: "claude" }, label: "Start", enabled: true, reason: null, effect: "Runs Claude Code on the rooms server and registers itself" }
+] }, ...KEEPER_MENU];
+
+test("Start runs a keeper on the server, lists it until it registers, and shows its Remote Control link and menu", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: SERVER_KEEPER_MENU, starting_keepers: [] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({ snapshot,
+    actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.start", confirm: false },
+      { name: "keeper.stop", confirm: true }, { name: "keeper.restart", confirm: true }, { name: "keeper.assign", confirm: false }],
+    act: (...args) => {
+      requests.push(args);
+      return { ok: true, result: { alias: "night-keeper", harness: "claude", status: "started", restricted: true } };
+    } });
+  await view.click(view.byKey("keeper-plus")!);
+  const panel = () => findAll(view.roots(), hasClass("keeper-open-panel"))[0]!;
+  const panelText = () => findAll([panel()], () => true).map(node => node._text).join("|");
+  // Start comes first; the desktop apps follow under their own caption.
+  const choices = findAll([panel()], hasClass("keeper-open-choices"))[0]!.children;
+  expect(choices[0]!.attributes.get("data-key")).toBe("keeper-open:start");
+  expect(panelText()).toContain("Or open in a desktop app:");
+  expect(view.byKey("keeper-open:start")?.disabled).toBe(true);
+  const name = view.byKey("keeper-open:name")!;
+  name.value = "Night-Keeper";
+  for (const fn of name.listeners.input ?? []) fn();
+  expect(view.byKey("keeper-open:start")?.disabled).toBe(false);
+
+  await view.click(view.byKey("keeper-open:start")!);
+  expect(requests).toEqual([["keeper.start", { alias: "night-keeper", full: false }, undefined]]);
+  expect(panelText()).toContain("Starting on the server · it registers by itself");
+  expect(panelText()).toContain("night-keeper · starting on the server");
+  // One request is outstanding: neither Start nor an app can be pressed again.
+  await view.click(view.byKey("keeper-open:start")!);
+  await view.click(view.byKey("keeper-open:app:claude")!);
+  expect(requests).toHaveLength(1);
+
+  // Until it registers the server's keeper is listed in the panel with its own actions.
+  const server = { state: "starting", hold_reason: null, restricted: true, remote: "pending", remote_url: null };
+  const menu = [
+    { action: "keeper.restart", args: { alias: "night-keeper" }, label: "Restart", enabled: true, reason: null, effect: "Restart night-keeper in the same session" },
+    { action: "keeper.stop", args: { alias: "night-keeper" }, label: "Stop", enabled: true, reason: null, effect: "Stop night-keeper and remove its inbox" }
+  ];
+  await view.pushFrame("keeper_roster", { keeper_menu: SERVER_KEEPER_MENU, starting_keepers: [{ alias: "night-keeper", harness: "claude", server, menu }] });
+  expect(panelText()).toContain("night-keeper · not registered yet · server-run · starting · restricted · Remote Control pending");
+  expect(findAll([panel()], hasClass("keeper-open-starting-row"))[0]!.children.some(node => hasClass("management-actions")(node))).toBe(true);
+
+  // It registers: the panel says so, and the keeper carries its server line, link and menu.
+  await view.pushFrame("keeper_roster", { keeper_menu: SERVER_KEEPER_MENU, starting_keepers: [] });
+  await view.pushFrame("keeper", { alias: "night-keeper", inbox: "inbox-night", harness: "claude", reachable: true, rooms: [], sets: [],
+    server: { ...server, state: "idle", remote: "on", remote_url: "https://remote.example/code/entry-1" }, menu });
+  expect(panelText()).toContain("night-keeper registered");
+  expect(findAll([panel()], hasClass("keeper-open-starting-row"))).toHaveLength(0);
+  type Line = { children: Array<{ tag: string; _text: string }> } | null;
+  const shared = view.portal as unknown as {
+    serverKeeperInfo(keeper: object): { text: string; url: string | null } | null;
+    serverKeeperLine(keeper: object, className?: string): Line;
+  };
+  const info = shared.serverKeeperInfo({ alias: "night-keeper",
+    server: { state: "held", hold_reason: "auth_required", restricted: false, remote: "on", remote_url: "javascript:alert(1)" } });
+  expect(info).toEqual({ text: "server-run · held: auth_required · full access · Remote Control on", url: null });
+  expect(shared.serverKeeperInfo({ alias: "desk" })).toBeNull();
+  // The line both themes show: the words, then a link that opens the entry in a new tab without handing over the opener.
+  const line = shared.serverKeeperLine({ alias: "night-keeper",
+    server: { state: "idle", hold_reason: null, restricted: true, remote: "on", remote_url: "https://remote.example/code/entry-1" } }, "s-row");
+  expect(line!.children.map(node => [node.tag, node._text])).toEqual([
+    ["span", "server-run · idle · restricted · Remote Control on · "], ["a", "Open in Claude"]]);
+  expect(line!.children[1]).toMatchObject({ href: "https://remote.example/code/entry-1", target: "_blank", rel: "noopener noreferrer" });
+  expect(shared.serverKeeperLine({ alias: "desk" })).toBeNull();
+});
+
+test("Start names the reason when the rooms server is not running, and the desktop apps stay available", async () => {
+  const down = [{ action: "keeper.start", label: "Start", choices: [
+    { args: { harness: "claude" }, label: "Start", enabled: false, reason: "The rooms server is not running" }] }, ...KEEPER_MENU];
+  const view = await loadTheme({ snapshot: Object.assign(fixtureSnapshot(), { keeper_menu: down }),
+    actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.start", confirm: false }],
+    act: () => ({ ok: true, result: { alias: "night-keeper", harness: "claude", app: "Claude", opened: true, line: "" } }) });
+  await view.click(view.byKey("keeper-plus")!);
+  const name = view.byKey("keeper-open:name")!;
+  name.value = "night-keeper";
+  for (const fn of name.listeners.input ?? []) fn();
+  expect(view.byKey("keeper-open:start")?._text).toBe("Start · The rooms server is not running");
+  expect(view.byKey("keeper-open:start")?.disabled).toBe(true);
+  expect(view.byKey("keeper-open:app:claude")?.disabled).toBe(false);
+});
 
 test("the keeper plus starts a keeper by name, waits for it to register and then offers the rooms with no keeper", async () => {
   const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: KEEPER_MENU });

@@ -23,6 +23,7 @@ export type PortalStreamEventKind =
   | "room"
   | "archived_rooms"
   | "keeper"
+  | "keeper_roster"
   | "worker"
   | "set"
   | "shared_goal"
@@ -100,6 +101,7 @@ export function filterPortalSnapshot(
   if (allowedData.has("keepers")) {
     out.keepers = snapshot.keepers;
     out.keeper_menu = snapshot.keeper_menu;
+    out.starting_keepers = snapshot.starting_keepers;
   }
   if (allowedData.has("rooms")) { out.rooms = snapshot.rooms; out.archived_rooms = snapshot.archived_rooms; }
   if (allowedData.has("sets")) out.sets = snapshot.sets;
@@ -129,6 +131,7 @@ export function eventMatchesAllowedData(
     case "reset": return true;
     case "archived_rooms":
     case "room": return allowedData.has("rooms");
+    case "keeper_roster":
     case "keeper": return allowedData.has("keepers");
     case "worker": return allowedData.has("workers");
     case "set": return allowedData.has("sets");
@@ -423,6 +426,9 @@ export class PortalStream {
       this.pushEvent("archived_rooms", next.archived_rooms);
     }
     this.diffCollection("keeper", prev.keepers, next.keepers, item => item.alias);
+    // Keepers still starting and the ways to start one change with the server, not with any one keeper.
+    const roster = (snapshot: PortalSnapshot) => ({ starting_keepers: snapshot.starting_keepers, keeper_menu: snapshot.keeper_menu });
+    if (JSON.stringify(roster(prev)) !== JSON.stringify(roster(next))) this.pushEvent("keeper_roster", roster(next));
     this.diffCollection("worker", prev.workers, next.workers, item => item.id);
     this.diffCollection("set", prev.sets, next.sets, item => item.name);
     this.diffCollection("shared_goal", prev.shared_goals, next.shared_goals, item => item.id);

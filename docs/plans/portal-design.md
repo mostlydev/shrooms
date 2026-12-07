@@ -181,6 +181,9 @@ POST /api/v1/actions/<name>     body: JSON     answer: { "ok": true, … } or { 
 | `keeper.assign` | sets or clears a room's keeper | `rooms keeper set` / `clear` | normal |
 | `keeper.unassign` | clears a room's keeper when its expected alias still matches | `rooms keeper clear` | normal |
 | `keeper.open` | opens a desktop session ready to register as a new keeper, or returns the line to paste | `rooms keeper open <alias>` | normal |
+| `keeper.start` | starts a Claude keeper on the rooms server; it registers itself | `rooms keeper start <alias>` | normal |
+| `keeper.restart` | restarts a server-run keeper in the same session | `rooms keeper restart <alias>` | confirm |
+| `keeper.stop` | stops a server-run keeper and removes its inbox | `rooms keeper stop <alias>` | confirm |
 | `member.remove` | removes an unmanaged pane member without closing its pane or retiring the room | `rooms kick --force` (preserving the room) | confirm |
 | `goal.confirm` | keeps a goal after a restart | `rooms goal confirm` | normal |
 | `goal.close` | closes a goal with evidence | `rooms goal close` | normal |
@@ -211,6 +214,23 @@ checked name and one of the listed apps, builds its own link to one fixed
 keepers folder, and refuses a name that is already registered. The snapshot
 carries the choices as `keeper_menu`, sent with the `keepers` section.
 
+**Start** in the same panel runs the keeper on the rooms server instead and
+comes first; the desktop apps follow under their own caption. It is the one
+route that needs nothing typed: `keeper.start {alias, full}` starts a
+restricted Claude keeper unless `full` is true, with Remote Control on, and
+answers `{alias, harness, status, restricted}`. `keeper_menu` now has two
+entries, `keeper.start` then `keeper.open`; the start choice is disabled with
+a reason when the server is not running. A keeper the server runs that has
+not registered yet is in `starting_keepers` as `{alias, harness, server,
+menu}`; once registered it is in `keepers` with the same `server` object,
+`{state, hold_reason, restricted, remote, remote_url}`, and `keeper.restart`
+and `keeper.stop` in its `menu`. `remote` is `on`, `off`, `unavailable` or
+`pending`, and `remote_url` is the link to the session when Remote Control
+is on. A theme that declares `keepers` receives `keeper_roster` with payload
+`{starting_keepers, keeper_menu}` when either changes. `keeper.restart
+{alias}` and `keeper.stop {alias}` answer `{alias, desired}`. Stop leaves
+the entry in Claude's own session list.
+
 For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
 button on narrow screens. Lens shows **Add:** below the member list. The
 picker defaults to Full access, like the CLI. Turn on Restricted before
@@ -228,7 +248,7 @@ and seat again before adding a worker. Success reports the invitation, not a
 completed join. The new member appears on the live stream when it joins.
 
 - **Request format.** Send JSON `{request_id, args, confirmed?}` with the header token and exact portal Origin. The opaque `Origin: null` exception belongs only to the one-time launch-code exchange. The response is `{ok:true,result}` on success and carries a code and message on refusal.
-- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
+- **Arguments.** `room.message {room_id, body, to_agent_id?}`, `keeper.message {alias, body}`, `blocker.answer {room_id, blocker_id, body}`, `keeper.assign {room_id, alias, if_unassigned?, inbox?}` (null clears; `if_unassigned: true` refuses a room that already has another keeper, and `inbox` refuses an alias whose registration is no longer the one with that snapshot `inbox` token; both answer `keeper_changed`), `keeper.unassign {room_id, alias}`, `keeper.open {alias, harness}`, `keeper.start {alias, full}`, `keeper.restart {alias}`, `keeper.stop {alias}`, `member.remove {room_id, agent_id, joined_at}`, `goal.confirm {room_id, goal_id}`, `goal.close {room_id, goal_id, status, evidence}` (status is done, failed or withdrawn), `room.archive {room_id}`, `room.restore {room_id}`, `room.delete {room_id, name}`, `worker.remove {room_id, worker_id}`, `{worker_id}` or `{worker_id, room_id, desired_version}` (optional pair traveling together) for `worker.stop`, and `{worker_id}` for `worker.resume`, `worker.restart`, and `worker.pause`.
 - **Message results.** `delivery_status` distinguishes queued, delivered, held and refused. A successful room send with an event sequence was posted regardless of delivery status. Held or refused can mean the recipient was not woken, not that the room message failed. For a private keeper message, refused means it did not go out and held means the outcome is uncertain. Render the operator's own messages and replies from the stream, not local echo. A keeper stream row may have null delivery before the action settles. The action answer gives the initiating tab its delivery result and a later history read includes the settled value.
 - **Private keeper replies.** The native envelope gives the registered session a `tt msg reply` command. The reply must come from that inbox's verified process. In chat, use `/keeper message <alias> <text>` and `/keeper messages <alias>` for the same private conversation. The portal stores both sides separately from room events, and a different harness session taking over the alias does not inherit that conversation.
 - **One code path.** Actions share the CLI's command methods. Private keeper messages use the same registered inbox and native transport as keeper notices.

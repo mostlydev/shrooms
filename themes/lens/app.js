@@ -751,11 +751,13 @@
       }
       section.appendChild(archived);
     }
-    const keepers = Array.from(state.keepers.values()).filter(keeper => (keeper.menu || []).length);
+    const keepers = Array.from(state.keepers.values()).filter(keeper => (keeper.menu || []).length || keeper.server);
     if (keepers.length) {
       section.appendChild(text("h2", "", "Keepers"));
       for (const keeper of keepers) {
         const group = text("div", "row", keeper.alias);
+        const serverLine = portalApi()?.serverKeeperLine?.(keeper, "muted keeper-server");
+        if (serverLine) group.appendChild(serverLine);
         appendManagement(group, "keeper:" + keeper.alias, keeper.menu);
         section.appendChild(group);
       }

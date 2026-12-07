@@ -1164,7 +1164,12 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
   font-size: 13px;
 }
 .keeper-open-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.keeper-open-choices, .keeper-open-rooms, .keeper-open-line, .keeper-open-waiting { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.keeper-open-choices, .keeper-open-rooms, .keeper-open-line, .keeper-open-waiting, .keeper-open-starting-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.keeper-open-caption, .keeper-open-access, .keeper-open-starting-row span { color: var(--text-2); font-size: 0.85rem; }
+.keeper-open-caption { flex-basis: 100%; }
+.keeper-open-access { display: inline-flex; align-items: center; gap: 4px; }
+.keeper-server { overflow-wrap: anywhere; }
+.keeper-server a { color: inherit; text-decoration: underline; }
 .keeper-open-line code { flex: 1 1 100%; font-size: 12px; color: var(--text); overflow-wrap: anywhere; user-select: all; }
 .keeper-open-note, .keeper-open-waiting, .keeper-open-rooms span { margin: 0; color: var(--text-2); font-size: 0.85rem; }
 .keeper-open-waiting span::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; border: 1px dashed var(--text-3); }
