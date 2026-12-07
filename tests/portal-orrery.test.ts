@@ -777,8 +777,11 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(satellites.map(s => findAll([s], hasClass("member-label"))[0]!._text))
     .toEqual(["agy", "claude 1a2b3", "claude 1a2b9", "codex"]);
   // Held members rely on their amber ring on the orbit instead of repeating "held" or the hold line there.
+  // Stick and working members show their state once inside the orb (working includes elapsed age) with no repeated outside caption.
   expect(satellites.map(s => findAll([s], hasClass("member-state"))[0]?._text ?? null))
-    .toEqual(["unknown", "stick", "working", null]);
+    .toEqual(["unknown", "stick", "working 9m", null]);
+  expect(findAll([satellites[1]!], hasClass("member-doing"))).toHaveLength(0);
+  expect(findAll([satellites[2]!], hasClass("member-doing"))).toHaveLength(0);
   expect(satellites.map(s => s.title)).toEqual([
     "agy:1111aaaa", "claude:1a2b3c4d", "claude:1a2b9f00", "codex:5e6f7a8b · stale: held across 2 restarts"
   ]);
@@ -3791,6 +3794,82 @@ test("keeper names center inside roomy rings with caption fallback when crowded,
   const plainKeeper = findAll([focus], hasClass("core-keeper"))[0]!;
   expect(plainKeeper.tag).toBe("span");
   expect(plainKeeper._text).toBe("no keeper");
+
+  // Core keeper button renders as plain text with state dot (no pill border/fill/shadow) and keyboard-only focus ring.
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/button\.core-keeper\.is-clickable\s*\{[^}]*background:\s*transparent;[^}]*border:\s*0;[^}]*box-shadow:\s*none;/);
+  expect(css).toMatch(/button\.core-keeper\.is-clickable:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/);
+  expect(css).toMatch(/button\.core-keeper\.is-clickable:focus-visible\s*\{\s*outline:\s*2px solid var\(--accent\);/);
+});
+
+test("focused room view shows stick and working states once without core or caption duplication", async () => {
+  const base = fixtureSnapshot();
+  const twelveSecAgo = new Date(Date.now() - 12_000).toISOString();
+  const cleanRoom = {
+    ...base.rooms[0]!,
+    id: "room-clean",
+    name: "venture",
+    keeper: "keeper-one",
+    stick_holder: "codex:1111aaaa",
+    goals: [],
+    blockers: [],
+    agents: [
+      { id: "agy:3333cccc", harness: "antigravity", display_name: "agy", state: "idle", hold: null, worker_id: null, doing: null, since: null },
+      { id: "claude:2222bbbb", harness: "claude", display_name: "claude", state: "working", hold: null, worker_id: "w-claude", doing: "working", since: twelveSecAgo },
+      { id: "codex:1111aaaa", harness: "codex", display_name: "codex", state: "stick", hold: null, worker_id: "w-codex", doing: null, since: null }
+    ],
+    counts: { agents: 3, working: 2, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+  const t = await loadTheme({
+    snapshot: { ...base, needs: [], rooms: [cleanRoom] } as unknown as ReturnType<typeof fixtureSnapshot>
+  });
+  await t.click(t.byKey("room:room-clean")!);
+  const focus = t.dom.byId.get("focus-layer")!;
+  // Core shows room name, plain-text keeper button with dot, and member count — never "stick: codex".
+  expect(findAll([focus], hasClass("core-name"))[0]!._text).toBe("venture");
+  expect(findAll([focus], hasClass("core-status"))[0]!._text).toBe("3 members");
+  expect(findAll([focus], () => true).map(n => n._text).join(" ")).not.toContain("stick: codex");
+  expect(findAll([focus], () => true).map(n => n._text).join(" ")).not.toContain("holds the stick");
+  // Stick spoke points to codex; each orb shows its state once inside the disc with zero outside captions.
+  const orbs = findAll([focus], hasClass("member-orb"));
+  expect(orbs.map(o => findAll([o], hasClass("member-label"))[0]!._text)).toEqual(["agy", "claude", "codex"]);
+  const states = orbs.map(o => findAll([o], hasClass("member-state"))[0]!._text);
+  expect(states[0]).toBe("idle");
+  expect(states[1]).toMatch(/^working \d+s$/);
+  expect(states[2]).toBe("stick");
+  for (const orb of orbs) {
+    expect(findAll([orb], hasClass("member-doing"))).toHaveLength(0);
+  }
+  expect(findAll([focus], n => n.tag === "line" && n.className.includes("spoke-stick"))).toHaveLength(1);
+});
+
+test("focused room core keeps a stick fallback when a non-orb holder such as a human CLI operator holds the stick", async () => {
+  const base = fixtureSnapshot();
+  const humanStickRoom = {
+    ...base.rooms[0]!,
+    id: "room-human-stick",
+    name: "venture",
+    keeper: "keeper-one",
+    stick_holder: "human:operator",
+    goals: [],
+    blockers: [],
+    agents: [
+      { id: "agy:3333cccc", harness: "antigravity", display_name: "agy", state: "idle", hold: null, worker_id: null, doing: null, since: null },
+      { id: "claude:2222bbbb", harness: "claude", display_name: "claude", state: "idle", hold: null, worker_id: "w-claude", doing: null, since: null },
+      { id: "codex:1111aaaa", harness: "codex", display_name: "codex", state: "idle", hold: null, worker_id: "w-codex", doing: null, since: null },
+      { id: "grok:4444dddd", harness: "grok", display_name: "grok", state: "idle", hold: null, worker_id: "w-grok", doing: null, since: null }
+    ],
+    counts: { agents: 4, working: 0, held: 0, stale: 0, folder_missing: 0, lost: 0, open_goals: 0, open_blockers: 0 }
+  };
+  const t = await loadTheme({
+    snapshot: { ...base, needs: [], rooms: [humanStickRoom] } as unknown as ReturnType<typeof fixtureSnapshot>
+  });
+  await t.click(t.byKey("room:room-human-stick")!);
+  const focus = t.dom.byId.get("focus-layer")!;
+  const coreStatus = findAll([focus], hasClass("core-status"))[0]!;
+  expect(coreStatus._text).toBe("stick: operator");
+  expect(coreStatus.title).toBe("human:operator");
+  expect(findAll([focus], n => n.tag === "line" && n.className.includes("spoke-stick"))).toHaveLength(0);
 });
 
 test("opening and closing a keeper sheet keeps fleet geometry fixed without re-flow and pans only when the selected ring would sit under the sheet", async () => {
