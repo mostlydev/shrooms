@@ -656,6 +656,52 @@ test("the last step of a close is one write: a refusal while removing worker rec
   expect(store.worker("w1")).not.toBeNull();
 });
 
+test("a write made inside another undoes only itself when it fails, whatever the outer write then does", () => {
+  const { service, room, members } = closeFixture();
+  service.db.prepare(`CREATE TEMP TRIGGER fail_kick_event BEFORE INSERT ON room_events
+    WHEN NEW.event_type = 'kick' BEGIN SELECT RAISE(ABORT, 'scratch failure'); END`).run();
+  service.db.prepare("BEGIN IMMEDIATE").run();
+  try {
+    expect(() => service.kickMember({ room_id: room.room_id, agent_id: "human:fixture:chat:observer",
+      target_agent_id: "claude:pane", force: true, preserve_room: true })).toThrow();
+    // The outer operation handles an inner refusal, then commits its own work.
+    service.db.prepare("COMMIT").run();
+  } finally {
+    if (service.db.inTransaction) service.db.prepare("ROLLBACK").run();
+  }
+  expect(members()).toContain("claude:pane");
+});
+
+test("the final close takes the server write lock before the room write lock", async () => {
+  const { store, service, close } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  const transaction = ServerStore.prototype.transaction;
+  const lockAcquisitions: boolean[] = [];
+  const spy = vi.spyOn(ServerStore.prototype, "transaction").mockImplementation(function <T>(this: ServerStore, fn: () => T): T {
+    if (!this.db.inTransaction) lockAcquisitions.push(service.db.inTransaction);
+    return transaction.call(this, fn) as T;
+  });
+  try { await close("archive"); } finally { spy.mockRestore(); }
+  expect(lockAcquisitions.length).toBeGreaterThan(0);
+  expect(lockAcquisitions).not.toContain(true);
+});
+
+test("a refused room commit cannot remove the stopped worker record", async () => {
+  const { store, commands, service, close, members } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  service.db.exec(`CREATE TEMP TABLE review_parent(id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE review_child(parent_id INTEGER REFERENCES review_parent(id) DEFERRABLE INITIALLY DEFERRED);`);
+  const writeRoom = commands.closeRoom.bind(commands);
+  commands.closeRoom = (args) => writeRoom({ ...args, beforeCommit: () => {
+    args.beforeCommit();
+    service.db.prepare("INSERT INTO review_child VALUES (999)").run();
+  } });
+  await expect(close("archive")).rejects.toThrow(/FOREIGN KEY constraint/);
+  expect(members()).toContain("claude:pane");
+  expect(store.worker("w1")).not.toBeNull();
+  expect(service.listRooms({ read_only: true }).rooms).toHaveLength(1);
+});
+
 test("archive is reversible, hides retained history, and refuses background joins", async () => {
   const { service, dataDir, makeRoomFolder } = fixture();
   const cwd = makeRoomFolder("alpha");

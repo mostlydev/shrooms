@@ -16,6 +16,15 @@ export function requestWorkerControl(store: ServerStore, action: WorkerControlAc
 export function removeStoppedWorker(store: ServerStore, stateDir: string, workerId: string,
   actor: string, at: string, check?: (worker: WorkerRow) => void): void {
   store.transaction(() => {
+    removeStoppedWorkerRecord(store, workerId, actor, at, check);
+    removeStoppedWorkerLog(stateDir, workerId);
+  });
+}
+
+/** The database half of removing a stopped worker, for a caller that removes its log only once everything has committed. */
+export function removeStoppedWorkerRecord(store: ServerStore, workerId: string,
+  actor: string, at: string, check?: (worker: WorkerRow) => void): void {
+  store.transaction(() => {
     const worker = store.worker(workerId);
     if (!worker) throw new ProtocolError("unknown_target", `No worker named ${workerId}.`);
     check?.(worker);
@@ -23,7 +32,10 @@ export function removeStoppedWorker(store: ServerStore, stateDir: string, worker
       throw new ProtocolError("target_active", `Stop ${workerId} first; a worker is removed only when nothing of it runs.`);
     }
     store.removeWorker(workerId);
-    if (/^[a-z0-9][a-z0-9._-]{0,47}$/.test(workerId)) removeWorkerTurnLog(stateDir, workerId);
     store.audit(at, actor, "remove", null, { worker_id: workerId });
   });
+}
+
+export function removeStoppedWorkerLog(stateDir: string, workerId: string): void {
+  if (/^[a-z0-9][a-z0-9._-]{0,47}$/.test(workerId)) removeWorkerTurnLog(stateDir, workerId);
 }

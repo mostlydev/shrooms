@@ -13,7 +13,7 @@ import { ServerStore, serverDatabasePath } from "../server/state.js";
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { DerivedIdentity } from "../identity.js";
-import { removeStoppedWorker, requestWorkerControl } from "../server/worker-control.js";
+import { removeStoppedWorkerLog, removeStoppedWorkerRecord, requestWorkerControl } from "../server/worker-control.js";
 
 export function retirePortalRoom(commands: TalkingStickCommands, dataDir: string,
   input: { room_id: string; name: string }) {
@@ -202,27 +202,32 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
           throw new ProtocolError("target_active",
             `${left.join(", ")} did not stop, so the room is still open and nothing was removed. Try again in a moment, or stop it from its own menu.`);
         }
-        // One write: the members leave and the room is archived or deleted, or none of it happens.
-        // The stopped workers' records go last inside it, so a refusal there undoes the room's side too.
+        // One step: the members leave, the room is archived or deleted and the stopped workers' records go, or none of it
+        // happens. The server's write lock is taken first, as archive and delete do, and the room's write commits inside it,
+        // so a refusal on either side undoes both. Logs are files, so they go only once everything has committed.
         const removed: string[] = [];
-        commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: who.observer.agent_id,
+        const finish = () => commands.closeRoom({ room_id: input.room_id, then: input.then, observer_id: who.observer.agent_id,
           operator_id: who.operator.agent_id, process_metadata: who.operator.process_metadata, members: others,
           verify: () => verify(", so it is still open and nothing was removed"),
           beforeCommit: () => {
-            if (!store || root.kind !== "ready") return;
-            const stateDir = workerStateDirectory(root.root);
-            store.transaction(() => {
-              for (const worker of workers) {
-                removeStoppedWorker(store, stateDir, worker.worker_id, who.operator.agent_id, at(), current => {
-                  // The record must be the one confirmed: same folder, same spec.
-                  if (current.spec_json !== worker.spec_json) {
-                    throw new ProtocolError("invalid_input", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
-                  }
-                });
-                removed.push(worker.worker_id);
-              }
-            });
+            if (!store) return;
+            for (const worker of workers) {
+              removeStoppedWorkerRecord(store, worker.worker_id, who.operator.agent_id, at(), current => {
+                // The record must be the one confirmed: same folder, same spec.
+                if (current.spec_json !== worker.spec_json) {
+                  throw new ProtocolError("invalid_input", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
+                }
+              });
+              removed.push(worker.worker_id);
+            }
           } });
+        try {
+          if (store) store.transaction(finish); else finish();
+        } catch (error) {
+          removed.length = 0;
+          throw error;
+        }
+        if (root.kind === "ready") for (const id of removed) removeStoppedWorkerLog(workerStateDirectory(root.root), id);
         for (const member of others) {
           results.push({ id: member.agent_id, label: member.label, result: "removed from the room", told: told(member.agent_id) });
         }

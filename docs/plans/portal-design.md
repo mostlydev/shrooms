@@ -457,8 +457,10 @@ folder resolves to the room to stopped and waits up to 30 seconds for their
 processes to end. Stopping is the only part that can fail, so nothing is
 removed before it has succeeded: a worker that does not stop leaves the room,
 its members and its records as they were, and the refusal names it. The
-last step is one write: the other members leave, the room is archived or
-deleted, and the stopped records are removed, or none of it happens.
+last step commits together: the other members leave, the room is archived or
+deleted, and the stopped records are removed, or none of it happens. The
+server's write lock is taken first and the room's write commits inside it,
+the same order archive and delete use.
 Delete discards the room's open goals and blockers and says so
 first; archive keeps them and is refused while a blocker is open. Keeper
 records, workers in other rooms and folder files are never touched. A running

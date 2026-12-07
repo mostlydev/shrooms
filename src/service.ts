@@ -728,7 +728,19 @@ export class TalkingStickService {
   // refresh the slow probe before BEGIN instead of while writers wait.
   private writeTransaction<T>(fn: () => T): T {
     // A write made inside another joins it, so several writes can commit or roll back as one.
-    if (this.db.inTransaction) return fn();
+    // It is still all-or-nothing by itself: a failure undoes only its own changes, whatever the outer write then does.
+    if (this.db.inTransaction) {
+      this.db.prepare("SAVEPOINT nested_write").run();
+      try {
+        const result = fn();
+        this.db.prepare("RELEASE nested_write").run();
+        return result;
+      } catch (error) {
+        this.db.prepare("ROLLBACK TO nested_write").run();
+        this.db.prepare("RELEASE nested_write").run();
+        throw error;
+      }
+    }
     if (this.refreshesProcessSnapshot) refreshWindowsProcessSnapshot();
     return withImmediateTransaction(this.db, fn);
   }
