@@ -4388,33 +4388,45 @@ test("Story 23: detached slot clears the displayed keeper caption at the 64-76px
   }
 });
 
-test("Story 23: computeFleetLayout keeps existing ring slots fixed when a room is added", async () => {
+test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles around every ring", async () => {
   const api = await layoutApi();
-  const base = [
-    { id: "keeper:desk", count: 1, hasStartSlot: true },
-    { id: "keeper:spare", count: 0, hasStartSlot: true },
-    { id: "unassigned", count: 2, hasStartSlot: true }
-  ];
-  let prev = api.computeFleetLayout(base, 1280, 560);
-  for (const targetIdx of [0, 0, 2, 2]) {
-    const nextSpec = base.map((entry, idx) => idx === targetIdx ? { ...entry, count: entry.count + 1 } : entry);
-    base[targetIdx]!.count += 1;
-    const next = api.computeFleetLayout(nextSpec, 1280, 560);
-    for (let oi = 0; oi < prev.orbits.length; oi++) {
-      const o1 = prev.orbits[oi]!;
-      const o2 = next.orbits[oi]!;
-      for (let ri = 0; ri < o1.rooms.length; ri++) {
-        expect(Math.hypot(o1.rooms[ri]!.x - o2.rooms[ri]!.x, o1.rooms[ri]!.y - o2.rooms[ri]!.y)).toBeLessThan(0.01);
+  const angleDeg = (center: { x: number; y: number }, pt: { x: number; y: number }) =>
+    ((Math.atan2(pt.y - center.y, pt.x - center.x) * 180 / Math.PI) + 90 + 360) % 360;
+  const clockwiseSteps = (center: { x: number; y: number }, pts: Array<{ x: number; y: number }>) => {
+    const angles = pts.map(pt => angleDeg(center, pt));
+    return angles.map((a, i) => ((angles[(i + 1) % angles.length]! - a) + 360) % 360);
+  };
+
+  for (const n of [1, 2, 3, 4, 6, 8, 11, 12]) {
+    // Keeper ring and No keeper with + slot: n + 1 equal angles around the full circle, + last.
+    for (const id of ["keeper:desk", "unassigned"]) {
+      const layout = api.computeFleetLayout([{ id, count: n, hasStartSlot: true }], 1280, 620);
+      const orbit = layout.orbits[0]!;
+      expect(orbit.rooms).toHaveLength(n);
+      expect(orbit.startSlot).toBeTruthy();
+      expect(orbit.startSlot!.detached, `${id} n=${n}`).toBe(false);
+      const all = [...orbit.rooms, orbit.startSlot!];
+      const expectedStep = 360 / (n + 1);
+      for (const pt of all) {
+        expect(Math.hypot(pt.x - orbit.x, pt.y - orbit.y), `${id} n=${n} radius`).toBeCloseTo(orbit.r, 2);
+      }
+      for (const step of clockwiseSteps(orbit, all)) {
+        expect(step, `${id} n=${n} step`).toBeCloseTo(expectedStep, 2);
       }
     }
-    const prevSlot = prev.orbits[targetIdx]!.startSlot!;
-    const addedRoom = next.orbits[targetIdx]!.rooms.at(-1)!;
-    expect(Math.hypot(addedRoom.x - prevSlot.x, addedRoom.y - prevSlot.y)).toBeLessThan(0.01);
-    prev = next;
+
+    // Without + slot: n equal angles around the full circle.
+    const noSlot = api.computeFleetLayout([{ id: "keeper:desk", count: n, hasStartSlot: false }], 1280, 620).orbits[0]!;
+    expect(noSlot.startSlot).toBeNull();
+    if (n >= 2) {
+      for (const step of clockwiseSteps(noSlot, noSlot.rooms)) {
+        expect(step, `no-slot n=${n} step`).toBeCloseTo(360 / n, 2);
+      }
+    }
   }
 });
 
-test("Story 23: adding a room to a keeper ring or No keeper leaves existing orbs put even when sorted earlier or on dense rings", async () => {
+test("Story 23: adding or removing rooms keeps stable order, places new rooms before +, evens angles, and honors reduced motion", async () => {
   const baseSnap = fixtureSnapshot();
   const makeRoom = (id: string, name: string, keeper: string | null) => ({
     ...baseSnap.rooms[0]!,
@@ -4428,8 +4440,10 @@ test("Story 23: adding a room to a keeper ring or No keeper leaves existing orbs
     needs: [],
     rooms: [
       makeRoom("room-alpha", "alpha", "keeper-one"),
-      makeRoom("room-beta", "beta", null),
-      makeRoom("room-gamma", "gamma", null)
+      makeRoom("room-beta", "beta", "keeper-one"),
+      makeRoom("room-gamma", "gamma", "keeper-one"),
+      makeRoom("room-u1", "u-beta", null),
+      makeRoom("room-u2", "u-gamma", null)
     ]
   };
   const actions = () => [{ name: "room.start", confirm: false }];
@@ -4451,104 +4465,128 @@ test("Story 23: adding a room to a keeper ring or No keeper leaves existing orbs
     const args = rawArgs as { path: string; keeper?: string | null };
     return { ok: true, result: { status: "started", room_id: "room-aaa", room: "aaa-first", path: args.path, keeper: args.keeper ?? null } };
   });
-  const view = await loadTheme({ snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>, actions, folders: loadFolders, act, width: 1280 });
 
-  const stagePos = (node: MockNode) => {
-    const stage = view.dom.byId.get("stage")!;
-    const group = stage.children.find(g => findAll([g], n => n === node).length > 0)!;
-    return {
-      x: parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!),
-      y: parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!)
-    };
+  const frames: Array<() => void> = [];
+  const flushFrames = () => {
+    let guard = 0;
+    while (frames.length && guard++ < 10) {
+      for (const fn of frames.splice(0)) fn();
+    }
   };
-  const roomPositions = () => new Map(
-    findAll([view.dom.byId.get("stage")!], hasClass("room-orb")).map(orb => [orb.attributes.get("data-key")!, stagePos(orb)])
-  );
+  const view = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions,
+    folders: loadFolders,
+    act,
+    width: 1280,
+    globals: {
+      requestAnimationFrame: (fn: () => void) => { frames.push(fn); return frames.length; },
+      cancelAnimationFrame: () => {},
+      matchMedia: () => ({ matches: false })
+    }
+  });
+  flushFrames();
 
-  const before = roomPositions();
-  const keeperOnePlusBefore = stagePos(view.byKey("room-start:keeper-one")!);
+  const orbitGeometry = (orbitKey: string) => {
+    const stage = view.dom.byId.get("stage")!;
+    const group = stage.children.find(g => g.getAttribute("data-orbit") === orbitKey)!;
+    const r = parseFloat(group.styles.get("width")!) / 2;
+    const cx = parseFloat(group.styles.get("left")!) + r;
+    const cy = parseFloat(group.styles.get("top")!) + r;
+    const items = findAll([group], n => hasClass("room-orb")(n) || hasClass("room-start-pending")(n) || hasClass("room-start-orb")(n))
+      .map(node => {
+        const x = parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!);
+        const y = parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!);
+        const angle = ((Math.atan2(y - cy, x - cx) * 180 / Math.PI) + 90 + 360) % 360;
+        const id = node.attributes.get("data-key") || (hasClass("room-start-pending")(node) ? "pending" : "start");
+        return { node, id, x, y, angle };
+      });
+    return { cx, cy, r, items };
+  };
+  const assertEvenOrbit = (orbitKey: string, expectedIds: string[]) => {
+    const geom = orbitGeometry(orbitKey);
+    expect(geom.items.map(i => i.id)).toEqual(expectedIds);
+    const step = 360 / geom.items.length;
+    for (let i = 0; i < geom.items.length; i++) {
+      const next = geom.items[(i + 1) % geom.items.length]!;
+      const delta = ((next.angle - geom.items[i]!.angle) + 360) % 360;
+      expect(delta, `${orbitKey} angle ${i}->${(i + 1) % geom.items.length}`).toBeCloseTo(step, 1);
+    }
+    return geom;
+  };
 
-  // Start aaa-first on keeper-one via the + slot: Starting badge takes +, existing rooms stay put.
+  // Before adding: 3 rooms + + at 90deg steps on keeper-one, 2 rooms + + at 120deg steps on No keeper.
+  const beforeKeeper = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room-start:keeper-one"]);
+  const plusBefore = beforeKeeper.items.at(-1)!;
+  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room-start:unassigned"]);
+
+  // Start aaa-first via keeper-one's + slot: pending badge takes the slot before +, existing rooms keep order and glide.
   await view.click(view.byKey("room-start:keeper-one")!);
+  flushFrames();
   await Promise.resolve();
   await view.click(view.byKey("room-start:folder:aaa-first")!);
+  flushFrames();
   await view.click(view.byKey("room-start:submit")!);
 
-  for (const [roomKey, pos] of before) {
-    const after = roomPositions().get(roomKey)!;
-    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `pending shift on ${roomKey}`).toBeLessThan(0.1);
+  const pendingGeom = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "pending", "room-start:keeper-one"]);
+  // Existing room orbs and the new pending room (emerging from +'s old position) are prepped to glide smoothly.
+  const pendingItem = pendingGeom.items[3]!;
+  expect(hasClass("is-glide-prep")(pendingItem.node)).toBe(true);
+  expect(Math.abs(parseFloat(pendingItem.node.styles.get("--glide-x")!) - (plusBefore.x - pendingItem.x))).toBeLessThan(0.25);
+  expect(Math.abs(parseFloat(pendingItem.node.styles.get("--glide-y")!) - (plusBefore.y - pendingItem.y))).toBeLessThan(0.25);
+  expect(hasClass("is-glide-prep")(pendingGeom.items[0]!.node)).toBe(true);
+  // Once the next frame runs, glide prep releases so CSS transitions settle to 0 offset.
+  flushFrames();
+  for (const item of pendingGeom.items) {
+    expect(hasClass("is-glide-prep")(item.node)).toBe(false);
+    expect(item.node.styles.get("--glide-x")).toBeUndefined();
+    expect(item.node.styles.get("--glide-y")).toBeUndefined();
   }
-  const pendingBadge = findAll([view.dom.byId.get("stage")!], hasClass("room-start-pending"))[0]!;
-  const pendingPos = stagePos(pendingBadge);
-  expect(Math.hypot(pendingPos.x - keeperOnePlusBefore.x, pendingPos.y - keeperOnePlusBefore.y)).toBeLessThan(0.1);
 
-  // Live SSE delivers room-aaa: every existing room stays at 0px shift, and aaa-first stays in the exact + slot position.
+  // Live SSE delivers room-aaa: transitions from pending badge to real room orb with 0px jump and unchanged order.
   await view.pushFrame("room", makeRoom("room-aaa", "aaa-first", "keeper-one"));
-  for (const [roomKey, pos] of before) {
-    const after = roomPositions().get(roomKey)!;
-    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `keeper-ring shift on ${roomKey}`).toBeLessThan(0.1);
-  }
-  const aaaPos = roomPositions().get("room:room-aaa")!;
-  expect(Math.hypot(aaaPos.x - keeperOnePlusBefore.x, aaaPos.y - keeperOnePlusBefore.y)).toBeLessThan(0.1);
+  flushFrames();
+  const afterKeeper = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
+  expect(Math.hypot(afterKeeper.items[3]!.x - pendingItem.x, afterKeeper.items[3]!.y - pendingItem.y)).toBeLessThan(0.01);
 
-  // Even a full snapshot reset that lists aaa-first alphabetically BEFORE alpha keeps alpha and aaa-first in their slots.
+  // A full snapshot reset listing aaa-first alphabetically BEFORE alpha still preserves the stable ring order.
   snap.rooms.unshift(makeRoom("room-aaa", "aaa-first", "keeper-one"));
   await view.pushFrame("reset", { rev: 2 });
-  for (const [roomKey, pos] of before) {
-    const after = roomPositions().get(roomKey)!;
-    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `reset shift on ${roomKey}`).toBeLessThan(0.1);
-  }
-  expect(Math.hypot(roomPositions().get("room:room-aaa")!.x - keeperOnePlusBefore.x,
-    roomPositions().get("room:room-aaa")!.y - keeperOnePlusBefore.y)).toBeLessThan(0.1);
+  flushFrames();
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
 
-  // Now add a room to No keeper (unassigned), sorting before beta/gamma: every existing room stays put.
-  const beforeUnassigned = roomPositions();
-  const unassignedPlusBefore = stagePos(view.byKey("room-start:unassigned")!);
-  await view.pushFrame("room", makeRoom("room-abb", "abb-unassigned", null));
-  for (const [roomKey, pos] of beforeUnassigned) {
-    const after = roomPositions().get(roomKey)!;
-    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `unassigned shift on ${roomKey}`).toBeLessThan(0.1);
-  }
-  const abbPos = roomPositions().get("room:room-abb")!;
-  expect(Math.hypot(abbPos.x - unassignedPlusBefore.x, abbPos.y - unassignedPlusBefore.y)).toBeLessThan(0.1);
+  // Adding a room to No keeper (sorting earlier) appends it before + and evens all 4 angles to 90deg.
+  await view.pushFrame("room", makeRoom("room-u0", "a-unassigned", null));
+  flushFrames();
+  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room:room-u0", "room-start:unassigned"]);
 
-  // Dense fleet: adding a 5th room to unassigned (4->5) and a 10th to keeper-one (9->10) keeps all 15 existing rooms put.
-  const denseSnap = {
-    ...baseSnap,
-    needs: [],
-    rooms: [
-      ...Array.from({ length: 9 }, (_, i) => makeRoom(`d-${i}`, `d-${i}`, "keeper-one")),
-      ...Array.from({ length: 2 }, (_, i) => makeRoom(`s-${i}`, `s-${i}`, "keeper-two")),
-      ...Array.from({ length: 4 }, (_, i) => makeRoom(`u-${i}`, `u-${i}`, null))
-    ]
-  };
-  const dense = await loadTheme({ snapshot: denseSnap as unknown as ReturnType<typeof fixtureSnapshot>, actions, folders: loadFolders, width: 1280 });
-  const denseStagePos = (node: MockNode) => {
-    const stage = dense.dom.byId.get("stage")!;
-    const group = stage.children.find(g => findAll([g], n => n === node).length > 0)!;
-    return {
-      x: parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!),
-      y: parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!)
-    };
-  };
-  const densePositions = () => new Map(
-    findAll([dense.dom.byId.get("stage")!], hasClass("room-orb")).map(orb => [orb.attributes.get("data-key")!, denseStagePos(orb)])
-  );
-  const denseBefore = densePositions();
-  const denseUnassignedPlus = denseStagePos(dense.byKey("room-start:unassigned")!);
-  const denseKeeperPlus = denseStagePos(dense.byKey("room-start:keeper-one")!);
-  await dense.pushFrame("room", makeRoom("u-new", "a-u-new", null));
-  await dense.pushFrame("room", makeRoom("d-new", "a-d-new", "keeper-one"));
-  for (const [roomKey, pos] of denseBefore) {
-    const after = densePositions().get(roomKey)!;
-    expect(Math.hypot(after.x - pos.x, after.y - pos.y), `dense shift on ${roomKey}`).toBeLessThan(0.1);
-  }
-  expect(Math.hypot(densePositions().get("room:u-new")!.x - denseUnassignedPlus.x, densePositions().get("room:u-new")!.y - denseUnassignedPlus.y)).toBeLessThan(0.1);
-  expect(Math.hypot(densePositions().get("room:d-new")!.x - denseKeeperPlus.x, densePositions().get("room:d-new")!.y - denseKeeperPlus.y)).toBeLessThan(0.1);
-  // The + slot remains available on keeper-one without colliding with any room orb.
-  const nextKeeperPlus = denseStagePos(dense.byKey("room-start:keeper-one")!);
-  for (const [, pos] of densePositions()) {
-    expect(Math.hypot(nextKeeperPlus.x - pos.x, nextKeeperPlus.y - pos.y)).toBeGreaterThanOrEqual(40);
+  // Removing room-beta keeps remaining order [alpha, gamma, aaa] and re-evens the ring to 90deg with zero gap.
+  snap.rooms = snap.rooms.filter(r => r.id !== "room-beta");
+  await view.pushFrame("reset", { rev: 3 });
+  flushFrames();
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
+
+  // Reduced motion: adding a room still keeps stable order and equal angles, with zero glide prep.
+  const rmFrames: Array<() => void> = [];
+  const rmView = await loadTheme({
+    snapshot: { ...baseSnap, needs: [], rooms: [makeRoom("r1", "alpha", "keeper-one"), makeRoom("r2", "beta", "keeper-one")] } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions,
+    folders: loadFolders,
+    width: 1280,
+    globals: {
+      requestAnimationFrame: (fn: () => void) => { rmFrames.push(fn); return rmFrames.length; },
+      cancelAnimationFrame: () => {},
+      matchMedia: (query: string) => ({ matches: query.includes("prefers-reduced-motion") })
+    }
+  });
+  for (const fn of rmFrames.splice(0)) fn();
+  await rmView.pushFrame("room", makeRoom("r0", "aaa-new", "keeper-one"));
+  if (rmFrames.length) rmFrames.shift()!();
+  const rmStage = rmView.dom.byId.get("stage")!;
+  for (const node of findAll([rmStage], n => hasClass("room-orb")(n) || hasClass("room-start-orb")(n))) {
+    expect(hasClass("is-glide-prep")(node)).toBe(false);
+    expect(node.styles.get("--glide-x")).toBeUndefined();
+    expect(node.styles.get("--glide-y")).toBeUndefined();
   }
 });
 
