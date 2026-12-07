@@ -2693,7 +2693,7 @@
     }
     var accessText = state.restricted ? "Restricted" : "Full access";
     if (showRestrictedOnRow) {
-      meta.appendChild(el("span", "room-start-summary", keepers.length > 0 ? accessText : "No keeper · " + accessText));
+      if (keepers.length === 0) meta.appendChild(el("span", "room-start-summary", "No keeper"));
     } else {
       if (keepers.length === 0) meta.appendChild(el("span", "room-start-summary", "No keeper"));
       var accessBtn = el("button", "room-start-summary-btn", accessText);

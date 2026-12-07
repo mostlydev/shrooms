@@ -3563,9 +3563,15 @@ test("Story 23: each keeper ring and No keeper offers a dashed + orbital slot th
   expect(acts).toEqual([]);
   expect(stage.styles.get("--fleet-pan-x")).toBe("0px");
   expect(t.byKey("room-start:path")).toBeDefined();
-  // Restricted fits on one line with the 4 base agent toggles at 1280px.
+  // Restricted fits on one line with the 4 base agent toggles at 1280px, and the footer does not repeat "Full access".
   expect(t.byKey("room-start:restricted")).toBeDefined();
+  expect(t.byKey("room-start:restricted")!.className).toContain("room-start-chip");
+  const openPanel = findAll(t.roots(), hasClass("room-start-panel"))[0]!;
+  expect(openPanel.textContent).not.toContain("Full access");
   expect(t.byKey("room-start:agent:antigravity")!.disabled).toBe(true);
+  // CSS layers .room-start-orb above .orbit-ring (z-index: 5, pointer-events: auto) so real mouse clicks always hit the slot.
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.room-start-orb\s*\{[^}]*pointer-events:\s*auto;[^}]*z-index:\s*5;/);
 
   // Escape dismisses cleanly with zero actions.
   for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });

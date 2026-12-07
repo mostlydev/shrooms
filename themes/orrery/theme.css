@@ -1315,7 +1315,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   }
 
   .orbit-group.is-keeper { cursor: pointer; transition: border-color 140ms ease, background 140ms ease; }
-  .orbit-group.is-keeper:hover:not(:has(.room-orb:hover)) { border-color: var(--orbit-ring-hover); background: var(--accent-soft); }
+  .orbit-group.is-keeper:hover:not(:has(.room-orb:hover, .room-start-orb:hover)) { border-color: var(--orbit-ring-hover); background: var(--accent-soft); }
   .orbit-group.is-offline { border-color: var(--orbit-offline); }
   .orbit-ring { display: none; }
   .orbit-label,
@@ -1442,6 +1442,8 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   --sat-d: var(--orb-d, 44px);
   background: var(--glass);
   cursor: pointer;
+  pointer-events: auto;
+  z-index: 5;
   font-size: 1.35rem;
   line-height: 1;
   transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
@@ -1458,6 +1460,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   border-radius: 50%;
   border: 2px dashed var(--working);
   background: var(--glass);
+  z-index: 5;
   display: grid;
   place-items: center;
   text-align: center;
