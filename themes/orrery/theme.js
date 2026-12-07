@@ -1325,6 +1325,9 @@
   }
 
   var renderQueued = false;
+  // A page that is not being painted, such as a background tab or some headless
+  // browsers, is given no animation frames. It is still drawn, after this wait.
+  var FRAME_WAIT_MS = 150;
   function scheduleRender() {
     if (ui.dragging || ui.pointersDown.size > 0) {
       ui.renderDeferred = true;
@@ -1333,14 +1336,25 @@
     if (typeof root.requestAnimationFrame !== "function") { render(); return; }
     if (renderQueued) return;
     renderQueued = true;
-    root.requestAnimationFrame(function () {
+    var timer = null;
+    var frame = null;
+    var drawn = false;
+    // Whichever of the frame and the timer comes first draws; the other is cancelled and does nothing.
+    var draw = function () {
+      if (drawn) return;
+      drawn = true;
       renderQueued = false;
+      if (timer !== null && typeof root.clearTimeout === "function") root.clearTimeout(timer);
+      if (frame !== null && typeof root.cancelAnimationFrame === "function") root.cancelAnimationFrame(frame);
       if (ui.dragging || ui.pointersDown.size > 0) {
         ui.renderDeferred = true;
         return;
       }
       render();
-    });
+    };
+    frame = root.requestAnimationFrame(draw);
+    if (drawn) frame = null;
+    if (typeof root.setTimeout === "function") timer = root.setTimeout(draw, FRAME_WAIT_MS);
   }
 
   function viewport() {
