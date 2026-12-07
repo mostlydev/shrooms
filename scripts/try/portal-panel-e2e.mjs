@@ -77,6 +77,46 @@ async function checkPanel(toggle, close, width) {
   console.log(`PASS ${width}px ${toggle === keeper ? "New keeper" : "Archived"}: close, toggle, Escape, outside`);
 }
 
+async function checkNeeds(width) {
+  const summary = ".need.is-blocker button.need-summary";
+  const answer = '.need.is-blocker [data-action="blocker.answer"]';
+  const input = ".need.is-blocker textarea";
+  await ab("wait", summary);
+  assert.equal(await evalPage(`(() => {
+    const row = document.querySelector(${str(summary)});
+    const box = row.getBoundingClientRect();
+    const glyph = row.querySelector("svg");
+    return box.bottom <= innerHeight && box.top >= 0 &&
+      row.contains(document.elementFromPoint(box.x + 12, box.y + box.height / 2)) &&
+      glyph.getAttribute("aria-label") === "Blocker" &&
+      !row.querySelector("button") && !row.innerText.includes("BLOCKER") &&
+      (innerWidth >= 900 || box.top < document.querySelector("#stage").getBoundingClientRect().top);
+  })()`), true);
+  await ab("click", answer);
+  assert.equal(await evalPage(`document.querySelector("#sheet").hidden && document.activeElement.matches(${str(input)}) && !document.querySelector(${str(answer)})`), true);
+  await ab("press", "Shift+Enter");
+  await ab("press", "Escape");
+  assert.equal(await evalPage(`document.activeElement.matches(${str(answer)}) && !document.querySelector(${str(input)})`), true);
+
+  await ab("focus", summary);
+  await ab("press", "Enter");
+  assert.equal(await evalPage(`!document.querySelector("#sheet").hidden &&
+    document.querySelector("#sheet-title").innerText === "room" &&
+    !document.querySelector("#sheet [data-action='blocker.answer']")`), true);
+  await ab("click", key("room-needs"));
+  assert.equal(await evalPage(`document.activeElement.matches(${str(summary)}) && document.querySelector("#sheet").hidden === (innerWidth < 900)`), true);
+  if (width >= 900) await ab("click", "#sheet-close");
+  console.log(`PASS ${width}px needs dock: visible row opens room, Answer stays in dock, sheet link focuses dock`);
+  if (width === 800) {
+    await ab("click", answer);
+    await ab("fill", input, "Fixture answer from the needs dock.");
+    await ab("press", "Enter");
+    await ab("wait", "--fn", "!document.querySelector('.need.is-blocker')");
+    assert.equal(await evalPage('document.querySelector("#sheet").hidden'), true);
+    console.log("PASS needs dock: Enter resolved the scratch blocker without opening its room");
+  }
+}
+
 async function verify(theme) {
   const portal = spawn(path.join(scratch, "bin", "rooms"), ["portal", "--theme", theme, "--no-open"],
     { stdio: "inherit" });
@@ -85,12 +125,17 @@ async function verify(theme) {
     await ab("set", "viewport", "1280", "800");
     await ab("open", await waitForLaunch(portal));
     if (theme === "orrery") {
+      const needs = process.env.PORTAL_NEEDS_E2E === "1";
+      const panels = process.env.PORTAL_PANEL_E2E === "1";
       await ab("wait", keeper);
       for (const width of [1280, 1000, 800]) {
         await ab("set", "viewport", String(width), "800");
         await ab("wait", "--fn", `window.innerWidth === ${width}`);
-        await checkPanel(keeper, key("keeper-open-panel:close"), width);
-        await checkPanel(archive, key("archive-panel:close"), width);
+        if (panels) {
+          await checkPanel(keeper, key("keeper-open-panel:close"), width);
+          await checkPanel(archive, key("archive-panel:close"), width);
+        }
+        if (needs) await checkNeeds(width);
       }
     } else {
       const toggle = '[data-focus-id="keeper-open|toggle"]';
@@ -106,4 +151,4 @@ async function verify(theme) {
 }
 
 await verify("orrery");
-await verify("lens");
+if (process.env.PORTAL_PANEL_E2E === "1") await verify("lens");

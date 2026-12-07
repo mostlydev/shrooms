@@ -38,7 +38,7 @@ Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms po
 - **Rings are keepers.** Each room sits on the ring of the keeper that tends it. Rooms without one share the **No keeper** ring.
 - **Circles are rooms.** The number is the member count. A red badge counts open blockers; an amber badge counts held workers.
 - **Click a room** to see its members. A line joins the room to the member holding the talking stick.
-  Click a member circle to address it. The side sheet shows the room's keeper, any needs, and
+  Click a member circle to address it. The side sheet shows the room’s keeper, a link to its needs, and
   the conversation with the composer below. Open the goals count in the header to see only open goals.
 - **The conversation opens at the newest message.** Scroll up to read without losing your place.
   **New messages ↓** jumps to the latest, as does sending a message.
@@ -53,7 +53,9 @@ and **+ Add member** because the member orbit is hidden.
 
 ## What "needs you" means
 
-The list of things that need you is always on screen. Each line names the room and has a button for the usual fix.
+Orrery puts needs and their actions in one dock. It sits above the fleet on narrow screens.
+Click a need to open its room, or use the action beside it without leaving the dock.
+From the room sheet, **Needs attention** takes you to the room’s first need. Shapes distinguish the kinds of needs without relying on color.
 
 | Line | What happened | What to do |
 |---|---|---|

@@ -14,16 +14,16 @@
   // ── Constants ─────────────────────────────────────────────────────────
   var KNOWN_AGENT_STATES = { working: true, idle: true, stick: true, held: true, lost: true };
   var KNOWN_ROOM_STATES = { open: true, down: true, moving: true };
-  // Each need kind's tag and class. Any other kind shows "unknown", with the shared client's sentence.
+  // A distinct silhouette for each kind. Color is secondary to shape.
   var NEED_KINDS = {
-    blocker: { tag: "blocker", cls: "blocker" },
-    held_worker: { tag: "held", cls: "held" },
-    reconfirm: { tag: "reconfirm", cls: "reconfirm" },
-    lost_agent: { tag: "lost", cls: "lost" },
-    long_tool: { tag: "long tool", cls: "long-tool" },
-    queued_input: { tag: "waiting input", cls: "queued-input" }
+    blocker: { tag: "Blocker", cls: "blocker", path: "M8 1 15 8 8 15 1 8Z" },
+    held_worker: { tag: "Held", cls: "held", path: "M3 2h4v12H3zM9 2h4v12H9z" },
+    reconfirm: { tag: "Reconfirm", cls: "reconfirm", path: "M8 1 15 14H1Z" },
+    lost_agent: { tag: "Lost", cls: "lost", path: "M2 6h12v4H2z" },
+    long_tool: { tag: "Long tool", cls: "long-tool", path: "M5 1h6l4 4v6l-4 4H5l-4-4V5z" },
+    queued_input: { tag: "Waiting input", cls: "queued-input", path: "M1 2h14v3H1zM1 7h10v3H1zM1 12h6v3H1z" }
   };
-  var UNKNOWN_NEED = { tag: "unknown", cls: "unknown" };
+  var UNKNOWN_NEED = { tag: "Unknown", cls: "unknown", path: "M3 3h10v10H3z" };
   var ACTION_LABELS = {
     "blocker.answer": "Answer",
     "blocker.confirm": "Keep",
@@ -325,6 +325,7 @@
     // Blocker cards expanded past the 3-line clamp, and blocker inline fields where the operator has typed.
     expandedBlockers: new Set(),
     blockerTouched: new Set(),
+    dockAnswer: null,
     // Room-draft keeper inbox bindings (roomId -> { alias, inbox, addressKey, stale }) so private notes
     // never follow a reused keeper alias without explicit re-addressing.
     roomKeeperBindings: new Map(),
@@ -486,23 +487,8 @@
     return null;
   }
 
-  /** Workers routed to a room that are not (yet) members, and cannot run. */
-  function strayHeldWorkers(room) {
-    return workersList().filter(function (worker) {
-      return worker && worker.room_id === room.id && !worker.agent_id && worker.hold;
-    });
-  }
-
   function workerFor(agent) {
     return agent && agent.worker_id ? data.workers.get(agent.worker_id) || null : null;
-  }
-
-  function needFor(kind, subjectId) {
-    var needs = list(data.needs);
-    for (var i = 0; i < needs.length; i++) {
-      if (needs[i] && needs[i].kind === kind && needs[i].subject_id === subjectId) return needs[i];
-    }
-    return null;
   }
 
   // ── Actions (wired once the portal has them) ──────────────────────────
@@ -799,12 +785,11 @@
     return button;
   }
 
-  /** Opens the room sheet with the inline field for a blocker answer or a goal closure, and focuses it. */
+  /** Opens the room sheet with its inline goal field, and focuses it. */
   function openField(kind, roomId, itemId) {
     var key = kind + ":" + itemId;
     if (ui.roomId !== roomId) openRoom(roomId);
     ui.field = key;
-    if (kind === "blocker") ui.blockerTouched.delete(key);
     if (kind === "goal") ui.openGoals.add(roomId);
     render();
     focusKey("field:" + key);
@@ -1326,6 +1311,22 @@
     dockEl.className = "dock" + (hasBlocker ? " has-blocker" : "") + (hasHeld ? " has-held" : "");
     needsReason.textContent = ui.actionError || (actionsOffered() || needs.length === 0 ? "" : ACTIONS_LATER + ".");
 
+    var scroll = needsList.scrollTop;
+    var active = activeKey();
+    var answer = ui.dockAnswer;
+    var validAnswer = answer && needs.some(function (need) {
+      var room = roomById(need?.room_id);
+      return need && need.id === answer.needId && need.room_id === answer.roomId &&
+        dockBlocker(need, room) && list(need.actions).includes("blocker.answer");
+    });
+    if (answer && !validAnswer) {
+      ui.drafts.delete(fieldDraftKey(answer.roomId, answer.key));
+      ui.blockerTouched.delete(answer.key);
+      ui.dockAnswer = null;
+    }
+
+    dockEl.classList.toggle("is-answering", Boolean(ui.dockAnswer));
+    keep(needsHeading, "needs-heading");
     needsList.textContent = "";
     if (needs.length === 0) {
       var empty = el("li", "need need-empty");
@@ -1333,35 +1334,110 @@
         ? "No open blockers, held workers or items to reconfirm across " + plural(data.rooms.size, "room", "rooms") + "."
         : "Waiting for the portal…"));
       needsList.appendChild(empty);
-      return;
     }
     needs.forEach(function (need, index) {
       if (!need) return;
       var kind = NEED_KINDS[need.kind] || UNKNOWN_NEED;
       var item = el("li", "need is-" + kind.cls + (need.informational ? " is-informational" : ""));
       item.setAttribute("data-need", String(index));
-      item.appendChild(el("span", "need-kind", kind.tag));
-      item.appendChild(el("span", "need-text", Portal.needText(need, data)));
-      var actions = el("span", "need-actions");
       var room = roomById(need.room_id);
-      list(need.actions).forEach(function (name, actionIndex) {
-        if (typeof name !== "string") return;
-        var field = null;
-        if (room && need.subject_id && name === "blocker.answer") field = function () { openField("blocker", room.id, need.subject_id); };
-        if (room && need.subject_id && name === "goal.close") field = function () { openField("goal", room.id, need.subject_id); };
-        actions.appendChild(actionButton(name, needArgs(need, name), actionIndex === 0, field));
-      });
-      if (room) {
-        var open = el("button", "pill-btn", "Open");
-        open.type = "button";
-        open.setAttribute("aria-label", "Open room " + str(room.name));
-        open.addEventListener("click", function () { openRoom(room.id); });
-        keep(open, "need-open:" + str(need.id || String(index)));
-        actions.appendChild(open);
+      var row = el(room ? "button" : "div", "need-summary");
+      var glyph = svgEl("svg", { "class": "need-glyph", "viewBox": "0 0 16 16", "role": "img", "aria-label": kind.tag });
+      glyph.appendChild(svgEl("path", { d: kind.path }));
+      row.appendChild(glyph);
+      var summary = Portal.needText(need, data);
+      var caption = el("span", "need-caption");
+      if (room && (need.kind === "blocker" || need.kind === "reconfirm")) {
+        caption.appendChild(el("span", "need-room-name", str(room.name) + " · "));
       }
-      item.appendChild(actions);
+      caption.appendChild(el("span", "need-text", summary));
+      row.appendChild(caption);
+      if (room) {
+        row.type = "button";
+        row.setAttribute("aria-label", kind.tag + " · " + summary + " · Open room " + str(room.name));
+        row.addEventListener("click", function () {
+          openRoom(room.id);
+          focusKey("sheet-close");
+        });
+        keep(row, "need-open:" + need.id);
+      }
+      item.appendChild(row);
+
+      var blocker = dockBlocker(need, room);
+      var fieldKey = blocker ? need.id : null;
+      var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
+      var actions = el("span", "need-actions");
+      list(need.actions).forEach(function (name, actionIndex) {
+        if (typeof name !== "string" || (name === "blocker.answer" && answering)) return;
+        var field = null;
+        if (blocker && name === "blocker.answer") {
+          field = function () {
+            ui.dockAnswer = { key: fieldKey, roomId: room.id, needId: need.id };
+            render();
+            focusKey("field:" + fieldKey);
+          };
+        }
+        if (room && need.subject_id && name === "goal.close") field = function () { openField("goal", room.id, need.subject_id); };
+        var button = actionButton(name, needArgs(need, name), actionIndex === 0, field);
+        keep(button, name === "blocker.answer" && fieldKey ? "open-" + fieldKey : "need-action:" + need.id + ":" + name);
+        actions.appendChild(button);
+      });
+      if (actions.children.length) item.appendChild(actions);
+      if (blocker) {
+        var detail = dockBlockerBody(fieldKey, blocker, summary);
+        if (detail) item.appendChild(detail);
+        if (answering) item.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
+      }
       needsList.appendChild(item);
     });
+    needsList.scrollTop = scroll;
+    if (answer && !validAnswer && active === "field:" + answer.key) focusKey("needs-heading");
+  }
+
+  function dockBlocker(need, room) {
+    if (need.kind !== "blocker" || !room) return null;
+    return list(room.blockers).find(function (blocker) { return blocker.id === need.subject_id; }) || null;
+  }
+
+  function dockBlockerBody(key, blocker, summary) {
+    var bodyText = str(blocker.body);
+    if (!bodyText || bodyText === summary) return null;
+    var longText = bodyText.length > 180 || bodyText.split("\n").length > 3;
+    var expanded = ui.expandedBlockers.has(key);
+    var detail = el("div", "need-detail");
+    detail.appendChild(el("p", "need-body" + (longText && !expanded ? " is-clamped" : ""), bodyText));
+    if (longText) {
+      var more = el("button", "need-more", expanded ? "Show less" : "Show more");
+      more.type = "button";
+      more.setAttribute("aria-expanded", expanded ? "true" : "false");
+      keep(more, "blocker-more:" + key);
+      more.addEventListener("click", function () {
+        if (expanded) ui.expandedBlockers.delete(key);
+        else ui.expandedBlockers.add(key);
+        render();
+      });
+      detail.appendChild(more);
+    }
+    return detail;
+  }
+
+  function roomNeedsLink(room) {
+    var needs = list(data.needs).filter(function (need) { return need && need.room_id === room.id; });
+    if (!needs.length) return null;
+    var count = needs.filter(function (need) { return !need.informational; }).length;
+    var button = el("button", "room-needs-link", count ? "Needs attention (" + count + ") →" : "Room notices →");
+    button.type = "button";
+    button.setAttribute("aria-controls", "needs");
+    keep(button, "room-needs");
+    button.addEventListener("click", function () {
+      if (viewport().w < 900) closeAll();
+      var need = needs.find(function (item) { return !item.informational; }) || needs[0];
+      var target = "need-open:" + need.id;
+      var row = keyed.get(target);
+      row?.scrollIntoView?.({ block: "nearest" });
+      focusKey(row ? target : "needs-heading");
+    });
+    return button;
   }
 
   // Fleet stage
@@ -2017,30 +2093,12 @@
     return form;
   }
 
-  function heldAlert(label, detail, hold, remedy, need, since) {
-    var alert = el("div", "alert is-held");
-    var head = el("div", "alert-head");
-    labelled(head.appendChild(el("span")), label + " cannot run", detail);
-    if (since) head.appendChild(el("span", null, since));
-    alert.appendChild(head);
-    holdLines(hold).forEach(function (line) { alert.appendChild(el("p", "alert-text", line.text)); });
-    if (remedy) alert.appendChild(el("p", "alert-text", "Next: " + remedy));
-    if (need && list(need.actions).length) {
-      var actions = el("div", "alert-actions");
-      list(need.actions).forEach(function (name, i) {
-        if (typeof name === "string") actions.appendChild(actionButton(name, needArgs(need, name), i === 0));
-      });
-      alert.appendChild(actions);
-    }
-    return alert;
-  }
-
   function blockerAnswerBox(fieldKey, roomId, blockerId) {
     var draftKey = fieldDraftKey(roomId, fieldKey);
     var probe = blockerAnswerArgs(roomId, blockerId, "");
     var intent = intentOf("blocker.answer", probe);
     var pending = Boolean(intent && intent.pending);
-    var box = el("div", "blocker-answer-box");
+    var box = el("div", "need-detail blocker-answer-box");
     var area = el("textarea", "compose-body blocker-answer-input");
     area.rows = 2;
     area.placeholder = "Answer " + blockerId + "… Enter to send, Esc to cancel";
@@ -2051,7 +2109,7 @@
     var cancel = function () {
       ui.drafts.delete(draftKey);
       ui.blockerTouched.delete(fieldKey);
-      ui.field = null;
+      if (ui.dockAnswer?.key === fieldKey) ui.dockAnswer = null;
       render();
       focusKey("open-" + fieldKey);
     };
@@ -2079,7 +2137,14 @@
         var sentText = str(sent.body);
         if (clearDraftIfSent(draftKey, sentText)) {
           ui.blockerTouched.delete(fieldKey);
-          if (ui.roomId === roomId && ui.field === fieldKey) ui.field = null;
+          if (ui.dockAnswer?.key === fieldKey) {
+            var active = activeKey();
+            ui.dockAnswer = null;
+            if (active === "field:" + fieldKey || doc.activeElement === doc.body) {
+              render();
+              focusKey(keyed.has("need-open:" + fieldKey) ? "need-open:" + fieldKey : "needs-heading");
+            }
+          }
         }
       });
     });
@@ -2087,81 +2152,6 @@
     var note = pending ? "Sending…" : noteFor("blocker.answer", probe);
     if (note) box.appendChild(el("p", "reason field-note", note));
     return box;
-  }
-
-  function alertsBlock(room) {
-    var blockers = list(room.blockers);
-    var heldAgents = list(room.agents).filter(function (agent) { return agentState(agent) === "held" || agent.hold; });
-    var strays = strayHeldWorkers(room);
-    var other = list(data.needs).filter(function (need) {
-      return need && need.room_id === room.id && !need.informational &&
-        need.kind !== "blocker" && need.kind !== "held_worker";
-    });
-    if (!blockers.length && !heldAgents.length && !strays.length && !other.length) return null;
-    var section = block("Needs you here");
-    blockers.forEach(function (blocker) {
-      var alert = el("div", "alert");
-      var head = el("div", "alert-head");
-      var who = el("span");
-      var author = str(blocker.author_id);
-      labelled(who, "Blocker" + (author ? " · raised by " + Portal.memberLabel(author, room) : ""), author);
-      head.appendChild(who);
-      head.appendChild(el("span", null, clock(blocker.created_at)));
-      alert.appendChild(head);
-      var bodyText = str(blocker.body) || str(blocker.title);
-      var longText = bodyText.length > 180 || bodyText.split("\n").length > 3;
-      var expanded = ui.expandedBlockers.has(blocker.id);
-      alert.appendChild(el("p", "alert-text" + (longText && !expanded ? " is-clamped" : ""), bodyText));
-      if (longText) {
-        var more = el("button", "alert-more", expanded ? "Show less" : "Show more");
-        more.type = "button";
-        more.setAttribute("aria-expanded", expanded ? "true" : "false");
-        keep(more, "blocker-more:" + blocker.id);
-        more.addEventListener("click", function () {
-          if (ui.expandedBlockers.has(blocker.id)) ui.expandedBlockers.delete(blocker.id);
-          else ui.expandedBlockers.add(blocker.id);
-          render();
-          focusKey("blocker-more:" + blocker.id);
-        });
-        alert.appendChild(more);
-      }
-      var fieldKey = "blocker:" + blocker.id;
-      var answering = ui.field === fieldKey && actionAvailable("blocker.answer");
-      var actions = el("div", "alert-actions");
-      if (!answering) {
-        var answer = actionButton("blocker.answer", null, true, function () { openField("blocker", room.id, blocker.id); });
-        keep(answer, "open-" + fieldKey);
-        actions.appendChild(answer);
-      }
-      if (blocker.needs_reconfirm) actions.appendChild(actionButton("blocker.confirm", blockerConfirmArgs(room.id, blocker.id), false));
-      if (actions.children.length) alert.appendChild(actions);
-      if (answering) {
-        alert.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
-      }
-      section.appendChild(alert);
-    });
-    heldAgents.forEach(function (agent) {
-      var worker = workerFor(agent);
-      var need = agent.worker_id ? needFor("held_worker", agent.worker_id) : null;
-      section.appendChild(heldAlert(Portal.memberLabel(agent, room), Portal.memberDetail(agent), agent.hold,
-        worker && str(worker.remedy), need, agent.since ? ago(agent.since) : ""));
-    });
-    strays.forEach(function (worker) {
-      section.appendChild(heldAlert(Portal.workerLabel(worker, data), str(worker.id), worker.hold,
-        str(worker.remedy), needFor("held_worker", worker.id), ""));
-    });
-    other.forEach(function (need) {
-      var card = el("div", "alert is-attention");
-      card.appendChild(el("p", "alert-text", Portal.needText(need, data)));
-      var actions = el("div", "alert-actions");
-      list(need.actions).forEach(function (name, index) {
-        var field = need.subject_id && name === "goal.close" ? function () { openField("goal", room.id, need.subject_id); } : null;
-        actions.appendChild(actionButton(name, needArgs(need, name), index === 0, field));
-      });
-      if (actions.children.length) card.appendChild(actions);
-      section.appendChild(card);
-    });
-    return section;
   }
 
   function memberDetailBlock(room, agent) {
@@ -3107,8 +3097,8 @@
       var tools = el("div", "room-sheet-tools");
       var narrow = viewport().w < 900;
       var picker = renderInvitePicker(room);
-      var alerts = alertsBlock(room);
-      if (alerts) tools.appendChild(alerts);
+      var needs = roomNeedsLink(room);
+      if (needs) tools.appendChild(needs);
       if (narrow) {
         tools.appendChild(membersBlock(room, picker));
         var selected = list(room.agents).find(function (agent) { return agent.id === ui.memberId; });
@@ -3282,7 +3272,6 @@
     if (ui.field) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       var fieldKey = ui.field;
-      ui.blockerTouched.delete(fieldKey);
       ui.field = null;
       render();
       focusKey("open-" + fieldKey);
