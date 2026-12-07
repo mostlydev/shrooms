@@ -1,7 +1,8 @@
 import { changeRoomArchive } from "../room-archive.js";
+import { heldDeliveryLabel, heldDeliveryRemedy } from "../held-delivery.js";
 import { resolveDataDir } from "../config.js";
 import { bringWorkerRoomUp, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
-import { readServerSnapshot } from "../server/snapshot.js";
+import { readServerSnapshot, withHeldDeliveries } from "../server/snapshot.js";
 import { compactOpenItems, reconfirmLabel } from "./open-summary.js";
 import { formatRoomHandoffHeader } from "./room-handoff-view.js";
 import { ProtocolError } from "../errors.js";
@@ -907,6 +908,13 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
     event_types: eventTypes, before_event_seq: oldest }).length > 0;
   const goals = runtime.commands.listGoals({ room_id: room.room_id, limit: BRIEF_GOALS + 1 });
   const move = runtime.commands.getRoomMove(room.room_id);
+  // A member that never acknowledged its last server delivery gets nothing newer until it does.
+  // Only an idle worker has passed its delivery by; a busy one may still be reading it.
+  const serverState = readServerSnapshot(resolveDataDir());
+  const heldByAgent = new Map((serverState.kind === "ready" ? withHeldDeliveries(serverState.workers, runtime.commands.heldDeliveries()) : [])
+    .flatMap(worker => worker.held_delivery && worker.held_delivery.room_id === room.room_id ? [[worker.held_delivery.agent_id, {
+      token: worker.held_delivery.token, since: worker.held_delivery.since, unread: worker.held_delivery.unread,
+      note: `${heldDeliveryLabel(worker.held_delivery)}. ${heldDeliveryRemedy(worker.worker_id, worker.held_delivery.token)}` }] as const] : []));
   const brief = {
     name: roomShortName(room),
     room_id: room.room_id,
@@ -923,7 +931,8 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       process_liveness: member.process_liveness,
       wait_intent: member.wait_intent,
       last_seen_at: member.last_seen_at,
-      ...(member.invited_by ? { invited_by: member.invited_by } : {})
+      ...(member.invited_by ? { invited_by: member.invited_by } : {}),
+      ...(heldByAgent.has(member.agent_id) ? { delivery_held: heldByAgent.get(member.agent_id)! } : {})
     })),
     lost_members: (state.lost_members ?? []).map(listedLostMember),
     last_handoff: activity.last_handoff,

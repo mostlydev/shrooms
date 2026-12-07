@@ -21,7 +21,8 @@
     reconfirm: { tag: "Reconfirm", cls: "reconfirm", path: "M8 1 15 14H1Z" },
     lost_agent: { tag: "Lost", cls: "lost", path: "M2 6h12v4H2z" },
     long_tool: { tag: "Long tool", cls: "long-tool", path: "M5 1h6l4 4v6l-4 4H5l-4-4V5z" },
-    queued_input: { tag: "Waiting input", cls: "queued-input", path: "M1 2h14v3H1zM1 7h10v3H1zM1 12h6v3H1z" }
+    queued_input: { tag: "Waiting input", cls: "queued-input", path: "M1 2h14v3H1zM1 7h10v3H1zM1 12h6v3H1z" },
+    held_delivery: { tag: "Delivery held", cls: "held-delivery", path: "M1 3h14v10H1zM1 3l7 6 7-6" }
   };
   var UNKNOWN_NEED = { tag: "Unknown", cls: "unknown", path: "M3 3h10v10H3z" };
   var ACTION_LABELS = {
@@ -690,7 +691,7 @@
   }
   function workerArgs(workerId) { return { worker_id: workerId }; }
 
-  var WORKER_NEED_KINDS = { held_worker: true, long_tool: true, queued_input: true };
+  var WORKER_NEED_KINDS = { held_worker: true, long_tool: true, queued_input: true, held_delivery: true };
 
   /** Arguments for a one-click action named by a need, or null when the need does not say enough. */
   function needArgs(need, name) {
@@ -2059,7 +2060,7 @@
     var draggable = actionAvailable("keeper.assign");
     // A hold can belong to a worker that has not joined yet. A long tool can still look busy in the roster.
     var attentionRooms = new Set(list(data.needs).filter(function (need) {
-      return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "queued_input");
+      return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "queued_input" || need.kind === "held_delivery");
     }).map(function (need) { return need.room_id; }));
     var sig = stageSignature(area, orbits, attentionRooms);
     if (sig !== null && sig === ui.lastStageSig && ui.layout && (stageEl.children || []).length > 0) {

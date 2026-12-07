@@ -885,6 +885,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .need.is-held .need-glyph { color: var(--held); }
 .need.is-long-tool .need-glyph,
 .need.is-queued-input .need-glyph { color: var(--working); }
+.need.is-held-delivery .need-glyph { color: var(--held); }
 
 .need-caption { min-width: 0; overflow-wrap: anywhere; }
 .need-room-name { color: var(--text-2); font-size: 12px; }

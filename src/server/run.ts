@@ -196,6 +196,12 @@ export async function runServer(options: RunServerOptions): Promise<void> {
           log(`held-worker notice failed: ${error instanceof Error ? error.message : String(error)}`);
         }
         try {
+          const reminded = server.remindHeldDeliveries();
+          if (reminded) log(`reminded ${reminded} worker${reminded === 1 ? "" : "s"} of an unacknowledged delivery`);
+        } catch {
+          log("unacknowledged deliveries could not be checked");
+        }
+        try {
           await server.noticeWorkerAttention();
         } catch {
           log("worker attention notice could not be checked");

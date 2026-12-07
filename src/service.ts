@@ -1,4 +1,5 @@
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
+import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
 import { registeredByProcess } from "./keeper-link.js";
 import { parseSetGoalId, RoomSetStore, validateRoomSetName, type RoomSet, type SaveRoomSetInput } from "./room-sets.js";
 import { memberStopProof, RoomDownStore, type ParkReport, type RoomDownProgress, type StopStatus } from "./room-down.js";
@@ -1564,6 +1565,11 @@ export class TalkingStickService {
     });
     if ("stale" in result) throw new ProtocolError("stale_batch", result.stale);
     return result;
+  }
+
+  /** Server-written deliveries still unacknowledged with unread work waiting behind them. */
+  heldDeliveries(endpointAddress?: string): HeldDelivery[] {
+    return readHeldDeliveries(this.db, endpointAddress);
   }
 
   /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */

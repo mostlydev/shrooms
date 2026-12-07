@@ -173,6 +173,17 @@ Status JSON includes `oldest_queued_at` alongside `queued_inputs`. Written but
 unconfirmed input is not counted as waiting. Uncertain inputs are reported
 separately and are not replayed automatically.
 
+A worker acknowledges each delivery with the `tt ack <token>` its envelope names.
+Until it does, the server sends it nothing newer. When a worker goes idle with a
+delivery still unacknowledged and unread room work behind it, the server writes
+it one reminder naming that command. The reminder never repeats the delivery's
+content and is sent once per delivery. The state is shown as
+`delivery held: waiting for ack of <token> since <time>` in `tt server status`
+(`held_delivery` in JSON), in `tt brief` (`delivery_held` on the member), in
+`tt chat`'s `/who`, and as a `held_delivery` need in the portal. If the worker
+ignores its reminder, the operator runs
+`tt server steer <worker> "Run: tt ack <token>"`.
+
 The server posts at most one `long_tool` notice per turn and one `queued_input`
 notice per sustained queue episode to the room's designated keeper while the
 worker is busy. Both notices and the portal's matching needs require the item's

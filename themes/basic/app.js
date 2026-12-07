@@ -1,7 +1,7 @@
 (() => {
   const portalClient = RoomsPortal;
   const KNOWN_AGENT_STATES = new Set(["working", "idle", "stick", "held", "lost"]);
-  const KNOWN_NEED_KINDS = new Set(["blocker", "held_worker", "reconfirm", "lost_agent"]);
+  const KNOWN_NEED_KINDS = new Set(["blocker", "held_worker", "reconfirm", "lost_agent", "held_delivery"]);
   const KNOWN_ROOM_STATES = new Set(["open", "down", "moving"]);
 
   const statusEl = document.getElementById("status");

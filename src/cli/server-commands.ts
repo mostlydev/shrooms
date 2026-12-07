@@ -1,5 +1,6 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
-import { withDownRoomRecovery } from "../server/snapshot.js";
+import { withDownRoomRecovery, withHeldDeliveries } from "../server/snapshot.js";
+import { heldDeliveryLabel } from "../held-delivery.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -506,7 +507,7 @@ function describeStatus(store: ServerStore, dataDir: string) {
   const rooms = readRoomPresence(dataDir);
   let workers: Array<Omit<ServerWorkerStatus, "generation_process_started_at">>;
   try {
-    workers = withDownRoomRecovery(withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen), rooms.downRoom)
+    workers = withHeldDeliveries(withDownRoomRecovery(withRoomStaleness(readServerWorkers(store.db), rooms.roomOpen), rooms.downRoom), rooms.heldDeliveries())
       .map(({ generation_process_started_at: _startedAt, bootstrap_hold_at: _heldAt, ...worker }) => worker);
   } finally {
     rooms.close();
@@ -1132,6 +1133,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
           `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
+          `${w.held_delivery ? ` · ${heldDeliveryLabel(w.held_delivery)}` : ""}` +
           `${w.uncertain_inputs ? `  ${w.uncertain_inputs} uncertain` : ""}` +
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.

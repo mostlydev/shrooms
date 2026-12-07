@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { heldDeliveryReminder, type HeldDelivery } from "../held-delivery.js";
 import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
@@ -913,6 +914,39 @@ export class Server {
     }
     if (failure !== undefined) throw failure;
     return announced;
+  }
+
+  /**
+   * An idle worker that never acknowledged its last delivery is offered nothing
+   * newer. Tell it the ack command once per held delivery; the delivery's
+   * content is never written again.
+   */
+  remindHeldDeliveries(): number {
+    const bridge = this.bridge;
+    if (this.shuttingDown || !bridge?.heldDelivery) return 0;
+    let reminded = 0;
+    for (const [workerId, handle] of this.handles) {
+      const worker = this.store.worker(workerId);
+      const token = this.deliveryTokens.get(workerId);
+      if (!worker || !token || token.generation !== handle.generation || worker.desired !== "running" || worker.hold_reason ||
+          worker.restart_next || this.stopping.has(workerId) || this.probeUnknown.has(workerId) || this.interrupting.has(workerId) ||
+          this.promptWriting.has(workerId) || this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) continue;
+      // Only a worker known to be idle has passed the delivery by.
+      if (this.reportedState.get(workerId) !== "idle" || this.activeTurn.has(workerId) ||
+          this.store.waitingWorkerInputs(workerId, handle.generation).count) continue;
+      const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      if (!this.adapters[spec.harness]?.capabilities().prompt) continue;
+      let held: HeldDelivery | null = null;
+      try { held = bridge.heldDelivery(token.address); } catch { continue; }
+      if (!held || this.store.ackReminded(workerId, held.token)) continue;
+      const inputId = this.newId();
+      this.store.journalInput({ input_id: inputId, worker_id: workerId, generation: handle.generation,
+        mode: "start_turn", source: "ack_reminder", created_at: this.at() });
+      this.store.audit(this.at(), "server", "ack_reminder", workerId, { batch_token: held.token, unread: held.unread });
+      void this.dispatchInput(handle, workerId, inputId, heldDeliveryReminder(held), "start_turn").catch(() => {});
+      reminded += 1;
+    }
+    return reminded;
   }
 
   /** Report overdue work only. Delivery keys dedupe a tool or contiguous queue episode. */

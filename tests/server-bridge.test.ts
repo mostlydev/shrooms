@@ -1,4 +1,8 @@
 import fs from "node:fs";
+import { buildPortalSnapshot } from "../src/portal-model.js";
+import { createHeadlessLookups, headlessWhoLines, routeHeadlessWorkers } from "../src/cli/chat-server.js";
+import { heldDeliveryReminder } from "../src/held-delivery.js";
+import { readServerWorkers, withHeldDeliveries } from "../src/server/snapshot.js";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -170,6 +174,60 @@ describe("tt to a supervised worker", () => {
     await direct("next task");
     await until(() => adapter.last.submitted.length === 2);
     expect(adapter.last.submitted[1].text).toContain("next task");
+  });
+
+  test("an idle worker that never acknowledged is reminded once, shown as held, and never sent the content again", async () => {
+    const { service, store, server, adapter, workerJoins, startWorker, direct, batches, roomId } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    await direct("first task");
+    await until(() => adapter.last.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    const token = /tt ack (\S+)/.exec(adapter.last.submitted[0].text)![1];
+    const statuses = () => withHeldDeliveries(readServerWorkers(store.db), service.heldDeliveries());
+
+    // Still working: an unacknowledged delivery is normal, and nothing behind it is unread yet.
+    expect(server.remindHeldDeliveries()).toBe(0);
+    await direct("second task");
+    expect(service.heldDeliveries()).toMatchObject([{ worker_id: "w1", generation: 1, token, unread: 1, agent_id: "claude:wk" }]);
+    expect(server.remindHeldDeliveries()).toBe(0);
+    expect(statuses()[0].held_delivery).toBeUndefined();
+
+    // The turn ends without tt ack. The second message was never dispatched.
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => store.worker("w1") !== null && statuses()[0].generation?.state === "idle");
+    expect(adapter.last.submitted).toHaveLength(1);
+    expect(statuses()[0].held_delivery).toMatchObject({ token, unread: 1 });
+    // The portal's needs dock and tt chat's worker list read the same held state.
+    const snapshot = { kind: "ready" as const, daemon: "running" as const, workers: readServerWorkers(store.db) };
+    const need = buildPortalSnapshot(service, snapshot, OP, new Date()).needs.find(entry => entry.kind === "held_delivery")!;
+    expect(need).toMatchObject({ id: "held_delivery:w1", subject_id: "w1", room_id: roomId, informational: false });
+    expect(need.summary).toContain(`delivery held: waiting for ack of ${token}`);
+    expect(need.summary).toContain(`tt server steer w1 "Run: tt ack ${token}"`);
+    const routed = routeHeadlessWorkers(snapshot, createHeadlessLookups(new TalkingStickCommands(service), 0));
+    expect(headlessWhoLines(routed.workers, id => id).join("\n")).toContain(`delivery held: waiting for ack of ${token}`);
+
+    expect(server.remindHeldDeliveries()).toBe(1);
+    await until(() => adapter.last.submitted.length === 2);
+    const reminder = adapter.last.submitted[1].text;
+    expect(reminder).toBe(heldDeliveryReminder({ token, unread: 1 }));
+    expect(reminder).toContain(`tt ack ${token}`);
+    expect(reminder).not.toContain("first task");
+    expect(reminder).not.toContain("second task");
+
+    // One reminder per held delivery, however often the server looks.
+    handle.emit({ type: "turn_completed", native_turn_id: "t2", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => statuses()[0].generation?.state === "idle");
+    expect(server.remindHeldDeliveries()).toBe(0);
+    expect(adapter.last.submitted).toHaveLength(2);
+
+    // The acknowledgement releases the work behind it.
+    service.acknowledgeNativeDelivery({ agent_id: "claude:wk", token, harness_session_id: "harness:native-1", host_id: HOST });
+    await service.flushWakes();
+    await until(() => adapter.last.submitted.length === 3);
+    expect(adapter.last.submitted[2].text).toContain("second task");
+    expect(service.heldDeliveries()).toEqual([]);
   });
 
   test.each([
