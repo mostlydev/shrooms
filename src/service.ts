@@ -42,7 +42,7 @@ import {
   isWithinOrSame,
   readDeclaration,
   resolveContextPath,
-  resolveGitRootsFromFilesystem,
+  resolveGitRootsFast,
   roomCandidatePaths,
   type ResolvedContextPath
 } from "./path-resolution.js";
@@ -774,7 +774,7 @@ export class TalkingStickService {
     assertNonEmpty(input.context_path, "context_path");
     const resolved = resolveContextPath(
       input.context_path,
-      input.git_roots === "filesystem" ? { gitRoots: resolveGitRootsFromFilesystem } : {}
+      input.git_roots === "filesystem" ? { gitRoots: resolveGitRootsFast } : {}
     );
     const existing = this.findDeepestRoom(roomCandidatePaths(resolved));
     return {

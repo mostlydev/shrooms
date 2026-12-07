@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -389,6 +390,51 @@ describe("headless routing lookup batching and caching", () => {
       expect(service.getRoomReconfirmation(roomId).restart_seq).toBe(r1);
       const r2 = Number(insert.run("e-resume", roomId, "room_resumed", now).lastInsertRowid);
       expect(service.getRoomReconfirmation(roomId).restart_seq).toBe(r2);
+    } finally {
+      service.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("unjoined filesystem routing falls back to git on invalid or ambiguous .git markers", () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "chat-git-parity-")));
+    const dataDir = path.join(root, "data");
+    const repo = path.join(root, "repo");
+    const emptyDotGitNested = path.join(repo, "sub", "nested");
+    const brokenDotGitFileNested = path.join(repo, "sub", "broken");
+    const realNested = path.join(repo, "sub", "real-nested");
+    for (const dir of [dataDir, repo, path.join(emptyDotGitNested, ".git"), brokenDotGitFileNested, realNested]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    fs.writeFileSync(path.join(brokenDotGitFileNested, ".git"), "not a gitdir pointer\n");
+    execFileSync("git", ["init", "-q"], { cwd: realNested });
+
+    const service = new TalkingStickService({ dataDir });
+    try {
+      const outer = service.openRoom({ context_path: repo });
+      const commands = new TalkingStickCommands(service);
+      const liveLookups = createHeadlessLookups(commands, 10_000);
+
+      for (const target of [emptyDotGitNested, brokenDotGitFileNested]) {
+        const expected = commands.peekRoomForPath({ context_path: target });
+        expect(expected).toMatchObject({ room_path: repo, room: { room_id: outer.room_id } });
+        const routed = routeHeadlessWorkers({
+          kind: "ready",
+          daemon: "running",
+          workers: [worker({ worker_id: "w-unjoined", cwd: target, generation: null, generation_process_started_at: null })]
+        }, liveLookups);
+        expect(routed.workers[0]).toMatchObject({ room_path: expected.room_path, room_id: outer.room_id });
+      }
+
+      const realExpected = commands.peekRoomForPath({ context_path: realNested });
+      expect(realExpected).toEqual({ room_path: realNested, room: null });
+      const realRouted = routeHeadlessWorkers({
+        kind: "ready",
+        daemon: "running",
+        workers: [worker({ worker_id: "w-real-nested", cwd: realNested, generation: null, generation_process_started_at: null })]
+      }, liveLookups);
+      expect(realRouted.workers[0]).toMatchObject({ room_path: realNested, room_id: null });
     } finally {
       service.close();
       fs.rmSync(root, { recursive: true, force: true });

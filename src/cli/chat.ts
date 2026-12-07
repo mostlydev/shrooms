@@ -1926,11 +1926,11 @@ export async function runChatSession(
       const recheckMs = hasActiveWork ? STATUS_REFRESH_MS : HEADLESS_IDLE_RECHECK_MS;
       if (nowMs - lastHeadlessFullRefresh < recheckMs) return false;
     }
-    lastHeadlessFullRefresh = nowMs;
-    lastHeadlessFingerprint = fingerprint;
     let snapshot: ServerSnapshot;
     try { snapshot = readServerSnapshot(resolveDataDir()); }
     catch { snapshot = { kind: "unavailable", reason: "state" }; }
+    lastHeadlessFullRefresh = nowMs;
+    lastHeadlessFingerprint = snapshot.kind === "unavailable" ? null : fingerprint;
     headless = routeHeadlessWorkers(snapshot, headlessLookups);
     const here = headlessInRoom(joined);
     for (const line of headlessTransitions(headlessHere, here)) print(sanitizeChatText(line));
@@ -2054,8 +2054,8 @@ export async function runChatSession(
     if (!selfId.startsWith("human:")) return;
     const stamp = roomDbStamp();
     if (!force && stamp !== null && stamp === lastAttentionStamp) return;
-    lastAttentionStamp = stamp;
     const next = runtime.commands.getHumanAttention({ room_id: roomId, human_id: selfId });
+    lastAttentionStamp = stamp;
     const changed = next.total !== attention.total || next.messages.map(event => event.event_seq).join(",") !== attention.messages.map(event => event.event_seq).join(",");
     const acknowledgementsChanged = next.acknowledged.join(",") !== [...humanAcknowledged].join(",");
     if (unreadReview !== null) {
