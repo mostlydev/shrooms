@@ -19,7 +19,7 @@ import { BOOT_STAGGER_MS, Server } from "../src/server/daemon.js";
 import type { ProcessInspection } from "../src/process-utils.js";
 import { NATIVE_EVENT_TEXT_MAX_BYTES } from "../src/native-wake.js";
 import { startIntakeServer } from "../src/server/intake.js";
-import { MEMBERSHIP_RECOVERY_MS, recordManagedGuard, listReleasedManagedGuards } from "../src/server/membership-gc.js";
+import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, recordManagedGuard, listReleasedManagedGuards } from "../src/server/membership-gc.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 import { FakeAdapter, type FakeHandle } from "./fixtures/server-fake.js";
@@ -788,10 +788,45 @@ describe("headless membership cleanup", () => {
     expect(store.worker("w1")?.desired).toBe("stopped");
     expect(store.auditRows("w1").map(row => row.action)).toContain("join_timeout");
     expect(store.auditRows("w1").some(row => row.action === "membership_stop")).toBe(false);
+    // The stop is shown: the worker is held, whether or not it was ever prompted.
+    expect(store.worker("w1")?.hold_reason).toBe("bootstrap_failed");
+    expect(store.db.prepare("SELECT COUNT(*) AS n FROM inputs").get()).toEqual({ n: 0 });
     store.setDesired("w1", "running", OP, new Date().toISOString(), true);
     await server.tick();
     expect(store.latestGeneration("w1")?.generation).toBe(2);
     expect(store.worker("w1")?.desired).toBe("running");
+  });
+
+  test("a running enrolment turn is given longer than the join window, up to its own limit", async () => {
+    const { store, server, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    expect(store.claimBootstrap("w1", "native-1", "enrol-1", 1, "t")).toBe(true);
+    handle.emit({ type: "turn_started", native_turn_id: "enrol", input_id: "enrol-1" });
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await server.tick();
+    expect(handle.stopped).toBe(false);
+    expect(store.worker("w1")).toMatchObject({ desired: "running", hold_reason: null });
+    advance(ENROLMENT_TURN_MS - MEMBERSHIP_RECOVERY_MS - 1);
+    await server.tick();
+    expect(handle.stopped).toBe(false);
+    advance(1);
+    await server.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")).toMatchObject({ desired: "stopped", hold_reason: "bootstrap_failed" });
+    expect(store.auditRows("w1").some(row => row.action === "join_timeout")).toBe(true);
+  });
+
+  test("an enrolment turn that ended without a join is timed out at the join window", async () => {
+    const { store, server, startWorker, advance } = await setup({ gcClock: true });
+    const handle = await startWorker();
+    expect(store.claimBootstrap("w1", "native-1", "enrol-1", 1, "t")).toBe(true);
+    handle.emit({ type: "turn_started", native_turn_id: "enrol", input_id: "enrol-1" });
+    handle.emit({ type: "turn_completed", native_turn_id: "enrol", outcome: "success" });
+    store.releaseHold("w1", "bootstrap_failed", "t");
+    advance(MEMBERSHIP_RECOVERY_MS);
+    await server.tick();
+    expect(handle.stopped).toBe(true);
+    expect(store.worker("w1")).toMatchObject({ desired: "stopped", hold_reason: "bootstrap_failed" });
   });
 
   test("a join that commits after the empty enrollment snapshot is not timed out", async () => {

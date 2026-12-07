@@ -522,8 +522,9 @@ export class ServerStore {
   /**
    * Reserves the one enrolment prompt for a native session.
    * A second call is refused. `replaceCompleted` is the exception: a resumed
-   * session whose last enrolment finished successfully, and which is not in
-   * the room, gets a new prompt. An uncertain attempt is never replaced.
+   * session that is not in the room, and whose last enrolment turn ended in an
+   * earlier generation, gets a new prompt, whether that turn succeeded or was
+   * cut short. An attempt whose delivery is uncertain is never replaced.
    */
   claimBootstrap(workerId: string, sessionId: string, inputId: string, generation: number, at: string,
     options?: { replaceCompleted?: boolean; replaceAny?: boolean }): boolean {
@@ -543,7 +544,7 @@ export class ServerStore {
         if (!options.replaceCompleted) return false;
         // The same generation's idle tick must not send the prompt again just because
         // membership dropped. Only a later generation may replace a completed one.
-        if (!prior || prior.state !== "completed" || prior.turn_outcome !== "success" || prior.generation >= generation) return false;
+        if (!prior || prior.state !== "completed" || prior.generation >= generation) return false;
         this.journalInput({ input_id: inputId, worker_id: workerId, generation, mode: "start_turn", source: "bootstrap", created_at: at });
         this.db.prepare("UPDATE bootstrap_sessions SET input_id = ?, attempted_at = ? WHERE worker_id = ? AND session_id = ?")
           .run(inputId, at, workerId, sessionId);
@@ -628,7 +629,11 @@ export class ServerStore {
     });
   }
 
-  /** A managed generation that never enrolled. A live sibling on the same host keeps the process. */
+  /**
+   * A managed generation that never enrolled. A live sibling on the same host
+   * keeps the process. The worker is left held, so the stop is shown with its
+   * reason and remedy.
+   */
   stopForJoinTimeout(target: { worker_id: string; generation: number; pid: number; process_started_at: string;
     desired_version: number }, at: string): boolean {
     return this.transaction(() => {
@@ -642,6 +647,7 @@ export class ServerStore {
       this.db.prepare(`UPDATE workers SET desired = 'stopped', desired_version = desired_version + 1,
         next_start_at = NULL WHERE worker_id = ?`).run(target.worker_id);
       this.audit(at, "server", "join_timeout", target.worker_id, { generation: target.generation, pid: target.pid });
+      this.hold(target.worker_id, "bootstrap_failed", at);
       return true;
     });
   }

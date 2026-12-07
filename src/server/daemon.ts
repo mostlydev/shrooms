@@ -17,7 +17,7 @@ import { keeperRemoteTitle, keeperServerLine } from "../keeper-open.js";
 import { checkWorkerExecutable, executableFailure } from "./executable.js";
 import { terminateKnownProcess, type ProcessInspector, type ProcessSignaler } from "../process-utils.js";
 import { displayText, safeDetail } from "./approval-detail.js";
-import { MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
+import { ENROLMENT_TURN_MS, MEMBERSHIP_RECOVERY_MS, sharedHostBlocks, sharingGenerations } from "./membership-gc.js";
 import { CRASH_LIMIT } from "./history.js";
 
 // The reconcile loop: it compares each worker's desired state with what is
@@ -1381,7 +1381,13 @@ export class Server {
     const started = generation ? Date.parse(generation.started_at) : NaN;
     if (!generation || generation.ended_at || generation.pid !== handle.pid ||
         generation.process_started_at?.trim() !== handle.processStartedAt.trim() ||
-        !Number.isFinite(started) || started + MEMBERSHIP_RECOVERY_MS > this.now().getTime()) return false;
+        !Number.isFinite(started)) return false;
+    // A harness may do slow work of its own, such as compacting a resumed
+    // conversation, before it runs the join. A running enrolment turn gets longer.
+    const enrolling = this.activeTurn.has(worker.worker_id) && Boolean(this.store.db.prepare(`SELECT 1 FROM inputs
+      WHERE worker_id = ? AND generation = ? AND source = 'bootstrap' AND state != 'completed'`)
+      .get(worker.worker_id, handle.generation));
+    if (started + (enrolling ? ENROLMENT_TURN_MS : MEMBERSHIP_RECOVERY_MS) > this.now().getTime()) return false;
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
     try {
       return this.bridge.withUnenrolled({
