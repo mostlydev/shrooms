@@ -101,7 +101,7 @@ In chat, address an agent with `@name`. The commands you will use most:
 | `/blockers` | Answer decisions the room needs from you. |
 | `/handoff` | Read the room’s logbook. |
 | `/keeper` | See the room’s keeper. `/keeper actions` unassigns it. |
-| `/archive`, `/restore`, `/delete` | Put a room away, bring it back, or delete an empty one. |
+| `/archive`, `/restore`, `/delete` | Close and archive a room, restore it, or delete it and its history. |
 | `/help` | List every chat command. |
 
 ## See every room in the portal
@@ -115,8 +115,8 @@ rooms portal
 ![The portal's Orrery theme: three rooms on their keepers' rings, with a list of four things that need the operator](docs/images/portal-orrery.png)
 
 - See which rooms are waiting on you, and answer a blocker or resume a held worker in place.
-- Message a room, one member, or a keeper.
-- Add a headless member to a room.
+- Message a room, one member, or its keeper privately.
+- Start a room from the dashed plus on a ring, or add a headless member to an existing room.
 - Start a keeper on the rooms server, or open one in Claude or Codex desktop.
 - Close or delete a whole room in one step, restore it, and stop or remove workers.
 

@@ -463,7 +463,7 @@ checkout; for a package that exists only on a linked worktree's branch, use its 
 a path suffix, or the room id.
 
 `tt room archive <room>` (also `tt archive <room>`) and `tt room remove [room]` accept a room
-id, name, or path. Use the id or folder name if the folder has been deleted. Ended and lost
+id, name, or path. Use the room id if the folder has been deleted. Ended and lost
 members are removed and named in the output without a separate confirmation. If members are
 running, or a server worker is queued, held, paused, or moving to a pane, the command previews
 what will happen and prints the same command with `--confirm TOKEN`.

@@ -271,13 +271,15 @@ In Orrery, workers without a circle are reachable from the room's **⋯** menu.
 | A server-run keeper has no **Open in Claude** link | Remote Control is off, still starting, or Claude declined it for this session. Hover the dot to see which. The keeper still works. |
 | "Not confirmed" after an action | The portal could not tell whether it went through. Check the room, then use **Try again** or **Retry**. |
 | The page stopped updating | The portal was stopped. Run `rooms portal` again; a tab from an earlier run cannot reconnect. A restart from the header is the exception: that page reconnects by itself. |
-| The page still shows the old version after an update | The portal keeps running the build it started with. Click **Restart on …** in the header. |
+| The page still shows the old version after an update | The portal keeps running the build it started with. Click **Restart on …** if offered, or stop and reopen `rooms portal`. |
+| A held delivery has a command but no **Send ack reminder…** button | The rooms server is stopped, it is running an older build, or the worker’s folder no longer routes to the room with the held delivery. Use the command shown when appropriate, or start or restart the server on the updated build. A non-idle worker does not show a held-delivery row. |
 | No **Restart portal** button | The theme is read-only, the portal runs from the standalone binary, or it was started with `TT_PORTAL_NO_RESTART=1`. Stop it and run `rooms portal` again. |
 | No **Update** button | shrooms is not running from a git checkout (use `rooms update`), or the portal cannot restart itself (see the row above). |
 | **Update** is off | The panel says why: the rooms server is not installed as a service, runs from another installation, or this is not macOS. Run `rooms server install` from this checkout, or update in a terminal. |
 | The update check refuses | The checkout has uncommitted changes to tracked files, is not on the main branch, or has commits its remote does not. Sort that out in a terminal, then check again. |
 | "The rooms server did not come back on the new build" | The earlier build was put back and the server restarted on it. Read the server's log (`rooms server logs`), fix the cause, then check again. |
 
-What the portal cannot do: answer a worker's permission prompt, change a worker's permissions,
-start the rooms server, install or update shrooms, or run commands. Use the terminal for those.
+The portal cannot answer a worker's permission prompt, change a worker's permissions,
+start or install the rooms server, or run arbitrary commands. Updating from the portal
+is available only through the [supported source-checkout flow](#update-and-restart).
 [Command reference](reference.md)
