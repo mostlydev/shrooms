@@ -9,6 +9,7 @@ import { folderMissing } from "../server/snapshot.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { createHash } from "node:crypto";
 import type { BuildInfo } from "../build-info.js";
+import type { PortalUpdater } from "./update.js";
 import { TalkingStickCommands } from "../commands.js";
 import { isProtocolError, isSqliteBusy, ProtocolError } from "../errors.js";
 import { createChatIdentity, deriveHumanCliIdentity } from "../identity.js";
@@ -49,7 +50,11 @@ const actionInfo = {
   "worker.pause": true,
   "worker.stop": true,
   "worker.remove": true,
-  "portal.restart": false
+  "portal.restart": false,
+  "portal.update.check": false,
+  "portal.update.build": false,
+  "portal.update.install": true,
+  "portal.update.discard": false
 } as const;
 type ActionName = keyof typeof actionInfo;
 
@@ -67,6 +72,8 @@ export interface PortalRuntime {
   build: BuildInfo;
   diskBuild: () => BuildInfo;
   restart?: (build: string) => void | Promise<void>;
+  /** Updates the checkout this portal runs from. Absent where the installation is not one. */
+  update?: PortalUpdater;
 }
 
 export function actionFailure(status: number, code: string, message: string): PortalActionReply {
@@ -106,6 +113,9 @@ type ActionInput =
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
   | { name: "portal.restart"; args: { build: string } }
+  | { name: "portal.update.check"; args: Record<string, never> }
+  | { name: "portal.update.build" | "portal.update.discard"; args: { to: string } }
+  | { name: "portal.update.install"; args: { from: string; to: string; confirm: string } }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
 
@@ -122,6 +132,13 @@ function string(args: Args, key: string, max = 256): string {
   if (typeof value !== "string" || !value.length || value.length > max || value.includes("\0")) {
     throw new ProtocolError("invalid_input", `${key} must be a non-empty string of at most ${max} characters.`);
   }
+  return value;
+}
+
+/** A full commit id and nothing else: the only shape an update action accepts for a commit. */
+function commit(args: Args, key: string): string {
+  const value = string(args, key, 64);
+  if (!/^[0-9a-f]{40,64}$/.test(value)) throw new ProtocolError("invalid_input", `${key} must be a full commit id.`);
   return value;
 }
 
@@ -254,6 +271,24 @@ function parseRequest(name: ActionName, value: unknown): Request {
     case "portal.restart": {
       const args = object(root.args, ["build"]);
       input = { name, args: { build: string(args, "build", 200) } };
+      break;
+    }
+    case "portal.update.check": {
+      object(root.args, []);
+      input = { name, args: {} };
+      break;
+    }
+    case "portal.update.build":
+    case "portal.update.discard": {
+      const args = object(root.args, ["to"]);
+      input = { name, args: { to: commit(args, "to") } };
+      break;
+    }
+    case "portal.update.install": {
+      const args = object(root.args, ["from", "to", "confirm"]);
+      const confirm = string(args, "confirm", 16);
+      if (!/^[0-9a-f]{16}$/.test(confirm)) throw new ProtocolError("invalid_input", "Invalid confirm.");
+      input = { name, args: { from: commit(args, "from"), to: commit(args, "to"), confirm } };
       break;
     }
     case "worker.remove": {
@@ -482,11 +517,22 @@ export class PortalActions {
       }
       // The operator restarts onto the build they were shown. A different one on disk is shown first.
       const disk = portal.diskBuild();
+      if (portal.update?.installing()) {
+        throw new ProtocolError("target_active", "An update is being installed. The portal restarts by itself when it is done.");
+      }
       if (disk.id !== input.args.build) {
         throw new ProtocolError("invalid_input", "The build on disk changed. Look at what is there now, then restart.");
       }
       await portal.restart(disk.id);
       return { restarting: true, from: portal.build.label, to: disk.label };
+    }
+    if (input.name === "portal.update.check" || input.name === "portal.update.build" ||
+        input.name === "portal.update.discard" || input.name === "portal.update.install") {
+      const update = this.portal?.update;
+      if (!update) throw new ProtocolError("unknown_target", "This installation is not updated from the portal.");
+      if (input.name === "portal.update.check") return update.check();
+      if (input.name === "portal.update.install") return update.install(input.args);
+      return input.name === "portal.update.build" ? update.build(input.args.to) : update.discard(input.args.to);
     }
     if (input.name === "room.invite") {
       const { room_id, harness, worker_id, worker_action, restricted, event_seq } =

@@ -37,7 +37,11 @@
       "room.restore",
       "member.remove",
       "keeper.unassign",
-      "portal.restart"
+      "portal.restart",
+      "portal.update.check",
+      "portal.update.build",
+      "portal.update.install",
+      "portal.update.discard"
     ]
   }
 }

@@ -559,6 +559,7 @@
     handoffApplied: false,
     themeError: "",
     portalRestart: { pending: false, launch: null, note: "" },
+    portalUpdate: { open: false, pending: false, note: "", confirm: null },
     roomId: null,
     keeperAlias: null,
     memberId: null,
@@ -1712,12 +1713,21 @@
     }
     portalBuildEl.hidden = false;
     portalBuildEl.textContent = "";
+    var restart = ui.portalRestart;
+    // Everything that comes and goes or changes width sits to the left of the Restart button, so the
+    // button never moves under the pointer: a note about the last restart, the build, then Update.
+    if (restart.note) {
+      var note = el("span", "portal-build-note", restart.note);
+      note.setAttribute("role", "status");
+      note.title = restart.note;
+      portalBuildEl.appendChild(note);
+    }
     var label = el("span", "portal-build-label", str(build.label));
     label.title = "The build this portal is running";
     keep(label, "portal-build:label");
     portalBuildEl.appendChild(label);
+    renderPortalUpdate(info.update);
     var item = list(info.menu).find(function (entry) { return entry && entry.action === "portal.restart"; });
-    var restart = ui.portalRestart;
     // A restart on the same build keeps this page: the new portal's first snapshot ends the wait.
     if (restart.pending && restart.launch && data.launch && data.launch !== restart.launch) restart.pending = false;
     if (item && catalogueEntry("portal.restart")) {
@@ -1744,12 +1754,127 @@
       });
       portalBuildEl.appendChild(button);
     }
-    if (restart.note) {
-      var note = el("span", "portal-build-note", restart.note);
-      note.setAttribute("role", "status");
-      note.title = restart.note;
-      portalBuildEl.appendChild(note);
+  }
+
+  var UPDATE_BUTTON = { checking: "Checking…", available: "Update available", building: "Building…", ready: "Update ready",
+    installing: "Installing…", failed: "Update failed" };
+  var UPDATE_LOG_LINES = 14;
+  var UPDATE_SUBJECTS = 5;
+
+  /**
+   * Update and restart: check, build apart from what is running, then install after one confirmation.
+   * The steps and their words come from the portal; this draws them and asks before installing.
+   */
+  function renderPortalUpdate(update) {
+    var view = ui.portalUpdate;
+    if (!update || !catalogueEntry("portal.update.check")) { view.open = false; return; }
+    var phase = str(update.phase);
+    var toggle = el("button", "portal-build-btn" + (phase === "available" || phase === "ready" ? " is-newer" : "") +
+      (phase === "failed" ? " is-failed" : ""), UPDATE_BUTTON[phase] || "Update");
+    toggle.type = "button";
+    toggle.title = "Update shrooms from its checkout and restart the rooms server";
+    toggle.setAttribute("aria-expanded", view.open ? "true" : "false");
+    keep(toggle, "portal-update:toggle");
+    toggle.addEventListener("click", function () { view.open = !view.open; view.confirm = null; render(); });
+    portalBuildEl.appendChild(toggle);
+    if (!view.open) return;
+
+    var panel = el("div", "portal-update");
+    panel.setAttribute("role", "region");
+    panel.setAttribute("aria-label", "Update");
+    panel.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape") return;
+      view.open = false; view.confirm = null;
+      render();
+      var back = keyed.get("portal-update:toggle");
+      if (back && typeof back.focus === "function") back.focus();
+    });
+    var menu = list(update.menu).filter(Boolean);
+    var blocked = menu.find(function (entry) { return entry.enabled !== true && str(entry.reason) && str(entry.reason) !== "Working"; });
+    var words = str(update.message) || (blocked ? str(blocked.reason) + "."
+      : phase === "checking" ? "Checking the main branch…" : "Check whether the main branch has something newer.");
+    var message = el("p", "portal-update-message" + (phase === "failed" ? " is-failed" : ""), words);
+    message.setAttribute("role", "status");
+    panel.appendChild(message);
+
+    if (str(update.from) && str(update.to)) {
+      var count = Number(update.commits) || 0;
+      panel.appendChild(el("p", "portal-update-range", str(update.from).slice(0, 7) + " → " + str(update.to).slice(0, 7) +
+        (count ? " · " + plural(count, "commit", "commits") : "")));
+      var subjects = list(update.subjects).map(str).filter(Boolean);
+      if (subjects.length) {
+        var ul = el("ul", "portal-update-subjects");
+        subjects.slice(0, UPDATE_SUBJECTS).forEach(function (subject) { ul.appendChild(el("li", null, subject)); });
+        if (count > UPDATE_SUBJECTS) ul.appendChild(el("li", "is-more", "and " + (count - UPDATE_SUBJECTS) + " more"));
+        panel.appendChild(ul);
+      }
     }
+    var log = str(update.log).replace(/\s+$/, "");
+    if (log) {
+      var pre = el("pre", "portal-update-log", log.split("\n").slice(-UPDATE_LOG_LINES).join("\n").replace(/^\s+/, ""));
+      pre.setAttribute("aria-label", "Build output");
+      panel.appendChild(pre);
+    }
+
+    var act = function (item, options) {
+      view.pending = true;
+      view.note = "";
+      render();
+      Promise.resolve(Portal.act(str(item.action), item.args || {}, options || {})).then(function (answer) {
+        view.pending = false;
+        view.note = answer && answer.ok === true ? "" : (answer && str(answer.message)) || "The portal did not answer.";
+        render();
+      });
+    };
+    var install = menu.find(function (entry) { return entry.action === "portal.update.install"; });
+    // The confirmation is for exactly what was shown: when the busy workers change, it is asked again.
+    if (view.confirm && (!install || str(install.args && install.args.confirm) !== view.confirm)) view.confirm = null;
+    var row = el("div", "portal-update-actions");
+    if (view.confirm && install) {
+      var ask = el("p", "portal-update-confirm", str(install.effect) + "? " + str(install.note));
+      panel.appendChild(ask);
+      var yes = el("button", "portal-update-btn is-primary", "Install and restart");
+      yes.type = "button";
+      yes.disabled = view.pending || install.enabled !== true;
+      keep(yes, "portal-update:confirm");
+      yes.addEventListener("click", function () { view.confirm = null; act(install, { confirmed: true }); });
+      var no = el("button", "portal-update-btn", "Cancel");
+      no.type = "button";
+      keep(no, "portal-update:cancel");
+      no.addEventListener("click", function () { view.confirm = null; render(); });
+      row.appendChild(yes);
+      row.appendChild(no);
+    } else {
+      menu.forEach(function (item) {
+        var name = str(item.action);
+        if (!catalogueEntry(name)) return;
+        var button = el("button", "portal-update-btn" + (name === "portal.update.install" || name === "portal.update.build" ? " is-primary" : ""),
+          str(item.label));
+        button.type = "button";
+        button.disabled = view.pending || item.enabled !== true;
+        button.title = [str(item.effect), str(item.reason) || str(item.note)].filter(Boolean).join(". ");
+        keep(button, "portal-update:" + name);
+        button.addEventListener("click", function () {
+          if (name === "portal.update.install") { view.confirm = str(item.args && item.args.confirm); view.note = ""; render(); return; }
+          act(item, {});
+        });
+        row.appendChild(button);
+      });
+      var hint = menu.find(function (entry) { return entry.action === "portal.update.build" && str(entry.note); });
+      if (hint) panel.appendChild(el("p", "portal-update-hint", str(hint.note)));
+    }
+    if (row.children.length) panel.appendChild(row);
+    if (view.note) {
+      var refused = el("p", "portal-update-message is-failed", view.note);
+      refused.setAttribute("role", "status");
+      panel.appendChild(refused);
+    }
+    var last = update.last;
+    if (last && str(last.message)) {
+      panel.appendChild(el("p", "portal-update-last" + (last.ok === true ? "" : " is-failed"),
+        "Last time: " + str(last.message) + (str(last.at) ? " (" + str(last.at).slice(0, 16).replace("T", " ") + " UTC)" : "")));
+    }
+    portalBuildEl.appendChild(panel);
   }
 
   function renderThemeSwitch() {

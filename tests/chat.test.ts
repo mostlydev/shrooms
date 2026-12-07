@@ -33,6 +33,7 @@ import { prepareServerRoot, serverRootFor } from "../src/server/root.js";
 import { serverPaths } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
+import { updateResultPath } from "../src/update-status.js";
 import { createHeadlessLookups, routeHeadlessWorkers, unopenedHeadlessRooms } from "../src/cli/chat-server.js";
 import { RoomNavigator } from "../src/cli/room-navigator.js";
 
@@ -1500,6 +1501,11 @@ describe("headless workers in chat", () => {
     cleanups.push(() => store.close());
     // A live owner, so running workers aren't reported as a stopped server.
     fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt() }));
+    // The server says which build it runs; the portal left word of its last update.
+    fs.writeFileSync(paths.build, JSON.stringify({ pid: process.pid, process_started_at: getCurrentProcessStartedAt(),
+      build: { id: "running", label: "0.1.0 · aaaaaaa", version: "0.1.0", commit: "a".repeat(40) } }));
+    fs.writeFileSync(updateResultPath(dataDir), JSON.stringify({ at: "2026-12-07T09:00:00.000Z", ok: true,
+      from: "a".repeat(40), to: "b".repeat(40), message: "Updated from aaaaaaa to bbbbbbb." }));
     store.addWorker({ worker_id: "held1", harness: "claude", cwd, permissions: { harness: "claude", mode: "default" }, env: [] }, "human:op", "t");
     store.hold("held1", "auth_required", "t");
     store.addWorker({ worker_id: "coder", harness: "codex", cwd, permissions: { harness: "codex", sandbox: "read-only", approval: "on-request" },
@@ -1522,6 +1528,9 @@ describe("headless workers in chat", () => {
       await until(() => state.transcript.includes("Headless workers here"));
       expect(state.transcript).toContain("held1 (claude) · held: auth_required · not joined → tt server resume held1");
       expect(state.transcript).toMatch(/coder \(codex\) · ready · joined as \S+/);
+      // The update itself is started from the portal; chat shows which build runs and how the last one went.
+      expect(state.transcript).toMatch(/Server build: 0\.1\.0 · aaaaaaa · installed: \S.* \(runs after the server restarts\)/);
+      expect(state.transcript).toContain("Last update from the portal: Updated from aaaaaaa to bbbbbbb. (2026-12-07 09:00 UTC)");
       expect(state.transcript.match(/\(headless\)/g)).toHaveLength(1);
       expect(state.transcript).not.toMatch(/peer[^,\n]*\(headless\)/);
       store.hold("coder", "crash_loop", "later");

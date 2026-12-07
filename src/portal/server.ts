@@ -5,6 +5,8 @@ import path from "node:path";
 import { isProtocolError } from "../errors.js";
 import { PORTAL_ACTIONS, PortalActions, actionFailure, type PortalActionReply, type PortalRuntime } from "./actions.js";
 import { readBuildInfo, type BuildInfo } from "../build-info.js";
+import { isPlainCheckout } from "../checkout-update.js";
+import { PortalUpdater } from "./update.js";
 import { listPortalFolders } from "./folders.js";
 import { PORTAL_API, readPortalProfile } from "../portal-model.js";
 import {
@@ -59,6 +61,8 @@ export interface PortalServerOptions {
   restart?: (build: string) => void | Promise<void>;
   /** Keep the test listener private until the supervisor activates it. */
   staged?: boolean;
+  /** Updates the checkout this portal runs from. Made for this installation when the portal can restart itself. */
+  updater?: PortalUpdater | null;
   /** The build this process loaded and the one on disk now. Defaults to this installation's. */
   build?: BuildInfo;
   readDiskBuild?: () => BuildInfo;
@@ -261,6 +265,11 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     diskBuild: options.readDiskBuild ?? (() => readBuildInfo()),
     ...(options.restart ? { restart: options.restart } : {})
   };
+  const updater = options.updater !== undefined ? options.updater
+    : options.restart && isPlainCheckout(resolvePackageRoot())
+      ? new PortalUpdater({ root: resolvePackageRoot(), dataDir: options.dataDir,
+        restartPortal: () => options.restart!(runtime.diskBuild().id) }) : null;
+  if (updater) runtime.update = updater;
   const buildView = (build: BuildInfo) => ({ id: build.id, label: build.label, version: build.version, commit: build.commit });
   // The portal itself, for every theme: what it runs, whether a different build is on disk, and what can be done.
   const portalView = () => {
@@ -269,8 +278,11 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     return {
       build: buildView(runtime.build),
       disk_build: changed ? buildView(disk) : null,
+      update: updater ? updater.view() : null,
       menu: runtime.restart ? [{
-        action: "portal.restart", args: { build: disk.id }, label: "Restart portal", enabled: true, reason: null,
+        action: "portal.restart", args: { build: disk.id }, label: "Restart portal",
+        // An install swaps the build on disk before the server runs it: a restart then would cut the install short.
+        enabled: !updater?.installing(), reason: updater?.installing() ? "Update installing" : null,
         effect: changed ? `Restart the portal on ${disk.label}` : "Restart the portal",
         note: "This page reconnects by itself. Rooms, workers and the rooms server are not touched."
       }] : []

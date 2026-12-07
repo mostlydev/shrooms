@@ -338,6 +338,31 @@ export function workerTotals(workers: ReadonlyArray<Pick<ServerWorkerStatus, "de
   };
 }
 export type ServerDaemonStatus = "running" | "stopped" | "unknown";
+
+export interface ServerBuild { id: string; label: string; version: string; commit: string | null }
+
+/**
+ * The build the running server says it loaded, or null when no server is
+ * running or it is one that does not say. The record counts only for the
+ * process that holds the server's lock, so a file left by an earlier server
+ * is never mistaken for this one's.
+ */
+export function readServerBuild(stateDir: string): { pid: number; build: ServerBuild } | null {
+  const owner = readServerOwnerLock(path.join(stateDir, "owner.lock"));
+  if (owner === "missing" || owner === "unknown") return null;
+  try {
+    const record = JSON.parse(fs.readFileSync(path.join(stateDir, "build.json"), "utf8")) as {
+      pid?: unknown; process_started_at?: unknown; build?: Partial<ServerBuild> | null } | null;
+    const build = record?.build;
+    if (record?.pid !== owner.pid || typeof record.process_started_at !== "string" ||
+        record.process_started_at.trim() !== owner.process_started_at.trim() ||
+        !build || typeof build.id !== "string" || typeof build.label !== "string" || typeof build.version !== "string") return null;
+    return { pid: owner.pid, build: { id: build.id, label: build.label, version: build.version,
+      commit: typeof build.commit === "string" ? build.commit : null } };
+  } catch {
+    return null;
+  }
+}
 export type ServerSnapshot =
   | { kind: "none" }
   | { kind: "needs_migration" }

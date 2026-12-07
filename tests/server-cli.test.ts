@@ -10,6 +10,9 @@ import { ServerStore } from "../src/server/state.js";
 import { launchAgentPath, launchAgentPlist, installLaunchAgent, parseLaunchAgentPlist, serverProgram, uninstallLaunchAgent } from "../src/server/launchd.js";
 import { createFileLog, rotateLog, runServer, serverPaths, systemProcessLiveness, LOG_ROTATE_BYTES } from "../src/server/run.js";
 import { BOOT_STAGGER_MS, readServerOwnerLock } from "../src/server/daemon.js";
+import { readBuildInfo } from "../src/build-info.js";
+import { readServerBuild } from "../src/server/snapshot.js";
+import { readUpdateStatus, updateResultPath, updateStatusLines } from "../src/update-status.js";
 import { resolveBindSocketPath } from "../src/server/socket-path.js";
 import { FakeAdapter } from "./fixtures/server-fake.js";
 import { prepareServerRoot, serverRootFor, workerStateDirectory } from "../src/server/root.js";
@@ -276,7 +279,8 @@ describe("controls", () => {
         folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
         generation: { generation: 1, state: "idle", pid: 12, session_id: "session", started_at: "started", ended_at: null, last_model_activity_at: null }
       }],
-      recent_requests: []
+      recent_requests: [],
+      update: { server_build: null, installed_build: expect.any(Object), prepared: null, last: null }
     });
     store().journalInput({ input_id: "in1", worker_id: "w1", generation: 1, mode: "start_turn", source: "tt_envelope", created_at: "started", batch_token: "bt1" });
     expect(await runText(["status"])).toContain("1 waiting");
@@ -913,6 +917,52 @@ test("a database that can't open after taking ownership still releases it", asyn
   fs.mkdirSync(paths.database, { recursive: true });
   await expect(runServer({ dataDir, adapters: {}, processLiveness: () => "alive", log: () => {} })).rejects.toThrow();
   expect(fs.existsSync(paths.lock)).toBe(false);
+});
+
+test("a running server says which build it loaded, and status reports it with the last update from the portal", async () => {
+  const { dataDir, run, runText } = setup();
+  const controller = new AbortController();
+  const running = runServer({ dataDir, adapters: {}, signal: controller.signal, log: () => {} });
+  const paths = serverPaths(serverRootFor(dataDir).dir);
+  try {
+    const deadline = Date.now() + 3_000;
+    while (!readServerBuild(serverRootFor(dataDir).dir) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+    const installed = readBuildInfo();
+    expect(readServerBuild(serverRootFor(dataDir).dir)).toEqual({ pid: process.pid,
+      build: { id: installed.id, label: installed.label, version: installed.version, commit: installed.commit } });
+    expect(fs.statSync(paths.build).mode & 0o777).toBe(0o600);
+    const alive = { liveness: () => "alive" as const };
+    expect(readUpdateStatus(dataDir, alive)).toMatchObject({ server_build: { id: installed.id }, installed_build: { id: installed.id }, last: null });
+    expect(updateStatusLines(readUpdateStatus(dataDir, alive))).toEqual([`Server build: ${installed.label}`]);
+
+    // A record that belongs to another process is not this server's.
+    const record = JSON.parse(fs.readFileSync(paths.build, "utf8")) as { pid: number };
+    fs.writeFileSync(paths.build, JSON.stringify({ ...record, pid: record.pid + 1 }));
+    expect(readServerBuild(serverRootFor(dataDir).dir)).toBeNull();
+    fs.writeFileSync(paths.build, JSON.stringify(record));
+
+    // A newer build on disk, and how the last update went, are said in the same place.
+    fs.writeFileSync(updateResultPath(dataDir), JSON.stringify({ at: "2026-12-07T09:00:00.000Z", ok: false, from: "a".repeat(40),
+      to: "b".repeat(40), message: "npm run build failed." }));
+    const status = { ...readUpdateStatus(dataDir, alive), installed_build: { id: "other", label: "9.9.9 · bbbbbbb", version: "9.9.9", commit: "b".repeat(40) },
+      prepared: "c".repeat(40) };
+    expect(updateStatusLines(status)).toEqual([
+      `Server build: ${installed.label} · installed: 9.9.9 · bbbbbbb (runs after the server restarts)`,
+      "Update built and waiting: ccccccc. Install it from the portal.",
+      "Last update from the portal: npm run build failed. (2026-12-07 09:00 UTC)"
+    ]);
+    const text = await runText(["status"], {}, alive);
+    expect(text).toContain(`Server build: ${installed.label}`);
+    expect(text).toContain("Last update from the portal: npm run build failed. (2026-12-07 09:00 UTC)");
+    expect((await run(["status"], {}, null, alive)).update).toMatchObject({ server_build: { label: installed.label }, prepared: null,
+      last: { ok: false, message: "npm run build failed." } });
+  } finally {
+    controller.abort();
+    await running;
+  }
+  // The stopped server leaves no claim about what runs.
+  expect(fs.existsSync(paths.build)).toBe(false);
+  expect(readUpdateStatus(dataDir, { liveness: () => "alive" }).server_build).toBeNull();
 });
 
 test("an idle client on the intake socket can't hold shutdown open", async () => {

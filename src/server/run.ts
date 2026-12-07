@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { writeFileAtomic } from "../atomic-write.js";
+import { readBuildInfo } from "../build-info.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
@@ -31,6 +33,8 @@ export function serverPaths(stateDir: string) {
     /** Pre-0.45 socket path inside the state root; used for legacy cutover and mixed-version reads only. */
     legacySocket: path.join(dir, "intake.sock"),
     lock: path.join(dir, "owner.lock"),
+    /** The build the running server loaded, with the process it belongs to. */
+    build: path.join(dir, "build.json"),
     log: path.join(dir, "logs", "daemon.log"),
     /** Only what escapes the daemon's own log, such as a crash; launchd holds it open. */
     launchdLog: path.join(dir, "logs", "launchd.log")
@@ -109,6 +113,13 @@ export async function runServer(options: RunServerOptions): Promise<void> {
   // Everything opened after the lock registers its cleanup, so any failure,
   // at startup or later, closes it all and releases ownership, newest first.
   const cleanups: Array<() => unknown> = [() => lock.release()];
+  // Says which build this process loaded, so an update can tell that the restarted server runs the new one.
+  try {
+    const build = readBuildInfo();
+    writeFileAtomic(paths.build, `${JSON.stringify({ ...ownerSelf, build: { id: build.id, label: build.label,
+      version: build.version, commit: build.commit } })}\n`, 0o600);
+    cleanups.push(() => fs.rmSync(paths.build, { force: true }));
+  } catch { /* the server runs without saying what it is */ }
   let stopping = false;
   let timer: NodeJS.Timeout | null = null;
   try {

@@ -15,6 +15,9 @@ import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 
 import { serverPaths } from "../src/server/run.js";
 import { ServerStore } from "../src/server/state.js";
+import { readBuildInfo } from "../src/build-info.js";
+import { PortalUpdater } from "../src/portal/update.js";
+import { updateCheckoutFixture } from "./fixtures/update-checkout.js";
 
 const AT = "2026-12-05T10:00:00.000Z";
 const HOST = "fixture-host";
@@ -1939,14 +1942,14 @@ test("the portal reports its build to every theme and announces a different buil
   const { dataDir } = makeFixture();
   let disk = buildFixture("one", "1.2.3 · aaaaaaa");
   const portal = await startServer(dataDir, { build: buildFixture("one", "1.2.3 · aaaaaaa"), readDiskBuild: () => disk,
-    restart: () => {}, streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
+    restart: () => {}, updater: null, streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
   const headers = { Host: portal.host, "X-Portal-Token": portal.token };
   const meta = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/meta", headers })).body);
   expect(meta.build).toEqual({ id: "one", label: "1.2.3 · aaaaaaa", version: "1.2.3", commit: null });
   expect(meta.catalogue.actions).toContainEqual({ name: "portal.restart", confirm: false });
   const snapshot = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body);
   // Basic declares no actions and still learns what it runs on.
-  expect(snapshot.portal).toEqual({ build: meta.build, disk_build: null, menu: [{
+  expect(snapshot.portal).toEqual({ build: meta.build, disk_build: null, update: null, menu: [{
     action: "portal.restart", args: { build: "one" }, label: "Restart portal", enabled: true, reason: null,
     effect: "Restart the portal", note: "This page reconnects by itself. Rooms, workers and the rooms server are not touched." }] });
 
@@ -1964,7 +1967,7 @@ test("portal.restart restarts onto the build that was shown and is not offered w
   const orrery = resolveBuiltinThemeByName("orrery");
   let disk = buildFixture("two");
   const restart = vi.fn();
-  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk, restart });
+  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk, restart, updater: null });
   const post = (target: PortalServerHandle, data: unknown) => rawRequest(target.port, { method: "POST", path: "/api/v1/actions/portal.restart",
     headers: { Host: target.host, "X-Portal-Token": target.token, "Content-Type": "application/json", Origin: target.url },
     body: JSON.stringify(data) });
@@ -1993,7 +1996,92 @@ test("portal.restart restarts onto the build that was shown and is not offered w
   expect(JSON.parse(refused.body).message).toMatch(/cannot restart itself/);
 
   // The read-only theme never declared the action.
-  const basic = await startServer(dataDir, { build: buildFixture("one"), readDiskBuild: () => disk, restart });
+  const basic = await startServer(dataDir, { build: buildFixture("one"), readDiskBuild: () => disk, restart, updater: null });
   expect(JSON.parse((await post(basic, { request_id: "basic", args: { build: "two" } })).body)).toMatchObject({ code: "undeclared_action" });
   expect(restart).toHaveBeenCalledTimes(1);
+});
+
+test("the update actions drive one updater: check, build, a confirmed install, and nothing where it cannot run", async () => {
+  const { dataDir } = makeFixture();
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const scratch: string[] = [];
+  cleanups.push(() => { for (const dir of scratch) fs.rmSync(dir, { recursive: true, force: true }); });
+  const checkout = updateCheckoutFixture(scratch);
+  const from = checkout.head();
+  const restarts: string[] = [];
+  let serverPid = 100;
+  let server = { id: readBuildInfo(checkout.root).id, pid: serverPid };
+  // The server restart waits here, so the test can act while the install is under way.
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const restartPortal = vi.fn();
+  const updater = new PortalUpdater({ root: checkout.root, dataDir, restartPortal, platform: "darwin",
+    readServerProgram: () => [process.execPath, path.join(checkout.root, "dist", "cli.js"), "server", "run"],
+    restartServer: async () => { await held; server = { id: readBuildInfo(checkout.root).id, pid: ++serverPid }; restarts.push(server.id); },
+    readServerBuild: () => server, readActivity: () => ({ busy: ["claude-a"], running: 1 }), serverWaitMs: 300, pollMs: 10 });
+  const portalRestarted = vi.fn();
+  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), restart: portalRestarted, updater,
+    streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
+  const headers = { Host: portal.host, "X-Portal-Token": portal.token, "Content-Type": "application/json", Origin: portal.url };
+  let request = 0;
+  const post = async (name: string, args: unknown, confirmed = false) => {
+    const answer = await rawRequest(portal.port, { method: "POST", path: `/api/v1/actions/${name}`, headers,
+      body: JSON.stringify({ request_id: `update-${++request}`, args, ...(confirmed ? { confirmed: true } : {}) }) });
+    return { status: answer.status, body: JSON.parse(answer.body) };
+  };
+  const update = async () => JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body).portal.update;
+  const until = async (phase: string) => {
+    for (let i = 0; i < 600 && (await update()).phase !== phase; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    expect((await update()).phase).toBe(phase);
+  };
+
+  const meta = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/meta", headers })).body);
+  expect(meta.catalogue.actions).toEqual(expect.arrayContaining([
+    { name: "portal.update.check", confirm: false }, { name: "portal.update.build", confirm: false },
+    { name: "portal.update.install", confirm: true }, { name: "portal.update.discard", confirm: false }]));
+  expect(await update()).toMatchObject({ phase: "idle", menu: [{ action: "portal.update.check", enabled: true }] });
+
+  const to = checkout.publish("Second", () => checkout.pack("1.0.1"));
+  expect(await post("portal.update.check", {})).toEqual({ status: 200, body: { ok: true, result: { phase: "available", message: "1 new commit on origin/master." } } });
+  // Arguments are exact: a full commit, nothing extra.
+  expect((await post("portal.update.build", { to: "master" })).status).toBe(400);
+  expect((await post("portal.update.build", { to, extra: 1 })).status).toBe(400);
+  expect((await post("portal.update.check", { fetch: false })).status).toBe(400);
+  expect(await post("portal.update.build", { to })).toMatchObject({ status: 200, body: { result: { phase: "building" } } });
+  await until("ready");
+
+  const install = (await update()).menu[0] as { action: string; args: { from: string; to: string; confirm: string }; note: string };
+  expect(install).toMatchObject({ action: "portal.update.install", args: { from, to } });
+  expect(install.note).toMatch(/^Interrupts claude-a mid-turn\. 1 running worker restarts in the same session\./);
+  // Installing needs the operator's confirmation, and the confirmation that was shown.
+  expect(await post("portal.update.install", install.args)).toMatchObject({ status: 409, body: { code: "confirmation_required" } });
+  expect((await post("portal.update.install", { ...install.args, confirm: "0".repeat(16) }, true)).status).toBe(400);
+  expect((await post("portal.update.install", { from, to }, true)).status).toBe(400);
+  expect(restarts).toEqual([]);
+  expect(checkout.head()).toBe(from);
+  expect(await post("portal.update.install", install.args, true)).toMatchObject({ status: 200, body: { result: { phase: "installing" } } });
+  // The new build is on disk but the server does not run it yet: Restart portal is off and refused, so it cannot cut the install short.
+  await until("installing");
+  const during = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body).portal;
+  expect(during.menu).toMatchObject([{ action: "portal.restart", enabled: false, reason: "Update installing" }]);
+  const early = await post("portal.restart", during.menu[0].args);
+  expect(early).toMatchObject({ status: 409, body: { code: "target_active", message: expect.stringMatching(/update is being installed/) } });
+  expect(portalRestarted).not.toHaveBeenCalled();
+  release();
+  await until("idle");
+  expect(checkout.head()).toBe(to);
+  expect(restarts).toEqual([readBuildInfo(checkout.root).id]);
+  expect(restartPortal).toHaveBeenCalledTimes(1);
+  expect((await update()).last).toMatchObject({ ok: true, from, to });
+
+  // A portal with no updater shows no update section and refuses the actions; the read-only theme never declared them.
+  const none = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), restart: () => {}, updater: null });
+  const refused = await rawRequest(none.port, { method: "POST", path: "/api/v1/actions/portal.update.check",
+    headers: { ...headers, Host: none.host, "X-Portal-Token": none.token, Origin: none.url }, body: JSON.stringify({ request_id: "none", args: {} }) });
+  expect(refused.status).toBe(409);
+  expect(JSON.parse(refused.body).message).toBe("This installation is not updated from the portal.");
+  const basic = await startServer(dataDir, { build: buildFixture("one"), restart: () => {}, updater });
+  const undeclared = await rawRequest(basic.port, { method: "POST", path: "/api/v1/actions/portal.update.check",
+    headers: { ...headers, Host: basic.host, "X-Portal-Token": basic.token, Origin: basic.url }, body: JSON.stringify({ request_id: "basic", args: {} }) });
+  expect(JSON.parse(undeclared.body)).toMatchObject({ code: "undeclared_action" });
 });

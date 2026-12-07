@@ -1,3 +1,4 @@
+import { readUpdateStatus, updateStatusLines } from "../update-status.js";
 import { randomUUID } from "node:crypto";
 import { chatManagementKey, renderChatManagement, type ChatManagementItem, type ChatManagementMenu } from "./chat-management.js";
 import { PortalActions, PORTAL_ACTIONS } from "../portal/actions.js";
@@ -1867,7 +1868,9 @@ export async function runChatSession(
         "  Steer with /worker steer <worker> [--interrupt] <text>.",
         ...(hasBusy ? ["  Interrupt a busy worker with /worker interrupt <worker> [reason], or Esc on an empty draft."] : [])] : []),
       ...(elsewhere ? [`${elsewhere} headless blocked in other rooms · /rooms`] : []),
-      ...(headless.notice ? [sanitizeChatText(headless.notice)] : [])
+      ...(headless.notice ? [sanitizeChatText(headless.notice)] : []),
+      // Which build the server runs and how the last update from the portal went; the portal alone starts one.
+      ...updateStatusLines(readUpdateStatus(resolveDataDir())).map((line) => sanitizeChatText(line))
     ];
   };
 
