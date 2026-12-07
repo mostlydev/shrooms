@@ -892,7 +892,7 @@ test("orrery explains a missing token and an empty host", async () => {
   expect(host.dom.byId.get("stage-empty-title")!._text).toBe("No rooms yet.");
   expect(host.dom.byId.get("needs-heading")!._text).toBe("Nothing needs you");
   expect(host.dom.byId.get("needs-list")!.children[0]!.textContent).toContain("No open blockers, held workers");
-  expect(host.dom.byId.get("fleet-pulse")!._text).toBe("0 rooms · 0 keepers");
+  expect(host.dom.byId.get("fleet-pulse")).toBeUndefined();
 });
 
 test("the compose Send is off in the page itself, before any view has been opened", () => {
@@ -1487,9 +1487,62 @@ test("losing pointer capture ends a drag without assigning", async () => {
   expect(t.dom.document.body.className).toContain("is-focused");
 });
 
+test("fleet only breathes for healthy working rooms and shows captions without duplicate totals", async () => {
+  const snapshot = fixtureSnapshot();
+  const seed = snapshot.rooms[0]!;
+  const active = {
+    ...seed, keeper: "keeper-one", stick_holder: "",
+    agents: ["codex", "claude"].map(harness => ({
+      id: `${harness}:43430000`, harness, state: "working", hold: null, worker_id: `work-${harness}`,
+      doing: "working", since: minutesAgo(1), queued: { count: 0, oldest_at: minutesAgo(1) }
+    })),
+    counts: { ...seed.counts, agents: 2, working: 2, held: 0, open_blockers: 0 }
+  };
+  const held = snapshot.rooms[1]!;
+  const empty = {
+    ...held, id: "room-empty", name: "empty", agents: [],
+    counts: { ...held.counts, agents: 0, working: 0, held: 0, lost: 0, stale: 0, folder_missing: 0 }
+  };
+  snapshot.rooms = [active, snapshot.rooms[1]!, empty];
+  const stale = snapshot.needs.find(need => need.kind === "long_tool")!;
+  snapshot.needs = [];
+  const view = await loadTheme({ snapshot });
+  const arcs = (id: string) => findAll([view.byKey("room:" + id)!], hasClass("orb-working-arcs"));
+  expect(arcs("room-a")).toHaveLength(1);
+  expect(findAll(arcs("room-a"), hasClass("arc-working"))).toHaveLength(2);
+  expect(arcs("room-b")).toHaveLength(0);
+  expect(arcs("room-empty")).toHaveLength(0);
+  const emptyCap = view.byKey("room:room-empty")!;
+  expect(findAll([emptyCap], hasClass("orb-center"))).toHaveLength(0);
+  expect(emptyCap.attributes.get("aria-label")).toBe("empty, 0 members");
+  const keeper = view.byKey("orbit:keeper-one")!;
+  expect(keeper.textContent).toBe("keeper-one");
+  expect(keeper.attributes.get("aria-label")).toContain("1 room");
+  expect(findAll([view.dom.byId.get("stage")!], hasClass("orbit-meta"))).toHaveLength(0);
+
+  // The same working arcs remain visible but stop pulsing when the room needs attention.
+  await view.pushFrame("needs", [stale]);
+  expect(arcs("room-a")).toHaveLength(0);
+  expect(findAll([view.byKey("room:room-a")!], hasClass("arc-working"))).toHaveLength(2);
+  await view.pushFrame("needs", []);
+  expect(arcs("room-a")).toHaveLength(1);
+  await view.pushFrame("room", { ...active, counts: { ...active.counts, held: 1 } });
+  expect(arcs("room-a")).toHaveLength(0);
+
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.orb-working-arcs \{[^}]+animation: softPulse/);
+  expect(css).toMatch(/\.arc-held \{ stroke: var\(--held\); stroke-width: 4\.2; \}/);
+  expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.arc-working \{ stroke-width: 4\.8; \}\s*\*, \*::before, \*::after \{\s*animation: none/);
+});
+
 // ── Layout ──────────────────────────────────────────────────────────────
 
-interface FleetLayout { scale: number; orbD: number; orbits: Array<{ id: string; x: number; y: number; r: number; rooms: Array<{ x: number; y: number }> }> }
+interface FleetLayout {
+  scale: number;
+  orbD: number;
+  spacing: number;
+  orbits: Array<{ id: string; x: number; y: number; r: number; captionTop: number; captionWidth: number; rooms: Array<{ x: number; y: number }> }>;
+}
 
 async function layoutApi() {
   const { context } = await loadTheme();
@@ -1550,6 +1603,26 @@ test("fleet layout does not overlap rooms or orbits on a 1280x800 screen", async
         const a = layout.orbits[i]!;
         const b = layout.orbits[j]!;
         expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(a.r + b.r);
+      }
+    }
+  }
+});
+
+test("dense fleet reserves a caption lane below the caps and their room names", async () => {
+  const api = await layoutApi();
+  const orbits = [{ id: "keeper:desk", count: 9 }, { id: "keeper:spare", count: 2 }, { id: "unassigned", count: 4 }];
+  for (const width of [1000, 1280]) {
+    const layout = api.computeFleetLayout(orbits, width, 475);
+    const halfRoomWidth = Math.max(layout.orbD, layout.spacing - 10) / 2;
+    const rooms = layout.orbits.flatMap(orbit => orbit.rooms);
+    for (const orbit of layout.orbits) {
+      const top = orbit.y + orbit.captionTop;
+      expect(top + 26).toBeLessThanOrEqual(475);
+      for (const room of rooms) {
+        const xClear = Math.abs(room.x - orbit.x) >= halfRoomWidth + orbit.captionWidth / 2;
+        const yClear = top >= room.y + layout.orbD / 2 + 24 - 1e-8 ||
+          top + 26 <= room.y - layout.orbD / 2;
+        expect(xClear || yClear, `${width}px ${orbit.id}`).toBe(true);
       }
     }
   }
@@ -2110,14 +2183,14 @@ test("Orrery header theme switcher carries open room, member target, and draft a
   expect(goneMember.dom.byId.get("compose-body")!.value).toBe("");
 });
 
-test("Orrery header keeps the theme switcher clear of All rooms and fleet pulse when a sheet is open", () => {
+test("Orrery header keeps the theme switcher clear of All rooms when a sheet is open", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   expect(css).toMatch(/\.top-bar \{[^}]*flex-wrap: wrap;/);
   expect(css).toMatch(/\.top-right \{[^}]*flex-shrink: 0;[^}]*margin-left: auto;/);
   expect(css).toMatch(/\.glass-btn \{[^}]*flex-shrink: 0;[^}]*white-space: nowrap;/);
   expect(css).toMatch(/\.theme-switch \{[^}]*flex-shrink: 0;/);
   expect(css).toContain("@media (max-width: 1600px) { body.has-sheet .legend { display: none; } }");
-  expect(css).toContain("@media (max-width: 1140px) { body.has-sheet .brand-sub { display: none; } }");
+  expect(fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8")).not.toContain("fleet-pulse");
 });
 
 test("Remove keeper asks once in plain words, and the keeper's sheet closes when the keeper is gone", async () => {

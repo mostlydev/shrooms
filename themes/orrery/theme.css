@@ -167,7 +167,6 @@ body.has-sheet .top-bar { right: 488px; }
 
 .brand-title { font-size: 15px; font-weight: 500; letter-spacing: 0.04em; flex-shrink: 0; white-space: nowrap; }
 
-.brand-sub { font-size: 12.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
 .top-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; margin-left: auto; }
 
@@ -234,7 +233,6 @@ body.has-sheet .top-bar { right: 488px; }
 
 @media (max-width: 1320px) { .legend { display: none; } }
 @media (max-width: 1600px) { body.has-sheet .legend { display: none; } }
-@media (max-width: 1140px) { body.has-sheet .brand-sub { display: none; } }
 
 .glass-btn {
   display: inline-flex;
@@ -313,15 +311,13 @@ body.is-focused .stage {
 
 .orbit-label {
   position: absolute;
-  top: 50%;
+  top: var(--caption-top);
   left: 50%;
-  transform: translate(-50%, -50%);
+  transform: translateX(-50%);
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  max-width: 170px;
-  padding: 6px 10px;
+  justify-content: center;
+  max-width: var(--caption-w, 170px);
+  padding: 4px 8px;
   border-radius: 12px;
   background: transparent;
   border: 0;
@@ -331,7 +327,6 @@ body.is-focused .stage {
 }
 
 .orbit-label:hover .orbit-title { color: var(--text); }
-.orbit-group.is-single .orbit-label { top: 62%; }
 
 .orbit-title {
   font-size: 13px;
@@ -341,12 +336,10 @@ body.is-focused .stage {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 150px;
+  max-width: 100%;
 }
 
-.orbit-meta { font-size: 11px; color: var(--text-3); white-space: nowrap; }
-.orbit-group.is-offline .orbit-title,
-.orbit-group.is-offline .orbit-meta { color: var(--held); }
+.orbit-group.is-offline .orbit-title { color: var(--held); }
 
 .orbit-rooms { list-style: none; }
 
@@ -458,15 +451,16 @@ body.is-focused .stage {
 
 .arc { fill: none; stroke-linecap: round; }
 .arc-stick { stroke: var(--stick); stroke-width: 4.2; }
-.arc-working { stroke: var(--working); stroke-width: 3.2; }
+.arc-working { stroke: var(--working); stroke-width: 3.8; }
+body:not(.is-focused) .orb-working-arcs { --pulse-floor: 0.58; animation: softPulse 3s ease-in-out infinite; }
 .arc-idle { stroke: var(--idle); stroke-width: 2.4; }
-.arc-held { stroke: var(--held); stroke-width: 4.2; animation: softPulse 2.6s ease-in-out infinite; }
+.arc-held { stroke: var(--held); stroke-width: 4.2; }
 .arc-held.is-folder-missing { stroke: var(--blocker); stroke-dasharray: 7 4; }
 .arc-lost { stroke: var(--lost); stroke-width: 2.4; stroke-dasharray: 3 5; }
 .arc-unknown { stroke: var(--lost); stroke-width: 2.2; stroke-dasharray: 1.5 4; }
 .arc-empty { stroke: var(--idle); stroke-width: 1.4; stroke-dasharray: 1 4; }
 
-@keyframes softPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+@keyframes softPulse { 0%, 100% { opacity: 1; } 50% { opacity: var(--pulse-floor, 0.4); } }
 @keyframes gentleSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
 /* ── Room focus layer ─────────────────────────────────────────────────── */
@@ -1129,8 +1123,7 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 
   .orbit-group.is-offline { border-color: var(--orbit-offline); }
   .orbit-ring { display: none; }
-  .orbit-label { position: static; transform: none; align-items: flex-start; max-width: none; padding: 2px 0 8px; }
-  .orbit-group.is-single .orbit-label { top: auto; }
+  .orbit-label { position: static; transform: none; justify-content: flex-start; max-width: 100%; padding: 2px 0 8px; }
   .orbit-rooms { display: flex; flex-wrap: wrap; gap: 14px; }
   .room-orb { --orb-d: 64px !important; --label-w: 130px !important; position: static; transform: none; }
   .room-orb.is-small .orb-cue { display: inline; }
@@ -1158,6 +1151,7 @@ body.has-sheet .dock { right: 488px; max-height: 24vh; }
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .arc-working { stroke-width: 4.8; }
   *, *::before, *::after {
     animation: none !important;
     transition: none !important;

@@ -22,7 +22,7 @@ source "$TRY_CLONE/scripts/try-server-scratch.sh"
 unset TT_ROOM TT_SERVER_ENDPOINT TT_SERVER_TOKEN TT_SERVER_WORKER_ID TT_SERVER_SESSION_ID
 unset CLAUDE_CONFIG_DIR CODEX_HOME GROK_HOME
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
-if [ "${PORTAL_PANEL_E2E:-}" = 1 ]; then
+if [ "${PORTAL_PANEL_E2E:-}" = 1 ] || [ "${PORTAL_ORRERY_FLEET_WORK:-}" = 1 ]; then
   export PORTAL_ORRERY_DENSE=1
 fi
 export HOME="$TRY_WORK/home"
@@ -65,6 +65,7 @@ const { TalkingStickService } = await import(dist + "index.js");
 const { createSystemProcessInspector } = await import(dist + "process-utils.js");
 const { prepareServerRoot } = await import(dist + "server/root.js");
 const { ServerStore, serverDatabasePath } = await import(dist + "server/state.js");
+const { serverPaths } = await import(dist + "server/run.js");
 
 const host = os.hostname();
 const operator = "human:try-lead";
@@ -98,6 +99,7 @@ const procs = {};
 for (const name of ["stick", "peer", "held", "grok", "lost", "keeper", "spare"]) procs[name] = await standIn();
 
 const service = new TalkingStickService({ dataDir: process.env.TALKING_STICK_DATA_DIR });
+const working = [];
 let alphaRoom;
 try {
   // alpha: two claude members (one holds the stick), a held codex worker, an open blocker, a goal, a keeper.
@@ -142,6 +144,13 @@ try {
       const room = service.openRoom({ context_path: folder });
       if (i <= 8) service.setRoomKeeper({ room_id: room.room_id, agent_id: operator, alias: "desk" });
       else if (i <= 10) service.setRoomKeeper({ room_id: room.room_id, agent_id: operator, alias: "spare" });
+      if (process.env.PORTAL_ORRERY_FLEET_WORK === "1" && i <= 7) {
+        const session = `orrery-fixture-${i}`;
+        const proc = await standIn();
+        const agent = `codex:${i.toString(16).padStart(8, "0")}`;
+        service.joinPath({ context_path: folder, agent_id: agent, process_metadata: member("codex", session, proc) });
+        working.push({ folder, session, proc, stalled: i === 7 });
+      }
     }
     const folder = path.join(process.env.TRY_WORK, "fixture-archived");
     fs.mkdirSync(folder);
@@ -154,11 +163,12 @@ try {
 process.kill(procs.lost.pid);
 process.kill(procs.spare.pid);
 
-const store = new ServerStore(serverDatabasePath(prepareServerRoot(process.env.TALKING_STICK_DATA_DIR).dir));
-const add = (id, harness, cwd, session, proc) => {
+const serverDir = prepareServerRoot(process.env.TALKING_STICK_DATA_DIR).dir;
+const store = new ServerStore(serverDatabasePath(serverDir));
+const add = (id, harness, cwd, session, proc, state = "idle") => {
   store.addWorker({ worker_id: id, harness, cwd, permissions: { harness, mode: "default" }, env: [] }, operator, at);
   store.recordGeneration({ worker_id: id, generation: 1, pid: proc.pid, process_started_at: proc.started, pgid: proc.pid,
-    session_id: session, state: "idle", started_at: at });
+    session_id: session, state, started_at: at });
 };
 try {
   add("orrery-codex", "codex", alpha, "orrery-held", procs.held);
@@ -169,6 +179,21 @@ try {
   fs.mkdirSync(gone, { recursive: true });
   add("orrery-grok", "grok", gone, "orrery-grok", procs.grok);
   fs.rmSync(gone, { recursive: true });
+  if (working.length) {
+    // A live stand-in pins the scratch owner lock. This reports working generations
+    // without a real server, native harnesses, or a socket that can receive work.
+    fs.writeFileSync(serverPaths(serverDir).lock, JSON.stringify({
+      pid: procs.keeper.pid, process_started_at: procs.keeper.started, socket_path: null
+    }), { flag: "wx", mode: 0o600 });
+    for (const { folder, session, proc, stalled } of working) {
+      add(session, "codex", folder, session, proc, "busy");
+      if (stalled) {
+        const then = new Date(Date.parse(at) - 45 * 60_000).toISOString();
+        store.updateGeneration(session, 1, { turn_phase: "tool", tool_started_at: then, turn_started_at: then,
+          last_progress_at: then, last_model_activity_at: then, tool_notice_ms: 30 * 60_000 });
+      }
+    }
+  }
 } finally {
   store.close();
 }
@@ -182,6 +207,11 @@ fi
 if [ "${PORTAL_ORRERY_DENSE:-}" = 1 ]; then
   cat <<'TEXT'
 Dense Orrery: 15 active rooms, 2 keepers and 1 archived room. No desktop app opens.
+With PORTAL_ORRERY_FLEET_WORK=1, fixture rooms 01–06 breathe, 07 has a stalled
+tool and stays still, and a held arc stays amber without pulsing. Quiet caps
+don't pulse or say "quiet". Reduced motion shows a stronger live arc instead.
+Try 1280 and 1000px: each ring's name sits below the caps and room labels.
+At 800px the ring names label the room groups in the list.
 At about 1000x800, click + New keeper and click the name field and Codex desktop.
 The field must receive input and the choice must report waiting. No room may
 open behind it. The + has no tooltip while the panel is open.
@@ -208,9 +238,9 @@ Stop the portal with Ctrl+C.
 Run it as: scripts/try-pr <PR>@<SHA> portal-orrery --no-chat
 
 What to look for:
-  - Header: the mushroom-cap glyph beside "shrooms", "3 rooms · 2 keepers", and "Live". No theme switcher.
-  - Fleet: a dotted ring "desk" (codex · 1 room) with the room "room" on it; a dotted amber ring "spare"
-    (unreachable · codex · 0 rooms); a dashed "No keeper" ring with beta and gamma. Rooms are domed caps with
+  - Header: the mushroom-cap glyph beside "shrooms" and "Live", without fleet totals or a theme switcher.
+  - Fleet: a dotted ring "desk" with the room "room" on it; a dotted amber ring "spare"; a dashed "No keeper" ring
+    with beta and gamma. Rooms are domed caps with
     one arc per member. "room" has a red outline, a red "1" badge and an amber "1" badge; beta has an amber badge.
     Rooms can be dragged onto another keeper's ring (do not drop one unless you mean to reassign it).
   - Needs dock (always visible): "N things need you", in this order: the blocker "Choose which sample runs first",

@@ -74,6 +74,8 @@
   var ORB_D = 78;
   var ORB_GAP = 40;
   var LABEL_H = 24;
+  // Leave each row a caption lane below its lowest possible room label.
+  var CAPTION_H = 30;
   var MIN_SCALE = 0.5;
   // Member satellites in the focus layer.
   var SAT_D = 72;
@@ -140,8 +142,9 @@
         for (var k = 0; k < rowList[j].length; k++) {
           var i2 = rowList[j][k];
           var w = width * (needs[i2] + pad) / sumW;
-          var radius = Math.min(w, h) / 2 - pad;
-          cells[i2] = { cx: x + w / 2, cy: y + h / 2, R: radius };
+          var orbitH = Math.max(0, h - CAPTION_H);
+          var radius = Math.min(w, orbitH) / 2 - pad;
+          cells[i2] = { cx: x + w / 2, cy: y + orbitH / 2, R: radius, w: w };
           score = Math.min(score, radius / needs[i2]);
           spare += Math.min(radius / needs[i2], 3);
           x += w;
@@ -191,7 +194,11 @@
           rooms.push({ x: point.x, y: point.y });
         }
       });
-      result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms });
+      var captionTop = rooms.reduce(function (bottom, room) {
+        return Math.max(bottom, room.y - cell.cy + chosen.D / 2 + LABEL_H);
+      }, r + 6);
+      result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms,
+        captionTop: captionTop, captionWidth: Math.max(0, Math.min(170, cell.w - 12)) });
     });
     return result;
   }
@@ -263,7 +270,6 @@
   var focusLayer = byId("focus-layer");
   var statusEl = byId("status");
   var themeSwitchEl = byId("theme-switch");
-  var pulseEl = byId("fleet-pulse");
   var backBtn = byId("back-btn");
   var dockEl = byId("needs");
   var beaconEl = byId("needs-beacon");
@@ -1289,9 +1295,6 @@
     backBtn.hidden = !sheetOpen();
     keep(backBtn, "back");
     keep(sheetClose, "sheet-close");
-    var roomCount = data.rooms.size;
-    var keeperCount = data.keepers.size;
-    pulseEl.textContent = ui.loaded ? plural(roomCount, "room", "rooms") + " · " + plural(keeperCount, "keeper", "keepers") : "";
     renderThemeSwitch();
 
     renderNeeds();
@@ -1383,7 +1386,7 @@
     return group;
   }
 
-  function roomDial(room) {
+  function roomDial(room, canPulse) {
     var svg = svgEl("svg", { "class": "orb-svg", viewBox: "0 0 94 94", "aria-hidden": "true" });
     svg.appendChild(gillBand(47, 47, 30.5, 37.5, 28.5, 40));
     var agents = list(room.agents);
@@ -1394,12 +1397,19 @@
     var n = agents.length;
     var gap = n === 1 ? 24 : Math.min(18, 180 / n);
     var span = (360 - gap * n) / n;
+    var workingArcs = null;
     agents.forEach(function (agent, i) {
       var state = agentState(agent);
       var start = i * (span + gap) + gap / 2;
       var cls = "arc arc-" + state + (agent.hold && agent.hold.folder_missing ? " is-folder-missing" : "");
-      svg.appendChild(svgEl("path", { "class": cls, d: arcPath(47, 47, 43, start, start + span) }));
+      var arc = svgEl("path", { "class": cls, d: arcPath(47, 47, 43, start, start + span) });
+      if (state === "working" && canPulse) {
+        // One opacity animation per room, even when several members are working.
+        if (!workingArcs) workingArcs = svgEl("g", { "class": "orb-working-arcs" });
+        workingArcs.appendChild(arc);
+      } else svg.appendChild(arc);
     });
+    if (workingArcs) svg.appendChild(workingArcs);
     return svg;
   }
 
@@ -1415,14 +1425,13 @@
     return parts.join(", ");
   }
 
-  function roomOrb(room, layout) {
+  function roomOrb(room, layout, attentionRooms) {
     var counts = roomCounts(room);
     var state = roomState(room);
     var cue = counts.blockers ? plural(counts.blockers, "blocker", "blockers") :
       counts.held ? counts.held + " held" :
       state !== "open" ? state :
-      counts.working ? counts.working + " working" :
-      counts.lost ? counts.lost + " lost" : "quiet";
+      counts.lost ? counts.lost + " lost" : "";
     var orb = el("button", "room-orb" + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
       (state === "down" ? " is-down" : "") + (layout.scale < 0.75 ? " is-small" : ""));
     orb.type = "button";
@@ -1433,11 +1442,13 @@
     orb.title = summary;
     keep(orb, "room:" + room.id);
     var dial = el("span", "orb-dial");
-    dial.appendChild(roomDial(room));
-    var center = el("span", "orb-center");
-    center.appendChild(el("span", "orb-count", counts.agents));
-    center.appendChild(el("span", "orb-cue", cue));
-    dial.appendChild(center);
+    dial.appendChild(roomDial(room, state === "open" && !counts.held && !attentionRooms.has(room.id)));
+    if (counts.agents || cue) {
+      var center = el("span", "orb-center");
+      if (counts.agents) center.appendChild(el("span", "orb-count", counts.agents));
+      if (cue) center.appendChild(el("span", "orb-cue", cue));
+      dial.appendChild(center);
+    }
     if (counts.blockers) dial.appendChild(el("span", "orb-badge is-blocker", counts.blockers));
     if (counts.held) dial.appendChild(el("span", "orb-badge is-held", counts.held));
     orb.appendChild(dial);
@@ -1484,6 +1495,10 @@
       return { id: orbit.id, count: orbit.rooms.length };
     }), area.w, area.h);
     var draggable = actionAvailable("keeper.assign");
+    // A hold can belong to a worker that has not joined yet. A long tool can still look busy in the roster.
+    var attentionRooms = new Set(list(data.needs).filter(function (need) {
+      return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "queued_input");
+    }).map(function (need) { return need.room_id; }));
     ui.layout = { orbits: [] };
     orbits.forEach(function (orbit, index) {
       var pos = layout.orbits[index];
@@ -1493,7 +1508,6 @@
       var group = el("section", "orbit-group" +
         (!orbit.alias ? " is-unassigned" : "") +
         (orbit.keeper && orbit.keeper.reachable === false ? " is-offline" : "") +
-        (orbit.rooms.length === 1 ? " is-single" : "") +
         (orbit.alias && orbit.alias === ui.keeperAlias ? " is-selected" : ""));
       group.setAttribute("data-orbit", orbit.alias || UNASSIGNED);
       group.setAttribute("aria-label", orbit.alias ? "Keeper " + orbit.alias : "Rooms with no keeper");
@@ -1506,22 +1520,25 @@
       if (orbit.alias) {
         label = el("button", "orbit-label");
         label.type = "button";
+        label.title = orbit.alias + " · " + orbitMeta(orbit);
         label.setAttribute("aria-label", "Keeper " + orbit.alias + ", " + orbitMeta(orbit) + ". Open keeper view");
         label.addEventListener("click", function () { openKeeper(orbit.alias); });
         keep(label, "orbit:" + orbit.alias);
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
       } else {
         label = el("div", "orbit-label");
+        label.title = "No keeper · " + orbitMeta(orbit);
       }
+      label.style.setProperty("--caption-top", px(pos.r + pos.captionTop));
+      label.style.setProperty("--caption-w", px(pos.captionWidth));
       label.appendChild(el("span", "orbit-title", orbit.alias || "No keeper"));
-      label.appendChild(el("span", "orbit-meta", orbitMeta(orbit)));
       group.appendChild(label);
 
       var roomsUl = el("ul", "orbit-rooms");
       orbit.rooms.forEach(function (room, roomIndex) {
         var spot = pos.rooms[roomIndex];
         var item = el("li", "orbit-room");
-        var orb = roomOrb(room, layout);
+        var orb = roomOrb(room, layout, attentionRooms);
         place(orb, spot.x - pos.x + pos.r, spot.y - pos.y + pos.r);
         wireOrb(orb, room, draggable);
         item.appendChild(orb);
