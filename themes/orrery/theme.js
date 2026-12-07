@@ -4930,10 +4930,13 @@
     var draftKey = composeDraftKey(view);
     var moved = false;
     if (ui.composeShown !== draftKey) {
-      // The box now belongs to another room or keeper inbox. If the operator was typing in it,
+      // The box now belongs to another room or keeper inbox. If the cursor was in it,
       // blur so the next keystroke cannot land in the new draft unasked.
-      moved = ui.composeShown !== null && doc.activeElement === composeBody;
-      if (moved && typeof composeBody.blur === "function") composeBody.blur();
+      var focused = ui.composeShown !== null && doc.activeElement === composeBody;
+      if (focused && typeof composeBody.blur === "function") composeBody.blur();
+      // The warning is for words left behind unsent. An empty box, as after a
+      // message that went out, had nothing in it to go to the wrong place.
+      moved = focused && str(composeBody.value).trim() !== "";
       composeBody.value = ui.drafts.get(draftKey) || "";
       ui.composeShown = draftKey;
       ui.composeMoved = moved;
