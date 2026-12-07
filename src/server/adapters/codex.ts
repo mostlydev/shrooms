@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type ApprovalRefusal, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
 
@@ -456,13 +456,19 @@ class CodexHandle implements WorkerHandle {
       return error instanceof RpcError && error.code === -32601 ? "unsupported" : "unconfirmed";
     }
   }
-  async answerApproval(key: string, decision: "allow" | "deny"): Promise<void> {
+  async answerApproval(key: string, decision: "allow" | "deny"): Promise<ApprovalRefusal | void> {
     const pending = this.pendingApprovals.get(key);
     if (!pending || this.closed) throw new Error("That native approval is no longer pending.");
-    // decline refuses this action and continues; cancel would interrupt the turn.
-    const choice = decision === "allow" ? "accept" : "decline";
-    if (pending.choices && !pending.choices.includes(choice)) throw new Error("The native request does not permit that decision.");
+    // Prefer a local refusal. Cancel requests turn cancellation, but is the
+    // only safe answer to some prompts. Never manufacture an offered choice.
+    const choice = decision === "allow" ? "accept"
+      : !pending.choices || pending.choices.includes("decline") ? "decline"
+      : pending.choices.includes("cancel") ? "cancel" : null;
+    if (!choice || (pending.choices && !pending.choices.includes(choice))) {
+      throw new Error("The native request does not permit that decision.");
+    }
     await this.rpc.send({ id: pending.id, result: { decision: choice } });
+    if (choice !== "accept") return choice;
   }
   async probe(): Promise<"alive" | "gone" | "unknown"> {
     if (!this.child?.alive()) return "gone";

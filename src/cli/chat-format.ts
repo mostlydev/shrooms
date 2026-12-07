@@ -414,6 +414,8 @@ function describeSystemEvent(
       return `${sanitizeChatText(event.payload?.body ?? "A server worker is held")} · /who`;
     case "worker_steered":
       return `${sanitizeChatText(event.payload?.body ?? "A server worker steer settled")} · /who`;
+    case "worker_approval_denied":
+      return sanitizeChatText(event.payload?.body ?? "A server worker's tool request was refused");
     case "worker_interrupted":
       return `${sanitizeChatText(event.payload?.body ?? "A server worker was interrupted")} · /who`;
     case "pane_handoff":

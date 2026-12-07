@@ -10,6 +10,9 @@ import { createSystemProcessInspector } from "../src/process-utils.js";
 import { createProcessEvidence, readProcessStartEvidence, readSupervisedSession } from "../src/server-process-evidence.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import { TalkingStickCommands, TalkingStickService, createSystemNativeWakeTransport } from "../src/index.js";
+import { createRoomBridge } from "../src/server/room-bridge.js";
+import { startIntakeServer } from "../src/server/intake.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
@@ -181,11 +184,98 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
     const request = f.events.find(e => e.type === "approval_requested") as Extract<WorkerEvent, { type: "approval_requested" }>;
     expect(request.native_request_id).toBe("n:0");
     expect(JSON.parse(request.detail)).toMatchObject({ method: expect.stringMatching(/requestApproval$/), params: expect.any(Object) });
-    await h.answerApproval(request.native_request_id, "deny");
+    expect(await h.answerApproval(request.native_request_id, "deny")).toBe("decline");
     await until(() => f.events.some(e => e.type === "approval_resolved"));
     expect(f.messages().find(m => m.id === 0)).toEqual({ id: 0, result: { decision: "decline" } });
     await expect(h.answerApproval(request.native_request_id, "allow")).rejects.toThrow("no longer pending");
   });
+  test("legacy Codex requests without a choice list still receive decline", async () => {
+    const f = fixture("legacy-approval"); const h = await f.start();
+    await h.submit({ input_id: "a", text: "approval", mode: "start_turn" });
+    await until(() => f.events.some(e => e.type === "approval_requested"));
+    expect(await h.answerApproval("n:0", "deny")).toBe("decline");
+    await until(() => f.messages().some(m => m.id === 0));
+    expect(f.messages().filter(m => m.id === 0)).toEqual([{ id: 0, result: { decision: "decline" } }]);
+  });
+
+  test.each(["cancel-only", "no-refusal", "decline-preferred"] as const)("restricted Codex approval: %s", async mode => {
+    const f = fixture(mode);
+    const dataDir = path.join(f.root, "data");
+    const hostId = "test-host";
+    const operator = "human:op:chat:1";
+    const agent = "codex:worker";
+    const socketPath = path.join(dataDir, "intake.sock");
+    const service = new TalkingStickService({ dataDir, hostId, processLivenessChecker: () => "alive",
+      nativeWakeTransport: createSystemNativeWakeTransport() });
+    cleanup.push(() => service.close());
+    const store = new ServerStore(serverDatabasePath(dataDir));
+    cleanup.push(() => store.close());
+    const bridge = createRoomBridge(service, { dataDir, hostId });
+    const server = new Server({ store, adapters: { codex: f.adapter }, processLiveness: () => "alive", bridge, socketPath, dataDir });
+    let env: WorkerSpec["server_env"];
+    const start = f.adapter.start.bind(f.adapter);
+    f.adapter.start = (spec, ...args) => { env = spec.server_env; return start(spec, ...args); };
+    const intake = await startIntakeServer(socketPath, message => server.acceptIntake(message));
+    cleanup.push(() => intake.close());
+    cleanup.push(() => server.shutdown());
+    store.addWorker(f.spec, operator, "t");
+    server.reconcileStartup();
+    await server.tick();
+    const gen = store.latestGeneration("w1")!;
+    const roomId = service.joinPath({ agent_id: operator, context_path: f.root }).room_id;
+    const meta = { host_id: hostId, pid: gen.pid!, process_started_at: gen.process_started_at!,
+      session_kind: "harness_cli" as const, display_name: "codex", harness_name: "codex" as const,
+      harness_session_id: "harness:owned-thread", harness_host_id: hostId, harness_pid: gen.pid!,
+      harness_process_started_at: gen.process_started_at! };
+    service.joinPath({ agent_id: agent, context_path: f.root, process_metadata: meta });
+    new TalkingStickCommands(service).registerNativeWakeEndpoints({ agent_id: agent, process_metadata: meta },
+      { room_id: roomId, env: env!, host_id: hostId });
+    const notices = () => service.db.prepare("SELECT * FROM room_events WHERE event_type = 'worker_approval_denied'").all() as
+      Array<{ event_seq: number; to_agent_id: string; payload_json: string }>;
+
+    await server.submit("w1", "approval", "start_turn", operator);
+    await until(() => store.recentApprovals()[0]?.answer_status === (mode === "no-refusal" ? "failed" : "delivered"));
+    const approvalId = store.recentApprovals()[0].approval_id;
+    if (mode === "no-refusal") {
+      await until(() => store.latestGeneration("w1")?.state === "dead");
+      expect(store.worker("w1")?.hold_reason).toBe("deny_undelivered");
+      expect(f.messages().filter(m => m.id === 0)).toEqual([]);
+      expect(notices()).toEqual([]);
+      return;
+    }
+
+    await until(() => store.latestGeneration("w1")?.state === "idle" && notices().length === 1);
+    expect(f.messages().filter(m => m.id === 0)).toEqual([{ id: 0, result: { decision: mode === "cancel-only" ? "cancel" : "decline" } }]);
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+    expect(store.latestGeneration("w1")?.pid).toBe(gen.pid);
+    const notice = notices()[0];
+    expect(notice.to_agent_id).toBe(agent);
+    const data = JSON.parse(notice.payload_json);
+    expect(data).toMatchObject({ approval_id: approvalId, body: expect.stringContaining("shell request refused") });
+    expect(data.body.includes("turn cancellation requested")).toBe(mode === "cancel-only");
+    expect(data.body).not.toContain("private-argument");
+    const identity = { endpoint_address: env!.TT_SERVER_ENDPOINT, session_id: "owned-thread",
+      pid: gen.pid!, process_started_at: gen.process_started_at!, approval_id: approvalId };
+    bridge.recordWorkerApprovalDenied!({ ...identity, body: "duplicate" });
+    bridge.recordWorkerApprovalDenied!({ ...identity, pid: gen.pid! + 1, approval_id: "wrong-process", body: "wrong" });
+    expect(notices()).toHaveLength(1);
+    await service.flushWakes();
+    expect(f.messages().filter(m => m.method === "turn/start")).toHaveLength(1);
+    expect(service.db.prepare("SELECT 1 FROM native_event_receipts WHERE event_seq = ?").get(notice.event_seq)).toBeUndefined();
+    expect(service.db.prepare("SELECT 1 FROM keeper_deliveries WHERE event_seq = ?").get(notice.event_seq)).toBeUndefined();
+
+    await service.sendMessageAndWake({ agent_id: operator, room_id: roomId, to_agent_id: agent, body: "ordinary next wake" });
+    await service.flushWakes();
+    await until(() => f.messages().filter(m => m.method === "turn/start").length === 2);
+    const next = f.messages().filter(m => m.method === "turn/start")[1].params.input[0].text;
+    expect(next).toContain("ordinary next wake");
+    expect(next).toContain(data.body);
+    expect(next.match(/shell request refused/g)).toHaveLength(1);
+    expect(service.acknowledgeNativeDelivery({ agent_id: agent, token: /tt ack (\S+)/.exec(next)![1],
+      harness_session_id: "harness:owned-thread", host_id: hostId }).status).toBe("acknowledged");
+    expect(notices()).toHaveLength(1);
+  });
+
   test("a completed steer links its journal input before reasserting the already known completion", async () => {
     const f = fixture(); const h = await f.start();
     await h.submit({ input_id: "a", text: "busy", mode: "start_turn" });

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
-  type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
+  type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, SteerMode, SteerOutcome, WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
@@ -1913,7 +1913,27 @@ export class Server {
           }
           // Undelivered, the worker may still be waiting on the prompt: it is
           // held and stopped, its turn left uncertain, and nothing is resent.
-          if (answer === "delivered") { this.drain(workerId); return; }
+          if (answer.status === "delivered") {
+            const delivery = this.deliveryTokens.get(workerId);
+            const sessionId = handle.sessionId();
+            if (answer.refusal && delivery?.generation === generation && sessionId) {
+              // Codex accepts no explanatory text in its reply. Never include
+              // the native request (command, arguments, paths) in the room.
+              const tool = event.tool === "shell" || event.tool === "file change" ? event.tool : "tool";
+              const cancellation = answer.refusal === "cancel" ? " (turn cancellation requested)" : "";
+              try {
+                this.bridge?.recordWorkerApprovalDenied?.({ session_id: sessionId, pid: handle.pid,
+                  process_started_at: handle.processStartedAt, endpoint_address: delivery.address, approval_id: approvalId,
+                  body: `${displayText(workerId, 80)}: ${tool} request refused in headless restricted mode${cancellation}.` +
+                    ` Approval ${displayText(approvalId, 80)}. Use allowed tools or ask the operator.` });
+              } catch {
+                // A room write failure cannot undo a delivered native answer.
+                this.store.audit(this.at(), "server", "approval_notice_failed", workerId, { approval_id: approvalId });
+              }
+            }
+            this.drain(workerId);
+            return;
+          }
           if (this.handles.get(workerId) !== handle) return;
           this.store.hold(workerId, "deny_undelivered", this.at());
           this.stopHandle(workerId, handle).catch(() => {});
@@ -2229,15 +2249,15 @@ export class Server {
   }
 
   private async deliverAnswer(handle: WorkerHandle, approvalId: string, nativeRequestId: string,
-    decision: "allow" | "deny", note?: string): Promise<"delivered" | "failed"> {
+    decision: "allow" | "deny", note?: string): Promise<{ status: "delivered"; refusal: ApprovalRefusal | void } | { status: "failed" }> {
     try {
-      await within(handle.answerApproval(nativeRequestId, decision, note), this.answerTimeoutMs);
+      const refusal = await within(handle.answerApproval(nativeRequestId, decision, note), this.answerTimeoutMs);
       this.store.recordAnswer(approvalId, "delivered");
-      return "delivered";
+      return { status: "delivered", refusal };
     } catch (error) {
       this.store.recordAnswer(approvalId, "failed");
       this.store.audit(this.at(), "server", "approval_answer_failed", null, { approval_id: approvalId, error: String(error) });
-      return "failed";
+      return { status: "failed" };
     }
   }
 }

@@ -48,6 +48,7 @@ Manage rooms, members, and keepers across the portal, chat, and CLI: add headles
 
 ### Fixed
 
+- A restricted Codex worker can refuse a tool request that offers Cancel but not Decline without getting stuck in a hold. The room records what happened without waking the worker.
 - Lens shows one keeper unassign control where the action is available. A lost worker enrollment that does not prevent deletion points to Delete in room actions.
 - In the Lens portal theme, buttons that are switched off are now dimmed with a dashed outline, so they no longer look the same as ones that can be pressed.
 - Worker attention notices (`long_tool` and `queued_input`) now require real inactivity (`last_progress_at`) for their threshold and send at most one `long_tool` notice per turn instead of firing per tool ID. Ended tool IDs stay closed when late progress heartbeats arrive, so consecutive short commands no longer appear as a single long-running tool. ([#437](https://github.com/mostlydev/shrooms/issues/437))

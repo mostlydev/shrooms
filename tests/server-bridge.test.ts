@@ -117,6 +117,16 @@ async function setup(options: { prompt?: boolean; gcClock?: boolean; inspect?: (
 }
 
 describe("tt to a supervised worker", () => {
+  test("a native denial explanation does not also post a room notice", async () => {
+    const { service, store, workerJoins, startWorker } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    handle.emit({ type: "approval_requested", native_request_id: "approval", tool: "Bash", summary: "test", detail: "{}" });
+    await until(() => store.recentApprovals()[0]?.answer_status === "delivered");
+    expect(handle.answers).toEqual([{ id: "approval", decision: "deny" }]);
+    expect(service.db.prepare("SELECT 1 FROM room_events WHERE event_type = 'worker_approval_denied'").get()).toBeUndefined();
+  });
+
   test("a direct message is journalled, fenced, written, and acknowledged by the model's own tt ack", async () => {
     const { service, store, adapter, workerJoins, startWorker, direct, batches } = await setup();
     const handle = await startWorker();

@@ -83,6 +83,7 @@ export interface RoomBridge {
   beginHoldDigestStartup?(bootId: string): number;
   /** Dispatches held-worker notices still waiting for their keeper. */
   flushHoldNotices?(): Promise<void>;
+  recordWorkerApprovalDenied?(input: Parameters<TalkingStickService["recordWorkerApprovalDenied"]>[0]): void;
   /** Records one room event for a headless worker interrupt action. */
   recordWorkerInterrupt?(input: WorkerInterruptNotice): { room_id: string; event_seq: number } | null;
   recordWorkerSteer?(input: {
@@ -360,6 +361,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     async flushHoldNotices() {
       for (const room of service.pendingWorkerHoldRooms()) await service.flushWakes(room);
     },
+    recordWorkerApprovalDenied(input) { service.recordWorkerApprovalDenied(input); },
     recordWorkerInterrupt(input) {
       return service.recordWorkerInterrupt({
         cwd: input.cwd,
