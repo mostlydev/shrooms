@@ -4424,6 +4424,29 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
       }
     }
   }
+
+  // Long keeper names (like shrooms-keeper on a 3-room ring beside an 11-room flux-keeper ring)
+  // grow the ring enough to fit centered without clipping or overlapping any orb's outer halo.
+  const multi = api.computeFleetLayout([
+    { id: "keeper:flux-keeper", count: 11, hasStartSlot: true, label: "flux-keeper" } as { id: string; count: number; hasStartSlot: boolean },
+    { id: "keeper:shrooms-keeper", count: 3, hasStartSlot: true, label: "shrooms-keeper" } as { id: string; count: number; hasStartSlot: boolean }
+  ], 1280, 620);
+  const shroomsOrbit = multi.orbits[1]! as FleetLayout["orbits"][number] & {
+    isCentered: boolean; centerWidth: number; centerY: number; centerCompact: boolean;
+  };
+  expect(shroomsOrbit.isCentered).toBe(true);
+  expect(shroomsOrbit.centerCompact).toBe(false);
+  expect(shroomsOrbit.centerWidth).toBeGreaterThanOrEqual(154);
+  const haloR = multi.orbD * 0.58;
+  const chipLeft = shroomsOrbit.x - shroomsOrbit.centerWidth / 2;
+  const chipRight = shroomsOrbit.x + shroomsOrbit.centerWidth / 2;
+  const chipTop = shroomsOrbit.y + shroomsOrbit.centerY - 15;
+  const chipBottom = shroomsOrbit.y + shroomsOrbit.centerY + 15;
+  for (const pt of [...shroomsOrbit.rooms, shroomsOrbit.startSlot!]) {
+    const dx = Math.max(0, chipLeft - pt.x, pt.x - chipRight);
+    const dy = Math.max(0, chipTop - pt.y, pt.y - chipBottom);
+    expect(Math.hypot(dx, dy)).toBeGreaterThanOrEqual(haloR);
+  }
 });
 
 test("Story 23: adding or removing rooms keeps stable order, places new rooms before +, evens angles, and honors reduced motion", async () => {

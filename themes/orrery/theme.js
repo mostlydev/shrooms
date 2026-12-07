@@ -175,18 +175,37 @@
     return Math.max(minR, Math.ceil((count * spacing) / (2 * Math.PI) + 1e-6));
   }
 
-  function computeOrbitDecoration(cell, r, chosenD, ringItems, isKeeper) {
+  function keeperLabelNeedWidth(label, isKeeper, compact) {
+    if (typeof label !== "string" || !label) return 0;
+    var perChar = compact ? 6.8 : 8.0;
+    var chrome = isKeeper ? (compact ? 30 : 42) : (compact ? 16 : 20);
+    return Math.min(220, Math.ceil(label.length * perChar + chrome));
+  }
+
+  function labelFitRadius(label, isKeeper, orbD) {
+    var needW = keeperLabelNeedWidth(label, isKeeper, false);
+    if (!needW) return 0;
+    // Grow small rings just enough that the full keeper label fits centered
+    // with clear air inside the ring and clear of orbs (including their 116% SVG halo).
+    return Math.ceil(needW / 2 + orbD * 0.58 + 10);
+  }
+
+  function computeOrbitDecoration(cell, r, chosenD, ringItems, isKeeper, label) {
     var topMost = ringItems.reduce(function (top, room) {
       return Math.min(top, room.y - cell.cy - chosenD / 2);
     }, -r);
     var captionTop = topMost - 32;
-    var capHalfW = chosenD / 2;
+    var hasLabel = typeof label === "string" && label.length > 0;
+    var fullNeedW = hasLabel ? keeperLabelNeedWidth(label, isKeeper, false) : 132;
+    var compactNeedW = hasLabel ? keeperLabelNeedWidth(label, isKeeper, true) : orbitMinCenterWidth(isKeeper);
+    var capHalfW = hasLabel ? chosenD * 0.58 : chosenD / 2;
+    var roomGap = hasLabel ? 8 : 5;
     var bestCenter = { y: 0, w: 0, compact: false };
     if (ringItems.length === 0 && r >= 44) {
       var innerW = Math.floor(Math.min(220, Math.max(0, r * 2 - 24)));
-      bestCenter = { y: 0, w: innerW, compact: innerW < 156 };
+      bestCenter = { y: 0, w: innerW, compact: hasLabel ? innerW < fullNeedW : innerW < 156 };
     } else if (r >= 48) {
-      var findCenter = function (chipHalfH, edgePad, maxShiftRatio) {
+      var findCenter = function (chipHalfH, edgePad, maxShiftRatio, targetW) {
         var best = { y: 0, w: 0 };
         var maxShiftY = Math.max(0, Math.floor(r * maxShiftRatio));
         var candidatesY = [0];
@@ -202,32 +221,43 @@
           for (var ri = 0; ri < ringItems.length; ri++) {
             var rx = ringItems[ri].x - cell.cx;
             var ry = ringItems[ri].y - cell.cy;
-            var roomTop = ry - chosenD / 2 - 3;
+            var roomTop = ry - capHalfW - 3;
+            var roomDialBottom = ry + capHalfW + 2;
             var roomBottom = ry + chosenD / 2 + LABEL_H + 3;
             if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
-              var gap = Math.abs(rx) - capHalfW - 5;
+              var inLabelBand = hasLabel && (cy + chipHalfH > roomDialBottom) && (cy - chipHalfH < roomBottom);
+              var blockerHalfW = inLabelBand ? Math.max(capHalfW, 44) : capHalfW;
+              var gap = Math.abs(rx) - blockerHalfW - roomGap;
               if (gap < clearHalfW) clearHalfW = Math.max(0, gap);
             }
           }
           var cw = Math.floor(Math.min(220, clearHalfW * 2));
-          if (cw > best.w + 6 || (cw >= 132 && Math.abs(cy) < Math.abs(best.y) && best.w >= 132)) {
+          if (cw > best.w + 6 || (cw >= targetW && Math.abs(cy) < Math.abs(best.y) && best.w >= targetW)) {
             best = { y: cy, w: cw };
           }
-          if (cy === 0 && cw >= 132) break;
+          if (cy === 0 && cw >= targetW) break;
         }
         return best;
       };
-      var normalFit = findCenter(15, 10, 0.36);
-      if (normalFit.w >= 132) {
+      var normalFit = findCenter(15, 10, 0.36, fullNeedW);
+      if (normalFit.w >= fullNeedW) {
         bestCenter = { y: normalFit.y, w: normalFit.w, compact: false };
       } else {
-        var compactFit = findCenter(12, 8, 0.44);
-        if (compactFit.w > normalFit.w) bestCenter = { y: compactFit.y, w: compactFit.w, compact: true };
-        else bestCenter = { y: normalFit.y, w: normalFit.w, compact: normalFit.w < 132 };
+        var compactFit = findCenter(12, 8, 0.44, compactNeedW);
+        if (hasLabel) {
+          if (compactFit.w >= compactNeedW) bestCenter = { y: compactFit.y, w: compactFit.w, compact: true };
+          else bestCenter = { y: normalFit.y, w: Math.max(normalFit.w, compactFit.w), compact: true };
+        } else if (compactFit.w > normalFit.w) {
+          bestCenter = { y: compactFit.y, w: compactFit.w, compact: true };
+        } else {
+          bestCenter = { y: normalFit.y, w: normalFit.w, compact: normalFit.w < 132 };
+        }
       }
     }
-    var captionWidth = Math.max(0, Math.min(170, cell.w - 12));
-    var isCentered = bestCenter.w >= orbitMinCenterWidth(isKeeper);
+    var captionWidth = Math.max(0, Math.min(220, cell.w - 12));
+    var isCentered = hasLabel
+      ? (bestCenter.compact ? bestCenter.w >= compactNeedW : bestCenter.w >= fullNeedW)
+      : bestCenter.w >= orbitMinCenterWidth(isKeeper);
     return {
       captionTop: captionTop,
       captionWidth: captionWidth,
@@ -336,7 +366,9 @@
       var singleEmptyMinR = Math.max(singleMinR, 88 * singleScale);
       var singleNeeds = list.map(function (orbit) {
         var count = Math.max(0, orbit.count | 0) + (orbit.hasStartSlot ? 1 : 0);
-        return singleRingRadius(count, singleS, count === 0 ? singleEmptyMinR : singleMinR);
+        var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
+        var baseMinR = count === 0 ? singleEmptyMinR : singleMinR;
+        return singleRingRadius(count, singleS, Math.max(baseMinR, labelFitRadius(orbit.label, isKeeper, singleD)));
       });
       var singlePacked = packOrbits(singleNeeds, W, H, singlePad);
       if (singlePacked.score >= 1) {
@@ -354,7 +386,9 @@
         var emptyMinR = Math.max(minR, 88 * scale);
         var needs = list.map(function (orbit) {
           var count = Math.max(0, orbit.count | 0) + (orbit.hasStartSlot ? 1 : 0);
-          return neededRadius(count, S, count === 0 ? emptyMinR : minR);
+          var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
+          var baseMinR = count === 0 ? emptyMinR : minR;
+          return neededRadius(count, S, Math.max(baseMinR, labelFitRadius(orbit.label, isKeeper, D)));
         });
         var packed = packOrbits(needs, W, H, pad);
         chosen = { scale: scale, D: D, S: S, needs: needs, packed: packed };
@@ -406,7 +440,7 @@
       }
       var ringItems = startSlot && !startSlot.detached ? rooms.concat([startSlot]) : rooms;
       var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
-      var deco = computeOrbitDecoration(cell, r, chosen.D, ringItems, isKeeper);
+      var deco = computeOrbitDecoration(cell, r, chosen.D, ringItems, isKeeper, orbit.label);
       if (needsDetachedSlot) {
         startSlot = placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, orbitCaptionBox(cell, deco));
       }
@@ -2687,7 +2721,10 @@
     ui.orbitRoomOrder = nextOrbitRoomOrder;
 
     var layout = computeFleetLayout(orbits.map(function (orbit, index) {
-      return { id: orbit.id, count: orderedByOrbit[index].length, hasStartSlot: startable, isKeeper: Boolean(orbit.alias) };
+      return {
+        id: orbit.id, count: orderedByOrbit[index].length, hasStartSlot: startable,
+        isKeeper: Boolean(orbit.alias), label: orbit.alias || "No keeper"
+      };
     }), area.w, area.h);
     var prevPositions = ui.fleetPositions;
     var allowGlide = Boolean(
@@ -2752,9 +2789,8 @@
       group.appendChild(ring);
 
       var labelText = orbit.alias || "No keeper";
-      var fullNeedW = labelText.length * 7.4 + (orbit.alias ? 36 : 16);
       var isCentered = Boolean(pos.isCentered);
-      var isCompact = isCentered && (Boolean(pos.centerCompact) || pos.centerWidth < fullNeedW);
+      var isCompact = isCentered && Boolean(pos.centerCompact);
       var label;
       if (orbit.alias) {
         label = el("button", "orbit-label" + (isCentered ? " is-centered" : "") + (isCompact ? " is-compact" : ""));
