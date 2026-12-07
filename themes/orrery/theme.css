@@ -441,10 +441,10 @@ body.is-focused .stage {
   gap: 6px;
   max-width: var(--caption-w, 170px);
   height: 26px;
-  padding: 0 8px;
-  border-radius: 999px;
+  padding: 0 4px;
+  border-radius: 6px;
   background: transparent;
-  border: 1px solid transparent;
+  border: 0;
   cursor: default;
   text-align: center;
   z-index: 4;
@@ -463,7 +463,7 @@ div.orbit-label.is-centered {
 }
 
 button.orbit-label.is-centered {
-  padding: 0 12px 0 10px;
+  padding: 0 4px;
 }
 
 button.orbit-label.is-centered .orbit-title {
@@ -476,7 +476,7 @@ button.orbit-label.is-centered .orbit-title {
 }
 
 button.orbit-label.is-centered.is-compact {
-  padding: 0 8px 0 7px;
+  padding: 0 3px;
 }
 
 button.orbit-label.is-centered.is-compact .orbit-title {
@@ -494,29 +494,30 @@ button.orbit-label.is-centered.is-compact .orbit-title {
 }
 
 button.orbit-label {
-  padding: 0 10px 0 8px;
-  background: var(--glass);
-  border-color: var(--glass-edge-hi);
-  box-shadow: var(--label-shadow);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  padding: 0 4px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  transition: color 140ms ease;
 }
 
-.orbit-group.is-offline > button.orbit-label { border-color: var(--orbit-offline); }
-
-button.orbit-label:hover,
-button.orbit-label:focus-visible,
-.orbit-group.is-selected > button.orbit-label,
-.orbit-group.is-drop-target > button.orbit-label {
-  border-color: var(--orbit-ring-hover);
-  background: var(--glass-strong);
+button.orbit-label:hover .orbit-title,
+button.orbit-label:focus-visible .orbit-title,
+.orbit-group.is-selected > button.orbit-label .orbit-title,
+.orbit-group.is-drop-target > button.orbit-label .orbit-title,
+.orbit-group.is-keeper:has(> .orbit-ring:hover, > .orbit-label:hover, > .orbit-label:focus-visible) > button.orbit-label .orbit-title {
+  color: var(--accent);
 }
 
-.orbit-group.is-keeper:has(> .orbit-ring:hover, > .orbit-label:hover, > .orbit-label:focus-visible) > button.orbit-label {
-  border-color: var(--orbit-ring-hover);
-  background: var(--glass-strong);
+.orbit-group.is-offline > button.orbit-label:hover .orbit-title,
+.orbit-group.is-offline > button.orbit-label:focus-visible .orbit-title,
+.orbit-group.is-offline.is-selected > button.orbit-label .orbit-title {
+  color: var(--held);
+}
+
+button.orbit-label:focus:not(:focus-visible) {
+  outline: none;
 }
 
 button.orbit-label:focus-visible {
@@ -581,7 +582,7 @@ button.orbit-label .orbit-title {
 .room-orb {
   --orb-d: 78px;
   position: absolute;
-  transform: translate(-50%, calc(var(--orb-d) / -2));
+  transform: translate(calc(-50% + var(--glide-x, 0px)), calc(var(--orb-d) / -2 + var(--glide-y, 0px)));
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -590,7 +591,14 @@ button.orbit-label .orbit-title {
   border: 0;
   cursor: pointer;
   z-index: 5;
-  transition: left 420ms cubic-bezier(0.22, 1, 0.36, 1), top 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1), left 420ms cubic-bezier(0.22, 1, 0.36, 1), top 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.room-orb.is-glide-prep,
+.room-start-orb.is-glide-prep,
+.room-start-pending.is-glide-prep { transition: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .room-orb, .room-start-orb, .room-start-pending { --glide-x: 0px; --glide-y: 0px; }
 }
 
 .room-orb.is-draggable { cursor: grab; touch-action: none; }
@@ -1455,7 +1463,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   .orbit-label.is-centered,
   .orbit-label.is-centered.is-compact { position: static; top: auto; left: auto; transform: none; justify-content: flex-start; max-width: 100%; height: 26px; gap: 6px; }
   button.orbit-label.is-centered,
-  button.orbit-label.is-centered.is-compact { padding: 0 10px 0 8px; }
+  button.orbit-label.is-centered.is-compact { padding: 0 4px; }
   button.orbit-label.is-centered .orbit-title,
   button.orbit-label.is-centered.is-compact .orbit-title { font-size: 12.5px; }
   .orbit-label.is-centered.is-compact .orbit-mark { width: 11px; height: 11px; }
@@ -1571,7 +1579,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 }
 .room-start-orb {
   position: absolute;
-  transform: translate(-50%, -50%);
+  transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px)));
   --sat-d: var(--orb-d, 44px);
   background: var(--glass);
   cursor: pointer;
@@ -1579,7 +1587,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   z-index: 5;
   font-size: 1.35rem;
   line-height: 1;
-  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease, border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
 .room-start-orb.is-small { font-size: 1.15rem; }
 .room-start-orb.is-open,
@@ -1587,7 +1595,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .room-start-narrow-label { display: none; }
 .room-start-pending {
   position: absolute;
-  transform: translate(-50%, -50%);
+  transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px)));
   width: var(--orb-d, 56px);
   height: var(--orb-d, 56px);
   border-radius: 50%;
@@ -1601,7 +1609,54 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   color: var(--text-2);
   font-size: 10px;
   line-height: 1.15;
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
   animation: pulse-working 1.6s ease-in-out infinite;
+}
+@media (min-width: 900px) and (hover: hover) and (pointer: fine) {
+  .orbit-group.is-start-collapsible .room-start-orb {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px))) scale(0.82);
+  }
+  .orbit-group.is-start-collapsible.is-start-open .room-orb,
+  .orbit-group.is-start-collapsible:focus-within .room-orb {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(var(--orb-d) / -2 + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-start-collapsible.is-start-open .room-start-pending,
+  .orbit-group.is-start-collapsible:focus-within .room-start-pending {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(-50% + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-start-collapsible.is-start-open .room-start-orb,
+  .orbit-group.is-start-collapsible:focus-within .room-start-orb {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px))) scale(1);
+  }
+}
+@media (min-width: 900px) and (hover: none), (min-width: 900px) and (pointer: coarse) {
+  .orbit-group.is-start-collapsible .room-orb {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(var(--orb-d) / -2 + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-start-collapsible .room-start-pending {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(-50% + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-start-collapsible .room-start-orb {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px))) scale(1);
+  }
 }
 .room-start-panel {
   position: absolute;
