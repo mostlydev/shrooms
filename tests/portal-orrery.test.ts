@@ -4492,13 +4492,15 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
   ], 1280, 620), "1280x620 busy+5empty");
 
   // Keeper name in the ring centre is plain text (no pill border/fill/shadow), keeps the state dot,
-  // shows a keyboard-only :focus-visible ring, and collapsible + reveals via .is-start-open, .is-selected, and :focus-within.
+  // shows a keyboard-only :focus-visible ring, and hover-to-reveal applies only under (hover: hover) and (pointer: fine)
+  // while (hover: none) / (pointer: coarse) keeps n+1 with + visible at rest.
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   expect(css).toMatch(/button\.orbit-label\s*\{[^}]*background:\s*transparent;[^}]*border:\s*0;[^}]*box-shadow:\s*none;/);
   expect(css).toMatch(/button\.orbit-label:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/);
   expect(css).toMatch(/button\.orbit-label:focus-visible\s*\{\s*outline:\s*2px solid var\(--accent\);/);
-  expect(css).toMatch(/\.orbit-group\.is-start-collapsible\s+\.room-start-orb\s*\{[^}]*opacity:\s*0;/);
+  expect(css).toMatch(/@media\s*\(min-width:\s*900px\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{\s*\.orbit-group\.is-start-collapsible\s+\.room-start-orb\s*\{[^}]*opacity:\s*0;/);
   expect(css).toMatch(/\.orbit-group\.is-start-collapsible:focus-within\s+\.room-start-orb\s*\{[^}]*opacity:\s*1;/);
+  expect(css).toMatch(/@media\s*\(min-width:\s*900px\)\s*and\s*\(hover:\s*none\),\s*\(min-width:\s*900px\)\s*and\s*\(pointer:\s*coarse\)/);
 });
 
 test("Story 23: adding or removing rooms keeps stable order, places new rooms before +, evens angles, and honors reduced motion", async () => {
@@ -4705,8 +4707,7 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa"], "rest");
   assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"], "open");
 
-  // Centered keeper label stays a clickable button with state dot and accessible name;
-  // opening the keeper sheet also reveals + (touch/sheet fallback).
+  // Centered keeper label stays a clickable button with state dot and accessible name.
   const keeperBtn = view.byKey("orbit:keeper-one")!;
   expect(keeperBtn.tag).toBe("button");
   expect(hasClass("is-centered")(keeperBtn)).toBe(true);
@@ -4716,7 +4717,36 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   flushFrames();
   expect(view.dom.byId.get("sheet")!.hidden).toBe(false);
   expect(view.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
-  expect(hasClass("is-start-open")(orbitGroup("keeper-one"))).toBe(true);
+
+  // Touch / no-hover devices ((hover: none) or (pointer: coarse)) keep the n+1 layout with + visible at rest.
+  const touchView = await loadTheme({
+    snapshot: {
+      ...baseSnap, needs: [],
+      rooms: [makeRoom("t1", "alpha", "keeper-one"), makeRoom("t2", "beta", "keeper-one"), makeRoom("t3", "gamma", "keeper-one")]
+    } as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions,
+    folders: loadFolders,
+    width: 1280,
+    globals: {
+      matchMedia: (query: string) => ({ matches: query.includes("hover: none") || query.includes("pointer: coarse") })
+    }
+  });
+  const touchGroup = touchView.dom.byId.get("stage")!.children.find(g => g.getAttribute("data-orbit") === "keeper-one")!;
+  expect(hasClass("is-start-collapsible")(touchGroup)).toBe(false);
+  const touchNodes = findAll([touchGroup], n => hasClass("room-orb")(n) || hasClass("room-start-orb")(n));
+  expect(touchNodes).toHaveLength(4);
+  const touchR = parseFloat(touchGroup.styles.get("width")!) / 2;
+  const touchCx = parseFloat(touchGroup.styles.get("left")!) + touchR;
+  const touchCy = parseFloat(touchGroup.styles.get("top")!) + touchR;
+  const touchAngles = touchNodes.map(n => {
+    const x = parseFloat(touchGroup.styles.get("left")!) + parseFloat(n.styles.get("left")!);
+    const y = parseFloat(touchGroup.styles.get("top")!) + parseFloat(n.styles.get("top")!);
+    return ((Math.atan2(y - touchCy, x - touchCx) * 180 / Math.PI) + 90 + 360) % 360;
+  });
+  for (let i = 0; i < touchAngles.length; i++) {
+    const delta = ((touchAngles[(i + 1) % touchAngles.length]! - touchAngles[i]!) + 360) % 360;
+    expect(Math.abs(delta - 90)).toBeLessThan(0.2);
+  }
 
   // Reduced motion: adding a room still keeps stable order and equal angles, with zero glide prep.
   const rmFrames: Array<() => void> = [];

@@ -2511,7 +2511,6 @@
     if (!collapsible) return true;
     if (ui.startRoom && ui.startRoom.orbitKey === orbitKey) return true;
     if (orbitHasPendingStart(orbitKey)) return true;
-    if (ui.keeperAlias && orbitKey === ui.keeperAlias) return true;
     return ui.hoveredStartOrbit === orbitKey;
   }
 
@@ -2572,6 +2571,7 @@
       ui.phase, ui.detail, ui.loaded, area.w, area.h,
       actionAvailable("keeper.assign"),
       canStartRooms(),
+      supportsFineHover(),
       Array.from(ui.startingSlots.keys()),
       list(data.archived_rooms).length,
       typeof Portal.keeperOpenMenu === "function" ? Boolean(Portal.keeperOpenMenu(data)) : false,
@@ -2593,6 +2593,18 @@
       return Boolean(typeof root.matchMedia === "function" && root.matchMedia("(prefers-reduced-motion: reduce)").matches);
     } catch (error) {
       return false;
+    }
+  }
+
+  function supportsFineHover() {
+    try {
+      if (typeof root.matchMedia !== "function") return true;
+      if (root.matchMedia("(hover: none)").matches || root.matchMedia("(pointer: coarse)").matches) return false;
+      var fineHover = root.matchMedia("(hover: hover) and (pointer: fine)");
+      if (fineHover && fineHover.matches) return true;
+      return !root.matchMedia("(hover: none), (pointer: coarse)").matches;
+    } catch (error) {
+      return true;
     }
   }
 
@@ -2818,7 +2830,7 @@
       ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r, left: leftBound, right: rightBound });
       var orbitKey = orbit.alias || UNASSIGNED;
       var orderedItems = orderedByOrbit[index];
-      var collapsible = Boolean(startable && orderedItems.length > 0 && pos.startSlot);
+      var collapsible = Boolean(startable && orderedItems.length > 0 && pos.startSlot && supportsFineHover());
       var startOpen = isOrbitStartOpen(orbitKey, collapsible);
       nextPositions.orbitOpen.set(orbitKey, startOpen);
       var group = el("section", "orbit-group" +
