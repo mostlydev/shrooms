@@ -174,8 +174,12 @@
       var D = ORB_D * scale;
       var S = D + ORB_GAP * scale;
       var pad = D / 2 + LABEL_H;
-      var minR = Math.max(S * 0.75, 56 * scale);
-      var needs = list.map(function (orbit) { return neededRadius(Math.max(0, orbit.count | 0), S, minR); });
+      var minR = Math.max(S * 0.85, 68 * scale);
+      var emptyMinR = Math.max(minR, 88 * scale);
+      var needs = list.map(function (orbit) {
+        var count = Math.max(0, orbit.count | 0);
+        return neededRadius(count, S, count === 0 ? emptyMinR : minR);
+      });
       var packed = packOrbits(needs, W, H, pad);
       chosen = { scale: scale, D: D, S: S, needs: needs, packed: packed };
       if (packed.score >= 1 || scale <= MIN_SCALE + 1e-9) break;
@@ -200,43 +204,54 @@
       }, -r);
       var captionTop = topMost - 32;
       var capHalfW = chosen.D / 2;
-      var chipHalfH = 16;
-      var bestCenter = { y: 0, w: 0 };
-      if (rooms.length === 0 && r >= 40) {
-        bestCenter = { y: 0, w: Math.floor(Math.min(220, Math.max(0, cell.w - 16))) };
-      } else if (r >= 52) {
-        var maxShiftY = Math.max(0, Math.floor(r * 0.36));
-        var candidatesY = [0];
-        for (var sy = 6; sy <= maxShiftY; sy += 6) {
-          candidatesY.push(sy);
-          candidatesY.push(-sy);
-        }
-        for (var ci = 0; ci < candidatesY.length; ci++) {
-          var cy = candidatesY[ci];
-          // Chord half-width of the ring circle at the chip's farthest vertical edge.
-          var farY = Math.abs(cy) + chipHalfH;
-          if (farY >= r - 6) continue;
-          var clearHalfW = Math.sqrt(Math.max(0, (r - 8) * (r - 8) - farY * farY));
-          for (var ri = 0; ri < rooms.length; ri++) {
-            var rx = rooms[ri].x - cell.cx;
-            var ry = rooms[ri].y - cell.cy;
-            var roomTop = ry - chosen.D / 2 - 4;
-            var roomBottom = ry + chosen.D / 2 + LABEL_H + 4;
-            if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
-              var gap = Math.abs(rx) - capHalfW - 6;
-              if (gap < clearHalfW) clearHalfW = Math.max(0, gap);
+      var bestCenter = { y: 0, w: 0, compact: false };
+      if (rooms.length === 0 && r >= 44) {
+        var innerW = Math.floor(Math.min(220, Math.max(0, r * 2 - 24)));
+        bestCenter = { y: 0, w: innerW, compact: innerW < 156 };
+      } else if (r >= 48) {
+        var findCenter = function (chipHalfH, edgePad, maxShiftRatio) {
+          var best = { y: 0, w: 0 };
+          var maxShiftY = Math.max(0, Math.floor(r * maxShiftRatio));
+          var candidatesY = [0];
+          for (var sy = 4; sy <= maxShiftY; sy += 4) {
+            candidatesY.push(sy);
+            candidatesY.push(-sy);
+          }
+          for (var ci = 0; ci < candidatesY.length; ci++) {
+            var cy = candidatesY[ci];
+            var farY = Math.abs(cy) + chipHalfH;
+            if (farY >= r - edgePad) continue;
+            var clearHalfW = Math.sqrt(Math.max(0, (r - edgePad) * (r - edgePad) - farY * farY));
+            for (var ri = 0; ri < rooms.length; ri++) {
+              var rx = rooms[ri].x - cell.cx;
+              var ry = rooms[ri].y - cell.cy;
+              var roomTop = ry - chosen.D / 2 - 3;
+              var roomBottom = ry + chosen.D / 2 + LABEL_H + 3;
+              if (roomBottom > cy - chipHalfH && roomTop < cy + chipHalfH) {
+                var gap = Math.abs(rx) - capHalfW - 5;
+                if (gap < clearHalfW) clearHalfW = Math.max(0, gap);
+              }
             }
+            var cw = Math.floor(Math.min(220, clearHalfW * 2));
+            if (cw > best.w + 6 || (cw >= 132 && Math.abs(cy) < Math.abs(best.y) && best.w >= 132)) {
+              best = { y: cy, w: cw };
+            }
+            if (cy === 0 && cw >= 132) break;
           }
-          var cw = Math.floor(Math.min(220, clearHalfW * 2));
-          if (cw > bestCenter.w + 8 || (cw >= 132 && Math.abs(cy) < Math.abs(bestCenter.y) && bestCenter.w >= 132)) {
-            bestCenter = { y: cy, w: cw };
-          }
-          if (cy === 0 && cw >= 132) break;
+          return best;
+        };
+        var normalFit = findCenter(15, 10, 0.36);
+        if (normalFit.w >= 132) {
+          bestCenter = { y: normalFit.y, w: normalFit.w, compact: false };
+        } else {
+          var compactFit = findCenter(12, 8, 0.44);
+          if (compactFit.w > normalFit.w) bestCenter = { y: compactFit.y, w: compactFit.w, compact: true };
+          else bestCenter = { y: normalFit.y, w: normalFit.w, compact: normalFit.w < 132 };
         }
       }
       result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms,
         captionTop: captionTop, captionWidth: Math.max(0, Math.min(170, cell.w - 12)),
-        centerWidth: bestCenter.w, centerY: bestCenter.y });
+        centerWidth: bestCenter.w, centerY: bestCenter.y, centerCompact: bestCenter.compact });
     });
     return result;
   }
@@ -1980,26 +1995,24 @@
     }
   }
 
-  function stageSignature(area, rooms, keepers, orbits, draggable, attentionRooms) {
+  function stageSignature(area, orbits, attentionRooms) {
     if (ui.archiveOpen || ui.keeperOpen) return null;
-    var archived = list(data.archived_rooms);
-    var parts = [
-      ui.phase, ui.detail, ui.loaded ? 1 : 0, area.w, area.h, draggable ? 1 : 0,
-      archived.length,
-      typeof Portal.keeperOpenMenu === "function" && Portal.keeperOpenMenu(data) ? 1 : 0
-    ];
-    for (var i = 0; i < orbits.length; i++) {
-      var o = orbits[i];
-      var k = o.keeper;
-      var ks = k && k.server ? (k.server.state + ":" + str(k.server.hold_reason) + ":" + (k.server.restricted ? 1 : 0)) : "";
-      parts.push("O:" + (o.alias || "") + ":" + (k ? (k.reachable === false ? "0" : k.reachable === true ? "1" : "?") : "-") + ":" + (k ? str(k.harness) : "") + ":" + ks);
-      for (var j = 0; j < o.rooms.length; j++) {
-        var r = o.rooms[j];
-        var c = roomCounts(r);
-        parts.push("R:" + r.id + ":" + str(r.name) + ":" + roomState(r) + ":" + c.agents + ":" + c.blockers + ":" + c.held + ":" + c.working + ":" + (attentionRooms.has(r.id) ? 1 : 0) + ":" + str(r.stick_holder));
-      }
-    }
-    return parts.join("|");
+    return JSON.stringify([
+      ui.phase, ui.detail, ui.loaded, area.w, area.h,
+      actionAvailable("keeper.assign"),
+      list(data.archived_rooms).length,
+      typeof Portal.keeperOpenMenu === "function" ? Boolean(Portal.keeperOpenMenu(data)) : false,
+      list(data.actions),
+      orbits.map(function (o) {
+        return [
+          o.alias,
+          o.keeper,
+          o.rooms.map(function (r) {
+            return [r, attentionRooms.has(r.id)];
+          })
+        ];
+      })
+    ]);
   }
 
   function renderStage(area) {
@@ -2041,7 +2054,7 @@
     var attentionRooms = new Set(list(data.needs).filter(function (need) {
       return need && need.room_id && (need.kind === "held_worker" || need.kind === "long_tool" || need.kind === "queued_input");
     }).map(function (need) { return need.room_id; }));
-    var sig = stageSignature(area, rooms, keepers, orbits, draggable, attentionRooms);
+    var sig = stageSignature(area, orbits, attentionRooms);
     if (sig !== null && sig === ui.lastStageSig && ui.layout && (stageEl.children || []).length > 0) {
       retainKeys(stageEl);
       retainKeys(fleetOverlaysEl);
@@ -2099,11 +2112,13 @@
       group.appendChild(ring);
 
       var labelText = orbit.alias || "No keeper";
-      var minCenterW = Math.min(132, Math.max(84, labelText.length * 7 + (orbit.alias ? 34 : 16)));
+      var fullNeedW = labelText.length * 7.4 + (orbit.alias ? 36 : 16);
+      var minCenterW = orbit.alias ? 76 : 64;
       var isCentered = pos.centerWidth >= minCenterW;
+      var isCompact = isCentered && (Boolean(pos.centerCompact) || pos.centerWidth < fullNeedW);
       var label;
       if (orbit.alias) {
-        label = el("button", "orbit-label" + (isCentered ? " is-centered" : ""));
+        label = el("button", "orbit-label" + (isCentered ? " is-centered" : "") + (isCompact ? " is-compact" : ""));
         label.type = "button";
         label.title = orbit.alias + " · " + orbitMeta(orbit);
         label.setAttribute("aria-label", "Keeper " + orbit.alias + ", " + orbitMeta(orbit) + ". Open keeper view");
@@ -2112,7 +2127,7 @@
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
         label.appendChild(orbitMark(orbit));
       } else {
-        label = el("div", "orbit-label" + (isCentered ? " is-centered" : ""));
+        label = el("div", "orbit-label" + (isCentered ? " is-centered" : "") + (isCompact ? " is-compact" : ""));
         label.title = "No keeper · " + orbitMeta(orbit);
       }
       label.style.setProperty("--caption-top", px(pos.r + pos.captionTop));
@@ -2381,24 +2396,15 @@
     return doing;
   }
 
-  function focusSignature(area, room, agents, add, counts, keeper, holder) {
-    var parts = [
+  function focusSignature(area, room, keeper, add) {
+    return JSON.stringify([
       area.x, area.y, area.w, area.h,
-      room.id, str(room.name), str(room.keeper),
-      keeper ? (keeper.reachable === false ? "0" : keeper.reachable === true ? "1" : "?") : "-",
-      keeper && keeper.server ? str(keeper.server.state) + ":" + str(keeper.server.hold_reason) : "",
-      roomState(room), str(room.stick_holder), str(ui.memberId),
-      counts.agents, counts.blockers, counts.held, counts.working,
-      add ? 1 : 0, holder ? holder.id : ""
-    ];
-    for (var i = 0; i < agents.length; i++) {
-      var a = agents[i];
-      var h = a.hold || null;
-      parts.push(a.id + ":" + Portal.memberLabel(a, room) + ":" + agentState(a) + ":" +
-        (h ? str(h.reason) + ":" + (h.folder_missing ? 1 : 0) : "") + ":" +
-        str(a.doing) + ":" + (a.queued ? 1 : 0));
-    }
-    return parts.join("|");
+      ui.memberId,
+      Boolean(add),
+      list(data.actions),
+      room,
+      keeper
+    ]);
   }
 
   function renderFocus(area) {
@@ -2414,7 +2420,7 @@
     var counts = roomCounts(room);
     var keeper = room.keeper ? data.keepers.get(room.keeper) : null;
     var holder = stickHolder(room);
-    var sig = focusSignature(area, room, agents, add, counts, keeper, holder);
+    var sig = focusSignature(area, room, keeper, add);
     if (sig === ui.lastFocusSig && (focusLayer.children || []).length > 0) {
       retainKeys(focusLayer);
       return;

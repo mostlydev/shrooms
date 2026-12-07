@@ -375,6 +375,29 @@ button.orbit-label.is-centered .orbit-title {
   font-size: 13.5px;
 }
 
+.orbit-label.is-centered.is-compact {
+  height: 24px;
+  gap: 5px;
+}
+
+button.orbit-label.is-centered.is-compact {
+  padding: 0 8px 0 7px;
+}
+
+button.orbit-label.is-centered.is-compact .orbit-title {
+  font-size: 11.5px;
+}
+
+.orbit-label.is-centered.is-compact .orbit-mark {
+  width: 9px;
+  height: 9px;
+}
+
+.orbit-label.is-centered.is-compact .orbit-mark::after {
+  width: 4px;
+  height: 4px;
+}
+
 button.orbit-label {
   padding: 0 10px 0 8px;
   background: var(--glass);
@@ -1295,9 +1318,14 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   .orbit-group.is-offline { border-color: var(--orbit-offline); }
   .orbit-ring { display: none; }
   .orbit-label,
-  .orbit-label.is-centered { position: static; top: auto; left: auto; transform: none; justify-content: flex-start; max-width: 100%; height: 26px; }
-  button.orbit-label.is-centered { padding: 0 10px 0 8px; }
-  button.orbit-label.is-centered .orbit-title { font-size: 12.5px; }
+  .orbit-label.is-centered,
+  .orbit-label.is-centered.is-compact { position: static; top: auto; left: auto; transform: none; justify-content: flex-start; max-width: 100%; height: 26px; gap: 6px; }
+  button.orbit-label.is-centered,
+  button.orbit-label.is-centered.is-compact { padding: 0 10px 0 8px; }
+  button.orbit-label.is-centered .orbit-title,
+  button.orbit-label.is-centered.is-compact .orbit-title { font-size: 12.5px; }
+  .orbit-label.is-centered.is-compact .orbit-mark { width: 11px; height: 11px; }
+  .orbit-label.is-centered.is-compact .orbit-mark::after { width: 5px; height: 5px; }
   div.orbit-label,
   div.orbit-label.is-centered { height: auto; padding: 2px 0; pointer-events: auto; }
   .orbit-rooms { display: flex; flex-wrap: wrap; gap: 14px; width: 100%; }

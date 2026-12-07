@@ -3418,3 +3418,40 @@ test("pointer-down defers background stream redraws and unchanged/message frames
   await sleep(20);
   expect(stage.children[0]).not.toBe(firstGroup);
 });
+
+test("stage and focus signatures invalidate on individual member arc state transitions and focus queue count changes", async () => {
+  const snapshot = fixtureSnapshot();
+  snapshot.rooms[0]!.agents = [
+    { id: "codex:1", harness: "codex", state: "unknown", hold: null, worker_id: "w-1", doing: null, since: null, queued: { count: 2, oldest_at: "2026-12-07T00:00:00Z" } } as never
+  ];
+  const t = await loadTheme({
+    snapshot,
+    width: 1280,
+    act: async () => ({ ok: true, result: {} }),
+    actions: FULL_CATALOGUE
+  });
+
+  // Fleet arc updates from unknown -> idle even when room totals (1 member, 0 working/held/blockers) are unchanged.
+  const arcClass = () => findAll([t.byKey("room:room-a")!], node => (node.getAttribute("class") ?? "").includes("arc-"))[0]!.getAttribute("class")!;
+  expect(arcClass()).toContain("arc-unknown");
+  await t.pushFrame("room", {
+    ...snapshot.rooms[0]!,
+    agents: [
+      { id: "codex:1", harness: "codex", state: "idle", hold: null, worker_id: "w-1", doing: null, since: null, queued: { count: 2, oldest_at: "2026-12-07T00:00:00Z" } }
+    ]
+  });
+  expect(arcClass()).toContain("arc-idle");
+
+  // Focus member queue badge updates when queued.count changes from 2 to 3.
+  await t.click(t.byKey("room:room-a")!);
+  const focus = t.dom.byId.get("focus-layer")!;
+  const queueBadge = () => findAll([focus], hasClass("queued-badge"))[0]!._text;
+  expect(queueBadge()).toBe("2");
+  await t.pushFrame("room", {
+    ...snapshot.rooms[0]!,
+    agents: [
+      { id: "codex:1", harness: "codex", state: "idle", hold: null, worker_id: "w-1", doing: null, since: null, queued: { count: 3, oldest_at: "2026-12-07T00:00:00Z" } }
+    ]
+  });
+  expect(queueBadge()).toBe("3");
+});
