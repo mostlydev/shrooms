@@ -222,6 +222,15 @@ describe("tt to a supervised worker", () => {
     expect(server.remindHeldDeliveries()).toBe(0);
     expect(adapter.last.submitted).toHaveLength(2);
 
+    // An active profile can cycle the server's bounded history while the delivery is still held.
+    store.transaction(() => {
+      for (let i = 0; i < 5_000; i++) store.audit(new Date().toISOString(), "server", "scratch_unrelated_activity", null, {});
+    });
+    store.pruneHistory();
+    expect(service.heldDeliveries()).toMatchObject([{ token, unread: 1 }]);
+    expect(server.remindHeldDeliveries()).toBe(0); // same unacknowledged delivery, not a new one
+    expect(adapter.last.submitted).toHaveLength(2);
+
     // The acknowledgement releases the work behind it.
     service.acknowledgeNativeDelivery({ agent_id: "claude:wk", token, harness_session_id: "harness:native-1", host_id: HOST });
     await service.flushWakes();

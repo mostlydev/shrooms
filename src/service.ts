@@ -1572,6 +1572,17 @@ export class TalkingStickService {
     return readHeldDeliveries(this.db, endpointAddress);
   }
 
+  /**
+   * Claims the one reminder a held delivery gets. True only for the caller that
+   * claimed it; the mark lives on the delivery, so nothing prunes it while the
+   * delivery is still held.
+   */
+  claimHeldDeliveryReminder(endpointAddress: string, token: string): boolean {
+    return this.writeTransaction(() => readHeldDeliveries(this.db, endpointAddress).some(held => held.token === token) &&
+      this.db.prepare("UPDATE native_delivery_batches SET reminded_at = ? WHERE token = ? AND reminded_at IS NULL AND acknowledged_at IS NULL")
+        .run(this.now().toISOString(), token).changes === 1);
+  }
+
   /** fenceManagedDelivery for a server that knows only the batch token, not the room or member. */
   fenceManagedBatch(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
     transition: "writing" | "written" | "unsent" }): { status: "managed_writing" | "managed_written" | "unsent" } {

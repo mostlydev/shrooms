@@ -14,6 +14,8 @@ export interface HeldDelivery {
   since: string | null;
   /** Unread events outside the held delivery. */
   unread: number;
+  /** When the server reminded the worker about it; a delivery is reminded once. */
+  reminded_at: string | null;
 }
 
 /** The label every surface shows for one held delivery. */
@@ -37,7 +39,7 @@ export function readHeldDeliveries(db: SqliteDatabase, endpointAddress?: string)
   let rows: Array<Omit<HeldDelivery, "worker_id" | "generation"> & { address: string }>;
   try {
     rows = db.prepare<[string | null, string | null], Omit<HeldDelivery, "worker_id" | "generation"> & { address: string }>(`
-      SELECT w.room_id, w.agent_id, w.address, b.token, COALESCE(w.batch_started_at, w.last_attempt_at) AS since,
+      SELECT w.room_id, w.agent_id, w.address, b.token, COALESCE(w.batch_started_at, w.last_attempt_at) AS since, b.reminded_at,
         (SELECT COUNT(*) FROM native_event_receipts n WHERE n.room_id = w.room_id AND n.agent_id = w.agent_id
           AND n.consumed_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM json_each(b.event_seqs_json) j WHERE j.value = n.event_seq)) AS unread

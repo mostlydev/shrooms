@@ -923,7 +923,7 @@ export class Server {
    */
   remindHeldDeliveries(): number {
     const bridge = this.bridge;
-    if (this.shuttingDown || !bridge?.heldDelivery) return 0;
+    if (this.shuttingDown || !bridge?.heldDelivery || !bridge.claimHeldDeliveryReminder) return 0;
     let reminded = 0;
     for (const [workerId, handle] of this.handles) {
       const worker = this.store.worker(workerId);
@@ -938,7 +938,9 @@ export class Server {
       if (!this.adapters[spec.harness]?.capabilities().prompt) continue;
       let held: HeldDelivery | null = null;
       try { held = bridge.heldDelivery(token.address); } catch { continue; }
-      if (!held || this.store.ackReminded(workerId, held.token)) continue;
+      if (!held || held.reminded_at) continue;
+      // Claimed on the delivery itself before anything is written: once per delivery, whatever is pruned or restarted.
+      try { if (!bridge.claimHeldDeliveryReminder(token.address, held.token)) continue; } catch { continue; }
       const inputId = this.newId();
       this.store.journalInput({ input_id: inputId, worker_id: workerId, generation: handle.generation,
         mode: "start_turn", source: "ack_reminder", created_at: this.at() });

@@ -24,6 +24,8 @@ export interface RoomBridge {
     transition: "writing" | "written" | "unsent" }): void;
   /** This endpoint's written delivery that is still unacknowledged while unread work waits behind it. */
   heldDelivery?(endpointAddress: string): HeldDelivery | null;
+  /** Claims the single reminder for that held delivery; false when it was already reminded or is no longer held. */
+  claimHeldDeliveryReminder?(endpointAddress: string, token: string): boolean;
   /**
    * Recovers the lost memberships of one owned worker's exact process with its
    * own recovery credential, and registers its server endpoint. Returns
@@ -223,6 +225,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     workerTurnRoom: input => service.workerTurnRoom(input),
     fence: (input) => { service.fenceManagedBatch(input); },
     heldDelivery: (endpointAddress) => service.heldDeliveries(endpointAddress)[0] ?? null,
+    claimHeldDeliveryReminder: (endpointAddress, token) => service.claimHeldDeliveryReminder(endpointAddress, token),
     recover(input) {
       const harnessSessionId = `harness:${input.session_id}`;
       const recovered: string[] = [];

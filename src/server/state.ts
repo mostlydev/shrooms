@@ -774,12 +774,6 @@ export class ServerStore {
       .get(workerId, generation)!;
   }
 
-  /** Whether this worker was already reminded about that delivery, in any generation. */
-  ackReminded(workerId: string, batchToken: string): boolean {
-    return Boolean(this.db.prepare(`SELECT 1 FROM audit WHERE action = 'ack_reminder' AND worker_id = ?
-      AND json_extract(detail, '$.batch_token') = ? LIMIT 1`).get(workerId, batchToken));
-  }
-
   /** The next tt envelope this generation journalled but has not dispatched. */
   nextIntake(workerId: string, generation: number): InputRow | null {
     return this.db.prepare<[string, number], InputRow>(`SELECT * FROM inputs WHERE worker_id = ? AND generation = ?
