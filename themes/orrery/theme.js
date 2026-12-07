@@ -203,25 +203,103 @@
     return result;
   }
 
+  var CORE_D = 148;
+  var FOCUS_CAP_H = 22;
+  var FOCUS_EDGE_PAD = 8;
+
   /** The room core and its member satellites inside a width x height area. */
   function computeFocusLayout(count, width, height) {
     var W = Math.max(0, Number(width) || 0);
     var H = Math.max(0, Number(height) || 0);
     var n = Math.max(0, count | 0);
+    var startDeg = n === 1 ? 0 : n === 2 ? -35 : n === 3 ? -30 : n % 4 === 0 ? -180 / n : n % 2 === 0 ? 0 : -32;
+    var dirs = [];
+    var maxAbsX = 0;
+    var topSpan = 0;
+    var botSpan = 0;
+    for (var i = 0; i < n; i++) {
+      var rad = (startDeg + 360 * i / n) * Math.PI / 180;
+      var dx = Math.cos(rad);
+      var dy = Math.sin(rad);
+      dirs.push({ dx: dx, dy: dy });
+      if (Math.abs(dx) > maxAbsX) maxAbsX = Math.abs(dx);
+      if (-dy > topSpan) topSpan = -dy;
+      if (dy > botSpan) botSpan = dy;
+    }
+    var vSpan = topSpan + botSpan;
+    var sinHalf = n >= 2 ? Math.sin(Math.PI / n) : 1;
+
+    function fitAt(s) {
+      var coreD = CORE_D * s;
+      var satD = SAT_D * s;
+      var satOuterR = satD * 0.57;
+      var coreGap = Math.max(8, 14 * s);
+      var peerGap = Math.max(8, 12 * s);
+      var capH = FOCUS_CAP_H * Math.max(0.82, s);
+      var satHalfW = Math.max(satOuterR, 56 * Math.max(0.8, s));
+      var rMinCore = coreD / 2 + satOuterR + coreGap;
+      var rMinPeer = n >= 2 ? (2 * satOuterR + peerGap) / (2 * sinHalf) : 0;
+      var rMin = n > 0 ? Math.max(rMinCore, rMinPeer) : 0;
+      var topPad = topSpan > 0 ? satOuterR + capH + FOCUS_EDGE_PAD : coreD / 2 + FOCUS_EDGE_PAD;
+      var botPad = botSpan > 0 ? satOuterR + capH + FOCUS_EDGE_PAD : coreD / 2 + FOCUS_EDGE_PAD;
+      var rMaxV = vSpan > 0 ? (H - topPad - botPad) / vSpan : 210;
+      var rMaxH = maxAbsX > 0 ? (W / 2 - satHalfW - FOCUS_EDGE_PAD) / maxAbsX : 210;
+      var coreFits = coreD + 2 * FOCUS_EDGE_PAD <= H && coreD + 2 * FOCUS_EDGE_PAD <= W;
+      var rMax = Math.min(210, rMaxV, rMaxH);
+      return {
+        s: s, coreD: coreD, satD: satD, satOuterR: satOuterR,
+        topPad: topPad, botPad: botPad, rMin: rMin, rMax: rMax,
+        fits: coreFits && rMax >= rMin
+      };
+    }
+
+    var chosen = fitAt(1);
+    if (!chosen.fits) {
+      var lo = 0.42;
+      var hi = 1;
+      if (fitAt(lo).fits) {
+        for (var step = 0; step < 18; step++) {
+          var mid = (lo + hi) / 2;
+          if (fitAt(mid).fits) lo = mid;
+          else hi = mid;
+        }
+        chosen = fitAt(lo);
+      } else {
+        chosen = fitAt(lo);
+      }
+    }
+
+    var maxRForBounds = Math.max(0, Math.min(
+      maxAbsX > 0 ? (W / 2) / maxAbsX : 210,
+      vSpan > 0 ? H / vSpan : 210
+    ));
+    var r = chosen.fits
+      ? Math.min(chosen.rMax, Math.max(chosen.rMin, Math.min(190, chosen.rMax)))
+      : Math.max(0, Math.min(chosen.rMax, maxRForBounds));
+    if (!(r >= 0)) r = 0;
     var cx = W / 2;
     var cy = H / 2;
-    var limit = Math.max(0, Math.min(W / 2 - 90, H / 2 - 70));
-    var r = Math.min(limit, Math.max(Math.min(110, limit), Math.min(210, (W - 220) / 2, (H - 160) / 2)));
-    if (!(r >= 0)) r = 0;
-    var spacing = n > 0 ? 2 * Math.PI * r / n : SAT_SPACING;
-    var scale = Math.max(0.55, Math.min(1, spacing / SAT_SPACING));
-    var members = [];
-    var startDeg = n === 1 ? 0 : n === 2 ? -52 : n === 3 ? -32 : -45;
-    for (var i = 0; i < n; i++) {
-      var point = polar(cx, cy, r, startDeg + 360 * i / n);
-      members.push({ x: point.x, y: point.y });
+    if (n > 0 && vSpan > 0) {
+      var topNeed = chosen.fits ? Math.max(chosen.coreD / 2 + FOCUS_EDGE_PAD, r * topSpan + chosen.topPad) : r * topSpan;
+      var botNeed = chosen.fits ? Math.max(chosen.coreD / 2 + FOCUS_EDGE_PAD, r * botSpan + chosen.botPad) : r * botSpan;
+      cy = (H + topNeed - botNeed) / 2;
+      var minCy = Math.min(H / 2, r * topSpan);
+      var maxCy = Math.max(H / 2, H - r * botSpan);
+      cy = Math.max(minCy, Math.min(maxCy, cy));
     }
-    return { cx: cx, cy: cy, r: r, satD: SAT_D * scale, scale: scale, members: members };
+    var captionMaxW = n >= 2
+      ? Math.max(76, Math.min(150, Math.floor(2 * r * sinHalf - 12)))
+      : 150;
+    var members = [];
+    for (var j = 0; j < n; j++) {
+      members.push({ x: cx + r * dirs[j].dx, y: cy + r * dirs[j].dy });
+    }
+    return {
+      cx: cx, cy: cy, r: r,
+      coreD: chosen.coreD, satD: chosen.satD, scale: chosen.s,
+      captionMaxW: captionMaxW,
+      members: members
+    };
   }
 
   /** Orbits in snapshot order: each keeper, any alias a room names that is not a known keeper, then unassigned rooms. */
@@ -298,10 +376,12 @@
     managementNotice: "",
     managementViews: new Map(),
     archiveOpen: false,
+    archivePanelEl: null,
     archiveViews: new Map(),
     inviteRoom: null,
     inviteViews: new Map(),
     keeperOpen: false,
+    keeperPanelEl: null,
     keeperOpenView: {},
     phase: "connecting",
     detail: "",
@@ -1046,6 +1126,10 @@
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
   }
 
+  var fleetOverlaysEl = el("div", "fleet-overlays");
+  fleetOverlaysEl.hidden = true;
+  body.appendChild(fleetOverlaysEl);
+
   var managementBox = el("section", "object-menu");
   managementBox.hidden = true;
   managementBox.setAttribute("aria-label", "Object actions");
@@ -1718,7 +1802,13 @@
   }
 
   function renderStage(area) {
+    var archiveScroll = ui.archiveOpen && ui.archivePanelEl ? (ui.archivePanelEl.scrollTop || 0) : 0;
+    var keeperScroll = ui.keeperOpen && ui.keeperPanelEl ? (ui.keeperPanelEl.scrollTop || 0) : 0;
+    ui.archivePanelEl = null;
+    ui.keeperPanelEl = null;
     stageEl.textContent = "";
+    fleetOverlaysEl.textContent = "";
+    fleetOverlaysEl.hidden = true;
     ui.layout = null;
     var rooms = roomsList();
     var keepers = keepersList();
@@ -1740,6 +1830,7 @@
     stageEmptyTitle.textContent = emptyTitle;
     stageEmptyDetail.textContent = emptyDetail;
     stageEl.inert = Boolean(ui.roomId);
+    fleetOverlaysEl.inert = Boolean(ui.roomId);
     if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) return;
 
     var orbits = fleetOrbits(rooms, keepers);
@@ -1801,6 +1892,9 @@
     });
     renderNewKeeper(area, rooms);
     renderArchive(area);
+    fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || Boolean(ui.roomId);
+    if (ui.archivePanelEl && archiveScroll) ui.archivePanelEl.scrollTop = archiveScroll;
+    if (ui.keeperPanelEl && keeperScroll) ui.keeperPanelEl.scrollTop = keeperScroll;
   }
 
   function dismissFleetPanel(returnFocus) {
@@ -1808,6 +1902,8 @@
     var opener = ui.archiveOpen ? "archive:toggle" : "keeper-plus";
     ui.archiveOpen = false;
     ui.keeperOpen = false;
+    ui.archivePanelEl = null;
+    ui.keeperPanelEl = null;
     render();
     if (returnFocus) focusKey(opener);
   }
@@ -1826,6 +1922,12 @@
     return header;
   }
 
+  function revealNarrowPanel(panel) {
+    if (!panel || viewport().w >= 900 || typeof panel.scrollIntoView !== "function") return;
+    var rect = typeof panel.getBoundingClientRect === "function" ? panel.getBoundingClientRect() : null;
+    panel.scrollIntoView({ block: rect && rect.height > viewport().h - 80 ? "start" : "nearest" });
+  }
+
   function renderArchive(area) {
     var archived = list(data.archived_rooms);
     if (!archived.length) return;
@@ -1839,8 +1941,11 @@
       if (ui.archiveOpen) { dismissFleetPanel(true); return; }
       ui.archiveOpen = true;
       ui.keeperOpen = false;
+      ui.archivePanelEl = null;
+      ui.keeperPanelEl = null;
       render();
       focusKey("archive:toggle");
+      revealNarrowPanel(ui.archivePanelEl);
     });
     keep(toggle, "archive:toggle");
     box.appendChild(toggle);
@@ -1859,7 +1964,13 @@
         rows.appendChild(row);
       });
       panel.appendChild(rows);
-      box.appendChild(panel);
+      if (viewport().w >= 900) {
+        place(panel, area.x + 74, area.y + 56);
+        fleetOverlaysEl.appendChild(panel);
+      } else {
+        box.appendChild(panel);
+      }
+      ui.archivePanelEl = panel;
     }
     stageEl.appendChild(box);
   }
@@ -1879,8 +1990,11 @@
       if (ui.keeperOpen) { dismissFleetPanel(true); return; }
       ui.keeperOpen = true;
       ui.archiveOpen = false;
+      ui.archivePanelEl = null;
+      ui.keeperPanelEl = null;
       render();
       focusKey("keeper-open:name");
+      revealNarrowPanel(ui.keeperPanelEl);
     });
     stageEl.appendChild(plus);
     if (!ui.keeperOpen) return;
@@ -1892,7 +2006,9 @@
     panel.appendChild(Portal.keeperOpenPicker(data, ui.keeperOpenView, rooms, render, function (node, key) {
       keep(node, "keeper-open:" + key);
     }));
-    stageEl.appendChild(panel);
+    if (viewport().w >= 900) fleetOverlaysEl.appendChild(panel);
+    else stageEl.appendChild(panel);
+    ui.keeperPanelEl = panel;
   }
 
   function hitOrbit(x, y) {
@@ -2050,7 +2166,8 @@
     ring.style.setProperty("height", px(layout.r * 2));
     focusLayer.appendChild(ring);
 
-    var core = el("div", "focus-core");
+    var core = el("div", "focus-core" + (layout.coreD < 126 ? " is-compact" : ""));
+    core.style.setProperty("--core-d", px(layout.coreD));
     place(core, cx, cy);
     var coreSvg = svgEl("svg", { "class": "core-svg", viewBox: "0 0 136 136", "aria-hidden": "true" });
     coreSvg.appendChild(gillBand(68, 68, 53.5, 62.5, 51, 56));
@@ -2089,13 +2206,17 @@
       var isHeld = state === "held" || Boolean(hold);
       var label = Portal.memberLabel(agent, room);
       var line = memberLine(agent);
-      var orb = el("button", "member-orb is-" + state + (hold && hold.folder_missing ? " is-folder-missing" : "") +
+      var upper = spot.y < layout.cy - 1;
+      var compact = layout.satD < 64;
+      var orb = el("button", "member-orb is-" + state + (upper ? " is-upper" : "") + (compact ? " is-compact" : "") +
+        (hold && hold.folder_missing ? " is-folder-missing" : "") +
         (ui.memberId === agent.id ? " is-selected" : ""));
       orb.type = "button";
       orb.title = Portal.memberDetail(agent) + (isHeld && line ? " · " + line : "");
       orb.setAttribute("aria-pressed", ui.memberId === agent.id ? "true" : "false");
       orb.setAttribute("aria-label", label + ", " + state + (line ? ": " + line : ""));
       orb.style.setProperty("--sat-d", px(layout.satD));
+      orb.style.setProperty("--caption-max-w", px(layout.captionMaxW));
       place(orb, area.x + spot.x, area.y + spot.y);
       keep(orb, "member:" + agent.id);
       wireManagement(orb, { kind: "member", room: room.id, id: agent.id, label: label });
@@ -2459,7 +2580,7 @@
     });
     var count = goals.length + shared.length;
     var section = el("section", "s-block room-goals");
-    var toggle = el("button", "quiet-goals", plural(count, "open goal", "open goals"));
+    var toggle = el("button", "quiet-goals", plural(count, "goal", "goals"));
     toggle.type = "button";
     toggle.disabled = count === 0;
     var expanded = count > 0 && ui.openGoals.has(room.id);
@@ -3466,7 +3587,7 @@
   // replace the room cap (or other control) before its own click can run.
   doc.addEventListener("click", function (event) {
     if ((!ui.archiveOpen && !ui.keeperOpen) || ui.dragging ||
-        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box")) return;
+        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
     dismissFleetPanel(false);
   });

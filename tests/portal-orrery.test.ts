@@ -867,8 +867,9 @@ test("the room sheet reveals open goals only and keeps ended workers reachable f
   const headerGoals = view.dom.byId.get("sheet-goals")!;
   expect(view.dom.byId.get("sheet-title")!.title).toBe(room.path);
   expect(view.dom.byId.get("sheet-sub")!.textContent).not.toContain(room.path);
-  expect(headerGoals.textContent).toBe("1 open goal");
-  expect(sheet.textContent).not.toContain("1 open goal");
+  expect(headerGoals.textContent).toBe("1 goal");
+  expect(sheet.textContent).not.toContain("1 goal");
+  expect(headerGoals.textContent).not.toContain("open goal");
   expect(headerGoals.textContent).not.toContain("Completed fixture goal");
   await view.click(view.byKey("room-goals")!);
   expect(headerGoals.textContent).toContain("Ship the sample");
@@ -1571,7 +1572,10 @@ async function layoutApi() {
   return (context as unknown as {
     RoomsOrrery: {
       computeFleetLayout(orbits: Array<{ id: string; count: number }>, w: number, h: number): FleetLayout;
-      computeFocusLayout(count: number, w: number, h: number): { cx: number; cy: number; r: number; members: Array<{ x: number; y: number }> };
+      computeFocusLayout(count: number, w: number, h: number): {
+        cx: number; cy: number; r: number; coreD: number; satD: number; scale: number; captionMaxW: number;
+        members: Array<{ x: number; y: number }>;
+      };
     };
   }).RoomsOrrery;
 }
@@ -1665,6 +1669,75 @@ test("focus layout keeps the core and members finite and inside the area", async
       }
     }
   }
+});
+
+test("focus layout keeps members, labels, core, and dock non-overlapping down to 1280x577, 1280x600, and 1000x600", async () => {
+  const api = await layoutApi();
+  // Exact freeArea geometry with sheet open (484px), top-bar (70px), and full 30vh dock + 36px margin.
+  const viewports = [
+    { name: "1280x577", w: 1280, h: 577 },
+    { name: "1280x600", w: 1280, h: 600 },
+    { name: "1000x600", w: 1000, h: 600 },
+    { name: "1280x800", w: 1280, h: 800 },
+    { name: "1000x800", w: 1000, h: 800 }
+  ];
+  for (const vp of viewports) {
+    const dockH = Math.round(vp.h * 0.30) + 36;
+    const areaW = vp.w - 484;
+    const areaH = vp.h - 70 - dockH;
+    for (const count of [1, 2, 3, 4, 5, 6]) {
+      const layout = api.computeFocusLayout(count, areaW, areaH);
+      const coreR = layout.coreD / 2;
+      const satOuterR = layout.satD * 0.57;
+      const capH = 22 * Math.max(0.82, layout.scale);
+
+      // Core fits inside the free area above the dock and below the top bar.
+      expect(layout.cy - coreR, `${vp.name} n=${count} core top`).toBeGreaterThanOrEqual(0);
+      expect(layout.cy + coreR, `${vp.name} n=${count} core bottom`).toBeLessThanOrEqual(areaH);
+
+      for (let i = 0; i < layout.members.length; i++) {
+        const m = layout.members[i]!;
+        const upper = m.y < layout.cy - 1;
+        // Member outer ring strictly clears the core.
+        const distToCore = Math.hypot(m.x - layout.cx, m.y - layout.cy);
+        expect(distToCore - (coreR + satOuterR), `${vp.name} n=${count} m${i} clears core`).toBeGreaterThanOrEqual(7.5);
+
+        // Member + outward caption stays inside [0, areaW] x [0, areaH] (never under top bar, sheet, or dock).
+        const topEdge = upper ? m.y - satOuterR - capH : m.y - satOuterR;
+        const botEdge = upper ? m.y + satOuterR : m.y + satOuterR + capH;
+        expect(topEdge, `${vp.name} n=${count} m${i} topEdge`).toBeGreaterThanOrEqual(0);
+        expect(botEdge, `${vp.name} n=${count} m${i} botEdge`).toBeLessThanOrEqual(areaH);
+        expect(m.x - satOuterR, `${vp.name} n=${count} m${i} leftEdge`).toBeGreaterThanOrEqual(0);
+        expect(m.x + satOuterR, `${vp.name} n=${count} m${i} rightEdge`).toBeLessThanOrEqual(areaW);
+
+        // Outward caption never crosses the core circle.
+        const capTop = upper ? m.y - satOuterR - capH : m.y + satOuterR + 4;
+        const capBot = upper ? m.y - satOuterR - 4 : m.y + satOuterR + capH;
+        const nearestY = Math.max(capTop, Math.min(layout.cy, capBot));
+        const nearestX = Math.max(m.x - layout.captionMaxW / 2, Math.min(layout.cx, m.x + layout.captionMaxW / 2));
+        expect(Math.hypot(nearestX - layout.cx, nearestY - layout.cy), `${vp.name} n=${count} m${i} caption clears core`).toBeGreaterThan(coreR);
+
+        // Sibling outer rings never overlap each other.
+        for (let j = i + 1; j < layout.members.length; j++) {
+          const other = layout.members[j]!;
+          const dist = Math.hypot(m.x - other.x, m.y - other.y);
+          expect(dist - 2 * satOuterR, `${vp.name} n=${count} m${i}/m${j} clears sibling`).toBeGreaterThanOrEqual(7.5);
+        }
+      }
+    }
+  }
+
+  // Runtime DOM check: upper members receive .is-upper (so captions radiate upward away from the core) and core scales via --core-d.
+  const snapshot = fixtureSnapshot();
+  const view = await loadTheme({ snapshot, width: 1000 });
+  (view.context as Record<string, unknown>).innerHeight = 600;
+  const dock = view.dom.byId.get("needs")! as unknown as { getBoundingClientRect?: () => { height: number } };
+  dock.getBoundingClientRect = () => ({ height: 180 });
+  await view.click(view.byKey("room:room-a")!);
+  const core = findAll([view.dom.byId.get("focus-layer")!], hasClass("focus-core"))[0]!;
+  expect(Number.parseFloat(core.styles.get("--core-d") || "0")).toBeLessThan(148);
+  const orbs = findAll([view.dom.byId.get("focus-layer")!], node => node.className.includes("member-orb") && !node.className.includes("invite-orb"));
+  expect(orbs.some(orb => orb.className.includes("is-upper"))).toBe(true);
 });
 
 test("the orbit plus and sheet open the same invite picker, with full access default", async () => {
@@ -1966,6 +2039,179 @@ test("fleet controls layer above dragging caps inside the stage", () => {
   expect(layer("control")).toBeGreaterThan(layer("drag"));
   expect(css).toMatch(/\.room-orb\.is-dragging \{[^}]+z-index: var\(--fleet-drag-z\)/);
   expect(css).toContain(".keeper-plus, .keeper-open-panel, .archive-box { z-index: var(--fleet-control-z); }");
+});
+
+test("open popovers and menus mount outside the stage stacking context and layer above the dock", async () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const rootBlock = /^:root \{([^}]+)\}/m.exec(css)?.[1] ?? "";
+  const rootLayer = (name: string) => Number(new RegExp(`--${name}-z: (\\d+);`).exec(rootBlock)?.[1]);
+  expect(rootLayer("popover")).toBeGreaterThan(rootLayer("dock"));
+  expect(rootLayer("sheet")).toBeGreaterThan(rootLayer("popover"));
+  expect(rootLayer("menu")).toBeGreaterThan(rootLayer("sheet"));
+  expect(css).toMatch(/\.dock \{[^}]*z-index: var\(--dock-z\);/);
+  expect(css).toMatch(/\.fleet-overlays \{[^}]*position: fixed;[^}]*z-index: var\(--popover-z\);/);
+  expect(css).toMatch(/\.sheet \{[^}]*z-index: var\(--sheet-z\);/);
+  expect(css).toMatch(/\.object-menu \{[^}]*z-index: var\(--menu-z\);/);
+  expect(css).toMatch(/\.fleet-overlays > \.keeper-open-panel,\s*\.fleet-overlays > \.archive-panel \{[^}]*max-height: calc\(100vh - 156px\);[^}]*overflow-y: auto;/);
+
+  const snapshot = Object.assign(fixtureSnapshot(), {
+    keeper_menu: KEEPER_MENU,
+    archived_rooms: [{ id: "room-archived", name: "gamma", management_menu: [] }]
+  });
+
+  // Desktop (including with a keeper sheet open): popovers and object menus mount under body (not inside .stage's isolated stacking context).
+  for (const width of [1280, 1000]) {
+    const view = await loadTheme({ snapshot, width });
+    const stage = view.dom.byId.get("stage")!;
+    const overlays = findAll([view.dom.document.body], hasClass("fleet-overlays"))[0]!;
+    const objectMenu = findAll([view.dom.document.body], hasClass("object-menu"))[0]!;
+    expect(findAll([stage], node => node === overlays || node === objectMenu)).toHaveLength(0);
+
+    await view.click(view.byKey("orbit:keeper-one")!);
+    await view.click(view.byKey("keeper-plus")!);
+    expect(overlays.hidden).toBe(false);
+    expect(findAll([overlays], hasClass("keeper-open-panel"))).toHaveLength(1);
+    expect(findAll([stage], hasClass("keeper-open-panel"))).toHaveLength(0);
+
+    await view.click(view.byKey("archive:toggle")!);
+    expect(overlays.hidden).toBe(false);
+    expect(findAll([overlays], hasClass("archive-panel"))).toHaveLength(1);
+    expect(findAll([stage], hasClass("archive-panel"))).toHaveLength(0);
+    // Clicking inside the desktop archive overlay keeps it open.
+    for (const fn of view.dom.documentListeners.click ?? []) fn({
+      target: { closest: (sel: string) => (sel.includes(".archive-panel") ? {} : null) }
+    });
+    expect(findAll([overlays], hasClass("archive-panel"))).toHaveLength(1);
+
+    // Focusing a room hides fleet overlays so they cannot leak over the focused room.
+    await view.click(view.byKey("room:room-a")!);
+    expect(overlays.hidden).toBe(true);
+    expect(overlays.inert).toBe(true);
+  }
+
+  // Narrow (< 900px): single viewport scroll container (no nested body scrollbox) and popovers stay in-flow inside .stage, scrolling into view on open.
+  const narrowCss = /@media \(max-width: 899px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] ?? "";
+  expect(narrowCss).toContain("html { height: auto; min-height: 100%; overflow-y: auto; overflow-x: hidden; }");
+  expect(narrowCss).toContain("body { height: auto; min-height: 100%; overflow: visible; }");
+  const narrow = await loadTheme({ snapshot, width: 800 });
+  const revealed: Array<{ cls: string; block: string }> = [];
+  const origCreate = narrow.dom.document.createElement.bind(narrow.dom.document);
+  narrow.dom.document.createElement = (tag: string) => {
+    const node = origCreate(tag) as MockNode & { scrollIntoView?: (opts?: { block?: string }) => void };
+    node.scrollIntoView = (opts) => { revealed.push({ cls: node.className, block: opts?.block ?? "" }); };
+    return node;
+  };
+  const narrowStage = narrow.dom.byId.get("stage")!;
+  const narrowOverlays = findAll([narrow.dom.document.body], hasClass("fleet-overlays"))[0]!;
+  await narrow.click(narrow.byKey("keeper-plus")!);
+  expect(narrowOverlays.hidden).toBe(true);
+  expect(findAll([narrowStage], hasClass("keeper-open-panel"))).toHaveLength(1);
+  expect(revealed.at(-1)).toEqual({ cls: "keeper-open-panel", block: "nearest" });
+  await narrow.click(narrow.byKey("archive:toggle")!);
+  expect(narrowOverlays.hidden).toBe(true);
+  expect(findAll([narrowStage], hasClass("archive-panel"))).toHaveLength(1);
+  expect(revealed.at(-1)).toEqual({ cls: "archive-panel", block: "nearest" });
+});
+
+test("open fleet popovers preserve scrollTop across SSE redraws and reset on close or panel switch", async () => {
+  const archivedRooms = Array.from({ length: 35 }, (_, idx) => ({
+    id: `room-arch-${idx + 1}`,
+    name: `archived-${idx + 1}`,
+    management_menu: []
+  }));
+  const snapshot = Object.assign(fixtureSnapshot(), {
+    keeper_menu: SERVER_KEEPER_MENU,
+    archived_rooms: archivedRooms
+  });
+  const view = await loadTheme({ snapshot, width: 1280 });
+  const archivePanel = () => findAll(view.roots(), hasClass("archive-panel"))[0]!;
+  const keeperPanel = () => findAll(view.roots(), hasClass("keeper-open-panel"))[0]!;
+
+  // Open 35-room archive, scroll to 150, push an ordinary SSE room frame -> scrollTop stays 150.
+  await view.click(view.byKey("archive:toggle")!);
+  archivePanel().scrollTop = 150;
+  await view.pushFrame("room", { ...snapshot.rooms[0], counts: { ...snapshot.rooms[0]!.counts, open_goals: 1 } });
+  expect(archivePanel().scrollTop).toBe(150);
+
+  // Close and reopen archive -> scroll resets to 0.
+  await view.click(view.byKey("archive-panel:close")!);
+  await view.click(view.byKey("archive:toggle")!);
+  expect(archivePanel().scrollTop).toBe(0);
+
+  // Scroll archive to 150, switch to New keeper -> New keeper starts at 0 (no carryover).
+  archivePanel().scrollTop = 150;
+  await view.click(view.byKey("keeper-plus")!);
+  expect(keeperPanel().scrollTop).toBe(0);
+
+  // Scroll New keeper to 90, push SSE room frame -> New keeper retains 90; switch back to Archive -> starts at 0.
+  keeperPanel().scrollTop = 90;
+  await view.pushFrame("room", { ...snapshot.rooms[0] });
+  expect(keeperPanel().scrollTop).toBe(90);
+  await view.click(view.byKey("archive:toggle")!);
+  expect(archivePanel().scrollTop).toBe(0);
+});
+
+test("Enter in the New keeper name field triggers Start only when Start is enabled", async () => {
+  const snapshot = Object.assign(fixtureSnapshot(), { keeper_menu: SERVER_KEEPER_MENU, starting_keepers: [] });
+  const requests: unknown[][] = [];
+  const view = await loadTheme({
+    snapshot,
+    actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.start", confirm: false }],
+    act: (...args) => {
+      requests.push(args);
+      return { ok: true, result: { alias: "night-desk", harness: "claude", status: "started", restricted: true } };
+    }
+  });
+  await view.click(view.byKey("keeper-plus")!);
+  const field = () => view.byKey("keeper-open:name")!;
+  const pressEnter = (extra: Record<string, unknown> = {}) => {
+    const preventDefault = vi.fn();
+    for (const fn of field().listeners.keydown ?? []) fn({ key: "Enter", preventDefault, ...extra });
+    return preventDefault;
+  };
+  const setName = (val: string) => {
+    field().value = val;
+    for (const fn of field().listeners.input ?? []) fn({});
+  };
+
+  // Empty, invalid, composing, modifier, and repeat Enter do not start a keeper.
+  expect(pressEnter()).not.toHaveBeenCalled();
+  setName("bad name!");
+  expect(pressEnter()).not.toHaveBeenCalled();
+  setName("night-desk");
+  expect(pressEnter({ shiftKey: true })).not.toHaveBeenCalled();
+  expect(pressEnter({ isComposing: true })).not.toHaveBeenCalled();
+  expect(pressEnter({ repeat: true })).not.toHaveBeenCalled();
+  expect(requests).toHaveLength(0);
+
+  // Plain Enter starts the keeper using the same request as clicking Start.
+  const prevented = pressEnter();
+  await sleep(20);
+  expect(prevented).toHaveBeenCalledOnce();
+  expect(requests).toEqual([["keeper.start", { alias: "night-desk", full: false }, undefined]]);
+
+  // When Start is unavailable (server not running), Enter is a no-op.
+  const downRequests: unknown[][] = [];
+  const downSnap = Object.assign(fixtureSnapshot(), {
+    keeper_menu: [{ action: "keeper.start", label: "Start", choices: [
+      { args: { harness: "claude" }, label: "Start", enabled: false, reason: "The rooms server is not running" }
+    ] }, ...KEEPER_MENU],
+    starting_keepers: []
+  });
+  const downView = await loadTheme({
+    snapshot: downSnap,
+    actions: () => [{ name: "keeper.open", confirm: false }, { name: "keeper.start", confirm: false }],
+    act: (...args) => { downRequests.push(args); return { ok: true, result: {} }; }
+  });
+  await downView.click(downView.byKey("keeper-plus")!);
+  const downField = downView.byKey("keeper-open:name")!;
+  downField.value = "night-desk";
+  for (const fn of downField.listeners.input ?? []) fn({});
+  const downPrevent = vi.fn();
+  for (const fn of downField.listeners.keydown ?? []) fn({ key: "Enter", preventDefault: downPrevent });
+  await sleep(20);
+  expect(downPrevent).not.toHaveBeenCalled();
+  expect(downRequests).toHaveLength(0);
 });
 
 test("fleet panel close buttons restore focus and outside click preserves a draft", async () => {

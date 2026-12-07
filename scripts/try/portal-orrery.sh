@@ -223,7 +223,7 @@ clicks leave New keeper open when its name contains an unsaved draft.
 For automated browser checks, set PORTAL_PANEL_E2E=1 or PORTAL_NEEDS_E2E=1 (agent-browser).
 At 1280px, open "room": the latest sample update is visible at the bottom
 without scrolling. Only the orbit has Add member. Scroll up and send a test
-message, then check that the sheet returns to the bottom. Open "1 open goal" in
+message, then check that the sheet returns to the bottom. Open "1 goal" in
 the header: "Prepare the sample" is not listed. The sheet links to the needs
 dock instead of repeating it. Click a need summary or press Enter on it to
 open its room. Answer stays in the dock and does not open the room.
@@ -254,7 +254,7 @@ What to look for:
   - Click "room" (or Tab to it and press Enter): members around a core, a spoke from the core to "claude 1a2b3"
     (the stick holder), "claude 1a2b9", and "codex" with an amber ring, a dotted outer ring and
     "stale: held across 2 restarts". The sheet shows the keeper link "desk", the link to the dock,
-    the "1 open goal" toggle and two messages labelled "claude 1a2b3" and "claude 1a2b9".
+    the "1 goal" toggle and two messages labelled "claude 1a2b3" and "claude 1a2b9".
     Change keeper is in the room menu. The composer has no "To" dropdown: plain text goes to the room,
     @mentions and /commands open autocomplete above the box, and Send is enabled.
   - Escape, "All rooms" or a click on the dimmed backdrop returns to the fleet with focus back on the room.
