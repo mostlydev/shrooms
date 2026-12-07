@@ -1895,11 +1895,11 @@ export class TalkingStickService {
   }
 
   /** The body of a kick. The caller holds the write transaction. */
-  private kickMemberWrite(input: KickMemberInput, now: Date): KickMemberResult {
+  private kickMemberWrite(input: KickMemberInput, now: Date, lifecycleOperator = false): KickMemberResult {
     const timestamp = now.toISOString();
     {
       const room = this.requireRoom(input.room_id);
-      this.touchMember(input.room_id, input.agent_id, timestamp);
+      if (!lifecycleOperator) this.touchMember(input.room_id, input.agent_id, timestamp);
 
       const target = this.getMember(input.room_id, input.target_agent_id);
       const lostTarget = target ? null : this.getLostMember(input.room_id, input.target_agent_id);
@@ -8831,18 +8831,40 @@ export class TalkingStickService {
 
   /**
    * The members a one-step close removes from the room itself: everyone but the portal's own
-   * observers and the server's workers, which are stopped through their worker records.
-   * `workerIds` names every worker record the server still has. A server-run member whose
-   * process has ended and whose record is no longer among them has nothing left to stop,
-   * so it is removed here like any other ended member.
+   * observers and its own server workers, which are stopped through their worker records.
+   * `workerIds` names the worker records scoped to this room. An ended server-run member
+   * outside that set is named and removed here like any other ended member.
    */
-  roomCloseMembers(roomId: string, workerIds?: ReadonlySet<string>): Array<{ agent_id: string; joined_at: string; label: string; ended_worker?: true }> {
-    return this.getMembers(roomId).flatMap(member => {
+  roomCloseMembers(roomId: string, workerIds?: ReadonlySet<string>): Array<{
+    agent_id: string; joined_at: string; label: string; live: boolean; ended_worker?: true; lost?: true
+  }> {
+    const active = this.getMembers(roomId).flatMap(member => {
       if (isObserverMember(member)) return [];
-      const entry = { agent_id: member.agent_id, joined_at: member.joined_at, label: member.display_name || shortMemberLabel(member.agent_id) };
+      const entry = { agent_id: member.agent_id, joined_at: member.joined_at,
+        label: member.display_name || shortMemberLabel(member.agent_id), live: this.roomCloseMemberMayBeRunning(member) };
       if (!this.isManagedRoomMember(member)) return [entry];
       return workerIds && this.isEndedWorkerMember(member, workerIds) ? [{ ...entry, ended_worker: true as const }] : [];
     });
+    return [...active, ...this.getLostMembers(roomId).map(member => ({
+      agent_id: member.agent_id, joined_at: member.lost_at,
+      label: (JSON.parse(member.member_json) as RoomMemberRow).display_name || shortMemberLabel(member.agent_id),
+      live: false, lost: true as const
+    }))];
+  }
+
+  private roomCloseMemberMayBeRunning(member: RoomMemberRow): boolean {
+    const liveness = this.getMemberProcessLiveness(member);
+    if (liveness !== "unknown") return liveness === "alive";
+    // A plain, old enrollment without a process or any wake route has
+    // nothing to stop. For an unverified real session keep the live warning.
+    return member.pid !== null || member.harness_pid !== null || member.harness_session_id !== null ||
+      member.standby_transport !== null ||
+      Boolean(this.db.prepare("SELECT 1 FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? LIMIT 1")
+        .get(member.room_id, member.agent_id));
+  }
+
+  checkRoomCloseOperator(roomId: string, agentId: string, metadata?: ProcessMetadata): void {
+    this.requireRoomLifecycleOperator(roomId, agentId, metadata);
   }
 
   /** A server-run member whose process has ended and that belongs to none of the given worker records. */
@@ -8875,25 +8897,30 @@ export class TalkingStickService {
   }
 
   closeRoom(input: { room_id: string; then: "archive" | "delete"; observer_id: string; operator_id: string;
-    process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string; ended_worker?: true }>;
+    process_metadata?: ProcessMetadata; members: ReadonlyArray<{ agent_id: string; joined_at: string; ended_worker?: true; lost?: true }>;
     /** The room's own worker records. A named ended member is removed only while it belongs to none of them. */
     worker_ids?: ReadonlySet<string>;
     verify: () => void }): void {
     const now = this.now();
-    this.purgeExpiredIdleRooms(now);
+    // Close itself removes the confirmed members. A maintenance pass here can
+    // delete the target or prune those members before the transaction checks them.
     this.writeTransaction(() => {
       input.verify();
       this.requireRoomLifecycleOperator(input.room_id, input.operator_id, input.process_metadata);
       for (const member of input.members) {
+        if (member.lost && this.getLostMember(input.room_id, member.agent_id)?.lost_at !== member.joined_at) {
+          throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
+        }
         if (member.ended_worker) {
-          // Still the same ended member, with no worker record to stop instead.
+          // Still the same ended member, not covered by this room's worker records.
           const current = this.getMember(input.room_id, member.agent_id);
           if (!current || current.joined_at !== member.joined_at || !this.isEndedWorkerMember(current, input.worker_ids ?? new Set())) {
             throw new ProtocolError("unknown_target", "The member changed. Open its menu again.");
           }
         }
         this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
-          preserve_room: true, ...(member.agent_id.startsWith("human:") || member.ended_worker ? {} : { unmanaged_joined_at: member.joined_at }) }, now);
+          preserve_room: true, ...(member.agent_id.startsWith("human:") || member.ended_worker || member.lost
+            ? {} : { unmanaged_joined_at: member.joined_at }) }, now, true);
       }
       // The member of each worker this close stopped leaves with it, so a restored room has nobody in it
       // and no ended worker to clear away. One that is somehow still running is left for the checks below to refuse.
@@ -8904,7 +8931,7 @@ export class TalkingStickService {
         const worker = /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(member.room_id, member.agent_id, "server")?.address ?? "")?.[1];
         if (!worker || !input.worker_ids?.has(worker)) continue;
         this.kickMemberWrite({ agent_id: input.observer_id, room_id: input.room_id, target_agent_id: member.agent_id, force: true,
-          preserve_room: true }, now);
+          preserve_room: true }, now, true);
       }
       const room = this.requireRoom(input.room_id);
       if (input.then === "archive") {
@@ -8917,9 +8944,10 @@ export class TalkingStickService {
   }
 
   /** Everyone a closing room tells first, and the worker record each server-run member belongs to. */
-  roomCloseAudience(roomId: string): Array<{ agent_id: string; label: string; worker_id: string | null }> {
+  roomCloseAudience(roomId: string): Array<{ agent_id: string; label: string; worker_id: string | null; live: boolean }> {
     return this.getMembers(roomId).filter(member => !isObserverMember(member)).map(member => ({
       agent_id: member.agent_id, label: member.display_name || shortMemberLabel(member.agent_id),
+      live: this.roomCloseMemberMayBeRunning(member),
       worker_id: /#([^#@]+)@\d+$/.exec(this.getNativeWakeEndpoint(roomId, member.agent_id, "server")?.address ?? "")?.[1] ?? null
     }));
   }

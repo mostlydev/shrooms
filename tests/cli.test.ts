@@ -27,6 +27,9 @@ vi.mock("../src/process-utils.js", async (importOriginal) => {
   };
 });
 
+import { appendPaneHandoff } from "../src/server/pane-handoff.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
 import { runStartupMaintenance } from "../src/cli/startup-maintenance.js";
 import {
   checkGuardianLiveness,
@@ -72,6 +75,8 @@ const ENV_KEYS = [
   "ANTIGRAVITY_TRAJECTORY_ID",
   "TALKING_STICK_DATA_DIR",
   "TT_ROOM",
+  "TT_ROOM_CLOSE_NOTICE_MS",
+  "TT_SERVER_STATE_DIR",
   "SKILLER_BIN",
   "TALKING_STICK_DISABLE_SKILLER",
   "TALKING_STICK_USE_SKILLER",
@@ -3886,7 +3891,7 @@ describe("tt room", () => {
     fs.writeFileSync(sessionsFile, JSON.stringify(sessions));
     expect(JSON.parse(await captureStdout(["state", "--in", "api", "--json"])).room.room_id).toBe(fromSrc.room_id);
 
-    await expect(captureStdout(["room", "remove", api, "--json"])).rejects.toThrow(/still has members/);
+    await expect(captureStdout(["room", "remove", api, "--json"])).rejects.toThrow(/Only the operator or the room.s designated keeper/);
     expect(fs.existsSync(path.join(api, ".talking-stick", "room.toml"))).toBe(true);
     // codex already moved to root, so claude is the last agent in #api.
     process.env.TT_HARNESS_AGENT_ID = "claude:rooms";
@@ -3899,6 +3904,174 @@ describe("tt room", () => {
     process.env.TT_HARNESS_AGENT_ID = "grok:after";
     expect(JSON.parse(await captureStdout(["join", path.join(api, "src"), "--json"])).room_id).toBe(root.room_id);
     for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("archives a vanished folder by room id and names both dead members", async () => {
+    const { project } = setupIsolatedCli([]);
+    const service = new TalkingStickService();
+    try {
+      const dead = (pid: number, display_name: string) => ({
+        host_id: os.hostname(), pid, process_started_at: "2026-01-01T00:00:00Z", display_name
+      });
+      const room = service.joinPath({
+        context_path: project, agent_id: "claude:leftover-a", process_metadata: dead(2_000_000_000, "Leftover A")
+      });
+      service.joinPath({
+        context_path: project, agent_id: "codex:leftover-b", process_metadata: dead(2_000_000_001, "Leftover B")
+      });
+      fs.rmSync(project, { recursive: true });
+      const out = await captureStdout(["room", "archive", room.room_id]);
+      expect(out).toContain("Archived project.");
+      expect(out).toContain("Leftover A: removed from the room");
+      expect(out).toContain("Leftover B: removed from the room");
+      expect(out).not.toContain("Confirm:");
+      expect(service.listRooms({ read_only: true, include_archived: true }).rooms)
+        .toMatchObject([{ room_id: room.room_id, archived_at: expect.any(String) }]);
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).members).toEqual([]);
+      expect(JSON.parse(await captureStdout(["room", "remove", "#project", "--json"])))
+        .toMatchObject({ status: "removed", retired_room_id: room.room_id, declaration: null });
+      expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toEqual([]);
+    } finally {
+      service.close();
+      fs.rmSync(path.dirname(project), { recursive: true, force: true });
+    }
+  });
+
+  test("archive clears ended managed enrollments without joining the CLI operator or stopping a worker elsewhere", async () => {
+    const { dataDir, project } = setupIsolatedCli([]);
+    process.env.TT_SERVER_STATE_DIR = path.join(dataDir, "server");
+    const service = new TalkingStickService();
+    const store = new ServerStore(serverDatabasePath(prepareServerRoot(dataDir).dir));
+    try {
+      const pid = 2_000_000_000;
+      const at = new Date().toISOString();
+      const host_id = os.hostname();
+      const session = "harness:stopped-fixture";
+      const agent_id = "claude:stopped-fixture";
+      const room = service.joinPath({ context_path: project, agent_id, process_metadata: {
+        pid, host_id, process_started_at: at, harness_pid: pid, harness_host_id: host_id,
+        harness_process_started_at: at, harness_session_id: session, display_name: "Stopped fixture"
+      } });
+      service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id, transport: "server",
+        address: "/unused.sock#stopped-fixture@1", secret: "fixture", harness_session_id: session, host_id });
+      store.addWorker({ worker_id: "stopped-fixture", harness: "claude", cwd: project,
+        permissions: { harness: "claude", mode: "default" }, env: [] }, "human:test", at);
+      store.recordGeneration({ worker_id: "stopped-fixture", generation: 1, pid, process_started_at: at,
+        pgid: pid, session_id: session, state: "idle", started_at: at });
+      store.setDesired("stopped-fixture", "stopped", "human:test", at);
+      store.endGeneration("stopped-fixture", 1, at, { code: 0 });
+
+      const beta = path.join(dataDir, "beta");
+      fs.mkdirSync(beta);
+      fs.writeFileSync(path.join(beta, "package.json"), "{}");
+      store.addWorker({ worker_id: "beta-worker", harness: "codex", cwd: beta,
+        permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] }, "human:test", at);
+      const liveStart = getCurrentProcessStartedAt()!;
+      store.recordGeneration({ worker_id: "beta-worker", generation: 2, pid: process.pid, process_started_at: liveStart,
+        pgid: process.pid, session_id: "beta", state: "idle", started_at: at });
+      const stray = "codex:old-beta-member";
+      service.joinPath({ room_id: room.room_id, context_path: project, agent_id: stray, process_metadata: {
+        pid: pid + 1, host_id, process_started_at: at, harness_pid: pid + 1, harness_host_id: host_id,
+        harness_process_started_at: at, harness_session_id: "harness:old-beta", display_name: "Old beta"
+      } });
+      service.registerNativeWakeEndpoint({ room_id: room.room_id, agent_id: stray, transport: "server",
+        address: "/unused.sock#beta-worker@1", secret: "old-beta-fixture", harness_session_id: "harness:old-beta", host_id });
+
+      expect(JSON.parse(await captureStdout(["room", "archive", room.room_id, "--json"]))).toMatchObject({
+        status: "archived", members: [
+          { id: stray, label: "Old beta", result: "removed from the room" },
+          { id: "stopped-fixture", label: "Stopped fixture", result: "stopped and removed" }
+        ]
+      });
+      expect(store.worker("stopped-fixture")).toBeNull();
+      expect(store.worker("beta-worker")).toMatchObject({ desired: "running" });
+      expect(store.liveGenerations()).toMatchObject([{ worker_id: "beta-worker", generation: 2 }]);
+      await captureStdout(["room", "restore", room.room_id, "--json"]);
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).members).toEqual([]);
+    } finally {
+      store.close();
+      service.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("room removal previews live members, rejects stale confirmation, and leaves the terminal process running", async () => {
+    const { project } = setupIsolatedCli([]);
+    process.env.TT_ROOM_CLOSE_NOTICE_MS = "0";
+    const service = new TalkingStickService();
+    try {
+      const live = { host_id: os.hostname(), pid: process.pid, process_started_at: getCurrentProcessStartedAt(), display_name: "Live session" };
+      const room = service.joinPath({ context_path: project, agent_id: "claude:live", process_metadata: live });
+      const preview = async () => JSON.parse(await captureStdout(["room", "remove", project, "--json"]));
+      const first = await preview();
+      expect(first).toMatchObject({ status: "confirmation_required", room_id: room.room_id, confirmation: expect.any(String),
+        note: expect.stringContaining("Live session is told and removed from the room; its session stays open.") });
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).members.map(member => member.agent_id))
+        .toEqual(["claude:live"]);
+      const confirm = (token: string) => captureStdout(["room", "remove", room.room_id, "--confirm", token, "--json"]);
+      service.joinPath({ context_path: project, agent_id: "codex:new", process_metadata: { ...live, display_name: "New session" } });
+      await expect(confirm(first.confirmation)).rejects.toThrow(/Confirmation no longer matches/);
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).members).toHaveLength(2);
+      const current = await preview();
+      expect(JSON.parse(await confirm(current.confirmation))).toMatchObject({
+        status: "removed", retired_room_id: room.room_id, members: expect.arrayContaining([
+          expect.objectContaining({ id: "claude:live", result: "removed from the room" }),
+          expect.objectContaining({ id: "codex:new", result: "removed from the room" })
+        ])
+      });
+      expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toEqual([]);
+      expect(() => process.kill(process.pid, 0)).not.toThrow();
+      expect(fs.existsSync(path.join(project, "package.json"))).toBe(true);
+    } finally {
+      service.close();
+      fs.rmSync(path.dirname(project), { recursive: true, force: true });
+    }
+  });
+
+  test.each(["archive", "remove"] as const)("room %s confirms queued, held, paused and pane-handoff workers without a generation", async action => {
+    const { dataDir, project } = setupIsolatedCli([]);
+    process.env.TT_SERVER_STATE_DIR = path.join(dataDir, "server");
+    const service = new TalkingStickService();
+    const store = new ServerStore(serverDatabasePath(prepareServerRoot(dataDir).dir));
+    try {
+      const room = service.openRoom({ context_path: project });
+      const at = new Date().toISOString();
+      for (const worker_id of ["queued", "held", "paused", "handoff", "stopped"]) {
+        store.addWorker({ worker_id, harness: "claude", cwd: project, permissions: { harness: "claude", mode: "default" }, env: [] },
+          "human:test", at);
+      }
+      store.db.prepare("UPDATE workers SET hold_reason = 'auth_required' WHERE worker_id = 'held'").run();
+      store.setDesired("paused", "paused", "human:test", at);
+      store.setDesired("handoff", "stopped", "human:test", at);
+      store.setDesired("stopped", "stopped", "human:test", at);
+      appendPaneHandoff(store, "handoff", {
+        handoff_id: "fixture", state: "pane_opening", room_id: room.room_id, room_path: project, harness: "claude",
+        generation: null, pid: null, process_started_at: null, session_id: null, mode: "fresh", at
+      }, "human:test");
+      expect(store.liveGenerations()).toEqual([]);
+      const before = store.workers();
+      const preview = async () => JSON.parse(await captureStdout(["room", action, room.room_id, "--json"]));
+      const first = await preview();
+      expect(first).toMatchObject({ status: "confirmation_required", note: expect.stringContaining(
+        "Stops and removes handoff, held, paused and queued, with no running worker process.") });
+      expect(store.workers()).toEqual(before);
+      expect(service.getRoomState({ room_id: room.room_id, read_only: true }).room.archived_at).toBeFalsy();
+      const confirm = (token: string) => captureStdout(["room", action, room.room_id, "--confirm", token, "--json"]);
+      // Starting a stopped worker changes the token even before it gets a generation.
+      store.setDesired("stopped", "running", "human:test", at);
+      const changed = store.workers();
+      await expect(confirm(first.confirmation)).rejects.toThrow(/Confirmation no longer matches/);
+      expect(store.workers()).toEqual(changed);
+      const current = await preview();
+      const result = JSON.parse(await confirm(current.confirmation));
+      expect(result.status).toBe(action === "archive" ? "archived" : "removed");
+      expect(result.members.map((member: { id: string }) => member.id)).toEqual(["handoff", "held", "paused", "queued", "stopped"]);
+      expect(store.workers()).toEqual([]);
+    } finally {
+      store.close();
+      service.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   test("list --all shows every occupied room on the host without joining or refreshing", async () => {
@@ -4155,6 +4328,13 @@ describe("tt room", () => {
       const state = await captureStdout(["state", project, "--agent", "human:observer", "--text"]);
       expect(state).toContain("1 lost (recoverable)");
       expect(state).toMatch(/codex:lost1\s+lost .*Codex closed the conversation; it rejoins on its next tt command/);
+
+      expect(JSON.parse(await captureStdout(["room", "archive", brief.room_id, "--json"]))).toMatchObject({
+        status: "archived", members: [{ id: "codex:lost1", label: "codex", result: "removed from the room" }]
+      });
+      await captureStdout(["room", "restore", brief.room_id, "--json"]);
+      const restored = JSON.parse(await captureStdout(["room", "brief", project, "--json"]));
+      expect(restored.lost_members ?? []).toEqual([]);
     } finally {
       for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
     }

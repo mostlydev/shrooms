@@ -1534,9 +1534,12 @@ test("room.close asks for confirmation, then closes the whole room and reports e
   expect(store.worker("w1")).toMatchObject({ desired: "running" });
   expect(await post({ ...args, reason: "typed" })).toMatchObject({ status: 400 });
   vi.stubEnv("TT_ROOM_CLOSE_NOTICE_MS", "0");
-  expect(await post(args)).toMatchObject({ status: 200, body: { ok: true, result: { room_id: room.room_id, outcome: "deleted", members: [
-    { id: "claude:fixture", label: "claude fixtu", result: "removed from the room", told: expect.any(String) },
+  const closed = await post(args);
+  expect(closed).toMatchObject({ status: 200, body: { ok: true, result: { room_id: room.room_id, outcome: "deleted", members: [
+    { id: "claude:fixture", label: "claude fixtu", result: "removed from the room" },
     { id: "w1", label: "w1", result: "stopped and removed" }] } } });
+  // A bare fixture enrollment has no process or wake route to notify.
+  expect(closed.body.result.members[0]).not.toHaveProperty("told");
   expect(service.listRooms({ read_only: true }).rooms.map(item => item.room_id)).toEqual([beta.room_id]);
   expect(store.worker("w1")).toBeNull();
   expect(store.worker("w2")).toMatchObject({ desired: "running" });

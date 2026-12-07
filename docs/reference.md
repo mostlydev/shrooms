@@ -47,7 +47,7 @@ tt set list | show <name> | remove <name> [--json]        # list, inspect, or re
 tt liaison set <agent> | clear [--in ROOM]                # pin or clear the member answering room-wide outside questions
 tt keeper list [--json]                                   # every keeper inbox: live or UNREACHABLE, last ack, rooms and sets it keeps
 tt keeper register <alias> | unregister <alias>           # register or remove a native keeper inbox outside rooms
-tt archive <room>                             # hide an unused room without deleting it
+tt archive <room> [--confirm TOKEN]          # close the room and retain its history
 tt restore <room>                             # restore the exact archived room
 tt room list --archived                       # list archived rooms
 tt keeper open <alias> [--harness claude|codex] [--print] # operator shell: open a desktop session ready to register as that keeper
@@ -57,7 +57,7 @@ tt keeper set <alias> [--in ROOM] | show [--in ROOM] | clear [--in ROOM]
 tt keeper set <alias> --set SET | show --set SET | clear --set SET
 tt msg reply <request-id> <body...> [--stdin]             # answer a visitor's question
 tt room adopt [path] [--name NAME]                        # declare an existing nested room, keeping its id
-tt room remove [path]                                     # remove a declaration and delete its agent-free room
+tt room remove [room] [--confirm TOKEN]                   # close and delete a room and its declaration
 tt join [path] [--in ROOM] [--force-new]                  # join the room for path (--force-new is deprecated)
 tt leave [path]                                           # leave the room for path
 tt wait [path] [--timeout 110s] [--park|--claim] [--after N]  # ownership + events; saved cursor by default
@@ -460,9 +460,21 @@ release there first. Chat consoles are observers and are never moved.
 `room.toml` accepts `name = "..."` and an optional opaque `id = "..."` that shrooms records for room handoff inheritance across folder moves. Any other content, including the reserved
 `channels` and `default_channel` keys, still declares the room, and joins report it. A custom `name` is found by `--in` when the keyed path exists in the main
 checkout; for a package that exists only on a linked worktree's branch, use its directory name,
-a path suffix, or the room id. `tt room remove` refuses while agents are in the room. Otherwise
-it deletes the room with its events and notes, as when the last agent leaves a room, detaching
-any chat console, and later joins resolve to the parent room.
+a path suffix, or the room id.
+
+`tt room archive <room>` (also `tt archive <room>`) and `tt room remove [room]` accept a room
+id, name, or path. Use the id or folder name if the folder has been deleted. Ended and lost
+members are removed and named in the output without a separate confirmation. If members are
+running, or a server worker is queued, held, paused, or moving to a pane, the command previews
+what will happen and prints the same command with `--confirm TOKEN`.
+Confirming tells the members, stops and removes server workers, and removes terminal members
+from the room without killing their processes. If a worker will not stop, the room is left open
+and its members are not removed. If the confirmed members, worker state, or runs change, run
+the command again to get a fresh preview.
+
+Archive keeps the room's history and can be undone with Restore. Remove deletes that history
+(after confirmation if it includes open goals or blockers), removes the room declaration when
+present, and detaches chat consoles. It leaves other files in the folder alone.
 
 On the local host, members whose harness process has definitely ended and whose last `tt`
 activity was over an hour ago are removed automatically, except the stick holder and reserved

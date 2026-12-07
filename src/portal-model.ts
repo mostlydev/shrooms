@@ -1,6 +1,6 @@
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
-import { roomCloseFingerprint } from "./portal/room-management.js";
+import { closeNote, isActiveRoomCloseWorker, roomCloseFingerprint, roomCloseWorkerScope } from "./portal/room-management.js";
 import { shortMemberLabel } from "./service.js";
 import fs from "node:fs";
 import { resolveDataDir } from "./config.js";
@@ -55,30 +55,6 @@ function menuItem(action: string, args: Record<string, string | number>, label: 
 function workerLabel(worker: ServerWorkerStatus, agents: readonly PortalAgent[]): string {
   const agent = agents.find(entry => entry.worker_id === worker.worker_id);
   return agent ? agent.display_name || shortMemberLabel(agent.id) : worker.worker_id;
-}
-
-function namesList(names: readonly string[]): string {
-  return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
-}
-
-/**
- * What a one-step close does to each member, in the sentences its confirmation shows. Members that are
- * running are told first and interrupted; ones that have already ended are only cleared away. Empty for an empty room.
- */
-function closeNote(workers: ReadonlyArray<{ label: string; running: boolean }>, others: ReadonlyArray<{ label: string; live: boolean }>): string {
-  const names = (list: ReadonlyArray<{ label: string }>) => namesList(list.map(entry => entry.label));
-  const [running, stopped] = [workers.filter(worker => worker.running), workers.filter(worker => !worker.running)];
-  const [live, gone] = [others.filter(member => member.live), others.filter(member => !member.live)];
-  const parts: string[] = [];
-  if (running.length) {
-    parts.push(`${names(running)} ${running.length === 1 ? "is" : "are"} told, then stopped and removed; any work in progress is interrupted.`);
-  }
-  if (live.length) {
-    parts.push(`${names(live)} ${live.length === 1 ? "is" : "are"} told and removed from the room; ` +
-      `${live.length === 1 ? "its session stays" : "their sessions stay"} open.`);
-  }
-  if (stopped.length + gone.length) parts.push(`Removes ${names([...stopped, ...gone])}, no longer running.`);
-  return parts.length ? `${parts.join(" ")} ` : "";
 }
 
 function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): PortalMenuItem[] {
@@ -310,10 +286,8 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const others = service.roomCloseMembers(room.room_id, workersUnavailable ? undefined
       : new Set(closing.map(worker => worker.worker_id)));
     const closeArgs = { room_id: room.room_id, name };
-    const closeMembers = (discarded: readonly string[] = []) =>
-      roomCloseFingerprint(closing.map(worker => ({ worker_id: worker.worker_id, created_at: worker.created_at,
-        run: worker.generation?.ended_at === null
-          ? { generation: worker.generation.generation, started_at: worker.generation.started_at } : null })), others, discarded);
+    const workerScopes = closing.map(roomCloseWorkerScope);
+    const closeMembers = (discarded: readonly string[] = []) => roomCloseFingerprint(workerScopes, others, discarded);
     const cannotStop = workersUnavailable ? "Worker state unavailable"
       : server.kind === "ready" && server.daemon !== "running" && closing.some(worker => worker.generation?.ended_at === null)
         ? "Rooms server not running"
@@ -321,8 +295,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
         : !closing.some(worker => worker.generation?.ended_at === null) && service.roomCloseRunning(room.room_id).length
           ? "Worker still running" : null;
     const leaving = closeNote(
-      closing.map(worker => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null })),
-      others.map(member => ({ label: member.label, live: agents.some(agent => agent.id === member.agent_id && agent.state !== "lost") })));
+      closing.map((worker, i) => ({ label: workerLabel(worker, agents), running: worker.generation?.ended_at === null,
+        active: isActiveRoomCloseWorker(workerScopes[i]!) })),
+      others.map(member => ({ label: member.label, live: member.live })));
     const openGoals = goals.filter(goal => goal.status === "open").length;
     const openBlockers = blockers.length;
     const discarded = [openGoals ? `${openGoals} open ${openGoals === 1 ? "goal" : "goals"}` : "",
