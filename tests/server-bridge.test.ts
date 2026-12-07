@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import { createHeadlessLookups, headlessWhoLines, routeHeadlessWorkers } from "../src/cli/chat-server.js";
-import { heldDeliveryReminder } from "../src/held-delivery.js";
+import { heldDeliveryRemedy, heldDeliveryReminder, heldDeliverySteerText } from "../src/held-delivery.js";
+import { steerHeldDeliveryFromPortal } from "../src/portal/held-delivery.js";
+import { acquireOwnerLock } from "../src/server/daemon.js";
+import { prepareServerRoot } from "../src/server/root.js";
+import { serverPaths } from "../src/server/run.js";
 import { readServerWorkers, withHeldDeliveries } from "../src/server/snapshot.js";
 import os from "node:os";
 import path from "node:path";
@@ -59,19 +63,29 @@ async function until(predicate: () => boolean, timeoutMs = 3_000): Promise<void>
 }
 
 async function setup(options: { prompt?: boolean; gcClock?: boolean; bootstrap?: boolean; inspect?: (pid: number) => ProcessInspection | null | undefined;
-  signal?: (pid: number, signal: NodeJS.Signals) => void; tickWaitMs?: number } = {}) {
+  signal?: (pid: number, signal: NodeJS.Signals) => void; tickWaitMs?: number; preparedRoot?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-svb-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data");
   const project = path.join(root, "project");
   fs.mkdirSync(project);
   fs.writeFileSync(path.join(project, "package.json"), "{}\n");
+  let stateDir = dataDir;
+  if (options.preparedRoot) {
+    const prevStateDir = process.env.TT_SERVER_STATE_DIR;
+    process.env.TT_SERVER_STATE_DIR = path.join(root, "server");
+    cleanup.push(() => {
+      if (prevStateDir === undefined) delete process.env.TT_SERVER_STATE_DIR;
+      else process.env.TT_SERVER_STATE_DIR = prevStateDir;
+    });
+    stateDir = prepareServerRoot(dataDir).dir;
+  }
   let clock = new Date("2026-10-26T09:00:00.000Z");
   const service = new TalkingStickService({ dataDir, hostId: HOST, ...(options.gcClock ? { now: () => clock } : {}), processLivenessChecker: () => "alive",
     receiverLivenessChecker: () => "gone", nativeWakeTransport: createSystemNativeWakeTransport(),
     wakeTransport: { deliver() { return { delivered: false, definite_failure: true }; } } });
   cleanup.push(() => service.close());
-  const store = new ServerStore(serverDatabasePath(dataDir));
+  const store = new ServerStore(serverDatabasePath(stateDir));
   cleanup.push(() => store.close());
   const socketPath = path.join(dataDir, "sv", "c.sock");
   const adapter = new FakeAdapter("claude");
@@ -118,7 +132,7 @@ async function setup(options: { prompt?: boolean; gcClock?: boolean; bootstrap?:
   const batches = () => service.db.prepare("SELECT token, delivery_mode, acknowledged_at, event_seqs_json FROM native_delivery_batches")
     .all() as Array<{ token: string; delivery_mode: string | null; acknowledged_at: string | null; event_seqs_json: string }>;
   const advance = (ms: number) => { clock = new Date(clock.getTime() + ms); };
-  return { service, store, server, adapter, roomId, socketPath, dataDir, project, workerJoins, startWorker, direct, batches, advance, identity };
+  return { service, store, server, adapter, roomId, socketPath, dataDir, stateDir, project, workerJoins, startWorker, direct, batches, advance, identity };
 }
 
 describe("tt to a supervised worker", () => {
@@ -202,9 +216,16 @@ describe("tt to a supervised worker", () => {
     // The portal's needs dock and tt chat's worker list read the same held state.
     const snapshot = { kind: "ready" as const, daemon: "running" as const, workers: readServerWorkers(store.db) };
     const need = buildPortalSnapshot(service, snapshot, OP, new Date()).needs.find(entry => entry.kind === "held_delivery")!;
-    expect(need).toMatchObject({ id: "held_delivery:w1", subject_id: "w1", room_id: roomId, informational: false });
+    expect(need).toMatchObject({
+      id: "held_delivery:w1", subject_id: "w1", room_id: roomId, informational: false,
+      actions: ["worker.ack_reminder"],
+      held_delivery: { token, command: heldDeliveryRemedy("w1", token) }
+    });
     expect(need.summary).toContain(`delivery held: waiting for ack of ${token}`);
     expect(need.summary).toContain(`tt server steer w1 "Run: tt ack ${token}"`);
+    const stoppedNeed = buildPortalSnapshot(service, { ...snapshot, daemon: "stopped" }, OP, new Date())
+      .needs.find(entry => entry.kind === "held_delivery")!;
+    expect(stoppedNeed.actions).toEqual([]);
     const routed = routeHeadlessWorkers(snapshot, createHeadlessLookups(new TalkingStickCommands(service), 0));
     expect(headlessWhoLines(routed.workers, id => id).join("\n")).toContain(`delivery held: waiting for ack of ${token}`);
 
@@ -238,6 +259,52 @@ describe("tt to a supervised worker", () => {
     await until(() => adapter.last.submitted.length === 3);
     expect(adapter.last.submitted[2].text).toContain("second task");
     expect(service.heldDeliveries()).toEqual([]);
+  });
+
+  test("the portal ack reminder steers an idle worker with the exact ack command and refuses once cleared", async () => {
+    const { service, store, server, adapter, workerJoins, startWorker, direct, batches, dataDir, stateDir, socketPath } =
+      await setup({ preparedRoot: true });
+    const handle = await startWorker();
+    workerJoins(handle);
+    await direct("first task");
+    await until(() => adapter.last.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    const token = /tt ack (\S+)/.exec(adapter.last.submitted[0].text)![1];
+    await direct("second task");
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => withHeldDeliveries(readServerWorkers(store.db), service.heldDeliveries())[0]?.held_delivery?.token === token);
+
+    const paths = serverPaths(stateDir);
+    const liveness = () => "alive" as const;
+    const releaseLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: "now", socket_path: socketPath }, liveness);
+    try {
+      await expect(steerHeldDeliveryFromPortal(dataDir, { agent_id: "claude:wk", process_metadata: {} },
+        { worker_id: "w1", token }, { liveness })).rejects.toMatchObject({ code: "operator_only" });
+      await expect(steerHeldDeliveryFromPortal(dataDir, { agent_id: OP, process_metadata: {} },
+        { worker_id: "w1", token: "wrongtok" }, { liveness })).rejects.toMatchObject({ code: "held_delivery_changed" });
+
+      const steerPromise = steerHeldDeliveryFromPortal(dataDir, { agent_id: OP, process_metadata: {} },
+        { worker_id: "w1", token }, { liveness, timeoutMs: 2_000, pollMs: 20 });
+      await until(() => store.pendingControlRequests().length === 1);
+      await server.tick();
+      await until(() => adapter.last.submitted.length === 2);
+      expect(adapter.last.submitted[1].text).toBe(`[talking-stick] Steer from ${OP}\n  ${heldDeliverySteerText(token)}\n[/talking-stick]`);
+      handle.emit({ type: "turn_started", native_turn_id: "t-steer", input_id: adapter.last.submitted[1].input_id });
+      const result = await steerPromise;
+      expect(result).toMatchObject({ worker_id: "w1", token, status: "accepted", how: "next_turn", generation: 1 });
+
+      service.acknowledgeNativeDelivery({ agent_id: "claude:wk", token, harness_session_id: "harness:native-1", host_id: HOST });
+      handle.emit({ type: "turn_completed", native_turn_id: "t-steer", outcome: "success" });
+      handle.emit({ type: "state", state: "idle" });
+      await service.flushWakes();
+      await until(() => adapter.last.submitted.length === 3);
+      expect(adapter.last.submitted[2].text).toContain("second task");
+
+      await expect(steerHeldDeliveryFromPortal(dataDir, { agent_id: OP, process_metadata: {} },
+        { worker_id: "w1", token }, { liveness })).rejects.toMatchObject({ code: "held_delivery_cleared" });
+    } finally {
+      releaseLock();
+    }
   });
 
   test.each([

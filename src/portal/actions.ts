@@ -1,6 +1,7 @@
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive } from "../room-archive.js";
 import { closePortalRoom, retirePortalRoom } from "./room-management.js";
+import { steerHeldDeliveryFromPortal } from "./held-delivery.js";
 import { startPortalRoom } from "./room-start.js";
 import { inviteHeadlessFromPortal } from "../cli/room-invite.js";
 import { LAUNCH_AGENTS, type LaunchAgent } from "../workspace-launch.js";
@@ -47,6 +48,7 @@ const actionInfo = {
   "goal.close": false,
   "worker.resume": false,
   "worker.restart": true,
+  "worker.ack_reminder": true,
   "worker.pause": true,
   "worker.stop": true,
   "worker.remove": true,
@@ -116,6 +118,7 @@ type ActionInput =
   | { name: "portal.update.check"; args: Record<string, never> }
   | { name: "portal.update.build" | "portal.update.discard"; args: { to: string } }
   | { name: "portal.update.install"; args: { from: string; to: string; confirm: string } }
+  | { name: "worker.ack_reminder"; args: { worker_id: string; token: string } }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number } };
 
@@ -289,6 +292,15 @@ function parseRequest(name: ActionName, value: unknown): Request {
       const confirm = string(args, "confirm", 16);
       if (!/^[0-9a-f]{16}$/.test(confirm)) throw new ProtocolError("invalid_input", "Invalid confirm.");
       input = { name, args: { from: commit(args, "from"), to: commit(args, "to"), confirm } };
+      break;
+    }
+    case "worker.ack_reminder": {
+      const args = object(root.args, ["worker_id", "token"]);
+      const worker_id = string(args, "worker_id", 48);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
+      const token = string(args, "token", 64);
+      if (!/^[A-Za-z0-9_-]+$/.test(token)) throw new ProtocolError("invalid_input", "Invalid token.");
+      input = { name, args: { worker_id, token } };
       break;
     }
     case "worker.remove": {
@@ -555,6 +567,9 @@ export class PortalActions {
       // The portal's observer does the removing, so it has to be in the room.
       this.observeRoom(input.args.room_id, commands);
       return closePortalRoom(commands, this.dataDir, { operator: this.operator, observer: this.observer }, input.args, { now: this.now });
+    }
+    if (input.name === "worker.ack_reminder") {
+      return steerHeldDeliveryFromPortal(this.dataDir, this.operator, input.args, { now: this.now });
     }
     if (input.name === "worker.remove") {
       const root = inspectServerState(this.dataDir);

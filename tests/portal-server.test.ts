@@ -7,6 +7,8 @@ import { afterEach, expect, test, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
+import { PortalActions } from "../src/portal/actions.js";
+import { acquireOwnerLock } from "../src/server/daemon.js";
 import type { PortalStreamEnvelope } from "../src/portal/stream.js";
 import { discoverSwitchableBuiltinThemes, loadPortalTheme, readLastPortalTheme, resolveBuiltinThemeByName } from "../src/portal/theme.js";
 import { TalkingStickService } from "../src/service.js";
@@ -2084,4 +2086,123 @@ test("the update actions drive one updater: check, build, a confirmed install, a
   const undeclared = await rawRequest(basic.port, { method: "POST", path: "/api/v1/actions/portal.update.check",
     headers: { ...headers, Host: basic.host, "X-Portal-Token": basic.token, Origin: basic.url }, body: JSON.stringify({ request_id: "basic", args: {} }) });
   expect(JSON.parse(undeclared.body)).toMatchObject({ code: "undeclared_action" });
+});
+
+test("worker.ack_reminder requires declaration, confirmation, operator identity, live server and exact held token", async () => {
+  const { dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const service = new TalkingStickService({ dataDir, hostId: HOST });
+  cleanups.push(() => service.close());
+  const { room_id: roomId } = service.joinPath({
+    context_path: cwd, agent_id: "codex:wk",
+    process_metadata: { harness_session_id: "harness:wk-1", host_id: HOST, pid: process.pid, process_started_at: AT }
+  });
+  const paths = serverPaths(prepareServerRoot(dataDir).dir);
+  const store = new ServerStore(paths.database);
+  cleanups.push(() => store.close());
+  store.addWorker({ worker_id: "w-codex", harness: "codex", cwd, permissions: { harness: "codex", sandbox: "workspace-write", approval: "on-request" }, env: [] },
+    "human:operator", AT);
+  store.recordGeneration({ worker_id: "w-codex", generation: 1, pid: process.pid, process_started_at: AT, pgid: process.pid,
+    session_id: "harness:wk-1", state: "idle", started_at: AT });
+  service.registerNativeWakeEndpoint({
+    room_id: roomId, agent_id: "codex:wk", transport: "server",
+    address: `${paths.legacySocket}#w-codex@1`, secret: "fixture-secret",
+    harness_session_id: "harness:wk-1", host_id: HOST
+  });
+  service.joinPath({ context_path: cwd, agent_id: "human:operator" });
+  const first = service.sendMessage({ room_id: roomId, agent_id: "human:operator", to_agent_id: "codex:wk", body: "first task" });
+  const token = "abcd2345";
+  service.db.prepare(`INSERT INTO native_delivery_batches
+    (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'managed_written', ?)`).run(
+    token, roomId, "codex:wk", "harness:wk-1", HOST, JSON.stringify([first.event_seq]), AT
+  );
+  service.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 1, batch_id = ?, batch_started_at = ?
+    WHERE room_id = ? AND agent_id = ?`).run(token, AT, roomId, "codex:wk");
+  service.sendMessage({ room_id: roomId, agent_id: "human:operator", to_agent_id: "codex:wk", body: "second task" });
+
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const portal = await startServer(dataDir, { theme: orrery });
+  const basic = await startServer(dataDir, { theme: resolveBuiltinThemeByName("basic") });
+  const post = (target: PortalServerHandle, data: unknown, origin = target.url) => rawRequest(target.port, {
+    method: "POST", path: "/api/v1/actions/worker.ack_reminder",
+    headers: { Host: target.host, Origin: origin, "X-Portal-Token": target.token, "Content-Type": "application/json" },
+    body: JSON.stringify(data)
+  });
+
+  const meta = JSON.parse((await rawRequest(portal.port, {
+    path: "/api/v1/meta", headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  })).body);
+  expect(meta.catalogue.actions).toContainEqual({ name: "worker.ack_reminder", confirm: true });
+
+  // Basic never declared the action; cross-origin is refused; unconfirmed and bad args are refused.
+  expect((await post(basic, { request_id: "basic-1", args: { worker_id: "w-codex", token }, confirmed: true })).status).toBe(403);
+  expect((await post(portal, { request_id: "xorigin-1", args: { worker_id: "w-codex", token }, confirmed: true }, "https://evil.example")).status).toBe(403);
+  expect(JSON.parse((await post(portal, { request_id: "unconfirmed-1", args: { worker_id: "w-codex", token } })).body))
+    .toMatchObject({ ok: false, code: "confirmation_required" });
+  expect((await post(portal, { request_id: "extra-1", args: { worker_id: "w-codex", token, text: "injected" }, confirmed: true })).status).toBe(400);
+  expect((await post(portal, { request_id: "bad-tok-1", args: { worker_id: "w-codex", token: "bad token" }, confirmed: true })).status).toBe(400);
+
+  // Without a live server daemon, steering is refused cleanly.
+  const noDaemon = await post(portal, { request_id: "no-daemon-1", args: { worker_id: "w-codex", token }, confirmed: true });
+  expect(noDaemon.status).toBe(409);
+  expect(JSON.parse(noDaemon.body)).toMatchObject({ ok: false, code: "server_not_running" });
+  expect(store.pendingControlRequests()).toEqual([]);
+
+  // A non-operator caller cannot execute worker.ack_reminder.
+  const agentActions = new PortalActions(dataDir, new Set(["worker.ack_reminder"]), Date.now, 1000, undefined,
+    { agent_id: "codex:wk", process_metadata: {} });
+  cleanups.push(() => agentActions.close());
+  expect(await agentActions.run("worker.ack_reminder", {
+    request_id: "agent-1", args: { worker_id: "w-codex", token }, confirmed: true
+  })).toMatchObject({ status: 403, body: { ok: false, code: "operator_only" } });
+
+  // With a live server lock, mismatched tokens are refused and exact confirmed requests enqueue the fenced steer.
+  const startedAt = getCurrentProcessStartedAt() ?? AT;
+  const releaseLock = acquireOwnerLock(paths.lock, { pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket }, () => "alive");
+  cleanups.push(() => releaseLock());
+
+  const wrongTok = await post(portal, { request_id: "wrong-tok-1", args: { worker_id: "w-codex", token: "zzzz9999" }, confirmed: true });
+  expect(wrongTok.status).toBe(409);
+  expect(JSON.parse(wrongTok.body)).toMatchObject({ ok: false, code: "held_delivery_changed" });
+  expect(store.pendingControlRequests()).toEqual([]);
+
+  const liveSnapshot = JSON.parse((await rawRequest(portal.port, {
+    path: "/api/v1/snapshot", headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  })).body);
+  expect(liveSnapshot.needs).toContainEqual(expect.objectContaining({
+    id: "held_delivery:w-codex", kind: "held_delivery", actions: ["worker.ack_reminder"],
+    held_delivery: { token, command: `tt server steer w-codex "Run: tt ack ${token}"` }
+  }));
+
+  // Complete the queued steer request asynchronously as the daemon would, capturing the enqueued text before completion scrubs it.
+  let capturedSteerText: string | null = null;
+  const finish = setTimeout(() => {
+    const [req] = store.pendingControlRequests();
+    if (!req) return;
+    capturedSteerText = req.steer_text;
+    store.claimControlRequest(req.request_id, AT);
+    store.completeControlRequest(req.request_id, {
+      state: "completed", outcome: "accepted", generation: 1, native_turn_id: "t-ack", finished_at: AT
+    });
+  }, 60);
+  cleanups.push(() => clearTimeout(finish));
+
+  const ok = await post(portal, { request_id: "ack-1", args: { worker_id: "w-codex", token }, confirmed: true });
+  expect(ok.status).toBe(200);
+  expect(JSON.parse(ok.body)).toMatchObject({
+    ok: true, result: { worker_id: "w-codex", token, status: "accepted", generation: 1 }
+  });
+  expect(capturedSteerText).toBe(`Run: tt ack ${token}`);
+  const [enqueued] = store.db.prepare("SELECT * FROM control_requests WHERE worker_id = 'w-codex'").all() as Array<Record<string, unknown>>;
+  expect(enqueued).toMatchObject({
+    kind: "steer", worker_id: "w-codex", interrupt_first: 0,
+    authorized_generation: 1, authorized_desired_version: 1, authorized_room_id: roomId, authorized_is_operator: 1
+  });
+
+  // Once the delivery is acknowledged, a repeat request is refused with held_delivery_cleared.
+  service.acknowledgeNativeDelivery({ agent_id: "codex:wk", token, harness_session_id: "harness:wk-1", host_id: HOST });
+  const cleared = await post(portal, { request_id: "ack-2", args: { worker_id: "w-codex", token }, confirmed: true });
+  expect(cleared.status).toBe(409);
+  expect(JSON.parse(cleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
 });

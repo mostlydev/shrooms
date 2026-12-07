@@ -25,6 +25,7 @@
       "goal.close",
       "worker.resume",
       "worker.restart",
+      "worker.ack_reminder",
       "room.up",
       "room.invite",
       "room.start",
