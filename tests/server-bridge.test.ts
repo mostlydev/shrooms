@@ -145,6 +145,33 @@ describe("tt to a supervised worker", () => {
     handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
   });
 
+  test("acknowledging with the envelope's reply id closes that delivery, so later work still arrives", async () => {
+    const { service, adapter, workerJoins, startWorker, direct, batches, roomId } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    const asked = await service.askRoom({ agent_id: OP, room_id: roomId, to: ["claude:wk"], body: "status?" });
+    await service.flushWakes();
+    await until(() => adapter.last.submitted.length === 1 && batches()[0]?.delivery_mode === "managed_written");
+    const text = adapter.last.submitted[0].text;
+    const token = /tt ack (\S+)/.exec(text)![1];
+    const replyId = /tt msg reply (\S+)/.exec(text)![1];
+    expect(replyId).toBe(asked.request_id);
+    expect(replyId).not.toBe(token);
+    const ack = { agent_id: "claude:wk", harness_session_id: "harness:native-1", host_id: HOST };
+    // Another session's use of the same id, or an unknown id, is still refused.
+    expect(() => service.acknowledgeNativeDelivery({ ...ack, harness_session_id: "harness:other", token: replyId })).toThrow("does not belong");
+    expect(() => service.acknowledgeNativeDelivery({ ...ack, token: "nosuchid" })).toThrow("does not belong");
+    expect(batches()[0].acknowledged_at).toBeNull();
+
+    expect(service.acknowledgeNativeDelivery({ ...ack, token: replyId }).status).toBe("acknowledged");
+    expect(batches()[0].acknowledged_at).not.toBeNull();
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await direct("next task");
+    await until(() => adapter.last.submitted.length === 2);
+    expect(adapter.last.submitted[1].text).toContain("next task");
+  });
+
   test.each([
     { label: "count", count: 33, body: (index: number) => `backlog item ${index}`, prefix: 32 },
     { label: "bytes", count: 8, body: (index: number) => `backlog item ${index}: ${"x".repeat(3800)}`, prefix: 6 }

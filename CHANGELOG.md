@@ -31,6 +31,7 @@ changes will be called out under **Breaking changes**.
 
 ### Fixed
 
+- **A mistyped acknowledgement no longer silences a worker.** A delivered message shows an ack token and, for a request, a reply id on the same line. Running `tt ack` with the reply id used to fail, the delivery stayed open, and the server sent that worker nothing further. `tt ack` now accepts the reply id of a request in the session's own open delivery and acknowledges that delivery.
 - A restricted Codex worker can refuse a tool request that offers Cancel but not Decline without getting stuck in a hold. The room records what happened without waking the worker.
 
 ## [0.50.0] — 2026-12-06
