@@ -354,29 +354,8 @@
     var H = Math.max(0, Number(height) || 0);
     var list = Array.isArray(orbits) ? orbits : [];
     if (list.length === 0) return { scale: 1, orbD: ORB_D, spacing: ORB_D + ORB_GAP, orbits: [] };
-    var chosen = null;
-    // Prefer a single evenly-spaced ring while it fits inside the stage above MIN_SCALE,
-    // falling back to concentric rings only for very dense orbits that cannot fit on one ring.
-    for (var singleStep = 0; singleStep <= 5; singleStep++) {
-      var singleScale = 1 - singleStep * 0.1;
-      var singleD = ORB_D * singleScale;
-      var singleS = singleD + ORB_GAP * singleScale;
-      var singlePad = singleD / 2 + LABEL_H;
-      var singleMinR = Math.max(singleS * 0.85, 68 * singleScale);
-      var singleEmptyMinR = Math.max(singleMinR, 88 * singleScale);
-      var singleNeeds = list.map(function (orbit) {
-        var count = Math.max(0, orbit.count | 0) + (orbit.hasStartSlot ? 1 : 0);
-        var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
-        var baseMinR = count === 0 ? singleEmptyMinR : singleMinR;
-        return singleRingRadius(count, singleS, Math.max(baseMinR, labelFitRadius(orbit.label, isKeeper, singleD)));
-      });
-      var singlePacked = packOrbits(singleNeeds, W, H, singlePad);
-      if (singlePacked.score >= 1) {
-        chosen = { scale: singleScale, D: singleD, S: singleS, needs: singleNeeds, packed: singlePacked };
-        break;
-      }
-    }
-    if (!chosen) {
+    var tryPack = function (singleRing, withLabelFit, requireFit) {
+      var fallback = null;
       for (var step = 0; step <= 5; step++) {
         var scale = 1 - step * 0.1;
         var D = ORB_D * scale;
@@ -388,13 +367,24 @@
           var count = Math.max(0, orbit.count | 0) + (orbit.hasStartSlot ? 1 : 0);
           var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
           var baseMinR = count === 0 ? emptyMinR : minR;
-          return neededRadius(count, S, Math.max(baseMinR, labelFitRadius(orbit.label, isKeeper, D)));
+          var targetMinR = withLabelFit ? Math.max(baseMinR, labelFitRadius(orbit.label, isKeeper, D)) : baseMinR;
+          return singleRing ? singleRingRadius(count, S, targetMinR) : neededRadius(count, S, targetMinR);
         });
         var packed = packOrbits(needs, W, H, pad);
-        chosen = { scale: scale, D: D, S: S, needs: needs, packed: packed };
-        if (packed.score >= 1 || scale <= MIN_SCALE + 1e-9) break;
+        var candidate = { scale: scale, D: D, S: S, needs: needs, packed: packed };
+        if (packed.score >= 1) return candidate;
+        fallback = candidate;
+        if (scale <= MIN_SCALE + 1e-9) break;
       }
-    }
+      return requireFit ? null : fallback;
+    };
+    // Prefer a single evenly-spaced ring with room for centered keeper labels when it fits cleanly.
+    // Never let label-fit radii crowd dials below base clearance: fall back to caption layout instead.
+    var chosen =
+      tryPack(true, true, true) ||
+      tryPack(true, false, true) ||
+      tryPack(false, true, true) ||
+      tryPack(false, false, false);
     var result = { scale: chosen.scale, orbD: chosen.D, spacing: chosen.S, orbits: [] };
     list.forEach(function (orbit, index) {
       var cell = chosen.packed.cells[index];
@@ -419,12 +409,11 @@
         });
         return { points: pts, overflow: overflow };
       };
-      var rooms = [];
+      var restRooms = placeRingPoints(baseCount).points;
+      var rooms = restRooms;
       var startSlot = null;
       var needsDetachedSlot = false;
-      if (!hasSlot) {
-        rooms = placeRingPoints(baseCount).points;
-      } else {
+      if (hasSlot) {
         var withSlot = placeRingPoints(baseCount + 1);
         var slotPt = withSlot.points[baseCount] || null;
         var candidateRooms = withSlot.points.slice(0, baseCount);
@@ -434,17 +423,18 @@
           rooms = candidateRooms;
           startSlot = { x: slotPt.x, y: slotPt.y, detached: false };
         } else {
-          rooms = placeRingPoints(baseCount).points;
+          rooms = restRooms;
           needsDetachedSlot = true;
         }
       }
-      var ringItems = startSlot && !startSlot.detached ? rooms.concat([startSlot]) : rooms;
+      var openItems = startSlot && !startSlot.detached ? rooms.concat([startSlot]) : rooms;
+      var decoItems = startSlot && !startSlot.detached && restRooms.length > 0 ? openItems.concat(restRooms) : openItems;
       var isKeeper = orbit.isKeeper !== undefined ? Boolean(orbit.isKeeper) : orbit.id !== UNASSIGNED;
-      var deco = computeOrbitDecoration(cell, r, chosen.D, ringItems, isKeeper, orbit.label);
+      var deco = computeOrbitDecoration(cell, r, chosen.D, decoItems, isKeeper, orbit.label);
       if (needsDetachedSlot) {
         startSlot = placeDetachedStartSlot(cell, r, rooms, orbHalf, slotR, W, H, orbitCaptionBox(cell, deco));
       }
-      result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms, startSlot: startSlot,
+      result.orbits.push({ id: orbit.id, x: cell.cx, y: cell.cy, r: r, rooms: rooms, restRooms: restRooms, startSlot: startSlot,
         captionTop: deco.captionTop, captionWidth: deco.captionWidth, isCentered: deco.isCentered,
         centerWidth: deco.centerWidth, centerY: deco.centerY, centerCompact: deco.centerCompact });
     });
@@ -699,6 +689,8 @@
     startingSlots: new Map(),
     orbitRoomOrder: new Map(),
     fleetPositions: null,
+    hoveredStartOrbit: null,
+    startHoverTimer: null,
     cancelGlide: null,
     dragging: false,
     layout: null,
@@ -2497,6 +2489,50 @@
     return -Math.round(Math.min(needed, maxShift));
   }
 
+  var START_HOVER_OPEN_MS = 110;
+  var START_HOVER_CLOSE_MS = 180;
+
+  function clearStartHoverTimer() {
+    if (ui.startHoverTimer) {
+      clearTimeout(ui.startHoverTimer);
+      ui.startHoverTimer = null;
+    }
+  }
+
+  function orbitHasPendingStart(orbitKey) {
+    var found = false;
+    ui.startingSlots.forEach(function (slot) {
+      if ((slot.keeper || UNASSIGNED) === orbitKey) found = true;
+    });
+    return found;
+  }
+
+  function isOrbitStartOpen(orbitKey, collapsible) {
+    if (!collapsible) return true;
+    if (ui.startRoom && ui.startRoom.orbitKey === orbitKey) return true;
+    if (orbitHasPendingStart(orbitKey)) return true;
+    if (ui.keeperAlias && orbitKey === ui.keeperAlias) return true;
+    return ui.hoveredStartOrbit === orbitKey;
+  }
+
+  function syncStartOpenClasses() {
+    var kids = stageEl.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      var child = kids[i];
+      if (!child || typeof child.getAttribute !== "function") continue;
+      var orbitKey = child.getAttribute("data-orbit");
+      if (!orbitKey || !child.classList || typeof child.classList.toggle !== "function") continue;
+      var collapsible = typeof child.classList.contains === "function" && child.classList.contains("is-start-collapsible");
+      if (!collapsible) continue;
+      var open = isOrbitStartOpen(orbitKey, true);
+      child.classList.toggle("is-start-open", open);
+      if (ui.fleetPositions && ui.fleetPositions.orbitOpen) {
+        var focused = typeof child.matches === "function" && child.matches(":focus-within");
+        ui.fleetPositions.orbitOpen.set(orbitKey, open || focused);
+      }
+    }
+  }
+
   function syncFleetSelectionAndPan() {
     ui.fleetPanX = computeFleetPan();
     stageEl.style.setProperty("--fleet-pan-x", px(ui.fleetPanX));
@@ -2516,6 +2552,7 @@
         child.inert = wide && ui.fleetPanX < 0 && left + width + ui.fleetPanX <= 0;
       }
     }
+    syncStartOpenClasses();
   }
 
   function canStartRooms() {
@@ -2697,6 +2734,20 @@
     var archiveScroll = ui.archiveOpen && ui.archivePanelEl ? (ui.archivePanelEl.scrollTop || 0) : 0;
     var keeperScroll = ui.keeperOpen && ui.keeperPanelEl ? (ui.keeperPanelEl.scrollTop || 0) : 0;
     var startScroll = ui.startRoom && ui.startRoomPanelEl ? (ui.startRoomPanelEl.scrollTop || 0) : 0;
+    if (ui.fleetPositions && ui.fleetPositions.orbitOpen) {
+      var prevKids = stageEl.children || [];
+      for (var pki = 0; pki < prevKids.length; pki++) {
+        var pk = prevKids[pki];
+        if (!pk || typeof pk.getAttribute !== "function") continue;
+        var pOrbit = pk.getAttribute("data-orbit");
+        if (!pOrbit) continue;
+        var pColl = Boolean(pk.classList && typeof pk.classList.contains === "function" && pk.classList.contains("is-start-collapsible"));
+        var pOpen = !pColl ||
+          Boolean(pk.classList && typeof pk.classList.contains === "function" && pk.classList.contains("is-start-open")) ||
+          Boolean(typeof pk.matches === "function" && pk.matches(":focus-within"));
+        ui.fleetPositions.orbitOpen.set(pOrbit, pOpen);
+      }
+    }
     ui.archivePanelEl = null;
     ui.keeperPanelEl = null;
     ui.startRoomPanelEl = null;
@@ -2734,7 +2785,7 @@
       viewport().w >= 900 &&
       !prefersReducedMotion()
     );
-    var nextPositions = { w: area.w, h: area.h, rooms: new Map(), startSlots: new Map() };
+    var nextPositions = { w: area.w, h: area.h, rooms: new Map(), startSlots: new Map(), orbitOpen: new Map() };
     var gliding = [];
     var prepGlide = function (node, from, toX, toY) {
       if (!allowGlide || !from) return;
@@ -2766,12 +2817,44 @@
       }
       ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r, left: leftBound, right: rightBound });
       var orbitKey = orbit.alias || UNASSIGNED;
+      var orderedItems = orderedByOrbit[index];
+      var collapsible = Boolean(startable && orderedItems.length > 0 && pos.startSlot);
+      var startOpen = isOrbitStartOpen(orbitKey, collapsible);
+      nextPositions.orbitOpen.set(orbitKey, startOpen);
       var group = el("section", "orbit-group" +
         (orbit.alias ? " is-keeper" : " is-unassigned") +
         (orbit.keeper && orbit.keeper.reachable === false ? " is-offline" : "") +
-        (orbit.alias && orbit.alias === ui.keeperAlias ? " is-selected" : ""));
+        (orbit.alias && orbit.alias === ui.keeperAlias ? " is-selected" : "") +
+        (collapsible ? " is-start-collapsible" : "") +
+        (collapsible && startOpen ? " is-start-open" : ""));
       group.setAttribute("data-orbit", orbitKey);
       group.setAttribute("aria-label", orbit.alias ? "Keeper " + orbit.alias : "Rooms with no keeper");
+      if (collapsible) {
+        group.addEventListener("pointerenter", function (event) {
+          if (event && event.pointerType === "touch") return;
+          if (ui.dragging || viewport().w < 900) return;
+          clearStartHoverTimer();
+          if (ui.hoveredStartOrbit === orbitKey) return;
+          ui.startHoverTimer = setTimeout(function () {
+            ui.startHoverTimer = null;
+            if (ui.dragging || viewport().w < 900) return;
+            ui.hoveredStartOrbit = orbitKey;
+            syncStartOpenClasses();
+          }, START_HOVER_OPEN_MS);
+        });
+        group.addEventListener("pointerleave", function (event) {
+          if (event && event.pointerType === "touch") return;
+          clearStartHoverTimer();
+          if (ui.hoveredStartOrbit !== orbitKey) return;
+          ui.startHoverTimer = setTimeout(function () {
+            ui.startHoverTimer = null;
+            if (ui.hoveredStartOrbit === orbitKey) {
+              ui.hoveredStartOrbit = null;
+              syncStartOpenClasses();
+            }
+          }, START_HOVER_CLOSE_MS);
+        });
+      }
       place(group, x - pos.r, y - pos.r);
       group.style.setProperty("width", px(pos.r * 2));
       group.style.setProperty("height", px(pos.r * 2));
@@ -2819,21 +2902,34 @@
           if (event.target === group || event.target === roomsUl) openKeeper(orbit.alias);
         });
       }
-      var orderedItems = orderedByOrbit[index];
+      var prevWasOpen = Boolean(prevPositions && prevPositions.orbitOpen && prevPositions.orbitOpen.get(orbitKey));
       orderedItems.forEach(function (entry, itemIndex) {
-        var spot = pos.rooms[itemIndex];
-        if (!spot) return;
-        var toX = area.x + spot.x;
-        var toY = area.y + spot.y;
-        nextPositions.rooms.set(entry.id, { x: toX, y: toY, orbitId: orbit.id });
+        var openSpot = pos.rooms[itemIndex];
+        if (!openSpot) return;
+        var restSpot = collapsible && pos.restRooms && pos.restRooms[itemIndex] ? pos.restRooms[itemIndex] : openSpot;
+        var visSpot = startOpen ? openSpot : restSpot;
+        var toX = area.x + visSpot.x;
+        var toY = area.y + visSpot.y;
+        nextPositions.rooms.set(entry.id, {
+          x: area.x + restSpot.x, y: area.y + restSpot.y,
+          openX: area.x + openSpot.x, openY: area.y + openSpot.y,
+          orbitId: orbit.id
+        });
         var prevRoom = prevPositions ? prevPositions.rooms.get(entry.id) : null;
         var from = prevRoom
-          ? (prevRoom.orbitId === orbit.id ? prevRoom : null)
+          ? (prevRoom.orbitId === orbit.id
+            ? { x: prevWasOpen && prevRoom.openX !== undefined ? prevRoom.openX : prevRoom.x,
+              y: prevWasOpen && prevRoom.openY !== undefined ? prevRoom.openY : prevRoom.y }
+            : null)
           : (prevPositions ? prevPositions.startSlots.get(orbitKey) || null : null);
         var item = el("li", "orbit-room");
         if (entry.kind === "room") {
           var orb = roomOrb(entry.room, layout, attentionRooms);
-          place(orb, spot.x - pos.x + pos.r, spot.y - pos.y + pos.r);
+          place(orb, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
+          if (collapsible) {
+            orb.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
+            orb.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+          }
           prepGlide(orb, from, toX, toY);
           wireOrb(orb, entry.room, draggable);
           item.appendChild(orb);
@@ -2841,7 +2937,11 @@
           var badge = el("div", "room-start-pending", "Starting " + entry.slot.name + "…");
           badge.setAttribute("role", "status");
           badge.style.setProperty("--orb-d", px(layout.orbD));
-          place(badge, spot.x - pos.x + pos.r, spot.y - pos.y + pos.r);
+          place(badge, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
+          if (collapsible) {
+            badge.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
+            badge.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+          }
           prepGlide(badge, from, toX, toY);
           item.appendChild(badge);
         }

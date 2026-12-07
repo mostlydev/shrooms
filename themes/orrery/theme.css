@@ -1587,7 +1587,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   z-index: 5;
   font-size: 1.35rem;
   line-height: 1;
-  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease, background 140ms ease, color 140ms ease;
+  transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1), opacity 240ms ease, border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
 .room-start-orb.is-small { font-size: 1.15rem; }
 .room-start-orb.is-open,
@@ -1611,6 +1611,49 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   line-height: 1.15;
   transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
   animation: pulse-working 1.6s ease-in-out infinite;
+}
+@media (min-width: 900px) {
+  .orbit-group.is-start-collapsible .room-start-orb {
+    opacity: 0;
+    pointer-events: none;
+    transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px))) scale(0.82);
+  }
+  .orbit-group.is-start-collapsible.is-start-open .room-orb,
+  .orbit-group.is-start-collapsible.is-selected .room-orb,
+  .orbit-group.is-start-collapsible:focus-within .room-orb {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(var(--orb-d) / -2 + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-start-collapsible.is-start-open .room-start-pending,
+  .orbit-group.is-start-collapsible.is-selected .room-start-pending,
+  .orbit-group.is-start-collapsible:focus-within .room-start-pending {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(-50% + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-start-collapsible.is-start-open .room-start-orb,
+  .orbit-group.is-start-collapsible.is-selected .room-start-orb,
+  .orbit-group.is-start-collapsible:focus-within .room-start-orb {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px))) scale(1);
+  }
+}
+@media (min-width: 900px) and (hover: none) {
+  .orbit-group.is-unassigned.is-start-collapsible .room-orb {
+    transform: translate(
+      calc(-50% + var(--reveal-x, 0px) + var(--glide-x, 0px)),
+      calc(var(--orb-d) / -2 + var(--reveal-y, 0px) + var(--glide-y, 0px))
+    );
+  }
+  .orbit-group.is-unassigned.is-start-collapsible .room-start-orb {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate(calc(-50% + var(--glide-x, 0px)), calc(-50% + var(--glide-y, 0px))) scale(1);
+  }
 }
 .room-start-panel {
   position: absolute;

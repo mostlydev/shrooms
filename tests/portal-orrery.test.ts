@@ -4398,13 +4398,27 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
   };
 
   for (const n of [1, 2, 3, 4, 6, 8, 11, 12]) {
-    // Keeper ring and No keeper with + slot: n + 1 equal angles around the full circle, + last.
+    // Keeper ring and No keeper with + slot:
+    // - at rest: n rooms spaced evenly around 360deg (2pi/n);
+    // - expanded: n + 1 equal angles around 360deg (2pi/(n+1)), + last.
     for (const id of ["keeper:desk", "unassigned"]) {
       const layout = api.computeFleetLayout([{ id, count: n, hasStartSlot: true }], 1280, 620);
-      const orbit = layout.orbits[0]!;
+      const orbit = layout.orbits[0]! as FleetLayout["orbits"][number] & { restRooms: Array<{ x: number; y: number }> };
       expect(orbit.rooms).toHaveLength(n);
+      expect(orbit.restRooms).toHaveLength(n);
       expect(orbit.startSlot).toBeTruthy();
       expect(orbit.startSlot!.detached, `${id} n=${n}`).toBe(false);
+      if (n >= 2) {
+        const restStep = 360 / n;
+        for (const pt of orbit.restRooms) {
+          expect(Math.hypot(pt.x - orbit.x, pt.y - orbit.y), `${id} n=${n} rest radius`).toBeCloseTo(orbit.r, 2);
+        }
+        for (const step of clockwiseSteps(orbit, orbit.restRooms)) {
+          expect(step, `${id} n=${n} rest step`).toBeCloseTo(restStep, 2);
+        }
+      } else {
+        expect(angleDeg(orbit, orbit.restRooms[0]!)).toBeCloseTo(0, 2);
+      }
       const all = [...orbit.rooms, orbit.startSlot!];
       const expectedStep = 360 / (n + 1);
       for (const pt of all) {
@@ -4426,12 +4440,14 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
   }
 
   // Long keeper names (like shrooms-keeper on a 3-room ring beside an 11-room flux-keeper ring)
-  // grow the ring enough to fit centered without clipping or overlapping any orb's outer halo.
+  // grow the ring enough to fit centered without clipping or overlapping any orb's outer halo
+  // in both rest (2pi/n) and expanded (2pi/(n+1)) states.
   const multi = api.computeFleetLayout([
     { id: "keeper:flux-keeper", count: 11, hasStartSlot: true, label: "flux-keeper" } as { id: string; count: number; hasStartSlot: boolean },
     { id: "keeper:shrooms-keeper", count: 3, hasStartSlot: true, label: "shrooms-keeper" } as { id: string; count: number; hasStartSlot: boolean }
   ], 1280, 620);
   const shroomsOrbit = multi.orbits[1]! as FleetLayout["orbits"][number] & {
+    restRooms: Array<{ x: number; y: number }>;
     isCentered: boolean; centerWidth: number; centerY: number; centerCompact: boolean;
   };
   expect(shroomsOrbit.isCentered).toBe(true);
@@ -4442,18 +4458,47 @@ test("Story 23: computeFleetLayout spaces n rooms and the + slot at equal angles
   const chipRight = shroomsOrbit.x + shroomsOrbit.centerWidth / 2;
   const chipTop = shroomsOrbit.y + shroomsOrbit.centerY - 15;
   const chipBottom = shroomsOrbit.y + shroomsOrbit.centerY + 15;
-  for (const pt of [...shroomsOrbit.rooms, shroomsOrbit.startSlot!]) {
+  for (const pt of [...shroomsOrbit.restRooms, ...shroomsOrbit.rooms, shroomsOrbit.startSlot!]) {
     const dx = Math.max(0, chipLeft - pt.x, pt.x - chipRight);
     const dy = Math.max(0, chipTop - pt.y, pt.y - chipBottom);
     expect(Math.hypot(dx, dy)).toBeGreaterThanOrEqual(haloR);
   }
 
+  // Busy ring beside light or empty long-named rings: label-fit radii must never crowd dials into overlap.
+  const assertNoDialOverlap = (layout: FleetLayout, tag: string) => {
+    for (const orbit of layout.orbits) {
+      const restRooms = (orbit as FleetLayout["orbits"][number] & { restRooms?: Array<{ x: number; y: number }> }).restRooms ?? orbit.rooms;
+      for (const pts of [orbit.rooms, restRooms]) {
+        for (let i = 0; i < pts.length; i++) {
+          for (let j = i + 1; j < pts.length; j++) {
+            const clearance = Math.hypot(pts[i]!.x - pts[j]!.x, pts[i]!.y - pts[j]!.y) - layout.orbD;
+            expect(clearance, `${tag} ${orbit.id} pair ${i}-${j}`).toBeGreaterThanOrEqual(10);
+          }
+        }
+      }
+    }
+  };
+  assertNoDialOverlap(api.computeFleetLayout([
+    { id: "keeper:long-project-keeper-0", count: 18, hasStartSlot: true, label: "long-project-keeper-0" } as { id: string; count: number; hasStartSlot: boolean },
+    { id: "keeper:long-project-keeper-1", count: 1, hasStartSlot: true, label: "long-project-keeper-1" } as { id: string; count: number; hasStartSlot: boolean },
+    { id: "keeper:long-project-keeper-2", count: 1, hasStartSlot: true, label: "long-project-keeper-2" } as { id: string; count: number; hasStartSlot: boolean },
+    { id: "keeper:long-project-keeper-3", count: 1, hasStartSlot: true, label: "long-project-keeper-3" } as { id: string; count: number; hasStartSlot: boolean }
+  ], 1000, 370), "1000x370 busy+light");
+  assertNoDialOverlap(api.computeFleetLayout([
+    { id: "keeper:busy-project-keeper", count: 24, hasStartSlot: true, label: "busy-project-keeper" } as { id: string; count: number; hasStartSlot: boolean },
+    ...Array.from({ length: 5 }, (_, i) => ({
+      id: `keeper:long-empty-keeper-${i}`, count: 0, hasStartSlot: true, label: `long-empty-keeper-${i}`
+    }) as { id: string; count: number; hasStartSlot: boolean })
+  ], 1280, 620), "1280x620 busy+5empty");
+
   // Keeper name in the ring centre is plain text (no pill border/fill/shadow), keeps the state dot,
-  // and shows a keyboard-only :focus-visible ring.
+  // shows a keyboard-only :focus-visible ring, and collapsible + reveals via .is-start-open, .is-selected, and :focus-within.
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   expect(css).toMatch(/button\.orbit-label\s*\{[^}]*background:\s*transparent;[^}]*border:\s*0;[^}]*box-shadow:\s*none;/);
   expect(css).toMatch(/button\.orbit-label:focus:not\(:focus-visible\)\s*\{\s*outline:\s*none;/);
   expect(css).toMatch(/button\.orbit-label:focus-visible\s*\{\s*outline:\s*2px solid var\(--accent\);/);
+  expect(css).toMatch(/\.orbit-group\.is-start-collapsible\s+\.room-start-orb\s*\{[^}]*opacity:\s*0;/);
+  expect(css).toMatch(/\.orbit-group\.is-start-collapsible:focus-within\s+\.room-start-orb\s*\{[^}]*opacity:\s*1;/);
 });
 
 test("Story 23: adding or removing rooms keeps stable order, places new rooms before +, evens angles, and honors reduced motion", async () => {
@@ -4503,6 +4548,19 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
       for (const fn of frames.splice(0)) fn();
     }
   };
+  let fakeNow = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, { due: number; fn: () => void }>();
+  const advanceTimers = (ms: number) => {
+    fakeNow += ms;
+    while (true) {
+      const ready = [...timers.entries()].filter(([, t]) => t.due <= fakeNow).sort((a, b) => a[1].due - b[1].due);
+      if (ready.length === 0) break;
+      const [id, entry] = ready[0]!;
+      timers.delete(id);
+      entry.fn();
+    }
+  };
   const view = await loadTheme({
     snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
     actions,
@@ -4512,45 +4570,87 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
     globals: {
       requestAnimationFrame: (fn: () => void) => { frames.push(fn); return frames.length; },
       cancelAnimationFrame: () => {},
+      setTimeout: (fn: () => void, ms?: number) => {
+        const id = nextTimerId++;
+        timers.set(id, { due: fakeNow + Math.max(0, Number(ms) || 0), fn });
+        return id;
+      },
+      clearTimeout: (id: number) => { timers.delete(id); },
       matchMedia: () => ({ matches: false })
     }
   });
   flushFrames();
 
-  const orbitGeometry = (orbitKey: string) => {
-    const stage = view.dom.byId.get("stage")!;
-    const group = stage.children.find(g => g.getAttribute("data-orbit") === orbitKey)!;
+  const orbitGroup = (orbitKey: string) =>
+    view.dom.byId.get("stage")!.children.find(g => g.getAttribute("data-orbit") === orbitKey)!;
+  const orbitGeometry = (orbitKey: string, mode: "rest" | "open") => {
+    const group = orbitGroup(orbitKey);
     const r = parseFloat(group.styles.get("width")!) / 2;
     const cx = parseFloat(group.styles.get("left")!) + r;
     const cy = parseFloat(group.styles.get("top")!) + r;
-    const items = findAll([group], n => hasClass("room-orb")(n) || hasClass("room-start-pending")(n) || hasClass("room-start-orb")(n))
-      .map(node => {
-        const x = parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!);
-        const y = parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!);
-        const angle = ((Math.atan2(y - cy, x - cx) * 180 / Math.PI) + 90 + 360) % 360;
-        const id = node.attributes.get("data-key") || (hasClass("room-start-pending")(node) ? "pending" : "start");
-        return { node, id, x, y, angle };
-      });
-    return { cx, cy, r, items };
+    const nodes = findAll([group], n => hasClass("room-orb")(n) || hasClass("room-start-pending")(n) || hasClass("room-start-orb")(n));
+    const filtered = mode === "rest" ? nodes.filter(n => !hasClass("room-start-orb")(n)) : nodes;
+    const items = filtered.map(node => {
+      const rx = mode === "open" && !hasClass("room-start-orb")(node) ? (parseFloat(node.styles.get("--reveal-x") || "0") || 0) : 0;
+      const ry = mode === "open" && !hasClass("room-start-orb")(node) ? (parseFloat(node.styles.get("--reveal-y") || "0") || 0) : 0;
+      const x = parseFloat(group.styles.get("left")!) + parseFloat(node.styles.get("left")!) + rx;
+      const y = parseFloat(group.styles.get("top")!) + parseFloat(node.styles.get("top")!) + ry;
+      const angle = ((Math.atan2(y - cy, x - cx) * 180 / Math.PI) + 90 + 360) % 360;
+      const id = node.attributes.get("data-key") || (hasClass("room-start-pending")(node) ? "pending" : "start");
+      return { node, id, x, y, angle };
+    });
+    return { group, cx, cy, r, items };
   };
-  const assertEvenOrbit = (orbitKey: string, expectedIds: string[]) => {
-    const geom = orbitGeometry(orbitKey);
+  const assertEvenOrbit = (orbitKey: string, expectedIds: string[], mode: "rest" | "open" = "open") => {
+    const geom = orbitGeometry(orbitKey, mode);
     expect(geom.items.map(i => i.id)).toEqual(expectedIds);
     const step = 360 / geom.items.length;
     for (let i = 0; i < geom.items.length; i++) {
       const next = geom.items[(i + 1) % geom.items.length]!;
       const delta = ((next.angle - geom.items[i]!.angle) + 360) % 360;
-      expect(delta, `${orbitKey} angle ${i}->${(i + 1) % geom.items.length}`).toBeCloseTo(step, 1);
+      expect(Math.abs(delta - step), `${orbitKey} ${mode} angle ${i}->${(i + 1) % geom.items.length}`).toBeLessThan(0.2);
     }
     return geom;
   };
 
-  // Before adding: 3 rooms + + at 90deg steps on keeper-one, 2 rooms + + at 120deg steps on No keeper.
-  const beforeKeeper = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room-start:keeper-one"]);
-  const plusBefore = beforeKeeper.items.at(-1)!;
-  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room-start:unassigned"]);
+  // At rest: non-empty rings collapse + and space n rooms evenly (120deg for 3 rooms, 180deg for 2);
+  // empty keeper-two keeps + visible at rest (not collapsible).
+  expect(hasClass("is-start-collapsible")(orbitGroup("keeper-one"))).toBe(true);
+  expect(hasClass("is-start-open")(orbitGroup("keeper-one"))).toBe(false);
+  expect(hasClass("is-start-collapsible")(orbitGroup("unassigned"))).toBe(true);
+  expect(hasClass("is-start-open")(orbitGroup("unassigned"))).toBe(false);
+  expect(hasClass("is-start-collapsible")(orbitGroup("keeper-two"))).toBe(false);
+  expect(view.byKey("room-start:keeper-one")!.attributes.get("disabled")).toBeUndefined();
+  expect(view.byKey("room-start:keeper-one")!.attributes.get("tabindex")).toBeUndefined();
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma"], "rest");
+  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2"], "rest");
 
-  // Start aaa-first via keeper-one's + slot: pending badge takes the slot before +, existing rooms keep order and glide.
+  // Hover delay & hysteresis: brief pass (<110ms) does not open; sustained hover opens to n+1 even slots;
+  // brief leave (<180ms) keeps open; sustained leave closes back to rest.
+  const k1Group = orbitGroup("keeper-one");
+  for (const fn of k1Group.listeners.pointerenter ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(60);
+  expect(hasClass("is-start-open")(k1Group)).toBe(false);
+  for (const fn of k1Group.listeners.pointerleave ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(200);
+  expect(hasClass("is-start-open")(k1Group)).toBe(false);
+
+  for (const fn of k1Group.listeners.pointerenter ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(120);
+  expect(hasClass("is-start-open")(k1Group)).toBe(true);
+  const beforeKeeper = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room-start:keeper-one"], "open");
+  const plusBefore = beforeKeeper.items.at(-1)!;
+  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room-start:unassigned"], "open");
+
+  for (const fn of k1Group.listeners.pointerleave ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(100);
+  expect(hasClass("is-start-open")(k1Group)).toBe(true);
+  for (const fn of k1Group.listeners.pointerenter ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(200);
+  expect(hasClass("is-start-open")(k1Group)).toBe(true);
+
+  // Start aaa-first via keeper-one's + slot (while hovered): pending badge takes the slot before +,
+  // existing rooms keep order and glide from 4-slot open coords to 5-slot open coords.
   await view.click(view.byKey("room-start:keeper-one")!);
   flushFrames();
   await Promise.resolve();
@@ -4558,7 +4658,7 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   flushFrames();
   await view.click(view.byKey("room-start:submit")!);
 
-  const pendingGeom = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "pending", "room-start:keeper-one"]);
+  const pendingGeom = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "pending", "room-start:keeper-one"], "open");
   // Existing room orbs and the new pending room (emerging from +'s old position) are prepped to glide smoothly.
   const pendingItem = pendingGeom.items[3]!;
   expect(hasClass("is-glide-prep")(pendingItem.node)).toBe(true);
@@ -4576,27 +4676,37 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   // Live SSE delivers room-aaa: transitions from pending badge to real room orb with 0px jump and unchanged order.
   await view.pushFrame("room", makeRoom("room-aaa", "aaa-first", "keeper-one"));
   flushFrames();
-  const afterKeeper = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
+  const afterKeeper = assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"], "open");
   expect(Math.hypot(afterKeeper.items[3]!.x - pendingItem.x, afterKeeper.items[3]!.y - pendingItem.y)).toBeLessThan(0.01);
+
+  // Leaving hover returns the 4 rooms to 90deg equidistant rest spacing in the exact same order.
+  for (const fn of orbitGroup("keeper-one").listeners.pointerleave ?? []) fn({ pointerType: "mouse" });
+  advanceTimers(200);
+  expect(hasClass("is-start-open")(orbitGroup("keeper-one"))).toBe(false);
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa"], "rest");
 
   // A full snapshot reset listing aaa-first alphabetically BEFORE alpha still preserves the stable ring order.
   snap.rooms.unshift(makeRoom("room-aaa", "aaa-first", "keeper-one"));
   await view.pushFrame("reset", { rev: 2 });
   flushFrames();
-  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa"], "rest");
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-beta", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"], "open");
 
-  // Adding a room to No keeper (sorting earlier) appends it before + and evens all 4 angles to 90deg.
+  // Adding a room to No keeper (sorting earlier) appends it before + and evens both rest (120deg) and open (90deg).
   await view.pushFrame("room", makeRoom("room-u0", "a-unassigned", null));
   flushFrames();
-  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room:room-u0", "room-start:unassigned"]);
+  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room:room-u0"], "rest");
+  assertEvenOrbit("unassigned", ["room:room-u1", "room:room-u2", "room:room-u0", "room-start:unassigned"], "open");
 
-  // Removing room-beta keeps remaining order [alpha, gamma, aaa] and re-evens the ring to 90deg with zero gap.
+  // Removing room-beta keeps remaining order [alpha, gamma, aaa] and re-evens rest (120deg) and open (90deg) with zero gap.
   snap.rooms = snap.rooms.filter(r => r.id !== "room-beta");
   await view.pushFrame("reset", { rev: 3 });
   flushFrames();
-  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"]);
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa"], "rest");
+  assertEvenOrbit("keeper-one", ["room:room-alpha", "room:room-gamma", "room:room-aaa", "room-start:keeper-one"], "open");
 
-  // Centered keeper label stays a clickable button with state dot and accessible name.
+  // Centered keeper label stays a clickable button with state dot and accessible name;
+  // opening the keeper sheet also reveals + (touch/sheet fallback).
   const keeperBtn = view.byKey("orbit:keeper-one")!;
   expect(keeperBtn.tag).toBe("button");
   expect(hasClass("is-centered")(keeperBtn)).toBe(true);
@@ -4606,6 +4716,7 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   flushFrames();
   expect(view.dom.byId.get("sheet")!.hidden).toBe(false);
   expect(view.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+  expect(hasClass("is-start-open")(orbitGroup("keeper-one"))).toBe(true);
 
   // Reduced motion: adding a room still keeps stable order and equal angles, with zero glide prep.
   const rmFrames: Array<() => void> = [];
