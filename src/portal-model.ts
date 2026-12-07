@@ -261,6 +261,7 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
       .map(member => member.agent_id))
   ]));
   const routed = routeHeadlessWorkers(server, {
+    allSessionMembers: () => service.findAllSessionMembers(),
     membersForSession: (harness, session) => service.findMembersForSession({
       harness_name: harness, harness_session_id: session
     }),

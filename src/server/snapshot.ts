@@ -419,7 +419,16 @@ export function readServerSnapshot(dataDir: string, options: {
     const rooms = readRoomPresence(dataDir);
     try { workers = withDownRoomRecovery(workers, rooms.downRoom); } finally { rooms.close(); }
   }
-  const liveness = options.liveness ?? systemProcessLiveness();
+  const rawLiveness = options.liveness ?? systemProcessLiveness();
+  const livenessCache = new Map<string, ReturnType<ProcessLivenessReader>>();
+  const liveness: ProcessLivenessReader = (pid, startedAt) => {
+    const key = `${pid}\0${startedAt}`;
+    const cached = livenessCache.get(key);
+    if (cached !== undefined) return cached;
+    const value = rawLiveness(pid, startedAt);
+    livenessCache.set(key, value);
+    return value;
+  };
   const daemon = readServerDaemonStatus(paths.lock, liveness);
   const capabilities = daemon === "running" ? readLiveServerCapabilities(paths.lock, liveness) : [];
   return { kind: "ready", daemon, workers, ...(capabilities.length ? { capabilities } : {}) };

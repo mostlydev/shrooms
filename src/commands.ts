@@ -5,6 +5,7 @@ import { recordManagedGuard } from "./server/membership-gc.js";
 import type { MessageAttachment } from "./attachments.js";
 import { detectNativeWakeEndpoints, detectVisitorReturnAddress } from "./native-wake.js";
 import { TalkingStickService, type RoleNotifier } from "./service.js";
+import type { ResolvedContextPath } from "./path-resolution.js";
 import type { RoleSubject, RoomRoleAssignment } from "./roles.js";
 import type {
   PathRoom,
@@ -430,12 +431,24 @@ export class TalkingStickCommands {
     return this.service.peekRoomForPath(input);
   }
 
+  peekResolvedRoom(resolved: ResolvedContextPath): { room_path: string; room: PathRoom | null } {
+    return this.service.peekResolvedRoom(resolved);
+  }
+
   heldDeliveries() {
     return this.service.heldDeliveries();
   }
 
   findMembersForSession(input: { harness_name: string; harness_session_id: string }) {
     return this.service.findMembersForSession(input);
+  }
+
+  findAllSessionMembers() {
+    return this.service.findAllSessionMembers();
+  }
+
+  getHostEventCursor(): number {
+    return this.service.getHostEventCursor();
   }
 
   getRoomActivity(input: { room_id: string }): RoomActivity {
