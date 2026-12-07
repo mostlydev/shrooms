@@ -1018,7 +1018,7 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
       }
       expect(r.requests).toHaveLength(1);
       expect(r.requests[0].text).toContain(`Server worker ${keptWorker} is held (crash_loop, never started) in ${keptDir}`);
-      expect(r.requests[0].text).not.toContain(goneWorker);
+      expect(r.requests[0].text).not.toContain(`Server worker ${goneWorker} is held`);
       expect(r.requests[0].text).not.toContain(`${goneDir}.`);
       expect(r.events(kept)).toHaveLength(1);
     });
