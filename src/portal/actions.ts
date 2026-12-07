@@ -59,12 +59,12 @@ type Args = Record<string, unknown>;
 type Request = { requestId: string; confirmed: boolean; input: ActionInput };
 type ActionInput =
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
-  | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string } }
+  | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string; to_agent_ids?: string[]; delivery_hint?: "normal" | "interrupt" } }
   | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
   | { name: "room.archive" | "room.restore"; args: { room_id: string } }
   | { name: "room.delete"; args: { room_id: string; name: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
-  | { name: "keeper.message"; args: { alias: string; body: string } }
+  | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
   | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
   | { name: "keeper.start"; args: { alias: string; full: boolean } }
@@ -110,9 +110,38 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "room.message": {
-      const args = object(root.args, ["room_id", "body", "to_agent_id"]);
+      const args = object(root.args, ["room_id", "body", "to_agent_id", "to_agent_ids", "delivery_hint"]);
+      if (args.to_agent_id !== undefined && args.to_agent_ids !== undefined) {
+        throw new ProtocolError("invalid_input", "Use either to_agent_id or to_agent_ids, not both.");
+      }
+      let toAgentIds: string[] | undefined;
+      if (args.to_agent_ids !== undefined) {
+        if (!Array.isArray(args.to_agent_ids) || args.to_agent_ids.length === 0 || args.to_agent_ids.length > 64) {
+          throw new ProtocolError("invalid_input", "to_agent_ids must be a non-empty array of at most 64 member ids.");
+        }
+        const seen = new Set<string>();
+        toAgentIds = [];
+        for (const item of args.to_agent_ids) {
+          if (typeof item !== "string" || !item.length || item.length > 256 || item.includes("\0")) {
+            throw new ProtocolError("invalid_input", "Each to_agent_ids entry must be a non-empty string of at most 256 characters.");
+          }
+          if (!seen.has(item)) {
+            seen.add(item);
+            toAgentIds.push(item);
+          }
+        }
+      }
+      let deliveryHint: "normal" | "interrupt" | undefined;
+      if (args.delivery_hint !== undefined) {
+        if (args.delivery_hint !== "normal" && args.delivery_hint !== "interrupt") {
+          throw new ProtocolError("invalid_input", "delivery_hint must be normal or interrupt.");
+        }
+        deliveryHint = args.delivery_hint;
+      }
       input = { name, args: { room_id: scope(args), body: string(args, "body", 4096),
-        ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }) } };
+        ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }),
+        ...(toAgentIds === undefined ? {} : { to_agent_ids: toAgentIds }),
+        ...(deliveryHint === undefined ? {} : { delivery_hint: deliveryHint }) } };
       break;
     }
     case "room.invite": {
@@ -150,8 +179,15 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "keeper.message": {
-      const args = object(root.args, ["alias", "body"]);
-      input = { name, args: { alias: string(args, "alias", 80), body: string(args, "body", 4096) } };
+      const args = object(root.args, ["alias", "body", "inbox"]);
+      input = {
+        name,
+        args: {
+          alias: string(args, "alias", 80),
+          body: string(args, "body", 4096),
+          ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox") })
+        }
+      };
       break;
     }
     case "keeper.unassign": {
@@ -418,7 +454,11 @@ export class PortalActions {
         return { event_seq: sent.event_seq, event_id: sent.event_id, resolves: sent.resolves, deduplicated: sent.deduplicated };
       }
       case "keeper.message":
-        return commands.messageKeeper(this.operator, input.args);
+        return commands.messageKeeper(this.operator, {
+          alias: input.args.alias,
+          body: input.args.body,
+          ...(input.args.inbox === undefined ? {} : { expected_inbox: input.args.inbox })
+        });
       case "keeper.open": {
         // The same checks and the same fixed link as `rooms keeper open`. The
         // session registers itself; this only opens it or returns the line to paste.

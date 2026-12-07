@@ -59,6 +59,7 @@ function workerManagementMenu(roomId: string, worker: ServerWorkerStatus): Porta
 interface PortalAgent {
   id: string;
   harness: string;
+  display_name?: string | null;
   state: PortalAgentState;
   /** Null unless its worker is held or its folder is gone. */
   hold: PortalHold | null;
@@ -145,6 +146,7 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
   return {
     id: member.agent_id,
     harness: member.harness_name ?? member.agent_id.split(":", 1)[0],
+    ...(member.display_name ? { display_name: member.display_name } : {}),
     state,
     hold: holdView(worker),
     worker_id: worker?.worker_id ?? null,

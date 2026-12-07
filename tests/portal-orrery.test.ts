@@ -69,8 +69,10 @@ test("orrery serves every asset with the strict content policy and nothing inlin
   const portal = await createPortalServer({ dataDir: path.join(root, "data"), theme: resolveBuiltinThemeByName("orrery") });
   cleanups.push(() => portal.close());
 
-  const files = fs.readdirSync(THEME_DIR).filter(name => name !== "theme.json").sort();
+  const files = fs.readdirSync(THEME_DIR).filter(name => name !== "theme.json" && name !== "README.md").sort();
   expect(files).toEqual(["index.html", "theme.css", "theme.js"]);
+  const readmeRes = await get(portal.port, "/README.md", portal.host);
+  expect(readmeRes.status).toBe(403);
   for (const [assetPath, type] of [
     ["/", "text/html; charset=utf-8"],
     ["/theme.css", "text/css; charset=utf-8"],
@@ -624,7 +626,7 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg-from")).map(node => node._text))
     .toEqual(["claude 1a2b3", `${person} → claude 1a2b9`]);
 
-  // Keeper assignment moved into the room menu; the composer still names the recipients.
+  // Keeper assignment moved into the room menu; no "To" select remains in the composer.
   expect(byKey("keeper-choice")).toBeUndefined();
   await click(byKey("manage-trigger:room|room-a|room-a")!);
   const keeperSelect = byKey("keeper-choice")!;
@@ -632,15 +634,14 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(keeperSelect.children.map(option => option.value)).toEqual(["keeper-one", "keeper-two", ""]);
   expect(byKey("keeper-assign")!.disabled).toBe(true);
   await click(byKey("manage-trigger:room|room-a|room-a")!);
-  expect(dom.byId.get("compose-target")!.children.map(option => option._text))
-    .toEqual(["Room · alpha", "agy", "claude 1a2b3", "claude 1a2b9", "codex", "Keeper · keeper-one"]);
+  expect(dom.byId.get("compose-target")).toBeUndefined();
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
   expect(dom.byId.get("compose-body")!.disabled).toBe(true);
   expect(dom.byId.get("compose-reason")!._text).toBe("Sending arrives with the next portal update.");
 
-  // Selecting the queued member targets it without duplicating its orbit status.
+  // Selecting the queued member adds its @mention to the composer without duplicating orbit status.
   await click(satellites[2]!);
-  expect(dom.byId.get("compose-target")!.value).toBe("member:claude:1a2b9f00");
+  expect(dom.byId.get("compose-body")!.value).toBe("@claude:1a2b9f00 ");
   expect(sheetTexts()).not.toContain("2 waiting · oldest 5m");
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("member-row"))).toHaveLength(0);
   assertNoFullIdsInText(roots());
@@ -663,12 +664,12 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(sheetTexts()).toContain("Folder missing: the worker's folder is gone, so it cannot run.");
   expect(dom.byId.get("sheet-sub")!.textContent).toBe("No keeper");
 
-  // The keeper view targets the keeper; its rooms stay on the map, not repeated in the sheet.
+  // The keeper view targets the keeper directly; its rooms stay on the map, not repeated in the sheet.
   await click(byKey("orbit:keeper-one")!);
   expect(dom.byId.get("sheet-title")!._text).toBe("keeper-one");
   expect(dom.byId.get("focus-layer")!.hidden).toBe(true);
   expect(byKey("keeper-room:room-a")).toBeUndefined();
-  expect(dom.byId.get("compose-target")!.children.map(option => option.value)).toEqual(["keeper:keeper-one"]);
+  expect(dom.byId.get("compose-body")!.attributes.get("aria-label")).toBe("Private message to keeper keeper-one");
   expect(dom.byId.get("compose-send")!.disabled).toBe(true);
   // Reading the keeper's conversation needs no action: it is read, and here it is empty.
   expect(findAll([dom.byId.get("sheet-body")!], () => true).map(node => node._text))
@@ -706,17 +707,18 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   await click(needButton("goal.confirm"));
   expect(calls.at(-1)).toEqual(["goal.confirm", { room_id: "room-a", goal_id: "g-1" }, { confirmed: false }]);
 
-  // Answering a blocker is never one click: it opens the room with a field beside the blocker.
+  // Answering a blocker opens an in-place chat composer (hiding Answer, no Send/Cancel pair).
   const before = calls.length;
   await click(needButton("blocker.answer"));
   expect(calls.length).toBe(before);
   expect(dom.document.body.className).toContain("is-focused");
+  expect(byKey("open-blocker:b-1")).toBeUndefined();
+  expect(byKey("field-send:blocker:b-1")).toBeUndefined();
   expect(byKey("field:blocker:b-1")).toBeDefined();
   expect((dom.document.activeElement as MockNode | null)?.attributes.get("data-key")).toBe("field:blocker:b-1");
-  await click(byKey("field-send:blocker:b-1")!);
-  expect(calls.length).toBe(before);
   type(byKey("field:blocker:b-1")!, "Run the first sample");
-  await click(byKey("field-send:blocker:b-1")!);
+  for (const fn of byKey("field:blocker:b-1")!.listeners.keydown ?? []) fn({ key: "Enter", preventDefault() {}, stopPropagation() {} });
+  await sleep(20);
   expect(calls.at(-1)).toEqual(["blocker.answer", { room_id: "room-a", blocker_id: "b-1", body: "Run the first sample" }, { confirmed: false }]);
   expect(byKey("field:blocker:b-1")).toBeUndefined();
 
@@ -748,8 +750,7 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: null }, { confirmed: false }]);
   await click(byKey("manage-trigger:room|room-a|room-a")!);
 
-  // Messages to the room, to one member and to the keeper; nothing is echoed locally.
-  const target = dom.byId.get("compose-target")!;
+  // Messages to the room, to one member and to the keeper via console-style addressing; nothing is echoed locally.
   const body = dom.byId.get("compose-body")!;
   const sendButton = dom.byId.get("compose-send")!;
   Object.assign(sendButton, {
@@ -757,23 +758,22 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
       for (const fn of dom.byId.get("compose")!.listeners.submit ?? []) fn({ preventDefault() {} });
     }
   });
-  const send = async (value: string, text: string, modifiers: Record<string, unknown> = {}) => {
-    target.value = value;
-    for (const fn of target.listeners.change ?? []) fn();
+  const send = async (text: string, modifiers: Record<string, unknown> = {}) => {
     body.value = text;
+    for (const fn of body.listeners.input ?? []) fn();
     const preventDefault = vi.fn();
     for (const fn of body.listeners.keydown ?? []) fn({ key: "Enter", ...modifiers, preventDefault });
     expect(preventDefault).toHaveBeenCalledOnce();
     await sleep(20);
   };
   const messagesBefore = findAll([dom.byId.get("sheet-body")!], hasClass("msg")).length;
-  await send("room", "Hello room");
+  await send("Hello room");
   expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello room" }, { confirmed: false }]);
   expect(body.value).toBe("");
-  await send("member:claude:1a2b9f00", "Hello you", { metaKey: true });
+  await send("@claude:1a2b9f00 Hello you", { metaKey: true });
   expect(calls.at(-1)).toEqual(["room.message", { room_id: "room-a", body: "Hello you", to_agent_id: "claude:1a2b9f00" }, { confirmed: false }]);
-  await send("keeper:keeper-one", "Hello keeper", { ctrlKey: true });
-  expect(calls.at(-1)).toEqual(["keeper.message", { alias: "keeper-one", body: "Hello keeper" }, { confirmed: false }]);
+  await send("@keeper-one Hello keeper", { ctrlKey: true });
+  expect(calls.at(-1)).toEqual(["keeper.message", { alias: "keeper-one", body: "Hello keeper", inbox: "inbox-one" }, { confirmed: false }]);
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("msg"))).toHaveLength(messagesBefore);
 
   // Dragging is offered only now.
@@ -933,21 +933,19 @@ function heldAct() {
   return { act, calls, answer, pending };
 }
 
-async function themeWithActions() {
+async function themeWithActions(overrides: Parameters<typeof loadTheme>[0] = {}) {
   const held = heldAct();
-  const loaded = await loadTheme({ act: held.act, actions: FULL_CATALOGUE });
+  const loaded = await loadTheme({ act: held.act, actions: FULL_CATALOGUE, ...overrides });
   const { dom } = loaded;
   const needButton = (name: string) => findAll([dom.byId.get("needs-list")!], node => node.attributes.get("data-action") === name)[0]!;
   const fire = (node: MockNode, name: string, event: unknown = { preventDefault() {} }) => {
     for (const fn of node.listeners[name] ?? []) fn(event);
   };
   const body = dom.byId.get("compose-body")!;
-  const target = dom.byId.get("compose-target")!;
   const type = (value: string) => { body.value = value; fire(body, "input"); };
-  const chooseTarget = async (value: string) => { target.value = value; fire(target, "change"); await sleep(10); };
   const submit = async () => { fire(dom.byId.get("compose")!, "submit"); await sleep(20); };
   const roomFrame = () => loaded.snapshot.rooms[0];
-  return { ...loaded, ...held, needButton, fire, body, target, type, chooseTarget, submit, roomFrame };
+  return { ...loaded, ...held, needButton, fire, body, type, submit, roomFrame };
 }
 
 test("an action in flight stays disabled across re-renders and is sent once", async () => {
@@ -1052,47 +1050,30 @@ test("a redraw while the operator types in an inline field keeps the focus and t
   expect([rebuilt.selectionStart, rebuilt.selectionEnd]).toEqual([4, 9]);
 });
 
-test("the compose box gives up the focus when its recipient changes under the operator's hands", async () => {
+test("the compose box gives up the focus when its keeper inbox changes under the operator's hands", async () => {
   const t = await themeWithActions();
-  await t.click(t.byKey("room:room-a")!);
-  await t.chooseTarget("keeper:keeper-one");
-  t.type("private words for the keeper");
+  await t.click(t.byKey("orbit:keeper-two")!);
+  t.type("for the second keeper");
   t.body.focus();
 
-  // An update that leaves the recipient alone leaves the typing alone.
-  await t.pushFrame("room", t.roomFrame());
+  // An update that leaves the inbox alone leaves the typing alone.
+  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
+  await t.pushFrame("keeper", keepers[1]);
   expect(t.dom.document.activeElement).toBe(t.body);
-  expect(t.body.value).toBe("private words for the keeper");
+  expect(t.body.value).toBe("for the second keeper");
 
-  // The room loses its keeper: the box falls back to the room, and must not take the next keystroke.
-  await t.pushFrame("room", { ...(t.roomFrame() as Record<string, unknown>), keeper: null });
-  expect(t.target.value).toBe("room");
+  // Another inbox taking the alias is another recipient: blur, clear, and warn.
+  await t.pushFrame("keeper", { ...keepers[1], inbox: "inbox-replaced" });
   expect(t.dom.document.activeElement).not.toBe(t.body);
   expect(t.body.value).toBe("");
   expect(t.dom.byId.get("compose-reason")!._text).toContain("The recipient changed while you were typing");
   await t.submit();
   expect(t.calls).toHaveLength(0);
   // The sentence outlives later updates and goes when the operator types again.
-  await t.pushFrame("room", { ...(t.roomFrame() as Record<string, unknown>), keeper: null });
+  await t.pushFrame("keeper", { ...keepers[1], inbox: "inbox-replaced" });
   await t.resize();
   expect(t.dom.byId.get("compose-reason")!._text).toContain("The recipient changed while you were typing");
-  t.type("now for the room");
-  expect(t.dom.byId.get("compose-reason")!._text).not.toContain("The recipient changed");
-  t.type("");
-
-  // In a keeper view, another inbox taking the alias is another recipient too.
-  await t.click(t.byKey("orbit:keeper-two")!);
-  t.type("for the second keeper");
-  t.body.focus();
-  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
-  await t.pushFrame("keeper", { ...keepers[1], inbox: "inbox-replaced" });
-  expect(t.dom.document.activeElement).not.toBe(t.body);
-  expect(t.body.value).toBe("");
-
-  // Choosing a recipient oneself is not such a change.
-  await t.click(t.byKey("room:room-a")!);
-  t.body.focus();
-  await t.chooseTarget("member:claude:1a2b9f00");
+  t.type("now for the new inbox");
   expect(t.dom.byId.get("compose-reason")!._text).not.toContain("The recipient changed");
 });
 
@@ -1120,7 +1101,7 @@ test("a private message needs a keeper whose inbox the portal identifies, and a 
   expect(send.disabled).toBe(false);
   t.type("For the first keeper");
   await t.submit();
-  expect(t.calls[0]).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "For the first keeper" }, options: { confirmed: false } });
+  expect(t.calls[0]).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "For the first keeper", inbox: "inbox-one" }, options: { confirmed: false } });
   await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "p-1", retry: true });
   expect(send._text).toBe("Try again");
 
@@ -1144,17 +1125,16 @@ test("a room message is posted for every delivery status: its draft is cleared a
   await t.click(t.byKey("room:room-a")!);
   const send = t.dom.byId.get("compose-send")!;
   const reason = t.dom.byId.get("compose-reason")!;
-  const cases: Array<{ target: string; status?: string; text: string }> = [
-    { target: "member:claude:1a2b9f00", status: "queued", text: "Posted · waiting for delivery" },
-    { target: "member:claude:1a2b9f00", status: "held", text: "Posted · delivery held" },
-    { target: "member:claude:1a2b9f00", status: "refused", text: "Posted · recipient not woken" },
-    { target: "room", status: "refused", text: "Posted · no recipient was woken" },
-    { target: "room", status: "delivered", text: "Posted" },
-    { target: "member:codex:5e6f7a8b", text: "Posted" }
+  const cases: Array<{ prefix: string; status?: string; text: string }> = [
+    { prefix: "@claude:1a2b9f00 ", status: "queued", text: "Posted · waiting for delivery" },
+    { prefix: "@claude:1a2b9f00 ", status: "held", text: "Posted · delivery held" },
+    { prefix: "@claude:1a2b9f00 ", status: "refused", text: "Posted · recipient not woken" },
+    { prefix: "", status: "refused", text: "Posted · no recipient was woken" },
+    { prefix: "", status: "delivered", text: "Posted" },
+    { prefix: "@codex ", text: "Posted" }
   ];
   for (const [index, item] of cases.entries()) {
-    await t.chooseTarget(item.target);
-    t.type("Please look");
+    t.type(`${item.prefix}Please look`);
     await t.submit();
     const first = t.calls.at(-1)!;
     expect(first.options).toEqual({ confirmed: false });
@@ -1162,29 +1142,29 @@ test("a room message is posted for every delivery status: its draft is cleared a
     await t.answer({ ok: true, result, request_id: `m-${index}` });
     // Posted: the unchanged draft is gone, the line says what happened, and Send is plain Send.
     expect(t.body.value, item.text).toBe("");
-    expect(reason._text, `${item.target} ${item.status}`).toBe(item.text);
-    expect(send._text).toBe("Send");
-    expect(send.disabled).toBe(false);
-    // The dock does not repeat a status line as if it were a problem.
-    expect(t.dom.byId.get("needs-reason")!._text).toBe("");
-    // Typing the same words again clears the line and makes a new request, without the old id.
-    t.type("Please look");
+    // After clearing, retyping the same target prefix shows its status until new words are typed.
+    if (item.prefix) {
+      t.body.value = `${item.prefix}check`;
+      t.fire(t.body, "input");
+      expect(reason._text).toBe("");
+    }
+    // Typing the same words again makes a new request, without the old id.
+    t.type(`${item.prefix}Please look`);
     expect(reason._text).toBe("");
     expect(send._text).toBe("Send");
     await t.submit();
     expect(t.calls.at(-1)).toEqual({ name: "room.message", args: first.args, options: { confirmed: false } });
     await t.answer({ ok: true, result: { event_seq: 50 + index, delivery_status: "delivered" }, request_id: `n-${index}` });
-    expect(reason._text).toBe("Posted");
+    expect(t.dom.byId.get("needs-reason")!._text).toBe("");
   }
   // Sending again clears the line too, while the new request is on its way (words set without an input event).
-  expect(reason._text).toBe("Posted");
   t.body.value = "One more";
   await t.submit();
   expect(reason._text).toBe("");
   await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "m-last" });
   expect(reason._text).toBe("Posted · waiting for delivery");
-  // A status line belongs to its target: a target not yet written to shows none.
-  await t.chooseTarget("member:agy:1111aaaa");
+  // Typing a mention for another target shows no stale status from the room send.
+  t.type("@agy hi");
   expect(reason._text).toBe("");
 });
 
@@ -1224,7 +1204,7 @@ test("a private keeper message is accepted when queued or delivered and kept whe
 
   t.type("Status of the sample?");
   await t.submit();
-  expect(t.calls.at(-1)).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "Status of the sample?" }, options: { confirmed: false } });
+  expect(t.calls.at(-1)).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "Status of the sample?", inbox: "inbox-one" }, options: { confirmed: false } });
   await t.answer({ ok: true, result: { request_id: "k-1", delivery_status: "queued" }, request_id: "k-1" });
   expect(t.body.value).toBe("");
   expect(reason()).toBe("Sent · waiting for delivery");
@@ -1244,7 +1224,7 @@ test("a private keeper message is accepted when queued or delivered and kept whe
   expect(send._text).toBe("Send");
   expect(send.disabled).toBe(false);
   await t.submit();
-  expect(t.calls.at(-1)).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "Are you there?" }, options: { confirmed: false } });
+  expect(t.calls.at(-1)).toEqual({ name: "keeper.message", args: { alias: "keeper-one", body: "Are you there?", inbox: "inbox-one" }, options: { confirmed: false } });
 
   // Held: unconfirmed. The words stay, the operator is told to check, and the old id is not offered.
   await t.answer({ ok: true, result: { request_id: "k-4", delivery_status: "held" }, request_id: "k-4" });
@@ -1327,7 +1307,7 @@ test("a conversation that cannot be read says so and leaves the keeper view work
   expect(sheetText()).toContain("The conversation could not be read.");
   expect(sheetText()).not.toContain("No messages with this keeper yet.");
   expect(t.dom.byId.get("compose-send")!.disabled).toBe(false);
-  expect(t.dom.byId.get("compose-target")!.value).toBe("keeper:keeper-one");
+  expect(t.dom.byId.get("compose-body")!.attributes.get("aria-label")).toBe("Private message to keeper keeper-one");
   // A reply that arrives on the stream still shows.
   await t.pushFrame("keeper_message", { alias: "keeper-one", message: keeperMessage(7, "reply", "Here now.", null, 0) });
   expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-msg")).map(row => findAll([row], hasClass("msg-body"))[0]!._text))
@@ -1375,28 +1355,22 @@ test("an older shared client without keeper threads keeps a quiet placeholder", 
   expect(t.keeperReads).toEqual([]);
 });
 
-test("drafts and the To choice belong to their room or keeper and target", async () => {
+test("drafts belong to their room or keeper inbox", async () => {
   const t = await themeWithActions();
   await t.click(t.byKey("room:room-a")!);
-  await t.chooseTarget("member:claude:1a2b9f00");
-  t.type("for the member");
-  await t.chooseTarget("room");
-  expect(t.body.value).toBe("");
-  t.type("for the room");
+  t.type("@codex for the room");
   await t.click(t.byKey("room:room-b")!);
-  expect(t.target.value).toBe("room");
   expect(t.body.value).toBe("");
   t.type("for beta");
   await t.click(t.byKey("orbit:keeper-one")!);
-  expect(t.target.value).toBe("keeper:keeper-one");
   expect(t.body.value).toBe("");
+  t.type("for keeper one");
   await t.click(t.byKey("room:room-a")!);
-  expect(t.target.value).toBe("room");
-  expect(t.body.value).toBe("for the room");
-  await t.chooseTarget("member:claude:1a2b9f00");
-  expect(t.body.value).toBe("for the member");
+  expect(t.body.value).toBe("@codex for the room");
   await t.click(t.byKey("room:room-b")!);
   expect(t.body.value).toBe("for beta");
+  await t.click(t.byKey("orbit:keeper-one")!);
+  expect(t.body.value).toBe("for keeper one");
   // Inline answers are drafts of their own too.
   await t.click(t.byKey("room:room-a")!);
   await t.click(t.byKey("open-blocker:b-1")!);
@@ -1419,10 +1393,7 @@ test("a late completion clears only its own unchanged draft", async () => {
   await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "delivered" }, request_id: "x-1" });
   expect(t.body.value).toBe("first and more");
 
-  // Sent, then the operator leaves: the unchanged draft for that target is cleared, nothing else.
-  await t.chooseTarget("member:claude:1a2b9f00");
-  t.type("to the member");
-  await t.chooseTarget("room");
+  // Sent, then the operator leaves: the unchanged draft for that room is cleared, nothing else.
   t.type("hello room");
   await t.submit();
   await t.click(t.byKey("room:room-b")!);
@@ -1430,18 +1401,19 @@ test("a late completion clears only its own unchanged draft", async () => {
   await t.answer({ ok: true, result: { event_seq: 7, delivery_status: "queued" }, request_id: "x-2" });
   expect(t.body.value).toBe("beta words");
   await t.click(t.byKey("room:room-a")!);
-  expect(t.target.value).toBe("room");
   expect(t.body.value).toBe("");
-  await t.chooseTarget("member:claude:1a2b9f00");
-  expect(t.body.value).toBe("to the member");
+  await t.click(t.byKey("room:room-b")!);
+  expect(t.body.value).toBe("beta words");
 
-  // The same rule for an inline answer.
+  // The same rule for an inline blocker answer.
+  await t.click(t.byKey("room:room-a")!);
   await t.click(t.byKey("open-blocker:b-1")!);
   const field = t.byKey("field:blocker:b-1")!;
   field.value = "Run the first";
   t.fire(field, "input");
-  await t.click(t.byKey("field-send:blocker:b-1")!);
-  expect(t.byKey("field-send:blocker:b-1")!.disabled).toBe(true);
+  t.fire(field, "keydown", { key: "Enter", preventDefault() {}, stopPropagation() {} });
+  await sleep(20);
+  expect(t.byKey("field:blocker:b-1")!.disabled).toBe(true);
   const rebuilt = t.byKey("field:blocker:b-1")!;
   rebuilt.value = "Run the first, then the second";
   t.fire(rebuilt, "input");
@@ -2100,7 +2072,7 @@ test("Orrery header theme switcher carries open room, member target, and draft a
     draft: "carry this note"
   });
 
-  // Restores room + member + draft from handoff and removes the handoff key.
+  // Restores room + member + draft from handoff (prepending @mention for the member) and removes the handoff key.
   const restored = await loadTheme({
     snapshot,
     metaThemes,
@@ -2110,8 +2082,7 @@ test("Orrery header theme switcher carries open room, member target, and draft a
   expect(restored.storage.has("rooms.portal.view")).toBe(false);
   expect(restored.dom.byId.get("sheet")!.hidden).toBe(false);
   expect(restored.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
-  expect(restored.dom.byId.get("compose-target")!.value).toBe("member:claude:1a2b3c4d");
-  expect(restored.dom.byId.get("compose-body")!.value).toBe("restored draft");
+  expect(restored.dom.byId.get("compose-body")!.value).toBe("@claude:1a2b3c4d restored draft");
 
   // Gone/archived room falls back to fleet; changed keeper inbox drops keeper view and never leaks a draft.
   const goneRoom = await loadTheme({
@@ -2136,7 +2107,6 @@ test("Orrery header theme switcher carries open room, member target, and draft a
     initialHandoff: { roomId: "room-a", memberId: "claude:departed", draft: "private to departed" }
   });
   expect(goneMember.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
-  expect(goneMember.dom.byId.get("compose-target")!.value).toBe("room");
   expect(goneMember.dom.byId.get("compose-body")!.value).toBe("");
 });
 
@@ -2193,4 +2163,264 @@ test("Remove keeper asks once in plain words, and the keeper's sheet closes when
   await view.pushFrame("keeper", { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: false, rooms: [], sets: [], menu: [] });
   await view.click(view.byKey("orbit:keeper-two")!);
   expect(findAll([view.dom.byId.get("sheet-sub")!], hasClass("dot"))[0]!.className).toBe("dot dot-held");
+});
+
+test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slash commands, orb clicks, and Escape seam", async () => {
+  const t = await themeWithActions();
+  const sendButton = t.dom.byId.get("compose-send")!;
+  Object.assign(sendButton, {
+    click: () => { t.fire(t.dom.byId.get("compose")!, "submit"); }
+  });
+  await t.click(t.byKey("room:room-a")!);
+  expect(t.dom.byId.get("compose-target")).toBeUndefined();
+  const box = t.dom.byId.get("compose-completions")!;
+  expect(box.hidden).toBe(true);
+
+  // Typing "@" opens completions (members, keepers, @everyone); Enter accepts WITHOUT sending.
+  t.type("@co");
+  expect(box.hidden).toBe(false);
+  expect(box.children.map(child => child.children[0]!._text)).toEqual(["@codex"]);
+  let prevented = false;
+  let stopped = false;
+  t.fire(t.body, "keydown", {
+    key: "Enter",
+    get defaultPrevented() { return prevented; },
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; }
+  });
+  await sleep(10);
+  expect(prevented).toBe(true);
+  expect(stopped).toBe(true);
+  expect(t.calls).toHaveLength(0);
+  expect(t.body.value).toBe("@codex ");
+  expect(box.hidden).toBe(true);
+  expect(t.body.attributes.get("aria-label")).toBe("Message room alpha");
+
+  // Clicking a second member orb appends its @mention (deduped) instead of replacing.
+  await t.click(t.byKey("member:agy:1111aaaa")!);
+  expect(t.body.value).toBe("@codex @agy ");
+  await t.click(t.byKey("member:agy:1111aaaa")!);
+  await t.click(t.byKey("member:agy:1111aaaa")!);
+  expect(t.body.value).toBe("@codex @agy ");
+
+  // Multi-mention + urgent sends one room.message with to_agent_ids and delivery_hint.
+  t.type("!@codex @agy check both");
+  expect(t.body.attributes.get("aria-label")).toBe("Message codex, agy in alpha");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({
+    name: "room.message",
+    args: { room_id: "room-a", body: "check both", to_agent_ids: ["codex:5e6f7a8b", "agy:1111aaaa"], delivery_hint: "interrupt" },
+    options: { confirmed: false }
+  });
+  await t.answer({ ok: true, result: { event_seq: 90, delivery_status: "delivered" }, request_id: "multi-1" });
+  expect(t.body.value).toBe("");
+
+  // Escape while completion popup is open closes ONLY the popup, NOT the room sheet.
+  t.type("@");
+  expect(box.hidden).toBe(false);
+  let escPrevented = false;
+  const escEvent = {
+    key: "Escape",
+    get defaultPrevented() { return escPrevented; },
+    preventDefault() { escPrevented = true; },
+    stopPropagation() {}
+  };
+  t.fire(t.body, "keydown", escEvent);
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn(escEvent);
+  await sleep(10);
+  expect(escPrevented).toBe(true);
+  expect(box.hidden).toBe(true);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+
+  // IME composition never accepts or sends on Enter.
+  t.type("@co");
+  let imePrevented = false;
+  t.fire(t.body, "keydown", { key: "Enter", isComposing: true, preventDefault() { imePrevented = true; } });
+  expect(imePrevented).toBe(false);
+  expect(t.body.value).toBe("@co");
+
+  // Mixed @member + @keeper refuses inline and preserves the draft.
+  t.type("@codex @keeper-one mixed");
+  await t.submit();
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("separately");
+  expect(t.body.value).toBe("@codex @keeper-one mixed");
+
+  // Slash commands: /resolve closes a blocker, /go switches rooms, /roles prints an inline note.
+  t.type("/resolve b-1 ship it");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({
+    name: "blocker.answer",
+    args: { room_id: "room-a", blocker_id: "b-1", body: "ship it" },
+    options: { confirmed: false }
+  });
+  await t.answer({ ok: true, result: { event_seq: 91 }, request_id: "res-1" });
+  expect(t.body.value).toBe("");
+
+  t.type("/roles");
+  await t.submit();
+  expect(t.dom.byId.get("compose-reason")!._text).toContain("tt chat");
+  expect(t.body.value).toBe("/roles");
+
+  t.type("/go beta");
+  await t.submit();
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("beta");
+  expect(t.body.value).toBe("");
+});
+
+test("Orrery blocker cards clamp long text on demand and answer in place with no Send/Cancel pair", async () => {
+  const snapshot = fixtureSnapshot();
+  const longBody = "Line 1: review this PR carefully.\nLine 2: check SHA 1a8d784c029b116f45ed52253b81c01dea35be29.\nLine 3: scope details.\nLine 4: extra details hidden until expanded with Show more.";
+  (snapshot.rooms[0]!.blockers[0] as Record<string, unknown>).body = longBody;
+  const held = heldAct();
+  const t = await loadTheme({ snapshot, act: held.act, actions: FULL_CATALOGUE });
+  await t.click(t.byKey("room:room-a")!);
+
+  // Long blocker text starts clamped with a Show more toggle; clicking expands and switches to Show less.
+  const alertText = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("alert-text"))[0]!;
+  expect(alertText().className).toContain("is-clamped");
+  expect(t.byKey("blocker-more:b-1")!._text).toBe("Show more");
+  await t.click(t.byKey("blocker-more:b-1")!);
+  expect(alertText().className).not.toContain("is-clamped");
+  expect(t.byKey("blocker-more:b-1")!._text).toBe("Show less");
+
+  // Clicking Answer hides the Answer button and opens one chat-style textarea in place (no Send/Cancel buttons).
+  await t.click(t.byKey("open-blocker:b-1")!);
+  expect(t.byKey("open-blocker:b-1")).toBeUndefined();
+  expect(t.byKey("field-send:blocker:b-1")).toBeUndefined();
+  const alertEl = findAll([t.dom.byId.get("sheet-body")!], hasClass("alert"))[0]!;
+  const alertButtons = findAll([alertEl], node => node.tag === "button").map(b => b._text);
+  expect(alertButtons).not.toContain("Send");
+  expect(alertButtons).not.toContain("Cancel");
+  const area = t.byKey("field:blocker:b-1")!;
+  expect(area).toBeDefined();
+
+  // Shift+Enter does not send; Escape cancels only the blocker box (leaving the room sheet open).
+  let shiftPrevented = false;
+  for (const fn of area.listeners.keydown ?? []) fn({ key: "Enter", shiftKey: true, preventDefault() { shiftPrevented = true; } });
+  expect(shiftPrevented).toBe(false);
+  expect(held.calls).toHaveLength(0);
+  for (const fn of area.listeners.keydown ?? []) fn({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  await sleep(10);
+  expect(t.byKey("field:blocker:b-1")).toBeUndefined();
+  expect(t.byKey("open-blocker:b-1")).toBeDefined();
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+
+  // Typing then clearing the box back to empty cancels automatically and restores Answer.
+  await t.click(t.byKey("open-blocker:b-1")!);
+  const area2 = t.byKey("field:blocker:b-1")!;
+  area2.value = "draft";
+  for (const fn of area2.listeners.input ?? []) fn();
+  expect(t.byKey("field:blocker:b-1")).toBeDefined();
+  area2.value = "";
+  for (const fn of area2.listeners.input ?? []) fn();
+  await sleep(10);
+  expect(t.byKey("field:blocker:b-1")).toBeUndefined();
+  expect(t.byKey("open-blocker:b-1")).toBeDefined();
+});
+
+test("Orrery pins keeper inbox on room drafts, surfaces slash keeper outcomes, and wires /up confirmation", async () => {
+  const confirms: string[] = [];
+  const t = await themeWithActions({
+    actions: () => [...FULL_CATALOGUE(), { name: "room.up", confirm: true }],
+    confirm: ((message?: string) => { confirms.push(message ?? ""); return true; }) as () => boolean
+  });
+  const reason = () => t.dom.byId.get("compose-reason")!._text;
+  await t.click(t.byKey("room:room-a")!);
+
+  // 1. Typing @keeper-one pins inbox-one. Streaming a different inbox blocks submit and keeps the private draft.
+  t.type("@keeper-one private note");
+  await t.pushFrame("keeper", { ...t.snapshot.keepers[0], inbox: "inbox-replaced" });
+  expect(t.body.value).toBe("@keeper-one private note");
+  expect(reason()).toContain("different session");
+  await t.submit();
+  expect(t.calls).toHaveLength(0);
+  expect(t.body.value).toBe("@keeper-one private note");
+
+  // Editing body alone does not unlock stale binding; explicitly clearing and re-addressing rebinds inbox-replaced.
+  t.type("@keeper-one private note edited");
+  await t.submit();
+  expect(t.calls).toHaveLength(0);
+  t.type("");
+  t.type("@keeper-one private note");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({
+    name: "keeper.message",
+    args: { alias: "keeper-one", body: "private note", inbox: "inbox-replaced" },
+    options: { confirmed: false }
+  });
+  await t.answer({ ok: true, result: { request_id: "km-1", delivery_status: "queued" } });
+  expect(t.body.value).toBe("");
+  // Successful clear keeps the private send outcome visible until the operator types again.
+  expect(reason()).toBe("Sent · waiting for delivery");
+
+  // 1b. Live roster collision: a room member taking display_name "keeper-one" MUST NOT redirect the private draft to room.message.
+  t.type("@keeper-one private note for keeper");
+  const roomWithCollision = {
+    ...t.snapshot.rooms[0],
+    agents: t.snapshot.rooms[0].agents.map((agent, index) =>
+      index === 0 ? { ...agent, display_name: "keeper-one" } : agent
+    )
+  };
+  await t.pushFrame("room", roomWithCollision);
+  expect(t.body.value).toBe("@keeper-one private note for keeper");
+  expect(reason()).toContain("room member");
+  const callsBeforeCollision = t.calls.length;
+  await t.submit();
+  expect(t.calls).toHaveLength(callsBeforeCollision);
+  // Body-only edit MUST NOT delete the stale private binding or allow leaking to room.message.
+  t.type("@keeper-one private note for keeper edited");
+  await t.submit();
+  expect(t.calls).toHaveLength(callsBeforeCollision);
+  // Explicitly switching to /keeper message reaches the private keeper safely with its pinned inbox.
+  t.type("/keeper message keeper-one private note for keeper");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({
+    name: "keeper.message",
+    args: { alias: "keeper-one", body: "private note for keeper", inbox: "inbox-replaced" },
+    options: { confirmed: false }
+  });
+  await t.answer({ ok: true, result: { request_id: "km-1b", delivery_status: "delivered" } });
+  expect(t.body.value).toBe("");
+  expect(reason()).toBe("Sent");
+  // Restore original room roster before continuing.
+  await t.pushFrame("room", t.snapshot.rooms[0]);
+
+  // 2. /keeper message uses the exact same outcome/retry path: refused & held stay visible and keep the draft; queued clears & stays visible.
+  t.type("/keeper message keeper-two ping");
+  expect(reason()).toBe("");
+  await t.submit();
+  expect(t.calls.at(-1)).toEqual({
+    name: "keeper.message",
+    args: { alias: "keeper-two", body: "ping", inbox: "inbox-two" },
+    options: { confirmed: false }
+  });
+  await t.answer({ ok: true, result: { request_id: "km-2", delivery_status: "refused" } });
+  expect(t.body.value).toBe("/keeper message keeper-two ping");
+  expect(reason()).toBe("Not sent: the keeper could not be reached");
+
+  await t.submit();
+  await t.answer({ ok: true, result: { request_id: "km-3", delivery_status: "held" } });
+  expect(t.body.value).toBe("/keeper message keeper-two ping");
+  expect(reason()).toBe("Not confirmed: check the conversation before sending again");
+
+  await t.submit();
+  await t.answer({ ok: true, result: { request_id: "km-4", delivery_status: "queued" } });
+  expect(t.body.value).toBe("");
+  expect(reason()).toBe("Sent · waiting for delivery");
+
+  // 3. /up wires the room.up confirmation flow when a down-room worker need exists.
+  await t.pushFrame("needs", [{
+    id: "need-up", kind: "held_worker", room_id: "room-a", subject_id: "w-down",
+    summary: "Room down", actions: ["room.up"], informational: false, room_down: true
+  }]);
+  t.type("/up");
+  await t.submit();
+  expect(confirms).toEqual(["Bring room up?"]);
+  expect(t.calls.at(-1)).toEqual({
+    name: "room.up",
+    args: { room_id: "room-a", worker_id: "w-down" },
+    options: { confirmed: true }
+  });
+  await t.answer({ ok: true, result: { room_id: "room-a", worker_id: "w-down" } });
+  expect(t.body.value).toBe("");
 });

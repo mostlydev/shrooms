@@ -278,7 +278,7 @@
   var sheetActions = byId("sheet-actions");
   var sheetClose = byId("sheet-close");
   var composeForm = byId("compose");
-  var composeTarget = byId("compose-target");
+  var composeCompletions = byId("compose-completions");
   var composeBody = byId("compose-body");
   var composeSend = byId("compose-send");
   var composeReason = byId("compose-reason");
@@ -306,11 +306,24 @@
     roomId: null,
     keeperAlias: null,
     memberId: null,
-    // The "To" choice of each view ("room:<id>" or "keeper:<alias>"), and the draft key shown in the compose box.
-    targets: new Map(),
+    // The draft key currently shown in the compose box ("compose|room:<id>" or "compose|keeper:<alias>|<inbox>").
     composeShown: null,
     // The box changed recipient under the operator's hands and has not been touched since.
     composeMoved: false,
+    // Inline composer note (parse/resolution error or slash command feedback) cleared on next edit.
+    composeNote: "",
+    // Completion popup state for @mentions and /commands above #compose-body.
+    completions: [],
+    completionIndex: 0,
+    completionDismissed: false,
+    // Blocker cards expanded past the 3-line clamp, and blocker inline fields where the operator has typed.
+    expandedBlockers: new Set(),
+    blockerTouched: new Set(),
+    // Room-draft keeper inbox bindings (roomId -> { alias, inbox, addressKey, stale }) so private notes
+    // never follow a reused keeper alias without explicit re-addressing.
+    roomKeeperBindings: new Map(),
+    // Last send intent key per room so outcomes stay visible after the composer clears.
+    roomLastSendKey: new Map(),
     // Intents in flight or waiting to be tried again, and the last word about each, by intent key.
     intents: new Map(),
     notes: new Map(),
@@ -519,12 +532,20 @@
   // One argument builder per action, from the object at hand.
   function blockerAnswerArgs(roomId, blockerId, body) { return { room_id: roomId, blocker_id: blockerId, body: body }; }
   function blockerConfirmArgs(roomId, blockerId) { return { room_id: roomId, blocker_id: blockerId }; }
-  function roomMessageArgs(roomId, body, toAgentId) {
+  function roomMessageArgs(roomId, body, toAgentId, toAgentIds, deliveryHint) {
     var args = { room_id: roomId, body: body };
-    if (toAgentId) args.to_agent_id = toAgentId;
+    if (Array.isArray(toAgentIds) && toAgentIds.length === 1) args.to_agent_id = toAgentIds[0];
+    else if (Array.isArray(toAgentIds) && toAgentIds.length > 1) args.to_agent_ids = toAgentIds.slice();
+    else if (toAgentId) args.to_agent_id = toAgentId;
+    if (deliveryHint === "interrupt") args.delivery_hint = "interrupt";
     return args;
   }
-  function keeperMessageArgs(alias, body) { return { alias: alias, body: body }; }
+  function keeperMessageArgs(alias, body, inbox) {
+    var args = { alias: alias, body: body };
+    var resolved = inbox !== undefined ? inbox : keeperInbox(alias);
+    if (resolved) args.inbox = resolved;
+    return args;
+  }
   function keeperAssignArgs(roomId, alias) { return { room_id: roomId, alias: alias || null }; }
   function goalConfirmArgs(roomId, goalId) { return { room_id: roomId, goal_id: goalId }; }
   function goalCloseArgs(roomId, goalId, status, evidence) {
@@ -551,8 +572,8 @@
   var INTENT_FIELDS = {
     "blocker.answer": ["room_id", "blocker_id"],
     "blocker.confirm": ["room_id", "blocker_id"],
-    "room.message": ["room_id", "to_agent_id"],
-    "keeper.message": ["alias"],
+    "room.message": ["room_id", "to_agent_id", "to_agent_ids"],
+    "keeper.message": ["alias", "inbox"],
     "keeper.assign": ["room_id"],
     "goal.confirm": ["room_id", "goal_id"],
     "goal.close": ["room_id", "goal_id"]
@@ -560,12 +581,16 @@
 
   function intentKey(name, args) {
     var fields = INTENT_FIELDS[name] || (name.indexOf("worker.") === 0 ? ["worker_id"] : Object.keys(args || {}).sort());
-    var key = name + "|" + fields.map(function (field) {
+    if (name === "keeper.message") {
+      var alias = args && args.alias ? String(args.alias) : "";
+      var inbox = args && typeof args.inbox === "string" && args.inbox ? args.inbox : keeperInbox(alias);
+      // A keeper is the inbox behind its alias: another inbox under the same alias is another subject.
+      return name + "|" + alias + "|" + inbox;
+    }
+    return name + "|" + fields.map(function (field) {
       var value = args ? args[field] : null;
       return value === null || value === undefined ? "" : String(value);
     }).join("|");
-    // A keeper is the inbox behind its alias: another inbox under the same alias is another subject.
-    return name === "keeper.message" ? key + "|" + keeperInbox(args && args.alias) : key;
   }
 
   /** The portal's opaque mark for the inbox now registered under an alias, or "" when it gives none. */
@@ -577,13 +602,21 @@
   /** A private message can be sent only to a keeper whose inbox the portal identifies. */
   function canSend(planned) {
     if (!planned || !actionAvailable(planned.name)) return false;
-    return planned.name !== "keeper.message" || keeperInbox(planned.args.alias) !== "";
+    if (planned.name !== "keeper.message") return true;
+    var current = keeperInbox(planned.args.alias);
+    if (!current) return false;
+    return !planned.args.inbox || planned.args.inbox === current;
   }
 
   function sameArgs(a, b) {
     var keys = Object.keys(a || {}).sort();
     if (keys.join("|") !== Object.keys(b || {}).sort().join("|")) return false;
-    return keys.every(function (key) { return a[key] === b[key]; });
+    return keys.every(function (key) {
+      if (Array.isArray(a[key]) && Array.isArray(b[key])) {
+        return a[key].length === b[key].length && a[key].every(function (v, i) { return v === b[key][i]; });
+      }
+      return a[key] === b[key];
+    });
   }
 
   /** The stored request that "Try again" would repeat: only one for exactly these arguments. */
@@ -765,6 +798,7 @@
     var key = kind + ":" + itemId;
     if (ui.roomId !== roomId) openRoom(roomId);
     ui.field = key;
+    if (kind === "blocker") ui.blockerTouched.delete(key);
     if (kind === "goal") ui.openGoals.add(roomId);
     render();
     focusKey("field:" + key);
@@ -776,10 +810,11 @@
     ui.inviteRoom = null;
     ui.roomId = roomId;
     ui.keeperAlias = null;
-    var target = str(ui.targets.get("room:" + roomId));
-    ui.memberId = target.indexOf("member:") === 0 ? target.slice(7) : null;
+    ui.memberId = null;
     ui.keeperChoice = null;
     ui.field = null;
+    ui.composeNote = "";
+    ui.completionDismissed = false;
     render();
     if (!ui.messagesLoaded.has(roomId)) {
       portal.loadMessages(roomId).then(function () {
@@ -802,6 +837,8 @@
     ui.keeperAlias = alias;
     ui.memberId = null;
     ui.field = null;
+    ui.composeNote = "";
+    ui.completionDismissed = false;
     render();
     focusKey(from ? "back" : "sheet-close");
   }
@@ -814,14 +851,47 @@
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.field = null;
+    ui.composeNote = "";
+    ui.completions = [];
+    ui.completionDismissed = false;
     render();
     if (returnKey) focusKey(returnKey);
   }
 
+  function memberMentionName(agent, room) {
+    if (!agent) return "";
+    if (typeof Portal.memberMentionName === "function") return Portal.memberMentionName(agent, room);
+    var shortName = Portal.memberLabel(agent, room);
+    return shortName && shortName.indexOf(" ") < 0 ? shortName : str(agent.id);
+  }
+
   function selectMember(memberId) {
-    ui.memberId = ui.memberId === memberId ? null : memberId;
-    if (ui.roomId) ui.targets.set("room:" + ui.roomId, ui.memberId ? "member:" + ui.memberId : "room");
+    var selecting = ui.memberId !== memberId;
+    ui.memberId = selecting ? memberId : null;
+    var room = roomById(ui.roomId);
+    if (selecting && room) {
+      var agent = list(room.agents).find(function (entry) { return entry.id === memberId; });
+      if (agent && typeof Portal.addLeadingMention === "function") {
+        var view = composeView();
+        var draftKey = view ? composeDraftKey(view) : null;
+        var current = draftKey ? str(ui.drafts.get(draftKey) || composeBody.value) : str(composeBody.value);
+        var updated = Portal.addLeadingMention(current, memberMentionName(agent, room));
+        if (draftKey) ui.drafts.set(draftKey, updated);
+        composeBody.value = updated;
+        syncRoomKeeperBinding(room, updated, false);
+        ui.composeNote = "";
+        ui.composeMoved = false;
+        ui.completionDismissed = false;
+      }
+    }
     render();
+    if (selecting && composeBody && !composeBody.disabled && typeof composeBody.focus === "function") {
+      composeBody.focus();
+      if (typeof composeBody.setSelectionRange === "function") {
+        var len = str(composeBody.value).length;
+        try { composeBody.setSelectionRange(len, len); } catch (error) { /* ignore */ }
+      }
+    }
   }
 
   // ── Focus keeping across re-renders ──────────────────────────────────
@@ -1064,18 +1134,10 @@
   }
 
   function captureThemeHandoff() {
-    var view = composeView();
-    var target = view ? str(ui.targets.get(view)) : "";
     var draft = composeBody && str(composeBody.value).length > 0 ? str(composeBody.value) : null;
     if (ui.roomId) {
       var handoff = { roomId: ui.roomId, standing: false, draft: draft };
-      if (target.indexOf("member:") === 0) handoff.memberId = target.slice(7);
-      else if (ui.memberId) handoff.memberId = ui.memberId;
-      else if (target.indexOf("keeper:") === 0) {
-        var roomKeeper = target.slice(7);
-        handoff.keeperAlias = roomKeeper;
-        handoff.keeperInbox = keeperInbox(roomKeeper) || null;
-      }
+      if (ui.memberId) handoff.memberId = ui.memberId;
       return handoff;
     }
     if (ui.keeperAlias) {
@@ -1099,23 +1161,37 @@
       var room = data.rooms.get(handoff.roomId);
       ui.roomId = handoff.roomId;
       ui.keeperAlias = null;
-      var chosen = "room";
       var targetMatched = !handoff.memberId && !handoff.keeperAlias;
-      if (handoff.memberId && list(room.agents).some(function (agent) { return agent.id === handoff.memberId; })) {
-        ui.memberId = handoff.memberId;
-        chosen = "member:" + handoff.memberId;
-        targetMatched = true;
+      var restoredDraft = handoff.draft || "";
+      if (handoff.memberId) {
+        var matchedAgent = list(room.agents).find(function (agent) { return agent.id === handoff.memberId; });
+        if (matchedAgent) {
+          ui.memberId = handoff.memberId;
+          targetMatched = true;
+          if (restoredDraft && !/^!?@/.test(restoredDraft.trimStart()) && typeof Portal.addLeadingMention === "function") {
+            restoredDraft = Portal.addLeadingMention(restoredDraft, memberMentionName(matchedAgent, room));
+          }
+        } else {
+          ui.memberId = null;
+        }
       } else if (handoff.keeperAlias && room.keeper === handoff.keeperAlias &&
           handoff.keeperInbox && keeperInbox(handoff.keeperAlias) === handoff.keeperInbox) {
         ui.memberId = null;
-        chosen = "keeper:" + handoff.keeperAlias;
         targetMatched = true;
+        if (restoredDraft && !/^!?@/.test(restoredDraft.trimStart()) && typeof Portal.addLeadingMention === "function") {
+          restoredDraft = Portal.addLeadingMention(restoredDraft, handoff.keeperAlias);
+        }
+        ui.roomKeeperBindings.set(handoff.roomId, {
+          alias: handoff.keeperAlias,
+          inbox: handoff.keeperInbox,
+          addressKey: "at:" + handoff.keeperAlias.toLowerCase(),
+          stale: false
+        });
       } else {
         ui.memberId = null;
       }
-      ui.targets.set("room:" + handoff.roomId, chosen);
-      if (handoff.draft && targetMatched) {
-        ui.drafts.set(composeDraftKey("room:" + handoff.roomId, chosen), handoff.draft);
+      if (restoredDraft && targetMatched) {
+        ui.drafts.set(composeDraftKey("room:" + handoff.roomId), restoredDraft);
       }
       if (!ui.messagesLoaded.has(handoff.roomId) && portal && typeof portal.loadMessages === "function") {
         portal.loadMessages(handoff.roomId).then(function () {
@@ -1136,7 +1212,7 @@
       ui.keeperAlias = handoff.keeperAlias;
       if (handoff.draft) {
         var viewKey = "keeper:" + handoff.keeperAlias + "|" + handoff.keeperInbox;
-        ui.drafts.set(composeDraftKey(viewKey, "keeper:" + handoff.keeperAlias), handoff.draft);
+        ui.drafts.set(composeDraftKey(viewKey), handoff.draft);
       }
     }
   }
@@ -1192,6 +1268,10 @@
     var caret = activeCaret();
     keyed = new Map();
     if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; }
+    // Re-validate any pinned private keeper draft against live room roster and keeper inboxes.
+    ui.roomKeeperBindings.forEach(function (binding, roomId) {
+      validateRoomKeeperBinding(roomById(roomId), binding);
+    });
     // A keeper that was here and is now removed or stopped takes its sheet with it.
     if (ui.keeperAlias && data.keepers.has(ui.keeperAlias)) ui.keeperSeen = ui.keeperAlias;
     else if (ui.keeperAlias && ui.keeperSeen === ui.keeperAlias) {
@@ -1938,6 +2018,60 @@
     return alert;
   }
 
+  function blockerAnswerBox(fieldKey, roomId, blockerId) {
+    var draftKey = fieldDraftKey(roomId, fieldKey);
+    var probe = blockerAnswerArgs(roomId, blockerId, "");
+    var intent = intentOf("blocker.answer", probe);
+    var pending = Boolean(intent && intent.pending);
+    var box = el("div", "blocker-answer-box");
+    var area = el("textarea", "compose-body blocker-answer-input");
+    area.rows = 2;
+    area.placeholder = "Answer " + blockerId + "… Enter to send, Esc to cancel";
+    area.setAttribute("aria-label", "Answer to the blocker");
+    area.value = ui.drafts.get(draftKey) || "";
+    area.disabled = pending;
+    keep(area, "field:" + fieldKey);
+    var cancel = function () {
+      ui.drafts.delete(draftKey);
+      ui.blockerTouched.delete(fieldKey);
+      ui.field = null;
+      render();
+      focusKey("open-" + fieldKey);
+    };
+    area.addEventListener("input", function () {
+      ui.drafts.set(draftKey, area.value);
+      if (area.value.length > 0) ui.blockerTouched.add(fieldKey);
+      else if (ui.blockerTouched.has(fieldKey)) cancel();
+    });
+    area.addEventListener("keydown", function (event) {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        cancel();
+        return;
+      }
+      if (event.key !== "Enter" || event.shiftKey || event.altKey) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      if (event.repeat || pending) return;
+      ui.drafts.set(draftKey, area.value);
+      var text = str(area.value).trim();
+      if (!text) { cancel(); return; }
+      requestAction("blocker.answer", blockerAnswerArgs(roomId, blockerId, text), function (sent) {
+        var sentText = str(sent.body);
+        if (clearDraftIfSent(draftKey, sentText)) {
+          ui.blockerTouched.delete(fieldKey);
+          if (ui.roomId === roomId && ui.field === fieldKey) ui.field = null;
+        }
+      });
+    });
+    box.appendChild(area);
+    var note = pending ? "Sending…" : noteFor("blocker.answer", probe);
+    if (note) box.appendChild(el("p", "reason field-note", note));
+    return box;
+  }
+
   function alertsBlock(room) {
     var blockers = list(room.blockers);
     var heldAgents = list(room.agents).filter(function (agent) { return agentState(agent) === "held" || agent.hold; });
@@ -1957,19 +2091,35 @@
       head.appendChild(who);
       head.appendChild(el("span", null, clock(blocker.created_at)));
       alert.appendChild(head);
-      alert.appendChild(el("p", "alert-text", str(blocker.body) || str(blocker.title)));
-      var actions = el("div", "alert-actions");
+      var bodyText = str(blocker.body) || str(blocker.title);
+      var longText = bodyText.length > 180 || bodyText.split("\n").length > 3;
+      var expanded = ui.expandedBlockers.has(blocker.id);
+      alert.appendChild(el("p", "alert-text" + (longText && !expanded ? " is-clamped" : ""), bodyText));
+      if (longText) {
+        var more = el("button", "alert-more", expanded ? "Show less" : "Show more");
+        more.type = "button";
+        more.setAttribute("aria-expanded", expanded ? "true" : "false");
+        keep(more, "blocker-more:" + blocker.id);
+        more.addEventListener("click", function () {
+          if (ui.expandedBlockers.has(blocker.id)) ui.expandedBlockers.delete(blocker.id);
+          else ui.expandedBlockers.add(blocker.id);
+          render();
+          focusKey("blocker-more:" + blocker.id);
+        });
+        alert.appendChild(more);
+      }
       var fieldKey = "blocker:" + blocker.id;
-      var answer = actionButton("blocker.answer", null, true, function () { openField("blocker", room.id, blocker.id); });
-      keep(answer, "open-" + fieldKey);
-      actions.appendChild(answer);
+      var answering = ui.field === fieldKey && actionAvailable("blocker.answer");
+      var actions = el("div", "alert-actions");
+      if (!answering) {
+        var answer = actionButton("blocker.answer", null, true, function () { openField("blocker", room.id, blocker.id); });
+        keep(answer, "open-" + fieldKey);
+        actions.appendChild(answer);
+      }
       if (blocker.needs_reconfirm) actions.appendChild(actionButton("blocker.confirm", blockerConfirmArgs(room.id, blocker.id), false));
-      alert.appendChild(actions);
-      if (ui.field === fieldKey && actionAvailable("blocker.answer")) {
-        alert.appendChild(inlineField(fieldKey, room.id, "Answer to the blocker", "Write the answer…", null, {
-          name: "blocker.answer",
-          args: function (text) { return blockerAnswerArgs(room.id, blocker.id, text); }
-        }));
+      if (actions.children.length) alert.appendChild(actions);
+      if (answering) {
+        alert.appendChild(blockerAnswerBox(fieldKey, room.id, blocker.id));
       }
       section.appendChild(alert);
     });
@@ -2334,30 +2484,6 @@
     return section;
   }
 
-  function composeOptions(room, alias) {
-    var options = [];
-    if (room) {
-      options.push({ value: "room", text: "Room · " + (str(room.name) || "room") });
-      list(room.agents).forEach(function (agent) {
-        options.push({ value: "member:" + agent.id, text: Portal.memberLabel(agent, room), title: Portal.memberDetail(agent) });
-      });
-      if (room.keeper) options.push({ value: "keeper:" + room.keeper, text: "Keeper · " + room.keeper });
-    } else if (alias) {
-      options.push({ value: "keeper:" + alias, text: "Keeper · " + alias });
-    }
-    return options;
-  }
-
-  /** The action and arguments a message to the chosen target takes. */
-  function composeAction(target, body) {
-    var value = str(target);
-    if (value.indexOf("keeper:") === 0) return { name: "keeper.message", args: keeperMessageArgs(value.slice(7), body) };
-    if (!ui.roomId) return null;
-    if (value.indexOf("member:") === 0) return { name: "room.message", args: roomMessageArgs(ui.roomId, body, value.slice(7)) };
-    if (value === "room") return { name: "room.message", args: roomMessageArgs(ui.roomId, body, null) };
-    return null;
-  }
-
   /** The view the compose panel belongs to: an open room or a keeper. */
   function composeView() {
     if (ui.roomId) return "room:" + ui.roomId;
@@ -2365,59 +2491,577 @@
     return ui.keeperAlias ? "keeper:" + ui.keeperAlias + "|" + keeperInbox(ui.keeperAlias) : null;
   }
 
-  /** The draft of one target in one view. A keeper target is scoped to its inbox as well. */
-  function composeDraftKey(view, target) {
-    var value = str(target);
-    var scope = value.indexOf("keeper:") === 0 ? "|" + keeperInbox(value.slice(7)) : "";
-    return "compose|" + view + "|" + value + scope;
+  /** The draft of one open room or keeper inbox. */
+  function composeDraftKey(view) { return "compose|" + str(view); }
+
+  function availableActionSet() {
+    var names = new Set();
+    if (typeof Portal.actions === "function") {
+      list(Portal.actions()).forEach(function (action) {
+        if (action && typeof action.name === "string") names.add(action.name);
+      });
+    }
+    return names;
+  }
+
+  function composeContext() {
+    return {
+      room: roomById(ui.roomId),
+      keeperAlias: ui.roomId ? null : ui.keeperAlias,
+      rooms: roomsList(),
+      archivedRooms: list(data.archived_rooms),
+      keepers: data.keepers,
+      availableActions: availableActionSet()
+    };
+  }
+
+  function parseSlashKeeperMessage(rawText) {
+    var trimmed = str(rawText).trim();
+    if (!/^\/keeper\s+message(?:\s+|$)/i.test(trimmed)) return null;
+    var rest = trimmed.replace(/^\/keeper\s+message\s*/i, "").trim();
+    var match = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/);
+    if (!match) return { kind: "usage", aliasToken: "", body: "" };
+    return {
+      kind: match[2] && match[2].trim() ? "ready" : "usage",
+      aliasToken: match[1],
+      body: match[2] ? match[2].trim() : ""
+    };
+  }
+
+  function extractDraftAddressKey(rawText) {
+    var slash = parseSlashKeeperMessage(rawText);
+    if (slash && slash.aliasToken) return "slash:" + slash.aliasToken.toLowerCase();
+    var trimmed = str(rawText).trimStart();
+    var parsed = Portal.parseChatInput(rawText);
+    if (parsed.kind !== "send" && (/^!?@/.test(trimmed) || /^\/(?:to|dm|msg|interrupt|int)\s+/i.test(trimmed))) {
+      parsed = Portal.parseChatInput(str(rawText) + " x");
+    }
+    if (parsed.kind === "send" && parsed.to.length === 1) {
+      return "at:" + String(parsed.to[0]).toLowerCase();
+    }
+    return null;
+  }
+
+  function validateRoomKeeperBinding(room, binding) {
+    if (!binding) return null;
+    if (binding.stale) return binding.reason || (binding.alias + " now belongs to a different session. Re-address before sending.");
+    if (binding.addressKey.indexOf("at:") === 0) {
+      var check = room ? Portal.resolveChatTargets([binding.alias.toLowerCase()], room, data.keepers) : null;
+      if (!check || check.kind !== "keeper" || check.alias !== binding.alias) {
+        binding.stale = true;
+        binding.reason = check && check.kind === "members"
+          ? "@" + binding.alias + " now matches a room member instead of the private keeper. Re-address before sending."
+          : binding.alias + " is no longer available as that private keeper. Re-address before sending.";
+        return binding.reason;
+      }
+    }
+    var current = keeperInbox(binding.alias);
+    if (!current || current !== binding.inbox) {
+      binding.stale = true;
+      binding.reason = binding.alias + " now belongs to a different session. Re-address before sending.";
+      return binding.reason;
+    }
+    return null;
+  }
+
+  function keeperDraftTarget(room, rawText) {
+    if (!room) return null;
+    var slash = parseSlashKeeperMessage(rawText);
+    if (slash && slash.aliasToken) {
+      var kBySlash = keepersList().find(function (k) { return str(k.alias).toLowerCase() === slash.aliasToken.toLowerCase(); });
+      if (kBySlash) return { alias: kBySlash.alias, addressKey: "slash:" + kBySlash.alias.toLowerCase() };
+      return null;
+    }
+    var trimmed = str(rawText).trimStart();
+    var parsed = Portal.parseChatInput(rawText);
+    if (parsed.kind !== "send" && (/^!?@/.test(trimmed) || /^\/(?:to|dm|msg|interrupt|int)\s+/i.test(trimmed))) {
+      parsed = Portal.parseChatInput(str(rawText) + " x");
+    }
+    if (parsed.kind === "send") {
+      var resolved = Portal.resolveChatTargets(parsed.to, room, data.keepers);
+      if (resolved.kind === "keeper") {
+        return { alias: resolved.alias, addressKey: "at:" + resolved.alias.toLowerCase() };
+      }
+    }
+    return null;
+  }
+
+  function syncRoomKeeperBinding(room, rawText, explicitReaddress) {
+    if (!room) return null;
+    var existing = ui.roomKeeperBindings.get(room.id) || null;
+    var addressKey = extractDraftAddressKey(rawText);
+    // Preserve a private binding as long as the draft keeps the same address token,
+    // even if live resolution now points at a room member or a different keeper session.
+    if (existing && !explicitReaddress && addressKey === existing.addressKey) {
+      validateRoomKeeperBinding(room, existing);
+      return existing;
+    }
+    var target = keeperDraftTarget(room, rawText);
+    if (!target) {
+      ui.roomKeeperBindings.delete(room.id);
+      return null;
+    }
+    var fresh = {
+      alias: target.alias,
+      inbox: keeperInbox(target.alias),
+      addressKey: target.addressKey,
+      stale: false,
+      reason: ""
+    };
+    ui.roomKeeperBindings.set(room.id, fresh);
+    return fresh;
+  }
+
+  /** Plans what sending the current compose box text will do, mirroring tt chat addressing. */
+  function planCompose(rawText) {
+    var room = roomById(ui.roomId);
+    var alias = room ? null : ui.keeperAlias;
+    var trimmed = str(rawText).trim();
+    if (!trimmed) return { kind: "empty" };
+    if (alias) {
+      if (trimmed.charAt(0) === "/" && trimmed.indexOf("//") !== 0) {
+        var kParsed = Portal.parseChatInput(trimmed);
+        if (kParsed.kind === "command") return kParsed;
+        if (kParsed.kind === "error") return kParsed;
+      }
+      var kBody = trimmed.indexOf("//") === 0 ? trimmed.slice(1) : trimmed;
+      return { kind: "action", name: "keeper.message", args: keeperMessageArgs(alias, kBody) };
+    }
+    if (!room) return { kind: "empty" };
+    // Check an existing private keeper binding BEFORE fresh resolution so a roster change
+    // can never silently redirect a private keeper draft into room.message.
+    var existingBinding = ui.roomKeeperBindings.get(room.id) || null;
+    if (existingBinding && extractDraftAddressKey(rawText) === existingBinding.addressKey) {
+      var staleReason = validateRoomKeeperBinding(room, existingBinding);
+      if (staleReason) {
+        return { kind: "error", staleKeeper: true, alias: existingBinding.alias, message: staleReason };
+      }
+    }
+    var slashKeeper = parseSlashKeeperMessage(rawText);
+    if (slashKeeper) {
+      if (slashKeeper.kind !== "ready") {
+        return { kind: "error", message: "Usage: /keeper message <alias> <text>" };
+      }
+      var kmMatch = keepersList().find(function (k) {
+        return str(k.alias).toLowerCase() === slashKeeper.aliasToken.toLowerCase();
+      });
+      if (!kmMatch) return { kind: "error", message: "No registered keeper matches '" + slashKeeper.aliasToken + "'." };
+      var slashBinding = syncRoomKeeperBinding(room, rawText, false);
+      var slashStale = validateRoomKeeperBinding(room, slashBinding);
+      if (slashStale) {
+        return { kind: "error", staleKeeper: true, alias: kmMatch.alias, message: slashStale };
+      }
+      return {
+        kind: "action",
+        name: "keeper.message",
+        args: keeperMessageArgs(kmMatch.alias, slashKeeper.body, slashBinding ? slashBinding.inbox : keeperInbox(kmMatch.alias))
+      };
+    }
+    var parsed = Portal.parseChatInput(rawText);
+    if (parsed.kind !== "send") return parsed;
+    var resolved = Portal.resolveChatTargets(parsed.to, room, data.keepers);
+    if (resolved.error) return { kind: "error", message: resolved.error };
+    if (resolved.kind === "keeper") {
+      var binding = syncRoomKeeperBinding(room, rawText, false);
+      var bindingStale = validateRoomKeeperBinding(room, binding);
+      if (bindingStale) {
+        return { kind: "error", staleKeeper: true, alias: resolved.alias, message: bindingStale };
+      }
+      return {
+        kind: "action",
+        name: "keeper.message",
+        args: keeperMessageArgs(resolved.alias, parsed.body, binding ? binding.inbox : keeperInbox(resolved.alias))
+      };
+    }
+    if (resolved.kind === "members") {
+      return { kind: "action", name: "room.message",
+        args: roomMessageArgs(room.id, parsed.body, null, resolved.agent_ids, parsed.interrupt ? "interrupt" : "normal") };
+    }
+    return { kind: "action", name: "room.message",
+      args: roomMessageArgs(room.id, parsed.body, null, null, parsed.interrupt ? "interrupt" : "normal") };
+  }
+
+  function composeAccessibleLabel(room, alias, planned) {
+    if (alias) return "Private message to keeper " + alias;
+    var roomName = room ? str(room.name) || "room" : "room";
+    if (planned && planned.kind === "command") return "Command in " + roomName;
+    if (planned && planned.kind === "action") {
+      if (planned.name === "keeper.message") return "Private message to keeper " + planned.args.alias;
+      if (planned.args.to_agent_id) return "Message " + Portal.memberLabel(planned.args.to_agent_id, room) + " in " + roomName;
+      if (Array.isArray(planned.args.to_agent_ids) && planned.args.to_agent_ids.length) {
+        return "Message " + planned.args.to_agent_ids.map(function (id) { return Portal.memberLabel(id, room); }).join(", ") + " in " + roomName;
+      }
+    }
+    return "Message room " + roomName;
+  }
+
+  function completionOpen() {
+    return ui.completions.length > 0 && !ui.completionDismissed;
+  }
+
+  function applyCompletion(item) {
+    if (!item || !item.draft) return;
+    var view = composeView();
+    var draftKey = view ? composeDraftKey(view) : null;
+    composeBody.value = item.draft.line;
+    if (draftKey) ui.drafts.set(draftKey, item.draft.line);
+    var room = roomById(ui.roomId);
+    if (room) syncRoomKeeperBinding(room, item.draft.line, true);
+    ui.composeNote = "";
+    ui.composeMoved = false;
+    ui.completionDismissed = false;
+    if (typeof composeBody.focus === "function") composeBody.focus();
+    if (typeof composeBody.setSelectionRange === "function") {
+      try { composeBody.setSelectionRange(item.draft.cursor, item.draft.cursor); } catch (error) { /* ignore */ }
+    }
+    updateCompletions();
+    showComposeSend();
+  }
+
+  function renderCompletions() {
+    if (!composeCompletions) return;
+    composeCompletions.textContent = "";
+    var visible = completionOpen();
+    composeCompletions.hidden = !visible;
+    composeBody.setAttribute("aria-expanded", visible ? "true" : "false");
+    if (!visible) return;
+    ui.completions.forEach(function (item, index) {
+      var selected = index === ui.completionIndex;
+      var button = el("button", "compose-completion is-" + (item.kind || "command") + (selected ? " is-selected" : ""));
+      button.type = "button";
+      button.setAttribute("role", "option");
+      button.setAttribute("aria-selected", selected ? "true" : "false");
+      keep(button, "completion:" + index);
+      button.appendChild(el("span", "compose-completion-label", str(item.label)));
+      if (item.description) button.appendChild(el("span", "compose-completion-desc", str(item.description)));
+      button.addEventListener("mousedown", function (event) {
+        if (event && typeof event.preventDefault === "function") event.preventDefault();
+      });
+      button.addEventListener("click", function () { applyCompletion(item); });
+      composeCompletions.appendChild(button);
+    });
+  }
+
+  function updateCompletions() {
+    if (!composeCompletions || typeof Portal.getChatCompletions !== "function") return;
+    var view = composeView();
+    if (!view || composeBody.disabled) {
+      ui.completions = [];
+      ui.completionIndex = 0;
+      renderCompletions();
+      return;
+    }
+    var line = str(composeBody.value);
+    var cursor = typeof composeBody.selectionStart === "number" ? composeBody.selectionStart : line.length;
+    var next = Portal.getChatCompletions({ line: line, cursor: cursor }, composeContext());
+    ui.completions = next;
+    if (ui.completionIndex >= next.length) ui.completionIndex = 0;
+    if (!next.length) ui.completionDismissed = false;
+    renderCompletions();
+  }
+
+  function clearCurrentComposeDraft(draftKey, rawText) {
+    if (str(ui.drafts.get(draftKey)).trim() !== str(rawText).trim()) return false;
+    ui.drafts.delete(draftKey);
+    if (ui.composeShown === draftKey) composeBody.value = "";
+    return true;
+  }
+
+  function findByName(items, query, nameOf) {
+    var needle = str(query).trim().toLowerCase().replace(/^#/, "");
+    if (!needle) return { error: "Name a room." };
+    var exact = items.filter(function (item) { return str(nameOf(item)).toLowerCase() === needle; });
+    if (exact.length === 1) return { item: exact[0] };
+    var prefixed = items.filter(function (item) {
+      var n = str(nameOf(item)).toLowerCase();
+      return n.indexOf(needle) === 0 || n.split("/").some(function (part) { return part.indexOf(needle) === 0; });
+    });
+    if (prefixed.length === 1) return { item: prefixed[0] };
+    if (prefixed.length > 1) return { error: "More than one room matches '" + query + "'." };
+    return { error: "No room matches '" + query + "'." };
+  }
+
+  /** Runs a portal-supported slash command using the same catalogue and confirmation rules as the menus. */
+  function runSlashCommand(name, args, draftKey, rawText) {
+    var room = roomById(ui.roomId);
+    var clear = function () {
+      clearCurrentComposeDraft(draftKey, rawText);
+      ui.completions = [];
+      ui.completionDismissed = false;
+      renderCompletions();
+    };
+    var say = function (message) {
+      ui.composeNote = message;
+      showComposeSend();
+    };
+    if (name === "rooms") {
+      clear();
+      closeAll();
+      return;
+    }
+    if (name === "go") {
+      var found = findByName(roomsList(), args, function (r) { return r.name; });
+      if (found.error) { say(found.error); return; }
+      clear();
+      openRoom(found.item.id);
+      return;
+    }
+    if (name === "help") {
+      var names = Portal.portalChatCommands(composeContext()).map(function (c) { return "/" + c.name; }).join(" ");
+      clear();
+      say((room ? "@name directs, !@name interrupts, @everyone reaches all. Commands: " : "Commands: ") + names);
+      return;
+    }
+    if (!room) {
+      say("/" + name + " is available in a room or in tt chat.");
+      return;
+    }
+    if (name === "bottom") {
+      clear();
+      if (ui.roomThread && ui.roomThread.list) {
+        ui.roomThread.jump = true;
+        ui.roomThread.follow = true;
+        render();
+      }
+      return;
+    }
+    if (name === "resolve") {
+      if (!actionAvailable("blocker.answer")) { say(ACTIONS_LATER + "."); return; }
+      var parts = str(args).trim().match(/^(\S+)\s+([\s\S]+)$/);
+      if (!parts) { say("Usage: /resolve <ID> <answer>"); return; }
+      var blocker = list(room.blockers).find(function (b) { return str(b.id).toLowerCase() === parts[1].toLowerCase(); });
+      if (!blocker) { say("No open blocker matches '" + parts[1] + "'."); return; }
+      ui.composeNote = "";
+      requestAction("blocker.answer", blockerAnswerArgs(room.id, blocker.id, parts[2].trim()), function () {
+        clearCurrentComposeDraft(draftKey, rawText);
+        showComposeSend();
+      });
+      return;
+    }
+    if (name === "invite") {
+      if (!actionAvailable("room.invite")) { say(ACTIONS_LATER + "."); return; }
+      var inviteMenu = typeof Portal.memberInviteMenu === "function" ? Portal.memberInviteMenu(room) : null;
+      if (!inviteMenu) { say("Adding members is not available here."); return; }
+      var wanted = str(args).trim().toLowerCase();
+      if (!wanted) {
+        clear();
+        ui.inviteRoom = room.id;
+        render();
+        focusKey("invite:mode");
+        return;
+      }
+      var choice = inviteMenu.choices.find(function (c) {
+        return str(c.args && c.args.harness).toLowerCase() === wanted || str(c.label).toLowerCase() === wanted;
+      });
+      if (!choice) { say("Choose a supported harness: " + inviteMenu.choices.map(function (c) { return c.args.harness; }).join(", ") + "."); return; }
+      if (!choice.enabled) { say(choice.reason || "That harness is unavailable here."); return; }
+      ui.composeNote = "";
+      requestAction("room.invite", choice.args, function () {
+        clearCurrentComposeDraft(draftKey, rawText);
+        showComposeSend();
+      });
+      return;
+    }
+    if (name === "keeper") {
+      var kParts = str(args).trim().match(/^(\S+)(?:\s+([\s\S]+))?$/);
+      if (!kParts) {
+        if (room.keeper) { clear(); openKeeper(room.keeper); return; }
+        say("This room has no keeper. Use /keeper set <alias>.");
+        return;
+      }
+      var sub = kParts[1].toLowerCase();
+      var subArgs = str(kParts[2]).trim();
+      if (sub === "set") {
+        if (!actionAvailable("keeper.assign")) { say(ACTIONS_LATER + "."); return; }
+        if (!subArgs) { say("Usage: /keeper set <alias>"); return; }
+        var kMatch = keepersList().find(function (k) { return str(k.alias).toLowerCase() === subArgs.toLowerCase(); });
+        if (!kMatch) { say("No registered keeper matches '" + subArgs + "'."); return; }
+        ui.composeNote = "";
+        requestAction("keeper.assign", keeperAssignArgs(room.id, kMatch.alias), function () {
+          clearCurrentComposeDraft(draftKey, rawText);
+          showComposeSend();
+        });
+        return;
+      }
+      if (sub === "clear") {
+        if (!room.keeper) { say("This room already has no keeper."); return; }
+        if (actionAvailable("keeper.unassign")) {
+          ui.composeNote = "";
+          requestAction("keeper.unassign", { room_id: room.id, alias: room.keeper }, function () {
+            clearCurrentComposeDraft(draftKey, rawText);
+            showComposeSend();
+          });
+          return;
+        }
+        if (actionAvailable("keeper.assign")) {
+          ui.composeNote = "";
+          requestAction("keeper.assign", keeperAssignArgs(room.id, null), function () {
+            clearCurrentComposeDraft(draftKey, rawText);
+            showComposeSend();
+          });
+          return;
+        }
+        say(ACTIONS_LATER + ".");
+        return;
+      }
+      if (sub === "message") {
+        say("Usage: /keeper message <alias> <text>");
+        return;
+      }
+      say("Usage: /keeper [set <alias>|clear|message <alias> <text>]");
+      return;
+    }
+    if (name === "archive") {
+      if (!actionAvailable("room.archive")) { say(ACTIONS_LATER + "."); return; }
+      var archiveItem = list(room.management_menu).find(function (item) { return item.action === "room.archive"; });
+      if (!archiveItem) { say("Archiving is not available for this room."); return; }
+      if (!archiveItem.enabled) { say(archiveItem.reason || "This room cannot be archived right now."); return; }
+      var catArchive = catalogueEntry("room.archive");
+      if (catArchive && catArchive.confirm) {
+        clear();
+        openRoomMenuConfirm(room, archiveItem);
+        return;
+      }
+      ui.composeNote = "";
+      requestAction("room.archive", archiveItem.args || { room_id: room.id }, function () {
+        clearCurrentComposeDraft(draftKey, rawText);
+        showComposeSend();
+      });
+      return;
+    }
+    if (name === "restore") {
+      if (!actionAvailable("room.restore")) { say(ACTIONS_LATER + "."); return; }
+      var archived = list(data.archived_rooms);
+      var rFound = findByName(archived, args, function (r) { return r.name; });
+      if (rFound.error) { say(rFound.error); return; }
+      ui.composeNote = "";
+      requestAction("room.restore", { room_id: rFound.item.id }, function () {
+        clearCurrentComposeDraft(draftKey, rawText);
+        showComposeSend();
+      });
+      return;
+    }
+    if (name === "kick") {
+      if (!actionAvailable("member.remove")) { say(ACTIONS_LATER + "."); return; }
+      var kickSel = str(args).trim().replace(/^@/, "");
+      if (!kickSel) { say("Usage: /kick <member>"); return; }
+      var resolved = Portal.resolveChatTargets([kickSel.toLowerCase()], room, []);
+      if (resolved.error || resolved.kind !== "members" || resolved.agent_ids.length !== 1) {
+        say(resolved.error || "No room member matches '" + kickSel + "'.");
+        return;
+      }
+      var member = list(room.agents).find(function (a) { return a.id === resolved.agent_ids[0]; });
+      var kickItem = member && list(member.menu).find(function (item) { return item.action === "member.remove"; });
+      if (!kickItem) { say("Use the member's menu (⋯) to stop or remove managed workers."); return; }
+      if (!kickItem.enabled) { say(kickItem.reason || "That member cannot be removed."); return; }
+      // Always honor confirmation parity with the member menu (never bypass confirm: true).
+      clear();
+      var mTarget = { kind: "member", room: room.id, id: member.id, label: Portal.memberLabel(member, room) };
+      var mKey = managementKey(mTarget);
+      ui.managementViews.set(mKey, { confirm: kickItem });
+      ui.manage = { target: mTarget, opener: "member:" + member.id, x: 48, y: 120, dx: 0, dy: 0 };
+      renderManagement();
+      var firstBtn = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
+      if (firstBtn && typeof firstBtn.focus === "function") firstBtn.focus();
+      return;
+    }
+    if (name === "up") {
+      if (!actionAvailable("room.up")) { say(ACTIONS_LATER + "."); return; }
+      var upNeed = list(data.needs).find(function (n) {
+        return n && n.room_id === room.id && list(n.actions).indexOf("room.up") >= 0 &&
+          (!args || str(n.subject_id).toLowerCase().indexOf(str(args).trim().toLowerCase()) === 0);
+      });
+      var upArgs = upNeed ? needArgs(upNeed, "room.up") : null;
+      if (!upArgs) { say("No down-room worker here needs bringing up."); return; }
+      ui.composeNote = "";
+      requestAction("room.up", upArgs, function () {
+        clearCurrentComposeDraft(draftKey, rawText);
+        showComposeSend();
+      });
+      return;
+    }
+    say("/" + name + " is available in tt chat.");
+  }
+
+  function openRoomMenuConfirm(room, item) {
+    var target = { kind: "room", room: room.id, id: room.id, label: room.name, sheet: true };
+    var key = managementKey(target);
+    ui.managementViews.set(key, { confirm: item });
+    ui.manage = { target: target, opener: "manage-trigger:" + key, x: 48, y: 80, dx: 0, dy: 0 };
+    renderManagement();
   }
 
   /** Shows on Send what a click would do with the words now in the box. */
   function showComposeSend() {
     var view = composeView();
-    var planned = view ? composeAction(ui.targets.get(view), str(composeBody.value).trim()) : null;
-    var sendable = canSend(planned);
-    composeBody.disabled = !sendable;
+    var room = roomById(ui.roomId);
+    var alias = room ? null : ui.keeperAlias;
+    var baseAvailable = room
+      ? actionAvailable("room.message") || actionAvailable("keeper.message")
+      : Boolean(alias && actionAvailable("keeper.message") && keeperInbox(alias) !== "");
+    var raw = str(composeBody.value);
+    var planned = view ? planCompose(raw) : { kind: "empty" };
+    composeBody.setAttribute("aria-label", composeAccessibleLabel(room, alias, planned));
+    composeBody.placeholder = alias
+      ? "Message " + alias + "…"
+      : "Message room, @mention, or /command…";
+    if (!baseAvailable) {
+      composeBody.disabled = true;
+      composeSend.disabled = true;
+      composeSend.title = SEND_LATER;
+      composeSend.textContent = "Send";
+      composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : SEND_LATER + ".";
+      return;
+    }
+    composeBody.disabled = false;
+    if (planned.kind === "command") {
+      composeSend.disabled = false;
+      composeSend.title = "";
+      composeSend.textContent = "Run";
+      composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : ui.composeNote || "";
+      return;
+    }
+    if (planned.kind === "error") {
+      composeSend.disabled = false;
+      composeSend.title = planned.staleKeeper ? planned.message : "";
+      composeSend.textContent = "Send";
+      composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : (ui.composeNote || (planned.staleKeeper ? planned.message : ""));
+      return;
+    }
+    var actionPlan = planned.kind === "action"
+      ? planned
+      : (room ? { name: "room.message", args: roomMessageArgs(room.id, "", null) }
+        : alias ? { name: "keeper.message", args: keeperMessageArgs(alias, "") } : null);
+    var sendable = canSend(actionPlan);
     composeSend.disabled = !sendable;
     composeSend.title = sendable ? "" : SEND_LATER;
-    if (sendable) showIntent(composeSend, planned.name, planned.args, "Send");
+    if (sendable) showIntent(composeSend, actionPlan.name, actionPlan.args, "Send");
     else composeSend.textContent = "Send";
-    composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT :
-      sendable ? noteFor(planned.name, planned.args) : SEND_LATER + ".";
+    var lastRoomKey = room && planned.kind === "empty" ? ui.roomLastSendKey.get(room.id) || null : null;
+    var lastRoomNote = lastRoomKey ? ui.notes.get(lastRoomKey) || "" : "";
+    var actionNote = sendable
+      ? (noteFor(actionPlan.name, actionPlan.args) || lastRoomNote)
+      : (actionPlan && actionPlan.name === "keeper.message" ? "This keeper cannot be messaged right now." : SEND_LATER + ".");
+    composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : ui.composeNote || actionNote;
   }
 
   function renderCompose(room, alias) {
     var view = composeView();
-    var options = composeOptions(room, alias);
-    var values = options.map(function (option) { return option.value; });
-    var target = ui.targets.get(view);
-    if (values.indexOf(target) < 0) {
-      target = values[0] || "";
-      ui.targets.set(view, target);
-    }
-    composeTarget.textContent = "";
-    options.forEach(function (option) {
-      var node = el("option", null, option.text);
-      node.value = option.value;
-      if (option.title) node.title = option.title;
-      composeTarget.appendChild(node);
-    });
-    composeTarget.value = target;
-    // Each view and target keeps its own words; switching shows that target's draft.
-    var draftKey = composeDraftKey(view, target);
+    var draftKey = composeDraftKey(view);
     var moved = false;
     if (ui.composeShown !== draftKey) {
-      // The box now belongs to another recipient. If the operator was typing in it, that was
-      // not their doing (they would be on the "To" list or elsewhere): a recipient went away
-      // or its inbox was replaced. The next keystroke must not land in the new draft unasked.
+      // The box now belongs to another room or keeper inbox. If the operator was typing in it,
+      // blur so the next keystroke cannot land in the new draft unasked.
       moved = ui.composeShown !== null && doc.activeElement === composeBody;
       if (moved && typeof composeBody.blur === "function") composeBody.blur();
       composeBody.value = ui.drafts.get(draftKey) || "";
       ui.composeShown = draftKey;
-      // Said until the operator types, picks a recipient or sends; later redraws do not wipe it.
       ui.composeMoved = moved;
+      ui.composeNote = "";
+      ui.completionDismissed = false;
     }
     showComposeSend();
+    updateCompletions();
   }
 
   function renderSheet() {
@@ -2491,43 +3135,108 @@
   // ── Events ────────────────────────────────────────────────────────────
   backBtn.addEventListener("click", closeAll);
   sheetClose.addEventListener("click", closeAll);
+  // Completion keys run before bindComposerSend so Enter accepts a suggestion without sending,
+  // and Escape closes only the popup without closing the room sheet.
+  composeBody.addEventListener("keydown", function (event) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (!completionOpen()) return;
+    if (event.key === "ArrowDown") {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      ui.completionIndex = (ui.completionIndex + 1) % ui.completions.length;
+      renderCompletions();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      ui.completionIndex = (ui.completionIndex - 1 + ui.completions.length) % ui.completions.length;
+      renderCompletions();
+      return;
+    }
+    if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.altKey)) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      applyCompletion(ui.completions[ui.completionIndex]);
+      return;
+    }
+    if (event.key === "Escape") {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      ui.completionDismissed = true;
+      renderCompletions();
+    }
+  });
   Portal.bindComposerSend(composeBody, composeSend);
   composeBody.addEventListener("input", function () {
     ui.composeMoved = false;
+    ui.composeNote = "";
+    ui.completionDismissed = false;
     if (ui.composeShown) ui.drafts.set(ui.composeShown, composeBody.value);
+    var activeRoom = roomById(ui.roomId);
+    if (activeRoom) {
+      syncRoomKeeperBinding(activeRoom, composeBody.value, false);
+      var prevKey = ui.roomLastSendKey.get(activeRoom.id);
+      if (prevKey && ui.passing.has(prevKey)) {
+        ui.passing.delete(prevKey);
+        ui.notes.delete(prevKey);
+      }
+      ui.roomLastSendKey.delete(activeRoom.id);
+    }
     // A line about the last send is done with once the operator writes the next words.
     var view = composeView();
-    var planned = view ? composeAction(ui.targets.get(view), "") : null;
-    if (planned) clearPassingNote(planned.name, planned.args);
+    var planned = view ? planCompose(composeBody.value) : null;
+    if (planned && planned.kind === "action") clearPassingNote(planned.name, planned.args);
+    else if (ui.roomId) clearPassingNote("room.message", roomMessageArgs(ui.roomId, "", null));
+    else if (ui.keeperAlias) clearPassingNote("keeper.message", keeperMessageArgs(ui.keeperAlias, ""));
+    updateCompletions();
     showComposeSend();
   });
-  composeTarget.addEventListener("change", function () {
-    var view = composeView();
-    if (!view) return;
-    var value = str(composeTarget.value);
-    ui.targets.set(view, value);
-    if (ui.roomId) ui.memberId = value.indexOf("member:") === 0 ? value.slice(7) : null;
-    // The operator chose this recipient: the box follows without giving up the focus.
-    ui.composeShown = null;
-    ui.composeMoved = false;
-    render();
+  composeBody.addEventListener("click", function () { updateCompletions(); });
+  composeBody.addEventListener("keyup", function (event) {
+    if (event && (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End")) {
+      updateCompletions();
+    }
   });
   composeForm.addEventListener("submit", function (event) {
     if (event && typeof event.preventDefault === "function") event.preventDefault();
     var view = composeView();
     if (!view) return;
-    var draftKey = composeDraftKey(view, str(ui.targets.get(view)));
-    ui.drafts.set(draftKey, composeBody.value);
-    var text = str(composeBody.value).trim();
-    var planned = composeAction(ui.targets.get(view), text);
-    if (!text || !canSend(planned)) return;
+    var draftKey = composeDraftKey(view);
+    var rawText = str(composeBody.value);
+    ui.drafts.set(draftKey, rawText);
+    var planned = planCompose(rawText);
+    if (planned.kind === "empty") return;
+    if (planned.kind === "error") {
+      ui.composeNote = planned.message;
+      showComposeSend();
+      return;
+    }
+    if (planned.kind === "command") {
+      ui.composeMoved = false;
+      runSlashCommand(planned.name, planned.args, draftKey, rawText);
+      return;
+    }
+    if (!canSend(planned)) {
+      if (planned.name === "keeper.message") {
+        ui.composeNote = "This keeper cannot be messaged right now.";
+        showComposeSend();
+      }
+      return;
+    }
     ui.composeMoved = false;
-    // The message shows when it arrives on the stream. Only this target's draft is cleared,
-    // and only if it still holds exactly what was sent.
+    ui.composeNote = "";
+    ui.completions = [];
+    ui.completionDismissed = false;
+    renderCompletions();
+    // The message shows when it arrives on the stream. Only this view's draft is cleared,
+    // and only if it still holds the exact text that was sent.
     var roomAtSend = ui.roomId;
-    requestAction(planned.name, planned.args, function (sent) {
-      var sentText = str(sent.body);
-      if (clearDraftIfSent(draftKey, sentText) && ui.composeShown === draftKey) composeBody.value = "";
+    var sentRaw = rawText.trim();
+    if (roomAtSend) ui.roomLastSendKey.set(roomAtSend, intentKey(planned.name, planned.args));
+    requestAction(planned.name, planned.args, function () {
+      if (clearCurrentComposeDraft(draftKey, sentRaw)) {
+        if (roomAtSend) ui.roomKeeperBindings.delete(roomAtSend);
+        updateCompletions();
+      }
       if (roomAtSend && ui.roomThread?.roomId === roomAtSend) ui.roomThread.jump = true;
     });
   });
@@ -2546,7 +3255,22 @@
     dismissFleetPanel(false);
   });
   doc.addEventListener("keydown", function (event) {
-    if (event.key !== "Escape" || ui.dragging) return;
+    if (event.defaultPrevented || event.key !== "Escape" || ui.dragging) return;
+    if (completionOpen()) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      ui.completionDismissed = true;
+      renderCompletions();
+      return;
+    }
+    if (ui.field) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      var fieldKey = ui.field;
+      ui.blockerTouched.delete(fieldKey);
+      ui.field = null;
+      render();
+      focusKey("open-" + fieldKey);
+      return;
+    }
     if (ui.manage) {
       var opener = ui.manage.opener;
       closeManagement();
