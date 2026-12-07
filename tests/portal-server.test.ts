@@ -1888,14 +1888,14 @@ test("the portal reports its build to every theme and announces a different buil
   const { dataDir } = makeFixture();
   let disk = buildFixture("one", "1.2.3 · aaaaaaa");
   const portal = await startServer(dataDir, { build: buildFixture("one", "1.2.3 · aaaaaaa"), readDiskBuild: () => disk,
-    restart: () => {}, streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
+    restart: () => {}, updater: null, streamOptions: { eventPollMs: 20, modelPollMs: 20 } });
   const headers = { Host: portal.host, "X-Portal-Token": portal.token };
   const meta = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/meta", headers })).body);
   expect(meta.build).toEqual({ id: "one", label: "1.2.3 · aaaaaaa", version: "1.2.3", commit: null });
   expect(meta.catalogue.actions).toContainEqual({ name: "portal.restart", confirm: false });
   const snapshot = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body);
   // Basic declares no actions and still learns what it runs on.
-  expect(snapshot.portal).toEqual({ build: meta.build, disk_build: null, menu: [{
+  expect(snapshot.portal).toEqual({ build: meta.build, disk_build: null, update: null, menu: [{
     action: "portal.restart", args: { build: "one" }, label: "Restart portal", enabled: true, reason: null,
     effect: "Restart the portal", note: "This page reconnects by itself. Rooms, workers and the rooms server are not touched." }] });
 
@@ -1913,7 +1913,7 @@ test("portal.restart restarts onto the build that was shown and is not offered w
   const orrery = resolveBuiltinThemeByName("orrery");
   let disk = buildFixture("two");
   const restart = vi.fn();
-  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk, restart });
+  const portal = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk, restart, updater: null });
   const post = (target: PortalServerHandle, data: unknown) => rawRequest(target.port, { method: "POST", path: "/api/v1/actions/portal.restart",
     headers: { Host: target.host, "X-Portal-Token": target.token, "Content-Type": "application/json", Origin: target.url },
     body: JSON.stringify(data) });
@@ -1942,7 +1942,7 @@ test("portal.restart restarts onto the build that was shown and is not offered w
   expect(JSON.parse(refused.body).message).toMatch(/cannot restart itself/);
 
   // The read-only theme never declared the action.
-  const basic = await startServer(dataDir, { build: buildFixture("one"), readDiskBuild: () => disk, restart });
+  const basic = await startServer(dataDir, { build: buildFixture("one"), readDiskBuild: () => disk, restart, updater: null });
   expect(JSON.parse((await post(basic, { request_id: "basic", args: { build: "two" } })).body)).toMatchObject({ code: "undeclared_action" });
   expect(restart).toHaveBeenCalledTimes(1);
 });

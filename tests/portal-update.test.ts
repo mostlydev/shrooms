@@ -1,0 +1,181 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterEach, expect, test, vi } from "vitest";
+import { readBuildInfo } from "../src/build-info.js";
+import { candidateCommit } from "../src/checkout-update.js";
+import { PortalUpdater, type ServerActivity } from "../src/portal/update.js";
+import { updateCheckoutFixture } from "./fixtures/update-checkout.js";
+
+const cleanup: string[] = [];
+afterEach(() => { for (const dir of cleanup.splice(0)) fs.rmSync(dir, { recursive: true, force: true }); });
+
+type View = { phase: string; message: string; log: string; from?: string; to?: string; commits?: number; subjects?: string[];
+  busy?: string[]; running?: number; last: { ok: boolean; from: string; to: string; message: string } | null;
+  menu: Array<{ action: string; args: Record<string, string>; label: string; enabled: boolean; reason: string | null; effect: string; note?: string }> };
+
+/** A checkout with a remote, and a stand-in rooms server that "runs" whatever build is on disk when it is restarted. */
+function setup(options: { serverComesBack?: () => boolean; platform?: NodeJS.Platform; program?: (root: string) => string[] | null } = {}) {
+  const f = updateCheckoutFixture(cleanup);
+  const dataDir = path.join(f.base, "data");
+  fs.mkdirSync(dataDir);
+  const activity: ServerActivity = { busy: [], running: 2 };
+  let pid = 100;
+  let server: { id: string; pid: number } | null = { id: readBuildInfo(f.root).id, pid };
+  const restarts: string[] = [];
+  const restartPortal = vi.fn();
+  const updater = new PortalUpdater({
+    root: f.root, dataDir, restartPortal, platform: options.platform ?? "darwin",
+    readServerProgram: () => options.program ? options.program(f.root) : [process.execPath, path.join(f.root, "dist", "cli.js"), "server", "run"],
+    restartServer: async () => {
+      const id = readBuildInfo(f.root).id;
+      restarts.push(id);
+      server = (options.serverComesBack?.() ?? true) || restarts.length > 1 ? { id, pid: ++pid } : null;
+    },
+    readServerBuild: () => server,
+    readActivity: () => ({ ...activity }),
+    now: () => new Date("2026-12-07T09:00:00.000Z"), serverWaitMs: 300, pollMs: 10
+  });
+  const view = () => updater.view() as View;
+  const item = (action: string) => view().menu.find(entry => entry.action === action)!;
+  const until = async (phase: string) => {
+    for (let i = 0; i < 600 && view().phase !== phase; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    expect(view().phase, `${view().message}\n${view().log}`).toBe(phase);
+  };
+  return { ...f, dataDir, updater, view, item, until, activity, restarts, restartPortal };
+}
+
+test("an update goes check, build, confirm, install: the server restarts on the new build, then the portal", async () => {
+  const s = setup();
+  const from = s.head();
+  expect(s.view()).toMatchObject({ phase: "idle", last: null,
+    menu: [{ action: "portal.update.check", label: "Check for update", enabled: true }] });
+  expect(await s.updater.check()).toEqual({ phase: "current", message: `Up to date at ${from.slice(0, 7)}.` });
+
+  const to = s.publish("Second", () => s.pack("1.0.1"));
+  expect(await s.updater.check()).toEqual({ phase: "available", message: "1 new commit on origin/master." });
+  expect(s.view()).toMatchObject({ phase: "available", from, to, commits: 1, subjects: ["Second"] });
+  expect(s.item("portal.update.build")).toMatchObject({ args: { to }, label: `Build ${to.slice(0, 7)}`,
+    note: "Nothing running is touched or restarted until you install it." });
+  expect(() => s.updater.build("f".repeat(40))).toThrow(/not the update on offer now/);
+
+  expect(s.updater.build(to)).toEqual({ phase: "building" });
+  expect(s.view().menu).toEqual([]);
+  expect(() => s.updater.build(to)).toThrow(/already running/);
+  await s.until("ready");
+  expect(candidateCommit(s.root)).toBe(to);
+  // Built, and nothing running has changed.
+  expect(s.head()).toBe(from);
+  expect(readBuildInfo(s.root).commit).toBe(from);
+  expect(s.restarts).toEqual([]);
+
+  // The confirmation names who is interrupted and is bound to exactly that.
+  s.activity.busy = ["claude-a"];
+  const install = s.item("portal.update.install");
+  expect(install).toMatchObject({ label: "Install and restart", args: { from, to },
+    effect: `Install ${to.slice(0, 7)} and restart the rooms server and this portal` });
+  expect(install.note).toBe("Interrupts claude-a mid-turn. 2 running workers restart in the same sessions. " +
+    "If the server does not come back on the new build, the old one is put back.");
+  expect(s.view()).toMatchObject({ busy: ["claude-a"], running: 2 });
+  s.activity.busy = ["claude-a", "codex-b"];
+  expect(() => s.updater.install(install.args as { from: string; to: string; confirm: string }))
+    .toThrow(/workers that would be interrupted changed/);
+  expect(s.restarts).toEqual([]);
+  expect(s.head()).toBe(from);
+  expect(s.item("portal.update.install").note).toMatch(/^Interrupts claude-a, codex-b mid-turn\./);
+
+  expect(s.updater.install(s.item("portal.update.install").args as { from: string; to: string; confirm: string })).toEqual({ phase: "installing" });
+  await s.until("idle");
+  expect(s.head()).toBe(to);
+  expect(readBuildInfo(s.root)).toMatchObject({ commit: to, version: "1.0.1" });
+  expect(s.restarts).toEqual([readBuildInfo(s.root).id]);
+  expect(s.restartPortal).toHaveBeenCalledTimes(1);
+  expect(s.view().last).toEqual({ at: "2026-12-07T09:00:00.000Z", ok: true, from, to,
+    message: `Updated from ${from.slice(0, 7)} to ${to.slice(0, 7)}.` });
+  expect(fs.statSync(path.join(s.dataDir, "portal-update.json")).mode & 0o777).toBe(0o600);
+  // A portal started afterwards reads the same result.
+  expect((new PortalUpdater({ root: s.root, dataDir: s.dataDir }).view() as View).last).toMatchObject({ ok: true, to });
+});
+
+test("a server that does not come back on the new build is put back on the old one, and the portal stays", async () => {
+  const s = setup({ serverComesBack: () => false });
+  const from = s.head();
+  const old = readBuildInfo(s.root).id;
+  const to = s.publish("Second", () => s.pack("1.0.1"));
+  await s.updater.check();
+  s.updater.build(to);
+  await s.until("ready");
+  s.updater.install(s.item("portal.update.install").args as { from: string; to: string; confirm: string });
+  await s.until("failed");
+  expect(s.head()).toBe(from);
+  expect(readBuildInfo(s.root)).toMatchObject({ commit: from, version: "1.0.0", id: old });
+  // Restarted once on the new build, then again on the one put back.
+  expect(s.restarts).toHaveLength(2);
+  expect(s.restarts[1]).toBe(old);
+  expect(s.restartPortal).not.toHaveBeenCalled();
+  expect(s.view().message).toBe("The rooms server did not come back on the new build. " +
+    "The earlier build is back in place and the rooms server was restarted on it.");
+  expect(s.view().last).toMatchObject({ ok: false, from, to });
+  expect(s.git(s.root, "status", "--porcelain")).toBe("");
+  expect(s.item("portal.update.check").enabled).toBe(true);
+});
+
+test("a failed build shows the compiler's words and changes nothing; a refused check says why", async () => {
+  const s = setup();
+  const from = s.head();
+  const to = s.publish("Broken", () => fs.writeFileSync(path.join(s.source, "break-build"), ""));
+  await s.updater.check();
+  s.updater.build(to);
+  await s.until("failed");
+  expect(s.view().message).toBe("npm run build failed.");
+  expect(s.view().log).toContain("error TS1005: the fixture build is broken");
+  expect(candidateCommit(s.root)).toBeNull();
+  expect(s.head()).toBe(from);
+  expect(readBuildInfo(s.root).commit).toBe(from);
+  expect(s.restarts).toEqual([]);
+  expect(s.view().menu.map(entry => entry.action)).toEqual(["portal.update.check"]);
+
+  fs.writeFileSync(path.join(s.root, ".gitignore"), "changed\n");
+  expect(await s.updater.check()).toMatchObject({ phase: "failed", message: expect.stringMatching(/uncommitted changes in \.gitignore/) });
+  expect(s.restartPortal).not.toHaveBeenCalled();
+});
+
+test("a build held for the same commit is offered again, and Discard removes it", async () => {
+  const s = setup();
+  const to = s.publish("Second", () => s.pack("1.0.1"));
+  await s.updater.check();
+  s.updater.build(to);
+  await s.until("ready");
+  // Checking again finds the same commit and the build already made for it.
+  expect((await s.updater.check()).phase).toBe("ready");
+  expect(() => s.updater.discard("f".repeat(40))).toThrow(/not the one held now/);
+  expect(s.updater.discard(to)).toEqual({ phase: "idle" });
+  expect(candidateCommit(s.root)).toBeNull();
+  // A newer commit makes the held build useless: it is dropped at the next check.
+  await s.updater.check();
+  s.updater.build(to);
+  await s.until("ready");
+  const newer = s.publish("Third", () => fs.writeFileSync(path.join(s.source, "note.txt"), "x"));
+  expect((await s.updater.check()).phase).toBe("available");
+  expect(candidateCommit(s.root)).toBeNull();
+  expect(s.view().to).toBe(newer);
+});
+
+test("the update is offered only where this portal and the server's service run from the same checkout", async () => {
+  const elsewhere = setup({ program: () => [process.execPath, "/somewhere/else/dist/cli.js", "server", "run"] });
+  expect(elsewhere.item("portal.update.check")).toMatchObject({ enabled: false, reason: "The rooms server runs from another installation" });
+  await expect(elsewhere.updater.check()).rejects.toThrow(/runs from another installation/);
+
+  const none = setup({ program: () => null });
+  expect(none.item("portal.update.check").reason).toBe("The rooms server is not installed as a service");
+  expect(setup({ platform: "linux" }).item("portal.update.check").reason).toBe("Updating from the portal needs the macOS server service");
+
+  const s = setup();
+  const fixed = new PortalUpdater({ root: s.root, dataDir: s.dataDir, platform: "darwin",
+    readServerProgram: () => [process.execPath, path.join(s.root, "dist", "cli.js")] });
+  expect((fixed.view() as View).menu[0]!.reason).toBe("This portal cannot restart itself");
+
+  // An installation that is not a git checkout shows no update section at all.
+  const plain = path.join(s.base, "plain");
+  fs.mkdirSync(plain);
+  expect(new PortalUpdater({ root: plain, dataDir: s.dataDir }).view()).toBeNull();
+});

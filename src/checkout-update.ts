@@ -215,6 +215,8 @@ async function buildCandidateSteps(root: string, plan: UpdatePlan, node: string,
   if (plan.lock_changed) {
     // A clean install for the new commit, compiled for the server's Node. It also builds, through the package's prepare step.
     await step("npm ci", "npm", ["ci", "--no-audit", "--no-fund"], INSTALL_TIMEOUT_MS);
+    // A package with nothing to install still gets a folder, so the install step swaps like for like.
+    fs.mkdirSync(path.join(dir, "node_modules"), { recursive: true });
   } else {
     fs.symlinkSync(path.join(root, "node_modules"), path.join(dir, "node_modules"), "dir");
   }
@@ -255,7 +257,7 @@ export async function installCandidate(root: string, plan: UpdatePlan, run: Comm
   if (candidateCommit(root) !== plan.to) throw new UpdateRefused("The prepared build is not the one that was shown. Check for an update again.");
   const candidate = candidateDir(root);
   const candidateModules = path.join(candidate, "node_modules");
-  const freshModules = plan.lock_changed && !fs.lstatSync(candidateModules).isSymbolicLink();
+  const freshModules = plan.lock_changed && fs.lstatSync(candidateModules, { throwIfNoEntry: false })?.isDirectory() === true;
   if (plan.lock_changed && !freshModules) throw new UpdateRefused("The prepared build has no dependencies of its own. Check for an update again.");
   const previous = previousDir(root);
   fs.rmSync(previous, { recursive: true, force: true });
