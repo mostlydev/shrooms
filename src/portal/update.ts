@@ -62,6 +62,7 @@ export class PortalUpdater {
   private log = "";
   private working = false;
   private applying = false;
+  private reconfirm = false;
   private readonly run: CommandRunner;
   private readonly now: () => Date;
 
@@ -188,6 +189,7 @@ export class PortalUpdater {
         commits: plan.commits, subjects: plan.subjects, lock_changed: plan.lock_changed
       } : {}),
       ...(activity ? { busy: activity.busy, running: activity.running } : {}),
+      ...(this.reconfirm ? { reconfirm: true } : {}),
       log: this.phase === "building" || this.phase === "installing" || this.phase === "failed" ? this.log : "",
       last: this.last(),
       menu
@@ -205,11 +207,13 @@ export class PortalUpdater {
       const found = await checkForUpdate(this.options.root, this.run);
       if (found.kind === "up_to_date") {
         this.plan = null;
+        this.reconfirm = false;
         this.phase = "current";
         this.message = `Up to date at ${short(found.head)}.`;
         this.log = "";
       } else {
         this.plan = found.plan;
+        this.reconfirm = false;
         this.phase = candidateCommit(this.options.root) === found.plan.to ? "ready" : "available";
         this.message = `${found.plan.commits} new ${found.plan.commits === 1 ? "commit" : "commits"} on ${found.plan.upstream}.`;
         this.log = "";
@@ -226,6 +230,7 @@ export class PortalUpdater {
   async check(): Promise<{ phase: UpdatePhase; message: string }> {
     this.requireIdle();
     this.working = true;
+    this.reconfirm = false;
     this.phase = "checking";
     this.message = "";
     this.log = "";
@@ -259,6 +264,7 @@ export class PortalUpdater {
       throw new ProtocolError("invalid_input", "That is not the update on offer now. Check for an update again.");
     }
     this.working = true;
+    this.reconfirm = false;
     this.phase = "building";
     this.message = `Building ${short(plan.to)}…`;
     this.log = "";
@@ -274,6 +280,7 @@ export class PortalUpdater {
     if (!this.plan || this.plan.to !== to) throw new ProtocolError("invalid_input", "That build is not the one held now.");
     discardCandidate(this.options.root);
     this.plan = null;
+    this.reconfirm = false;
     this.phase = "idle";
     this.message = "";
     this.log = "";
@@ -297,11 +304,12 @@ export class PortalUpdater {
     const needsBuild = this.phase === "available";
     this.working = true;
     this.applying = true;
+    this.reconfirm = false;
     this.log = "";
     if (needsBuild) {
       this.phase = "building";
       this.message = `Building ${short(plan.to)}…`;
-      void this.buildAndCarryOut(plan).finally(() => { this.applying = false; this.working = false; });
+      void this.buildAndCarryOut(plan, args.confirm).finally(() => { this.applying = false; this.working = false; });
     } else {
       this.phase = "installing";
       this.message = `Installing ${short(plan.to)}…`;
@@ -310,12 +318,19 @@ export class PortalUpdater {
     return { phase: this.phase };
   }
 
-  private async buildAndCarryOut(plan: UpdatePlan): Promise<void> {
+  private async buildAndCarryOut(plan: UpdatePlan, confirm: string): Promise<void> {
     try {
       await buildCandidate(this.options.root, plan, this.serverNode(), this.run, text => this.note(text));
     } catch (error) {
       this.fail(error);
       this.record(false, plan, this.message);
+      return;
+    }
+    if (this.confirmation(plan, this.activity().busy) !== confirm) {
+      // Busy workers changed while building: keep the built candidate ready and ask again without swapping files or restarting.
+      this.phase = "ready";
+      this.reconfirm = true;
+      this.message = "The workers that would be interrupted changed while building. Confirm again to install.";
       return;
     }
     this.phase = "installing";

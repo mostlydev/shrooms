@@ -29,10 +29,12 @@ It does not start the server or install anything.
 
 ## Restart the portal
 
-The header shows the build the portal is running, for example `0.50.0 · 6f06b84`.
-**Restart portal** beside it starts the portal again without touching your terminal.
-When a different build has been put on disk since the portal started, for example after an
-update, the button names it: **Restart on 0.50.0 · 9c1d2e3**.
+The bottom-left corner quietly shows the build the portal is running, for example
+`0.51.3 · 03907cb`, clear of the status area and the needs dock. **Restart portal** in the
+header starts the portal again without touching your terminal, asking for one plain
+confirmation first since it interrupts the open view briefly. When a different build has
+been put on disk since the portal started, for example after an update, the button names
+it: **Restart on 0.51.4 · 9c1d2e3**.
 
 A restart keeps the address and your session. The page reconnects by itself within a few
 seconds, and loads again when the portal comes back on another build, with the room you had
@@ -48,32 +50,32 @@ standalone binary yet.
 ## Update and restart
 
 When shrooms runs from a git checkout and the rooms server is the macOS service installed
-from that same checkout, the header also has an **Update** button. It brings the checkout up
-to its main branch and restarts the rooms server and the portal on the new build, in three
-steps you start yourself:
+from that same checkout, the portal checks quietly in the background for commits on its
+main branch. While nothing newer is known, no **Update** button or panel is shown; offline
+or transient check errors stay quiet.
 
-1. **Check for update** fetches and compares. It refuses anything but a clean checkout of
-   the main branch that can simply move forward, and says why: nothing is stashed, merged
-   or rebased for you.
-2. **Build** builds the new commit in a folder of its own inside the checkout's `.git`
-   folder, with the Node the server runs. The panel shows the build's output. Nothing running
-   is touched: if the build fails, or the built program does not start, the panel shows the
-   error and the running version stays exactly as it was.
-3. **Install and restart** asks first. The question names the workers that are mid-turn,
-   which the restart interrupts, and how many running workers restart in their saved
-   sessions. If that set changes before you answer, you are asked again. Then the checkout
-   moves forward, the new build takes the old one's place, the rooms server is restarted and,
-   once it reports the new build, the portal restarts and the page loads again.
+When a clean fast-forward update is available, **Update to `<version/commit>`** appears in
+the header. Clicking it asks one confirmation that names what changes (target version/commit,
+commit subjects), which workers are mid-turn and would be interrupted, and how many running
+workers restart in their saved sessions. If the set of busy workers changes before you
+confirm—or while the new commit is building—the confirmation is withdrawn without touching
+anything running, keeping any finished build ready so you can confirm with the current
+activity.
 
-If the server does not come back on the new build, the earlier build and commit are put back
-and the server is restarted on them; the panel says so and the portal stays as it was. The
-panel also shows how the last update went. `rooms server status` and `/who` in chat show the
-build the server is running and the same result, so a keeper can see it; an update is started
-only from the portal.
+Once confirmed, the portal builds the new commit apart from the running version inside the
+checkout's `.git` folder with the Node the server runs, moves the checkout forward, swaps
+the new build into place, restarts the rooms server, and—once the server reports the new
+build—restarts the portal so the page loads again.
 
-The button is absent for an installation that is not a git checkout (use `rooms update`), and
-off, with the reason, where the server is not installed as a service from this checkout or
-the portal cannot restart itself. **Discard build** drops a build you decided not to install.
+If the build fails, nothing running changes and a dismissible error appears in the header.
+If the server does not come back on the new build, the earlier build and commit are put
+back and the server is restarted on them, leaving the portal as it was. `rooms server status`
+and `/who` in chat show the build the server is running and the last update result, so a
+keeper can see it; an update is started only from the portal.
+
+The button is absent for an installation that is not a git checkout (use `rooms update`),
+where the server is not installed as a service from this checkout, or where the portal
+cannot restart itself.
 
 ## Orrery
 

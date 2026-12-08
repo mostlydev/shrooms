@@ -1963,7 +1963,9 @@
     if (updatePhase === "building" || updatePhase === "installing" || updatePhase === "failed") updateView.note = "";
     var failedMsg = updatePhase === "failed" && str(update.message) && updateView.dismissedFailure !== str(update.message)
       ? str(update.message) : "";
-    var noteText = restart.note || updateView.note || failedMsg;
+    var reconfirmMsg = updatePhase === "ready" && update.reconfirm === true && str(update.message)
+      ? str(update.message) : "";
+    var noteText = restart.note || updateView.note || failedMsg || reconfirmMsg;
     // Everything that comes and goes or changes width sits to the left of the Restart button, so the
     // button never moves under the pointer.
     if (noteText) {

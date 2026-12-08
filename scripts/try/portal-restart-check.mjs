@@ -62,17 +62,23 @@ try {
     assert.equal(response.status, 200, `${route} answered ${response.status}`);
     return response.json();
   };
-  const act = (args, id) => fetch(`${origin}/api/v1/actions/portal.restart`, { method: "POST",
+  const act = (args, id, confirmed = true) => fetch(`${origin}/api/v1/actions/portal.restart`, { method: "POST",
     headers: { ...headers, Origin: origin, "Content-Type": "application/json", "X-Portal-Theme": "orrery" },
-    body: JSON.stringify({ request_id: id, args }) });
+    body: JSON.stringify({ request_id: id, args, ...(confirmed ? { confirmed: true } : {}) }) });
 
   const before = await get("/api/v1/snapshot");
   const meta = await get("/api/v1/meta");
   assert.equal(before.portal.build.id, meta.build.id);
   assert.equal(before.portal.disk_build, null, "a fresh portal runs the build on disk");
   assert.deepEqual(before.portal.menu.map(item => item.action), ["portal.restart"]);
-  assert.ok(meta.catalogue.actions.some(action => action.name === "portal.restart" && action.confirm === false));
+  assert.ok(meta.catalogue.actions.some(action => action.name === "portal.restart" && action.confirm === true));
   console.log(`PASS started on ${before.portal.build.label} at ${origin}`);
+
+  // Unconfirmed restart is refused.
+  const unconfirmed = await act({ build: before.portal.build.id }, "try-unconfirmed", false);
+  assert.equal(unconfirmed.status, 409, "an unconfirmed restart is refused");
+  assert.equal((await unconfirmed.json()).code, "confirmation_required");
+  assert.equal((await get("/api/v1/snapshot")).launch, before.launch, "the unconfirmed restart did not restart anything");
 
   // A newer build lands on disk, as a deploy would leave it.
   fs.writeFileSync(stamp, `${JSON.stringify({ ...JSON.parse(original), built_at: new Date(Date.now() + 1000).toISOString() }, null, 2)}\n`);
@@ -175,8 +181,8 @@ try {
   if (portal.exitCode === null && portal.signalCode === null) { portal.kill("SIGKILL"); await exited; }
 }
 
-// A real page: the build is shown, a newer build on disk renames the button, one click
-// restarts the portal, and the page comes back by itself on the new build.
+// A real page: the build is shown in the bottom-left, a newer build on disk renames the button,
+// clicking asks one confirmation (Cancel does nothing; confirming restarts the portal), and the page comes back by itself.
 async function browserCheck() {
   const browser = process.env.ROOMS_TRY_BROWSER || "agent-browser";
   const config = path.join(scratch, "portal-restart-browser.json");
@@ -220,8 +226,19 @@ async function browserCheck() {
     await ab("open", pathToFileURL(path.join(launchDir, file)).href);
     const first = await waitPage("the build label", label);
     const address = await evalPage("location.href");
+    assert.equal(await evalPage(`document.getElementById("portal-version")?.textContent ?? null`), first);
     assert.equal(await waitPage("the restart button", button), "Restart portal");
-    console.log(`PASS browser: the header shows ${first} with Restart portal`);
+    console.log(`PASS browser: bottom-left shows ${first} and header shows Restart portal`);
+
+    // Cancel closes the confirmation without restarting.
+    await evalPage("(window.__beforeRestart = true)");
+    await ab("click", '[data-key="portal-build:restart"]');
+    await waitPage("the restart confirmation", `document.querySelector(".portal-confirm")?.textContent?.includes("Restart the portal?")`);
+    await ab("click", '[data-key="portal-build:restart-cancel"]');
+    await waitPage("the restart confirmation to close", `!document.querySelector(".portal-confirm")`);
+    assert.equal(await evalPage("window.__beforeRestart === true"), true);
+    assert.equal((log.match(/Portal restarted on/g) ?? []).length, 0);
+    console.log("PASS browser: Restart portal asks one confirmation and Cancel leaves the portal running");
 
     const next = { ...JSON.parse(original), commit: "c0ffee".padEnd(40, "0"), modified: false, built_at: new Date(Date.now() + 1000).toISOString() };
     fs.writeFileSync(stamp, `${JSON.stringify(next, null, 2)}\n`);
@@ -233,6 +250,8 @@ async function browserCheck() {
     breakBuild();
     try {
       await ab("click", '[data-key="portal-build:restart"]');
+      await waitPage("the restart confirmation", `Boolean(document.querySelector('[data-key="portal-build:restart-confirm"]'))`);
+      await ab("click", '[data-key="portal-build:restart-confirm"]');
       await waitPage("the failed build error", `document.querySelector(".portal-build-note")?.textContent?.includes("still running")`);
       assert.equal(await evalPage("window.__beforeRestart === true"), true);
       assert.equal(await evalPage("location.href"), address);
@@ -240,6 +259,8 @@ async function browserCheck() {
     } finally { repairBuild(); }
 
     await ab("click", '[data-key="portal-build:restart"]');
+    await waitPage("the restart confirmation", `Boolean(document.querySelector('[data-key="portal-build:restart-confirm"]'))`);
+    await ab("click", '[data-key="portal-build:restart-confirm"]');
     // The mark dies with the old page, so its absence means the page loaded again.
     await waitPage("the page to load again on the new build",
       `window.__beforeRestart !== true && ${label} === ${JSON.stringify(`${next.version} · c0ffee0`)} && ${button} === "Restart portal"`);
@@ -247,11 +268,13 @@ async function browserCheck() {
     assert.equal(await waitPage("the connection", `document.getElementById("status").className.includes("is-live")`), true);
     assert.equal(launchFiles().length, 0, "no new launch file was needed");
     assert.match(log, /Portal restarted on .*c0ffee0.* still on http:\/\/127\.0\.0\.1:\d+/);
-    console.log("PASS browser: one click restarted the portal; the page reconnected and loaded again at the same address, live, on the new build");
+    console.log("PASS browser: confirmed restart loaded the page again at the same address, live, on the new build");
 
     // On the same build the page stays as it is: only the connection is renewed.
     await evalPage("(window.__beforeRestart = true)");
     await ab("click", '[data-key="portal-build:restart"]');
+    await waitPage("the restart confirmation", `Boolean(document.querySelector('[data-key="portal-build:restart-confirm"]'))`);
+    await ab("click", '[data-key="portal-build:restart-confirm"]');
     const deadline = Date.now() + 20_000;
     while ((log.match(/Portal restarted on/g) ?? []).length < 2) {
       if (Date.now() > deadline) throw new Error(`The second restart did not happen.\n${log}`);

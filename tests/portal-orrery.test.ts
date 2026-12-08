@@ -5004,6 +5004,22 @@ test("Orrery hides Update until an update is available and completes it with one
   expect(trigger().textContent).toBe("Installing…");
   expect(trigger().disabled).toBe(true);
 
+  // Busy workers changed mid-build: updater pauses ready with reconfirm: true; note is shown and button re-opens confirm.
+  await view.pushFrame("portal", portalOf({
+    phase: "ready", reconfirm: true,
+    message: "The workers that would be interrupted changed while building. Confirm again to install.",
+    log: "", last: null, from, to, target: "0.51.4 · bbbbbbb", commits: 7, subjects: [],
+    busy: ["claude-a"], running: 2,
+    menu: [item("portal.update.install", { from, to, confirm: "c3" }, "Install and restart", {
+      effect: "Install 0.51.4 · bbbbbbb and restart the rooms server and this portal",
+      note: "Interrupts claude-a mid-turn."
+    })]
+  }));
+  expect(trigger().textContent).toBe("Update to 0.51.4 · bbbbbbb");
+  expect(trigger().disabled).toBe(false);
+  expect(findAll([view.dom.byId.get("portal-build")!], hasClass("portal-build-note"))[0]!.textContent)
+    .toContain("changed while building");
+
   // Explicit failure surfaces a dismissible inline note rather than a persistent dialog.
   await view.pushFrame("portal", portalOf({ phase: "failed", message: "npm run build failed.", log: "error TS1005: broken\n", last: null, menu: [check] }));
   expect(view.byKey("portal-update:trigger")).toBeUndefined();

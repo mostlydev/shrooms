@@ -308,6 +308,44 @@ test("one-step install from available builds, installs, and restarts in a single
   expect(s.restartPortal).toHaveBeenCalledTimes(1);
 });
 
+test("one-step install from available rechecks busy workers after building and pauses ready if they changed", async () => {
+  const s = setup();
+  const from = s.head();
+  const to = s.publish("Busy mid-build", () => s.pack("1.0.4"));
+  await s.updater.checkQuiet();
+  expect(s.view().phase).toBe("available");
+
+  // Confirm with two idle workers, then mark claude-a busy while building.
+  s.activity.busy = [];
+  const install = s.item("portal.update.install");
+  expect(s.updater.install(install.args as { from: string; to: string; confirm: string })).toEqual({ phase: "building" });
+  s.activity.busy = ["claude-a"];
+  await s.until("ready");
+
+  // Candidate is kept ready, nothing running changed, and the new confirmation names claude-a.
+  expect(s.updater.installing()).toBe(false);
+  expect(candidateCommit(s.root)).toBe(to);
+  expect(s.head()).toBe(from);
+  expect(s.restarts).toEqual([]);
+  expect(s.restartPortal).not.toHaveBeenCalled();
+  expect(s.view()).toMatchObject({
+    phase: "ready",
+    reconfirm: true,
+    busy: ["claude-a"],
+    message: "The workers that would be interrupted changed while building. Confirm again to install."
+  });
+  // Old confirmation is still refused; confirming with the updated token installs the ready build directly.
+  expect(() => s.updater.install(install.args as { from: string; to: string; confirm: string }))
+    .toThrow(/workers that would be interrupted changed/);
+  const updated = s.item("portal.update.install");
+  expect(updated.note).toMatch(/^Interrupts claude-a mid-turn\./);
+  expect(s.updater.install(updated.args as { from: string; to: string; confirm: string })).toEqual({ phase: "installing" });
+  await s.until("idle");
+  expect(s.head()).toBe(to);
+  expect(s.restarts).toHaveLength(1);
+  expect(s.restartPortal).toHaveBeenCalledTimes(1);
+});
+
 test("one-step install from available records failure and leaves the running version untouched if build fails", async () => {
   const s = setup();
   const from = s.head();
