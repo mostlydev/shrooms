@@ -19,6 +19,7 @@ import { systemLaunchctl } from "../server/launchd.js";
 import { inspectServerState, prepareServerRoot } from "../server/root.js";
 import type { PathRoom } from "../types.js";
 import { parseLaunchAgents, type LaunchAgent } from "../workspace-launch.js";
+import { confirmCliHeadlessAccess } from "./headless-access.js";
 import { approveSetKeeperAfterLaunch, type SetKeeperApprovalResult } from "./keeper-approval.js";
 import { printResult } from "./output.js";
 import { readSetStatus, renderSetStatusText, setKeeperLines, setStatusReader } from "./set-status.js";
@@ -356,6 +357,12 @@ export async function handleSetUp(
     throw new Error(`${initialRoster.detail} Nothing was started.`);
   }
 
+  // Confirm once for the whole set, before saving it or opening a room.
+  if (!preview && !effectiveRestricted) {
+    const confirmAccess = options.confirmFullAccess ?? (dir => confirmCliHeadlessAccess(dir, hasOption(parsed, "json")));
+    await confirmAccess(dataDir);
+  }
+
   if (input.rawDirs && targetSetName && !preview) {
     const persisted = runtime.commands.saveRoomSet({
       name: targetSetName,
@@ -384,7 +391,7 @@ export async function handleSetUp(
         suppressKeeperApproval: true,
         disambiguateName: true,
         reservedWorkerNames
-      }, options);
+      }, { ...options, confirmFullAccess: () => {} });
       serviceSearchPath ??= outcome.searchPath;
       serverRoot ??= outcome.root;
       if (!preview && outcome.roomId && targetSetName) {
