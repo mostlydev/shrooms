@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { TalkingStickService } from "../src/index.js";
+import { formatChatEvent } from "../src/cli/chat-format.js";
+import { formatEventLine } from "../src/cli/event-stream.js";
 
 const MEMBER = "claude:worker";
 const MANAGER = "codex:manager";
@@ -153,4 +155,60 @@ test("only stale blockers need review, once per blocker across room resumes", ()
   expect(service.listBlockers({ room_id }).every(item => item.closed_at === null)).toBe(true);
   expect(service.getRecentRoomEvents({ room_id, event_types: ["blocker_confirmed"], limit: 10 }))
     .toMatchObject([{ blocker: { blocker_id: blocker.blocker_id } }]);
+});
+
+test("edits an open goal's brief and criterion with one event that keeps the previous text", async () => {
+  const { service, roomId, goal } = fixture();
+  const original = goal();
+  const edited = service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1",
+    brief: "  Audit the checkout and install instructions  ", expected_brief: original.brief });
+  expect(edited).toMatchObject({ goal_id: "G1", status: "open", brief: "Audit the checkout and install instructions",
+    completion_criterion: original.completion_criterion, created_by: MANAGER });
+  const events = service.getRecentRoomEvents({ room_id: roomId, event_types: ["goal_updated"], limit: 10 });
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ from_agent_id: MEMBER, to_agent_id: null, goal: {
+    goal_id: "G1", status: "updated", brief: edited.brief, completion_criterion: original.completion_criterion,
+    previous_brief: original.brief, previous_completion_criterion: original.completion_criterion } });
+  const line = formatChatEvent(events[0], { self_agent_id: OPERATOR, color: false, name_of: id => id, show_turn_events: false });
+  expect(line).toContain(`G1 edited by ${MEMBER} · /goals`);
+  expect(formatEventLine(events[0])).toContain("goal_updated");
+  const criterion = service.updateGoal({ room_id: roomId, agent_id: OPERATOR, goal_id: "g1", completion_criterion: "Both documents build" });
+  expect(criterion).toMatchObject({ brief: edited.brief, completion_criterion: "Both documents build" });
+  // Other members are not woken by an edit; it is ordinary room history.
+  const woken = await service.waitForEvents({ room_id: roomId, agent_id: MEMBER, target_agent_id: "self",
+    event_type: "goal_updated", max_wait_ms: 0 });
+  expect(woken.events.map(event => event.from_agent_id)).toEqual([MEMBER]);
+});
+
+test("an unchanged goal edit records nothing", () => {
+  const { service, roomId, goal } = fixture();
+  const original = goal();
+  expect(service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1", brief: ` ${original.brief} `,
+    completion_criterion: original.completion_criterion })).toEqual(original);
+  expect(service.getRecentRoomEvents({ room_id: roomId, event_types: ["goal_updated"], limit: 10 })).toEqual([]);
+});
+
+test("a goal edit started from stale text is refused instead of overwriting the newer edit", () => {
+  const { service, roomId, goal } = fixture();
+  const original = goal();
+  service.updateGoal({ room_id: roomId, agent_id: OPERATOR, goal_id: "G1", brief: "Someone else's newer brief" });
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1", brief: "My brief",
+    expected_brief: original.brief })).toThrow("changed by someone else");
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1", completion_criterion: "Mine",
+    expected_completion_criterion: "Not what is stored" })).toThrow("changed by someone else");
+  expect(service.getGoal({ room_id: roomId, goal_id: "G1" }).brief).toBe("Someone else's newer brief");
+});
+
+test("only members, the operator and the keeper edit open room goals", () => {
+  const { service, roomId, goal } = fixture();
+  goal();
+  // The creator is an outside manager; unlike withdrawal, editing needs room authority.
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: MANAGER, goal_id: "G1", brief: "Changed" }))
+    .toThrow("Only a room member, operator, or designated keeper can edit this goal.");
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1" })).toThrow("Give a new brief");
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1", brief: " " })).toThrow("goal brief");
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G9", brief: "Changed" })).toThrow("No goal G9");
+  service.closeGoal({ room_id: roomId, agent_id: MEMBER, goal_id: "G1", status: "withdrawn", evidence: "Not needed." });
+  expect(() => service.updateGoal({ room_id: roomId, agent_id: OPERATOR, goal_id: "G1", brief: "Changed" }))
+    .toThrow("only open goals can be edited");
 });

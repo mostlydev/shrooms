@@ -270,6 +270,10 @@ export class TalkingStickCommands {
     return this.service.closeGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
+  updateGoal(identity: DerivedIdentity, input: Omit<Parameters<TalkingStickService["updateGoal"]>[0], "agent_id">) {
+    return this.service.updateGoal({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
   listSetGoals(input?: Parameters<TalkingStickService["listSetGoals"]>[0]) {
     return this.service.listSetGoals(input);
   }

@@ -406,6 +406,8 @@ function describeSystemEvent(
     }
     case "goal_confirmed":
       return event.goal ? `${event.goal.goal_id} reconfirmed · /goals` : null;
+    case "goal_updated":
+      return event.goal ? `${event.goal.goal_id} edited by ${sanitizeChatText(name(event.from_agent_id))} · /goals` : null;
     case "blocker_confirmed":
       return event.blocker ? `${event.blocker.blocker_id} reconfirmed · /blockers` : null;
     case "room_handoff_saved":

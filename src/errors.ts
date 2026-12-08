@@ -10,6 +10,7 @@ export type ProtocolErrorCode =
   | "keeper_not_found"
   | "goal_not_found"
   | "goal_closed"
+  | "goal_changed"
   | "blocker_not_found"
   | "blocker_limit"
   | "blocker_withdrawn"

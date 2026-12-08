@@ -115,7 +115,7 @@ export const CHAT_COMMANDS: ChatCommandInfo[] = [
   { name: "delete", usage: "/delete [room]", description: "delete a room and its history after stopping its workers and removing its members" },
   { name: "snapshot", usage: "/snapshot", description: "host overview and what needs the operator" },
   { name: "set", usage: "/set [name]", description: "live view of a saved set: set goals, stick, goals, blockers, held workers; Enter opens a room" },
-  { name: "goals", usage: "/goals [all | confirm ID… | confirm all]", description: "list this room’s goals and any linked set goal" },
+  { name: "goals", usage: "/goals [all | close ID outcome <evidence> | confirm ID… | confirm all]", description: "browse, add, edit and close this room’s goals" },
   { name: "go", usage: "/go <room|dir>", description: "choose an open room with ↑↓ Enter; a directory opens its room" },
   { name: "attach", usage: "/attach <file>", description: "add an image to the draft (Ctrl+V pastes the clipboard's image)" },
   { name: "older", usage: "/older", description: "load an earlier page of saved messages" },

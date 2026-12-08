@@ -2026,6 +2026,14 @@ describe("tt notes", () => {
     expect(before.blockers).toEqual([blocker]);
     expect(before.members.map((entry: { agent_id: string }) => entry.agent_id)).toEqual(["claude:goal-worker"]);
     expect((await call("room", "list", "--all")).rooms).toContainEqual(expect.objectContaining({ room_id, open_goals: 1 }));
+    const edited = await call("goal", "edit", "G1", "Check the setup and install guides", "--done-when", "Both build cleanly", ...room, ...member);
+    expect(edited).toMatchObject({ goal_id: "G1", brief: "Check the setup and install guides",
+      completion_criterion: "Both build cleanly", created_by: "codex:goal-manager", changed: true });
+    expect((await call("goal", "edit", "G1", "--done-when", "Both build cleanly", ...room, ...member)).changed).toBe(false);
+    await expect(captureStdout(["goal", "edit", "G1", ...room, ...member])).rejects.toThrow("Give a new brief, --done-when, or both.");
+    await expect(captureStdout(["goal", "edit", "G1", "Outsider edit", ...room, ...outsider])).rejects.toThrow("can edit this goal");
+    expect((await call("room", "brief", room_id)).recent).toContainEqual(expect.objectContaining({ event_type: "goal_updated",
+      goal: expect.objectContaining({ goal_id: "G1", status: "updated", brief: "Check the setup and install guides" }) }));
     const closed = await call("goal", "close", "G1", "done", "Build passed at abc1234", ...room, ...member);
     expect(await call("goal", "show", "g1", ...room)).toEqual(closed);
     expect((await call("goal", "list", "--all", ...room)).goals).toEqual([closed]);

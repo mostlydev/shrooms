@@ -120,5 +120,13 @@ echo "When you are done: rm -rf '$work'"
 
 if [ "$open_chat" -eq 1 ]; then
   cd "$work/room"
+  # A scenario may name a scripted editor for chat in $TRY_WORK/chat-editor.
+  # Only that path is read, and only an executable inside the scratch directory is used.
+  if [ -f "$work/chat-editor" ]; then
+    editor_path="$(head -n 1 "$work/chat-editor")"
+    case "$editor_path" in
+      "$work"/*) [ -x "$editor_path" ] && export VISUAL="$editor_path" ;;
+    esac
+  fi
   exec tt chat
 fi

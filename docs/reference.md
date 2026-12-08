@@ -96,6 +96,7 @@ tt goal add <brief> --done-when CRITERION [--in ROOM] [--set-goal SG<N>] [--stdi
 tt goal add <brief> --done-when CRITERION --set <set> [--stdin]
 tt goal list [--all] [--in ROOM | --set <set>]
 tt goal show <G<N> | SG<N>> [--in ROOM]
+tt goal edit <G<N>> [<brief> | --stdin] [--done-when CRITERION] [--in ROOM]
 tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]
 tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]
 tt handoff [--in ROOM]                                    # request a room handoff story from live agents (each other live agent if run by a member)
@@ -525,6 +526,13 @@ can see goal events in their event stream, and the room brief shows recent
 closures. Link a blocker to an open goal with `--goal G1`. Resolve or withdraw
 linked blockers explicitly when their decision is settled. An open goal keeps
 its room available after the last member leaves.
+
+A member, the operator or the designated keeper can edit an open room goal's
+brief or completion criterion with `tt goal edit G1 "New brief" --done-when
+"New criterion"` (either part alone works). Each change records one
+`goal_updated` event with the new and previous text; an edit that changes
+nothing records nothing. Closed goals and set goals cannot be edited. Edits are
+room history only: they do not wake agents or reach the keeper.
 
 
 When a room reopens or an explicit join returns to a room with no live members,

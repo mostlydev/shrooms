@@ -171,6 +171,7 @@ export type EventType =
   | "goal_added"
   | "goal_closed"
   | "goal_confirmed"
+  | "goal_updated"
   | "blocker_confirmed"
   | "session_superseded"
   | "reservation_expired"
@@ -764,7 +765,12 @@ export interface SetGoalWithRollup extends SetGoal {
 export type RoomGoalEvent =
   | { goal_id: string; set_goal_id?: string | null; status: "open"; brief: string; completion_criterion: string }
   | { goal_id: string; set_goal_id?: string | null; status: GoalOutcome; evidence: string }
-  | { goal_id: string; set_goal_id?: string | null; status: "confirmed" };
+  | { goal_id: string; set_goal_id?: string | null; status: "confirmed" }
+  | {
+      goal_id: string; set_goal_id?: string | null; status: "updated";
+      brief: string; completion_criterion: string;
+      previous_brief: string; previous_completion_criterion: string;
+    };
 
 export type RoomBlockerEvent =
   | { blocker_id: string; goal_id: string | null; status: "open"; body: string }
