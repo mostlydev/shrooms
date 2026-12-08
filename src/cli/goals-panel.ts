@@ -207,29 +207,46 @@ export function goalReaderLines(panel: GoalsPanel, width: number, context: ChatF
   return lines;
 }
 
+/**
+ * The drawer's top edge: a faint labelled rule, like the composer's room rule.
+ * Both views draw it in the same row, so switching between the list and a
+ * goal reads as the drawer changing view rather than closing.
+ */
+export function goalsPanelRule(title: string, width: number, context: ChatFormatContext, detail = ""): string {
+  const label = textWidth(`─ ${title}${detail} ─`) <= width ? `${title}${detail}` : title;
+  const shown = textWidth(`─ ${label} ─`) <= width ? label : `${truncateStyled(label, Math.max(0, width - 5))}…`;
+  return truncateStyled(dim(context, `─ ${shown} ${"─".repeat(Math.max(0, width - textWidth(shown) - 3))}`), width);
+}
+
+function readerTitle(panel: GoalsPanel): string {
+  const goal = selectedGoal(panel);
+  return goal ? `${goal.goal_id} · ${STATUS_GLYPH[goal.status]} ${goal.status} · details` : "Goal details";
+}
+
 export function goalReaderPage(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext) {
   const body = goalReaderLines(panel, width, context);
-  const pageSize = Math.max(1, height - 1);
+  // One row is the drawer's top rule and one is the key hint.
+  const pageSize = Math.max(1, height - 2);
   const start = Math.max(0, Math.min(panel.offset, body.length - pageSize));
   const end = Math.min(body.length, start + pageSize);
   return { start, end, pageSize, total: body.length, lines: body.slice(start, end) };
 }
 
-export function renderGoalsPanel(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext): string[] {
-  if (panel.reading) {
-    const page = goalReaderPage(panel, height, width, context);
-    const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
-    return [...page.lines.map(line => truncateStyled(line, width)), dim(context, truncateStyled(hintLine(panel, width) + range, width))];
-  }
+function renderGoalsReader(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext): string[] {
+  const page = goalReaderPage(panel, height, width, context);
+  const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
+  return [goalsPanelRule(readerTitle(panel), width, context), ...page.lines.map(line => truncateStyled(line, width)),
+    dim(context, truncateStyled(hintLine(panel, width) + range, width))];
+}
+
+function renderGoalsList(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext): string[] {
   const rows = goalsPanelRows(panel);
   const open = panel.goals.filter(goal => goal.status === "open").length;
-  const title = `Goals · ${open} open`;
-  const legend = `  ${GOALS_LEGEND}`;
-  const menu = [textWidth(title + legend) <= width ? `${title}${dim(context, legend)}` : title];
+  const menu = [goalsPanelRule(`Goals · ${open} open`, width, context, ` · ${GOALS_LEGEND}`)];
   if (!rows.length) {
     menu.push("  No goals in this room yet.");
   } else {
-    const capacity = Math.max(1, Math.min(MAX_LIST_ROWS, height - 2));
+    const capacity = Math.max(1, Math.min(MAX_LIST_ROWS, height - 2 - (panel.notice ? 1 : 0)));
     const index = selectedIndex(panel, rows);
     const start = Math.max(0, Math.min(index - capacity + 1, rows.length - capacity));
     rows.slice(start, start + capacity).forEach(row => {
@@ -247,6 +264,20 @@ export function renderGoalsPanel(panel: GoalsPanel, height: number, width: numbe
   if (panel.notice) menu.push(panel.notice.startsWith("!") ? paintStyle(context.color, themeStyle("error", context.color_mode), panel.notice) : panel.notice);
   menu.push(dim(context, hintLine(panel, width)));
   return menu.map(line => truncateStyled(line, width));
+}
+
+/**
+ * The list and the selected goal's reader share one height, padded above the
+ * hint row, so the drawer's top rule stays in the same row when Enter opens a
+ * goal and Esc returns to the list.
+ */
+export function renderGoalsPanel(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext): string[] {
+  const view = panel.reading ? renderGoalsReader(panel, height, width, context) : renderGoalsList(panel, height, width, context);
+  const other = panel.reading ? renderGoalsList({ ...panel, reading: false }, height, width, context)
+    : selectedGoal(panel) ? renderGoalsReader({ ...panel, reading: true, offset: 0 }, height, width, context) : [];
+  const target = Math.min(Math.max(1, height), Math.max(view.length, other.length));
+  if (view.length >= target) return view;
+  return [...view.slice(0, -1), ...Array.from({ length: target - view.length }, () => ""), view[view.length - 1]];
 }
 
 // The editor text keeps each field between two marker lines that carry a

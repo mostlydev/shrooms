@@ -63,11 +63,13 @@ Start each run with the launcher from the pinned head (a checkout of that commit
 the base launcher does not hand chat the scripted editor.
 Run this at 60, 80 and 120 columns, and once with NO_COLOR=1 (start a fresh try-pr run each time).
 
-1. Type /goals. Look for “Goals · 2 open”, the legend “○ open · ✓ done · ✗ failed · – withdrawn” (80 columns and wider),
-   G1 and G2 with ○, a “▸ 3 closed” row, and a blank row between the panel and the chat stream.
+1. Type /goals. The drawer opens under a faint rule “─ Goals · 2 open ───”, with the legend
+   “○ open · ✓ done · ✗ failed · – withdrawn” inside the rule at 80 columns and wider, G1 and G2 with ○,
+   a “▸ 3 closed” row, and a blank row between the rule and the chat stream above it.
 2. Down to “▸ 3 closed” and press Enter: G3 ✓, G4 ✗ and G5 – appear. Enter on the group hides them again.
-3. Select G1 and press Enter: the full brief, “Done when”, “set by codex”, and “Blockers  B1 (open)” are readable.
-   Page Down / Up scroll when it does not fit. Esc returns to the list.
+3. Select G1 and press Enter: the rule changes in place to “─ G1 · ○ open · details ───” on the same screen row,
+   with the blank row still above it, and the full brief, “Done when”, “set by codex”, and “Blockers  B1 (open)” are readable.
+   Page Down / Up scroll when it does not fit. Esc returns to the list with “─ Goals · 2 open” back on that same row.
 4. On G1 press e: the editor quits without saving and the panel shows “G1 unchanged.”
    Press Enter on G1: its “# Notes” and “=== brief keep ===” lines and its “# Done when” line are all still there. Esc.
 5. Press a: the panel shows “Added G6.” with G6 selected.
@@ -83,7 +85,8 @@ Run this at 60, 80 and 120 columns, and once with NO_COLOR=1 (start a fresh try-
    Look for goal_added G6, one goal_updated (G6 only, none for G1), and goal_closed for G6 done, G2 failed and G1 withdrawn,
    each with your evidence.
 
-Fail if the panel overflows a line or loses the selected row, if colour is the only way to tell statuses apart with NO_COLOR=1,
+Fail if the panel overflows a line or loses the selected row, if the drawer's top rule is missing or moves rows
+between the list and the details, if colour is the only way to tell statuses apart with NO_COLOR=1,
 if any step leaves panel text in the chat scrollback after Esc, if step 4 changes G1 or records an event for it,
 if the step 7 link is cut off, if an edit or close is missing from step 8, or if a closed goal offers e or c.
 TEXT

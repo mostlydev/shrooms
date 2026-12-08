@@ -51,7 +51,8 @@ describe("goals panel list", () => {
     const lines = renderGoalsPanel(panel, 20, width, context(true));
     for (const line of lines) expect(stringWidth(plain(line))).toBeLessThanOrEqual(width);
     const text = lines.map(plain);
-    expect(text[0]).toMatch(/^Goals · 2 open/);
+    expect(text[0]).toMatch(/^─ Goals · 2 open .*─$/);
+    expect(stringWidth(text[0])).toBe(width);
     expect(text.some(line => line.startsWith("› G2 ○ Make roles"))).toBe(true);
     expect(text.some(line => line.includes("G1 ✓ Ship the footer fix"))).toBe(true);
     expect(text.some(line => line.includes("G3 ✗ Try the old launcher"))).toBe(true);
@@ -60,13 +61,14 @@ describe("goals panel list", () => {
     // The selected row uses the shared selection colors.
     expect(lines.find(line => plain(line).startsWith("› G2"))).toContain("\u001b[1;48;");
     if (columns >= 80) expect(text[0]).toContain(GOALS_LEGEND);
+    else expect(text[0]).not.toContain("withdrawn");
     expect(text.at(-1)).toContain("a add");
   });
 
   test("without color, status reads from glyphs and the legend alone", () => {
     const lines = renderGoalsPanel(createGoalsPanel(goals, blockers, true), 20, 99, context(false));
     expect(lines.join("\n")).not.toContain("\u001b[");
-    expect(lines[0]).toBe(`Goals · 2 open  ${GOALS_LEGEND}`);
+    expect(lines[0]).toBe(`─ Goals · 2 open · ${GOALS_LEGEND} ${"─".repeat(99 - stringWidth(`─ Goals · 2 open · ${GOALS_LEGEND} `))}`);
     expect(lines).toContain("  G3 ✗ Try the old launcher");
   });
 
@@ -89,6 +91,38 @@ describe("goals panel list", () => {
     expect(selectedGoal(panel)?.goal_id).toBe("G1");
     setClosedExpanded(panel, false);
     expect(panel.selected).toBe(CLOSED_GROUP);
+  });
+});
+
+describe("goals drawer edge", () => {
+  test.each([60, 80, 120])("keeps a labelled top rule in the same row for the list and the reader at %i columns", (columns) => {
+    const width = columns - 1;
+    for (const color of [true, false]) {
+      const panel = createGoalsPanel(goals, blockers);
+      const list = renderGoalsPanel(panel, 12, width, context(color));
+      panel.reading = true;
+      const reader = renderGoalsPanel(panel, 12, width, context(color));
+      expect(plain(list[0])).toMatch(/^─ Goals · 2 open\b.* ─+$/);
+      expect(plain(reader[0])).toMatch(/^─ G2 · ○ open · details ─+$/);
+      for (const rule of [list[0], reader[0]]) expect(stringWidth(plain(rule))).toBe(width);
+      // The rule is faint, like the composer's room rule; without color it is plain text.
+      if (color) expect(reader[0].startsWith("\u001b[2m")).toBe(true);
+      else expect(reader[0]).not.toContain("\u001b[");
+      // Both views share one height, so the rule does not move between them.
+      expect(reader.length).toBe(list.length);
+      expect(reader.length).toBeLessThanOrEqual(12);
+      panel.reading = false;
+      expect(renderGoalsPanel(panel, 12, width, context(color))[0]).toBe(list[0]);
+    }
+  });
+
+  test("a very narrow drawer still shows a rule that names the view", () => {
+    const panel = createGoalsPanel(goals, blockers);
+    expect(plain(renderGoalsPanel(panel, 12, 20, context(false))[0])).toBe("─ Goals · 2 open ───");
+    panel.reading = true;
+    const rule = plain(renderGoalsPanel(panel, 12, 20, context(false))[0]);
+    expect(rule.startsWith("─ G2 · ○ open")).toBe(true);
+    expect(stringWidth(rule)).toBeLessThanOrEqual(20);
   });
 });
 
