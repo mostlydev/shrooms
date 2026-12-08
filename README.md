@@ -112,7 +112,7 @@ The portal is a local web page that shows all your rooms at once and what each o
 rooms portal
 ```
 
-![The portal's Orrery theme: three rooms on their keepers' rings, with a list of four things that need the operator](docs/images/portal-orrery.png)
+![The portal's Orrery theme showing three rooms across two live keepers' rings (billing-api and docs-site on platform, mobile-app on product) with stick, working, and idle member arcs, a dashed plus slot to start a room, and one open decision waiting for the operator](docs/images/portal-orrery.png)
 
 - See which rooms are waiting on you, and answer a blocker or resume a held worker in place.
 - Message a room, one member, or its keeper privately.
