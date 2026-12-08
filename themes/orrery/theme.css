@@ -45,6 +45,19 @@
   --lost: rgba(154, 162, 148, 0.62);
   --lost-text: #8a9183;
 
+  /* Who wrote a message. A harness keeps its colour, as in the terminal chat. */
+  --who-claude: #e8a180;
+  --who-codex: #91c9a1;
+  --who-grok: #d49fc7;
+  --who-agy: #b8a6df;
+  --who-opencode: #83c9c7;
+  --who-human: #e3c578;
+  --who-spare-1: #86b5dc;
+  --who-spare-2: #e58d90;
+  --who-spare-3: #c9c27a;
+  --msg-fill: rgba(232, 236, 224, 0.035);
+  --code-fill: rgba(0, 0, 0, 0.30);
+
   --backdrop: rgba(8, 10, 8, 0.42);
   --input-bg: rgba(0, 0, 0, 0.22);
   --shadow-float: 0 22px 60px rgba(0, 0, 0, 0.54), 0 0 0 1px var(--glass-edge);
@@ -101,6 +114,18 @@
     --lost: rgba(96, 102, 88, 0.9);
     --lost-text: #5f6558;
 
+    --who-claude: #a34a1c;
+    --who-codex: #2c6a42;
+    --who-grok: #8d3b7a;
+    --who-agy: #5843a3;
+    --who-opencode: #1c6966;
+    --who-human: #765808;
+    --who-spare-1: #295a88;
+    --who-spare-2: #a2363c;
+    --who-spare-3: #655f12;
+    --msg-fill: rgba(40, 46, 34, 0.045);
+    --code-fill: rgba(40, 46, 34, 0.08);
+
     --backdrop: rgba(244, 241, 232, 0.5);
     --input-bg: rgba(15, 23, 42, 0.04);
     --shadow-float: 0 18px 48px rgba(32, 36, 26, 0.12), 0 0 0 1px var(--glass-edge);
@@ -154,7 +179,7 @@ button:disabled, select:disabled, textarea:disabled { cursor: not-allowed; }
 
 .top-bar > * { pointer-events: auto; }
 
-body.has-sheet .top-bar { right: 488px; }
+body.has-sheet .top-bar { right: calc(var(--sheet-w, 444px) + 44px); }
 
 .brand { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
 
@@ -935,7 +960,7 @@ button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
   overflow: hidden;
 }
 
-body.has-sheet .dock { right: 488px; }
+body.has-sheet .dock { right: calc(var(--sheet-w, 444px) + 44px); }
 .dock.is-answering { max-height: min(46vh, 360px); }
 .dock.has-blocker { box-shadow: 0 0 0 1.5px var(--blocker), var(--shadow-float); }
 .dock.has-held:not(.has-blocker) { box-shadow: 0 0 0 1.5px var(--held), var(--shadow-float); }
@@ -1077,7 +1102,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   top: 20px;
   right: 20px;
   bottom: 20px;
-  width: 444px;
+  width: var(--sheet-w, 444px);
   max-width: calc(100vw - 32px);
   background: var(--glass-strong);
   border-radius: 22px;
@@ -1087,6 +1112,34 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   z-index: var(--sheet-z);
   overflow: hidden;
 }
+
+/* The sheet's left edge is its resize grip. It shows only when pointed at or focused. */
+.sheet-grip {
+  position: absolute;
+  top: 22px;
+  bottom: 22px;
+  left: 0;
+  width: 10px;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 1;
+}
+.sheet-grip::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 3px;
+  width: 3px;
+  height: 44px;
+  margin-top: -22px;
+  border-radius: 2px;
+  background: var(--glass-edge-hi);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.sheet-grip:hover::after, .sheet-grip.is-dragging::after, .sheet-grip:focus-visible::after { opacity: 1; }
+.sheet-grip.is-dragging::after, .sheet-grip:focus-visible::after { background: var(--accent); }
+.sheet-grip:focus-visible { outline: none; }
 
 .sheet-head {
   padding: 20px 22px 14px;
@@ -1165,7 +1218,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   padding: 8px 22px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 .room-messages::before { content: ""; margin-top: auto; }
 .room-messages > * { flex: 0 0 auto; }
@@ -1292,19 +1345,53 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .goal-body { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
 .goal-done { font-size: 12px; color: var(--text-2); line-height: 1.4; overflow-wrap: anywhere; }
 
+/* One message: a faint fill and a bar in its sender's colour. The operator's own is filled instead. */
 .msg {
-  padding: 9px 12px;
-  border-radius: 13px;
-  border: 1px solid var(--glass-edge);
+  --tone: var(--text-2);
+  padding: 8px 13px 10px 12px;
+  border-left: 3px solid var(--tone);
+  border-radius: 4px 12px 12px 4px;
+  background: var(--msg-fill);
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
+.tone-claude { --tone: var(--who-claude); }
+.tone-codex { --tone: var(--who-codex); }
+.tone-grok { --tone: var(--who-grok); }
+.tone-agy { --tone: var(--who-agy); }
+.tone-opencode { --tone: var(--who-opencode); }
+.tone-human { --tone: var(--who-human); }
+.tone-spare-1 { --tone: var(--who-spare-1); }
+.tone-spare-2 { --tone: var(--who-spare-2); }
+.tone-spare-3 { --tone: var(--who-spare-3); }
+.tone-keeper, .tone-all { --tone: var(--accent); }
 
-.msg.is-human { background: var(--accent-soft); border-color: var(--orbit-ring-hover); }
-.msg-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-3); }
-.msg-from { color: var(--text-2); font-weight: 600; }
-.msg-body { font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.is-human { --tone: var(--text); background: var(--accent-soft); border-left-color: transparent; border-radius: 12px; }
+.msg-meta { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 11px; color: var(--text-3); }
+.msg-from { color: var(--tone); font-size: 12px; font-weight: 600; }
+.msg-time { font-variant-numeric: tabular-nums; }
+.msg-body { font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: 7px; }
+.msg-body > * { margin: 0; }
+.msg-mention { color: var(--tone); font-weight: 600; }
+.md-h { font-weight: 600; }
+.md-h-major { font-size: 14px; }
+.md-list { padding-left: 20px; display: flex; flex-direction: column; gap: 3px; }
+.md-list > li::marker { color: var(--text-3); }
+.md-d1 { margin-left: 16px; }
+.md-d2 { margin-left: 32px; }
+.md-d3 { margin-left: 48px; }
+.md-code, .md-pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  background: var(--code-fill);
+  border-radius: 5px;
+}
+.md-code { padding: 1px 5px; }
+.md-pre { padding: 9px 11px; overflow-x: auto; white-space: pre; line-height: 1.45; }
+.md-quote { padding-left: 10px; border-left: 2px solid var(--glass-edge-hi); color: var(--text-2); }
+.md-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.md-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 .msg-when { display: inline-flex; gap: 6px; }
 /* On the operator's own bubble the tinted background costs contrast, so its small print is a step brighter. */
 .msg.is-human .msg-meta, .msg-delivery { color: var(--text-2); }
@@ -1524,6 +1611,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 
   /* Full screen here, so it is opaque: the list behind must not show through. */
   .sheet { position: fixed; inset: 0; width: auto; max-width: none; border-radius: 0; background: var(--bg-a); }
+  .sheet-grip { display: none; }
   .is-room-chat .sheet-body { overflow-y: auto; }
   /* The member controls and conversation stay in a single scroll column. */
   .room-sheet-tools { max-height: none; overflow: visible; }

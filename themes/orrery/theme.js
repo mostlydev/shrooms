@@ -1468,6 +1468,101 @@
 
   function sheetOpen() { return Boolean(ui.roomId || ui.keeperAlias); }
 
+  // ── Side sheet width ──────────────────────────────────────────────────
+  // The sheet is dragged wider or narrower by its left edge. The width is kept for this tab and
+  // always leaves room for the map beside it.
+  var SHEET_WIDTH = 444;
+  var SHEET_MIN = 360;
+  var SHEET_MAX = 960;
+  var SHEET_STEP = 24;
+  var SHEET_WIDTH_PREF = "orrery.sheet-width";
+  var sheetWide = null;
+
+  function sheetLimits() {
+    var most = Math.max(SHEET_MIN, Math.min(SHEET_MAX, viewport().w - 460));
+    return { min: SHEET_MIN, max: most };
+  }
+
+  function clampSheetWidth(value) {
+    var limits = sheetLimits();
+    var width = Number(value);
+    if (!isFinite(width)) width = SHEET_WIDTH;
+    return Math.round(Math.max(limits.min, Math.min(limits.max, width)));
+  }
+
+  function savedSheetWidth() {
+    var saved = Portal.preference(SHEET_WIDTH_PREF);
+    return /^\d{3,4}$/.test(saved) ? Number(saved) : SHEET_WIDTH;
+  }
+
+  /** The sheet's width now: what the operator chose, held within what this window allows. */
+  function sheetWidth() {
+    if (sheetWide === null) sheetWide = savedSheetWidth();
+    return clampSheetWidth(sheetWide);
+  }
+
+  function setSheetWidth(value, save) {
+    sheetWide = clampSheetWidth(value);
+    if (save) Portal.setPreference(SHEET_WIDTH_PREF, String(sheetWide));
+    applySheetWidth();
+    scheduleRender();
+  }
+
+  function applySheetWidth() {
+    var width = sheetWidth();
+    var limits = sheetLimits();
+    body.style.setProperty("--sheet-w", width + "px");
+    if (!sheetGrip) return;
+    sheetGrip.setAttribute("aria-valuemin", String(limits.min));
+    sheetGrip.setAttribute("aria-valuemax", String(limits.max));
+    sheetGrip.setAttribute("aria-valuenow", String(width));
+    sheetGrip.setAttribute("aria-valuetext", width + " pixels wide");
+  }
+
+  var sheetGrip = null;
+  function installSheetGrip() {
+    sheetGrip = el("div", "sheet-grip");
+    sheetGrip.setAttribute("role", "separator");
+    sheetGrip.setAttribute("aria-orientation", "vertical");
+    sheetGrip.setAttribute("aria-label", "Panel width");
+    sheetGrip.setAttribute("tabindex", "0");
+    sheetGrip.title = "Drag to resize. Arrow keys also work; double-click resets.";
+    var drag = null;
+    sheetGrip.addEventListener("pointerdown", function (event) {
+      if (!event || (typeof event.button === "number" && event.button !== 0)) return;
+      drag = { x: Number(event.clientX) || 0, width: sheetWidth() };
+      sheetGrip.classList.add("is-dragging");
+      if (typeof sheetGrip.setPointerCapture === "function" && event.pointerId !== undefined) {
+        try { sheetGrip.setPointerCapture(event.pointerId); } catch (error) { /* the drag still follows the grip */ }
+      }
+      if (typeof event.preventDefault === "function") event.preventDefault();
+    });
+    sheetGrip.addEventListener("pointermove", function (event) {
+      if (drag) setSheetWidth(drag.width + drag.x - (Number(event && event.clientX) || 0), false);
+    });
+    var drop = function () {
+      if (!drag) return;
+      drag = null;
+      sheetGrip.classList.remove("is-dragging");
+      setSheetWidth(sheetWidth(), true);
+    };
+    sheetGrip.addEventListener("pointerup", drop);
+    sheetGrip.addEventListener("pointercancel", drop);
+    sheetGrip.addEventListener("dblclick", function () { setSheetWidth(SHEET_WIDTH, true); });
+    sheetGrip.addEventListener("keydown", function (event) {
+      var key = event && event.key;
+      var limits = sheetLimits();
+      // The sheet sits on the right, so Left widens it and Right narrows it, as the edge itself moves.
+      var next = key === "ArrowLeft" ? sheetWidth() + SHEET_STEP : key === "ArrowRight" ? sheetWidth() - SHEET_STEP :
+        key === "Home" ? limits.max : key === "End" ? limits.min : null;
+      if (next === null) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      setSheetWidth(next, true);
+    });
+    sheetEl.appendChild(sheetGrip);
+    applySheetWidth();
+  }
+
   function measureDockH() {
     if (dockEl && typeof dockEl.getBoundingClientRect === "function") {
       var rect = dockEl.getBoundingClientRect();
@@ -1499,7 +1594,7 @@
   function freeArea() {
     var view = viewport();
     var top = 70;
-    var sheetW = sheetOpen() && view.w >= 900 ? 484 : 0;
+    var sheetW = sheetOpen() && view.w >= 900 ? sheetWidth() + 40 : 0;
     var dockH = measureDockH();
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
   }
@@ -2067,6 +2162,7 @@
     }
     body.classList.toggle("is-focused", Boolean(ui.roomId));
     body.classList.toggle("has-sheet", sheetOpen());
+    applySheetWidth();
     backBtn.hidden = !sheetOpen();
     keep(backBtn, "back");
     keep(sheetClose, "sheet-close");
@@ -4357,6 +4453,77 @@
     }, function () { ui.drafts.delete(statusKey); }));
   }
 
+  // ── Message text ──────────────────────────────────────────────────────
+  // The shared client parses a message into a tree; these build elements from it. Text reaches the
+  // page only through text nodes and attributes set here, so nothing a member writes runs or loads.
+  function textNode(value) {
+    return typeof doc.createTextNode === "function" ? doc.createTextNode(String(value)) : el("span", null, value);
+  }
+
+  /**
+   * `links` numbers the links of one message, so each keeps its own key across redraws: a stream frame
+   * rebuilds the conversation, and the link that had the focus is found again by thread, message and place.
+   */
+  function inlineInto(parent, parts, room, links) {
+    list(parts).forEach(function (part) {
+      if (!part) return;
+      if (part.t === "text") parent.appendChild(textNode(str(part.v)));
+      else if (part.t === "br") parent.appendChild(el("br"));
+      else if (part.t === "code") parent.appendChild(el("code", "md-code", str(part.v)));
+      else if (part.t === "b" || part.t === "i") inlineInto(parent.appendChild(el(part.t === "b" ? "strong" : "em")), part.c, room, links);
+      else if (part.t === "mention") {
+        // A mention takes the colour of the member it names here. One that names nobody stays plain.
+        var tone = room ? Portal.mentionTone(str(part.name), room) : "";
+        parent.appendChild(tone ? el("span", "msg-mention tone-" + tone, str(part.v)) : textNode(str(part.v)));
+      } else if (part.t === "link") {
+        var href = Portal.safeLinkHref(part.href);
+        if (!href) { inlineInto(parent, part.c, room, links); return; }
+        var link = el("a", "md-link");
+        link.setAttribute("href", href);
+        link.setAttribute("target", "_blank");
+        link.setAttribute("rel", "noopener noreferrer");
+        if (links && links.key) keep(link, links.key + ":" + links.count++);
+        inlineInto(link, part.c, room, links);
+        parent.appendChild(link);
+      }
+    });
+  }
+
+  function messageBody(text, room, linkKey) {
+    var body = el("div", "msg-body");
+    var links = { key: linkKey || "", count: 0 };
+    Portal.markdown(text).forEach(function (block) {
+      if (block.type === "code") {
+        var pre = el("pre", "md-pre");
+        pre.appendChild(el("code", null, str(block.text)));
+        body.appendChild(pre);
+      } else if (block.type === "ul" || block.type === "ol") {
+        var listEl = el(block.type, "md-list");
+        if (block.start) listEl.setAttribute("start", String(block.start));
+        list(block.items).forEach(function (item) {
+          var row = el("li", item.depth ? "md-d" + item.depth : null);
+          inlineInto(row, item.inline, room, links);
+          listEl.appendChild(row);
+        });
+        body.appendChild(listEl);
+      } else {
+        // A heading in a message is a bold line, not a heading of the page.
+        var line = el(block.type === "quote" ? "blockquote" : "p",
+          block.type === "h" ? "md-h" + (block.level <= 2 ? " md-h-major" : "") : block.type === "quote" ? "md-quote" : "md-p");
+        inlineInto(line, block.inline, room, links);
+        body.appendChild(line);
+      }
+    });
+    return body;
+  }
+
+  /** A message row tinted for its sender. The operator's own keeps its filled look instead of a colour bar. */
+  function messageRow(from, extra) {
+    var mine = from.indexOf("human:") === 0;
+    var tone = from ? Portal.senderTone(from) : "";
+    return el("div", "msg" + (extra ? " " + extra : "") + (mine ? " is-human" : "") + (tone ? " tone-" + tone : ""));
+  }
+
   function messagesBlock(room) {
     var messages = portal.messages(room.id);
     var recent = messages.slice(-30);
@@ -4373,7 +4540,7 @@
     }
     recent.forEach(function (message) {
       var from = str(message.from);
-      var bubble = el("div", "msg" + (from.indexOf("human:") === 0 ? " is-human" : ""));
+      var bubble = messageRow(from);
       if (typeof message.seq === "number") bubble.setAttribute("data-message-seq", String(message.seq));
       var meta = el("div", "msg-meta");
       var who = el("span", "msg-from");
@@ -4381,9 +4548,10 @@
       labelled(who, (from ? Portal.memberLabel(from, room) : "system") + (to ? " → " + Portal.memberLabel(to, room) : ""),
         [from, to].filter(Boolean).join(" → "));
       meta.appendChild(who);
-      meta.appendChild(el("span", null, clock(message.at)));
+      meta.appendChild(el("span", "msg-time", clock(message.at)));
       bubble.appendChild(meta);
-      bubble.appendChild(el("p", "msg-body", str(message.body)));
+      bubble.appendChild(messageBody(str(message.body), room,
+        typeof message.seq === "number" ? "msg-link:room:" + room.id + ":" + message.seq : ""));
       section.appendChild(bubble);
     });
     return section;
@@ -4483,7 +4651,7 @@
   }
 
   /** The keeper's private conversation with the operator, oldest first. */
-  function keeperTalkBlock(alias) {
+  function keeperTalkBlock(alias, keeperHarness) {
     var section = block("Conversation");
     if (!keeperThreadsReady()) {
       section.appendChild(emptyNote(KEEPER_TALK_LATER));
@@ -4497,9 +4665,11 @@
       if (!failed) section.appendChild(emptyNote(ui.keeperThreadState === "loading" ? KEEPER_TALK_LOADING : KEEPER_TALK_EMPTY));
       return section;
     }
+    // A keeper's replies take its harness's colour, as a member's do. One whose harness is not known keeps the accent.
+    var keeperTone = Portal.harnessTone(keeperHarness) || "keeper";
     messages.forEach(function (message) {
       var mine = message.direction === "question";
-      var bubble = el("div", "msg keeper-msg" + (mine ? " is-human" : ""));
+      var bubble = el("div", "msg keeper-msg" + (mine ? " is-human" : " tone-" + keeperTone));
       var meta = el("div", "msg-meta");
       meta.appendChild(el("span", "msg-from", mine ? "you" : alias));
       var when = el("span", "msg-when");
@@ -4509,7 +4679,8 @@
       if (delivery) when.appendChild(el("span", "msg-delivery" + (DELIVERY_WORDS[delivery] ? " is-" + delivery : ""), delivery));
       meta.appendChild(when);
       bubble.appendChild(meta);
-      bubble.appendChild(el("p", "msg-body", str(message.body)));
+      bubble.appendChild(messageBody(str(message.body), null,
+        typeof message.seq === "number" ? "msg-link:keeper:" + alias + ":" + message.seq : ""));
       section.appendChild(bubble);
     });
     return section;
@@ -5216,7 +5387,7 @@
         renameNote.setAttribute("role", "alert");
         sheetSub.appendChild(renameNote);
       }
-      sheetBody.appendChild(keeperTalkBlock(alias));
+      sheetBody.appendChild(keeperTalkBlock(alias, keeper ? str(keeper.harness) : ""));
       var sets = keeper ? list(keeper.sets).filter(function (name) { return typeof name === "string"; }) : [];
       if (sets.length) {
         var setsBlock = block("Saved sets");
@@ -5464,6 +5635,7 @@
     }
   });
   if (typeof root.addEventListener === "function") root.addEventListener("resize", scheduleRender);
+  installSheetGrip();
 
   var STATUS_TEXT = {
     connecting: "Connecting…",
