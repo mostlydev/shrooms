@@ -30,6 +30,10 @@ Full notes: [`docs/releases/0.51.3.md`](docs/releases/0.51.3.md).
 - Orrery's keeper **Conversation** panel includes a quiet note stating that it shows messages sent to the keeper's inbox and replies, while chat typed directly in the keeper's desktop or Remote Control session stays there.
 - The room and keeper conversations in Orrery are easier to read. Messages are formatted: lists, inline code, code blocks, bold, italic, links and headings are drawn as such, and anything else in a message, including HTML, stays plain text. Each sender has a colour on its name and on a bar beside its messages, the same per harness as in `tt chat`, and an `@mention` of a room member takes that member's colour. Your own messages stay filled without a colour bar. Messages are set further apart and their times are quieter. The side sheet can be made wider or narrower by dragging its left edge or with the arrow keys while the edge is focused; the width is kept for the tab.
 
+### Fixed
+
+- Scratch try scenarios that open Chrome pass `--use-mock-keychain` and `--password-store=basic`, and keep the browser profile inside the scratch directory. A scratch `HOME` has no "Chrome Safe Storage" keychain entry, and macOS was asking for one on every launch.
+
 ## [0.51.2] — 2026-12-07
 
 Full notes: [`docs/releases/0.51.2.md`](docs/releases/0.51.2.md).

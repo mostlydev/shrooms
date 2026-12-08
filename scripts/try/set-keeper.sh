@@ -107,8 +107,11 @@ try {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AGENT_BROWSER_")));
     const executable = process.env.ROOMS_TRY_CHROME ??
       (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "");
+    const { pathToFileURL } = await import("node:url");
+    const { agentBrowserScratchArgs } = await import(pathToFileURL(process.env.TRY_CLONE + "/scripts/try/chrome-launch.mjs").href);
     const flags = ["--config", config, "--namespace", path.basename(process.env.TRY_WORK), "--session", "set-approval",
-      "--headed", "false", ...(executable ? ["--executable-path", executable] : [])];
+      "--headed", "false", ...agentBrowserScratchArgs(process.env.TRY_WORK),
+      ...(executable ? ["--executable-path", executable] : [])];
     const run = async (...args) => (await promisify(execFile)("agent-browser", [...flags, ...args], { env, timeout: 30_000 })).stdout.trim();
     const label = headless === "approve" ? "Approve" : "Decline";
     let interaction;

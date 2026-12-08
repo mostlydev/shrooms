@@ -242,7 +242,9 @@ async function browserCheck(portalHandle, expectedWorker, expectedToken, expecte
   const sockets = path.join(scratch, "b");
   fs.mkdirSync(sockets, { mode: 0o700 });
   env.AGENT_BROWSER_SOCKET_DIR = sockets;
-  const flags = ["--config", config, "--namespace", "held", "--session", "p", "--headed", "false"];
+  const { agentBrowserScratchArgs } = await import("./chrome-launch.mjs");
+  const flags = ["--config", config, "--namespace", "held", "--session", "p", "--headed", "false",
+    ...agentBrowserScratchArgs(scratch)];
   if (process.env.ROOMS_TRY_CHROME) flags.push("--executable-path", process.env.ROOMS_TRY_CHROME);
   const ab = async (...args) => (await runFile(browser, [...flags, ...args], { env, timeout: 25_000 })).stdout.trim();
   const evalPage = async expr => JSON.parse(await ab("eval", expr));
