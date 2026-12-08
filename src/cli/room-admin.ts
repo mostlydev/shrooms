@@ -358,7 +358,7 @@ export const GOAL_USAGE = [
   "tt goal add <brief> --done-when CRITERION --set <set> [--stdin]",
   "tt goal list [--all] [--in ROOM | --set <set>]",
   "tt goal show <G<N> | SG<N>> [--in ROOM]",
-  "tt goal confirm <G<N>...> [--in ROOM]",
+  "tt goal confirm <G<N>...|all> [--in ROOM]",
   "tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]",
   "tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]"
 ].join("\n");
@@ -447,7 +447,7 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
 
   const identity = deriveCliIdentity(parsed);
   if (action === "confirm") {
-    if (setName || !args.length) throw new Error("Use tt goal confirm G1 [G2 ...] [--in ROOM].");
+    if (setName || !args.length) throw new Error("Use tt goal confirm G1 [G2 ...] or tt goal confirm all [--in ROOM].");
     const room_id = briefTarget(runtime, parsed, undefined).room_id;
     const confirmed = runtime.commands.confirmGoals(identity, { room_id, goal_ids: args });
     printResult(parsed, { room_id, confirmed }, () => formatReconfirmed(confirmed));
@@ -525,10 +525,10 @@ export async function handleLiaisonCommand(runtime: Runtime, parsed: ParsedComma
   throw new Error("Usage: tt liaison set <agent> | clear [--in ROOM]");
 }
 
-export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...> | withdraw <id> <reason> [--in ROOM] [--stdin]";
+export const BLOCKER_USAGE = "tt blocker add <facts and question> [--goal G<N>] | list [--all] | confirm <B<N>...|all> | withdraw <id> <reason> [--in ROOM] [--stdin]";
 
 export function formatReconfirmed(ids: string[]): string {
-  return ids.length ? `Reconfirmed ${ids.join(", ")}.` : "No listed items need reconfirmation.";
+  return ids.length ? `Reconfirmed ${compactOpenItems(ids)}.` : "No listed items need reconfirmation.";
 }
 
 export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
@@ -543,7 +543,7 @@ export async function handleBlockerCommand(runtime: Runtime, parsed: ParsedComma
   }
   const identity = deriveCliIdentity(parsed);
   if (action === "confirm") {
-    if (!rest.length) throw new Error("Use tt blocker confirm B1 [B2 ...] [--in ROOM].");
+    if (!rest.length) throw new Error("Use tt blocker confirm B1 [B2 ...] or tt blocker confirm all [--in ROOM].");
     const confirmed = runtime.commands.confirmBlockers(identity, { room_id: room.room_id, blocker_ids: rest });
     printResult(parsed, { room_id: room.room_id, confirmed }, () => formatReconfirmed(confirmed));
     return;

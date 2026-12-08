@@ -520,10 +520,13 @@ test("resuming with open work queues one summary to the designated keeper", asyn
   f.service.joinPath(join);
   await f.service.flushWakes();
   expect(f.requests).toHaveLength(1);
-  expect(f.requests[0].text).toContain("Room resumed. Reconfirm or close open work: G1, B1.");
+  expect(f.requests[0].text).toContain("Room resumed. Review 1 open blocker in /blockers.");
   expect(f.rows()).toMatchObject([{ event_seq: f.service.getRoomReconfirmation(f.roomId).restart_seq }]);
-  f.service.confirmGoals({ room_id: f.roomId, agent_id: MEMBER, goal_ids: ["G1"] });
   f.service.confirmBlockers({ room_id: f.roomId, agent_id: MEMBER, blocker_ids: ["B1"] });
+  f.service.leaveRoom({ room_id: f.roomId, agent_id: MEMBER });
+  f.service.joinPath(join);
+  await f.service.flushWakes();
+  expect(f.requests).toHaveLength(1);
   f.service.closeGoal({ room_id: f.roomId, agent_id: MEMBER, goal_id: "G1", status: "done", evidence: "Clean build." });
   f.service.withdrawBlocker({ room_id: f.roomId, agent_id: MEMBER, blocker_id: "B1", reason: "Builder was available." });
   await f.service.flushWakes();

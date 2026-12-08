@@ -23,52 +23,35 @@ reader=(--agent human:fixture-reader)
 tt join "${author[@]}" >/dev/null
 tt goal add "Check the build" --done-when "A clean checkout builds" "${author[@]}" >/dev/null
 tt goal add "Review the notes" --done-when "The steps match the build" "${author[@]}" >/dev/null
+tt goal close G2 done "Notes match the build." "${author[@]}" >/dev/null
 tt blocker add "Is a clean build machine available?" --goal G1 "${author[@]}" >/dev/null
 tt leave "${author[@]}" >/dev/null
 
-echo "Forgotten room: the first join marks G1, G2 and B1 for reconfirmation."
+echo "First resume: only B1 needs review. Goals stay open/done respectively."
 tt join "${reader[@]}"
-echo "Repeat join: expect no Open line and no extra restart."
-tt join "${reader[@]}"
-tt goal confirm G1 G2 "${reader[@]}"
-tt blocker confirm B1 "${reader[@]}"
-echo "Another member returns while the reader is live: no item is flagged."
-tt join "${author[@]}"
-tt leave "${author[@]}" >/dev/null
-tt join "${author[@]}"
-tt leave "${author[@]}" >/dev/null
+tt blocker confirm all "${reader[@]}" | grep -F "Reconfirmed B1."
+tt goal confirm all "${reader[@]}" | grep -F "No listed items need reconfirmation."
+tt blocker add "Is the new test runner available?" "${reader[@]}" >/dev/null
 tt leave "${reader[@]}" >/dev/null
 
-tt down --timeout 0s "${reader[@]}" >/dev/null
-# rooms up reopens a down room before checking launch availability. With an
-# empty home and no harness executables, the isolated room opens without a worker.
-node_bin=$(node -p process.execPath)
-mkdir -p "$TRY_WORK/reconfirm-home"
-if env -i HOME="$TRY_WORK/reconfirm-home" PATH="/usr/bin:/bin" \
-    TALKING_STICK_DATA_DIR="$TRY_WORK/data" TT_SERVER_STATE_DIR="$TRY_WORK/server" \
-    TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1 \
-    "$node_bin" "$TRY_CLONE/dist/cli.js" up --headless --agents opencode "${reader[@]}" --text; then
-  echo "FAIL: the isolated up unexpectedly started a worker." >&2
-  exit 1
-fi
-echo "After rooms up, expect G1, G2 and B1 to need reconfirmation again."
-tt goal list
-tt blocker list
-"$TRY_WORK/bin/tt" events --target any --json | node --input-type=module -e '
-  let input = ""; for await (const chunk of process.stdin) input += chunk;
-  const events = JSON.parse(input).events;
-  const restarts = events.filter(event => ["room_resumed", "room_reopened"].includes(event.event_type));
-  if (restarts.map(event => event.event_type).join(",") !== "room_resumed,room_reopened") {
-    throw new Error("Expected exactly one resume followed by one reopen.");
-  }
-  console.log("Restart events: room_resumed, room_reopened.");
+echo "Second resume: B1 stays open without a flag and only B2 needs review."
+tt join "${reader[@]}"
+"$TRY_WORK/bin/tt" goal list --all --json | node -e '
+  const {goals}=JSON.parse(require("node:fs").readFileSync(0));
+  if(goals.length!==2 || goals[0].status!=="open" || goals[1].status!=="done" || goals.some(g=>g.needs_reconfirm)) process.exit(1);
 '
+"$TRY_WORK/bin/tt" blocker list --json | node -e '
+  const {blockers}=JSON.parse(require("node:fs").readFileSync(0));
+  if(blockers.length!==2 || blockers[0].needs_reconfirm || !blockers[1].needs_reconfirm || blockers.some(b=>b.closed_at)) process.exit(1);
+'
+tt leave "${reader[@]}" >/dev/null
 
 cat <<'TEXT'
-In chat, look for “3 to reconfirm” in the footer and “(reconfirm)” on both goals in /goals.
-Open /blockers. The B1 row says “(reconfirm)” and the header shows “c confirm”.
-Press c. B1 stays open with its flag cleared and the footer drops to “2 to reconfirm”.
-Press Esc and type /goals confirm G1 G2. Expect “Reconfirmed G1, G2.” The footer count disappears.
-Fail if a repeat join creates a restart, the footer fails to count down, or confirmation closes an item.
+In chat, look for two historical notices ending “Review 1 open blocker in /blockers.”
+The chat join does not print a third notice about B2. In /goals all, G1 is open and
+G2 stays done, neither flagged. In /blockers, B1 is open without the flag and
+only B2 needs reconfirmation. Press Esc if a panel is open, then enter
+/blockers confirm all. Expect “Reconfirmed B2.” B2 stays open.
+Fail if chat repeats the same review notice, flags goals, or closes a blocker.
 Type /quit to exit, then remove the printed scratch path.
 TEXT

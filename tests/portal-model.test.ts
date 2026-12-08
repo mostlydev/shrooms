@@ -81,7 +81,7 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
     plan: { panes: [], workers: [] } });
   const beta = makeRoomFolder("beta");
   const pendingRoom = service.joinPath({ context_path: beta, agent_id: "grok:beta" }).room_id;
-  const reconfirmGoal = service.addGoal({ room_id: pendingRoom, agent_id: "grok:beta", brief: "Keep work?", completion_criterion: "Decision" });
+  const retainedGoal = service.addGoal({ room_id: pendingRoom, agent_id: "grok:beta", brief: "Keep work?", completion_criterion: "Decision" });
   service.leaveRoom({ room_id: pendingRoom, agent_id: "grok:beta" });
   service.joinPath({ context_path: beta, agent_id: "grok:beta", resume_if_idle: true });
 
@@ -160,9 +160,10 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
   expect(snapshot.needs.map(({ kind, subject_id, actions, informational }) => ({ kind, subject_id, actions, informational }))).toEqual([
     { kind: "blocker", subject_id: blocker.blocker_id, actions: ["blocker.answer"], informational: false },
     { kind: "held_worker", subject_id: "held", actions: ["worker.resume"], informational: false },
-    { kind: "reconfirm", subject_id: reconfirmGoal.goal_id, actions: ["goal.confirm"], informational: false },
     { kind: "lost_agent", subject_id: "claude:lost", actions: [], informational: true }
   ]);
+  expect(service.getGoal({ room_id: pendingRoom, goal_id: retainedGoal.goal_id })).toMatchObject({ status: "open" });
+  expect(service.getRoomReconfirmation(pendingRoom).goals).toEqual([]);
   expect(JSON.stringify(snapshot)).not.toContain("Full text stays in history");
 });
 

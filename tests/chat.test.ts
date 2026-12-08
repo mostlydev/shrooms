@@ -4260,13 +4260,14 @@ test("/handoff labels the current logbook and /handoff clear leaves an empty vie
   }
 });
 
-test("chat shows the reconfirm count and c confirms the selected blocker without closing it", async () => {
+test("chat offers blocker review and batch confirmation without flagging goals", async () => {
   const { root, service } = setupService({ processLivenessChecker: () => "alive" });
   const writer = "codex:fixture-writer";
   const { room_id } = service.joinPath({ context_path: root, agent_id: writer });
   service.addGoal({ room_id, agent_id: writer, brief: "Check the build", completion_criterion: "Build passes" });
   service.addGoal({ room_id, agent_id: writer, brief: "Review the notes", completion_criterion: "Notes match the build" });
   service.addBlocker({ room_id, agent_id: writer, body: "Can we build?" });
+  service.addBlocker({ room_id, agent_id: writer, body: "Can we test?" });
   service.leaveRoom({ room_id, agent_id: writer });
   const input = new PassThrough();
   const output = Object.assign(new PassThrough(), { columns: 55, rows: 28 });
@@ -4279,20 +4280,25 @@ test("chat shows the reconfirm count and c confirms the selected blocker without
     terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
   });
   try {
-    await until(() => bytes.includes("3 to reconfirm"));
+    await until(() => bytes.includes("Review 2 open blockers in /blockers."));
+    expect(bytes).toContain("2 to reconfirm");
     input.write("/goals\r");
-    await until(() => bytes.includes("G2 (reconfirm)"));
+    await until(() => bytes.includes("Review the notes"));
+    expect(bytes).not.toContain("G2 (reconfirm)");
     input.write("/blockers\r");
     await until(() => bytes.includes("B1 (reconfirm)"));
     expect(bytes).toContain("c confirm");
     input.write("c");
-    await until(() => bytes.includes("2 to reconfirm"));
-    expect(service.listBlockers({ room_id })).toMatchObject([{ blocker_id: "B1", closed_at: null }]);
-    expect(service.getRoomReconfirmation(room_id).blockers).toEqual([]);
+    await until(() => bytes.includes("1 to reconfirm"));
+    expect(service.listBlockers({ room_id })).toMatchObject([{ blocker_id: "B1", closed_at: null }, { blocker_id: "B2", closed_at: null }]);
+    expect(service.getRoomReconfirmation(room_id).blockers).toEqual(["B2"]);
     input.write("\u001b");
     await new Promise(resolve => setTimeout(resolve, 60));
-    input.write("/goals confirm G1 G2\r");
-    await until(() => bytes.includes("Reconfirmed G1, G2."));
+    input.write("/blockers confirm all\r");
+    await until(() => bytes.includes("Reconfirmed B2."));
+    expect(service.getRoomReconfirmation(room_id).blockers).toEqual([]);
+    input.write("/goals confirm all\r");
+    await until(() => bytes.includes("No listed items need reconfirmation."));
     expect(service.listGoals({ room_id })).toHaveLength(2);
     expect(service.getRoomReconfirmation(room_id).goals).toEqual([]);
   } finally {

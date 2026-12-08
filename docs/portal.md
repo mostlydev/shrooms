@@ -119,7 +119,7 @@ From the room sheet, **Needs attention** takes you to the room’s first need. S
 | **Blocker** | An agent needs a decision from you. | **Answer** opens a reply box in place (Enter sends, Shift+Enter adds a line, Escape or clearing cancels). Long text expands on demand. |
 | **Held** | A headless worker stopped and is waiting, for example to be signed in again. | Fix the cause the line names, then **Resume**. The worker keeps its session. |
 | **Held · missing its folder** | The worker's project folder is gone. | Put the folder back, or stop and remove the worker. |
-| **Reconfirm** | A goal or blocker predates a restart. | **Keep** it if it still applies. |
+| **Reconfirm** | A previously unconfirmed blocker predates a restart. | **Keep** it if it still applies. |
 | **Long tool**, **Waiting input** | A worker has been busy, or has had messages queued, for longer than usual. | Look at the room. **Restart** if it is stuck. |
 | **Lost** | A member's session ended. This is for information. | Nothing, unless you want it back: add a member. |
 | **Bring room up** | A worker started while its room was down. | Confirm to reopen the room and restart that worker in the same session. |

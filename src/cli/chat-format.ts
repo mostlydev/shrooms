@@ -397,10 +397,12 @@ function describeSystemEvent(
     case "room_down_cancelled":
       return "Room shutdown cancelled";
     case "room_reopened":
+    case "room_resumed": {
+      if (event.payload?.blocker_review_count && event.payload.body) return sanitizeChatText(event.payload.body);
+      if (event.event_type === "room_resumed") return "Room resumed";
       return event.reason === "explicit_join" || event.payload?.body === "explicit_join"
         ? `Room reopened by ${sanitizeChatText(name(event.from_agent_id))}` : "Room reopened";
-    case "room_resumed":
-      return "Room resumed · check /goals and /blockers";
+    }
     case "goal_confirmed":
       return event.goal ? `${event.goal.goal_id} reconfirmed · /goals` : null;
     case "blocker_confirmed":
