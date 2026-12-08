@@ -40,6 +40,11 @@ import { resolveInstructionPaths } from "../instructions.js";
 import { loadRoleDefinitions, parseRoleDefinitionsDetailed, stripRolesSection, effectiveSharedInstructions } from "../role-definitions.js";
 import { applyRoleDraft, previewRoleDraft } from "./role-draft.js";
 import { editTextInTerminal, ExternalEditorError } from "./external-editor.js";
+import {
+  CLOSED_GROUP, createGoalsPanel, goalEditorTemplate, goalReaderPage, moveGoalsSelection, parseGoalEditorText,
+  refreshGoalsPanel, renderGoalsPanel, selectGoal, selectedGoal, setClosedExpanded, type GoalsPanel
+} from "./goals-panel.js";
+import type { RoomGoal } from "../types.js";
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import { insideNestedRepository, isWithinOrSame, resolveContextPath } from "../path-resolution.js";
 import { createMemberMenu, memberMenuKey, renderMemberMenu, type MemberMenu } from "./member-menu.js";
@@ -924,7 +929,7 @@ export async function runChatSession(
       print(rows.map(item => `${reconfirmLabel(item.blocker_id, item.needs_reconfirm)} · ${sanitizeChatText(item.body)}`).join("\n") + "\n/resolve ID <answer>");
       return;
     }
-    if (roomTree || memberMenu || rolesPanel || setPanel || keeperPicker) { print("Close the current menu first."); return; }
+    if (roomTree || memberMenu || rolesPanel || setPanel || keeperPicker || goalsPanel) { print("Close the current menu first."); return; }
     blockersPanel = { rows, selected: 0, offset: 0, reading: false };
     editor.setModal(key => {
       if (!blockersPanel) return;
@@ -965,6 +970,154 @@ export async function runChatSession(
           page.start + (key === "up" || key === "page_up" ? -step : step)));
       }
       redraw();
+    });
+    redraw();
+  };
+  let goalsPanel: GoalsPanel | null = null;
+  let goalsBusy = false;
+  const errorText = (error: unknown) => sanitizeChatText(error instanceof Error ? error.message : String(error));
+  const readGoals = () => ({
+    goals: runtime.commands.listGoals({ room_id: roomId, all: true }),
+    blockers: runtime.commands.listBlockers({ room_id: roomId, all: true })
+  });
+  const refreshGoals = () => {
+    if (!goalsPanel) return;
+    const { goals, blockers } = readGoals();
+    refreshGoalsPanel(goalsPanel, goals, blockers);
+  };
+  const closeGoalWith = (goalId: string, status: "done" | "failed" | "withdrawn", evidence: string) => {
+    const goal = runtime.commands.closeGoal(identity, { room_id: roomId, goal_id: goalId, status, evidence });
+    refreshStrip();
+    return goal;
+  };
+  // Add or edit a goal in $VISUAL/$EDITOR. The edit sends the text it started
+  // from, so a goal someone else changed meanwhile is never overwritten.
+  const editGoalText = async (goal?: RoomGoal) => {
+    if (!goalsPanel || goalsBusy) return;
+    goalsBusy = true;
+    let notice: string | undefined;
+    try {
+      const template = goalEditorTemplate(goal);
+      const edited = parseGoalEditorText(await editTextInTerminal(template, externalTerminal(), { name: goal ? `${goal.goal_id}.md` : "goal.md" }));
+      if (!edited.brief) { notice = goal ? `${goal.goal_id} unchanged.` : "No goal added."; return; }
+      if (!goal) {
+        if (!edited.completion_criterion) throw new Error("Write what done looks like under # Done when; no goal was added");
+        const added = runtime.commands.addGoal(identity, { room_id: roomId, brief: edited.brief, completion_criterion: edited.completion_criterion });
+        refreshStrip();
+        refreshGoals();
+        if (goalsPanel) selectGoal(goalsPanel, added.goal_id);
+        notice = `Added ${added.goal_id}.`;
+        return;
+      }
+      if (!edited.completion_criterion) throw new Error(`Keep a # Done when criterion; ${goal.goal_id} was not changed`);
+      const updated = runtime.commands.updateGoal(identity, { room_id: roomId, goal_id: goal.goal_id,
+        brief: edited.brief, completion_criterion: edited.completion_criterion,
+        expected_brief: goal.brief, expected_completion_criterion: goal.completion_criterion });
+      notice = updated.brief === goal.brief && updated.completion_criterion === goal.completion_criterion
+        ? `${goal.goal_id} unchanged.` : `Edited ${goal.goal_id}.`;
+    } catch (error) {
+      notice = `! ${errorText(error).replace(/[.!?]+$/, "")}.`;
+    } finally {
+      goalsBusy = false;
+      refreshGoals();
+      if (goalsPanel) goalsPanel.notice = notice;
+      redraw();
+    }
+  };
+  const openGoals = (args: string) => {
+    const arg = args.trim();
+    const confirm = /^confirm\s+(.+)$/.exec(arg);
+    if (confirm) {
+      const confirmed = runtime.commands.confirmGoals(identity, { room_id: roomId, goal_ids: confirm[1].split(/\s+/) });
+      refreshStrip();
+      print(formatReconfirmed(confirmed));
+      return;
+    }
+    const closing = /^close\s+(G[1-9]\d*)\s+(done|failed|withdrawn)\s+([\s\S]+)$/i.exec(arg);
+    if (closing) {
+      const goal = closeGoalWith(closing[1], closing[2].toLowerCase() as "done" | "failed" | "withdrawn", closing[3].trim());
+      refreshGoals();
+      print(`Closed ${goal.goal_id} as ${goal.status}.`);
+      return;
+    }
+    if (/^close\b/i.test(arg)) { print("Use /goals close ID done|failed|withdrawn <evidence or reason>."); return; }
+    if (arg && arg !== "all" && arg !== "--all") {
+      print("Usage: /goals [all | close ID done|failed|withdrawn <evidence> | confirm ID… | confirm all]");
+      return;
+    }
+    const all = arg === "all" || arg === "--all";
+    if (!editor) {
+      const goals = runtime.commands.listGoals({ room_id: roomId, all });
+      if (!goals.length) {
+        print(all ? "No goals in this room." : "No open goals in this room. Use /goals all to include closed goals.");
+        return;
+      }
+      const heading = all ? `Goals (${goals.length}):` : `Open goals (${goals.length}):`;
+      const lines = goals.map((goal) => {
+        const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
+        const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
+        return `  ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${link} (${goal.status}) · ${brief}`;
+      });
+      print([heading, ...lines].join("\n"));
+      return;
+    }
+    if (modalActive()) { print("Close the current menu first."); return; }
+    const { goals, blockers } = readGoals();
+    goalsPanel = createGoalsPanel(goals, blockers, all);
+    editor.setModal(key => {
+      if (!goalsPanel || goalsBusy) return;
+      const panel = goalsPanel;
+      panel.notice = undefined;
+      const goal = selectedGoal(panel);
+      const close = () => {
+        goalsPanel = null;
+        editor?.setModal(null);
+      };
+      if (panel.choosing) {
+        // d / f / w arrive through the text handler below; Esc cancels.
+        if (key === "escape") panel.choosing = false;
+        redraw();
+        return;
+      }
+      if (key === "escape") {
+        if (panel.reading) { panel.reading = false; panel.offset = 0; }
+        else close();
+      } else if (key === "all") {
+        void editGoalText();
+        return;
+      } else if (key === "edit" && goal?.status === "open") {
+        void editGoalText(goal);
+        return;
+      } else if (key === "confirm" && goal?.status === "open") {
+        panel.choosing = true;
+      } else if (key === "enter" && panel.selected === CLOSED_GROUP) {
+        setClosedExpanded(panel, !panel.expanded);
+      } else if (key === "enter" && goal && !panel.reading) {
+        panel.reading = true;
+        panel.offset = 0;
+      } else if (!panel.reading && (key === "up" || key === "down")) {
+        moveGoalsSelection(panel, key === "up" ? -1 : 1);
+      } else if (!panel.reading && (key === "left" || key === "right") && panel.selected === CLOSED_GROUP) {
+        setClosedExpanded(panel, key === "right");
+      } else if (panel.reading && (key === "up" || key === "down" || key === "page_up" || key === "page_down")) {
+        const page = goalReaderPage(panel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext());
+        const step = key === "up" || key === "down" ? 1 : page.pageSize;
+        panel.offset = Math.max(0, Math.min(page.total - page.pageSize,
+          page.start + (key === "up" || key === "page_up" ? -step : step)));
+      }
+      redraw();
+    }, (text) => {
+      // While choosing an outcome, d / f / w pick it; nothing else is typed.
+      const panel = goalsPanel;
+      if (!panel?.choosing || goalsBusy) return false;
+      const status = ({ d: "done", f: "failed", w: "withdrawn" } as const)[text.toLowerCase() as "d" | "f" | "w"];
+      const goal = selectedGoal(panel);
+      if (!status || !goal) return false;
+      goalsPanel = null;
+      editor?.setModal(null);
+      editor?.setDraft(`/goals close ${goal.goal_id} ${status} `);
+      redraw();
+      return true;
     });
     redraw();
   };
@@ -1104,10 +1257,11 @@ export async function runChatSession(
   const panelHeight = () => Math.max(3, dimensions().rows - 7 - renderAttention(attention, dimensions().columns - 1, dimensions().rows, formatContext()).lines.length);
   const modalActive = () =>
     chatManagement !== null || roomTree !== null || memberMenu !== null || rolesPanel !== null || blockersPanel !== null || setPanel !== null ||
-    keeperPicker !== null;
+    keeperPicker !== null || goalsPanel !== null;
   const rolesPanelLines = () => chatManagement ? renderChatManagement(chatManagement, panelHeight(), formatContext()) : roomTree ? roomTree.render(panelHeight(), resolvedTreeRoom(), Boolean(formatContext().color)) : memberMenu ? renderMemberMenu(memberMenu, panelHeight(), nameOf, { ...formatContext(), lost: new Map(lostMembers.map((member) => [member.agent_id, lostMemberLabel(member)])) }) : rolesPanel
     ? renderRolesEditor(rolesPanel, formatContext(), panelHeight(), Math.max(1, dimensions().columns - 1))
     : blockersPanel ? renderBlockersMenu(blockersPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
+    : goalsPanel ? renderGoalsPanel(goalsPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : setPanel ? renderSetPanel(setPanel, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : keeperPicker ? renderKeeperPicker(keeperPicker, panelHeight(), Math.max(1, dimensions().columns - 1), formatContext())
     : undefined;
@@ -1143,6 +1297,36 @@ export async function runChatSession(
     editor?.setModal(onRolesKey);
     redraw();
   };
+  // Hands the terminal to $VISUAL/$EDITOR and takes it back afterwards.
+  const externalTerminal = () => ({
+    suspend: () => {
+      externalEditorActive = true;
+      if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
+      if (inline) eraseComposer();
+      output.write("\u001b[?2026l\u001b[?2004l\u001b[?1004l\u001b[?1000l\u001b[?1006l\u001b[?25h" + ENHANCED_KEYS_OFF + (fullscreen ? "\u001b[?1049l" : ""));
+      readTracker.resetVisible();
+      mouseActive = false;
+      editor?.suspend();
+    },
+    resume: () => {
+      externalEditorActive = false;
+      if (closed) return;
+      output.write((fullscreen ? "\u001b[?1049h" : "") + "\u001b[?2004h\u001b[?1004h" + ENHANCED_KEYS_ON + (fullscreen && options.mouse ? "\u001b[?1000h\u001b[?1006h" : ""));
+      previousFrame = null;
+      syncMouse();
+      editor?.resume();
+      if (inline) {
+        // The editor may have moved the cursor anywhere on the normal screen.
+        inlineFrame = null;
+        inlineReceiptRows.clear();
+        output.write("\r\n");
+        for (const line of deferredInline.splice(0)) writeInline(line);
+        // Re-establish absolute viewport anchors after an editor moved the cursor.
+        onResize();
+      }
+      redraw();
+    }
+  });
   const editRoleText = async (action: { kind: "edit_role"; name: string } | { kind: "new_role" } | { kind: "edit_instructions" }) => {
     if (!rolesPanel || !editor) return;
     const state = rolesPanel;
@@ -1155,35 +1339,7 @@ export async function runChatSession(
         : action.kind === "edit_role" ? state.definitions.find(d => d.name === action.name)?.text ?? ""
         : stripRolesSection(staged);
       const text = state.rejectedText?.key === editKey ? state.rejectedText.text : initial;
-      const edited = await editTextInTerminal(text, {
-        suspend: () => {
-          externalEditorActive = true;
-          if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
-          if (inline) eraseComposer();
-          output.write("\u001b[?2026l\u001b[?2004l\u001b[?1004l\u001b[?1000l\u001b[?1006l\u001b[?25h" + ENHANCED_KEYS_OFF + (fullscreen ? "\u001b[?1049l" : ""));
-          readTracker.resetVisible();
-          mouseActive = false;
-          editor?.suspend();
-        },
-        resume: () => {
-          externalEditorActive = false;
-          if (closed) return;
-          output.write((fullscreen ? "\u001b[?1049h" : "") + "\u001b[?2004h\u001b[?1004h" + ENHANCED_KEYS_ON + (fullscreen && options.mouse ? "\u001b[?1000h\u001b[?1006h" : ""));
-          previousFrame = null;
-          syncMouse();
-          editor?.resume();
-          if (inline) {
-            // The editor may have moved the cursor anywhere on the normal screen.
-            inlineFrame = null;
-            inlineReceiptRows.clear();
-            output.write("\r\n");
-            for (const line of deferredInline.splice(0)) writeInline(line);
-            // Re-establish absolute viewport anchors after an editor moved the cursor.
-            onResize();
-          }
-          redraw();
-        }
-      }, { name: action.kind === "edit_role" ? `${action.name}.md` : "instructions.md" });
+      const edited = await editTextInTerminal(text, externalTerminal(), { name: action.kind === "edit_role" ? `${action.name}.md` : "instructions.md" });
       editedText = edited;
       if (closed || rolesPanel !== state) return;
       if (action.kind === "new_role" && edited === initial && !state.rejectedText) return;
@@ -2324,31 +2480,7 @@ export async function runChatSession(
         return;
       }
       case "goals": {
-        const arg = args.trim();
-        const confirm = /^confirm\s+(.+)$/.exec(arg);
-        if (confirm) {
-          const confirmed = runtime.commands.confirmGoals(identity, { room_id: roomId, goal_ids: confirm[1].split(/\s+/) });
-          refreshStrip();
-          print(formatReconfirmed(confirmed));
-          return;
-        }
-        if (arg && arg !== "all" && arg !== "--all") {
-          print("Usage: /goals [all | confirm ID… | confirm all]");
-          return;
-        }
-        const all = arg === "all" || arg === "--all";
-        const goals = runtime.commands.listGoals({ room_id: roomId, all });
-        if (!goals.length) {
-          print(all ? "No goals in this room." : "No open goals in this room. Use /goals all to include closed goals.");
-          return;
-        }
-        const heading = all ? `Goals (${goals.length}):` : `Open goals (${goals.length}):`;
-        const lines = goals.map((goal) => {
-          const link = goal.set_goal_id ? ` → ${goal.set_goal_id}` : "";
-          const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
-          return `  ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${link} (${goal.status}) · ${brief}`;
-        });
-        print([heading, ...lines].join("\n"));
+        openGoals(args);
         return;
       }
       case "resolve": {
@@ -3394,7 +3526,8 @@ export async function runChatSession(
           const changed = refreshStrip();
           refreshTree();
           refreshSetPanel();
-          if (changed || headlessChanged || roomTree || setPanel) redraw();
+          refreshGoals();
+          if (changed || headlessChanged || roomTree || setPanel || goalsPanel) redraw();
         } else if (headlessChanged) redraw();
         hydrateReceipts(result.events);
         for (const event of result.events) {

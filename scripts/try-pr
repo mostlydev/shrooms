@@ -120,5 +120,7 @@ echo "When you are done: rm -rf '$work'"
 
 if [ "$open_chat" -eq 1 ]; then
   cd "$work/room"
+  # A scenario may set chat's environment (such as a scripted $VISUAL) in $TRY_WORK/chat.env.
+  if [ -f "$work/chat.env" ]; then set -a; . "$work/chat.env"; set +a; fi
   exec tt chat
 fi

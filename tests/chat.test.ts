@@ -4320,6 +4320,8 @@ test("chat offers blocker review and batch confirmation without flagging goals",
     input.write("/goals\r");
     await until(() => bytes.includes("Review the notes"));
     expect(bytes).not.toContain("G2 (reconfirm)");
+    input.write("\u001b");
+    await new Promise(resolve => setTimeout(resolve, 60));
     input.write("/blockers\r");
     await until(() => bytes.includes("B1 (reconfirm)"));
     expect(bytes).toContain("c confirm");
@@ -4397,5 +4399,72 @@ test.each([true, false])("chat room management (operator: %s) gates archive, res
     input.end();
     await session;
     vi.unstubAllEnvs();
+  }
+});
+
+// Story G37: the operator manages room goals from tt chat; every change goes
+// through the goal service and other clients see the same room events.
+test.each([60, 80, 120])("/goals adds, edits and closes goals at %i columns and Esc leaves no trace", async (columns) => {
+  const { root, service } = setupService();
+  const writer = "codex:goal-writer";
+  const { room_id } = service.joinPath({ context_path: root, agent_id: writer });
+  service.addGoal({ room_id, agent_id: writer, brief: "Check the build", completion_criterion: "Build passes" });
+  const script = path.join(root, "edit.sh");
+  // Writes the next brief from a queue: first an added goal, then an edit.
+  fs.writeFileSync(path.join(root, "briefs"), "Write the goals guide\nWrite the goals and blockers guide\n");
+  fs.writeFileSync(script, `#!/bin/sh
+brief=$(head -n 1 "${root}/briefs"); tail -n +2 "${root}/briefs" > "${root}/briefs.next"; mv "${root}/briefs.next" "${root}/briefs"
+printf '# Brief\\n%s\\n# Done when\\nThe guide is published\\n' "$brief" > "$1"
+`, { mode: 0o755 });
+  vi.stubEnv("VISUAL", script);
+  const input = new PassThrough();
+  const output = Object.assign(new PassThrough(), { columns, rows: 30 });
+  const vt = new Terminal({ cols: columns, rows: 30, allowProposedApi: true, scrollback: 5000 });
+  let bytes = "";
+  output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+  const flush = () => new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
+  const text = () => Array.from({ length: vt.buffer.active.length }, (_, i) => vt.buffer.active.getLine(i)?.translateToString(true) ?? "").join("\n");
+  const session = runChatSession({ runtime: { commands: new TalkingStickCommands(service), close() {} },
+    identity: createChatIdentity("human:op"), room_id, context_path: root, input, output, terminal: true, inline: true,
+    color: false, history: 0, show_turn_events: false, poll_ms: 5 });
+  const pause = () => new Promise(resolve => setTimeout(resolve, 60));
+  try {
+    await until(() => bytes.includes("Type to message the room"));
+    input.write("/goals\r");
+    await until(() => bytes.includes("Goals · 1 open"));
+    input.write("a");
+    await until(() => service.listGoals({ room_id }).length === 2);
+    await until(() => bytes.includes("Added G2."));
+    // The new goal is selected; e edits it with the stale-edit guard.
+    input.write("e");
+    await until(() => service.getGoal({ room_id, goal_id: "G2" }).brief === "Write the goals and blockers guide");
+    await until(() => bytes.includes("Edited G2."));
+    input.write("\r");
+    await until(() => bytes.includes("The guide is published"));
+    input.write("c");
+    await until(() => bytes.includes("Close G2 as: d done"));
+    input.write("d");
+    await pause();
+    input.write("Published at docs/goals.md\r");
+    await until(() => service.getGoal({ room_id, goal_id: "G2" }).status === "done");
+    expect(service.getGoal({ room_id, goal_id: "G2" }).evidence).toBe("Published at docs/goals.md");
+    await until(() => bytes.includes("Closed G2 as done."));
+    // A separate client reads the same events from the room.
+    const events = service.getRecentRoomEvents({ room_id, event_types: ["goal_added", "goal_updated", "goal_closed"], limit: 10 });
+    expect(events.map(event => [event.event_type, (event.from_agent_id ?? "").split(":").slice(0, 2).join(":"), event.goal?.goal_id])).toEqual([
+      ["goal_added", "codex:goal-writer", "G1"], ["goal_added", "human:op", "G2"],
+      ["goal_updated", "human:op", "G2"], ["goal_closed", "human:op", "G2"]]);
+
+    input.write("/goals all\r");
+    await until(() => bytes.includes("▾ 1 closed"));
+    input.write("\u001b");
+    await pause();
+    await flush();
+    expect(text()).not.toContain("closed");
+    expect(text()).not.toContain("a add");
+    expect(text()).not.toContain("Goals · ");
+  } finally {
+    input.end();
+    try { await session; } finally { vi.unstubAllEnvs(); }
   }
 });

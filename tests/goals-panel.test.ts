@@ -1,0 +1,127 @@
+import stringWidth from "string-width";
+import { describe, expect, test } from "vitest";
+import {
+  CLOSED_GROUP, GOALS_LEGEND, createGoalsPanel, goalEditorTemplate, goalReaderLines, goalReferences, goalsPanelRows,
+  moveGoalsSelection, parseGoalEditorText, refreshGoalsPanel, renderGoalsPanel, selectGoal, selectedGoal, setClosedExpanded
+} from "../src/cli/goals-panel.js";
+import type { ChatFormatContext } from "../src/cli/chat-format.js";
+import type { RoomBlocker, RoomGoal } from "../src/types.js";
+
+// Story G37: an operator browses, reads, adds, edits and closes room goals
+// from tt chat, at any terminal width and without color.
+
+const plain = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "");
+const context = (color: boolean): ChatFormatContext => ({ self_agent_id: "human:op", name_of: id => id.split(":")[0],
+  color, show_turn_events: false, now: new Date("2026-12-08T12:00:00Z") });
+
+function goal(id: number, status: RoomGoal["status"], brief: string, extra: Partial<RoomGoal> = {}): RoomGoal {
+  return {
+    goal_id: `G${id}`, room_id: "room", set_goal_id: null, brief, completion_criterion: `Criterion for G${id}`,
+    created_by: "codex:manager", created_at: "2026-12-08T10:00:00Z", status,
+    evidence: status === "open" ? null : `Evidence for G${id}`, closed_by: status === "open" ? null : "human:op",
+    closed_at: status === "open" ? null : "2026-12-08T11:00:00Z", closure_event_seq: status === "open" ? null : id, ...extra
+  };
+}
+
+const goals = [
+  goal(1, "done", "Ship the footer fix"),
+  goal(2, "open", "Make roles survive restarts and new joins across every harness that joins the room"),
+  goal(3, "failed", "Try the old launcher"),
+  goal(4, "open", "Add the goals panel"),
+  goal(5, "withdrawn", "Rename the portal")
+];
+const blockers: RoomBlocker[] = [{ blocker_id: "B1", goal_id: "G4", room_id: "room", author_agent_id: "claude:a",
+  body: "May we change the /goals command?", created_at: "2026-12-08T10:00:00Z", closed_at: null,
+  closed_by_agent_id: null, withdrawal_reason: null, resolution_event_seq: null }];
+
+describe("goals panel list", () => {
+  test("lists open goals first and collapses closed goals under one row", () => {
+    const panel = createGoalsPanel(goals, blockers);
+    expect(goalsPanelRows(panel).map(row => row.kind === "group" ? `group:${row.count}` : row.goal.goal_id))
+      .toEqual(["G2", "G4", "group:3"]);
+    expect(panel.selected).toBe("G2");
+    setClosedExpanded(panel, true);
+    expect(goalsPanelRows(panel).map(row => row.kind === "group" ? "group" : row.goal.goal_id))
+      .toEqual(["G2", "G4", "group", "G1", "G3", "G5"]);
+  });
+
+  test.each([60, 80, 120])("fits %i columns with glyphs, legend and a visible selection", (columns) => {
+    const width = columns - 1;
+    const panel = createGoalsPanel(goals, blockers, true);
+    const lines = renderGoalsPanel(panel, 20, width, context(true));
+    for (const line of lines) expect(stringWidth(plain(line))).toBeLessThanOrEqual(width);
+    const text = lines.map(plain);
+    expect(text[0]).toMatch(/^Goals · 2 open/);
+    expect(text.some(line => line.startsWith("› G2 ○ Make roles"))).toBe(true);
+    expect(text.some(line => line.includes("G1 ✓ Ship the footer fix"))).toBe(true);
+    expect(text.some(line => line.includes("G3 ✗ Try the old launcher"))).toBe(true);
+    expect(text.some(line => line.includes("G5 – Rename the portal"))).toBe(true);
+    expect(text.some(line => line.includes("▾ 3 closed"))).toBe(true);
+    // The selected row uses the shared selection colors.
+    expect(lines.find(line => plain(line).startsWith("› G2"))).toContain("\u001b[1;48;");
+    if (columns >= 80) expect(text[0]).toContain(GOALS_LEGEND);
+    expect(text.at(-1)).toContain("a add");
+  });
+
+  test("without color, status reads from glyphs and the legend alone", () => {
+    const lines = renderGoalsPanel(createGoalsPanel(goals, blockers, true), 20, 99, context(false));
+    expect(lines.join("\n")).not.toContain("\u001b[");
+    expect(lines[0]).toBe(`Goals · 2 open  ${GOALS_LEGEND}`);
+    expect(lines).toContain("  G3 ✗ Try the old launcher");
+  });
+
+  test("selection follows its goal across refreshes and closing", () => {
+    const panel = createGoalsPanel(goals, blockers);
+    moveGoalsSelection(panel, 1);
+    expect(panel.selected).toBe("G4");
+    refreshGoalsPanel(panel, [goal(6, "open", "A new goal"), ...goals], blockers);
+    expect(panel.selected).toBe("G4");
+    // G4 closes elsewhere while collapsed: the row at the same place is chosen.
+    refreshGoalsPanel(panel, goals.map(item => item.goal_id === "G4" ? goal(4, "done", "Add the goals panel") : item), blockers);
+    expect(panel.selected).toBe(CLOSED_GROUP);
+    moveGoalsSelection(panel, 5);
+    expect(panel.selected).toBe(CLOSED_GROUP);
+  });
+
+  test("collapsing the closed group moves a hidden selection onto the group", () => {
+    const panel = createGoalsPanel(goals, blockers, true);
+    moveGoalsSelection(panel, 3);
+    expect(selectedGoal(panel)?.goal_id).toBe("G1");
+    setClosedExpanded(panel, false);
+    expect(panel.selected).toBe(CLOSED_GROUP);
+  });
+});
+
+describe("goal reader", () => {
+  test("shows the full goal, its closure, linked blockers, PR links and unverified mentions", () => {
+    const linked = goal(4, "done", "Add the goals panel (see #512)", {
+      evidence: "Merged https://github.com/mostlydev/shrooms/pull/514 and fixed #37's notes; color #fff stays.",
+      set_goal_id: "SG2"
+    });
+    const panel = createGoalsPanel([linked], blockers);
+    expect(panel.selected).toBe(CLOSED_GROUP);
+    selectGoal(panel, "G4");
+    expect(panel.expanded).toBe(true);
+    const text = goalReaderLines(panel, 59, context(false));
+    expect(text[0]).toMatch(/^G4 ✓ done · set by codex · .* · → SG2$/);
+    expect(text).toEqual(expect.arrayContaining(["Brief", "Add the goals panel (see #512)", "Done when", "Criterion for G4",
+      "Blockers", "B1 (open) · May we change the /goals command?", "Pull requests", "https://github.com/mostlydev/shrooms/pull/514"]));
+    expect(text.some(line => line.startsWith("Closed done by human"))).toBe(true);
+    expect(text.at(-1)).toBe("Mentions (not verified as PRs): #512 #37");
+    for (const line of text) expect(stringWidth(line)).toBeLessThanOrEqual(59);
+  });
+
+  test("bare #N text is only a mention; URLs and anchors are not", () => {
+    expect(goalReferences(["See #12 and https://example.com/a#34", "issue#56 #78", null])).toEqual({ links: [], mentions: ["#12", "#78"] });
+  });
+});
+
+describe("goal editor text", () => {
+  test("round-trips the brief and criterion and ignores comment lines", () => {
+    const template = goalEditorTemplate(goal(2, "open", "Line one\nLine two"));
+    expect(template).toContain("# Editing G2.");
+    expect(parseGoalEditorText(template)).toEqual({ brief: "Line one\nLine two", completion_criterion: "Criterion for G2" });
+    expect(parseGoalEditorText(goalEditorTemplate())).toEqual({ brief: "", completion_criterion: "" });
+    expect(parseGoalEditorText("# brief\n  New brief  \n# DONE WHEN\nIt builds\n# note\n")).toEqual({ brief: "New brief", completion_criterion: "It builds" });
+  });
+});
