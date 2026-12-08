@@ -1,7 +1,7 @@
 import stringWidth from "string-width";
 import { describe, expect, test } from "vitest";
 import {
-  CLOSED_GROUP, GOALS_LEGEND, createGoalsPanel, goalEditorTemplate, goalReaderLines, goalReferences, goalsPanelRows,
+  CLOSED_GROUP, GOALS_LEGEND, createGoalsPanel, goalEditorChanges, goalEditorTemplate, goalReaderLines, goalReferences, goalsPanelRows,
   moveGoalsSelection, parseGoalEditorText, refreshGoalsPanel, renderGoalsPanel, selectGoal, selectedGoal, setClosedExpanded
 } from "../src/cli/goals-panel.js";
 import type { ChatFormatContext } from "../src/cli/chat-format.js";
@@ -147,6 +147,17 @@ describe("goal editor text", () => {
     const criterion = document.text.replace("- links work", "- links and images work");
     expect(parseGoalEditorText(document, criterion)).toEqual({
       brief: tricky.brief, completion_criterion: tricky.completion_criterion.replace("links work", "links and images work") });
+  });
+
+  test("editing only the brief leaves a CRLF criterion's stored bytes alone", () => {
+    const crlf = goal(3, "open", "Old brief", { completion_criterion: "Line one\r\nLine two\r\n\r\nLine four" });
+    const document = goalEditorTemplate(crlf, "t3");
+    expect(parseGoalEditorText(document, document.text).completion_criterion).toBe(crlf.completion_criterion);
+    expect(goalEditorChanges(document, document.text)).toEqual({});
+    expect(goalEditorChanges(document, document.text.replace("Old brief", "New brief"))).toEqual({ brief: "New brief" });
+    // An editor that rewrites every line ending to CRLF still changes only what was edited.
+    const rewritten = document.text.replace("Old brief", "New brief").replace(/\r?\n/g, "\r\n");
+    expect(goalEditorChanges(document, rewritten)).toEqual({ brief: "New brief" });
   });
 
   test("a removed, repeated or reordered marker changes nothing", () => {

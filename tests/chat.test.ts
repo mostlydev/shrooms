@@ -4475,3 +4475,42 @@ awk -v b="$brief" -v c="The guide is published" 'f==1{print b; f=0; next} f==2{p
     try { await session; } finally { vi.unstubAllEnvs(); }
   }
 });
+
+test("/goals editing only a brief keeps a CRLF criterion's bytes and still sends both expected values", async () => {
+  const { root, service } = setupService();
+  const writer = "codex:goal-writer";
+  const { room_id } = service.joinPath({ context_path: root, agent_id: writer });
+  const criterion = "Line one\r\nLine two\r\n\r\nLine four";
+  service.addGoal({ room_id, agent_id: writer, brief: "Old brief", completion_criterion: criterion });
+  const script = path.join(root, "edit.sh");
+  fs.writeFileSync(script, `#!/bin/sh
+awk '{ sub(/^Old brief$/, "New brief"); print }' "$1" > "$1.new" && mv "$1.new" "$1"
+`, { mode: 0o755 });
+  vi.stubEnv("VISUAL", script);
+  const commands = new TalkingStickCommands(service);
+  const update = vi.spyOn(commands, "updateGoal");
+  const input = new PassThrough();
+  const output = Object.assign(new PassThrough(), { columns: 80, rows: 30 });
+  let bytes = "";
+  output.on("data", chunk => { bytes += chunk.toString(); });
+  const session = runChatSession({ runtime: { commands, close() {} },
+    identity: createChatIdentity("human:op"), room_id, context_path: root, input, output, terminal: true, inline: true,
+    color: false, history: 0, show_turn_events: false, poll_ms: 5 });
+  try {
+    await until(() => bytes.includes("Type to message the room"));
+    input.write("/goals\r");
+    await until(() => bytes.includes("Goals · 1 open"));
+    input.write("e");
+    await until(() => bytes.includes("Edited G1."));
+    expect(update).toHaveBeenCalledTimes(1);
+    const sent = update.mock.calls[0][1];
+    expect(sent).toMatchObject({ goal_id: "G1", brief: "New brief", expected_brief: "Old brief", expected_completion_criterion: criterion });
+    expect(sent).not.toHaveProperty("completion_criterion");
+    expect(service.getGoal({ room_id, goal_id: "G1" })).toMatchObject({ brief: "New brief", completion_criterion: criterion });
+    const [event] = service.getRecentRoomEvents({ room_id, event_types: ["goal_updated"], limit: 10 });
+    expect(event.goal).toMatchObject({ completion_criterion: criterion, previous_completion_criterion: criterion });
+  } finally {
+    input.end();
+    try { await session; } finally { vi.unstubAllEnvs(); }
+  }
+});

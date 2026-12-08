@@ -279,7 +279,8 @@ export function goalEditorTemplate(goal?: Pick<RoomGoal, "goal_id" | "brief" | "
 /** Reads the fields back; throws if a marker line was removed or repeated. */
 export function parseGoalEditorText(document: GoalEditorDocument, edited: string): { brief: string; completion_criterion: string } {
   const marker = goalMarkers(document.tag);
-  const lines = edited.split(/\r?\n/);
+  // Split on \n only: a field written with CRLF keeps its \r bytes.
+  const lines = edited.split("\n");
   const at = (line: string) => {
     const found = lines.flatMap((text, index) => text.trim() === line ? [index] : []);
     if (found.length !== 1) throw new Error("Keep each marker line exactly once; nothing was changed");
@@ -290,5 +291,18 @@ export function parseGoalEditorText(document: GoalEditorDocument, edited: string
   return {
     brief: lines.slice(brief + 1, criterion).join("\n").trim(),
     completion_criterion: lines.slice(criterion + 1, end).join("\n").trim()
+  };
+}
+
+/**
+ * The fields an editor session changed, compared with the text it opened.
+ * An untouched field is left out, so the goal keeps its stored bytes.
+ */
+export function goalEditorChanges(document: GoalEditorDocument, edited: string): { brief?: string; completion_criterion?: string } {
+  const before = parseGoalEditorText(document, document.text);
+  const after = parseGoalEditorText(document, edited);
+  return {
+    ...(after.brief !== before.brief ? { brief: after.brief } : {}),
+    ...(after.completion_criterion !== before.completion_criterion ? { completion_criterion: after.completion_criterion } : {})
   };
 }

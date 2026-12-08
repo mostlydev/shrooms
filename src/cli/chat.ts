@@ -41,7 +41,7 @@ import { loadRoleDefinitions, parseRoleDefinitionsDetailed, stripRolesSection, e
 import { applyRoleDraft, previewRoleDraft } from "./role-draft.js";
 import { editTextInTerminal, ExternalEditorError } from "./external-editor.js";
 import {
-  CLOSED_GROUP, createGoalsPanel, goalEditorTemplate, goalReaderPage, moveGoalsSelection, parseGoalEditorText,
+  CLOSED_GROUP, createGoalsPanel, goalEditorChanges, goalEditorTemplate, goalReaderPage, moveGoalsSelection, parseGoalEditorText,
   refreshGoalsPanel, renderGoalsPanel, selectGoal, selectedGoal, setClosedExpanded, type GoalsPanel
 } from "./goals-panel.js";
 import type { RoomGoal } from "../types.js";
@@ -1016,9 +1016,12 @@ export async function runChatSession(
         notice = `Added ${added.goal_id}.`;
         return;
       }
-      if (!edited.completion_criterion) throw new Error(`Keep a # Done when criterion; ${goal.goal_id} was not changed`);
-      const updated = runtime.commands.updateGoal(identity, { room_id: roomId, goal_id: goal.goal_id,
-        brief: edited.brief, completion_criterion: edited.completion_criterion,
+      if (!edited.completion_criterion) throw new Error(`Keep a completion criterion; ${goal.goal_id} was not changed`);
+      // Send only the fields the operator changed, so an untouched field keeps
+      // its stored bytes. Both expected values still guard against a stale edit.
+      const changes = goalEditorChanges(template, text);
+      if (!Object.keys(changes).length) { notice = `${goal.goal_id} unchanged.`; return; }
+      const updated = runtime.commands.updateGoal(identity, { room_id: roomId, goal_id: goal.goal_id, ...changes,
         expected_brief: goal.brief, expected_completion_criterion: goal.completion_criterion });
       notice = updated.brief === goal.brief && updated.completion_criterion === goal.completion_criterion
         ? `${goal.goal_id} unchanged.` : `Edited ${goal.goal_id}.`;
