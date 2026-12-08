@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { reconfirmLabel } from "./open-summary.js";
 import { isHumanAttentionMessage } from "../human-attention.js";
 import { renderAttention, resolveAttentionFrame, type HumanAttention, type AttentionHit } from "./chat-attention.js";
@@ -1001,6 +1003,7 @@ function commonPrefix(values: string[]): string {
 
 export interface ChatScreenInput {
   room_path?: string;
+  room_keeper?: string | null;
   /** Other rooms in this repository, e.g. "#api 2@ · #web", already painted.
    * Several forms are tried in order, the first that fits wins. */
   room_strip?: string | readonly string[];
@@ -1077,6 +1080,7 @@ export interface ChatFrame {
   /** Rows the unread bar takes at the top of an inline-top frame. */
   pin_rows?: number;
   members?: ChatMemberHit[];
+  roster_overflow?: { row: number; start: number; end: number };
   lines: string[];
   cursor: { row: number; col: number };
 }
@@ -1084,6 +1088,11 @@ export interface ChatFrame {
 // Terminal mouse reports are 1-based; frame cells are 0-based.
 export function chatMemberAt(frame: ChatFrame | null, column: number, row: number): string | undefined {
   return frame?.members?.find(member => member.row === row - 1 && column - 1 >= member.start && column - 1 < member.end)?.agent_id;
+}
+
+export function chatRosterAt(frame: ChatFrame | null, column: number, row: number): boolean {
+  const hit = frame?.roster_overflow;
+  return !!hit && hit.row === row - 1 && column - 1 >= hit.start && column - 1 < hit.end;
 }
 
 // A bounded live panel beneath ordinary terminal output. Keep suggestions
@@ -1119,14 +1128,13 @@ export function renderInlinePanel(input: ChatScreenInput): ChatFrame {
     return completionRow(input, entry, active, width, highlight);
   });
   const rule = dim(input.format, "─".repeat(width));
-  const title = input.room_path ? roomTitle(input, Math.max(1, width - 4)) : "";
-  const roomBar = title
-    ? truncateStyled(`${dim(input.format, "─ ")}${title}${dim(input.format, " " + "─".repeat(Math.max(0, width - textWidth(title) - 3)))}`, width)
-    : rule;
-  const top = [...attention.lines, "", ...menu, roomBar];
-  const lines = [...top, ...composer.rows, rule, renderFooter(input, width)];
+  const top = [...attention.lines, "", ...menu, roomRule(input, width)];
+  const bottom = top.length + composer.rows.length + 1;
+  let roster_overflow: ChatFrame["roster_overflow"];
+  const footer = renderFooter(input, width, undefined, (start, end) => { roster_overflow = { row: bottom, start, end }; });
   return {
-    lines,
+    lines: [...top, ...composer.rows, rule, footer],
+    roster_overflow,
     attention: attention.hits,
     cursor: { row: topRows + composer.cursor_row, col: Math.min(width - 1, composer.cursor_col) }
   };
@@ -1164,6 +1172,9 @@ function renderInlineTopPanelFrame(input: ChatScreenInput): ChatFrame {
     lines: [...pins.lines, ...body, ...footer.lines],
     cursor: { row: pins.lines.length + body.length + footer.cursor.row, col: footer.cursor.col },
     attention: pins.hits,
+    ...(footer.roster_overflow ? { roster_overflow: {
+      ...footer.roster_overflow, row: footer.roster_overflow.row + pins.lines.length + body.length
+    } } : {}),
     human_messages: input.transcript.humanMessageRows(height, width, context)
       .map(hit => ({ ...hit, row: hit.row + pins.lines.length })),
     inline_top: true,
@@ -1214,6 +1225,7 @@ export function chatTranscriptHeight(
   return Math.max(0, height - composer.rows.length - 3 - roomHeaderRows(input));
 }
 
+// Keep fullscreen scroll, attention and paging geometry stable when the room title moves.
 function roomHeaderRows(input: Pick<ChatScreenInput, "rows" | "room_path">): number {
   return input.room_path && input.rows >= 6 ? 1 : 0;
 }
@@ -1232,26 +1244,35 @@ export function chatWheelRegion(
   return null;
 }
 
-// The active room's path, shortened from the left, then the strip of other
-// rooms when there is room for both.
-function roomTitle(input: Pick<ChatScreenInput, "room_path" | "room_strip" | "format">, width: number): string {
-  const forms = typeof input.room_strip === "string" ? [input.room_strip] : input.room_strip ?? [];
-  const strip = forms.find(form => form && width - textWidth(form) - 3 >= 16);
-  if (!strip) return roomHeader(input.room_path!, width, input.format);
-  return `${roomHeader(input.room_path!, width - textWidth(strip) - 3, input.format)}${dim(input.format, " │ ")}${strip}`;
+/** Keep terminal paths useful without mutating room identity. */
+export function displayRoomPath(room: string, home = os.homedir()): string {
+  if (!path.isAbsolute(room) || !path.isAbsolute(home)) return room;
+  const relative = path.relative(home, room);
+  if (!relative) return "~";
+  if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)) return room;
+  return `~${path.sep}${relative}`;
 }
 
-function roomHeader(path: string, width: number, context: ChatFormatContext): string {
-  const safe = sanitizeChatText(path).replace(/\s+/g, " ");
-  const prefix = width >= 16 ? "Room · " : "";
-  const budget = width - textWidth(prefix);
+function roomRule(input: Pick<ChatScreenInput, "room_path" | "room_strip" | "room_keeper" | "format">, width: number): string {
+  const context = input.format;
+  if (!input.room_path || width < 12) return dim(context, "─".repeat(width));
+  const titleWidth = width - 4;
+  const prefix = "Room · ";
+  const keeper = input.room_keeper ? ` · [${sanitizeChatText(input.room_keeper).replace(/\s+/g, " ")}]` : "";
+  const badge = titleWidth >= textWidth(prefix + keeper) + 1 ? keeper : "";
+  const forms = typeof input.room_strip === "string" ? [input.room_strip] : input.room_strip ?? [];
+  const strip = forms.find(form => form && titleWidth - textWidth(prefix + badge) - textWidth(form) - 3 >= 8);
+  const available = titleWidth - textWidth(prefix + badge) - (strip ? textWidth(strip) + 3 : 0);
+  const safe = sanitizeChatText(displayRoomPath(input.room_path)).replace(/\s+/g, " ");
   const parts = Array.from(safe);
   let shortened = false;
-  while (parts.length && textWidth(parts.join("")) + (shortened ? 1 : 0) > budget) {
+  while (parts.length && textWidth(parts.join("")) + (shortened ? 1 : 0) > available) {
     parts.shift();
     shortened = true;
   }
-  return dim(context, prefix + (shortened ? "…" : "") + parts.join(""));
+  const title = dim(context, prefix + (shortened ? "…" : "") + parts.join("") + badge)
+    + (strip ? dim(context, " │ ") + strip : "");
+  return truncateStyled(`${dim(context, "─ ")}${title}${dim(context, " " + "─".repeat(Math.max(0, width - textWidth(title) - 3)))}`, width);
 }
 
 // Layout, top to bottom: transcript viewport (with the suggestion menu drawn
@@ -1313,9 +1334,11 @@ function renderChatScreenFrame(input: ChatScreenInput): ChatFrame {
 
   const rule = dim(context, "─".repeat(width));
   const memberHits: ChatMemberHit[] = [];
-  const footer = renderFooter(input, width, (agent_id, start, end) => memberHits.push({ agent_id, row: height - 1, start, end }));
+  let roster_overflow: ChatFrame["roster_overflow"];
+  const footer = renderFooter(input, width, (agent_id, start, end) => memberHits.push({ agent_id, row: height - 1, start, end }),
+    (start, end) => { roster_overflow = { row: height - 1, start, end }; });
 
-  const fixed = [rule, ...composer.rows, rule, footer];
+  const fixed = [roomRule(input, width), ...composer.rows, rule, footer];
 
   const transcript = input.transcript.viewport(
     transcriptHeight,
@@ -1328,7 +1351,7 @@ function renderChatScreenFrame(input: ChatScreenInput): ChatFrame {
     const overlay = [...(transcriptHeight > 1 ? [""] : []), ...menuRows];
     transcript.splice(transcript.length - overlay.length, overlay.length, ...overlay);
   }
-  const header = roomHeaderRows(input) ? [roomTitle({ ...input, format: context }, width)] : [];
+  const header = roomHeaderRows(input) ? [""] : [];
   const lines = [...header, ...attention.lines, ...transcript, ...fixed]
     .slice(-height)
     .map((line) => truncateStyled(line, width));
@@ -1337,6 +1360,7 @@ function renderChatScreenFrame(input: ChatScreenInput): ChatFrame {
   return {
     lines,
     members: memberHits,
+    roster_overflow,
     attention: attention.hits.map(hit => ({ ...hit, row: hit.row + header.length })),
     human_messages: input.transcript.humanMessageRows(transcriptHeight, width, bodyContext)
       .filter(hit => hit.row < transcriptHeight - (menuRows.length ? menuRows.length + 1 : 0))
@@ -1351,7 +1375,8 @@ function renderChatScreenFrame(input: ChatScreenInput): ChatFrame {
 const FULL_NOTICE_STATUS_CELLS = 40;
 const COMPACT_NOTICE_STATUS_CELLS = 32;
 
-function renderFooter(input: ChatScreenInput, width: number, onMember?: (agent_id: string, start: number, end: number) => void): string {
+function renderFooter(input: ChatScreenInput, width: number, onMember?: (agent_id: string, start: number, end: number) => void,
+  onOverflow?: (start: number, end: number) => void): string {
   const context = input.format;
   const transcript = input.transcript;
   let suffix = "";
@@ -1385,12 +1410,14 @@ function renderFooter(input: ChatScreenInput, width: number, onMember?: (agent_i
     suffix = dim(context, "/ for commands");
   }
 
+  // A narrow footer keeps the stick holder and next member ahead of auxiliary hints.
+  if (input.status.owner && input.status.reserved_for && width - textWidth(suffix) < 24) suffix = "";
   const gap = suffix ? 2 : 0;
   const suffixWidth = textWidth(suffix);
   const statusWidth = Math.max(0, width - suffixWidth - gap);
   const status =
     statusWidth > 0
-      ? formatChatStatus({ ...input.status, columns: statusWidth + 1 }, context, onMember)
+      ? formatChatStatus({ ...input.status, columns: statusWidth + 1 }, context, onMember, onOverflow)
       : "";
   const statusCells = textWidth(status);
   if (!suffix) {

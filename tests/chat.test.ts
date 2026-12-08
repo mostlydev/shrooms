@@ -357,7 +357,7 @@ describe("chat status line", () => {
         context(ids)
       )
     ).toBe(
-      "codex holding 12m · claude up next · agy idle 1h · opencode standby · grok away"
+      "codex holding · claude next · agy ◇ · opencode ○ · grok ◇"
     );
   });
 
@@ -374,7 +374,7 @@ describe("chat status line", () => {
         { members, owner: null, owner_since: null, reserved_for: null, now, columns: 200 },
         context(ids)
       )
-    ).toBe("codex idle 3h · agy away · grok standby");
+    ).toBe("codex ◇ · agy ◇ · grok ○");
   });
 
   test("transient interrupt indicators replace member state without changing the transcript", () => {
@@ -387,28 +387,28 @@ describe("chat status line", () => {
     const names = context(members.map((row: { agent_id: string }) => row.agent_id));
     expect(formatChatStatus({ ...base, interrupt_statuses: new Map([
       ["codex:aa", "interrupted"], ["claude:bb", "stopping"]
-    ]) }, names)).toBe("codex interrupted · claude stopping");
-    expect(formatChatStatus(base, names)).toBe("codex holding 2m · claude standby");
+    ]) }, names)).toBe("codex holding · claude stopping");
+    expect(formatChatStatus(base, names)).toBe("codex holding · claude ○");
     expect(formatChatStatus({
       ...base,
       busy_members: new Map([["claude:bb", { label: "working", since: minutesAgo(4), queued: 1 }]])
-    }, names)).toBe("codex holding 2m · claude working 4m (1 waiting)");
+    }, names)).toBe("codex holding · claude working");
     expect(formatChatStatus({
       ...base,
       busy_members: new Map([["claude:bb", { label: "denying a prompt", since: minutesAgo(4), queued: 1 }]])
-    }, names)).toBe("codex holding 2m · claude denying a prompt 4m (1 waiting)");
+    }, names)).toBe("codex holding · claude denying a prompt");
     expect(formatChatStatus({
       ...base,
       busy_members: new Map([
         ["codex:aa", { label: "working", since: minutesAgo(2), queued: 2 }],
         ["claude:bb", { label: null, since: null, queued: 1 }]
       ])
-    }, names)).toBe("codex holding 2m (2 waiting) · claude standby (1 waiting)");
+    }, names)).toBe("codex holding · claude ○");
     expect(formatChatStatus({
       ...base,
       interrupt_statuses: new Map([["claude:bb", "stopping…"]]),
       busy_members: new Map([["claude:bb", { label: "working", since: minutesAgo(4), queued: 1 }]])
-    }, names)).toBe("codex holding 2m · claude stopping…");
+    }, names)).toBe("codex holding · claude stopping…");
   });
 
   test("fits the terminal width and counts what it had to drop", () => {
@@ -426,7 +426,7 @@ describe("chat status line", () => {
       },
       context(members.map((row: { agent_id: string }) => row.agent_id))
     );
-    expect(line).toBe("codex active · claude active · +1");
+    expect(line).toBe("codex ● · claude ● · agy ●");
     expect(line.length).toBeLessThan(36);
   });
 
@@ -2752,6 +2752,41 @@ test("status hit offsets exclude truncation and include wide display names", () 
   expect(narrow).toEqual([]);
 });
 
+test.each([true, false])("roster overflow opens the full roster without changing the draft (inline=%s)", async inline => {
+  const { root, service } = setupService({ processLivenessChecker: () => "alive" });
+  for (let i = 0; i < 6; i++) service.joinPath({ context_path: root, agent_id: `codex:fixture-${i}` });
+  const input = Object.assign(new PassThrough(), { setRawMode() {} });
+  const output = Object.assign(new PassThrough(), { columns: 58, rows: 24 });
+  const vt = new Terminal({ cols: output.columns, rows: output.rows, allowProposedApi: true });
+  vt.onData(data => input.write(data));
+  let bytes = "";
+  output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+  const flush = () => new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
+  const screen = () => Array.from({ length: output.rows }, (_, index) =>
+    vt.buffer.active.getLine(vt.buffer.active.baseY + index)?.translateToString(true) ?? "");
+  const session = runChatSession({ runtime: { commands: new TalkingStickCommands(service), close() {} },
+    identity: observerIdentity(), context_path: root, input, output, terminal: true, inline,
+    mouse: true, color: false, history: 0, show_turn_events: false, poll_ms: 5 });
+  try {
+    await until(() => /\+\d/.test(bytes));
+    input.write("keep this draft");
+    await until(() => bytes.includes("keep this draft"));
+    await flush();
+    const row = screen().findIndex(line => /\+\d/.test(line));
+    expect(row).toBeGreaterThanOrEqual(0);
+    const column = screen()[row].search(/\+\d/);
+    input.write(`\u001b[<0;${column + 1};${row + 1}M`);
+    await until(() => bytes.includes("Footer: ● active"));
+    expect(bytes).toContain("codex:fixture-5");
+    await flush();
+    expect(screen().some(line => line.includes("keep this draft"))).toBe(true);
+  } finally {
+    input.end();
+    await session;
+    vt.dispose();
+  }
+});
+
 test("right-clicking a footer member preserves the draft when addressing a message", async () => {
   const { root, service } = setupService();
   service.joinPath({ agent_id: "codex:aa", context_path: root });
@@ -4281,7 +4316,7 @@ test("chat offers blocker review and batch confirmation without flagging goals",
   });
   try {
     await until(() => bytes.includes("Review 2 open blockers in /blockers."));
-    expect(bytes).toContain("2 to reconfirm");
+    expect(bytes).not.toContain("2 to reconfirm");
     input.write("/goals\r");
     await until(() => bytes.includes("Review the notes"));
     expect(bytes).not.toContain("G2 (reconfirm)");
@@ -4289,7 +4324,8 @@ test("chat offers blocker review and batch confirmation without flagging goals",
     await until(() => bytes.includes("B1 (reconfirm)"));
     expect(bytes).toContain("c confirm");
     input.write("c");
-    await until(() => bytes.includes("1 to reconfirm"));
+    await until(() => service.getRoomReconfirmation(room_id).blockers.join(",") === "B2");
+    expect(bytes).not.toContain("1 to reconfirm");
     expect(service.listBlockers({ room_id })).toMatchObject([{ blocker_id: "B1", closed_at: null }, { blocker_id: "B2", closed_at: null }]);
     expect(service.getRoomReconfirmation(room_id).blockers).toEqual(["B2"]);
     input.write("\u001b");

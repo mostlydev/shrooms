@@ -80,6 +80,7 @@ import {
   inlineTopTranscriptHeight,
   chatWheelRegion,
   chatMemberAt,
+  chatRosterAt,
   CHAT_COMMANDS,
   blockerPage,
   hasBlockerPreview,
@@ -108,6 +109,7 @@ import type { ChatRoomCompletion } from "./chat-view.js";
 import {
   formatRoomStrip,
   buildNameResolver,
+  ROSTER_LEGEND,
   formatChatEvent,
   chatSectionLabel,
   startsChatConversation,
@@ -377,7 +379,6 @@ export async function runChatSession(
   const roomId = joined.room_id;
   let downProgress = runtime.commands.getRoomDown(roomId);
   let keeper = joined.keeper;
-  const keeperBadge = () => keeper ? `keeper ${sanitizeChatText(keeper.alias)}` : null;
   const countReconfirmation = () => {
     const pending = runtime.commands.getRoomReconfirmation(roomId);
     return pending.goals.length + pending.blockers.length;
@@ -1361,7 +1362,9 @@ export async function runChatSession(
         status: member.process_liveness === "gone" ? "ended" : describeMemberState(member, {
           members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
           columns: dimensions().columns, interrupt_statuses: interruptStatuses(), busy_members: busyMembers()
-        }) })), goRooms, headlessInRoom(joined).map(worker => worker.worker_id));
+        }) })), goRooms, headlessInRoom(joined).map(worker => worker.worker_id)).map(choice =>
+    choice.label === "/blockers" && reconfirmCount
+      ? { ...choice, description: `${reconfirmCount} need review · ${choice.description}` } : choice);
   // Inline drawing: the composer occupies the last rows of the normal screen.
   // Erasing walks back up every row it drew, so a wrapped draft never leaves
   // fragments behind in the scrollback.
@@ -1405,8 +1408,8 @@ export async function runChatSession(
   const topViewportInput = () => {
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     return {
-      room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
-      status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount },
+      room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(), release: releaseStatus, transcript, format: formatContext(),
+      status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(), interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
       draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
       completion_index: editor?.completionIndex ?? 0, ...dimensions()
     };
@@ -1495,9 +1498,9 @@ export async function runChatSession(
     const draft = editor?.draft ?? { line: "", cursor: 0 };
     const frame = resolveAttentionFrame(attention, pins => {
       const frame = renderInlinePanel({
-        room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
+        room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
-          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount },
+          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, hint: currentHint(),
         completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0,
@@ -1556,6 +1559,7 @@ export async function runChatSession(
         syncMouse();
         const frame = renderChatScreen({
           room_path: joined.canonical_path,
+          room_keeper: keeper?.alias,
           room_strip: roomStrip, panel: rolesPanelLines(), attention: viewAttention(),
           release: releaseStatus,
           transcript,
@@ -1569,7 +1573,7 @@ export async function runChatSession(
             interrupt_statuses: interruptStatuses(),
             lost_members: lostMembers,
             busy_members: busyMembers(),
-            lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount
+            lifecycle: lifecycleFooter()
           },
           draft: editor?.draft ?? { line: "", cursor: 0 },
           hint: currentHint(),
@@ -1709,9 +1713,9 @@ export async function runChatSession(
       editor?.resize(dimensions().columns - 1);
       const draft = editor?.draft ?? { line: "", cursor: 0 };
       const panel = resolveAttentionFrame(attention, pins => {
-        const frame = renderInlinePanel({ room_path: joined.canonical_path, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
+        const frame = renderInlinePanel({ room_path: joined.canonical_path, room_keeper: keeper?.alias, room_strip: roomStrip, panel: rolesPanelLines(), attention: pins, release: releaseStatus, transcript, format: formatContext(),
         status: { members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
-          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter(), keeper: keeperBadge(), reconfirm_count: reconfirmCount },
+          interrupt_statuses: interruptStatuses(), lost_members: lostMembers, busy_members: busyMembers(), lifecycle: lifecycleFooter() },
         draft, hint: currentHint(), completions: editor?.completionVisible && unreadReview === null ? completionsFor(draft) : [],
         completion_index: editor?.completionIndex ?? 0, ...dimensions() });
         const height = Math.max(0, dimensions().rows - frame.lines.length);
@@ -2232,6 +2236,7 @@ export async function runChatSession(
     if (hit) { if (unreadReview === null) visitUnread(hit.event_seq); else if (!viewAttention().messages.length) closeUnreadReview(); else visitUnread(); return; }
     // While reviewing, only the control advances; context rows stay unread.
     if (unreadReview !== null) return;
+    if (chatRosterAt(frame, column, row - offset)) { runCommand("who"); return; }
     const message = inline && !frame?.inline_top
       ? row - 1 < offset ? inlineHumanRows.get(inlineOutputRows - offset + row - 1) : undefined
       : frame?.human_messages?.find(hit => hit.row === row - 1)?.event_seq;
@@ -2491,7 +2496,12 @@ export async function runChatSession(
         }
         refreshMembers();
         refreshHeadless(true);
-        print([describeRoom(), ...describeHeadless()].join("\n"));
+        const states = members.filter(member => member.session_kind !== HUMAN_CHAT_SESSION_KIND &&
+          member.process_liveness !== "gone").map(member => `${coloredName(member.agent_id)} ${sanitizeChatText(describeMemberState(member, {
+            members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
+            columns: dimensions().columns, interrupt_statuses: interruptStatuses(), busy_members: busyMembers()
+          }))}`);
+        print([describeRoom(), ...(states.length ? [states.join(" · "), ROSTER_LEGEND] : []), ...describeHeadless()].join("\n"));
         return;
       }
       case "roles": {

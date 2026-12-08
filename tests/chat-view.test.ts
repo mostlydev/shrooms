@@ -5,6 +5,8 @@ import {
   ChatTranscript,
   chatWheelRegion,
   chatMemberAt,
+  chatRosterAt,
+  displayRoomPath,
   completeChatInput,
   getChatCompletions,
   diffChatFrame,
@@ -604,12 +606,16 @@ test("room header stays fixed through scrolling, completion and multiline editin
           draft: { line, cursor: line.length }, hint: null, rows, columns };
         const frame = renderChatScreen(input);
         expect(frame.lines).toHaveLength(rows);
-        expect(frame.lines[0]).toMatch(/stick$/);
+        const barRow = frame.lines.findIndex(row => columns > 12 ? row.includes("Room ·") : /^─+$/.test(row));
+        expect(barRow).toBeGreaterThanOrEqual(0);
+        expect(barRow).toBeLessThan(frame.cursor.row);
+        const bar = frame.lines[barRow];
+        if (columns > 12) expect(bar).toMatch(/stick ─/);
         expect(frame.lines.every((line) => textWidth(line) < columns)).toBe(true);
         expect(frame.cursor.row).toBeGreaterThan(0);
         transcript.scrollBy(-3, 10, columns - 1, context);
         const scrolled = renderChatScreen(input);
-        expect(scrolled.lines[0]).toBe(frame.lines[0]);
+        expect(scrolled.lines[barRow]).toBe(bar);
         expect(scrolled.cursor).toEqual(frame.cursor);
       }
     }
@@ -678,5 +684,33 @@ test("a short fullscreen pane never draws a menu without its separator", () => {
   const frame = renderChatScreen({ room_path: "/workspace", transcript: new ChatTranscript(), format: context,
     status: { members: [], owner: null, owner_since: null, reserved_for: null, now: new Date() },
     draft: { line: "", cursor: 0 }, hint: null, columns: 80, rows: 6, panel: ["MENU CHOICE"] });
-  expect(frame.lines.some(line => line.includes("MENU CHOICE"))).toBe(false);
+  const choice = frame.lines.findIndex(line => line.includes("MENU CHOICE"));
+  if (choice >= 0) expect(frame.lines[choice - 1]).toBe("");
+});
+
+test.each([60, 80, 120])("room bar and roster fit %i columns with keeper and four competing members", columns => {
+  const members = ["claude:a", "codex:b", "opencode:c", "grok:d", "agy:e", "claude:f"].map(agent_id =>
+    ({ agent_id, status: "active", process_liveness: "alive" }));
+  const status = { members, owner: "claude:a", owner_since: null, reserved_for: "codex:b", now: new Date() };
+  const base = { room_path: "/a/very/long/project/directory/shrooms", room_keeper: "shrooms-keeper",
+    transcript: new ChatTranscript(), format: { ...context, name_of: (id: string) => id === "claude:a" || id === "codex:b"
+      ? id : id + "-long-display-name" },
+    status, draft: { line: "", cursor: 0 }, columns, rows: 24 };
+  for (const render of [renderChatScreen, renderInlinePanel]) {
+    const frame = render(base as never);
+    expect(frame.lines[frame.cursor.row - 1]).toContain("[shrooms-keeper]");
+    expect(frame.lines.at(-1)).toContain("claude:a holding · codex:b next");
+    expect(frame.lines.at(-1)).not.toContain("shrooms-keeper");
+    expect(frame.lines.every(line => textWidth(line) < columns)).toBe(true);
+    const hit = frame.roster_overflow!;
+    expect(hit).toBeDefined();
+    expect(chatRosterAt(frame, hit.start + 1, hit.row + 1)).toBe(true);
+    expect(chatRosterAt(frame, hit.end + 1, hit.row + 1)).toBe(false);
+  }
+});
+
+test("the room path uses tilde only inside home", () => {
+  expect(displayRoomPath("/Users/operator", "/Users/operator")).toBe("~");
+  expect(displayRoomPath("/Users/operator/dev/shrooms", "/Users/operator")).toBe("~/dev/shrooms");
+  expect(displayRoomPath("/Users/operator-backup/dev", "/Users/operator")).toBe("/Users/operator-backup/dev");
 });

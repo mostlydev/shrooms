@@ -524,7 +524,7 @@ describe("a member lost to a Codex app-server", () => {
       process_liveness: "alive", last_seen_at: now.toISOString() } as never;
     const context = { self_agent_id: OP, name_of: (id: string) => id.split(":")[0], color: false, show_turn_events: false };
     expect(formatChatStatus({ members: [claude], owner: null, owner_since: null, reserved_for: null, now, columns: 80,
-      lost_members: [codex] }, context)).toBe("claude active · codex dormant 12m");
+      lost_members: [codex] }, context)).toBe("claude ● · codex ×");
     expect(describeLostMembers([codex], (id) => id.split(":")[0], now)).toBe("Dormant: codex 12m " +
       "(Codex closed the conversation). Each rejoins when its conversation runs tt again, and messages to it wait until then.");
     // Once the host process is gone, the member reads lost. Several Codex
@@ -533,7 +533,7 @@ describe("a member lost to a Codex app-server", () => {
     expect(names("codex:bb")).not.toBe(names("codex:dd"));
     expect(formatChatStatus({ members: [claude], owner: null, owner_since: null, reserved_for: null, now, columns: 80,
       lost_members: [codex, ended] }, { ...context, name_of: names }))
-      .toBe(`claude active · ${names("codex:bb")} dormant 12m · ${names("codex:dd")} lost 10m`);
+      .toBe(`claude ● · ${names("codex:bb")} × · ${names("codex:dd")} ×`);
     expect(describeLostMembers([codex, ended], names, now)).toBe(`Dormant: ${names("codex:bb")} 12m (Codex closed the conversation). ` +
       `Lost, recoverable: ${names("codex:dd")} 10m (Codex closed the conversation). ` +
       "Each rejoins when its conversation runs tt again, and messages to it wait until then.");
