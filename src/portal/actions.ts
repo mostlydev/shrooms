@@ -56,7 +56,7 @@ const actionInfo = {
   "worker.stop": true,
   "worker.remove": true,
   "worker.stop_remove": true,
-  "portal.restart": false,
+  "portal.restart": true,
   "portal.update.check": false,
   "portal.update.build": false,
   "portal.update.install": true,

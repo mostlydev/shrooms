@@ -117,7 +117,8 @@ try {
     }
   });
   portal = await createPortalServer({ dataDir, theme: resolveBuiltinThemeByName("orrery"), restart: () => {}, updater,
-    build: readBuildInfo(checkout), readDiskBuild: () => readBuildInfo(checkout) });
+    build: readBuildInfo(checkout), readDiskBuild: () => readBuildInfo(checkout),
+    ...(process.env.PORTAL_UPDATE_BROWSER === "1" ? { updateCheckInitialDelayMs: 50, updateCheckIntervalMs: 300 } : {}) });
   const origin = portal.url.replace(/\/$/, "");
   const headers = { "X-Portal-Token": portal.token };
   const view = async () => {
@@ -221,7 +222,8 @@ try {
     console.log(`PASS a server that did not come back: ${short(fixed)} was undone, the server runs ${short(to)} again, the portal was left alone`);
   }
 
-  // A real page: Update → Check → Build → Install → confirm, with real clicks.
+  // A real page: quiet background check hides Update while current, shows Update to <commit>
+  // once upstream moves, asks one confirmation (Cancel leaves it untouched), and confirms to build+install+restart.
   async function browserCheck(first) {
     const browser = process.env.ROOMS_TRY_BROWSER || "agent-browser";
     const config = path.join(scratch, "portal-update-browser.json");
@@ -230,13 +232,17 @@ try {
     const sockets = path.join(scratch, "b");
     fs.mkdirSync(sockets, { mode: 0o700 });
     env.AGENT_BROWSER_SOCKET_DIR = sockets;
-    const flags = ["--config", config, "--namespace", "update", "--session", "p", "--headed", "false"];
+    const chromeProfile = path.join(scratch, "chrome-profile");
+    fs.mkdirSync(chromeProfile, { recursive: true, mode: 0o700 });
+    fs.chmodSync(chromeProfile, 0o700);
+    const flags = ["--config", config, "--namespace", "update", "--session", "p", "--headed", "false",
+      "--args", "--use-mock-keychain,--password-store=basic", "--profile", chromeProfile];
     if (process.env.ROOMS_TRY_CHROME) flags.push("--executable-path", process.env.ROOMS_TRY_CHROME);
     const run = promisify(execFile);
     const ab = async (...args) => (await run(browser, [...flags, ...args], { env, timeout: 20_000 })).stdout.trim();
     const evalPage = async expr => JSON.parse(await ab("eval", expr));
     const text = key => `(document.querySelector('[data-key="${key}"]')?.textContent ?? null)`;
-    const panel = `(document.querySelector(".portal-update")?.innerText ?? "")`;
+    const confirmBox = `(document.querySelector(".portal-confirm")?.innerText ?? "")`;
     const waitPage = async (what, expr, ms = 20_000) => {
       const deadline = Date.now() + ms;
       for (;;) {
@@ -252,53 +258,52 @@ try {
       }
     };
     const click = key => ab("click", `[data-key="${key}"]`);
-    // PORTAL_UPDATE_SHOTS=<folder> keeps a picture of each step, for looking at the panel itself.
+    // PORTAL_UPDATE_SHOTS=<folder> keeps a picture of each step, for looking at the confirm itself.
     const shots = process.env.PORTAL_UPDATE_SHOTS;
     const shot = async name => { if (shots) await ab("screenshot", path.join(shots, `${name}.png`)); };
     try {
       const from = head();
       await ab("open", pathToFileURL(portal.launchFilePath).href);
-      assert.equal(await waitPage("the Update button", text("portal-update:toggle")), "Update");
-      await click("portal-update:toggle");
-      await waitPage("the panel", `${panel}.includes("Check whether the main branch has something newer.")`);
+      await waitPage("the portal to connect", `document.getElementById("status")?.className.includes("is-live")`);
+      await phase("current", 10_000);
+      await pause(300);
+      assert.equal(await evalPage(text("portal-update:trigger")), null, "no Update button while up to date");
+      assert.equal(await evalPage(`Boolean(document.querySelector(".portal-confirm"))`), false);
+      console.log(`PASS browser: no Update button or panel while up to date at ${short(from)}`);
+
       const to = publish("Add a note", () => fs.writeFileSync(path.join(source, "docs", "try-update-note.md"), "A note.\n"));
-      await click("portal-update:portal.update.check");
-      await waitPage("the update to be offered", `${text("portal-update:toggle")} === "Update available"`);
-      const offered = await evalPage(panel);
-      assert.match(offered, new RegExp(`${short(from)} → ${short(to)} · 1 commit`));
-      assert.match(offered, /Add a note/);
-      assert.match(offered, /Nothing running is touched or restarted until you install it\./);
+      await waitPage("the Update button to appear after background check",
+        `${text("portal-update:trigger")} === ${JSON.stringify(`Update to ${short(to)}`)}`, 20_000);
       await shot("offered");
-      console.log(`PASS browser: Update → Check for update offers ${short(from)} → ${short(to)} with its commit subject`);
+      console.log(`PASS browser: quiet background check surfaced Update to ${short(to)}`);
 
-      await click("portal-update:portal.update.build");
-      await waitPage("the build to start", `${text("portal-update:toggle")} === "Building…"`);
-      await waitPage("the build output", `Boolean(document.querySelector(".portal-update-log"))`, 60_000);
-      await shot("building");
-      await waitPage("the build to finish", `${text("portal-update:toggle")} === "Update ready"`, 300_000);
-      assert.equal(head(), from);
-      assert.equal(running().pid, first.pid);
-      await shot("ready");
-      console.log("PASS browser: the build ran with its output shown and left the checkout and server untouched");
-
-      await click("portal-update:portal.update.install");
-      const question = await waitPage("the confirmation", `(document.querySelector(".portal-update-confirm")?.textContent ?? null)`);
-      assert.match(question, new RegExp(`^Install ${short(to)} and restart the rooms server and this portal\\? No workers are running\\.`));
+      await click("portal-update:trigger");
+      const question = await waitPage("the confirmation", `(${confirmBox}.includes("and restart the portal?") ? ${confirmBox} : null)`);
+      assert.match(question, new RegExp(`Update to ${short(to)} and restart the portal\\?`));
+      assert.match(question, new RegExp(`${short(from)} → ${short(to)} · 1 commit`));
+      assert.match(question, /Add a note/);
+      assert.match(question, /No workers are running\./);
       await shot("confirm");
       assert.equal(head(), from, "nothing is installed before the confirmation");
+
       await click("portal-update:cancel");
-      await waitPage("the question to go", `!document.querySelector(".portal-update-confirm")`);
+      await waitPage("the confirmation to close", `!document.querySelector(".portal-confirm")`);
       assert.equal(head(), from);
-      await click("portal-update:portal.update.install");
+      assert.equal(running().pid, first.pid);
+      console.log("PASS browser: Cancel closed the update confirmation without touching anything");
+
+      await click("portal-update:trigger");
       await waitPage("the confirmation", `Boolean(document.querySelector('[data-key="portal-update:confirm"]'))`);
       await click("portal-update:confirm");
-      await until("the update to finish", () => portalRestarts === 1, 60_000);
+      await waitPage("the update progress state", `["Updating…", "Installing…"].includes(${text("portal-update:trigger")})`, 20_000);
+      await shot("updating");
+      await until("the update to finish", () => portalRestarts === 1, 300_000);
       assert.equal(head(), to);
       assert.equal(running().build.commit, to);
       assert.notEqual(running().pid, first.pid);
-      await waitPage("the result", `${panel}.includes("Last time: Updated from ${short(from)} to ${short(to)}.")`);
+      await waitPage("the Update button to disappear once done", `${text("portal-update:trigger")} === null`, 20_000);
       await shot("result");
-      console.log(`PASS browser: Install and restart asked first, then installed ${short(to)}; the server runs it and the panel shows the result`);
+      console.log(`PASS browser: confirmed Update built, installed ${short(to)}, and restarted the server and portal`);
     } finally {
       try { await ab("close"); } catch { /* already closed */ }
     }

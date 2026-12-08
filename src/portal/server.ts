@@ -26,6 +26,8 @@ import {
 
 const DEFAULT_LAUNCH_TTL_MS = 60_000;
 const DEFAULT_KEEPALIVE_MS = 15_000;
+const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
+const DEFAULT_UPDATE_CHECK_INITIAL_DELAY_MS = 2_000;
 const MAX_LAUNCH_BODY_BYTES = 4096;
 const MAX_ACTION_BODY_BYTES = 32 * 1024;
 const DEFAULT_MESSAGE_LIMIT = 50;
@@ -63,6 +65,10 @@ export interface PortalServerOptions {
   staged?: boolean;
   /** Updates the checkout this portal runs from. Made for this installation when the portal can restart itself. */
   updater?: PortalUpdater | null;
+  /** Quiet background update check interval (ms). 0 disables automatic checks. Defaults to 15 min when updater is auto-created, 0 when injected. */
+  updateCheckIntervalMs?: number;
+  /** Initial delay (ms) before the first quiet background update check. */
+  updateCheckInitialDelayMs?: number;
   /** The build this process loaded and the one on disk now. Defaults to this installation's. */
   build?: BuildInfo;
   readDiskBuild?: () => BuildInfo;
@@ -337,7 +343,26 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
   let launchConsumed = resumed;
   let launchExpiresAt = Date.now() + launchTtlMs;
   let launchTimer: NodeJS.Timeout | null = null;
+  let updateInitialTimer: NodeJS.Timeout | null = null;
+  let updateIntervalTimer: NodeJS.Timeout | null = null;
   let closed = false;
+
+  const updateCheckIntervalMs = options.updateCheckIntervalMs
+    ?? (options.updater === undefined ? DEFAULT_UPDATE_CHECK_INTERVAL_MS : 0);
+  const updateCheckInitialDelayMs = options.updateCheckInitialDelayMs ?? DEFAULT_UPDATE_CHECK_INITIAL_DELAY_MS;
+  if (updater && updateCheckIntervalMs > 0 && updater.unavailable() === null) {
+    const runQuietCheck = () => {
+      if (closed) return;
+      void updater.checkQuiet();
+    };
+    updateInitialTimer = setTimeout(() => {
+      updateInitialTimer = null;
+      runQuietCheck();
+    }, Math.max(0, updateCheckInitialDelayMs));
+    updateInitialTimer.unref();
+    updateIntervalTimer = setInterval(runQuietCheck, updateCheckIntervalMs);
+    updateIntervalTimer.unref();
+  }
 
   const removeLaunchFile = (): void => {
     if (!launchFilePath) return;
@@ -960,6 +985,14 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     async close(): Promise<void> {
       if (closed) return;
       closed = true;
+      if (updateInitialTimer !== null) {
+        clearTimeout(updateInitialTimer);
+        updateInitialTimer = null;
+      }
+      if (updateIntervalTimer !== null) {
+        clearInterval(updateIntervalTimer);
+        updateIntervalTimer = null;
+      }
       expireLaunch();
       closeOpenStreams();
       stream.close();

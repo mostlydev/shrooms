@@ -42,6 +42,8 @@ export interface PortalUpdaterOptions {
 }
 
 const short = (commit: string) => commit.slice(0, 7);
+const targetLabel = (plan: UpdatePlan) =>
+  plan.to_version && plan.to_version !== plan.from_version ? `${plan.to_version} · ${short(plan.to)}` : short(plan.to);
 const LOG_KEPT = 6000;
 
 /**
@@ -59,6 +61,8 @@ export class PortalUpdater {
   private message = "";
   private log = "";
   private working = false;
+  private applying = false;
+  private reconfirm = false;
   private readonly run: CommandRunner;
   private readonly now: () => Date;
 
@@ -140,8 +144,8 @@ export class PortalUpdater {
 
   private plain = false;
 
-  /** True while an install or its rollback is under way: nothing may restart the portal under it. */
-  installing(): boolean { return this.phase === "installing"; }
+  /** True while an update is being applied (building to install, installing, or rolling back): nothing may restart the portal under it. */
+  installing(): boolean { return this.phase === "installing" || this.applying; }
 
   /** The update section of the portal's own state, or null where this installation is never updated this way. */
   view(): Record<string, unknown> | null {
@@ -154,38 +158,79 @@ export class PortalUpdater {
       effect, ...(note ? { note } : {}) });
     const menu: unknown[] = [];
     let activity: ServerActivity | null = null;
-    if (this.phase === "ready" && plan) {
+    if ((this.phase === "ready" || this.phase === "available") && plan) {
       activity = this.activity();
+      const target = targetLabel(plan);
       const interrupts = activity.busy.length ? `Interrupts ${activity.busy.join(", ")} mid-turn. `
         : activity.running ? "No worker is mid-turn. " : "";
       const restarted = activity.running === 0 ? "No workers are running. "
         : `${activity.running} running ${activity.running === 1 ? "worker restarts in the same session" : "workers restart in the same sessions"}. `;
-      menu.push(item("portal.update.install", { from: plan.from, to: plan.to, confirm: this.confirmation(plan, activity.busy) },
-        "Install and restart", `Install ${short(plan.to)} and restart the rooms server and this portal`,
-        `${interrupts}${restarted}If the server does not come back on the new build, the old one is put back.`));
-      menu.push(item("portal.update.discard", { to: plan.to }, "Discard build", `Discard the built ${short(plan.to)}`));
-    } else if (this.phase === "available" && plan) {
-      menu.push(item("portal.update.build", { to: plan.to }, `Build ${short(plan.to)}`, `Build ${short(plan.to)} apart from the running version`,
-        "Nothing running is touched or restarted until you install it."));
-      menu.push(item("portal.update.check", {}, "Check again", "Fetch and compare again"));
+      const installNote = `${interrupts}${restarted}If the server does not come back on the new build, the old one is put back.`;
+      if (this.phase === "ready") {
+        menu.push(item("portal.update.install", { from: plan.from, to: plan.to, confirm: this.confirmation(plan, activity.busy) },
+          "Install and restart", `Install ${target} and restart the rooms server and this portal`, installNote));
+        menu.push(item("portal.update.discard", { to: plan.to }, "Discard build", `Discard the built ${short(plan.to)}`));
+      } else {
+        menu.push(item("portal.update.install", { from: plan.from, to: plan.to, confirm: this.confirmation(plan, activity.busy) },
+          `Update to ${target}`, `Update to ${target} and restart the rooms server and this portal`, installNote));
+        menu.push(item("portal.update.build", { to: plan.to }, `Build ${short(plan.to)}`, `Build ${short(plan.to)} apart from the running version`,
+          "Nothing running is touched or restarted until you install it."));
+        menu.push(item("portal.update.check", {}, "Check again", "Fetch and compare again"));
+      }
     } else if (this.phase !== "checking" && this.phase !== "building" && this.phase !== "installing") {
       menu.push(item("portal.update.check", {}, "Check for update", "Fetch and compare with the main branch"));
     }
     return {
       phase: this.phase,
       message: this.message,
-      ...(plan ? { from: plan.from, to: plan.to, commits: plan.commits, subjects: plan.subjects, lock_changed: plan.lock_changed } : {}),
+      ...(plan ? {
+        from: plan.from, to: plan.to, target: targetLabel(plan),
+        ...(plan.to_version ? { to_version: plan.to_version } : {}),
+        commits: plan.commits, subjects: plan.subjects, lock_changed: plan.lock_changed
+      } : {}),
       ...(activity ? { busy: activity.busy, running: activity.running } : {}),
+      ...(this.reconfirm ? { reconfirm: true } : {}),
       log: this.phase === "building" || this.phase === "installing" || this.phase === "failed" ? this.log : "",
       last: this.last(),
       menu
     };
   }
 
+  /**
+   * Checks quietly in the background without flashing a checking state or turning
+   * offline/transient failures into a header error.
+   */
+  async checkQuiet(): Promise<void> {
+    if (this.working || this.unavailable() !== null) return;
+    this.working = true;
+    try {
+      const found = await checkForUpdate(this.options.root, this.run);
+      if (found.kind === "up_to_date") {
+        this.plan = null;
+        this.reconfirm = false;
+        this.phase = "current";
+        this.message = `Up to date at ${short(found.head)}.`;
+        this.log = "";
+      } else {
+        this.plan = found.plan;
+        this.reconfirm = false;
+        this.phase = candidateCommit(this.options.root) === found.plan.to ? "ready" : "available";
+        this.message = `${found.plan.commits} new ${found.plan.commits === 1 ? "commit" : "commits"} on ${found.plan.upstream}.`;
+        this.log = "";
+        if (this.phase !== "ready") discardCandidate(this.options.root);
+      }
+    } catch {
+      // Quiet background checks stay silent on network, dirty-tree, or branch refusals.
+    } finally {
+      this.working = false;
+    }
+  }
+
   /** Fetches and reports whether the main branch has moved. Changes nothing but the fetched refs. */
   async check(): Promise<{ phase: UpdatePhase; message: string }> {
     this.requireIdle();
     this.working = true;
+    this.reconfirm = false;
     this.phase = "checking";
     this.message = "";
     this.log = "";
@@ -219,6 +264,7 @@ export class PortalUpdater {
       throw new ProtocolError("invalid_input", "That is not the update on offer now. Check for an update again.");
     }
     this.working = true;
+    this.reconfirm = false;
     this.phase = "building";
     this.message = `Building ${short(plan.to)}…`;
     this.log = "";
@@ -234,6 +280,7 @@ export class PortalUpdater {
     if (!this.plan || this.plan.to !== to) throw new ProtocolError("invalid_input", "That build is not the one held now.");
     discardCandidate(this.options.root);
     this.plan = null;
+    this.reconfirm = false;
     this.phase = "idle";
     this.message = "";
     this.log = "";
@@ -241,25 +288,54 @@ export class PortalUpdater {
   }
 
   /**
-   * Installs the built commit and restarts the server, then this portal.
+   * Builds (when not yet built), installs the commit, and restarts the server, then this portal.
    * Refused unless it is exactly what was confirmed: the same two commits and
    * the same workers interrupted. Returns at once; the phase says how it goes.
    */
   install(args: { from: string; to: string; confirm: string }): { phase: UpdatePhase } {
     this.requireIdle();
     const plan = this.plan;
-    if (this.phase !== "ready" || !plan || plan.from !== args.from || plan.to !== args.to) {
+    if ((this.phase !== "ready" && this.phase !== "available") || !plan || plan.from !== args.from || plan.to !== args.to) {
       throw new ProtocolError("invalid_input", "That is not the update that is ready now. Check for an update again.");
     }
     if (this.confirmation(plan, this.activity().busy) !== args.confirm) {
       throw new ProtocolError("invalid_input", "The workers that would be interrupted changed. Look at who is busy now, then confirm again.");
     }
+    const needsBuild = this.phase === "available";
     this.working = true;
+    this.applying = true;
+    this.reconfirm = false;
+    this.log = "";
+    if (needsBuild) {
+      this.phase = "building";
+      this.message = `Building ${short(plan.to)}…`;
+      void this.buildAndCarryOut(plan, args.confirm).finally(() => { this.applying = false; this.working = false; });
+    } else {
+      this.phase = "installing";
+      this.message = `Installing ${short(plan.to)}…`;
+      void this.carryOut(plan).finally(() => { this.applying = false; this.working = false; });
+    }
+    return { phase: this.phase };
+  }
+
+  private async buildAndCarryOut(plan: UpdatePlan, confirm: string): Promise<void> {
+    try {
+      await buildCandidate(this.options.root, plan, this.serverNode(), this.run, text => this.note(text));
+    } catch (error) {
+      this.fail(error);
+      this.record(false, plan, this.message);
+      return;
+    }
+    if (this.confirmation(plan, this.activity().busy) !== confirm) {
+      // Busy workers changed while building: keep the built candidate ready and ask again without swapping files or restarting.
+      this.phase = "ready";
+      this.reconfirm = true;
+      this.message = "The workers that would be interrupted changed while building. Confirm again to install.";
+      return;
+    }
     this.phase = "installing";
     this.message = `Installing ${short(plan.to)}…`;
-    this.log = "";
-    void this.carryOut(plan).finally(() => { this.working = false; });
-    return { phase: this.phase };
+    await this.carryOut(plan);
   }
 
   private async restartServer(): Promise<void> {

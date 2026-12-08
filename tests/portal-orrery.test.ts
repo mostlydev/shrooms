@@ -2804,53 +2804,85 @@ test("a Close room confirmation that goes stale says so, and a refusal stays unt
   expect(box.textContent).not.toContain("This changed before you confirmed");
 });
 
-test("the header shows the portal's build and restarts it onto a newer build on disk in one click", async () => {
+test("the build sits quietly in the bottom-left and Restart portal asks one confirmation before restarting", async () => {
   const running = { id: "one", label: "0.50.0 · aaaaaaa", version: "0.50.0", commit: null };
   const item = (build: string, effect: string) => ({ action: "portal.restart", args: { build }, label: "Restart portal",
     enabled: true, reason: null, effect, note: "This page reconnects by itself." });
   const portalOf = (disk: { id: string; label: string } | null) => ({ build: running, disk_build: disk,
     menu: [item(disk?.id ?? "one", disk ? `Restart the portal on ${disk.label}` : "Restart the portal")] });
   const box = (view: Awaited<ReturnType<typeof loadTheme>>) => view.dom.byId.get("portal-build")!;
+  const versionEl = (view: Awaited<ReturnType<typeof loadTheme>>) => view.dom.byId.get("portal-version")!;
+  const confirmOf = (view: Awaited<ReturnType<typeof loadTheme>>) => findAll([box(view)], hasClass("portal-confirm"))[0];
   const withPortal = (disk: { id: string; label: string } | null) =>
     ({ ...fixtureSnapshot(), portal: portalOf(disk) }) as ReturnType<typeof fixtureSnapshot>;
 
   // A portal that says nothing about itself shows nothing.
   const silent = await loadTheme({ snapshot: fixtureSnapshot() });
   expect(box(silent).hidden).toBe(true);
+  expect(versionEl(silent).hidden).toBe(true);
 
-  // Without the action on offer the build is still shown, with no button.
+  // Without the action on offer the build moves quietly to the bottom-left and the header stays clear.
   const readOnly = await loadTheme({ snapshot: withPortal(null) });
-  expect(box(readOnly).hidden).toBe(false);
-  expect(readOnly.byKey("portal-build:label")!.textContent).toBe("0.50.0 · aaaaaaa");
+  expect(box(readOnly).hidden).toBe(true);
+  expect(versionEl(readOnly).hidden).toBe(false);
+  expect(readOnly.byKey("portal-build:label")).toBe(versionEl(readOnly));
+  expect(versionEl(readOnly).textContent).toBe("0.50.0 · aaaaaaa");
   expect(readOnly.byKey("portal-build:restart")).toBeUndefined();
 
   const calls: unknown[][] = [];
   let answer: unknown = { ok: false, code: "invalid_input", message: "The build on disk changed. Look at what is there now, then restart." };
   const view = await loadTheme({ snapshot: withPortal(null),
-    actions: () => [{ name: "portal.restart", confirm: false }],
+    actions: () => [{ name: "portal.restart", confirm: true }],
     act: (...args: unknown[]) => { calls.push(args); return Promise.resolve(answer); } });
   const button = () => view.byKey("portal-build:restart")!;
   expect(button().textContent).toBe("Restart portal");
   expect(button().className).not.toContain("is-newer");
 
-  // A newer build lands on disk: the button names it.
+  // First click asks for one plain confirmation and sends nothing yet.
+  await view.click(button());
+  expect(calls).toEqual([]);
+  expect(confirmOf(view)!.textContent).toContain("Restart the portal?");
+  expect(confirmOf(view)!.textContent).toContain("This interrupts the open view briefly.");
+
+  // Cancel closes the confirmation without acting.
+  await view.click(view.byKey("portal-build:restart-cancel")!);
+  expect(confirmOf(view)).toBeUndefined();
+  expect(calls).toEqual([]);
+
+  // Escape and clicking outside close the confirmation too.
+  await view.click(button());
+  expect(confirmOf(view)).toBeDefined();
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", defaultPrevented: false, preventDefault() {} });
+  expect(confirmOf(view)).toBeUndefined();
+  await view.click(button());
+  expect(confirmOf(view)).toBeDefined();
+  for (const fn of view.dom.documentListeners.click ?? []) fn({ target: view.dom.document.body });
+  expect(confirmOf(view)).toBeUndefined();
+
+  // A newer build lands on disk while the confirmation is open: stale confirmation withdraws and the button names the new build.
+  await view.click(button());
+  expect(confirmOf(view)).toBeDefined();
   await view.pushFrame("portal", portalOf({ id: "two", label: "0.50.0 · bbbbbbb" }));
+  expect(confirmOf(view)).toBeUndefined();
   expect(button().textContent).toBe("Restart on 0.50.0 · bbbbbbb");
   expect(button().className).toContain("is-newer");
   expect(button().title).toBe("Restart the portal on 0.50.0 · bbbbbbb. This page reconnects by itself.");
 
-  // A refusal is shown beside the button, which works again.
+  // Confirming sends confirmed: true; a refusal is shown beside the button, which works again.
   await view.click(button());
-  expect(calls).toEqual([["portal.restart", { build: "two" }, {}]]);
+  expect(confirmOf(view)!.textContent).toContain("Restart the portal on 0.50.0 · bbbbbbb?");
+  await view.click(view.byKey("portal-build:restart-confirm")!);
+  expect(calls).toEqual([["portal.restart", { build: "two" }, { confirmed: true }]]);
   expect(button().disabled).toBe(false);
   expect(findAll([box(view)], hasClass("portal-build-note"))[0]!.textContent).toMatch(/build on disk changed/);
   // The note appears to the left, so the button the pointer is on does not move.
-  expect(box(view).children[0]!.className).toBe("portal-build-note");
+  expect(box(view).children[0]!.className).toBe("portal-build-note-wrap");
   expect(box(view).children[box(view).children.length - 1]).toBe(button());
 
-  // An accepted restart waits, without a confirmation, until the restarted portal answers.
+  // An accepted confirmed restart waits until the restarted portal answers.
   answer = { ok: true, result: { restarting: true } };
   await view.click(button());
+  await view.click(view.byKey("portal-build:restart-confirm")!);
   expect(calls).toHaveLength(2);
   expect(button().textContent).toBe("Restarting…");
   expect(button().disabled).toBe(true);
@@ -4880,7 +4912,7 @@ test("Story 23: adding or removing rooms keeps stable order, places new rooms be
   }
 });
 
-test("the update panel walks check, build and a confirmed install, and asks again when the busy workers change", async () => {
+test("Orrery hides Update until an update is available and completes it with one confirmation", async () => {
   const running = { id: "one", label: "0.50.0 · aaaaaaa", version: "0.50.0", commit: null };
   const from = "a".repeat(40);
   const to = "b".repeat(40);
@@ -4889,98 +4921,118 @@ test("the update panel walks check, build and a confirmed install, and asks agai
   const check = item("portal.update.check", {}, "Check for update");
   const portalOf = (update: Record<string, unknown> | null) => ({ build: running, disk_build: null, menu: [], update });
   const idle = { phase: "idle", message: "", log: "", last: null, menu: [check] };
+  const current = { phase: "current", message: "Up to date at aaaaaaa.", log: "", last: null, menu: [check] };
+  const checking = { phase: "checking", message: "", log: "", last: null, menu: [] };
   const names = ["portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"];
   const offered = () => names.map(name => ({ name, confirm: name === "portal.update.install" }));
   const snapshot = (update: Record<string, unknown> | null) => ({ ...fixtureSnapshot(), portal: portalOf(update) }) as ReturnType<typeof fixtureSnapshot>;
-  const panelOf = (view: Awaited<ReturnType<typeof loadTheme>>) => findAll([view.dom.byId.get("portal-build")!], hasClass("portal-update"))[0];
+  const confirmOf = (view: Awaited<ReturnType<typeof loadTheme>>) => findAll([view.dom.byId.get("portal-build")!], hasClass("portal-confirm"))[0];
 
-  // No update section, or no update action on offer: no button.
-  expect((await loadTheme({ snapshot: snapshot(null), actions: offered })).byKey("portal-update:toggle")).toBeUndefined();
-  expect((await loadTheme({ snapshot: snapshot(idle) })).byKey("portal-update:toggle")).toBeUndefined();
+  // No update section, idle, checking, current, or no action on offer: no Update button and no panel.
+  for (const state of [null, idle, checking, current]) {
+    const quiet = await loadTheme({ snapshot: snapshot(state), actions: offered });
+    expect(quiet.byKey("portal-update:trigger")).toBeUndefined();
+    expect(confirmOf(quiet)).toBeUndefined();
+    expect(quiet.dom.byId.get("portal-build")!.hidden).toBe(true);
+    expect(quiet.dom.byId.get("portal-version")!.textContent).toBe("0.50.0 · aaaaaaa");
+  }
+  expect((await loadTheme({ snapshot: snapshot(idle) })).byKey("portal-update:trigger")).toBeUndefined();
 
   const calls: unknown[][] = [];
-  let answer: unknown = { ok: true, result: {} };
-  const view = await loadTheme({ snapshot: snapshot(idle), actions: offered,
+  let answer: unknown = { ok: true, result: { phase: "building" } };
+  const view = await loadTheme({ snapshot: snapshot(current), actions: offered,
     act: (...args: unknown[]) => { calls.push(args); return Promise.resolve(answer); } });
-  const toggle = () => view.byKey("portal-update:toggle")!;
-  expect(toggle().textContent).toBe("Update");
-  expect(panelOf(view)).toBeUndefined();
-  // Update sits left of where Restart portal goes, so its changing words never move that button.
-  expect(view.dom.byId.get("portal-build")!.children.map(node => node.attributes.get("data-key")))
-    .toEqual(["portal-build:label", "portal-update:toggle"]);
-  await view.click(toggle());
-  expect(toggle().getAttribute("aria-expanded")).toBe("true");
-  expect(panelOf(view)!.textContent).toContain("Check whether the main branch has something newer.");
-  await view.click(view.byKey("portal-update:portal.update.check")!);
-  expect(calls).toEqual([["portal.update.check", {}, {}]]);
+  expect(view.byKey("portal-update:trigger")).toBeUndefined();
 
-  // An update is on offer: what it brings, and that building touches nothing.
-  await view.pushFrame("portal", portalOf({ phase: "available", message: "7 new commits on origin/master.", log: "", last: null,
-    from, to, commits: 7, subjects: ["One", "Two", "Three", "Four", "Five", "Six"],
-    menu: [item("portal.update.build", { to }, "Build bbbbbbb", { note: "Nothing running is touched or restarted until you install it." }), check] }));
-  expect(toggle().textContent).toBe("Update available");
-  expect(toggle().className).toContain("is-newer");
-  const available = panelOf(view)!;
-  expect(available.textContent).toContain("aaaaaaa → bbbbbbb · 7 commits");
-  expect(findAll([available], hasClass("portal-update-subjects"))[0]!.children.map(li => li.textContent))
+  // Background check discovers an update: one Update button appears; one click opens a single confirmation.
+  const available = (confirm: string, who: string) => portalOf({
+    phase: "available", message: "7 new commits on origin/master.", log: "", last: null,
+    from, to, target: "0.51.4 · bbbbbbb", commits: 7, subjects: ["One", "Two", "Three", "Four", "Five", "Six"],
+    busy: [who], running: 2,
+    menu: [item("portal.update.install", { from, to, confirm }, "Update to 0.51.4 · bbbbbbb", {
+      effect: "Update to 0.51.4 · bbbbbbb and restart the rooms server and this portal",
+      note: `Interrupts ${who} mid-turn.`
+    })]
+  });
+  await view.pushFrame("portal", available("c1", "claude-a"));
+  const trigger = () => view.byKey("portal-update:trigger")!;
+  expect(trigger().textContent).toBe("Update to 0.51.4 · bbbbbbb");
+  expect(trigger().className).toContain("is-newer");
+  expect(confirmOf(view)).toBeUndefined();
+
+  await view.click(trigger());
+  expect(calls).toEqual([]);
+  const dialog = confirmOf(view)!;
+  expect(dialog.textContent).toContain("Update to 0.51.4 · bbbbbbb and restart the portal?");
+  expect(dialog.textContent).toContain("aaaaaaa → bbbbbbb · 7 commits");
+  expect(findAll([dialog], hasClass("portal-update-subjects"))[0]!.children.map(li => li.textContent))
     .toEqual(["One", "Two", "Three", "Four", "Five", "and 2 more"]);
-  expect(available.textContent).toContain("Nothing running is touched or restarted until you install it.");
-  await view.click(view.byKey("portal-update:portal.update.build")!);
-  expect(calls[1]).toEqual(["portal.update.build", { to }, {}]);
+  expect(dialog.textContent).toContain("Interrupts claude-a mid-turn.");
 
-  // Building: the tail of the output, and nothing to press.
-  const lines = Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n");
-  await view.pushFrame("portal", portalOf({ phase: "building", message: "Building bbbbbbb…", log: lines + "\n", last: null, from, to, commits: 7, subjects: [], menu: [] }));
-  expect(toggle().textContent).toBe("Building…");
-  const log = findAll([panelOf(view)!], hasClass("portal-update-log"))[0]!;
-  expect(log.textContent!.split("\n")).toHaveLength(14);
-  expect(log.textContent).toMatch(/^line 7\n[\s\S]*line 20$/);
-  expect(findAll([panelOf(view)!], hasClass("portal-update-btn"))).toEqual([]);
+  // Busy workers change before confirmation: the stale confirmation withdraws automatically.
+  await view.pushFrame("portal", available("c2", "codex-b"));
+  expect(confirmOf(view)).toBeUndefined();
+  expect(calls).toEqual([]);
 
-  // Ready: installing asks first, naming who is interrupted, and sends nothing until confirmed.
-  const ready = (confirm: string, who: string) => portalOf({ phase: "ready", message: "bbbbbbb is built and ready to install.", log: "", last: null,
-    from, to, commits: 7, subjects: [], busy: [who], running: 2,
-    menu: [item("portal.update.install", { from, to, confirm }, "Install and restart", {
-      effect: "Install bbbbbbb and restart the rooms server and this portal", note: `Interrupts ${who} mid-turn.` }),
-    item("portal.update.discard", { to }, "Discard build")] });
-  await view.pushFrame("portal", ready("c1", "claude-a"));
-  expect(toggle().textContent).toBe("Update ready");
-  await view.click(view.byKey("portal-update:portal.update.install")!);
-  expect(calls).toHaveLength(2);
-  expect(findAll([panelOf(view)!], hasClass("portal-update-confirm"))[0]!.textContent)
-    .toBe("Install bbbbbbb and restart the rooms server and this portal? Interrupts claude-a mid-turn.");
-  expect(view.byKey("portal-update:portal.update.discard")).toBeUndefined();
-  // The busy workers change before the answer: the question is withdrawn and asked again with the new names.
-  await view.pushFrame("portal", ready("c2", "codex-b"));
-  expect(findAll([panelOf(view)!], hasClass("portal-update-confirm"))).toEqual([]);
-  expect(calls).toHaveLength(2);
-  await view.click(view.byKey("portal-update:portal.update.install")!);
+  // Cancel, Escape, and clicking outside all dismiss without acting.
+  await view.click(trigger());
   await view.click(view.byKey("portal-update:cancel")!);
-  expect(findAll([panelOf(view)!], hasClass("portal-update-confirm"))).toEqual([]);
-  await view.click(view.byKey("portal-update:portal.update.install")!);
-  expect(findAll([panelOf(view)!], hasClass("portal-update-confirm"))[0]!.textContent).toContain("Interrupts codex-b mid-turn.");
+  expect(confirmOf(view)).toBeUndefined();
+  await view.click(trigger());
+  for (const fn of view.dom.documentListeners.keydown ?? []) fn({ key: "Escape", defaultPrevented: false, preventDefault() {} });
+  expect(confirmOf(view)).toBeUndefined();
+  await view.click(trigger());
+  for (const fn of view.dom.documentListeners.click ?? []) fn({ target: view.dom.document.body });
+  expect(confirmOf(view)).toBeUndefined();
+
+  // Confirming triggers the single confirmed install action directly.
+  await view.click(trigger());
+  expect(confirmOf(view)!.textContent).toContain("Interrupts codex-b mid-turn.");
   answer = { ok: false, code: "invalid_input", message: "The workers that would be interrupted changed. Look again, then confirm." };
   await view.click(view.byKey("portal-update:confirm")!);
-  expect(calls[2]).toEqual(["portal.update.install", { from, to, confirm: "c2" }, { confirmed: true }]);
-  expect(panelOf(view)!.textContent).toContain("The workers that would be interrupted changed.");
+  expect(calls).toEqual([["portal.update.install", { from, to, confirm: "c2" }, { confirmed: true }]]);
+  expect(findAll([view.dom.byId.get("portal-build")!], hasClass("portal-build-note"))[0]!.textContent)
+    .toContain("The workers that would be interrupted changed.");
 
-  // A failure keeps its words and the output; the last result is shown afterwards.
-  await view.pushFrame("portal", portalOf({ phase: "failed", message: "npm run build failed.", log: "error TS1005: broken\n",
-    last: { at: "2026-12-07T09:00:00.000Z", ok: false, from, to, message: "The rooms server did not come back on the new build." }, menu: [check] }));
-  expect(toggle().textContent).toBe("Update failed");
-  expect(toggle().className).toContain("is-failed");
-  const failed = panelOf(view)!;
-  expect(findAll([failed], hasClass("portal-update-message"))[0]!.className).toContain("is-failed");
-  expect(failed.textContent).toContain("error TS1005: broken");
-  expect(findAll([failed], hasClass("portal-update-last"))[0]!.textContent)
-    .toBe("Last time: The rooms server did not come back on the new build. (2026-12-07 09:00 UTC)");
+  // Building / installing: button shows inline progress and is disabled, with no panel.
+  await view.pushFrame("portal", portalOf({ phase: "building", message: "Building bbbbbbb…", log: "", last: null, from, to, commits: 7, subjects: [], menu: [] }));
+  expect(trigger().textContent).toBe("Updating…");
+  expect(trigger().disabled).toBe(true);
+  expect(confirmOf(view)).toBeUndefined();
 
-  // Where the update cannot run, the reason is said and the button is off.
-  await view.pushFrame("portal", portalOf({ ...idle, menu: [{ ...check, enabled: false, reason: "The rooms server runs from another installation" }] }));
-  expect(panelOf(view)!.textContent).toContain("The rooms server runs from another installation.");
-  expect(view.byKey("portal-update:portal.update.check")!.disabled).toBe(true);
-  await view.click(toggle());
-  expect(panelOf(view)).toBeUndefined();
+  await view.pushFrame("portal", portalOf({ phase: "installing", message: "Installing bbbbbbb…", log: "", last: null, from, to, commits: 7, subjects: [], menu: [] }));
+  expect(trigger().textContent).toBe("Installing…");
+  expect(trigger().disabled).toBe(true);
+
+  // Busy workers changed mid-build: updater pauses ready with reconfirm: true; note is shown and button re-opens confirm.
+  await view.pushFrame("portal", portalOf({
+    phase: "ready", reconfirm: true,
+    message: "The workers that would be interrupted changed while building. Confirm again to install.",
+    log: "", last: null, from, to, target: "0.51.4 · bbbbbbb", commits: 7, subjects: [],
+    busy: ["claude-a"], running: 2,
+    menu: [item("portal.update.install", { from, to, confirm: "c3" }, "Install and restart", {
+      effect: "Install 0.51.4 · bbbbbbb and restart the rooms server and this portal",
+      note: "Interrupts claude-a mid-turn."
+    })]
+  }));
+  expect(trigger().textContent).toBe("Update to 0.51.4 · bbbbbbb");
+  expect(trigger().disabled).toBe(false);
+  expect(findAll([view.dom.byId.get("portal-build")!], hasClass("portal-build-note"))[0]!.textContent)
+    .toContain("changed while building");
+
+  // Explicit failure surfaces a dismissible inline note rather than a persistent dialog.
+  await view.pushFrame("portal", portalOf({ phase: "failed", message: "npm run build failed.", log: "error TS1005: broken\n", last: null, menu: [check] }));
+  expect(view.byKey("portal-update:trigger")).toBeUndefined();
+  expect(findAll([view.dom.byId.get("portal-build")!], hasClass("portal-build-note"))[0]!.textContent).toContain("npm run build failed.");
+  await view.click(view.byKey("portal-update:dismiss")!);
+  expect(findAll([view.dom.byId.get("portal-build")!], hasClass("portal-build-note"))).toEqual([]);
+
+  // Unavailable update: hidden completely.
+  await view.pushFrame("portal", portalOf({
+    phase: "available", message: "1 new commit", log: "", last: null, from, to, commits: 1, subjects: [],
+    menu: [{ ...item("portal.update.install", { from, to, confirm: "c3" }, "Update"), enabled: false, reason: "The rooms server runs from another installation" }]
+  }));
+  expect(view.byKey("portal-update:trigger")).toBeUndefined();
 });
 
 // ── Room chat: message text, sender colours and the sheet's width ─────────

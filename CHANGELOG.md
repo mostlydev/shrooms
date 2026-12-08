@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Changed
+
+- Orrery’s portal header no longer shows an `Update` button or dropdown panel while up to date. The portal checks quietly in the background, surfaces an `Update to <version/commit>` button only when an update is available, and runs the build, install, and restart after a single confirmation naming what changes. **Restart portal** now asks for one plain confirmation before interrupting the open view. The portal build string (`<version> · <commit>`) moved from the header to a quiet bottom-left corner label clear of the status area and the needs dock across desktop and narrow screens.
+
 ## [0.51.3] — 2026-12-08
 
 Full notes: [`docs/releases/0.51.3.md`](docs/releases/0.51.3.md).
