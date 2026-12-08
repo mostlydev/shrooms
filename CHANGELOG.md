@@ -11,14 +11,18 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.3] — 2026-12-08
+
+Full notes: [`docs/releases/0.51.3.md`](docs/releases/0.51.3.md).
+
 ### Added
 
-- Interactive CLI and portal headless launches ask once per profile before starting a member with full access. Restricted launches and keeper defaults are unchanged. Scripts continue without prompting and get an explanatory notice on stderr until the profile has acknowledged.
+- The first time a profile starts a headless member with full access, from the terminal or the portal, shrooms explains that the member approves its own tool use and asks once to continue, naming restricted mode as the alternative. The answer is kept for the profile. Starting a saved set of rooms asks once before anything is saved or started. Restricted launches and keepers are unchanged. Scripts, `--json` runs and redirected output never prompt: they continue and print a notice on stderr until someone confirms interactively.
 
 ### Changed
 
 - **Close room** in the portal, `/archive` in chat and `tt room archive` now keep a room's server workers instead of removing them. The workers are still told and stopped and their members still leave the room, but each record stays with the archived room, stopped. After **Restore** the room's menu lists them: a worker that had run offers **Start fresh**, because its conversation ended when it left the room, and one that never ran offers **Start**. Nothing starts them while the room is archived: the portal, `tt server resume` and `tt server restart` refuse until the room is restored. **Delete room** still removes the workers, and **Delete** on an archived room now removes the workers it kept in the same confirmed step, which names them; that confirmation stops working once the room is restored.
-- Orrery's focused room view shows each member state once: the stick holder is indicated by its ring, spoke, and `stick` inside the orb (dropping `stick: <agent>` from the core when an agent orb holds the stick and `holds the stick` under the orb, while keeping a core `stick: <holder>` fallback when a non-orb holder such as a human CLI operator has the stick), working and lost members show elapsed time inline inside the orb (`working 12s`) with no repeated caption outside, and the room core shows the room name, plain-text keeper name with state dot (no pill outline), and member count.
+- Orrery's focused room view shows each member's state once. The stick holder's orb carries the ring, the spoke and `stick`; the room core no longer repeats `stick: <agent>`, and nothing under the orb says `holds the stick`. When someone without an orb holds the stick, such as an operator in a terminal, the core still names them as `stick: <holder>`. Working and lost members show their elapsed time inside the orb. The core shows the room name, the keeper as plain text with its state dot, and the member count.
 - Orrery's keeper **Conversation** panel includes a quiet note stating that it shows messages sent to the keeper's inbox and replies, while chat typed directly in the keeper's desktop or Remote Control session stays there.
 - The room and keeper conversations in Orrery are easier to read. Messages are formatted: lists, inline code, code blocks, bold, italic, links and headings are drawn as such, and anything else in a message, including HTML, stays plain text. Each sender has a colour on its name and on a bar beside its messages, the same per harness as in `tt chat`, and an `@mention` of a room member takes that member's colour. Messages are set further apart and their times are quieter. The side sheet can be made wider or narrower by dragging its left edge or with the arrow keys while the edge is focused; the width is kept for the tab.
 
@@ -1695,6 +1699,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.3]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.3
 [0.51.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.2
 [0.51.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.1
 [0.51.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.0
