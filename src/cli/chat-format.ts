@@ -1,3 +1,4 @@
+import stringWidth from "string-width";
 import { isHumanDirected } from "../human-attention.js";
 import { describeAttachment, payloadAttachments } from "../attachments.js";
 import {
@@ -551,80 +552,80 @@ export interface ChatStatusInput {
   lost_members?: readonly LostMember[];
   busy_members?: ReadonlyMap<AgentId, BusyMemberInfo>;
   lifecycle?: string | null;
-  reconfirm_count?: number;
-  keeper?: string | null;
 }
 
-// One dim line of room state for the operator: each agent
-// with the single most useful fact (holding the stick, up next, standby,
-// away, or how long since its last tt command), then dormant and lost
-// members, which can rejoin, with how long since. Observers are not listed.
+export const ROSTER_LEGEND = "Footer: ● active · ○ standby · ◇ away/idle · × lost/dormant · +N more";
+const rosterGlyphs = { active: "●", standby: "○", away: "◇", lost: "×" } as const;
+
+function compactFooterName(name: string, width: number): string {
+  if (stringWidth(name) <= width) return name;
+  let short = "";
+  for (const { segment } of new Intl.Segmenter().segment(name)) {
+    if (stringWidth(short + segment) >= width) break;
+    short += segment;
+  }
+  return short + "…";
+}
+
+// The holder and next member take priority over routine statuses and overflow.
 export function formatChatStatus(
   input: ChatStatusInput,
   context: ChatFormatContext,
-  onMember?: (agent_id: string, start: number, end: number) => void
+  onMember?: (agent_id: string, start: number, end: number) => void,
+  onOverflow?: (start: number, end: number) => void
 ): string {
-  // Agents whose harness process has ended are history, not members.
-  const present = input.members.filter(
-    (member) =>
-      member.process_liveness !== "gone" ||
-      member.agent_id === input.owner ||
-      member.agent_id === input.reserved_for
-  );
-  const agents = present
-    .filter((member) => member.session_kind !== HUMAN_CHAT_SESSION_KIND)
-    .sort((left, right) => rankMember(left, input) - rankMember(right, input));
-
   const budget = Math.max(0, input.columns - 1);
-  const reconfirm = input.reconfirm_count ? `${input.reconfirm_count} to reconfirm` : "";
-  if (input.lifecycle) {
-    const label = [input.lifecycle, reconfirm, input.keeper].filter(Boolean).join(" · ").slice(0, budget);
-    return paint(context, "2", label);
-  }
-  const safeContext = {
-    ...context,
-    name_of: (id: AgentId) =>
-      sanitizeChatText(context.name_of(id)).replace(/\s+/g, " ")
-  };
-  const segments = [...agents.map((member) => ({
-    agent_id: member.agent_id,
-    plain: `${safeContext.name_of(member.agent_id)} ${describeMemberState(member, input)}`,
-    painted: `${formatChatAgent(safeContext, member.agent_id)} ${paint(context, "2", describeMemberState(member, input))}`
-  })), ...(input.lost_members ?? []).filter((lost) => !agents.some((member) => member.agent_id === lost.agent_id))
-    .map((lost) => {
-      const state = `${isDormant(lost) ? "dormant" : "lost"} ${formatDuration(input.now, lost.lost_at)}`;
-      return { agent_id: lost.agent_id, plain: `${safeContext.name_of(lost.agent_id)} ${state}`,
-        painted: paint(context, "2", `${safeContext.name_of(lost.agent_id)} ${state}`) };
-    })];
-  const badge = [reconfirm, input.keeper].filter(Boolean).join(" · ").slice(0, budget);
-  let width = badge.length;
-  let result = paint(context, "2", badge);
+  if (input.lifecycle) return paint(context, "2", input.lifecycle.slice(0, budget));
+  const agents = input.members.filter(member => member.session_kind !== HUMAN_CHAT_SESSION_KIND &&
+    (member.process_liveness !== "gone" || member.agent_id === input.owner || member.agent_id === input.reserved_for))
+    .sort((left, right) => rankMember(left, input) - rankMember(right, input));
+  const segments = [...agents.map(member => {
+    const pinned = member.agent_id === input.owner || member.agent_id === input.reserved_for;
+    const state = describeMemberState(member, input);
+    const label = member.agent_id === input.owner ? "holding" : member.agent_id === input.reserved_for ? "next"
+      : input.interrupt_statuses?.get(member.agent_id) ?? input.busy_members?.get(member.agent_id)?.label
+      ?? (state.startsWith("standby") ? rosterGlyphs.standby
+      : /^(away|idle)\b/.test(state) ? rosterGlyphs.away
+      : rosterGlyphs.active);
+    return { id: member.agent_id, pinned, label };
+  }), ...(input.lost_members ?? []).filter(lost => !agents.some(member => member.agent_id === lost.agent_id))
+    .map(lost => ({ id: lost.agent_id, pinned: false, label: rosterGlyphs.lost }))];
+  const nameOf = (id: AgentId) => sanitizeChatText(context.name_of(id)).replace(/\s+/g, " ");
+  const separator = " · ";
+  const pinned = segments.filter(segment => segment.pinned);
+  const remainingWidth = budget - (pinned.length - 1) * separator.length
+    - pinned.reduce((sum, segment) => sum + segment.label.length + 1, 0);
+  const pinnedWidth = Math.max(1, Math.floor(remainingWidth / Math.max(pinned.length, 1)));
+  const compactPinned = pinned.reduce((sum, segment) => sum + stringWidth(nameOf(segment.id)) + 1 + segment.label.length, 0)
+    + (pinned.length - 1) * separator.length > budget;
+  let result = "";
+  let width = 0;
   for (const [index, segment] of segments.entries()) {
-    const separator = index === 0 && !badge ? "" : " · ";
+    const gap = width > 0 ? separator : "";
+    const name = segment.pinned && compactPinned ? compactFooterName(nameOf(segment.id), pinnedWidth) : nameOf(segment.id);
+    const length = stringWidth(name + " " + segment.label);
     const remaining = segments.length - index - 1;
-    const reserve = remaining > 0 ? ` · +${remaining}`.length : 0;
-    if (
-      width + separator.length + chatTextWidth(segment.plain) + reserve >
-      budget
-    ) {
-      const more = `${separator}+${segments.length - index}`;
-      if (width + more.length <= budget) result += paint(context, "2", more);
+    const overflow = remaining > 0 && !segment.pinned ? stringWidth(separator + `+${remaining}`) : 0;
+    if (width + gap.length + length + overflow > budget) {
+      const more = `+${segments.length - index}`;
+      const start = width + gap.length;
+      if (start + more.length <= budget) {
+        onOverflow?.(start, start + more.length);
+        result += paint(context, "2", gap + more);
+      }
       break;
     }
-    onMember?.(segment.agent_id, width + separator.length, width + separator.length + chatTextWidth(segment.plain));
-    result += paint(context, "2", separator) + segment.painted;
-    width += separator.length + chatTextWidth(segment.plain);
+    const start = width + gap.length;
+    onMember?.(segment.id, start, start + length);
+    result += paint(context, "2", gap) + formatChatAgent({ ...context, name_of: () => name }, segment.id)
+      + paint(context, "2", " " + segment.label);
+    width = start + length;
   }
   return result;
 }
 
-// Conservatively reserve two cells for non-ASCII names. Combining marks
-// occupy no additional cells; overestimating a narrow glyph keeps the footer safe.
 export function chatTextWidth(text: string): number {
-  return Array.from(text).reduce((width, char) => {
-    if (/\p{Mark}|[\u200d\ufe0f]/u.test(char)) return width;
-    return width + (/^[\x20-\x7e│·]$/.test(char) ? 1 : 2);
-  }, 0);
+  return stringWidth(text);
 }
 
 function rankMember(member: RoomMember, input: ChatStatusInput): number {
