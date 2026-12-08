@@ -4404,7 +4404,7 @@ test.each([true, false])("chat room management (operator: %s) gates archive, res
 
 // Story G37: the operator manages room goals from tt chat; every change goes
 // through the goal service and other clients see the same room events.
-test.each([60, 80, 120])("/goals adds, edits and closes goals at %i columns and Esc leaves no trace", async (columns) => {
+test.each([[60, true], [80, true], [120, true], [80, false]])("/goals adds, edits and closes goals at %i columns (inline=%s) and Esc leaves no trace", async (columns, inline) => {
   const { root, service } = setupService();
   const writer = "codex:goal-writer";
   const { room_id } = service.joinPath({ context_path: root, agent_id: writer });
@@ -4426,13 +4426,31 @@ awk -v b="$brief" -v c="The guide is published" 'f==1{print b; f=0; next} f==2{p
   const flush = () => new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
   const text = () => Array.from({ length: vt.buffer.active.length }, (_, i) => vt.buffer.active.getLine(i)?.translateToString(true) ?? "").join("\n");
   const session = runChatSession({ runtime: { commands: new TalkingStickCommands(service), close() {} },
-    identity: createChatIdentity("human:op"), room_id, context_path: root, input, output, terminal: true, inline: true,
+    identity: createChatIdentity("human:op"), room_id, context_path: root, input, output, terminal: true, inline,
     color: false, history: 0, show_turn_events: false, poll_ms: 5 });
   const pause = () => new Promise(resolve => setTimeout(resolve, 60));
   try {
     await until(() => bytes.includes("Type to message the room"));
     input.write("/goals\r");
     await until(() => bytes.includes("Goals · 1 open"));
+    // The drawer's top rule keeps one screen row, with the blank separator
+    // above it, as Enter opens a goal and Esc returns to the list.
+    const screen = () => Array.from({ length: vt.rows }, (_, i) =>
+      vt.buffer.active.getLine(vt.buffer.active.viewportY + i)?.translateToString(true) ?? "");
+    const ruleRow = async (pattern: RegExp) => {
+      await until(() => screen().some(line => pattern.test(line)));
+      await flush();
+      const rows = screen();
+      const row = rows.findIndex(line => pattern.test(line));
+      expect(row).toBeGreaterThan(0);
+      expect(rows[row - 1].trim()).toBe("");
+      return row;
+    };
+    const listRow = await ruleRow(/^─ Goals · 1 open\b.*─$/);
+    input.write("\r");
+    expect(await ruleRow(/^─ G1 · ○ open · details ─+$/)).toBe(listRow);
+    input.write("\u001b");
+    expect(await ruleRow(/^─ Goals · 1 open\b.*─$/)).toBe(listRow);
     // Quitting the editor unchanged keeps headings and marker-like lines intact.
     input.write("e");
     await until(() => bytes.includes("G1 unchanged."));
@@ -4465,8 +4483,11 @@ awk -v b="$brief" -v c="The guide is published" 'f==1{print b; f=0; next} f==2{p
     input.write("/goals all\r");
     await until(() => bytes.includes("▾ 1 closed"));
     input.write("\u001b");
-    await pause();
-    await flush();
+    // A fullscreen frame can land after a short pause; wait for the drawer to go.
+    for (let tries = 0; tries < 100 && text().includes("Goals · "); tries++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      await flush();
+    }
     expect(text()).not.toContain("closed");
     expect(text()).not.toContain("a add");
     expect(text()).not.toContain("Goals · ");

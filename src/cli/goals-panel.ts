@@ -31,7 +31,21 @@ export type GoalsPanelRow =
 
 const STATUS_GLYPH: Record<GoalStatus, string> = { open: "○", done: "✓", failed: "✗", withdrawn: "–" };
 export const GOALS_LEGEND = "○ open · ✓ done · ✗ failed · – withdrawn";
-const MAX_LIST_ROWS = 8;
+const GOALS_LEGEND_COMPACT = "○open ✓done ✗failed –withdrawn";
+const DRAWER_MIN_ROWS = 8;
+const DRAWER_MAX_ROWS = 16;
+
+/**
+ * The drawer's height while it is open. It depends only on the space the chat
+ * gives panels, never on which goal is selected or how long its text is, so
+ * moving, opening a goal and live edits never move the drawer's edge. It takes
+ * half that space, between 8 and 16 rows, leaving the rest to the transcript;
+ * a terminal with less than 8 rows of panel space gives the drawer all of it.
+ */
+export function goalsDrawerHeight(budget: number): number {
+  const space = Math.max(1, Math.floor(budget));
+  return space <= DRAWER_MIN_ROWS ? space : Math.min(DRAWER_MAX_ROWS, Math.max(DRAWER_MIN_ROWS, Math.floor(space / 2)));
+}
 
 export function goalStatusGlyph(status: GoalStatus): string {
   return STATUS_GLYPH[status];
@@ -207,29 +221,47 @@ export function goalReaderLines(panel: GoalsPanel, width: number, context: ChatF
   return lines;
 }
 
-export function goalReaderPage(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext) {
+/**
+ * The drawer's top edge: a faint labelled rule, like the composer's room rule.
+ * Both views draw it in the same row, so switching between the list and a
+ * goal reads as the drawer changing view rather than closing.
+ */
+export function goalsPanelRule(title: string, width: number, context: ChatFormatContext, ...details: string[]): string {
+  const label = [...details.map(detail => `${title}${detail}`), title].find(text => textWidth(`─ ${text} ─`) <= width) ?? title;
+  const shown = textWidth(`─ ${label} ─`) <= width ? label : `${truncateStyled(label, Math.max(0, width - 5))}…`;
+  return truncateStyled(dim(context, `─ ${shown} ${"─".repeat(Math.max(0, width - textWidth(shown) - 3))}`), width);
+}
+
+function readerTitle(panel: GoalsPanel): string {
+  const goal = selectedGoal(panel);
+  return goal ? `${goal.goal_id} · ${STATUS_GLYPH[goal.status]} ${goal.status} · details` : "Goal details";
+}
+
+/** The reader's page within the drawer, for the chat's panel budget. */
+export function goalReaderPage(panel: GoalsPanel, budget: number, width: number, context: ChatFormatContext) {
   const body = goalReaderLines(panel, width, context);
-  const pageSize = Math.max(1, height - 1);
+  // One row is the drawer's top rule and one is the key hint.
+  const pageSize = Math.max(1, goalsDrawerHeight(budget) - 2);
   const start = Math.max(0, Math.min(panel.offset, body.length - pageSize));
   const end = Math.min(body.length, start + pageSize);
   return { start, end, pageSize, total: body.length, lines: body.slice(start, end) };
 }
 
-export function renderGoalsPanel(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext): string[] {
-  if (panel.reading) {
-    const page = goalReaderPage(panel, height, width, context);
-    const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
-    return [...page.lines.map(line => truncateStyled(line, width)), dim(context, truncateStyled(hintLine(panel, width) + range, width))];
-  }
+function renderGoalsReader(panel: GoalsPanel, budget: number, width: number, context: ChatFormatContext): string[] {
+  const page = goalReaderPage(panel, budget, width, context);
+  const range = page.total > page.pageSize ? ` · ${page.start + 1}–${page.end}/${page.total}` : "";
+  return [goalsPanelRule(readerTitle(panel), width, context), ...page.lines.map(line => truncateStyled(line, width)),
+    dim(context, truncateStyled(hintLine(panel, width) + range, width))];
+}
+
+function renderGoalsList(panel: GoalsPanel, height: number, width: number, context: ChatFormatContext): string[] {
   const rows = goalsPanelRows(panel);
   const open = panel.goals.filter(goal => goal.status === "open").length;
-  const title = `Goals · ${open} open`;
-  const legend = `  ${GOALS_LEGEND}`;
-  const menu = [textWidth(title + legend) <= width ? `${title}${dim(context, legend)}` : title];
+  const menu = [goalsPanelRule(`Goals · ${open} open`, width, context, ` · ${GOALS_LEGEND}`, ` · ${GOALS_LEGEND_COMPACT}`)];
   if (!rows.length) {
     menu.push("  No goals in this room yet.");
   } else {
-    const capacity = Math.max(1, Math.min(MAX_LIST_ROWS, height - 2));
+    const capacity = Math.max(1, height - 2 - (panel.notice ? 1 : 0));
     const index = selectedIndex(panel, rows);
     const start = Math.max(0, Math.min(index - capacity + 1, rows.length - capacity));
     rows.slice(start, start + capacity).forEach(row => {
@@ -247,6 +279,17 @@ export function renderGoalsPanel(panel: GoalsPanel, height: number, width: numbe
   if (panel.notice) menu.push(panel.notice.startsWith("!") ? paintStyle(context.color, themeStyle("error", context.color_mode), panel.notice) : panel.notice);
   menu.push(dim(context, hintLine(panel, width)));
   return menu.map(line => truncateStyled(line, width));
+}
+
+/**
+ * Both views fill the same fixed drawer height (see goalsDrawerHeight), padded
+ * above the hint row, so the top rule stays in one row while the drawer is open.
+ */
+export function renderGoalsPanel(panel: GoalsPanel, budget: number, width: number, context: ChatFormatContext): string[] {
+  const height = goalsDrawerHeight(budget);
+  const view = panel.reading ? renderGoalsReader(panel, budget, width, context) : renderGoalsList(panel, height, width, context);
+  if (view.length >= height) return view.slice(0, height - 1).concat(view[view.length - 1]);
+  return [...view.slice(0, -1), ...Array.from({ length: height - view.length }, () => ""), view[view.length - 1]];
 }
 
 // The editor text keeps each field between two marker lines that carry a
