@@ -33,6 +33,32 @@ test("precedence: exact agent, then harness in the room, then user default, then
   expect(effectiveRoles("opencode:1", [], {})).toEqual({ roles: [], source: "none" });
 });
 
+test("Antigravity defaults follow replacement sessions without widening an exact assignment", () => {
+  const defaults = { antigravity: ["architect"], codex: ["tester"] };
+  const exact = { subject: "agent:agy:old" as const, roles: [] };
+  expect(effectiveRoles("agy:old", [exact], defaults)).toEqual({ roles: [], source: "agent" });
+  expect(effectiveRoles("agy:new", [exact], defaults)).toEqual({ roles: ["architect"], source: "user" });
+  expect(effectiveRoles("codex:new", [exact], defaults)).toEqual({ roles: ["tester"], source: "user" });
+  const legacy = { subject: "harness:agy" as const, roles: ["scribe"] };
+  const canonical = { subject: "harness:antigravity" as const, roles: [] };
+  expect(effectiveRoles("agy:new", [legacy], defaults)).toEqual({ roles: ["scribe"], source: "room" });
+  expect(effectiveRoles("agy:new", [legacy, canonical], defaults)).toEqual({ roles: [], source: "room" });
+});
+
+test("Antigravity canonical defaults win and either spelling can clear the setting", () => {
+  const dataDir = tempDir("tt-roles-alias-");
+  const options = { env: { TALKING_STICK_DATA_DIR: dataDir } };
+  const file = path.join(dataDir, "roles.json");
+  fs.writeFileSync(file, JSON.stringify({ agy: ["scribe"], antigravity: ["architect"], codex: ["tester"] }));
+  expect(readUserRoleDefaults(options)).toEqual({ antigravity: ["architect"], codex: ["tester"] });
+  writeUserRoleDefault("AGY", null, options);
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ codex: ["tester"] });
+  fs.writeFileSync(file, JSON.stringify({ agy: ["scribe"], codex: ["tester"] }));
+  expect(readUserRoleDefaults(options)).toEqual({ antigravity: ["scribe"], codex: ["tester"] });
+  writeUserRoleDefault("agy", [], options);
+  expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ antigravity: [], codex: ["tester"] });
+});
+
 test("user defaults: clear removes the override and a malformed file is never overwritten", () => {
   const dataDir = tempDir("tt-roles-");
   writeUserRoleDefault("codex", ["tester"], { env: { TALKING_STICK_DATA_DIR: dataDir } });
@@ -65,6 +91,27 @@ function roomWithAgents() {
   }
   return { service, room, deliveries };
 }
+
+test("room harness writes replace legacy aliases without touching exact Antigravity agents", () => {
+  const { service, room } = roomWithAgents();
+  const room_id = room.room_id;
+  service.db.prepare("INSERT INTO room_roles (room_id, subject, roles_json, set_by, set_at) VALUES (?, ?, ?, ?, ?)")
+    .run(room_id, "harness:agy", '["scribe"]', "human:op", new Date().toISOString());
+  const set = (subject: "harness:agy" | "harness:antigravity" | "agent:agy:kept", roles: string[] | null) => {
+    service.setRoomRoles({ room_id, agent_id: "human:op", changes: [{ subject, roles }],
+      notify: () => ({ body: "Roles changed", to_agent_ids: [] }) });
+  };
+  set("agent:agy:kept", []);
+  set("harness:agy", ["architect"]);
+  expect(service.getRoomRoles({ room_id }).assignments).toEqual([
+    { subject: "agent:agy:kept", roles: [] },
+    { subject: "harness:antigravity", roles: ["architect"] }
+  ]);
+  service.db.prepare("INSERT INTO room_roles (room_id, subject, roles_json, set_by, set_at) VALUES (?, ?, ?, ?, ?)")
+    .run(room_id, "harness:agy", '["scribe"]', "human:op", new Date().toISOString());
+  set("harness:antigravity", null);
+  expect(service.getRoomRoles({ room_id }).assignments).toEqual([{ subject: "agent:agy:kept", roles: [] }]);
+});
 
 test("only the operator assigns roles; agents can read them", () => {
   const { service, room } = roomWithAgents();

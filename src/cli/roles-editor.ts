@@ -1,4 +1,4 @@
-import { BUNDLED_ROLE_DEFAULTS, ROLE_PALETTE, effectiveRoles, harnessOf, type RoleSubject, type RoomRoleAssignment } from "../roles.js";
+import { BUNDLED_ROLE_DEFAULTS, ROLE_PALETTE, canonicalRoleDefaults, effectiveRoles, harnessOf, type RoleSubject, type RoomRoleAssignment } from "../roles.js";
 import type { RoleDefinition } from "../role-definitions.js";
 import type { RoleDraft } from "./role-draft.js";
 import type { ChatModalKey } from "./chat-input.js";
@@ -62,21 +62,22 @@ export function createRolesEditor(input: {
   nameOf?: (id: string) => string;
 }): RolesEditorState {
   const definitions = input.definitions ?? Object.entries(ROLE_PALETTE).map(([name, text]) => ({ name, text, source: "bundled" as const }));
+  const userDefaults = canonicalRoleDefaults(input.userDefaults);
   const rows = input.agents.map((agent): RolesEditorRow => {
-    const { roles, source } = effectiveRoles(agent, input.assignments, input.userDefaults);
+    const { roles, source } = effectiveRoles(agent, input.assignments, userDefaults);
     const name = input.nameOf?.(agent) ?? agent;
     return { subject: `agent:${agent}`, label: name === agent ? agent : `${name} · ${agent}`, agent_id: agent,
       original: [...roles], roles: [...roles], source, edited: false, reset: false };
   });
-  const harnesses = [...new Set(["claude", "codex", "grok", "antigravity", "opencode", ...Object.keys(input.userDefaults)])];
+  const harnesses = [...new Set(["claude", "codex", "grok", "antigravity", "opencode", ...Object.keys(userDefaults)])];
   const defaultRows = harnesses.map((harness): RolesEditorRow => {
-    const roles = input.userDefaults[harness] ?? BUNDLED_ROLE_DEFAULTS[harness] ?? [];
+    const roles = userDefaults[harness] ?? BUNDLED_ROLE_DEFAULTS[harness] ?? [];
     return { subject: `harness:${harness}`, label: harness, agent_id: `${harness}:`, original: [...roles], roles: [...roles],
-      source: input.userDefaults[harness] ? "user" : "bundled", edited: false, reset: false };
+      source: userDefaults[harness] ? "user" : "bundled", edited: false, reset: false };
   });
   const state: RolesEditorState = { rows, defaultRows, definitions, originalDefinitions: definitions,
     globalDefinitions: input.globalDefinitions ?? definitions.filter(d => d.source !== "project"),
-    assignments: [...input.assignments], userDefaults: input.userDefaults,
+    assignments: [...input.assignments], userDefaults,
     columns: [], row: 0, col: 0, version: input.version, tab: "room", view: "grid", scroll: 0,
     confirmDiscard: false, notice: null, draft: {}, notifications: [], preview: "" };
   return refreshRolesEditor(state);

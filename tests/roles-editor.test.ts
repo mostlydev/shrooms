@@ -142,3 +142,11 @@ test("the global next-unread key never changes or discards a roles draft", () =>
   expect(after.action).toEqual({ kind: "none" });
   expect(rolesEditorDraft(after.state)).toEqual(rolesEditorDraft(dirty));
 });
+
+test("Antigravity role defaults use one canonical editor row and reach short member IDs", () => {
+  const state = createRolesEditor({ agents: ["agy:one", "agy:two"], version: 1,
+    assignments: [{ subject: "agent:agy:one", roles: [] }], userDefaults: { agy: ["architect"] } });
+  expect(state.defaultRows.filter(row => row.label === "agy" || row.label === "antigravity"))
+    .toMatchObject([{ subject: "harness:antigravity", roles: ["architect"] }]);
+  expect(state.rows.map(row => row.roles)).toEqual([[], ["architect"]]);
+});
