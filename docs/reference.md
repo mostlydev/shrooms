@@ -467,8 +467,10 @@ id, name, or path. Use the room id if the folder has been deleted. Ended and los
 members are removed and named in the output without a separate confirmation. If members are
 running, or a server worker is queued, held, paused, or moving to a pane, the command previews
 what will happen and prints the same command with `--confirm TOKEN`.
-Confirming tells the members, stops and removes server workers, and removes terminal members
-from the room without killing their processes. If a worker will not stop, the room is left open
+Confirming tells the members, stops server workers, and removes terminal members
+from the room without killing their processes. Archive keeps the stopped workers' records with
+the room; after `tt room restore`, start one that had run with `tt server restart <worker> --fresh`,
+since its conversation ended when it left the room. While the room is archived, `tt server resume` and `tt server restart` refuse with "The room is archived. Restore it first." Remove deletes the records. If a worker will not stop, the room is left open
 and its members are not removed. If the confirmed members, worker state, or runs change, run
 the command again to get a fresh preview.
 
@@ -1186,7 +1188,7 @@ it. Scrolling, selection, and copying stay with the terminal.
 | `/keeper message <alias> <text>`, `/keeper messages <alias>` | Send or read a private keeper conversation, separate from room messages |
 | `/handoff [clear]` | Read or clear the active room handoff |
 | `/members` | Choose **Invite…** or select a member to message, remove, or **Kick and stop**. The stop confirmation names the target |
-| `/archive [room]` | Open **Close room** for the named room. One confirmation lists the workers that are stopped and removed and the other members that are removed; the room is then archived with its history and keeper assignment |
+| `/archive [room]` | Open **Close room** for the named room. One confirmation lists the workers that are stopped and kept for Restore and the other members that are removed; the room is then archived with its history and keeper assignment |
 | `/restore [room]` | Restore an archived room, or choose from the archive |
 | `/delete [room]` | Open **Delete room** for the named room. One confirmation lists the workers that are stopped and removed, the other members that are removed, and the history that cannot be brought back |
 | `/who actions [member-or-worker]` | Open the room's member and worker actions |

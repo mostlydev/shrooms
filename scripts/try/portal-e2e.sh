@@ -153,18 +153,22 @@ Disposable Close room rehearsal. Two fake workers and one fake keeper.
 1. Open alpha's room actions (Orrery right-click, Menu key or the sheet's ⋯).
    Close room is offered while alpha's worker is running.
 2. Select Close room. Nothing happens yet: the button reads "Close alpha"
-   and the line under it says fixture-alpha's member is told, then stopped
-   and removed, that work in progress is interrupted, and that the room is
-   archived and can be restored. Cancel once, then select Close room again
-   and confirm.
+   and the line under it says fixture-alpha's member is told, then stopped,
+   that work in progress is interrupted, that it stays with the room to
+   start again after Restore, and that the room is archived and can be
+   restored. Cancel once, then select Close room again and confirm.
 3. After the 5 second notice alpha leaves the fleet without a reload and a
    line reports "Room closed". The Archived
    group includes alpha. The keeper no longer lists alpha but still keeps beta.
-4. Select Restore from Archived. Alpha returns under fixture-keeper with no
-   worker. Beta and fixture-beta were never touched. The declaration is still
-   on disk at $scratch/room/.talking-stick/room.toml.
+4. Select Restore from Archived. Alpha returns under fixture-keeper with
+   nobody in it. Beta and fixture-beta were never touched. The declaration is
+   still on disk at $scratch/room/.talking-stick/room.toml.
+5. Open alpha's room actions again. fixture-alpha is listed, stopped, with
+   Start fresh and Remove. Select Start fresh and confirm: the worker starts
+   a new conversation and joins alpha again.
 Fail if anything is stopped or removed before the confirming click, if beta or
-its worker changes, or if a file is removed.
+its worker changes, if a file is removed, if fixture-alpha's record is gone
+after Close, or if it cannot be started after Restore.
 Ctrl+C stops the scratch portal, daemon and fake peers. No live state.
 TEXT
   else

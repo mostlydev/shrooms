@@ -66,7 +66,8 @@ function namesList(names: readonly string[]): string {
  * What a one-step close does to each member, in the sentences its confirmation shows. Members that are
  * running are told first and interrupted; ones that have already ended are only cleared away. Empty for an empty room.
  */
-export function closeNote(workers: ReadonlyArray<{ label: string; running: boolean; active?: boolean }>, others: ReadonlyArray<{ label: string; live: boolean }>): string {
+export function closeNote(workers: ReadonlyArray<{ label: string; running: boolean; active?: boolean }>, others: ReadonlyArray<{ label: string; live: boolean }>,
+  keepWorkers = false): string {
   const names = (list: ReadonlyArray<{ label: string }>) => namesList(list.map(entry => entry.label));
   const running = workers.filter(worker => worker.running);
   const pending = workers.filter(worker => !worker.running && worker.active);
@@ -74,16 +75,21 @@ export function closeNote(workers: ReadonlyArray<{ label: string; running: boole
   const [live, gone] = [others.filter(member => member.live), others.filter(member => !member.live)];
   const parts: string[] = [];
   if (running.length) {
-    parts.push(`${names(running)} ${running.length === 1 ? "is" : "are"} told, then stopped and removed; any work in progress is interrupted.`);
+    parts.push(`${names(running)} ${running.length === 1 ? "is" : "are"} told, then stopped${keepWorkers ? "" : " and removed"}; any work in progress is interrupted.`);
   }
   if (pending.length) {
-    parts.push(`Stops and removes ${names(pending)}, with no running worker process.`);
+    parts.push(`${keepWorkers ? "Stops" : "Stops and removes"} ${names(pending)}, with no running worker process.`);
   }
   if (live.length) {
     parts.push(`${names(live)} ${live.length === 1 ? "is" : "are"} told and removed from the room; ` +
       `${live.length === 1 ? "its session stays" : "their sessions stay"} open.`);
   }
-  if (stopped.length + gone.length) parts.push(`Removes ${names([...stopped, ...gone])}, no longer running.`);
+  // An archived room keeps its workers' records, stopped, so they can be started again once it is restored.
+  const cleared = keepWorkers ? gone : [...stopped, ...gone];
+  if (cleared.length) parts.push(`Removes ${names(cleared)}, no longer running.`);
+  if (keepWorkers && workers.length) {
+    parts.push(`${names(workers)} ${workers.length === 1 ? "stays" : "stay"} with the room, stopped, to start again after Restore.`);
+  }
   return parts.length ? `${parts.join(" ")} ` : "";
 }
 
@@ -120,8 +126,12 @@ function handoffScope(handoff: RoomCloseWorker["pane_handoff"]): string | null {
  * A worker can own a seat without a running process, so include its desired state and pane handoff.
  */
 export function roomCloseFingerprint(workers: readonly RoomCloseWorker[],
-  members: ReadonlyArray<{ agent_id: string; joined_at: string; lost?: true; live?: boolean }>, discarded: readonly string[] = []): string {
+  members: ReadonlyArray<{ agent_id: string; joined_at: string; lost?: true; live?: boolean }>, discarded: readonly string[] = [],
+  archivedAt: string | null = null): string {
+  // An archived room's confirmation names when it was archived, so it is no use once the room is restored
+  // or archived again; an open room's confirmation is no use once the room is archived.
   return createHash("sha256").update(JSON.stringify([
+    ...(archivedAt ? [`archived:${archivedAt}`] : []),
     workers.map(worker => JSON.stringify([worker.worker_id, worker.created_at, worker.run?.generation ?? null,
       worker.run?.started_at ?? null, worker.desired, worker.desired_version, handoffScope(worker.pane_handoff)])).sort(), members.map(member => JSON.stringify([member.agent_id, member.joined_at, Boolean(member.lost), Boolean(member.live)])).sort(), [...discarded].sort()
   ])).digest("hex").slice(0, 16);
@@ -138,7 +148,7 @@ export interface RoomCloseResult {
   room_id: string;
   outcome: "archived" | "deleted";
   /** Each member the close acted on, in the words the operator reads. */
-  members: Array<{ id: string; label: string; result: "stopped and removed" | "removed from the room" | "stopped, record left behind";
+  members: Array<{ id: string; label: string; result: "stopped and removed" | "stopped, record kept" | "removed from the room" | "stopped, record left behind";
     /** Whether the closing notice reached the member. Absent when there was no running member to notify. */
     told?: RoomCloseTold }>;
   /** Set only when the room closed but some cleanup did not finish: what is left and how to clear it. */
@@ -234,7 +244,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         }
         checkRoomCloseRefusal(commands, input.room_id, input.then, still);
         if (roomCloseFingerprint(confirmedScopes(currentWorkers), commands.roomCloseMembers(input.room_id, recordIds()),
-          input.then === "delete" ? commands.roomCloseOpen(input.room_id) : []) !== input.members) {
+          input.then === "delete" ? commands.roomCloseOpen(input.room_id) : [], current.archived_at ?? null) !== input.members) {
           throw new ProtocolError("invalid_input", `The room's members or open work changed${still}.` +
             " Open the room's menu again to see what is there now.");
         }
@@ -336,6 +346,11 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
                 throw new ProtocolError("target_active", `${worker.worker_id} changed, so the room is still open and nothing was removed.`);
               }
             }
+            // An archived room keeps these records. Their members leave with the room, which retires each
+            // saved conversation; it is recorded here, in the step that commits only if the room's side does.
+            if (input.then === "archive") {
+              for (const worker of workers) store.recordRoomClosed(worker.worker_id, who.operator.agent_id, at(), input.room_id);
+            }
             closeRoomSide();
           });
         } else closeRoomSide();
@@ -354,11 +369,13 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         }
         throw refusal;
       }
-      // The room is closed. Its stopped workers' records are in another database, so clearing them is a
-      // separate step: one that fails is reported, and the record can be removed again later.
+      // The room is closed. An archived room keeps its workers' records, stopped. A deleted one has them
+      // cleared: they are in another database, so that is a separate step, and one that fails is reported
+      // so the record can be removed again later.
       for (const worker of workers) {
         const member = audience.find(entry => entry.worker_id === worker.worker_id);
         const entry = { id: worker.worker_id, label: member?.label ?? worker.worker_id, ...(member?.live ? { told: told(member.agent_id) } : {}) };
+        if (input.then === "archive") { results.push({ ...entry, result: "stopped, record kept" }); continue; }
         try {
           if (!store || root.kind !== "ready") throw new Error("Worker state is unavailable.");
           removeStoppedWorker(store, workerStateDirectory(root.root), worker.worker_id, who.operator.agent_id, at(), current => {

@@ -275,6 +275,8 @@ export function withRoomStaleness<T extends Pick<ServerWorkerStatus, "hold_reaso
  * open unless it is closed. Null for every folder when there is no database.
  */
 export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; downRoom(cwd: string): { id: string; at: string | null } | null;
+  /** Whether the folder's room is archived: closed by the operator and not yet restored. */
+  roomArchived(cwd: string): boolean;
   heldDeliveries(): HeldDelivery[]; close(): void } {
   const dbPath = resolveDatabasePath({ dataDir });
   let db: SqliteDatabase | null = null;
@@ -288,8 +290,8 @@ export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; dow
     let candidates = [path.resolve(cwd)];
     try { candidates = [...new Set([path.resolve(cwd), ...roomCandidatePaths(resolveContextPath(cwd))])]; }
     catch { /* a missing folder still matches a room at its own path */ }
-    const rows = db.prepare<string[], { canonical_path: string; state: string; room_id: string }>(
-      `SELECT room_id, canonical_path, state FROM path_rooms WHERE canonical_path IN (${candidates.map(() => "?").join(", ")})`).all(...candidates);
+    const rows = db.prepare<string[], { canonical_path: string; state: string; room_id: string; archived_at: string | null }>(
+      `SELECT room_id, canonical_path, state, archived_at FROM path_rooms WHERE canonical_path IN (${candidates.map(() => "?").join(", ")})`).all(...candidates);
     const byPath = new Map(rows.map((row) => [row.canonical_path, row]));
     // Candidates come deepest first, as the room service searches them.
     return candidates.map((candidate) => byPath.get(candidate)).find(Boolean);
@@ -298,6 +300,10 @@ export function readRoomPresence(dataDir: string): { roomOpen: RoomPresence; dow
     roomOpen: cwd => {
       const room = deepestRoom(cwd);
       return db ? Boolean(room && room.state !== "closed") : null;
+    },
+    roomArchived: cwd => {
+      const room = deepestRoom(cwd);
+      return Boolean(room && room.state !== "closed" && room.archived_at);
     },
     downRoom: cwd => {
       const room = deepestRoom(cwd);

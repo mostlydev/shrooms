@@ -79,7 +79,7 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
   checkRoomCloseRefusal(commands, room.room_id, then);
   const discarded = then === "delete" ? commands.roomCloseOpen(room.room_id) : [];
   const name = roomShortName(room);
-  const members = roomCloseFingerprint(workers, others, discarded);
+  const members = roomCloseFingerprint(workers, others, discarded, room.archived_at ?? null);
   const declarationBytes = declaration ? fs.readFileSync(declaration, "utf8") : null;
   const confirmation = createHash("sha256").update(JSON.stringify([
     room.room_id, room.canonical_path, name, then, members, declaration, declarationBytes
@@ -92,7 +92,7 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
     const leaving = closeNote(workers.map(worker => ({
       label: audience.find(member => member.worker_id === worker.worker_id)?.label ?? worker.worker_id,
       running: worker.run !== null, active: isActiveRoomCloseWorker(worker)
-    })), others);
+    })), others, then === "archive");
     const note = then === "archive" ? "Keeps history. Restore brings the room back."
       : `${discarded.length ? `Discards open work (${discarded.join(", ")}). ` : ""}Deletes history for good.${declaration ? " Removes room.toml." : ""} Other folder files stay.`;
     const command = `tt room ${action} ${room.room_id} --confirm ${confirmation}`;

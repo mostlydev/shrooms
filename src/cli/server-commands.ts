@@ -35,7 +35,7 @@ import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-
 import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
-import { removeStoppedWorker, requestWorkerControl } from "../server/worker-control.js";
+import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
 import { ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
@@ -502,6 +502,16 @@ export function parseEnvReference(raw: string): EnvReference {
   if (source === undefined) return { name, from: "inherit" };
   if (source.startsWith("literal:")) return { name, from: "literal", value: source.slice(8) };
   fail(`--env ${name} takes literal:VALUE (only for values that are not secret).`);
+}
+
+/** A start is checked against the worker's room in the write that requests it: an archived room's workers stay stopped. */
+function controlWorker(store: ServerStore, dataDir: string, action: WorkerControlAction, worker: string, actor: string, at: string, fresh = false) {
+  const rooms = readRoomPresence(dataDir);
+  try {
+    return requestWorkerControl(store, action, worker, actor, at, fresh, rooms.roomArchived);
+  } finally {
+    rooms.close();
+  }
 }
 
 function describeStatus(store: ServerStore, dataDir: string) {
@@ -1187,7 +1197,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "pause" || action === "resume" || action === "stop") {
-      const row = requestWorkerControl(store, action, workerArg(parsed), actor, now());
+      const row = controlWorker(store, dataDir, action, workerArg(parsed), actor, now());
       printResult(parsed, { worker: row.worker_id, desired: row.desired, desired_version: row.desired_version,
         ...(row.cancelled_restart ? { cancelled_restart: true } : {}) },
         () => `${row.worker_id} is now ${row.desired}.` +
@@ -1195,7 +1205,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       return;
     }
     if (action === "restart") {
-      const row = requestWorkerControl(store, action, workerArg(parsed), actor, now(), hasOption(parsed, "fresh"));
+      const row = controlWorker(store, dataDir, action, workerArg(parsed), actor, now(), hasOption(parsed, "fresh"));
       printResult(parsed, { worker: row.worker_id, desired_version: row.desired_version, fresh: hasOption(parsed, "fresh") },
         () => `${row.worker_id} restarts on the next tick${hasOption(parsed, "fresh") ? " in a new conversation" : ""}, ` +
           `within ${Math.round(TICK_INTERVAL_MS / 1000)}s. tt server status shows "restart pending" until the new generation starts.`);
