@@ -763,24 +763,31 @@ button.core-keeper.is-clickable {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 2px 8px 2px 6px;
-  border-radius: 999px;
-  background: var(--glass);
-  border: 1px solid var(--glass-edge-hi);
+  padding: 2px 4px;
+  border-radius: 6px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
   color: var(--text);
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: color 140ms ease;
 }
-button.core-keeper.is-clickable.is-offline { color: var(--held); border-color: var(--orbit-offline); }
+button.core-keeper.is-clickable.is-offline { color: var(--held); }
 button.core-keeper.is-clickable:hover,
 button.core-keeper.is-clickable:focus-visible {
-  border-color: var(--orbit-ring-hover);
-  background: var(--glass-strong);
+  color: var(--accent);
+}
+button.core-keeper.is-clickable.is-offline:hover,
+button.core-keeper.is-clickable.is-offline:focus-visible {
+  color: var(--held);
+}
+button.core-keeper.is-clickable:focus:not(:focus-visible) {
+  outline: none;
 }
 button.core-keeper.is-clickable:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 button.core-keeper.is-clickable .orbit-mark { width: 9px; height: 9px; }
 button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
@@ -865,7 +872,16 @@ button.core-keeper.is-clickable .orbit-mark::after { width: 4px; height: 4px; }
   overflow-wrap: anywhere;
 }
 
-.member-state { position: relative; font-size: 9.5px; letter-spacing: 0.02em; color: var(--idle-text); }
+.member-state {
+  position: relative;
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  color: var(--idle-text);
+  max-width: calc(var(--sat-d) - 10px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .member-orb.is-stick .member-state { color: var(--stick); font-weight: 600; }
 .member-orb.is-working .member-state { color: var(--working); }
 .member-orb.is-held .member-state { color: var(--held); font-weight: 600; }

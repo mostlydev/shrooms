@@ -3762,16 +3762,20 @@
     return svg;
   }
 
+  function memberOrbStateText(agent, state) {
+    if ((state === "working" || state === "lost") && agent.since) {
+      var age = ago(agent.since);
+      if (age) return state + " " + age;
+    }
+    return state;
+  }
+
   function memberLine(agent) {
     if (agent.hold) return holdSummary(agent.hold);
     var doing = str(agent.doing);
     var state = agentState(agent);
-    if (state === "working" && agent.since) {
-      var age = ago(agent.since);
-      return (doing || "working") + (age ? " · " + age : "");
-    }
-    if (state === "stick" && !doing) return "holds the stick";
-    if (state === "lost" && agent.since) return "lost · " + ago(agent.since);
+    if (state === "working" && (!doing || doing === "working")) return "";
+    if (state === "stick" || state === "lost") return doing && doing !== state ? doing : "";
     return doing;
   }
 
@@ -3868,9 +3872,8 @@
     } else if (counts.held) {
       status.className = "core-status is-held";
       status.textContent = counts.held + " held";
-    } else if (holder) {
-      status.textContent = "stick: " + Portal.memberLabel(holder, room);
-    } else if (room.stick_holder) {
+    } else if (!holder && room.stick_holder) {
+      // Keep one stick cue in the core when the holder has no member orb (for example, a human CLI operator).
       labelled(status, "stick: " + Portal.memberLabel(room.stick_holder, room), Portal.memberDetail(room.stick_holder));
     } else {
       status.textContent = plural(agents.length, "member", "members");
@@ -3890,6 +3893,7 @@
       var hold = agent.hold || null;
       var isHeld = state === "held" || Boolean(hold);
       var label = Portal.memberLabel(agent, room);
+      var stateText = memberOrbStateText(agent, state);
       var line = memberLine(agent);
       var upper = spot.y < layout.cy - 1;
       var compact = layout.satD < 64;
@@ -3899,7 +3903,7 @@
       orb.type = "button";
       orb.title = Portal.memberDetail(agent) + (isHeld && line ? " · " + line : "");
       orb.setAttribute("aria-pressed", ui.memberId === agent.id ? "true" : "false");
-      orb.setAttribute("aria-label", label + ", " + state + (line ? ": " + line : ""));
+      orb.setAttribute("aria-label", label + ", " + stateText + (line ? ": " + line : ""));
       orb.style.setProperty("--sat-d", px(layout.satD));
       orb.style.setProperty("--caption-max-w", px(layout.captionMaxW));
       place(orb, area.x + spot.x, area.y + spot.y);
@@ -3909,7 +3913,7 @@
       disc.appendChild(memberRing(agent));
       disc.appendChild(el("span", "member-label", label));
       // For a held member, the amber ring carries the state on the orbit; the reason lives in the sheet.
-      if (!isHeld) disc.appendChild(el("span", "member-state", state));
+      if (!isHeld) disc.appendChild(el("span", "member-state", stateText));
       var queued = queuedOf(agent);
       if (queued) {
         var badge = el("span", "queued-badge", queued.count);
@@ -4242,7 +4246,7 @@
       var left = el("span", "row-left");
       left.appendChild(el("span", "dot dot-" + state + (hold && hold.folder_missing ? " is-folder-missing" : "")));
       left.appendChild(el("span", "row-name", Portal.memberLabel(agent, room)));
-      left.appendChild(el("span", "row-state is-" + state, state));
+      left.appendChild(el("span", "row-state is-" + state, memberOrbStateText(agent, state)));
       var queued = queuedOf(agent);
       if (queued) left.appendChild(el("span", "row-state", "· " + queued.count + " waiting"));
       row.appendChild(left);
