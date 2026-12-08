@@ -8,7 +8,7 @@ export function writeHeadlessAccessNotice(): void {
 /** Pass through scripts without consuming stdin or acknowledging on their behalf. */
 export async function confirmCliHeadlessAccess(dataDir: string, json: boolean): Promise<void> {
   if (hasHeadlessAccessAcknowledgment(dataDir)) return;
-  if (json || !process.stdin.isTTY || !process.stderr.isTTY) {
+  if (json || !process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) {
     writeHeadlessAccessNotice();
     return;
   }
