@@ -18,7 +18,8 @@ import { buildPortalSnapshot } from "../src/portal-model.js";
 import { TalkingStickService } from "../src/service.js";
 import { prepareServerRoot } from "../src/server/root.js";
 import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
-import { readServerSnapshot, readServerWorkers } from "../src/server/snapshot.js";
+import { readRoomPresence, readServerSnapshot, readServerWorkers } from "../src/server/snapshot.js";
+import { requestWorkerControl } from "../src/server/worker-control.js";
 import { ServerStore } from "../src/server/state.js";
 
 const AT = "2026-12-05T08:00:00.000Z";
@@ -910,8 +911,28 @@ test("a closed room keeps its stopped workers, and after Restore each starts aga
     record: workerStartFingerprint(store.worker("w0")!, null) })).toMatchObject({ status: 409,
     body: { code: "target_active", message: "The room is archived. Restore it first." } });
   expect(store.worker("w0")).toMatchObject({ desired: "stopped" });
+  // The same holds without the room named, for the older restart, and from the command line.
+  const refused = { status: 409, body: { code: "target_active", message: "The room is archived. Restore it first." } };
+  expect(await run("worker.resume", { worker_id: "w0" })).toMatchObject(refused);
+  expect(await run("worker.restart", { worker_id: "w1" }, true)).toMatchObject(refused);
+  const presence = readRoomPresence(dataDir);
+  try {
+    expect(presence.roomArchived(cwd)).toBe(true);
+    for (const [action, worker] of [["resume", "w0"], ["restart", "w1"]] as const) {
+      expect(() => requestWorkerControl(store, action, worker, OPERATOR, AT, false, presence.roomArchived))
+        .toThrow("The room is archived. Restore it first.");
+    }
+  } finally { presence.close(); }
+  for (const argv of [["server", "resume", "w0"], ["server", "restart", "w1"], ["server", "restart", "w1", "--fresh"]]) {
+    await expect(runCli(argv)).rejects.toThrow("The room is archived. Restore it first.");
+  }
+  expect(store.workers().map(worker => [worker.worker_id, worker.desired, worker.restart_next])).toEqual([["w0", "stopped", 0], ["w1", "stopped", 0]]);
+  // Stopping is never refused, and neither is a keeper, which belongs to no room.
+  expect(requestWorkerControl(store, "stop", "w0", OPERATOR, AT, false, () => true)).toMatchObject({ desired: "stopped" });
 
   expect((await run("room.restore", { room_id: room.room_id })).status).toBe(200);
+  const restoredPresence = readRoomPresence(dataDir);
+  try { expect(restoredPresence.roomArchived(cwd)).toBe(false); } finally { restoredPresence.close(); }
   const menus = () => Object.fromEntries(view().rooms.find(entry => entry.id === room.room_id)!.management_workers
     .map(worker => [worker.id, worker.menu]));
   expect(menus().w0).toMatchObject([{ action: "worker.resume", label: "Start", enabled: true }, { action: "worker.remove" }]);
@@ -949,6 +970,33 @@ test("deleting a closed room removes the workers it kept, in one confirmed step 
     { id: "w1", result: "stopped and removed" }, { id: "w9", result: "stopped and removed" }] } } });
   expect(store.workers()).toEqual([]);
   expect(service.listRooms({ read_only: true, include_archived: true }).rooms).toEqual([]);
+});
+
+test("a Delete confirmed for an archived room does nothing once the room is restored", async () => {
+  const { service, dataDir, room, store, close } = closeFixture();
+  store.endGeneration("w1", 1, AT, { code: 0 });
+  await close("archive");
+  const view = () => buildPortalSnapshot(service, readServerSnapshot(dataDir), OPERATOR, new Date(AT));
+  const archivedDelete = view().archived_rooms.find(entry => entry.id === room.room_id)!.management_menu[1]!;
+  expect(archivedDelete).toMatchObject({ action: "room.close", label: "Delete", enabled: true, args: { then: "delete" } });
+  const actions = new PortalActions(dataDir, new Set(["room.close", "room.restore"]), Date.now, 1000, undefined,
+    { agent_id: OPERATOR, process_metadata: {} });
+  cleanup.push(() => actions.close());
+  expect((await actions.run("room.restore", { request_id: "restore-1", args: { room_id: room.room_id } })).status).toBe(200);
+  // The confirmation was for the archived room. The room is open again, so it deletes nothing.
+  expect(await actions.run("room.close", { request_id: "stale-delete-1", args: archivedDelete.args, confirmed: true }))
+    .toMatchObject({ status: 400, body: { code: "invalid_input" } });
+  expect(service.listRooms({ read_only: true, include_archived: true }).rooms.map(entry => [entry.room_id, entry.archived_at ?? null]))
+    .toEqual([[room.room_id, null]]);
+  expect(store.workers().map(worker => worker.worker_id)).toEqual(["w1"]);
+  // The open room's own Delete carries a different confirmation, and archiving again makes that one stale too.
+  const openDelete = view().rooms.find(entry => entry.id === room.room_id)!.management_menu.find(item => item.label === "Delete room")!;
+  expect(openDelete.args.members).not.toBe(archivedDelete.args.members);
+  await close("archive");
+  expect(await actions.run("room.close", { request_id: "stale-delete-2", args: openDelete.args, confirmed: true }))
+    .toMatchObject({ status: 400, body: { code: "invalid_input" } });
+  expect(service.listRooms({ read_only: true, include_archived: true }).rooms.map(entry => entry.room_id)).toEqual([room.room_id]);
+  expect(store.workers().map(worker => worker.worker_id)).toEqual(["w1"]);
 });
 
 test("an ended member that appears after the preview, tied to another room's worker, is not removed under the old confirmation", async () => {

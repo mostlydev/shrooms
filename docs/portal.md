@@ -240,8 +240,8 @@ If the room closed but a stopped worker's record could not be cleared, the resul
 
 Archived rooms are listed under **Archived (n)**. Joining or starting an archived room also restores it.
 
-A worker that **Close room** kept does not run while the room is archived. After **Restore**, start it from the room's **⋯** menu. A worker that had run left the room when it closed, which ended its conversation, so it offers **Start fresh** and joins again in a new one. A worker that never ran offers **Start**. **Remove** clears one you no longer want.
-**Delete** on an archived room removes its kept workers with it. The confirmation names them.
+A worker that **Close room** kept does not run while the room is archived: the portal, `tt server resume` and `tt server restart` all refuse to start it until the room is restored. After **Restore**, start it from the room's **⋯** menu. A worker that had run left the room when it closed, which ended its conversation, so it offers **Start fresh** and joins again in a new one. A worker that never ran offers **Start**. **Remove** clears one you no longer want.
+**Delete** on an archived room removes its kept workers with it. The confirmation names them, and it is only good for the room as archived: after **Restore**, open the menu again.
 
 ## Stop, restart, or remove a worker
 

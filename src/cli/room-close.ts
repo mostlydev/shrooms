@@ -79,7 +79,7 @@ export async function handleRoomClose(runtime: Runtime, parsed: ParsedCommand, a
   checkRoomCloseRefusal(commands, room.room_id, then);
   const discarded = then === "delete" ? commands.roomCloseOpen(room.room_id) : [];
   const name = roomShortName(room);
-  const members = roomCloseFingerprint(workers, others, discarded);
+  const members = roomCloseFingerprint(workers, others, discarded, room.archived_at ?? null);
   const declarationBytes = declaration ? fs.readFileSync(declaration, "utf8") : null;
   const confirmation = createHash("sha256").update(JSON.stringify([
     room.room_id, room.canonical_path, name, then, members, declaration, declarationBytes

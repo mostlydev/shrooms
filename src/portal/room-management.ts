@@ -126,8 +126,12 @@ function handoffScope(handoff: RoomCloseWorker["pane_handoff"]): string | null {
  * A worker can own a seat without a running process, so include its desired state and pane handoff.
  */
 export function roomCloseFingerprint(workers: readonly RoomCloseWorker[],
-  members: ReadonlyArray<{ agent_id: string; joined_at: string; lost?: true; live?: boolean }>, discarded: readonly string[] = []): string {
+  members: ReadonlyArray<{ agent_id: string; joined_at: string; lost?: true; live?: boolean }>, discarded: readonly string[] = [],
+  archivedAt: string | null = null): string {
+  // An archived room's confirmation names when it was archived, so it is no use once the room is restored
+  // or archived again; an open room's confirmation is no use once the room is archived.
   return createHash("sha256").update(JSON.stringify([
+    ...(archivedAt ? [`archived:${archivedAt}`] : []),
     workers.map(worker => JSON.stringify([worker.worker_id, worker.created_at, worker.run?.generation ?? null,
       worker.run?.started_at ?? null, worker.desired, worker.desired_version, handoffScope(worker.pane_handoff)])).sort(), members.map(member => JSON.stringify([member.agent_id, member.joined_at, Boolean(member.lost), Boolean(member.live)])).sort(), [...discarded].sort()
   ])).digest("hex").slice(0, 16);
@@ -240,7 +244,7 @@ export async function closePortalRoom(commands: TalkingStickCommands, dataDir: s
         }
         checkRoomCloseRefusal(commands, input.room_id, input.then, still);
         if (roomCloseFingerprint(confirmedScopes(currentWorkers), commands.roomCloseMembers(input.room_id, recordIds()),
-          input.then === "delete" ? commands.roomCloseOpen(input.room_id) : []) !== input.members) {
+          input.then === "delete" ? commands.roomCloseOpen(input.room_id) : [], current.archived_at ?? null) !== input.members) {
           throw new ProtocolError("invalid_input", `The room's members or open work changed${still}.` +
             " Open the room's menu again to see what is there now.");
         }

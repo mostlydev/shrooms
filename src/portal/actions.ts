@@ -18,7 +18,7 @@ import { createChatIdentity, deriveHumanCliIdentity } from "../identity.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { inspectServerState, prepareServerRoot, workerStateDirectory } from "../server/root.js";
 import { ServerStore, serverDatabasePath } from "../server/state.js";
-import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
+import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
@@ -649,8 +649,11 @@ export class PortalActions {
             throw new ProtocolError("room_down", `${DOWN_ROOM_WORKER_REASON} Bring the room up first.`);
           }
         }
+        // A room that was closed keeps its workers, and they start only once it is restored: every
+        // resume and restart is checked against the worker's room in the write that requests it.
+        const roomArchived = (cwd: string) => Boolean(this.roomCommands().peekRoomForPath({ context_path: cwd }).room?.archived_at);
         const requestControl = () => requestWorkerControl(store, action, worker_id, this.operator.agent_id,
-          new Date(this.now()).toISOString(), args.fresh === true);
+          new Date(this.now()).toISOString(), args.fresh === true, roomArchived);
         const worker = args.room_id === undefined ? requestControl() : store.transaction(() => {
           const selected = store.worker(worker_id);
           const cwd = selected ? (JSON.parse(selected.spec_json) as WorkerSpec).cwd : "";
@@ -673,8 +676,7 @@ export class PortalActions {
               store.liveGenerations().some(row => row.worker_id === worker_id))) {
             throw new ProtocolError("target_active", "The worker changed. Open its menu again.");
           }
-          // A room that was closed keeps its workers, and they start only once it is restored.
-          if (room?.archived_at) throw new ProtocolError("target_active", "The room is archived. Restore it first.");
+          if (room?.archived_at) throw new ProtocolError("target_active", ARCHIVED_ROOM_WORKER_REASON);
           if (args.record !== undefined && (room?.lifecycle || room?.move === "moving" || room?.move === "moved")) {
             throw new ProtocolError("room_down", room.lifecycle === "down" ? "The room is down. Reopen it first."
               : "The room is closing or moving. Try again when it is open.");

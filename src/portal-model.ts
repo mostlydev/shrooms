@@ -547,7 +547,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       const others = service && kept.length ? service.roomCloseMembers(room.room_id, new Set(kept.map(worker => worker.worker_id))) : [];
       const deleteItem = service && kept.length && kept.length === records.length
         ? menuItem("room.close", { room_id: room.room_id, name, then: "delete",
-          members: roomCloseFingerprint(scopes, others, service.roomCloseOpen(room.room_id)) }, "Delete",
+          members: roomCloseFingerprint(scopes, others, service.roomCloseOpen(room.room_id), room.archived_at) }, "Delete",
         service.roomCloseRefusal(room.room_id, false) ??
           (kept.some(worker => worker.generation?.ended_at === null) && !serverUp ? "Rooms server not running" : null),
         `Delete ${name} and its history`,

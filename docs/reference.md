@@ -470,7 +470,7 @@ what will happen and prints the same command with `--confirm TOKEN`.
 Confirming tells the members, stops server workers, and removes terminal members
 from the room without killing their processes. Archive keeps the stopped workers' records with
 the room; after `tt room restore`, start one that had run with `tt server restart <worker> --fresh`,
-since its conversation ended when it left the room. Remove deletes the records. If a worker will not stop, the room is left open
+since its conversation ended when it left the room. While the room is archived, `tt server resume` and `tt server restart` refuse with "The room is archived. Restore it first." Remove deletes the records. If a worker will not stop, the room is left open
 and its members are not removed. If the confirmed members, worker state, or runs change, run
 the command again to get a fresh preview.
 
