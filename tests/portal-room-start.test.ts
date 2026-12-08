@@ -493,7 +493,7 @@ test("room.start refuses when server is down, enforces HOME/symlink/create guard
 
   // 7. HTTP POST /api/v1/actions/room.start request_id idempotency & conflict.
   const portal = await f.startPortal();
-  const postStart = async (request_id: string, args: unknown) => {
+  const postStart = async (request_id: string, args: unknown, confirmed = false) => {
     const res = await rawRequest(portal.port, {
       method: "POST",
       path: "/api/v1/actions/room.start",
@@ -503,12 +503,16 @@ test("room.start refuses when server is down, enforces HOME/symlink/create guard
         "X-Portal-Token": portal.token,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({ request_id, args })
+      body: JSON.stringify({ request_id, args, ...(confirmed ? { confirmed: true } : {}) })
     });
     return { status: res.status, body: JSON.parse(res.body) };
   };
 
-  const first = await postStart("idem-1", { path: "projects/http-room", agents: ["claude"], create_folder: true });
+  const httpRoom = { path: "projects/http-room", agents: ["claude"], create_folder: true };
+  const before = await postStart("before-confirm", httpRoom);
+  expect(before).toMatchObject({ status: 409, body: { code: "headless_access_confirmation_required" } });
+  expect(fs.existsSync(path.join(newParent, "http-room"))).toBe(false);
+  const first = await postStart("idem-1", httpRoom, true);
   expect(first.status).toBe(200);
   expect(first.body.ok).toBe(true);
   expect(first.body.result).toMatchObject({ status: "started", room: "http-room", created_folder: true });
@@ -522,6 +526,9 @@ test("room.start refuses when server is down, enforces HOME/symlink/create guard
   const conflict = await postStart("idem-1", { path: "projects/other-room", agents: ["claude"], create_folder: true });
   expect(conflict.status).toBe(409);
   expect(conflict.body).toMatchObject({ ok: false, code: "request_id_conflict" });
+
+  const next = await postStart("next-room", { ...httpRoom, path: "projects/next-room" });
+  expect(next).toMatchObject({ status: 200, body: { result: { status: "started" } } });
 
   // Verify ServerStore has exactly one worker for http-room.
   const store = new ServerStore(paths.database);

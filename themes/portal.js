@@ -677,6 +677,11 @@
     // A definite answer ends the intent: its id is not repeated.
     session.issued.delete(requestId);
     answer.request_id = requestId;
+    if (!confirmed && answer.code === "headless_access_confirmation_required" &&
+        (name === "room.start" || name === "room.invite") && typeof root.confirm === "function") {
+      if (root.confirm(answer.message)) return act(name, args, { confirmed: true });
+      return refused("cancelled", "Cancelled. Choose Restricted to keep permission checks.");
+    }
     if (answer.code === "theme_changed") {
       reloadForThemeChange();
     }

@@ -51,8 +51,12 @@ rooms up --headless
 ```
 
 - Shrooms picks Claude Code and Codex from what’s installed. Add `--agents grok,agy` to choose others.
-- Headless agents use your account’s access and approve their own tool requests.
-  Add `--restricted` to use each agent’s permission rules.
+- Use the default bypass mode for headless members you trust until you can answer their
+  approvals from the portal or chat. Bypass gives members your account’s access without
+  asking you to approve tool use. Choose `--restricted` to keep the harness’s permission rules.
+  The CLI and portal share a one-time acknowledgment per profile. Scripts do not prompt and
+  print a notice on stderr until the profile is acknowledged.
+- Server-run keepers stay restricted by default and can still use `rooms` and `tt` to communicate.
 - On Linux, first run `rooms server run` in a second terminal and leave it open.
   On macOS, shrooms starts the server for you.
 

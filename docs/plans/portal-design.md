@@ -269,7 +269,11 @@ For **Add member**, Orrery has a dashed plus in the member orbit and a sheet
 button on narrow screens. Lens shows **Add:** below the member list. The
 picker defaults to Full access, like the CLI. Turn on Restricted before
 choosing a harness to refuse tool requests that require approval. Choosing an
-enabled harness starts a headless worker with no extra confirmation. This can
+enabled harness starts a headless worker. On a profile's first full-access launch, `room.invite`
+and `room.start` return `409 headless_access_confirmation_required` before creating a worker or
+folder. The shared client asks the operator and sends a new request with `confirmed: true` if
+accepted. The server saves the acknowledgment for this profile, shared with the CLI. Restricted
+launches do not ask or record acknowledgment. An invitation can
 spend tokens and run tools. A stopped seat, if reused, starts a new session as
 with `rooms invite --headless`. Use Resume instead to keep a held worker's
 session. The portal does not install or start the server service.

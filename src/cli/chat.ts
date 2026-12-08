@@ -2,6 +2,7 @@ import { readUpdateStatus, updateStatusLines } from "../update-status.js";
 import { randomUUID } from "node:crypto";
 import { chatManagementKey, renderChatManagement, type ChatManagementItem, type ChatManagementMenu } from "./chat-management.js";
 import { PortalActions, PORTAL_ACTIONS } from "../portal/actions.js";
+import { hasHeadlessAccessAcknowledgment, HEADLESS_ACCESS_NOTICE } from "../headless-access.js";
 import { formatPortalRoomStart, parseChatRoomStartArgs, startPortalRoom } from "../portal/room-start.js";
 import { bringWorkerRoomUp } from "../server/down-room-recovery.js";
 import { readPortalSnapshot } from "../portal-model.js";
@@ -782,12 +783,16 @@ export async function runChatSession(
   let memberMenu: MemberMenu | null = null;
   let pendingInvite: Promise<void> | undefined;
   const inviteAbort = new AbortController();
+  const showHeadlessAccessNotice = (dataDir: string) => {
+    if (!hasHeadlessAccessAcknowledgment(dataDir)) print(HEADLESS_ACCESS_NOTICE);
+  };
   const invite = (harness: LaunchAgent) => {
     if (pendingInvite) { print("An invite is already in progress."); return; }
     print(`Inviting ${seatHarnessLabel(harness)}…`);
     pendingInvite = inviteToRoom(runtime, roomId, harness, identity, {
       ...options.inviteOptions,
-      signal: inviteAbort.signal
+      signal: inviteAbort.signal,
+      confirmFullAccess: showHeadlessAccessNotice
     }).then((result) => {
       if (closed) return;
       // The transcript includes the durable invite event. Keep the launch
@@ -2681,7 +2686,7 @@ export async function runChatSession(
           }
           void (async () => {
             try {
-              const started = await startPortalRoom(runtime.commands, resolveDataDir(), identity, startInput);
+              const started = await startPortalRoom(runtime.commands, resolveDataDir(), identity, startInput, { confirmFullAccess: showHeadlessAccessNotice });
               print(sanitizeChatText(formatPortalRoomStart(started)));
               if (consoleState) {
                 try {

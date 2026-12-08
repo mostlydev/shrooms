@@ -1,3 +1,4 @@
+import { confirmCliHeadlessAccess } from "./headless-access.js";
 import { readUpdateStatus, updateStatusLines } from "../update-status.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "../server/down-room-recovery.js";
 import { withDownRoomRecovery, withHeldDeliveries } from "../server/snapshot.js";
@@ -1188,8 +1189,9 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
         ...(model ? { model } : {}),
         env };
       preflightWorkerExecutable(spec);
-      const row = store.addWorker(spec, actor, now());
       const unrestricted = hasUnrestrictedPermissions(spec.permissions);
+      if (unrestricted) await confirmCliHeadlessAccess(dataDir, hasOption(parsed, "json"));
+      const row = store.addWorker(spec, actor, now());
       printResult(parsed, { status: "added", worker: row.worker_id, desired: row.desired,
         ...(unrestricted ? { unrestricted: true } : {}) },
         () => `Added ${row.worker_id}; the server starts it on its next tick.` +
