@@ -71,6 +71,9 @@ export interface UpdatePlan {
   subjects: string[];
   /** Dependencies changed, so they are installed afresh for the new build. */
   lock_changed: boolean;
+  /** The package version on the current and target commits, when readable. */
+  from_version?: string | null;
+  to_version?: string | null;
 }
 
 export type UpdateCheck = { kind: "up_to_date"; head: string; branch: string } | { kind: "available"; plan: UpdatePlan };
@@ -172,8 +175,19 @@ export async function checkForUpdate(root: string, run: CommandRunner = systemCo
   const subjects = (await gitValue(run, root, ["log", "--format=%s", "-n", "5", `${head}..${to}`]) ?? "").split("\n").filter(Boolean)
     .map(subject => subject.slice(0, 120));
   const lock = await git(run, root, ["diff", "--quiet", head, to, "--", "package-lock.json", "package.json"]);
+  const readCommitVersion = async (ref: string): Promise<string | null> => {
+    const raw = await gitValue(run, root, ["show", `${ref}:package.json`]);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as { version?: unknown };
+      return typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+  const [fromVersion, toVersion] = await Promise.all([readCommitVersion(head), readCommitVersion(to)]);
   return { kind: "available", plan: { from: head, to, branch, upstream, commits: Number.isFinite(count) ? count : 0, subjects,
-    lock_changed: lock.code !== 0 } };
+    lock_changed: lock.code !== 0, from_version: fromVersion, to_version: toVersion } };
 }
 
 /** The directory of a program, put first on the search path so the tools beside it are the ones used. */

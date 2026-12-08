@@ -2021,7 +2021,7 @@ test("the portal reports its build to every theme and announces a different buil
   const headers = { Host: portal.host, "X-Portal-Token": portal.token };
   const meta = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/meta", headers })).body);
   expect(meta.build).toEqual({ id: "one", label: "1.2.3 · aaaaaaa", version: "1.2.3", commit: null });
-  expect(meta.catalogue.actions).toContainEqual({ name: "portal.restart", confirm: false });
+  expect(meta.catalogue.actions).toContainEqual({ name: "portal.restart", confirm: true });
   const snapshot = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body);
   // Basic declares no actions and still learns what it runs on.
   expect(snapshot.portal).toEqual({ build: meta.build, disk_build: null, update: null, menu: [{
@@ -2047,32 +2047,39 @@ test("portal.restart restarts onto the build that was shown and is not offered w
     headers: { Host: target.host, "X-Portal-Token": target.token, "Content-Type": "application/json", Origin: target.url },
     body: JSON.stringify(data) });
 
+  // Restarting interrupts the open view, so it requires confirmation.
+  const unconfirmed = await post(portal, { request_id: "unconfirmed", args: { build: "two" } });
+  expect(unconfirmed.status).toBe(409);
+  expect(JSON.parse(unconfirmed.body)).toMatchObject({ code: "confirmation_required" });
+  expect(restart).not.toHaveBeenCalled();
+
   // The operator confirmed a restart onto "one"; "two" is on disk now, so they are shown that first.
-  const stale = await post(portal, { request_id: "stale", args: { build: "one" } });
+  const stale = await post(portal, { request_id: "stale", args: { build: "one" }, confirmed: true });
   expect(stale.status).toBe(400);
   expect(JSON.parse(stale.body).message).toMatch(/build on disk changed/);
   expect(restart).not.toHaveBeenCalled();
 
   const [first, repeat] = await Promise.all([
-    post(portal, { request_id: "go", args: { build: "two" } }), post(portal, { request_id: "go", args: { build: "two" } })]);
+    post(portal, { request_id: "go", args: { build: "two" }, confirmed: true }),
+    post(portal, { request_id: "go", args: { build: "two" }, confirmed: true })]);
   expect(JSON.parse(first.body)).toEqual({ ok: true, result: { restarting: true, from: "one", to: "two" } });
   expect(repeat.body).toBe(first.body);
   // One request restarts once, however often the page repeats it.
   expect(restart).toHaveBeenCalledTimes(1);
-  expect((await post(portal, { request_id: "bad", args: { build: "two", extra: true } })).status).toBe(400);
+  expect((await post(portal, { request_id: "bad", args: { build: "two", extra: true }, confirmed: true })).status).toBe(400);
 
   // A portal nobody can start again offers no restart and refuses one.
   const fixed = await startServer(dataDir, { theme: orrery, build: buildFixture("one"), readDiskBuild: () => disk });
   const snapshot = JSON.parse((await rawRequest(fixed.port, { path: "/api/v1/snapshot",
     headers: { Host: fixed.host, "X-Portal-Token": fixed.token } })).body);
   expect(snapshot.portal).toMatchObject({ disk_build: { id: "two" }, menu: [] });
-  const refused = await post(fixed, { request_id: "none", args: { build: "two" } });
+  const refused = await post(fixed, { request_id: "none", args: { build: "two" }, confirmed: true });
   expect(refused.status).toBe(409);
   expect(JSON.parse(refused.body).message).toMatch(/cannot restart itself/);
 
   // The read-only theme never declared the action.
   const basic = await startServer(dataDir, { build: buildFixture("one"), readDiskBuild: () => disk, restart, updater: null });
-  expect(JSON.parse((await post(basic, { request_id: "basic", args: { build: "two" } })).body)).toMatchObject({ code: "undeclared_action" });
+  expect(JSON.parse((await post(basic, { request_id: "basic", args: { build: "two" }, confirmed: true })).body)).toMatchObject({ code: "undeclared_action" });
   expect(restart).toHaveBeenCalledTimes(1);
 });
 
@@ -2139,7 +2146,7 @@ test("the update actions drive one updater: check, build, a confirmed install, a
   await until("installing");
   const during = JSON.parse((await rawRequest(portal.port, { path: "/api/v1/snapshot", headers })).body).portal;
   expect(during.menu).toMatchObject([{ action: "portal.restart", enabled: false, reason: "Update installing" }]);
-  const early = await post("portal.restart", during.menu[0].args);
+  const early = await post("portal.restart", during.menu[0].args, true);
   expect(early).toMatchObject({ status: 409, body: { code: "target_active", message: expect.stringMatching(/update is being installed/) } });
   expect(portalRestarted).not.toHaveBeenCalled();
   release();
@@ -2159,6 +2166,34 @@ test("the update actions drive one updater: check, build, a confirmed install, a
   const undeclared = await rawRequest(basic.port, { method: "POST", path: "/api/v1/actions/portal.update.check",
     headers: { ...headers, Host: basic.host, "X-Portal-Token": basic.token, Origin: basic.url }, body: JSON.stringify({ request_id: "basic", args: {} }) });
   expect(JSON.parse(undeclared.body)).toMatchObject({ code: "undeclared_action" });
+});
+
+test("portal server runs quiet background update checks when scheduled and stops them on close", async () => {
+  const { dataDir } = makeFixture();
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const checkQuiet = vi.fn(async () => {});
+  const updater = {
+    unavailable: () => null,
+    installing: () => false,
+    view: () => ({ phase: "idle", message: "", log: "", last: null, menu: [] }),
+    checkQuiet
+  } as unknown as PortalUpdater;
+  const portal = await startServer(dataDir, {
+    theme: orrery,
+    build: buildFixture("one"),
+    restart: () => {},
+    updater,
+    updateCheckInitialDelayMs: 15,
+    updateCheckIntervalMs: 40
+  });
+  for (let i = 0; i < 40 && checkQuiet.mock.calls.length < 2; i++) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  expect(checkQuiet.mock.calls.length).toBeGreaterThanOrEqual(2);
+  await portal.close();
+  const afterClose = checkQuiet.mock.calls.length;
+  await new Promise(resolve => setTimeout(resolve, 90));
+  expect(checkQuiet.mock.calls.length).toBe(afterClose);
 });
 
 test("worker.ack_reminder requires declaration, confirmation, operator identity, live server and exact held token", async () => {

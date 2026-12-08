@@ -73,7 +73,7 @@ test("an update goes check, build, confirm, install: the server restarts on the 
   s.activity.busy = ["claude-a"];
   const install = s.item("portal.update.install");
   expect(install).toMatchObject({ label: "Install and restart", args: { from, to },
-    effect: `Install ${to.slice(0, 7)} and restart the rooms server and this portal` });
+    effect: `Install 1.0.1 · ${to.slice(0, 7)} and restart the rooms server and this portal` });
   expect(install.note).toBe("Interrupts claude-a mid-turn. 2 running workers restart in the same sessions. " +
     "If the server does not come back on the new build, the old one is put back.");
   expect(s.view()).toMatchObject({ busy: ["claude-a"], running: 2 });
@@ -259,4 +259,66 @@ test("the update is offered only where this portal and the server's service run 
   const plain = path.join(s.base, "plain");
   fs.mkdirSync(plain);
   expect(new PortalUpdater({ root: plain, dataDir: s.dataDir }).view()).toBeNull();
+});
+
+test("checkQuiet discovers updates in the background and stays silent on errors", async () => {
+  const s = setup();
+  expect(s.view().phase).toBe("idle");
+  await s.updater.checkQuiet();
+  expect(s.view().phase).toBe("current");
+
+  // Dirty checkout: quiet check stays silent instead of surfacing a header failure.
+  fs.writeFileSync(path.join(s.root, ".gitignore"), "changed\n");
+  await s.updater.checkQuiet();
+  expect(s.view().phase).toBe("current");
+  s.git(s.root, "checkout", "--", ".gitignore");
+
+  // A new commit lands upstream: quiet check surfaces it with install ready to confirm.
+  const to = s.publish("Quietly found", () => s.pack("1.0.2"));
+  await s.updater.checkQuiet();
+  expect(s.view()).toMatchObject({ phase: "available", to, commits: 1, subjects: ["Quietly found"] });
+  expect(s.item("portal.update.install")).toMatchObject({
+    label: `Update to 1.0.2 · ${to.slice(0, 7)}`,
+    effect: `Update to 1.0.2 · ${to.slice(0, 7)} and restart the rooms server and this portal`
+  });
+});
+
+test("one-step install from available builds, installs, and restarts in a single confirmed flow", async () => {
+  const s = setup();
+  const from = s.head();
+  const to = s.publish("One-step update", () => s.pack("1.0.3"));
+  await s.updater.checkQuiet();
+  expect(s.view().phase).toBe("available");
+
+  s.activity.busy = ["claude-a"];
+  const install = s.item("portal.update.install");
+  expect(install.args).toMatchObject({ from, to });
+  s.activity.busy = ["claude-a", "codex-b"];
+  expect(() => s.updater.install(install.args as { from: string; to: string; confirm: string }))
+    .toThrow(/workers that would be interrupted changed/);
+
+  const fresh = s.item("portal.update.install");
+  expect(s.updater.install(fresh.args as { from: string; to: string; confirm: string })).toEqual({ phase: "building" });
+  expect(s.updater.installing()).toBe(true);
+  await s.until("idle");
+  expect(s.updater.installing()).toBe(false);
+  expect(s.head()).toBe(to);
+  expect(readBuildInfo(s.root)).toMatchObject({ commit: to, version: "1.0.3" });
+  expect(s.restarts).toEqual([readBuildInfo(s.root).id]);
+  expect(s.restartPortal).toHaveBeenCalledTimes(1);
+});
+
+test("one-step install from available records failure and leaves the running version untouched if build fails", async () => {
+  const s = setup();
+  const from = s.head();
+  s.publish("Broken one-step", () => fs.writeFileSync(path.join(s.source, "break-build"), ""));
+  await s.updater.checkQuiet();
+  const install = s.item("portal.update.install");
+  expect(s.updater.install(install.args as { from: string; to: string; confirm: string })).toEqual({ phase: "building" });
+  await s.until("failed");
+  expect(s.updater.installing()).toBe(false);
+  expect(s.head()).toBe(from);
+  expect(s.restarts).toEqual([]);
+  expect(s.restartPortal).not.toHaveBeenCalled();
+  expect(s.view().last).toMatchObject({ ok: false, from });
 });
