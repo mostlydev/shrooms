@@ -4476,7 +4476,7 @@ awk -v b="$brief" -v c="The guide is published" 'f==1{print b; f=0; next} f==2{p
   }
 });
 
-test("/goals editing only a brief keeps a CRLF criterion's bytes and still sends both expected values", async () => {
+test("/goals editing only a brief in an LF-only editor keeps a CRLF criterion's bytes and sends both expected values", async () => {
   const { root, service } = setupService();
   const writer = "codex:goal-writer";
   const { room_id } = service.joinPath({ context_path: root, agent_id: writer });
@@ -4484,7 +4484,7 @@ test("/goals editing only a brief keeps a CRLF criterion's bytes and still sends
   service.addGoal({ room_id, agent_id: writer, brief: "Old brief", completion_criterion: criterion });
   const script = path.join(root, "edit.sh");
   fs.writeFileSync(script, `#!/bin/sh
-awk '{ sub(/^Old brief$/, "New brief"); print }' "$1" > "$1.new" && mv "$1.new" "$1"
+awk '{ sub(/\\r$/, ""); sub(/^Old brief$/, "New brief"); print }' "$1" > "$1.new" && mv "$1.new" "$1"
 `, { mode: 0o755 });
   vi.stubEnv("VISUAL", script);
   const commands = new TalkingStickCommands(service);

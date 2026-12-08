@@ -158,6 +158,12 @@ describe("goal editor text", () => {
     // An editor that rewrites every line ending to CRLF still changes only what was edited.
     const rewritten = document.text.replace("Old brief", "New brief").replace(/\r?\n/g, "\r\n");
     expect(goalEditorChanges(document, rewritten)).toEqual({ brief: "New brief" });
+    // So does an editor that rewrites every line ending to LF.
+    const lf = document.text.replace(/\r\n/g, "\n");
+    expect(goalEditorChanges(document, lf)).toEqual({});
+    expect(goalEditorChanges(document, lf.replace("Old brief", "New brief"))).toEqual({ brief: "New brief" });
+    // A real change to the criterion is sent with the bytes the editor wrote.
+    expect(goalEditorChanges(document, lf.replace("Line four", "Line 4"))).toEqual({ completion_criterion: "Line one\nLine two\n\nLine 4" });
   });
 
   test("a removed, repeated or reordered marker changes nothing", () => {

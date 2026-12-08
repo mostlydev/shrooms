@@ -301,8 +301,10 @@ export function parseGoalEditorText(document: GoalEditorDocument, edited: string
 export function goalEditorChanges(document: GoalEditorDocument, edited: string): { brief?: string; completion_criterion?: string } {
   const before = parseGoalEditorText(document, document.text);
   const after = parseGoalEditorText(document, edited);
+  // An editor may rewrite line endings; that alone is not an edit.
+  const same = (a: string, b: string) => a.replace(/\r\n?/g, "\n") === b.replace(/\r\n?/g, "\n");
   return {
-    ...(after.brief !== before.brief ? { brief: after.brief } : {}),
-    ...(after.completion_criterion !== before.completion_criterion ? { completion_criterion: after.completion_criterion } : {})
+    ...(same(after.brief, before.brief) ? {} : { brief: after.brief }),
+    ...(same(after.completion_criterion, before.completion_criterion) ? {} : { completion_criterion: after.completion_criterion })
   };
 }
