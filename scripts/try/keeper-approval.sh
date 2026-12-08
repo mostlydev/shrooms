@@ -30,7 +30,6 @@ node --input-type=module - <<'JS'
 const dist = process.env.TRY_CLONE + "/dist/";
 const { TalkingStickService } = await import(dist + "index.js");
 const { getCurrentProcessStartedAt } = await import(dist + "process-utils.js");
-const { requestKeeperApproval } = await import(dist + "keeper-approval.js");
 const { fulfillKeeperApproval } = await import(dist + "cli/keeper-approval.js");
 const { hostname } = await import("node:os");
 const browserDecision = process.env.ROOMS_TRY_KEEPER_HEADLESS;
@@ -42,7 +41,10 @@ const { promptKeeperInBrowser } = await import(dist + "keeper-approval.js");
 const { execFile } = await import("node:child_process");
 const { writeFileSync } = await import("node:fs");
 const { basename } = await import("node:path");
+const { pathToFileURL } = await import("node:url");
 const { promisify } = await import("node:util");
+const { agentBrowserScratchArgs, openScratchChrome } = await import(pathToFileURL(process.env.TRY_CLONE + "/scripts/try/chrome-launch.mjs").href);
+const openIsolated = (url, signal) => openScratchChrome(process.env.TRY_WORK, url, signal);
 
 async function runHeadlessBrowser(request) {
   const config = process.env.TRY_WORK + "/headless-browser.json";
@@ -50,8 +52,6 @@ async function runHeadlessBrowser(request) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AGENT_BROWSER_")));
   const executable = process.env.ROOMS_TRY_CHROME ??
     (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "");
-  const { pathToFileURL } = await import("node:url");
-  const { agentBrowserScratchArgs } = await import(pathToFileURL(process.env.TRY_CLONE + "/scripts/try/chrome-launch.mjs").href);
   const flags = ["--config", config, "--namespace", basename(process.env.TRY_WORK), "--session", "approval",
     "--headed", "false", ...agentBrowserScratchArgs(process.env.TRY_WORK),
     ...(executable ? ["--executable-path", executable] : [])];
@@ -103,10 +103,10 @@ try {
     console.log("Observing the browser launch only. The test page has no approval buttons.");
     let opened = false;
     let fetchedByBrowser = false;
-    const outcome = await requestKeeperApproval(pending.request, process.env, {
+    const outcome = await promptKeeperInBrowser(pending.request, openIsolated, {
       observeOnly: true,
       timeoutMs: 15_000,
-      onOpened: () => { opened = true; console.log("The operating system accepted the browser open request."); },
+      onOpened: () => { opened = true; console.log("Isolated Chrome accepted the approval page."); },
       onPageFetched: userAgent => {
         fetchedByBrowser = userAgent?.startsWith("Mozilla/") === true;
         if (fetchedByBrowser) console.log("The browser fetched the loopback approval page.");
@@ -120,7 +120,9 @@ try {
     }
     console.log("Observation complete. The earlier designation is still in place.");
   } else {
-    const prompt = browserDecision ? runHeadlessBrowser : realPrompt ? requestKeeperApproval : async () => "approved";
+    const prompt = browserDecision ? runHeadlessBrowser : realPrompt
+      ? (request) => promptKeeperInBrowser(request, openIsolated)
+      : async () => "approved";
     const result = await fulfillKeeperApproval(pending, fallback, prompt);
     const expected = result.keeper_approval === "approved" ? restarted.agent_id : earlier.agent_id;
     if (service.getRoomKeeper(room.room_id)?.agent_id !== expected) throw new Error("Approval did not preserve the expected designation.");

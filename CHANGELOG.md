@@ -32,7 +32,7 @@ Full notes: [`docs/releases/0.51.3.md`](docs/releases/0.51.3.md).
 
 ### Fixed
 
-- Scratch try scenarios that open Chrome pass `--use-mock-keychain` and `--password-store=basic`, and keep the browser profile inside the scratch directory. A scratch `HOME` has no "Chrome Safe Storage" keychain entry, and macOS was asking for one on every launch.
+- Scratch try scenarios that open Chrome pass `--use-mock-keychain` and `--password-store=basic`, and keep the browser profile inside the scratch directory. The interactive keeper-approval prompts do this with a headed scratch Chrome instead of the default browser. A scratch `HOME` has no "Chrome Safe Storage" keychain entry, and macOS was asking for one on every launch.
 
 ## [0.51.2] — 2026-12-07
 
