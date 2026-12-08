@@ -21,7 +21,7 @@ Full notes: [`docs/releases/0.51.4.md`](docs/releases/0.51.4.md).
 
 ### Changed
 
-- Orrery’s portal header no longer shows an `Update` button or dropdown panel while up to date. The portal checks quietly in the background, surfaces an `Update to <version/commit>` button only when an update is available, and runs the build, install, and restart after a single confirmation naming what changes. **Restart portal** now asks for one plain confirmation before interrupting the open view. The portal build string (`<version> · <commit>`) moved from the header to a quiet bottom-left corner label clear of the status area and the needs dock across desktop and narrow screens.
+- On a supported macOS source checkout with the rooms service installed from that same checkout, Orrery quietly checks for updates and only shows an update button when an eligible update is available. The button asks what changes before building, installing, and restarting the rooms server and portal. If the workers that would be interrupted change, Orrery asks again before restarting. Restarting just the portal now asks for confirmation, and the version and commit moved to a small label in the bottom-left corner.
 - The `tt chat` footer leads with the stick holder, the next member and the roster state, so a crowded room stays readable at narrow widths. Routine states use one-cell symbols; `/who` spells them out with a legend. With mouse reporting on, clicking `+N` opens the same roster and leaves your draft alone. The keeper moves beside the room path above the input, home paths show as `~`, and the blocker-review count leaves the footer (`/blockers` completion still shows pending reviews).
 
 ### Fixed
