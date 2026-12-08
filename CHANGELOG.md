@@ -11,16 +11,20 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.3] — 2026-12-08
+
+Full notes: [`docs/releases/0.51.3.md`](docs/releases/0.51.3.md).
+
 ### Added
 
-- Interactive CLI and portal headless launches ask once per profile before starting a member with full access. Restricted launches and keeper defaults are unchanged. Scripts continue without prompting and get an explanatory notice on stderr until the profile has acknowledged.
+- Before an unacknowledged profile starts headless members with full access, interactive CLI launches and the portal ask once. The prompt explains that members can use tools without asking you and points to restricted mode. Only accepting saves the acknowledgment for the profile. An eligible multi-room launch asks once before saving the set or starting its rooms. Non-interactive CLI launches, including redirected streams and `--json`, do not prompt. They continue with a notice on stderr until the profile is acknowledged. `tt chat` shows a notice for its launch commands. Restricted launches and keeper defaults are unchanged.
 
 ### Changed
 
-- **Close room** in the portal, `/archive` in chat and `tt room archive` now keep a room's server workers instead of removing them. The workers are still told and stopped and their members still leave the room, but each record stays with the archived room, stopped. After **Restore** the room's menu lists them: a worker that had run offers **Start fresh**, because its conversation ended when it left the room, and one that never ran offers **Start**. Nothing starts them while the room is archived: the portal, `tt server resume` and `tt server restart` refuse until the room is restored. **Delete room** still removes the workers, and **Delete** on an archived room now removes the workers it kept in the same confirmed step, which names them; that confirmation stops working once the room is restored.
-- Orrery's focused room view shows each member state once: the stick holder is indicated by its ring, spoke, and `stick` inside the orb (dropping `stick: <agent>` from the core when an agent orb holds the stick and `holds the stick` under the orb, while keeping a core `stick: <holder>` fallback when a non-orb holder such as a human CLI operator has the stick), working and lost members show elapsed time inline inside the orb (`working 12s`) with no repeated caption outside, and the room core shows the room name, plain-text keeper name with state dot (no pill outline), and member count.
+- **Close room** in the portal, `/archive` in chat and `tt room archive` now keep a room's server workers instead of removing them. The workers are still told and stopped and their members still leave the room, but each record stays with the archived room, stopped. After **Restore** the room's menu lists them: a worker that had run offers **Start fresh**, because its conversation ended when it left the room, and one that never ran offers **Start**. The portal and `tt server resume`/`tt server restart` refuse to start these workers until the room is restored. **Delete room** still removes the workers, and **Delete** on an archived room now removes the workers it kept in the same confirmed step, which names them; that confirmation stops working once the room is restored.
+- Orrery’s focused room view puts the stick cue on the holder’s orb, with a ring, spoke and `stick` label. If the holder has no orb, the core can name the holder instead. Open blockers and held workers take priority in the core status. Working and lost orbs show elapsed time when available. The core shows the room name and plain keeper label with a state dot, and normally shows a member count when there is no higher-priority status.
 - Orrery's keeper **Conversation** panel includes a quiet note stating that it shows messages sent to the keeper's inbox and replies, while chat typed directly in the keeper's desktop or Remote Control session stays there.
-- The room and keeper conversations in Orrery are easier to read. Messages are formatted: lists, inline code, code blocks, bold, italic, links and headings are drawn as such, and anything else in a message, including HTML, stays plain text. Each sender has a colour on its name and on a bar beside its messages, the same per harness as in `tt chat`, and an `@mention` of a room member takes that member's colour. Messages are set further apart and their times are quieter. The side sheet can be made wider or narrower by dragging its left edge or with the arrow keys while the edge is focused; the width is kept for the tab.
+- The room and keeper conversations in Orrery are easier to read. Messages are formatted: lists, inline code, code blocks, bold, italic, links and headings are drawn as such, and anything else in a message, including HTML, stays plain text. Each sender has a colour on its name and on a bar beside its messages, the same per harness as in `tt chat`, and an `@mention` of a room member takes that member's colour. Your own messages stay filled without a colour bar. Messages are set further apart and their times are quieter. The side sheet can be made wider or narrower by dragging its left edge or with the arrow keys while the edge is focused; the width is kept for the tab.
 
 ## [0.51.2] — 2026-12-07
 
@@ -1695,6 +1699,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.3]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.3
 [0.51.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.2
 [0.51.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.1
 [0.51.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.0
