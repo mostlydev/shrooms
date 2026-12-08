@@ -232,7 +232,11 @@ try {
     const sockets = path.join(scratch, "b");
     fs.mkdirSync(sockets, { mode: 0o700 });
     env.AGENT_BROWSER_SOCKET_DIR = sockets;
-    const flags = ["--config", config, "--namespace", "update", "--session", "p", "--headed", "false"];
+    const chromeProfile = path.join(scratch, "chrome-profile");
+    fs.mkdirSync(chromeProfile, { recursive: true, mode: 0o700 });
+    fs.chmodSync(chromeProfile, 0o700);
+    const flags = ["--config", config, "--namespace", "update", "--session", "p", "--headed", "false",
+      "--args", "--use-mock-keychain,--password-store=basic", "--profile", chromeProfile];
     if (process.env.ROOMS_TRY_CHROME) flags.push("--executable-path", process.env.ROOMS_TRY_CHROME);
     const run = promisify(execFile);
     const ab = async (...args) => (await run(browser, [...flags, ...args], { env, timeout: 20_000 })).stdout.trim();
