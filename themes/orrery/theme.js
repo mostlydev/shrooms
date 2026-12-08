@@ -4460,32 +4460,38 @@
     return typeof doc.createTextNode === "function" ? doc.createTextNode(String(value)) : el("span", null, value);
   }
 
-  function inlineInto(parent, parts, room) {
+  /**
+   * `links` numbers the links of one message, so each keeps its own key across redraws: a stream frame
+   * rebuilds the conversation, and the link that had the focus is found again by thread, message and place.
+   */
+  function inlineInto(parent, parts, room, links) {
     list(parts).forEach(function (part) {
       if (!part) return;
       if (part.t === "text") parent.appendChild(textNode(str(part.v)));
       else if (part.t === "br") parent.appendChild(el("br"));
       else if (part.t === "code") parent.appendChild(el("code", "md-code", str(part.v)));
-      else if (part.t === "b" || part.t === "i") inlineInto(parent.appendChild(el(part.t === "b" ? "strong" : "em")), part.c, room);
+      else if (part.t === "b" || part.t === "i") inlineInto(parent.appendChild(el(part.t === "b" ? "strong" : "em")), part.c, room, links);
       else if (part.t === "mention") {
         // A mention takes the colour of the member it names here. One that names nobody stays plain.
         var tone = room ? Portal.mentionTone(str(part.name), room) : "";
         parent.appendChild(tone ? el("span", "msg-mention tone-" + tone, str(part.v)) : textNode(str(part.v)));
       } else if (part.t === "link") {
         var href = Portal.safeLinkHref(part.href);
-        if (!href) { inlineInto(parent, part.c, room); return; }
+        if (!href) { inlineInto(parent, part.c, room, links); return; }
         var link = el("a", "md-link");
         link.setAttribute("href", href);
         link.setAttribute("target", "_blank");
         link.setAttribute("rel", "noopener noreferrer");
-        inlineInto(link, part.c, room);
+        if (links && links.key) keep(link, links.key + ":" + links.count++);
+        inlineInto(link, part.c, room, links);
         parent.appendChild(link);
       }
     });
   }
 
-  function messageBody(text, room) {
+  function messageBody(text, room, linkKey) {
     var body = el("div", "msg-body");
+    var links = { key: linkKey || "", count: 0 };
     Portal.markdown(text).forEach(function (block) {
       if (block.type === "code") {
         var pre = el("pre", "md-pre");
@@ -4496,7 +4502,7 @@
         if (block.start) listEl.setAttribute("start", String(block.start));
         list(block.items).forEach(function (item) {
           var row = el("li", item.depth ? "md-d" + item.depth : null);
-          inlineInto(row, item.inline, room);
+          inlineInto(row, item.inline, room, links);
           listEl.appendChild(row);
         });
         body.appendChild(listEl);
@@ -4504,7 +4510,7 @@
         // A heading in a message is a bold line, not a heading of the page.
         var line = el(block.type === "quote" ? "blockquote" : "p",
           block.type === "h" ? "md-h" + (block.level <= 2 ? " md-h-major" : "") : block.type === "quote" ? "md-quote" : "md-p");
-        inlineInto(line, block.inline, room);
+        inlineInto(line, block.inline, room, links);
         body.appendChild(line);
       }
     });
@@ -4544,7 +4550,8 @@
       meta.appendChild(who);
       meta.appendChild(el("span", "msg-time", clock(message.at)));
       bubble.appendChild(meta);
-      bubble.appendChild(messageBody(str(message.body), room));
+      bubble.appendChild(messageBody(str(message.body), room,
+        typeof message.seq === "number" ? "msg-link:room:" + room.id + ":" + message.seq : ""));
       section.appendChild(bubble);
     });
     return section;
@@ -4644,7 +4651,7 @@
   }
 
   /** The keeper's private conversation with the operator, oldest first. */
-  function keeperTalkBlock(alias) {
+  function keeperTalkBlock(alias, keeperHarness) {
     var section = block("Conversation");
     if (!keeperThreadsReady()) {
       section.appendChild(emptyNote(KEEPER_TALK_LATER));
@@ -4658,9 +4665,11 @@
       if (!failed) section.appendChild(emptyNote(ui.keeperThreadState === "loading" ? KEEPER_TALK_LOADING : KEEPER_TALK_EMPTY));
       return section;
     }
+    // A keeper's replies take its harness's colour, as a member's do. One whose harness is not known keeps the accent.
+    var keeperTone = Portal.harnessTone(keeperHarness) || "keeper";
     messages.forEach(function (message) {
       var mine = message.direction === "question";
-      var bubble = el("div", "msg keeper-msg" + (mine ? " is-human" : " tone-keeper"));
+      var bubble = el("div", "msg keeper-msg" + (mine ? " is-human" : " tone-" + keeperTone));
       var meta = el("div", "msg-meta");
       meta.appendChild(el("span", "msg-from", mine ? "you" : alias));
       var when = el("span", "msg-when");
@@ -4670,7 +4679,8 @@
       if (delivery) when.appendChild(el("span", "msg-delivery" + (DELIVERY_WORDS[delivery] ? " is-" + delivery : ""), delivery));
       meta.appendChild(when);
       bubble.appendChild(meta);
-      bubble.appendChild(messageBody(str(message.body), null));
+      bubble.appendChild(messageBody(str(message.body), null,
+        typeof message.seq === "number" ? "msg-link:keeper:" + alias + ":" + message.seq : ""));
       section.appendChild(bubble);
     });
     return section;
@@ -5377,7 +5387,7 @@
         renameNote.setAttribute("role", "alert");
         sheetSub.appendChild(renameNote);
       }
-      sheetBody.appendChild(keeperTalkBlock(alias));
+      sheetBody.appendChild(keeperTalkBlock(alias, keeper ? str(keeper.harness) : ""));
       var sets = keeper ? list(keeper.sets).filter(function (name) { return typeof name === "string"; }) : [];
       if (sets.length) {
         var setsBlock = block("Saved sets");

@@ -2445,6 +2445,11 @@
     return "spare-" + (hash % SPARE_TONES + 1);
   }
 
+  /** The tone of a harness named on its own, as a keeper's is: "" when it is not one of the known harnesses. */
+  function harnessTone(harness) {
+    return SENDER_TONES[text(harness).toLowerCase()] || "";
+  }
+
   /** The tone of the member an @mention names in this room, "all" for everyone, or "" when it names nobody here. */
   function mentionTone(name, room) {
     var needle = text(name).toLowerCase();
@@ -2464,6 +2469,7 @@
     setPreference: setPreference,
     safeLinkHref: safeLinkHref,
     senderTone: senderTone,
+    harnessTone: harnessTone,
     mentionTone: mentionTone,
     bindComposerSend: bindComposerSend,
     parseChatInput: parseChatInput,

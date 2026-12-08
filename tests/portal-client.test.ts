@@ -1364,7 +1364,7 @@ type Inline = { t: string; v?: string; name?: string; href?: string; c?: Inline[
 type Block = { type: string; level?: number; text?: string; lang?: string; start?: number; inline?: Inline[];
   items?: Array<{ depth: number; inline: Inline[] }> };
 const md = client as unknown as {
-  markdown(text: unknown): Block[]; safeLinkHref(href: unknown): string; senderTone(member: unknown): string;
+  markdown(text: unknown): Block[]; safeLinkHref(href: unknown): string; senderTone(member: unknown): string; harnessTone(harness: unknown): string;
   mentionTone(name: string, room: Room | null): string;
 };
 /** Every node of a parsed message, however deeply nested. */
@@ -1463,6 +1463,8 @@ test("a sender keeps one colour, and a mention takes the colour of the member it
   // Anyone else gets one of the spare colours, the same one each time.
   expect(md.senderTone("zed:9")).toMatch(/^spare-[123]$/);
   expect(md.senderTone("zed:9")).toBe(md.senderTone({ id: "zed:9" }));
+  // A harness named on its own, as a keeper's is, has the same tone as its members; an unknown one has none.
+  expect(["claude", "Codex", "antigravity", "other", "", null].map(name => md.harnessTone(name))).toEqual(["claude", "codex", "agy", "", "", ""]);
   expect(md.senderTone("")).toBe("");
   const here: Room = { id: "r", name: "r", agents: [{ id: "claude:aaaa1111" }, { id: "claude:bbbb2222" }, { id: "codex:cccc3333" }] };
   expect(md.mentionTone("codex", here)).toBe("codex");

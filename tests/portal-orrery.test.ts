@@ -5007,13 +5007,74 @@ test("a room message is drawn from its text alone: marks become elements, tags s
   expect(findAll([body], hasClass("md-h")).map(node => [node.tag, node.textContent])).toEqual([["p", "Plan"]]);
   // One link, to the plain web address, opened apart from the portal and told nothing about it.
   const links = findAll([body], node => node.tag === "a");
-  expect(links.map(link => [...link.attributes.entries()].sort())).toEqual([[["href", "https://example.test/a"],
-    ["rel", "noopener noreferrer"], ["target", "_blank"]]]);
-  // No attribute anywhere in the message is one a message could use to run something.
-  walk(body, node => { for (const name of node.attributes.keys()) expect(["href", "rel", "target"]).toContain(name); });
+  expect(links.map(link => [...link.attributes.entries()].sort())).toEqual([[["data-key", "msg-link:room:room-a:9:0"],
+    ["href", "https://example.test/a"], ["rel", "noopener noreferrer"], ["target", "_blank"]]]);
+  // No attribute anywhere in the message is one a message could use to run something. The key is the theme's own.
+  walk(body, node => { for (const name of node.attributes.keys()) expect(["data-key", "href", "rel", "target"]).toContain(name); });
   // The mention of a member here takes that member's colour. One that names nobody is plain text.
   expect(findAll([body], hasClass("msg-mention")).map(node => [node.className, node.textContent])).toEqual([["msg-mention tone-codex", "@codex"]]);
   expect(body.textContent).toContain("@nobody");
+});
+
+test("a focused message link keeps the focus when a stream frame redraws the conversation", async () => {
+  const history = [keeperMessage(1, "reply", "See [the run](https://example.test/run) and [the log](https://example.test/log).", null, 4)];
+  const t = await loadTheme({
+    keeperHistory: alias => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, alias, inbox: "inbox-one", messages: history }) })
+  });
+  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
+  const focused = () => t.dom.document.activeElement as MockNode | null;
+  const shown = (key: string) => findAll([t.dom.byId.get("sheet-body")!], node => node.attributes.get("data-key") === key);
+
+  // A room message with two links: each has its own place, by room, message and order.
+  await t.click(t.byKey("room:room-a")!);
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 9, from: "codex:5e6f7a8b",
+    body: "[first](https://example.test/1) then [second](https://example.test/2)" } });
+  const second = t.byKey("msg-link:room:room-a:9:1")!;
+  expect([t.byKey("msg-link:room:room-a:9:0")!.attributes.get("href"), second.attributes.get("href")])
+    .toEqual(["https://example.test/1", "https://example.test/2"]);
+  second.focus();
+  // Something unrelated changes: a keeper stops being reachable. The conversation is drawn again.
+  await t.pushFrame("keeper", { ...keepers[1], reachable: true });
+  const redrawn = t.byKey("msg-link:room:room-a:9:1")!;
+  expect(redrawn).not.toBe(second);
+  expect(shown("msg-link:room:room-a:9:1")).toEqual([redrawn]);
+  expect(focused()).toBe(redrawn);
+  expect(redrawn.attributes.get("href")).toBe("https://example.test/2");
+  // A new message below does not move it either.
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 10, from: "codex:5e6f7a8b", body: "[other](https://example.test/3)" } });
+  expect(focused()).toBe(t.byKey("msg-link:room:room-a:9:1"));
+  expect(focused()!.attributes.get("href")).toBe("https://example.test/2");
+
+  // The same in a keeper's conversation, keyed by that keeper.
+  await t.click(t.byKey("orbit:keeper-one")!);
+  const log = t.byKey("msg-link:keeper:keeper-one:1:1")!;
+  expect(log.attributes.get("href")).toBe("https://example.test/log");
+  log.focus();
+  await t.pushFrame("keeper", { ...keepers[1], reachable: false });
+  expect(t.byKey("msg-link:keeper:keeper-one:1:1")).not.toBe(log);
+  expect(focused()).toBe(t.byKey("msg-link:keeper:keeper-one:1:1"));
+  await t.pushFrame("keeper_message", { alias: "keeper-one", message: keeperMessage(2, "reply", "[more](https://example.test/more)", null, 0) });
+  expect(focused()).toBe(t.byKey("msg-link:keeper:keeper-one:1:1"));
+  expect(focused()!.attributes.get("href")).toBe("https://example.test/log");
+});
+
+test("a keeper's replies take its harness's colour, and the operator's questions stay filled", async () => {
+  const inboxOf = (alias: string) => alias === "keeper-one" ? "inbox-one" : "inbox-two";
+  const history = [keeperMessage(1, "question", "Green?", "delivered", 3), keeperMessage(2, "reply", "Green.", null, 2)];
+  const t = await loadTheme({
+    keeperHistory: alias => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, alias, inbox: inboxOf(alias),
+      messages: history.map(message => ({ ...message, alias, inbox: inboxOf(alias) })) }) })
+  });
+  const tones = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-msg")).map(row => row.className.replace(/^msg keeper-msg ?/, ""));
+  // keeper-one runs on claude and keeper-two on codex.
+  await t.click(t.byKey("orbit:keeper-one")!);
+  expect(tones()).toEqual(["is-human", "tone-claude"]);
+  await t.click(t.byKey("orbit:keeper-two")!);
+  expect(tones()).toEqual(["is-human", "tone-codex"]);
+  // A harness the palette does not know keeps the accent.
+  const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
+  await t.pushFrame("keeper", { ...keepers[1], harness: "other" });
+  expect(tones()).toEqual(["is-human", "tone-keeper"]);
 });
 
 test("each sender has its own colour on its name and bar, and the operator's own messages stay filled", async () => {

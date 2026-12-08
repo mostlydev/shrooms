@@ -93,7 +93,8 @@ Lens, the next launch defaults to Orrery. To open Lens explicitly, run `rooms po
 - **Messages are formatted.** Lists, `code`, code blocks, bold, italic, links and headings in a message are
   drawn as such. Anything else a message contains, including HTML, is shown as plain text. A link opens in a new tab.
 - **Each sender has a colour**, on its name and on the bar beside its messages. A harness keeps the same colour
-  everywhere, as in `tt chat`. An `@mention` of a member of the room takes that member's colour. Your own messages are filled instead.
+  everywhere, as in `tt chat`. An `@mention` of a member of the room takes that member's colour. A keeper's replies take its harness's colour. Your own messages are filled instead.
+- **Links in messages keep the keyboard focus** while the conversation updates, so Tab to a link and Enter still opens it when new messages arrive.
 - **Drag the sheet's left edge** to make it wider or narrower. With the edge focused, the Left and Right arrow keys
   do the same, Home and End go to the widest and narrowest, and a double-click returns to the usual width.
   The width is kept for the tab, across reloads and **Restart portal**.
