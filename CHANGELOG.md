@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Fixed
+
+- The shipped rooms skills now explain how to track, verify, and close goals with evidence, distinguish partial work from completion, and correctly describe which items can need review after a room resumes.
+
 ## [0.51.5] — 2026-12-08
 
 Full notes: [`docs/releases/0.51.5.md`](docs/releases/0.51.5.md).

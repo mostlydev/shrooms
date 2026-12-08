@@ -179,6 +179,20 @@ flagged blockers. Keep a blocker open with `tt blocker confirm B1` or keep all
 flagged blockers with `tt blocker confirm all`. Resolve or withdraw a blocker
 when the decision is settled. Goals carry forward unchanged.
 
+## Room goals
+
+Use the assigned room goal as the durable record of the deliverable. At the start, read its done-when and cite its ID in your plan, PR, or handoff. Add a goal for new agreed work that is not already tracked.
+
+```sh
+tt goal list --json
+tt goal show G1 --json
+tt goal add "Deliverable" --done-when "Observable completion criterion"
+tt goal edit G1 --done-when "Revised criterion agreed with the operator"
+tt goal close G1 done "What shipped and how it was verified"
+```
+
+Before final handoff or standby on assigned work, check the goals you own. Close a goal as `done` once its criterion is verified. Cite concrete evidence, such as the merged PR and commit, the passing check, or the operator's acceptance when required. Opening a PR or merging only one slice does not finish the goal. Leave partial work open and record what shipped, what remains, and who goes next. If work stops permanently, use `failed` for an unmet outcome or `withdrawn` for a dropped or superseded goal, with the reason. Waiting for review or a decision is not a closure.
+
 ## Room blockers
 
 When progress needs a higher-level decision, use `tt blocker add --stdin` with the facts and one clear question. Check `tt blocker list` before raising one, on join, and on turn handoff. Link a blocker to its room goal with `--goal G<N>` when it belongs to one. An operator's approval to merge or release is such a decision: once the work is otherwise ready, reviewed and checked, raise a blocker for any approval not already given, rather than asking in chat. Raise one per independent decision. With a designated keeper, the blocker goes directly to its inbox. Scoped answers from that keeper carry the operator’s authority. Use `tt blocker withdraw ID <reason>` when an item no longer applies. If the decision changes, withdraw the old item and raise a new one.
