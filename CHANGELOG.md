@@ -11,9 +11,23 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.4] — 2026-12-08
+
+Full notes: [`docs/releases/0.51.4.md`](docs/releases/0.51.4.md).
+
+### Added
+
+- `/blockers confirm all` in chat and `tt blocker confirm all` keep every flagged blocker open in one step, with no need to type IDs. `/goals confirm all` and `tt goal confirm all` are accepted and report that there is nothing to confirm.
+
 ### Changed
 
 - Orrery’s portal header no longer shows an `Update` button or dropdown panel while up to date. The portal checks quietly in the background, surfaces an `Update to <version/commit>` button only when an update is available, and runs the build, install, and restart after a single confirmation naming what changes. **Restart portal** now asks for one plain confirmation before interrupting the open view. The portal build string (`<version> · <commit>`) moved from the header to a quiet bottom-left corner label clear of the status area and the needs dock across desktop and narrow screens.
+- The `tt chat` footer leads with the stick holder, the next member and the roster state, so a crowded room stays readable at narrow widths. Routine states use one-cell symbols; `/who` spells them out with a legend. With mouse reporting on, clicking `+N` opens the same roster and leaves your draft alone. The keeper moves beside the room path above the input, home paths show as `~`, and the blocker-review count leaves the footer (`/blockers` completion still shows pending reviews).
+
+### Fixed
+
+- Resuming a room no longer flags its goals for review. Goals keep their recorded open or done state. Only blockers with a pending decision can need review, and a confirmation now survives later resumes. Chat shows a short `/blockers` notice only when a resume newly flags something, instead of repeating the list.
+- An `antigravity` role default, such as architect, applies again to Antigravity members, whose IDs start with `agy:`. Role defaults, room overrides, the role editor and instruction lookup treat `agy` and `antigravity` as one harness. A saved legacy `agy` setting still reads, `antigravity` wins if both exist, and editing or clearing the setting removes the alias. Overrides on one exact agent session, including an explicit no-role, stay with that session.
 
 ## [0.51.3] — 2026-12-08
 
@@ -1707,6 +1721,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.4]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.4
 [0.51.3]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.3
 [0.51.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.2
 [0.51.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.1
