@@ -7,6 +7,7 @@ import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
+import { agentBrowserScratchArgs } from "./chrome-launch.mjs";
 
 const scratch = fs.realpathSync(process.env.TRY_WORK ?? "");
 assert.match(scratch, /^(?:\/private)?\/tmp\/shrooms-try-[^/]+$/);
@@ -22,7 +23,8 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !ke
 const sockets = path.join(scratch, "b");
 fs.mkdirSync(sockets, { mode: 0o700 });
 env.AGENT_BROWSER_SOCKET_DIR = sockets;
-const flags = ["--config", config, "--namespace", "dismiss", "--session", "p", "--headed", "false"];
+const flags = ["--config", config, "--namespace", "dismiss", "--session", "p", "--headed", "false",
+  ...agentBrowserScratchArgs(scratch)];
 const chrome = process.env.ROOMS_TRY_CHROME;
 if (chrome) flags.push("--executable-path", chrome);
 const run = promisify(execFile);

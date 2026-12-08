@@ -49,8 +49,10 @@ esac
 
 if [ "${ROOMS_TRY_KEEPER_PROMPT:-}" = "1" ]; then
   cat <<'TEXT'
-ROOMS_TRY_KEEPER_PROMPT=1: this OPENS A BROWSER TAB on this machine with the real set approval page
-(loopback only, 90 seconds). It names keeper fixture-set-keeper and lists the four folders of set "prompt".
+ROOMS_TRY_KEEPER_PROMPT=1: this opens a headed Chrome with a scratch profile for the set approval page
+(loopback only, 90 seconds). The window gets --use-mock-keychain and --password-store=basic.
+It does not open the default browser or the real Chrome profile.
+It names keeper fixture-set-keeper and lists the four folders of set "prompt".
 Approve or Decline there; nothing outside this scratch directory changes either way.
 TEXT
 fi
@@ -107,8 +109,11 @@ try {
     const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("AGENT_BROWSER_")));
     const executable = process.env.ROOMS_TRY_CHROME ??
       (process.platform === "darwin" ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "");
+    const { pathToFileURL } = await import("node:url");
+    const { agentBrowserScratchArgs } = await import(pathToFileURL(process.env.TRY_CLONE + "/scripts/try/chrome-launch.mjs").href);
     const flags = ["--config", config, "--namespace", path.basename(process.env.TRY_WORK), "--session", "set-approval",
-      "--headed", "false", ...(executable ? ["--executable-path", executable] : [])];
+      "--headed", "false", ...agentBrowserScratchArgs(process.env.TRY_WORK),
+      ...(executable ? ["--executable-path", executable] : [])];
     const run = async (...args) => (await promisify(execFile)("agent-browser", [...flags, ...args], { env, timeout: 30_000 })).stdout.trim();
     const label = headless === "approve" ? "Approve" : "Decline";
     let interaction;
@@ -151,14 +156,17 @@ try {
     if (headless === "decline" && approval?.keeper) throw new Error("A declined request recorded an approval.");
     if (headless === "approve" && approval?.keeper?.alias !== "fixture-set-keeper") throw new Error("An approved request recorded nothing.");
   } else if (process.env.ROOMS_TRY_KEEPER_PROMPT === "1") {
-    const { requestKeeperApproval } = await import(dist + "keeper-approval.js");
+    const { promptKeeperInBrowser } = await import(dist + "keeper-approval.js");
     const { fulfillKeeperApproval, describeSetKeeperOutcome } = await import(dist + "cli/keeper-approval.js");
+    const { pathToFileURL } = await import("node:url");
+    const { openScratchChrome } = await import(pathToFileURL(process.env.TRY_CLONE + "/scripts/try/chrome-launch.mjs").href);
     save("prompt", ["api", "web", "docs", "extra"]);
     const prepared = service.prepareSetKeeperDesignation({ ...caller("fixture-set-keeper"), set_name: "prompt", automatic: false });
     if (prepared.kind !== "pending") throw new Error(`Expected a pending approval, got ${prepared.kind}.`);
     delete process.env.TT_DISABLE_KEEPER_PROMPTS;
     const result = await fulfillKeeperApproval(prepared.pending,
-      "Run rooms keeper set fixture-set-keeper --set prompt from the operator shell.", requestKeeperApproval);
+      "Run rooms keeper set fixture-set-keeper --set prompt from the operator shell.",
+      (request) => promptKeeperInBrowser(request, (url, signal) => openScratchChrome(process.env.TRY_WORK, url, signal)));
     console.log(result.keeper_message);
     if (prepared.pending.outcome) console.log(describeSetKeeperOutcome(prepared.pending.outcome));
   }
@@ -192,5 +200,5 @@ Fail if:
   - Any room from outside $TRY_WORK appears, extra has a keeper, web's keeper changed, or the /set panel lost
     its blank separator row.
 This scenario opens no browser by default. ROOMS_TRY_KEEPER_HEADLESS=approve (or decline) loads the real approval
-page in a headless Chrome and clicks; ROOMS_TRY_KEEPER_PROMPT=1 opens a real tab for a person.
+page in a headless Chrome and clicks; ROOMS_TRY_KEEPER_PROMPT=1 opens an isolated headed Chrome for a person.
 TEXT
