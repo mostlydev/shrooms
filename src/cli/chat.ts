@@ -3388,6 +3388,7 @@ export async function runChatSession(
         if (Date.now() - lastStripRefresh >= STRIP_REFRESH_MS || result.events.some(event => event.payload?.resolves ||
             event.event_type === "room_reopened" || event.event_type === "room_resumed" ||
             event.event_type === "goal_confirmed" || event.event_type === "goal_closed" ||
+            event.event_type === "goal_added" || event.event_type === "goal_updated" ||
             event.event_type === "blocker_confirmed" || event.event_type === "blocker_withdrawn")) {
           announceBlockers();
           const changed = refreshStrip();

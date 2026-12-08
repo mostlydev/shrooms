@@ -359,6 +359,7 @@ export const GOAL_USAGE = [
   "tt goal list [--all] [--in ROOM | --set <set>]",
   "tt goal show <G<N> | SG<N>> [--in ROOM]",
   "tt goal confirm <G<N>...|all> [--in ROOM]",
+  "tt goal edit <G<N>> [<brief> | --stdin] [--done-when CRITERION] [--in ROOM]",
   "tt goal close <G<N>> <done|failed|withdrawn> <evidence or reason> [--in ROOM] [--stdin]",
   "tt goal close <SG<N>> <done|failed|withdrawn> <evidence or reason> [--force] [--stdin]"
 ].join("\n");
@@ -408,7 +409,7 @@ function formatSetGoal(goal: SetGoalWithRollup, detail: boolean, surfaceOpenChil
 
 export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand): Promise<void> {
   const [action, ...args] = parsed.positionals;
-  if (!action || !["add", "list", "show", "close", "confirm"].includes(action)) throw new Error(GOAL_USAGE);
+  if (!action || !["add", "list", "show", "close", "confirm", "edit"].includes(action)) throw new Error(GOAL_USAGE);
   if (hasOption(parsed, "in") && !getStringOption(parsed, "in")) throw new Error("--in needs a room.");
   if (hasOption(parsed, "set") && !getStringOption(parsed, "set")) throw new Error("--set needs a saved set name.");
   if (hasOption(parsed, "set-goal") && !getStringOption(parsed, "set-goal")) throw new Error("--set-goal needs a set goal id like SG1.");
@@ -451,6 +452,24 @@ export async function handleGoalCommand(runtime: Runtime, parsed: ParsedCommand)
     const room_id = briefTarget(runtime, parsed, undefined).room_id;
     const confirmed = runtime.commands.confirmGoals(identity, { room_id, goal_ids: args });
     printResult(parsed, { room_id, confirmed }, () => formatReconfirmed(confirmed));
+    return;
+  }
+  if (action === "edit") {
+    const [goalId, ...rest] = args;
+    if (!goalId || isSetGoalId(goalId) || setName) throw new Error("Use tt goal edit G<N> [<brief> | --stdin] [--done-when CRITERION] [--in ROOM]. Set goals cannot be edited.");
+    const criterion = getStringOption(parsed, "done-when");
+    if (hasOption(parsed, "done-when") && !criterion?.trim()) throw new Error("--done-when needs the new completion criterion.");
+    const brief = rest.length || hasOption(parsed, "stdin") ? await readRoomText(parsed, rest) : undefined;
+    if (brief === undefined && criterion === undefined) throw new Error("Give a new brief, --done-when, or both.");
+    const room_id = briefTarget(runtime, parsed, undefined).room_id;
+    const before = runtime.commands.getGoal({ room_id, goal_id: goalId });
+    const goal = runtime.commands.updateGoal(identity, {
+      room_id, goal_id: goalId,
+      ...(brief !== undefined ? { brief } : {}),
+      ...(criterion !== undefined ? { completion_criterion: criterion } : {})
+    });
+    const changed = goal.brief !== before.brief || goal.completion_criterion !== before.completion_criterion;
+    printResult(parsed, { ...goal, changed }, () => `${changed ? "Edited" : "No change to"} ${formatGoal(goal, true)}`);
     return;
   }
   if (action === "add") {
@@ -823,7 +842,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_resumed", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "goal_confirmed", "blocker_added", "blocker_withdrawn", "blocker_confirmed", "worker_held", "pane_handoff"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_resumed", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "goal_confirmed", "goal_updated", "blocker_added", "blocker_withdrawn", "blocker_confirmed", "worker_held", "pane_handoff"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };
@@ -874,12 +893,15 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
       ? { status: clip(event.handoff.status, HANDOFF_EXCERPT_CHARS), next_action: clip(event.handoff.next_action, HANDOFF_EXCERPT_CHARS) }
       : null;
     const goal = event.goal;
-    const goalClip = goal?.status === "open"
+    const goalClip = goal?.status === "open" || goal?.status === "updated"
       ? [clip(goal.brief, BRIEF_BODY_CHARS), clip(goal.completion_criterion, BRIEF_BODY_CHARS)]
       : goal && goal.status !== "confirmed" ? [clip(goal.evidence, BRIEF_BODY_CHARS)] : [];
+    // A brief shows an edit's new text only; the previous text stays in tt events.
     const clippedGoal: RoomGoalEvent | undefined = goal?.status === "open"
       ? { ...goal, brief: goalClip[0].text, completion_criterion: goalClip[1].text }
-      : goal && goal.status !== "confirmed" ? { ...goal, evidence: goalClip[0].text } : goal;
+      : goal?.status === "updated"
+        ? { ...goal, brief: goalClip[0].text, completion_criterion: goalClip[1].text, previous_brief: "", previous_completion_criterion: "" }
+        : goal && goal.status !== "confirmed" ? { ...goal, evidence: goalClip[0].text } : goal;
     const blocker = event.blocker;
     const blockerClip = blocker && blocker.status !== "confirmed" ? clip(blocker.status === "open" ? blocker.body : blocker.reason, BRIEF_BODY_CHARS) : undefined;
     const clippedBlocker = blocker?.status === "open" ? { ...blocker, body: blockerClip!.text }
@@ -1015,7 +1037,9 @@ function formatBrief(brief: {
       const goal = event.goal;
       const goalRef = goal ? `${goal.goal_id}${goal.set_goal_id ? ` → ${goal.set_goal_id}` : ""}` : "";
       const goalText = goal?.status === "open" ? `${goalRef} · ${goal.brief}\nDone when ${goal.completion_criterion}` :
-        goal?.status === "confirmed" ? `${goalRef} · reconfirmed` : goal ? `${goalRef} · ${goal.status} · ${goal.evidence}` : undefined;
+        goal?.status === "confirmed" ? `${goalRef} · reconfirmed`
+        : goal?.status === "updated" ? `${goalRef} · edited · ${goal.brief}\nDone when ${goal.completion_criterion}`
+        : goal ? `${goalRef} · ${goal.status} · ${goal.evidence}` : undefined;
       const blocker = event.blocker;
       const blockerText = blocker?.status === "confirmed" ? `${blocker.blocker_id} · reconfirmed`
         : blocker ? `${blocker.blocker_id} · ${blocker.status} · ${blocker.status === "open" ? blocker.body : blocker.reason}` : undefined;

@@ -529,6 +529,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "goal_added",
   "goal_closed",
   "goal_confirmed",
+  "goal_updated",
   "blocker_confirmed",
   "session_superseded",
   "reservation_expired",
@@ -3461,6 +3462,60 @@ export class TalkingStickService {
       this.queueKeeperEvent(room.room_id, eventSeq, input.agent_id);
       this.db.prepare(`UPDATE room_goals SET status = ?, evidence = ?, closed_by = ?, closed_at = ?, closure_event_seq = ?
         WHERE room_id = ? AND id = ?`).run(input.status, evidence, input.agent_id, timestamp, eventSeq, room.room_id, goal.goal_id.slice(1));
+      return this.getGoal(input);
+    });
+  }
+
+  /**
+   * Rewrite an open room goal's brief or completion criterion. `expected_*` is
+   * the text the editor started from; a mismatch means someone else changed
+   * the goal meanwhile, so the edit is refused instead of overwriting theirs.
+   * An edit that changes nothing records nothing. Edits are ordinary room
+   * history: they never wake anyone or reach the keeper.
+   */
+  updateGoal(input: {
+    room_id: string; agent_id: string; goal_id: string;
+    brief?: string; completion_criterion?: string;
+    expected_brief?: string; expected_completion_criterion?: string;
+    process_metadata?: ProcessMetadata;
+  }): RoomGoal {
+    assertNonEmpty(input.agent_id, "agent_id");
+    if (input.brief === undefined && input.completion_criterion === undefined) {
+      throw new ProtocolError("invalid_input", "Give a new brief, a new completion criterion, or both.");
+    }
+    const brief = input.brief === undefined ? undefined : goalText(input.brief, "Write a goal brief", 4_096);
+    const criterion = input.completion_criterion === undefined
+      ? undefined : goalText(input.completion_criterion, "State the completion criterion", 2_000);
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      this.assertRoomNotArchived(room);
+      const goal = this.getGoal(input);
+      const keeperAlias = this.verifiedKeeperAlias(room.room_id, input);
+      if (!input.agent_id.startsWith("human:") && !keeperAlias && !this.getMember(room.room_id, input.agent_id)) {
+        throw new ProtocolError("unknown_member", "Only a room member, operator, or designated keeper can edit this goal.");
+      }
+      if (goal.status !== "open") throw new ProtocolError("goal_closed", `${goal.goal_id} is already ${goal.status}; only open goals can be edited.`);
+      if ((input.expected_brief !== undefined && input.expected_brief.trim() !== goal.brief) ||
+        (input.expected_completion_criterion !== undefined && input.expected_completion_criterion.trim() !== goal.completion_criterion)) {
+        throw new ProtocolError("goal_changed", `${goal.goal_id} was changed by someone else while you edited it. Reopen it and edit again.`);
+      }
+      const nextBrief = brief ?? goal.brief;
+      const nextCriterion = criterion ?? goal.completion_criterion;
+      if (nextBrief === goal.brief && nextCriterion === goal.completion_criterion) return goal;
+      const timestamp = this.now().toISOString();
+      this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "goal_updated",
+        from_agent_id: input.agent_id, to_agent_id: null, handoff: null, reason: null, created_at: timestamp,
+        goal: {
+          goal_id: goal.goal_id,
+          ...(goal.set_goal_id ? { set_goal_id: goal.set_goal_id } : {}),
+          status: "updated",
+          brief: nextBrief,
+          completion_criterion: nextCriterion,
+          previous_brief: goal.brief,
+          previous_completion_criterion: goal.completion_criterion
+        }, keeper_alias: keeperAlias });
+      this.db.prepare("UPDATE room_goals SET brief = ?, completion_criterion = ? WHERE room_id = ? AND id = ?")
+        .run(nextBrief, nextCriterion, room.room_id, goal.goal_id.slice(1));
       return this.getGoal(input);
     });
   }
@@ -11350,7 +11405,8 @@ export class TalkingStickService {
       reason: row.reason,
       created_at: row.created_at,
       payload,
-      ...((row.event_type === "goal_added" || row.event_type === "goal_closed" || row.event_type === "goal_confirmed") && row.payload_json
+      ...((row.event_type === "goal_added" || row.event_type === "goal_closed" || row.event_type === "goal_confirmed" ||
+        row.event_type === "goal_updated") && row.payload_json
         ? { goal: JSON.parse(row.payload_json) as RoomGoalEvent } : {}),
       ...((row.event_type === "blocker_added" || row.event_type === "blocker_withdrawn" || row.event_type === "blocker_confirmed") && row.payload_json
         ? { blocker: JSON.parse(row.payload_json) as RoomBlockerEvent } : {}),
