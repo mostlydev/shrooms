@@ -121,14 +121,14 @@ rooms goal add "<brief>" --done-when "<criterion>" --set <set> [--stdin]        
 rooms goal list [--all] --in <room> --json                                                       # list open (or --all) goals for a room
 rooms goal list [--all] --set <set> --json                                                       # list open (or --all) set goals with rollup counts
 rooms goal show <G<N>|SG<N>> [--in <room>] --json                                                # read a goal's brief, criterion, rollup, and closure evidence
-rooms goal confirm <G<N>...> --in <room>                                                         # keep room goals that are marked (reconfirm) after a restart
+rooms goal edit <G<N>> [<brief> | --stdin] [--done-when CRITERION] --in <room>                    # edit an open room goal
 rooms goal close <G<N>> <done|failed|withdrawn> "<evidence>" --in <room> [--stdin]               # close a room goal with evidence
 rooms goal close <SG<N>> <done|failed|withdrawn> "<evidence>" [--force] [--stdin]                # close a set goal (--force allows open child goals)
 ```
 
-When a room is reopened, or joined again after everyone had left, its earlier open goals and blockers are marked `(reconfirm)` and the room's keeper is sent one summary. Ask the operator which still stand, then confirm those with `rooms goal confirm` and `rooms blocker confirm`, and close or withdraw the rest. A server restart does not set the mark.
+Resuming or reopening a room leaves its goals unchanged. Only open blockers with pending decisions can need review. Use `rooms blocker confirm B1 --in <room>` (or `all`) to keep flagged blockers open, and resolve or withdraw them when the decision is settled. A server restart does not set review marks.
 
-Goal closures are pushed to the room's designated keeper inbox. Set goals never auto-close when child room goals finish; close them explicitly with evidence.
+When reconciling open goals, compare each done-when with the observed outcome. Close verified work with evidence. Keep partial work open and record the remaining check or scope and owner. Withdraw dropped or superseded work with a reason, and use `failed` for work that ended without meeting its criterion. Goal closures are pushed to the designated keeper inbox. Set goals never auto-close when child room goals finish; close them explicitly with evidence.
 
 ## Headless workers
 
@@ -198,7 +198,7 @@ rooms liaison clear --in <room>                  # operator or current liaison: 
 ```sh
 rooms blocker list [--all] --in <room> --json                                 # list open (or --all) blockers
 rooms blocker add "<facts and question>" [--goal G<N>] --in <room> [--stdin]  # raise a blocker linked to an optional goal
-rooms blocker confirm <B<N>...> --in <room>                                   # keep blockers that are marked (reconfirm) after a restart
+rooms blocker confirm <B<N>...> --in <room>                                   # keep blockers flagged after a room resume or reopen
 rooms blocker withdraw <id> "<reason>" --in <room> [--stdin]                  # withdraw a stale blocker
 rooms room send <room> --resolves <id> --stdin                                # deliver an operator's answer and close the blocker
 ```
