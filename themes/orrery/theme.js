@@ -71,6 +71,7 @@
   var KEEPER_TALK_LOADING = "Reading the conversation…";
   var KEEPER_TALK_FAILED = "The conversation could not be read.";
   var KEEPER_TALK_EMPTY = "No messages with this keeper yet.";
+  var KEEPER_TALK_SCOPE = "Shows messages sent to the keeper’s inbox and replies. Chat typed directly in the keeper’s desktop or Remote Control session stays there.";
   var UNASSIGNED = "unassigned";
 
   // Room orbs and fleet spacing at full size.
@@ -4488,6 +4489,7 @@
       section.appendChild(emptyNote(KEEPER_TALK_LATER));
       return section;
     }
+    section.appendChild(el("p", "keeper-talk-scope", KEEPER_TALK_SCOPE));
     var messages = list(portal.keeperMessages(alias)).filter(Boolean).slice().sort(bySeq);
     var failed = ui.keeperThread === alias && ui.keeperThreadState === "failed";
     if (failed) section.appendChild(el("p", "reason keeper-talk-error", KEEPER_TALK_FAILED));

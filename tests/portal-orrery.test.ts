@@ -1583,6 +1583,9 @@ test("the keeper view shows the private conversation oldest first and follows th
   expect(rows()[0]!.className).toContain("is-human");
   expect(rows()[1]!.className).not.toContain("is-human");
   const sheetText = () => findAll([t.dom.byId.get("sheet-body")!], () => true).map(node => node._text);
+  const scopeNotes = () => findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-talk-scope"));
+  expect(scopeNotes()).toHaveLength(1);
+  expect(scopeNotes()[0]!._text).toBe("Shows messages sent to the keeper’s inbox and replies. Chat typed directly in the keeper’s desktop or Remote Control session stays there.");
   expect(sheetText()).not.toContain("No messages with this keeper yet.");
   expect(sheetText()).not.toContain("The conversation could not be read.");
 
@@ -1594,10 +1597,14 @@ test("the keeper view shows the private conversation oldest first and follows th
   expect(t.threadCalls).toEqual(["load keeper-one"]);
   assertNoFullIdsInText(t.roots());
 
-  // Another keeper with nothing said yet.
+  // Another keeper with nothing said yet still shows the quiet scope note.
   await t.click(t.byKey("orbit:keeper-two")!);
   expect(rows()).toHaveLength(0);
+  expect(scopeNotes()).toHaveLength(1);
   expect(sheetText()).toContain("No messages with this keeper yet.");
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  expect(css).toMatch(/\.keeper-talk-scope\s*\{[^}]*color:\s*var\(--text-3\);/);
+  expect(css).not.toMatch(/\.keeper-talk-scope\s*\{[^}]*(background|border)/);
 });
 
 test("a conversation that cannot be read says so and leaves the keeper view working", async () => {
@@ -1655,6 +1662,7 @@ test("an older shared client without keeper threads keeps a quiet placeholder", 
   const sheetText = findAll([t.dom.byId.get("sheet-body")!], () => true).map(node => node._text);
   expect(sheetText).toContain("The conversation with this keeper appears here once the portal supports it.");
   expect(sheetText).not.toContain("The conversation could not be read.");
+  expect(findAll([t.dom.byId.get("sheet-body")!], hasClass("keeper-talk-scope"))).toHaveLength(0);
   await t.click(t.dom.byId.get("sheet-close")!);
   expect(t.keeperReads).toEqual([]);
 });
