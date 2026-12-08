@@ -3,6 +3,7 @@ import type { DerivedIdentity } from "../identity.js";
 import {
   BUNDLED_ROLE_DEFAULTS,
   ROLE_PALETTE,
+  canonicalRoleHarness,
   effectiveRoles,
   harnessOf,
   normalizeRole,
@@ -55,7 +56,7 @@ export function parseRoleList(text: string): string[] | null {
 export function parseRoleSubject(target: string): RoleSubject {
   const value = target.trim().replace(/^@/, "");
   if (!value) throw new Error("Name an agent id or a harness (claude, codex, grok).");
-  return value.includes(":") ? `agent:${value}` : `harness:${value}`;
+  return value.includes(":") ? `agent:${value}` : `harness:${canonicalRoleHarness(value)}`;
 }
 
 /**
@@ -104,18 +105,19 @@ export async function handleRolesCommand(runtime: Runtime, parsed: ParsedCommand
   const [action = "show", target, ...rest] = parsed.positionals;
   if (action === "default") {
     if (!target || target.includes(":")) throw new Error("Usage: tt roles default <harness> <roles|none|clear>");
+    const harness = canonicalRoleHarness(target);
     const roles = parseRoleList(rest.join(" "));
     const open = runtime.commands.listRooms({}).rooms.find(room => room.state !== "closed");
     if (open) {
       const { applyRoleDraft } = await import("./role-draft.js");
-      const result = await applyRoleDraft(runtime, deriveCliIdentity(parsed), open.room_id, { defaults: { [target]: roles } });
-      printResult(parsed, { status: roles === null ? "cleared" : "saved", harness: target, roles: roles ?? BUNDLED_ROLE_DEFAULTS[target] ?? [], ...result }, () => result.summary);
+      const result = await applyRoleDraft(runtime, deriveCliIdentity(parsed), open.room_id, { defaults: { [harness]: roles } });
+      printResult(parsed, { status: roles === null ? "cleared" : "saved", harness, roles: roles ?? BUNDLED_ROLE_DEFAULTS[harness] ?? [], ...result }, () => result.summary);
       return;
     }
-    writeUserRoleDefault(target, roles);
-    const effective = roles ?? BUNDLED_ROLE_DEFAULTS[target] ?? [];
-    printResult(parsed, { status: roles === null ? "cleared" : "saved", harness: target, roles: effective },
-      () => `Default roles for ${target}: ${effective.join(", ") || "none"}${roles === null ? " (bundled)" : ""}.`);
+    writeUserRoleDefault(harness, roles);
+    const effective = roles ?? BUNDLED_ROLE_DEFAULTS[harness] ?? [];
+    printResult(parsed, { status: roles === null ? "cleared" : "saved", harness, roles: effective },
+      () => `Default roles for ${harness}: ${effective.join(", ") || "none"}${roles === null ? " (bundled)" : ""}.`);
     return;
   }
   const room = targetRoom(runtime, parsed);

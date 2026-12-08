@@ -35,7 +35,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { effectiveRoles, harnessOf, readUserRoleDefaults, type RoleSubject, type RoomRoleAssignment } from "./roles.js";
+import { canonicalRoleSubject, effectiveRoles, readUserRoleDefaults, type RoleSubject, type RoomRoleAssignment } from "./roles.js";
 import {
   ROOM_DECLARATION_FILE,
   insideNestedRepository,
@@ -6416,7 +6416,7 @@ export class TalkingStickService {
       ...this.publicKeeper(inbox),
       incarnation: this.keeperIncarnation(inbox),
       ...(options.conversationTokens ? { conversation_inbox: this.keeperConversationInbox(inbox) } : {}),
-      harness: harnessOf(inbox.agent_id),
+      harness: inbox.agent_id.split(":", 1)[0],
       last_acknowledged_at: acknowledged.get(inbox.inbox_id)?.at ?? null,
       rooms: this.keeperRooms(inbox.inbox_id).filter(room => !room.archived_at).map((room) => ({ room_id: room.room_id, path: room.canonical_path,
         // The declared name when there is one, as room selectors show it.
@@ -9110,12 +9110,20 @@ export class TalkingStickService {
       }
       const before = current.assignments;
       for (const change of room.changes) {
+        const subject = canonicalRoleSubject(change.subject);
+        const remove = this.db.prepare("DELETE FROM room_roles WHERE room_id = ? AND subject = ?");
+        // An edit or clear is for the logical setting, including old alias rows.
+        for (const entry of before) {
+          if (entry.subject !== subject && canonicalRoleSubject(entry.subject) === subject) {
+            remove.run(room.room_id, entry.subject);
+          }
+        }
         if (change.roles === null) {
-          this.db.prepare("DELETE FROM room_roles WHERE room_id = ? AND subject = ?").run(room.room_id, change.subject);
+          remove.run(room.room_id, subject);
         } else {
           this.db.prepare(`INSERT INTO room_roles (room_id, subject, roles_json, set_by, set_at) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(room_id, subject) DO UPDATE SET roles_json = excluded.roles_json, set_by = excluded.set_by, set_at = excluded.set_at`)
-            .run(room.room_id, change.subject, JSON.stringify(change.roles), input.agent_id, timestamp);
+            .run(room.room_id, subject, JSON.stringify(change.roles), input.agent_id, timestamp);
         }
       }
       this.db.prepare("UPDATE path_rooms SET roles_version = roles_version + 1 WHERE room_id = ?").run(room.room_id);

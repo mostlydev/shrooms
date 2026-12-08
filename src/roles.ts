@@ -29,8 +29,28 @@ export interface RoomRoleAssignment {
   roles: string[];
 }
 
+/** Role keys use the harness name, not a shortened member ID prefix. */
+export function canonicalRoleHarness(name: string): string {
+  const harness = name.trim().toLowerCase();
+  return harness === "agy" ? "antigravity" : harness;
+}
+
 export function harnessOf(agentId: string): string {
-  return agentId.split(":", 1)[0];
+  return canonicalRoleHarness(agentId.split(":", 1)[0]);
+}
+
+export function canonicalRoleSubject(subject: RoleSubject): RoleSubject {
+  return subject.startsWith("harness:") ? `harness:${canonicalRoleHarness(subject.slice("harness:".length))}` : subject;
+}
+
+/** Read old aliases, preferring a canonical key when both were saved. */
+export function canonicalRoleDefaults<T>(defaults: Record<string, T>): Record<string, T> {
+  const result = new Map<string, T>();
+  for (const [name, value] of Object.entries(defaults)) {
+    const key = canonicalRoleHarness(name);
+    if (name === key || !result.has(key)) result.set(key, value);
+  }
+  return Object.fromEntries(result);
 }
 
 export function normalizeRole(role: string): string | null {
@@ -62,7 +82,7 @@ export function readUserRoleDefaults(options: ResolveDataDirOptions = {}): Recor
         result[harness] = roles.map((role) => normalizeRole(String(role))).filter((role): role is string => role !== null);
       }
     }
-    return result;
+    return canonicalRoleDefaults(result);
   } catch {
     return {};
   }
@@ -98,8 +118,9 @@ export function writeUserRoleDefault(harness: string, roles: string[] | null, op
     }
   }
   const current = readUserRoleDefaults(options);
-  if (roles === null) delete current[harness];
-  else current[harness] = roles;
+  const key = canonicalRoleHarness(harness);
+  if (roles === null) delete current[key];
+  else current[key] = roles;
   const file = userRoleDefaultsPath(options);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeFileAtomic(file, `${JSON.stringify(current, null, 2)}\n`);
@@ -115,7 +136,9 @@ export function effectiveRoles(
   const harness = harnessOf(agentId);
   const exact = assignments.find((entry) => entry.subject === `agent:${agentId}`);
   if (exact) return { roles: exact.roles, source: "agent" };
-  const byHarness = assignments.find((entry) => entry.subject === `harness:${harness}`);
+  const subject = `harness:${harness}`;
+  const byHarness = assignments.find((entry) => entry.subject === subject)
+    ?? assignments.find((entry) => canonicalRoleSubject(entry.subject) === subject);
   if (byHarness) return { roles: byHarness.roles, source: "room" };
   if (userDefaults[harness]) return { roles: userDefaults[harness], source: "user" };
   if (BUNDLED_ROLE_DEFAULTS[harness]) return { roles: BUNDLED_ROLE_DEFAULTS[harness], source: "bundled" };

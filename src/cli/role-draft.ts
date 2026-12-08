@@ -14,6 +14,8 @@ import {
   updateRoleDefinitionMarkdown
 } from "../role-definitions.js";
 import {
+  canonicalRoleDefaults,
+  canonicalRoleSubject,
   effectiveRoles,
   harnessOf,
   readUserRoleDefaults,
@@ -70,8 +72,11 @@ function readFile(file: string): string {
 function applyAssignmentChanges(assignments: readonly RoomRoleAssignment[], changes: RoleDraft["changes"]): RoomRoleAssignment[] {
   const next = new Map(assignments.map((entry) => [entry.subject, entry.roles]));
   for (const change of changes ?? []) {
-    if (change.roles === null) next.delete(change.subject);
-    else next.set(change.subject, change.roles);
+    const subject = canonicalRoleSubject(change.subject);
+    for (const key of next.keys()) {
+      if (canonicalRoleSubject(key) === subject) next.delete(key);
+    }
+    if (change.roles !== null) next.set(subject, change.roles);
   }
   return [...next].map(([subject, roles]) => ({ subject, roles }));
 }
@@ -98,7 +103,7 @@ export function previewRoleDraft(runtime: Runtime, roomId: string, draft: RoleDr
   let defaults: RoleDraftPreview["defaults"] = null;
   if (draft.defaults) {
     const after = { ...defaultsBefore };
-    for (const [harness, roles] of Object.entries(draft.defaults)) {
+    for (const [harness, roles] of Object.entries(canonicalRoleDefaults(draft.defaults))) {
       if (roles === null) delete after[harness];
       else after[harness] = roles;
     }
