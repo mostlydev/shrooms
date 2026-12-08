@@ -188,6 +188,8 @@ export type DeliveryHint = "normal" | "interrupt";
 
 export interface MessagePayload {
   body: string;
+  /** Open blockers to review when this room resumes or reopens. */
+  blocker_review_count?: number;
   delivery_hint: DeliveryHint;
   // Present when several named agents share one message instead of to_agent_id.
   recipients?: AgentId[];

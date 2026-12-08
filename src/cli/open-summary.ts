@@ -29,13 +29,11 @@ export function openSummaryForCli(runtime: Runtime, agentId: string, roomId: str
   const groups = [compactOpenItems(goals), compactOpenItems(blockers)].filter(Boolean);
   const open_summary = groups.length ? `Open: ${groups.join(" · ")}` : undefined;
   const pending = runtime.commands.getRoomReconfirmation(roomId);
-  const commands = [
-    pending.goals.length ? `tt goal confirm ${pending.goals.slice(0, itemsPerGroup).join(" ")}` : "",
-    pending.blockers.length ? `tt blocker confirm ${pending.blockers.join(" ")}` : ""
-  ].filter(Boolean);
-  const reconfirm_hint = commands.length ? `Reconfirm or close: ${commands.join(" | ")}${pending.goals.length > itemsPerGroup ? " · tt goal list for the rest" : ""}` : undefined;
-  // A new restart can flag exactly the same items as the previous one.
-  const receipt = reconfirm_hint ? `${open_summary}\n${reconfirm_hint}\n${pending.restart_seq}` : open_summary;
+  const reconfirm_hint = pending.blockers.length
+    ? "Review open blockers: tt blocker list · tt blocker confirm all to keep them."
+    : undefined;
+  // Unchanged pending blockers don't need a second hint at the next resume.
+  const receipt = reconfirm_hint ? `${open_summary}\n${reconfirm_hint}\n${pending.blockers.join(",")}` : open_summary;
   return claimOpenSummary(resolveCliSessionPath(), agentId, roomId, receipt)
     ? { open_summary, reconfirm_hint } : {};
 }

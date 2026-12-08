@@ -175,8 +175,9 @@ A `leave` event with reason `process_ended` means that member's harness exited a
 When the operator, a manager or a visitor gives you work, check that you know who will use the result, what it has to do, and how you can tell that it works. If the purpose, an earlier decision, or a way to check it in use is missing, ask the sender before you build the part that depends on it. Asking is expected. Following the listed steps is not the goal: the result has to work for its purpose. On turn handoff, record the purpose and what you verified, so the next member can carry on.
 
 When a join or take reports `(reconfirm)` after a room resumes or reopens, review the
-listed items. Keep a goal or blocker open with `tt goal confirm G1 G2` or
-`tt blocker confirm B1`, or close it with evidence when it is finished.
+flagged blockers. Keep a blocker open with `tt blocker confirm B1` or keep all
+flagged blockers with `tt blocker confirm all`. Resolve or withdraw a blocker
+when the decision is settled. Goals carry forward unchanged.
 
 ## Room blockers
 

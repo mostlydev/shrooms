@@ -113,37 +113,44 @@ test("an open goal keeps an empty room until it is closed", () => {
 });
 
 
-test("reconfirm is set once on return to an empty room and cleared by one batch", () => {
-  const { service, roomId, goal, root } = fixture();
-  const room_id = roomId;
+test("only stale blockers need review, once per blocker across room resumes", () => {
+  const { service, roomId: room_id, goal, root } = fixture();
   const context_path = path.join(root, "one");
-  const first = goal();
-  const second = goal();
-  const blocker = service.addBlocker({ room_id, agent_id: MEMBER, body: "Do we still need this build?" });
-  service.leaveRoom({ room_id, agent_id: MEMBER });
-  service.joinPath({ context_path, agent_id: MEMBER, resume_if_idle: true });
-  const pending = service.getRoomReconfirmation(roomId);
-  expect(pending).toMatchObject({ goals: [first.goal_id, second.goal_id], blockers: [blocker.blocker_id] });
-  expect(service.listGoals({ room_id }).every(item => item.needs_reconfirm)).toBe(true);
+  const completed = goal();
+  service.closeGoal({ room_id, agent_id: MEMBER, goal_id: completed.goal_id, status: "done", evidence: "Verified." });
+  const open = goal();
+  const blocker = service.addBlocker({ room_id, agent_id: MEMBER, body: "Still waiting for a decision?" });
+  const resume = () => {
+    service.leaveRoom({ room_id, agent_id: MEMBER });
+    service.joinPath({ context_path, agent_id: MEMBER, resume_if_idle: true });
+  };
+  const notices = () => service.getRecentRoomEvents({ room_id, event_types: ["room_resumed"], limit: 10 })
+    .filter(event => event.payload?.blocker_review_count);
+  resume();
+  const pending = service.getRoomReconfirmation(room_id);
+  expect(pending).toMatchObject({ goals: [], blockers: [blocker.blocker_id] });
+  expect(service.getGoal({ room_id, goal_id: completed.goal_id })).toMatchObject({ status: "done", evidence: "Verified." });
+  expect(service.getGoal({ room_id, goal_id: open.goal_id })).toMatchObject({ status: "open" });
+  expect(service.listGoals({ room_id, all: true }).every(item => !item.needs_reconfirm)).toBe(true);
   expect(service.listBlockers({ room_id })[0].needs_reconfirm).toBe(true);
-  service.joinPath({ context_path, agent_id: MEMBER, resume_if_idle: true });
-  const peer = "codex:peer";
-  service.joinPath({ context_path, agent_id: peer, resume_if_idle: true });
-  service.leaveRoom({ room_id, agent_id: peer });
-  service.joinPath({ context_path, agent_id: peer, resume_if_idle: true });
-  expect(service.getRoomReconfirmation(roomId)).toEqual(pending);
+  expect(notices()).toHaveLength(1);
 
+  resume();
+  expect(service.getRoomReconfirmation(room_id)).toMatchObject({ goals: [], blockers: [blocker.blocker_id] });
+  expect(notices()).toHaveLength(1);
   // The new item has the same timestamp in the fixture, but its event came later.
-  expect(goal().needs_reconfirm).toBeUndefined();
-  expect(() => service.confirmGoals({ room_id, agent_id: MANAGER, goal_ids: ["G1"] })).toThrow("Only a room member");
+  const newer = service.addBlocker({ room_id, agent_id: MEMBER, body: "A different decision" });
+  expect(newer.needs_reconfirm).toBeUndefined();
+  expect(() => service.confirmGoals({ room_id, agent_id: MANAGER, goal_ids: ["all"] })).toThrow("Only a room member");
   expect(() => service.confirmGoals({ room_id, agent_id: MEMBER, goal_ids: ["G1", "G99"] })).toThrow("No goal G99");
-  expect(service.getRoomReconfirmation(roomId)).toEqual(pending);
-  expect(service.confirmGoals({ room_id, agent_id: MEMBER, goal_ids: ["g1", "G2", "G2"] })).toEqual(["G1", "G2"]);
-  expect(service.confirmBlockers({ room_id, agent_id: MEMBER, blocker_ids: ["B1"] })).toEqual(["B1"]);
-  expect(service.confirmBlockers({ room_id, agent_id: MEMBER, blocker_ids: ["b1"] })).toEqual([]);
-  expect(service.getRoomReconfirmation(roomId)).toEqual({ restart_seq: pending.restart_seq, goals: [], blockers: [] });
-  expect(service.listGoals({ room_id })).toHaveLength(3);
-  expect(service.listBlockers({ room_id })).toHaveLength(1);
-  const confirmations = service.getRecentRoomEvents({ room_id, event_types: ["goal_confirmed", "blocker_confirmed"], limit: 10 });
-  expect(confirmations.map(event => event.blocker?.blocker_id ?? event.goal?.goal_id).sort()).toEqual(["B1", "G1", "G2"]);
+  expect(service.confirmGoals({ room_id, agent_id: MEMBER, goal_ids: ["all"] })).toEqual([]);
+  expect(service.confirmBlockers({ room_id, agent_id: MEMBER, blocker_ids: ["all"] })).toEqual([blocker.blocker_id]);
+  expect(service.confirmBlockers({ room_id, agent_id: MEMBER, blocker_ids: ["all"] })).toEqual([]);
+
+  resume();
+  expect(service.getRoomReconfirmation(room_id)).toMatchObject({ goals: [], blockers: [newer.blocker_id] });
+  expect(notices()).toHaveLength(2);
+  expect(service.listBlockers({ room_id }).every(item => item.closed_at === null)).toBe(true);
+  expect(service.getRecentRoomEvents({ room_id, event_types: ["blocker_confirmed"], limit: 10 }))
+    .toMatchObject([{ blocker: { blocker_id: blocker.blocker_id } }]);
 });
