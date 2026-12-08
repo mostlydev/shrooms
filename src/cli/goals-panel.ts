@@ -197,8 +197,9 @@ export function goalReaderLines(panel: GoalsPanel, width: number, context: ChatF
   }
   const { links, mentions } = goalReferences([goal.brief, goal.completion_criterion, goal.evidence]);
   if (links.length) {
+    // Links wrap rather than truncate, so every character stays readable.
     lines.push(dim(context, "Pull requests"));
-    for (const link of links) lines.push(truncateStyled(link, width));
+    for (const link of links) lines.push(...wrapStyledLine(link, width));
   }
   if (mentions.length) {
     lines.push(...wrapStyledLine(`${dim(context, "Mentions (not verified as PRs):")} ${mentions.join(" ")}`, width));
@@ -248,33 +249,46 @@ export function renderGoalsPanel(panel: GoalsPanel, height: number, width: numbe
   return menu.map(line => truncateStyled(line, width));
 }
 
-const BRIEF_HEADING = "# Brief";
-const CRITERION_HEADING = "# Done when";
+// The editor text keeps each field between two marker lines that carry a
+// random tag, so any text a goal already holds (Markdown headings, lines that
+// look like markers) comes back unchanged. Text above the first marker is help.
+export interface GoalEditorDocument { text: string; tag: string }
 
-/** The text an operator edits for a new or existing goal. */
-export function goalEditorTemplate(goal?: Pick<RoomGoal, "goal_id" | "brief" | "completion_criterion">): string {
-  return [
-    BRIEF_HEADING,
-    goal?.brief ?? "",
-    "",
-    CRITERION_HEADING,
-    goal?.completion_criterion ?? "",
-    "",
-    `# ${goal ? `Editing ${goal.goal_id}.` : "New room goal."} Save and quit to apply. Leave the brief empty to cancel.`,
-    "# Other lines starting with # are ignored.",
-    ""
-  ].join("\n");
+function goalMarkers(tag: string) {
+  return { brief: `=== brief ${tag} ===`, criterion: `=== done when ${tag} ===`, end: `=== end ${tag} ===` };
 }
 
-export function parseGoalEditorText(text: string): { brief: string; completion_criterion: string } {
-  let section: "brief" | "criterion" | null = null;
-  const parts = { brief: [] as string[], criterion: [] as string[] };
-  for (const line of text.split(/\r?\n/)) {
-    const heading = line.trim().toLowerCase();
-    if (heading === BRIEF_HEADING.toLowerCase()) { section = "brief"; continue; }
-    if (heading === CRITERION_HEADING.toLowerCase()) { section = "criterion"; continue; }
-    if (line.startsWith("#")) continue;
-    if (section) parts[section].push(line);
-  }
-  return { brief: parts.brief.join("\n").trim(), completion_criterion: parts.criterion.join("\n").trim() };
+export function goalEditorTemplate(goal?: Pick<RoomGoal, "goal_id" | "brief" | "completion_criterion">,
+  tag = Math.random().toString(36).slice(2, 8)): GoalEditorDocument {
+  const marker = goalMarkers(tag);
+  const text = [
+    goal ? `Editing ${goal.goal_id}. Save and quit to apply; quit without saving to keep it.`
+      : "New room goal. Save and quit to add it; leave the brief empty to cancel.",
+    "Write the brief and the completion criterion between the marker lines; keep the marker lines.",
+    "",
+    marker.brief,
+    goal?.brief ?? "",
+    marker.criterion,
+    goal?.completion_criterion ?? "",
+    marker.end,
+    ""
+  ].join("\n");
+  return { text, tag };
+}
+
+/** Reads the fields back; throws if a marker line was removed or repeated. */
+export function parseGoalEditorText(document: GoalEditorDocument, edited: string): { brief: string; completion_criterion: string } {
+  const marker = goalMarkers(document.tag);
+  const lines = edited.split(/\r?\n/);
+  const at = (line: string) => {
+    const found = lines.flatMap((text, index) => text.trim() === line ? [index] : []);
+    if (found.length !== 1) throw new Error("Keep each marker line exactly once; nothing was changed");
+    return found[0];
+  };
+  const brief = at(marker.brief), criterion = at(marker.criterion), end = at(marker.end);
+  if (!(brief < criterion && criterion < end)) throw new Error("Keep the marker lines in their order; nothing was changed");
+  return {
+    brief: lines.slice(brief + 1, criterion).join("\n").trim(),
+    completion_criterion: lines.slice(criterion + 1, end).join("\n").trim()
+  };
 }

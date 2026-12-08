@@ -4408,13 +4408,14 @@ test.each([60, 80, 120])("/goals adds, edits and closes goals at %i columns and 
   const { root, service } = setupService();
   const writer = "codex:goal-writer";
   const { room_id } = service.joinPath({ context_path: root, agent_id: writer });
-  service.addGoal({ room_id, agent_id: writer, brief: "Check the build", completion_criterion: "Build passes" });
+  service.addGoal({ room_id, agent_id: writer, brief: "Check the build\n# Steps\nRun npm test", completion_criterion: "# Done when\nBuild passes" });
   const script = path.join(root, "edit.sh");
-  // Writes the next brief from a queue: first an added goal, then an edit.
-  fs.writeFileSync(path.join(root, "briefs"), "Write the goals guide\nWrite the goals and blockers guide\n");
+  // Takes the next brief from a queue; KEEP quits without saving.
+  fs.writeFileSync(path.join(root, "briefs"), "KEEP\nWrite the goals guide\nWrite the goals and blockers guide\n");
   fs.writeFileSync(script, `#!/bin/sh
 brief=$(head -n 1 "${root}/briefs"); tail -n +2 "${root}/briefs" > "${root}/briefs.next"; mv "${root}/briefs.next" "${root}/briefs"
-printf '# Brief\\n%s\\n# Done when\\nThe guide is published\\n' "$brief" > "$1"
+[ "$brief" = KEEP ] && exit 0
+awk -v b="$brief" -v c="The guide is published" 'f==1{print b; f=0; next} f==2{print c; f=0; next} {print} /^=== brief /{f=1} /^=== done when /{f=2}' "$1" > "$1.new" && mv "$1.new" "$1"
 `, { mode: 0o755 });
   vi.stubEnv("VISUAL", script);
   const input = new PassThrough();
@@ -4432,6 +4433,12 @@ printf '# Brief\\n%s\\n# Done when\\nThe guide is published\\n' "$brief" > "$1"
     await until(() => bytes.includes("Type to message the room"));
     input.write("/goals\r");
     await until(() => bytes.includes("Goals · 1 open"));
+    // Quitting the editor unchanged keeps headings and marker-like lines intact.
+    input.write("e");
+    await until(() => bytes.includes("G1 unchanged."));
+    expect(service.getGoal({ room_id, goal_id: "G1" })).toMatchObject({ brief: "Check the build\n# Steps\nRun npm test",
+      completion_criterion: "# Done when\nBuild passes" });
+    expect(service.getRecentRoomEvents({ room_id, event_types: ["goal_updated"], limit: 10 })).toEqual([]);
     input.write("a");
     await until(() => service.listGoals({ room_id }).length === 2);
     await until(() => bytes.includes("Added G2."));

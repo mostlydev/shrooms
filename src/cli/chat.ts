@@ -998,8 +998,15 @@ export async function runChatSession(
     let notice: string | undefined;
     try {
       const template = goalEditorTemplate(goal);
-      const edited = parseGoalEditorText(await editTextInTerminal(template, externalTerminal(), { name: goal ? `${goal.goal_id}.md` : "goal.md" }));
-      if (!edited.brief) { notice = goal ? `${goal.goal_id} unchanged.` : "No goal added."; return; }
+      const text = await editTextInTerminal(template.text, externalTerminal(), { name: goal ? `${goal.goal_id}.txt` : "goal.txt" });
+      // Quitting without changes keeps the goal exactly as it is.
+      if (text === template.text) { notice = goal ? `${goal.goal_id} unchanged.` : "No goal added."; return; }
+      const edited = parseGoalEditorText(template, text);
+      if (!edited.brief) {
+        if (goal) throw new Error(`Keep a brief; ${goal.goal_id} was not changed`);
+        notice = "No goal added.";
+        return;
+      }
       if (!goal) {
         if (!edited.completion_criterion) throw new Error("Write what done looks like under # Done when; no goal was added");
         const added = runtime.commands.addGoal(identity, { room_id: roomId, brief: edited.brief, completion_criterion: edited.completion_criterion });

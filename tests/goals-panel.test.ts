@@ -111,17 +111,49 @@ describe("goal reader", () => {
     for (const line of text) expect(stringWidth(line)).toBeLessThanOrEqual(59);
   });
 
+  test.each([60, 80, 120])("a long pull request URL stays complete at %i columns", (columns) => {
+    const url = "https://github.com/a-rather-long-organisation-name/an-even-longer-repository-name-for-tests/pull/513";
+    const panel = createGoalsPanel([goal(1, "done", "Ship it", { evidence: `Merged ${url}` })], []);
+    selectGoal(panel, "G1");
+    const text = goalReaderLines(panel, columns - 1, context(false));
+    const start = text.indexOf("Pull requests") + 1;
+    const rows = text.slice(start, start + Math.ceil(url.length / (columns - 1)));
+    for (const row of rows) expect(stringWidth(row)).toBeLessThanOrEqual(columns - 1);
+    expect(rows.join("")).toBe(url);
+  });
+
   test("bare #N text is only a mention; URLs and anchors are not", () => {
     expect(goalReferences(["See #12 and https://example.com/a#34", "issue#56 #78", null])).toEqual({ links: [], mentions: ["#12", "#78"] });
   });
 });
 
 describe("goal editor text", () => {
-  test("round-trips the brief and criterion and ignores comment lines", () => {
-    const template = goalEditorTemplate(goal(2, "open", "Line one\nLine two"));
-    expect(template).toContain("# Editing G2.");
-    expect(parseGoalEditorText(template)).toEqual({ brief: "Line one\nLine two", completion_criterion: "Criterion for G2" });
-    expect(parseGoalEditorText(goalEditorTemplate())).toEqual({ brief: "", completion_criterion: "" });
-    expect(parseGoalEditorText("# brief\n  New brief  \n# DONE WHEN\nIt builds\n# note\n")).toEqual({ brief: "New brief", completion_criterion: "It builds" });
+  const tricky = goal(2, "open", "Update guide\n# Existing heading\nKeep the body\n# Done when\nExample text\n=== brief old ===",
+    { completion_criterion: "# Brief\nThe guide builds\n\n## Checks\n- links work" });
+
+  test("saving unchanged returns every field exactly, headings and marker-like lines included", () => {
+    const document = goalEditorTemplate(tricky);
+    expect(document.text).toContain("Editing G2.");
+    expect(parseGoalEditorText(document, document.text)).toEqual({ brief: tricky.brief, completion_criterion: tricky.completion_criterion });
+    const blank = goalEditorTemplate();
+    expect(parseGoalEditorText(blank, blank.text)).toEqual({ brief: "", completion_criterion: "" });
+  });
+
+  test("editing one field leaves the other field untouched", () => {
+    const document = goalEditorTemplate(tricky, "t1");
+    const edited = document.text.replace("Keep the body", "Keep the whole body");
+    expect(parseGoalEditorText(document, edited)).toEqual({
+      brief: tricky.brief.replace("Keep the body", "Keep the whole body"), completion_criterion: tricky.completion_criterion });
+    const criterion = document.text.replace("- links work", "- links and images work");
+    expect(parseGoalEditorText(document, criterion)).toEqual({
+      brief: tricky.brief, completion_criterion: tricky.completion_criterion.replace("links work", "links and images work") });
+  });
+
+  test("a removed, repeated or reordered marker changes nothing", () => {
+    const document = goalEditorTemplate(tricky, "t2");
+    expect(() => parseGoalEditorText(document, document.text.replace("=== end t2 ===\n", ""))).toThrow("exactly once");
+    expect(() => parseGoalEditorText(document, `${document.text}=== brief t2 ===\n`)).toThrow("exactly once");
+    const swapped = document.text.replace("=== brief t2 ===", "@@").replace("=== done when t2 ===", "=== brief t2 ===").replace("@@", "=== done when t2 ===");
+    expect(() => parseGoalEditorText(document, swapped)).toThrow("order");
   });
 });
