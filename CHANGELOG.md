@@ -11,9 +11,13 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.2] — 2026-12-07
+
+Full notes: [`docs/releases/0.51.2.md`](docs/releases/0.51.2.md).
+
 ### Fixed
 
-- **Idle `tt chat` no longer burns CPU in large fleets.** Periodic headless worker, room strip, and room tree refreshes now use read-only room reads (avoiding repeated idle-room maintenance and attachment table scans), batch session-membership queries, memoize room liveness and path routing once per room/path per pass (skipping keepers, caching authoritative git path resolution per directory, and using a longer route TTL for stopped workers), skip unchanged headless and attention refreshes while idle, and index `room_events` for room reconfirmation and read-horizon lookups.
+- **Idle `tt chat` uses less CPU, and typing stays responsive.** Periodic room reads no longer run cleanup that can scan message history for attachments. Worker refreshes batch membership lookups, check each room’s member liveness once per pass, and skip redundant polls. Chat caches Git path resolution by folder and refreshes it when a repository or room boundary changes or the cache ages out. Two new indexes speed up room reconfirmation and read-horizon lookups. In one 34-worker scratch test with 40,000 messages, idle chat CPU dropped from 81.6% to 0.9% of one core. All four baseline keystrokes hit the 1-second timeout. After the fix, all four echoed within 3 ms.
 
 ## [0.51.1] — 2026-12-07
 
@@ -1680,6 +1684,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.2
 [0.51.1]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.1
 [0.51.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.0
 [0.50.0]: https://github.com/mostlydev/shrooms/releases/tag/v0.50.0
