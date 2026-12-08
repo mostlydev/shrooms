@@ -11,6 +11,15 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.5] — 2026-12-08
+
+Full notes: [`docs/releases/0.51.5.md`](docs/releases/0.51.5.md).
+
+### Added
+
+- `/goals` in `tt chat` opens a goals panel instead of printing every goal into the scrollback. Open goals come first and closed goals fold under `▸ N closed` (`/goals all` opens them unfolded). Each goal shows a status glyph (○ open, ✓ done, ✗ failed, – withdrawn) in its own colour, with a legend so it still reads under `NO_COLOR=1`. Arrow keys move, Enter opens the full brief, done-when, author, closure evidence, linked blockers and PR links, and Esc closes the panel without leaving text behind. `a` adds a goal and `e` edits one in `$VISUAL` or `$EDITOR`. `c` then `d`, `f` or `w` puts `/goals close G<N> <outcome> ` in the composer for the evidence. Without a terminal, `/goals` still prints text.
+- `tt goal edit G<N> [<brief> | --stdin] [--done-when …]` changes an open room goal's brief, its done-when, or both. Room members, the operator and the designated keeper can edit. Each change records one `goal_updated` event that keeps the previous text, shows in chat, room briefs and `tt events`, and wakes no one. An edit that changes nothing records nothing, and an edit made from text someone else has since changed fails with `goal_changed`. Closed goals and set goals cannot be edited.
+
 ## [0.51.4] — 2026-12-08
 
 Full notes: [`docs/releases/0.51.4.md`](docs/releases/0.51.4.md).
@@ -1721,6 +1730,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.5]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.5
 [0.51.4]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.4
 [0.51.3]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.3
 [0.51.2]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.2
