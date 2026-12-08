@@ -121,6 +121,19 @@ function createTestEnv(options: { installed?: string[]; withHerdr?: boolean; tem
   return { root, home, repo, other, bin, dataDir, env, service, commands, runtime, room, inviteOptions, runInvite, openServerStore };
 }
 
+test("declining full access cancels a headless invite before recording a worker or invite", async () => {
+  const t = createTestEnv();
+  const confirmFullAccess = vi.fn(() => { throw new Error("Launch cancelled"); });
+  await expect(t.runInvite(["claude", "--headless"], { confirmFullAccess })).rejects.toThrow("Launch cancelled");
+  expect(confirmFullAccess).toHaveBeenCalledExactlyOnceWith(t.dataDir);
+  expect(t.openServerStore().workers()).toEqual([]);
+  expect(t.service.getRecentRoomEvents({ room_id: t.room.room_id, event_types: ["invite"], limit: 10 })).toEqual([]);
+  confirmFullAccess.mockClear();
+  await t.runInvite(["claude", "--headless", "--restricted"], { confirmFullAccess });
+  expect(confirmFullAccess).not.toHaveBeenCalled();
+  expect(JSON.parse(t.openServerStore().worker("shrooms-claude")!.spec_json).permissions.mode).toBe("default");
+});
+
 describe("room_invites service and join linking (migration 42)", () => {
   test("links invited_by on exact TT_INVITE_ID match and rejects forged/mismatched tokens", () => {
     const t = createTestEnv();

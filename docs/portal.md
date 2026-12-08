@@ -146,6 +146,8 @@ A short line beside Send says whether the recipient was woken.
 1. Open the room.
 2. Click the dashed **+** beside the members. On a narrow screen, use **+ Add member** in the sheet instead.
 3. Tick **Restricted** if the agent should refuse tool requests that need approval. Otherwise it gets full access.
+   The first full-access **Add member** or **Start room** asks for acknowledgment. It is shared
+   with the CLI for this profile. Cancel leaves the launch unstarted.
 4. Choose the agent.
 
 This starts a headless worker straight away. It can spend tokens and run tools.

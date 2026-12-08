@@ -1,3 +1,4 @@
+import { confirmPortalHeadlessAccess } from "../headless-access.js";
 import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
 import { changeRoomArchive, reopenDownRoom } from "../room-archive.js";
@@ -502,7 +503,7 @@ export class PortalActions {
     }
     // Reserve before invoking any command, including across asynchronous wakes.
     // Keep failures too: a send may commit before a transport reports an error.
-    const result = Promise.resolve().then(() => this.execute(request.input)).then(
+    const result = Promise.resolve().then(() => this.execute(request.input, request.confirmed)).then(
       (value): PortalActionReply => ({ status: 200, body: { ok: true, result: value } }),
       errorReply
     ).finally(() => { entry.expires = this.now() + REQUEST_TTL_MS; });
@@ -555,7 +556,7 @@ export class PortalActions {
     this.rooms.delete(roomId);
   }
 
-  private async execute(input: ActionInput): Promise<unknown> {
+  private async execute(input: ActionInput, confirmed: boolean): Promise<unknown> {
     if (input.name === "portal.restart") {
       const portal = this.portal;
       if (!portal?.restart) {
@@ -582,11 +583,15 @@ export class PortalActions {
     }
     if (input.name === "room.invite") {
       const { room_id, harness, worker_id, worker_action, restricted, event_seq } =
-        await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args);
+        await inviteHeadlessFromPortal(this.roomCommands(), this.dataDir, this.operator, input.args, {
+          confirmFullAccess: dataDir => confirmPortalHeadlessAccess(dataDir, confirmed)
+        });
       return { room_id, harness, worker_id, worker_action, restricted, event_seq };
     }
     if (input.name === "room.start") {
-      return startPortalRoom(this.roomCommands(), this.dataDir, this.operator, input.args);
+      return startPortalRoom(this.roomCommands(), this.dataDir, this.operator, input.args, {
+        confirmFullAccess: dataDir => confirmPortalHeadlessAccess(dataDir, confirmed)
+      });
     }
     if (input.name === "room.archive" || input.name === "room.restore") {
       const room = changeRoomArchive(this.roomCommands(), this.dataDir, this.operator, {

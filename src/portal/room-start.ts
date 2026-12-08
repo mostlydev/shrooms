@@ -36,6 +36,7 @@ export interface StartPortalRoomInput {
 }
 
 export interface StartPortalRoomOptions {
+  confirmFullAccess?: (dataDir: string) => void;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -199,6 +200,7 @@ export async function startPortalRoom(
           throw new ProtocolError("harness_unavailable", `Cannot start ${missing.join(", ")} here.`);
         }
       }
+      if (!restricted) options.confirmFullAccess?.(dataDir);
     }
   );
   const resolved = resolveContextPath(realTarget);
@@ -262,7 +264,8 @@ export async function startPortalRoom(
         homeDir: configuredHome,
         platform,
         liveness: options.liveness,
-        caller: operator
+        caller: operator,
+        confirmFullAccess: options.confirmFullAccess ?? (() => {})
       }
     );
   } catch (error) {

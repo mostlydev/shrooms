@@ -1,3 +1,4 @@
+import { confirmCliHeadlessAccess } from "./headless-access.js";
 import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch } from "./keeper-approval.js";
 import { createHash } from "node:crypto";
@@ -51,6 +52,7 @@ const PREFIX = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 
 export interface HeadlessUpOptions {
   approvalPrompter?: ApprovalPrompter;
+  confirmFullAccess?: (dataDir: string) => void | Promise<void>;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -356,6 +358,11 @@ export async function runHeadlessRoom(
   const dataDir = resolveDataDir({ env });
   const caller = options.caller ?? deriveCliIdentity(parsed);
   const actor = caller.agent_id;
+  // A declined first launch must not reopen a down or archived room.
+  if (!preview && !restricted) {
+    const confirmAccess = options.confirmFullAccess ?? (dir => confirmCliHeadlessAccess(dir, hasOption(parsed, "json")));
+    await confirmAccess(dataDir);
+  }
   if (!preview && (room?.lifecycle || room?.archived_at)) {
     const unlock = acquireLaunchLock(dataDir, roomPath);
     try { runtime.commands.activateRoom(room.room_id, actor, caller.process_metadata); }

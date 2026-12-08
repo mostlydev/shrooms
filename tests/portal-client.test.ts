@@ -274,6 +274,7 @@ const META = {
 };
 
 interface ConnectedOptions {
+  confirm?: (message: string) => boolean;
   token?: string | null;
   meta?: unknown;
   onPost?: (url: string, init: { headers: Record<string, string>; body: string }) => unknown;
@@ -303,6 +304,7 @@ function connected(options: ConnectedOptions = {}) {
     sessionStorage: { getItem: () => options.token === undefined ? "fixture-token" : options.token,
       setItem: (key: string, value: string) => { if (options.stored) options.stored[key] = value; } },
     location: { replace: (url: string) => { options.replaced?.push(url); } },
+    confirm: options.confirm,
     crypto: { getRandomValues: (bytes: Uint8Array) => { for (let i = 0; i < bytes.length; i++) bytes[i] = (posts.length * 16 + i) % 256; return bytes; } },
     setTimeout: () => 0, URLSearchParams, TextDecoder, encodeURIComponent,
     Date: { now: () => clock.now },
@@ -1475,4 +1477,31 @@ test("a sender keeps one colour, and a mention takes the colour of the member it
   expect(md.mentionTone("c", here)).toBe("all");
   expect(md.mentionTone("grok", here)).toBe("");
   expect(md.mentionTone("codex", null)).toBe("");
+});
+
+test.each(["room.start", "room.invite"])("first full-access %s asks once and confirms with a fresh request ID", async name => {
+  for (const accept of [false, true]) {
+    const confirm = vi.fn(() => accept);
+    const f = connected({
+      confirm,
+      meta: { ...META, theme: { name: "fixture", uses: { data: [], actions: [name] } },
+        catalogue: { data: [], actions: [{ name, confirm: false }] } },
+      onPost: (_url, init) => {
+        const body = JSON.parse(init.body);
+        return body.confirmed
+          ? { ok: true, status: 200, json: async () => ({ ok: true }) }
+          : { ok: false, status: 409, json: async () => ({ ok: false,
+            code: "headless_access_confirmation_required", message: "Full access" }) };
+      }
+    });
+    await f.settle();
+    expect(await f.client.act(name, { restricted: false })).toMatchObject(accept ? { ok: true } : { ok: false, code: "cancelled" });
+    expect(confirm).toHaveBeenCalledExactlyOnceWith("Full access");
+    expect(f.posts).toHaveLength(accept ? 2 : 1);
+    if (accept) {
+      expect(f.posts[1]!.body).toMatchObject({ confirmed: true, args: f.posts[0]!.body.args });
+      expect(f.posts[1]!.body.request_id).not.toBe(f.posts[0]!.body.request_id);
+    }
+    f.portal.stop();
+  }
 });

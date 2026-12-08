@@ -3338,7 +3338,7 @@
     state.error = "";
     render();
     try {
-      var options = state.requestId ? { request_id: state.requestId } : {};
+      var options = state.requestId ? { requestId: state.requestId } : {};
       var reply = await Portal.act("room.start", args, options);
       if (reply && reply.code === "theme_changed") return;
       if (!reply || !reply.ok) {

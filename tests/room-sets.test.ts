@@ -147,7 +147,8 @@ function createFixture(installed: string[] = ["claude", "codex"]) {
 
   const runUp = <T = Record<string, unknown>>(
     args: string[],
-    opts: { cwd?: string; approvalPrompter?: ApprovalPrompter; env?: NodeJS.ProcessEnv } = {}
+    opts: { cwd?: string; approvalPrompter?: ApprovalPrompter; env?: NodeJS.ProcessEnv;
+      confirmFullAccess?: (dataDir: string) => void | Promise<void> } = {}
   ) =>
     captureJson<T>(() =>
       handleUpCommand(runtime, parseCommand(["up", ...args, "--json"]), {
@@ -155,7 +156,7 @@ function createFixture(installed: string[] = ["claude", "codex"]) {
         env: opts.env ?? env,
         homeDir: home,
         approvalPrompter: opts.approvalPrompter,
-        headless: { platform: "linux", liveness: () => "alive" }
+        headless: { platform: "linux", liveness: () => "alive", confirmFullAccess: opts.confirmFullAccess }
       })
     );
 
@@ -336,6 +337,39 @@ describe("saved sets: save, preview, validation, deduplication, and set helpers"
     ]);
     expect(f.commands.getRoomSet("dedup")!.members.map((m) => m.canonical_path)).toEqual([repo, other]);
     expect(f.readWorkers().map((w) => w.worker_id).sort()).toEqual(["mono-claude", "other-claude"]);
+  });
+
+  test("confirms full access once for the set before saving or launching rooms", async () => {
+    const f = createFixture();
+    const a = f.makeRepo("api");
+    const b = f.makeRepo("web");
+    const args = [a, b, "--save", "s1", "--agents", "claude"];
+    const confirmFullAccess = vi.fn(() => {
+      expect(f.commands.getRoomSet("s1")).toBeNull();
+      expect(f.commands.listRooms({ read_only: true }).rooms).toEqual([]);
+      expect(f.readWorkers()).toEqual([]);
+    });
+
+    await f.runUp([...args, "--print"], { confirmFullAccess });
+    expect(confirmFullAccess).not.toHaveBeenCalled();
+
+    confirmFullAccess.mockImplementationOnce(() => { throw new Error("Launch cancelled"); });
+    await expect(f.runUp(args, { confirmFullAccess })).rejects.toThrow("Launch cancelled");
+    expect(confirmFullAccess).toHaveBeenCalledExactlyOnceWith(f.dataDir);
+    expect(f.commands.getRoomSet("s1")).toBeNull();
+    expect(f.commands.listRooms({ read_only: true }).rooms).toEqual([]);
+    expect(f.readWorkers()).toEqual([]);
+
+    confirmFullAccess.mockClear();
+    f.seedRunningDaemon();
+    expect(await f.runUp(args, { confirmFullAccess })).toMatchObject({ status: "started", set: "s1", saved: true });
+    expect(confirmFullAccess).toHaveBeenCalledExactlyOnceWith(f.dataDir);
+    expect(f.commands.getRoomSet("s1")?.members.map(member => member.canonical_path)).toEqual([a, b]);
+    expect(f.readWorkers().map(worker => worker.worker_id).sort()).toEqual(["api-claude", "web-claude"]);
+
+    confirmFullAccess.mockClear();
+    await f.runUp([a, b, "--save", "restricted-set", "--agents", "claude", "--restricted"], { confirmFullAccess });
+    expect(confirmFullAccess).not.toHaveBeenCalled();
   });
 
   test("refuses missing dirs before saving/launching, bare --save with dirs, d1 --save d2 collision, bare globs/multi-dirs, and >16 cap", async () => {

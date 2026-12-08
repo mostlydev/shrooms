@@ -60,6 +60,7 @@ export type ProtocolErrorCode =
   | "room_moving"
   | "folder_missing"
   | "outside_home"
+  | "headless_access_confirmation_required"
   | "harness_unavailable"
   | "server_not_running"
   | "seat_occupied"

@@ -86,6 +86,21 @@ function setup(options: { installed?: string[]; ttOnPath?: boolean } = {}) {
 }
 
 describe("tt up --headless", () => {
+  test("requires the full-access acknowledgment before adding anyone, without affecting preview or restricted mode", async () => {
+    const t = setup();
+    const confirmFullAccess = vi.fn(() => { throw new Error("Launch cancelled"); });
+    await t.up(["--agents", "claude", "--print"], { confirmFullAccess });
+    expect(confirmFullAccess).not.toHaveBeenCalled();
+    await expect(t.up(["--agents", "claude"], { confirmFullAccess })).rejects.toThrow("Launch cancelled");
+    expect(confirmFullAccess).toHaveBeenCalledExactlyOnceWith(t.dataDir);
+    expect(t.installs).toEqual([]);
+    expect(t.store().workers()).toEqual([]);
+    confirmFullAccess.mockClear();
+    await t.up(["--agents", "claude", "--restricted"], { confirmFullAccess });
+    expect(confirmFullAccess).not.toHaveBeenCalled();
+    expect(t.spec("shrooms-claude").permissions.mode).toBe("default");
+  });
+
   test("adds an auto-approving worker per agent, named after the room, and installs the server", async () => {
     const t = setup();
     const result = await t.up(["--agents", "claude,codex,grok,agy"]);

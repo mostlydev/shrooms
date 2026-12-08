@@ -1,3 +1,4 @@
+import { confirmCliHeadlessAccess } from "./headless-access.js";
 import type { ApprovalPrompter } from "../keeper-approval.js";
 import { approveKeeperAfterLaunch, approveSetKeeperAfterLaunch, type SetKeeperApprovalResult } from "./keeper-approval.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -93,6 +94,7 @@ class SeatOccupiedError extends Error {
 export interface InviteCommandOptions {
   cwd?: string;
   approvalPrompter?: ApprovalPrompter;
+  confirmFullAccess?: (dataDir: string) => void | Promise<void>;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   platform?: NodeJS.Platform;
@@ -242,6 +244,7 @@ export async function handleInviteCommand(
   const preview = hasOption(parsed, "print");
   const restricted = hasOption(parsed, "restricted");
   const identity = deriveCliIdentity(parsed);
+  options = { ...options, confirmFullAccess: options.confirmFullAccess ?? (dataDir => confirmCliHeadlessAccess(dataDir, hasOption(parsed, "json"))) };
 
   // Resolve --set or --in through the shared target/set resolver before single-room fallback.
   const setOption = getStringOption(parsed, "set");
@@ -474,6 +477,7 @@ async function inviteHeadless(
     return result;
   }
 
+  if (!restricted) await options.confirmFullAccess?.(dataDir);
   const inviteId = randomUUID();
   const root = prepareServerRoot(dataDir, env);
   // The room lock pane up, headless up and pane invite share; planWorker re-reads the census under it.
@@ -1000,6 +1004,7 @@ async function handleSetInvite(
     throw new Error(`Cannot start ${agentLabel(harness)} headlessly here (${availability.reason}).`);
   }
 
+  if (!preview && !restricted) await options.confirmFullAccess?.(dataDir);
   const openRooms = () => runtime.commands.listRooms({ read_only: preview }).rooms.filter((room) => room.state !== "closed");
   const outcomes: SetInviteRoomOutcome[] = [];
   const reservedWorkerNames = new Set<string>();
@@ -1059,7 +1064,7 @@ async function handleSetInvite(
               runtime.commands.syncRoomSetMemberRoom(member.canonical_path, opened.room_id);
               return opened;
             },
-        options
+        options: { ...options, confirmFullAccess: undefined }
       });
       outcomes.push({
         canonical_path: member.canonical_path,

@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Added
+
+- Interactive CLI and portal headless launches ask once per profile before starting a member with full access. Restricted launches and keeper defaults are unchanged. Scripts continue without prompting and get an explanatory notice on stderr until the profile has acknowledged.
+
 ### Changed
 
 - **Close room** in the portal, `/archive` in chat and `tt room archive` now keep a room's server workers instead of removing them. The workers are still told and stopped and their members still leave the room, but each record stays with the archived room, stopped. After **Restore** the room's menu lists them: a worker that had run offers **Start fresh**, because its conversation ended when it left the room, and one that never ran offers **Start**. Nothing starts them while the room is archived: the portal, `tt server resume` and `tt server restart` refuse until the room is restored. **Delete room** still removes the workers, and **Delete** on an archived room now removes the workers it kept in the same confirmed step, which names them; that confirmation stops working once the room is restored.

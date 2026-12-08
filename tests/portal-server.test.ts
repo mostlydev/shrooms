@@ -1122,10 +1122,10 @@ test.skipIf(process.platform === "win32")("invites an exact room seat through th
   const a = service.openRoom({ context_path: makeRoomDir("alpha") });
   const b = service.openRoom({ context_path: makeRoomDir("beta") });
   const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
-  const post = (request_id: string, args: Record<string, unknown>) => rawRequest(portal.port, {
+  const post = (request_id: string, args: Record<string, unknown>, confirmed = false) => rawRequest(portal.port, {
     method: "POST", path: "/api/v1/actions/room.invite",
     headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
-    body: JSON.stringify({ request_id, args })
+    body: JSON.stringify({ request_id, args, ...(confirmed ? { confirmed: true } : {}) })
   });
   const args = { room_id: a.room_id, harness: "antigravity" };
   expect(JSON.parse((await post("offline", args)).body)).toMatchObject({ ok: false, code: "server_not_running" });
@@ -1146,11 +1146,17 @@ test.skipIf(process.platform === "win32")("invites an exact room seat through th
   expect((await post("bad-shape", { ...args, cwd: "/other" })).status).toBe(400);
   expect((await post("bad-harness", { ...args, harness: "shell" })).status).toBe(400);
   expect((await post("missing", { ...args, room_id: "not-a-room" })).status).toBe(404);
-  const [first, repeat, duplicate] = await Promise.all([
-    post("one", args), post("one", args), post("different", args)
-  ]);
+  const firstTry = await post("unconfirmed", args);
+  expect(firstTry.status).toBe(409);
+  expect(JSON.parse(firstTry.body)).toMatchObject({ code: "headless_access_confirmation_required" });
+  expect(store.workers()).toEqual([]);
+  const second = await post("restricted", { ...args, room_id: b.room_id, restricted: true });
+  expect(second.status, second.body).toBe(200);
+  expect(JSON.parse((await post("still-unconfirmed", args)).body)).toMatchObject({ code: "headless_access_confirmation_required" });
+  const [first, repeat] = await Promise.all([post("one", args, true), post("one", args, true)]);
   expect(first.status, first.body).toBe(200);
   expect(repeat.body).toBe(first.body);
+  const duplicate = await post("different", args);
   expect(JSON.parse(duplicate.body)).toMatchObject({ ok: false, code: "seat_occupied" });
   const started = JSON.parse(first.body).result;
   expect(started).toMatchObject({ room_id: a.room_id, restricted: false, worker_action: "added" });
@@ -1158,8 +1164,6 @@ test.skipIf(process.platform === "win32")("invites an exact room seat through th
     cwd: a.canonical_path, permissions: { harness: "antigravity", mode: "bypassPermissions" }
   });
   expect(await choices(a.room_id)).toContainEqual(expect.objectContaining({ args, enabled: false, reason: "Seat occupied" }));
-  const second = await post("restricted", { ...args, room_id: b.room_id, restricted: true });
-  expect(second.status, second.body).toBe(200);
   expect(JSON.parse(store.worker(JSON.parse(second.body).result.worker_id)!.spec_json)).toMatchObject({
     cwd: b.canonical_path, permissions: { harness: "antigravity", mode: "default" }
   });
