@@ -31,7 +31,7 @@ test("a checkout on the main branch learns what is new after a fetch, and nothin
   // Without a fetch the checkout still believes it is current.
   expect((await checkForUpdate(f.root, systemCommand, { fetch: false })).kind).toBe("up_to_date");
   expect(await checkForUpdate(f.root)).toEqual({ kind: "available", plan: { from: first, to, branch: "master", upstream: "origin/master",
-    commits: 2, subjects: ["Third", "Second"], lock_changed: true } });
+    commits: 2, subjects: ["Third", "Second"], lock_changed: true, from_version: "1.0.0", to_version: "1.0.1" } });
   expect(f.head()).toBe(first);
   expect(readBuildInfo(f.root).commit).toBe(first);
 });
