@@ -64,8 +64,9 @@ the base launcher does not hand chat the scripted editor.
 Run this at 60, 80 and 120 columns, and once with NO_COLOR=1 (start a fresh try-pr run each time).
 
 1. Type /goals. The drawer opens under a faint rule “─ Goals · 2 open ───”, with the legend
-   “○ open · ✓ done · ✗ failed · – withdrawn” inside the rule at 80 columns and wider, G1 and G2 with ○,
-   a “▸ 3 closed” row, and a blank row between the rule and the chat stream above it.
+   “○ open · ✓ done · ✗ failed · – withdrawn” inside the rule at 80 columns and wider (“○open ✓done ✗failed –withdrawn”
+   at 60), G1 and G2 with ○, a “▸ 3 closed” row, and a blank row between the rule and the chat stream above it.
+   Move between G1 (a long goal) and G2 (a short one) with Up and Down: the drawer's height and its rule do not move.
 2. Down to “▸ 3 closed” and press Enter: G3 ✓, G4 ✗ and G5 – appear. Enter on the group hides them again.
 3. Select G1 and press Enter: the rule changes in place to “─ G1 · ○ open · details ───” on the same screen row,
    with the blank row still above it, and the full brief, “Done when”, “set by codex”, and “Blockers  B1 (open)” are readable.
@@ -86,7 +87,7 @@ Run this at 60, 80 and 120 columns, and once with NO_COLOR=1 (start a fresh try-
    each with your evidence.
 
 Fail if the panel overflows a line or loses the selected row, if the drawer's top rule is missing or moves rows
-between the list and the details, if colour is the only way to tell statuses apart with NO_COLOR=1,
+between the list and the details or when the selection moves, if colour is the only way to tell statuses apart with NO_COLOR=1,
 if any step leaves panel text in the chat scrollback after Esc, if step 4 changes G1 or records an event for it,
 if the step 7 link is cut off, if an edit or close is missing from step 8, or if a closed goal offers e or c.
 TEXT

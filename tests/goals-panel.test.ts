@@ -1,7 +1,7 @@
 import stringWidth from "string-width";
 import { describe, expect, test } from "vitest";
 import {
-  CLOSED_GROUP, GOALS_LEGEND, createGoalsPanel, goalEditorChanges, goalEditorTemplate, goalReaderLines, goalReferences, goalsPanelRows,
+  CLOSED_GROUP, GOALS_LEGEND, createGoalsPanel, goalReaderPage, goalsDrawerHeight, goalEditorChanges, goalEditorTemplate, goalReaderLines, goalReferences, goalsPanelRows,
   moveGoalsSelection, parseGoalEditorText, refreshGoalsPanel, renderGoalsPanel, selectGoal, selectedGoal, setClosedExpanded
 } from "../src/cli/goals-panel.js";
 import type { ChatFormatContext } from "../src/cli/chat-format.js";
@@ -60,8 +60,8 @@ describe("goals panel list", () => {
     expect(text.some(line => line.includes("▾ 3 closed"))).toBe(true);
     // The selected row uses the shared selection colors.
     expect(lines.find(line => plain(line).startsWith("› G2"))).toContain("\u001b[1;48;");
-    if (columns >= 80) expect(text[0]).toContain(GOALS_LEGEND);
-    else expect(text[0]).not.toContain("withdrawn");
+    // The full legend sits in the rule where it fits; 60 columns keep a compact one.
+    expect(text[0]).toContain(columns >= 80 ? GOALS_LEGEND : "○open ✓done ✗failed –withdrawn");
     expect(text.at(-1)).toContain("a add");
   });
 
@@ -114,6 +114,43 @@ describe("goals drawer edge", () => {
       panel.reading = false;
       expect(renderGoalsPanel(panel, 12, width, context(color))[0]).toBe(list[0]);
     }
+  });
+
+  test("the drawer height depends only on the space chat gives it", () => {
+    expect([3, 8, 12, 25, 40, 60].map(goalsDrawerHeight)).toEqual([3, 8, 8, 12, 16, 16]);
+    for (const budget of [3, 8, 25, 40]) {
+      expect(goalsDrawerHeight(budget)).toBeLessThanOrEqual(budget);
+      // At least half of a roomy panel budget stays with the transcript.
+      if (budget > 16) expect(goalsDrawerHeight(budget)).toBeLessThanOrEqual(budget / 2);
+    }
+  });
+
+  test("selecting, opening and live-editing goals of any length never moves the drawer edge", () => {
+    const long = goal(2, "open", Array.from({ length: 60 }, (_, i) => `Sentence ${i + 1} of a very long brief.`).join(" "));
+    const panel = createGoalsPanel([goal(1, "open", "Short"), long], []);
+    const height = (budget = 25) => renderGoalsPanel(panel, budget, 79, context(false)).length;
+    const drawer = goalsDrawerHeight(25);
+    expect(height()).toBe(drawer);
+    moveGoalsSelection(panel, 1);
+    expect(panel.selected).toBe("G2");
+    expect(height()).toBe(drawer);
+    panel.reading = true;
+    expect(height()).toBe(drawer);
+    // The reader pages within that same height.
+    expect(goalReaderPage(panel, 25, 79, context(false)).pageSize).toBe(drawer - 2);
+    refreshGoalsPanel(panel, [goal(1, "open", "Short"), goal(2, "open", "Now short too")], []);
+    expect(panel.reading).toBe(true);
+    expect(height()).toBe(drawer);
+    panel.reading = false;
+    moveGoalsSelection(panel, -1);
+    expect(height()).toBe(drawer);
+    // Only the terminal's size changes it.
+    expect(height(40)).toBe(goalsDrawerHeight(40));
+  });
+
+  test("without color the 60-column rule keeps the compact legend", () => {
+    expect(renderGoalsPanel(createGoalsPanel(goals, blockers), 25, 59, context(false))[0])
+      .toBe(`─ Goals · 2 open · ○open ✓done ✗failed –withdrawn ${"─".repeat(59 - stringWidth("─ Goals · 2 open · ○open ✓done ✗failed –withdrawn "))}`);
   });
 
   test("a very narrow drawer still shows a rule that names the view", () => {
