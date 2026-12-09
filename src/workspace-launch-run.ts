@@ -53,6 +53,13 @@ export interface ExecuteLaunchDeps {
   // Set only when chat takes over the calling terminal: stop waiting after
   // this and report agents that have not joined as still starting.
   handoverMs?: number;
+  // Called once the panes exist and agent start calls are in flight, before
+  // those calls settle. Chat opens from here.
+  onPanesReady?: () => void;
+  onAgentUpdate?: (outcome: LaunchAgentOutcome) => void;
+  // The caller aborted because chat exited. Drain and return the outcomes so
+  // far instead of throwing.
+  returnOnInterrupt?: boolean;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   onProgress?: (message: string) => void;
@@ -81,6 +88,51 @@ export interface WorkspaceLaunchResult {
   destination: { workspace_id: string | null; tab_id: string | null; tab_number: number | null; label: string; focused: boolean; focus_error?: string } | null;
 }
 
+const REPORTED_AGENT_STATES = new Set<LaunchOutcomeState>([
+  "starting", "started", "blocked", "ambiguous", "failed", "confirmed", "joined_unverified"
+]);
+
+// Status lines for a chat console that opened while starts are still running.
+export class LaunchStatusFeed implements AsyncIterable<{ agent: string; state: string; detail: string }> {
+  private queue: Array<{ agent: string; state: string; detail: string }> = [];
+  private pending: Array<(result: IteratorResult<{ agent: string; state: string; detail: string }>) => void> = [];
+  private closed = false;
+
+  push(outcome: LaunchAgentOutcome): void {
+    if (this.closed || !REPORTED_AGENT_STATES.has(outcome.state)) return;
+    this.enqueue({ agent: outcome.agent, state: outcome.state, detail: outcome.detail });
+  }
+
+  // The whole launch rejected while chat is still open. One line, then the feed closes.
+  fail(detail: string): void {
+    this.enqueue({ agent: "launch", state: "failed", detail });
+  }
+
+  private enqueue(update: { agent: string; state: string; detail: string }): void {
+    if (this.closed) return;
+    const waiter = this.pending.shift();
+    if (waiter) waiter({ value: update, done: false });
+    else this.queue.push(update);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const waiter of this.pending.splice(0)) waiter({ value: undefined, done: true });
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<{ agent: string; state: string; detail: string }> {
+    return {
+      next: () => {
+        const queued = this.queue.shift();
+        if (queued) return Promise.resolve({ value: queued, done: false });
+        if (this.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve) => { this.pending.push(resolve); });
+      }
+    };
+  }
+}
+
 // Creates panes in order and overlaps independent agent startup chains.
 // Each external side effect is recorded before
 // and after it happens, and nothing is retried after an uncertain result.
@@ -104,7 +156,7 @@ export async function executeWorkspaceLaunch(
           : plan.chat.action === "skip" ? "skipped" : "inspect",
         pane_id: plan.chat.action === "launch" && plan.topology === "here" ? plan.herdr?.pane_id ?? null : null,
         detail: plan.chat.action === "launch" && plan.topology === "here"
-          ? "Chat will open in this pane after agent startup." : plan.chat.reason ?? ""
+          ? "Chat will open in this pane once the panes exist." : plan.chat.reason ?? ""
       };
   let destination: WorkspaceLaunchResult["destination"] = null;
   const focusFailed = () => Boolean(destination?.focus_error);
@@ -151,6 +203,7 @@ export async function executeWorkspaceLaunch(
     };
     save();
     progress(`${agent}: ${state}${outcome.pane_id ? ` (${outcome.pane_id})` : ""} — ${detail}`);
+    deps.onAgentUpdate?.(outcome);
   };
 
   const panes = new Map<string, string>();
@@ -189,6 +242,7 @@ export async function executeWorkspaceLaunch(
         if (result) { partialLayout = true; break; }
       }
     }
+    if (!partialLayout && deps.handoverMs !== undefined) deps.onPanesReady?.();
     await Promise.all(chains);
     checkCancelled();
     // A classified layout refusal/unknown ID is not cancellation of agents
@@ -198,8 +252,9 @@ export async function executeWorkspaceLaunch(
   } catch (error) {
     // An exceptional failure must not leave owned children running after the
     // caller releases its launch lock. Classified partial results drain normally.
+    // Chat exiting aborts the signal on purpose and still wants the outcomes.
     abort.abort();
-    throw error;
+    if (!(deps.returnOnInterrupt && deps.signal?.aborted)) throw error;
   } finally {
     await Promise.allSettled(chains);
     deps.signal?.removeEventListener("abort", cancel);
@@ -409,7 +464,10 @@ async function observeJoins(
 
   if (pending().length > 0 || chat.state === "submitted") report();
   while (pending().length > 0 || chat.state === "submitted") {
-    if (deps.signal?.aborted) throw new Error("Launch interrupted; inspect the recorded panes before retrying.");
+    if (deps.signal?.aborted) {
+      if (deps.returnOnInterrupt) break;
+      throw new Error("Launch interrupted; inspect the recorded panes before retrying.");
+    }
     let herdrAgents: ReturnType<typeof listHerdrAgents> = [];
     let listed = false;
     try {

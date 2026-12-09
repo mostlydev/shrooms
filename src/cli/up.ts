@@ -19,6 +19,7 @@ import {
   CHAT_HANDOVER_MS,
   DEFAULT_JOIN_TIMEOUT_MS,
   executeWorkspaceLaunch,
+  LaunchStatusFeed,
   type WorkspaceLaunchResult
 } from "../workspace-launch-run.js";
 import {
@@ -80,7 +81,12 @@ export interface UpCommandOptions {
   recoverStaleLaunches?: boolean;
   onPreview?: (plan: WorkspaceLaunchPlan) => void;
   onResult?: (result: WorkspaceLaunchResult) => void;
-  startLocalChat?: (runtime: Runtime, contextPath: string, roomId: string) => Promise<void>;
+  startLocalChat?: (
+    runtime: Runtime,
+    contextPath: string,
+    roomId: string,
+    launch?: { settled: Promise<unknown>; updates: LaunchStatusFeed }
+  ) => Promise<void>;
   pickAgents?: AgentPickerPrompt;
   headless?: HeadlessUpOptions;
   approvalPrompter?: ApprovalPrompter;
@@ -249,7 +255,7 @@ export async function handleUpCommand(
   // an agent's tool call, but never an explicit --choose.
   const terminal = chatTerminalCapable({ isTTY: options.stdinIsTTY ?? process.stdin.isTTY },
     { isTTY: options.stdoutIsTTY ?? process.stdout.isTTY }, env) && !json;
-  const harnessShell = isKnownHarnessCliEnv(env);
+  const harnessShell = isKnownHarnessCliEnv(env, env === process.env ? undefined : { inspect: () => null });
   if (choose && !terminal) throw new Error("--choose needs an interactive terminal; use tt up --agents claude,codex --save instead.");
   const launchable = installedLaunchAgents(env, options.homeDir, true);
   const defaults = requested ? {} : readLaunchDefaults(dataDir);
@@ -298,7 +304,14 @@ export async function handleUpCommand(
   // A preview takes no lock; a launch plans under the lock so a concurrent
   // launcher cannot act on the same stale view of the room and record.
   const release = preview ? () => {} : acquireLaunchLock(dataDir, roomKey);
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    release();
+  };
   let localChatRoomId: string | null = null;
+  let chatStartedEarly = false;
   let completed: { plan: WorkspaceLaunchPlan; result: WorkspaceLaunchResult; roomId: string | null } | undefined;
   try {
     let record: LaunchRecord | null = null;
@@ -391,35 +404,107 @@ export async function handleUpCommand(
     const cancelStartup = () => startupAbort.abort();
     process.once("SIGINT", cancelStartup);
     process.once("SIGTERM", cancelStartup);
-    // The calling pane becomes chat only here (see localChatRoomId below), and
-    // joins then show in its transcript, so the launch hands over early.
+    // The calling pane becomes chat once the room and panes exist. Agent start
+    // calls keep running, and the launch lock stays until they settle.
     const handsOverToChat = plan.topology === "here" && plan.chat.action === "launch" &&
       terminal && !harnessShell && explicitTimeoutMs === undefined;
-    let result: WorkspaceLaunchResult;
-    try {
-      result = await executeWorkspaceLaunch(plan, {
-        runner,
-        startRunner: panes.startRunner,
-        signal: startupAbort.signal,
-        readStartTime,
-        readMembers: () => roomWithMembers(runtime, parsed, targetRoomId)?.members ?? null,
-        dataDir,
-        record,
-        joinTimeoutMs,
-        ...(handsOverToChat ? { handoverMs: CHAT_HANDOVER_MS } : {}),
-        sleep: options.sleep,
-        now: options.now,
-        onProgress: options.onResult ? undefined : (message) => { process.stderr.write(`[tt up] ${message}\n`); }
-      });
-    } finally {
+    const stopStartupSignals = () => {
       process.off("SIGINT", cancelStartup);
       process.off("SIGTERM", cancelStartup);
+    };
+    let result: WorkspaceLaunchResult | undefined;
+    // Real chat owns the terminal. Keep stderr progress for tests and --json,
+    // which read it, and stop writing it once the console is up.
+    let chatQuiet = false;
+    const launchDeps = {
+      runner,
+      startRunner: panes.startRunner,
+      signal: startupAbort.signal,
+      readStartTime,
+      readMembers: () => roomWithMembers(runtime, parsed, targetRoomId)?.members ?? null,
+      dataDir,
+      record,
+      joinTimeoutMs,
+      sleep: options.sleep,
+      now: options.now,
+      onProgress: options.onResult ? undefined : (message: string) => {
+        if (!chatQuiet) process.stderr.write(`[tt up] ${message}\n`);
+      }
+    };
+    try {
+      if (handsOverToChat && plan.status === "ready" && plan.steps.length > 0 && targetRoomId) {
+        const feed = new LaunchStatusFeed();
+        let chatClosed = false;
+        let markPanesReady!: () => void;
+        const panesReady = new Promise<void>((resolve) => { markPanesReady = resolve; });
+        const launchPromise = executeWorkspaceLaunch(plan, {
+          ...launchDeps,
+          handoverMs: CHAT_HANDOVER_MS,
+          returnOnInterrupt: true,
+          onPanesReady: () => markPanesReady(),
+          onAgentUpdate: (outcome) => feed.push(outcome)
+        });
+        const settled = launchPromise.then(
+          (value) => value,
+          (error: unknown) => {
+            // Chat still owns the terminal. Show the failure there instead of
+            // throwing past the raw-mode console and leaving it running.
+            if (!chatClosed) feed.fail(error instanceof Error ? error.message : String(error));
+            throw error;
+          }
+        ).finally(() => feed.close());
+        const readyOrDone = await Promise.race([
+          panesReady.then(() => "ready" as const),
+          settled.then(() => "done" as const)
+        ]);
+        if (readyOrDone === "ready") {
+          chatStartedEarly = true;
+          stopStartupSignals();
+          if (typeof runtime.commands.armLaunchCatchup === "function") {
+            const cursor = runtime.commands.getRoomState({
+              room_id: targetRoomId, agent_id: actor, read_only: true
+            }).cursor_event_seq ?? 0;
+            runtime.commands.armLaunchCatchup({
+              room_id: targetRoomId, from_seq: cursor, harnesses: agentsToLaunch
+            });
+          }
+          const notice = `Starting ${agentsToLaunch.join(", ")}. Each result shows up here as it arrives.`;
+          if (!options.startLocalChat) chatQuiet = true;
+          const chatPromise = (options.startLocalChat
+            ? options.startLocalChat(runtime, contextPath, targetRoomId, { settled, updates: feed })
+            : handleChatCommand(runtime, parseCommand(["chat", contextPath, "--in", targetRoomId]), {
+                launch_notice: notice, launch_status: feed
+              })
+          ).finally(() => { chatClosed = true; startupAbort.abort(); });
+          try {
+            result = await settled;
+          } catch {
+            // The feed already carried this into the open chat. Falling
+            // through waits for the operator to leave that console.
+          } finally {
+            // Starts have settled (or were aborted because chat exited). Later
+            // /invite and room moves must not wait for the rest of the chat session.
+            releaseOnce();
+          }
+          await chatPromise;
+        } else {
+          result = await settled;
+        }
+      } else {
+        result = await executeWorkspaceLaunch(plan, {
+          ...launchDeps,
+          ...(handsOverToChat ? { handoverMs: CHAT_HANDOVER_MS } : {})
+        });
+      }
+    } finally {
+      stopStartupSignals();
     }
+    if (!result) return;
     if (folderTrust.length > 0) result.folder_trust = folderTrust;
     if (ignoredPin && shouldUseJson(parsed)) result.next_steps.unshift(`${pinWarning.detail} ${pinWarning.remedy}`);
     if (skipped && shouldUseJson(parsed)) result.next_steps.unshift(skipped);
     if (shouldUseJson(parsed)) result.next_steps.unshift(...launchNotices);
-    if (result.chat.state === "ready" && targetRoomId) {
+    if (!chatStartedEarly && result.chat.state === "ready" && targetRoomId) {
       if (!terminal || harnessShell) {
         result.next_steps.push(`Run tt chat --in ${targetRoomId} in this pane to open the console.`);
       } else {
@@ -429,9 +514,12 @@ export async function handleUpCommand(
     if (options.onResult) options.onResult(result);
     else completed = { plan, result, roomId: targetRoomId };
   } finally {
-    release();
+    releaseOnce();
   }
-  if (completed) {
+  // The real console already showed each result. A summary after /quit would
+  // cover that transcript, and a partial launch would exit nonzero after the
+  // operator had left. Tests inject startLocalChat and still read the summary.
+  if (completed && !(chatStartedEarly && !options.startLocalChat)) {
     const { result, plan, roomId } = completed;
     const approval = roomId && (result.status === "launched" || result.status === "nothing_to_do" ||
       result.agents.some(agent => agent.state === "started" || agent.state === "confirmed" || agent.state === "joined_unverified"))
@@ -439,8 +527,8 @@ export async function handleUpCommand(
     printResult(parsed, { ...result, ...approval }, () => [renderResult(plan, result, { env, homeDir: options.homeDir }), approval?.keeper_message].filter(Boolean).join("\n"));
     if (result.status !== "launched" && result.status !== "nothing_to_do") process.exitCode = 1;
   }
-  // The invoking pane becomes chat only after the launch lock has been
-  // released. This same process stays attached to the caller's terminal.
+  // Explicit --timeout still waits, then opens chat after the lock is released.
+  // The early handover path already attached chat above.
   if (localChatRoomId) {
     if (options.startLocalChat) await options.startLocalChat(runtime, contextPath, localChatRoomId);
     else await handleChatCommand(runtime, parseCommand(["chat", contextPath, "--in", localChatRoomId]));
@@ -491,7 +579,7 @@ export function renderPlan(
   }
   const chatSummary = blocked && plan.chat.action === "launch"
     ? "blocked — nothing will launch until failed checks pass"
-    : `${plan.chat.action}${plan.topology === "here" && plan.chat.action === "launch" ? " in the caller pane after agent startup" : plan.chat.reason ? ` — ${plan.chat.reason}` : ""}`;
+    : `${plan.chat.action}${plan.topology === "here" && plan.chat.action === "launch" ? " in the caller pane once the panes exist" : plan.chat.reason ? ` — ${plan.chat.reason}` : ""}`;
   lines.push("", `Chat console: ${chatSummary}`, "", "Agents:");
   for (const agent of plan.agents) {
     const experimental = agent.experimental ? " [experimental]" : "";
