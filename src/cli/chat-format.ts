@@ -556,8 +556,8 @@ export interface ChatStatusInput {
   lifecycle?: string | null;
 }
 
-export const ROSTER_LEGEND = "Footer: ● active · ○ standby · ◇ away/idle · × lost/dormant · +N more";
-const rosterGlyphs = { active: "●", standby: "○", away: "◇", lost: "×" } as const;
+export const ROSTER_LEGEND = "Footer: ● active · ○ standby · ◇ away/idle · ! unreachable (nothing can wake it) · × lost/dormant · +N more";
+const rosterGlyphs = { active: "●", standby: "○", away: "◇", unreachable: "!", lost: "×" } as const;
 
 function compactFooterName(name: string, width: number): string {
   if (stringWidth(name) <= width) return name;
@@ -586,7 +586,8 @@ export function formatChatStatus(
     const state = describeMemberState(member, input);
     const label = member.agent_id === input.owner ? "holding" : member.agent_id === input.reserved_for ? "next"
       : input.interrupt_statuses?.get(member.agent_id) ?? input.busy_members?.get(member.agent_id)?.label
-      ?? (state.startsWith("standby") ? rosterGlyphs.standby
+      ?? (state === UNREACHABLE_STATE ? rosterGlyphs.unreachable
+      : state.startsWith("standby") ? rosterGlyphs.standby
       : /^(away|idle)\b/.test(state) ? rosterGlyphs.away
       : rosterGlyphs.active);
     return { id: member.agent_id, pinned, label };
@@ -637,6 +638,21 @@ function rankMember(member: RoomMember, input: ChatStatusInput): number {
   return member.status === "active" ? 3 : 4;
 }
 
+export const UNREACHABLE_STATE = "unreachable";
+
+// A running member that no message can start a turn for: no live wait, no
+// native wake route, no cmux standby. It still reads what is held for it when
+// it next checks in, so it is not lost, but the operator must not count on it.
+export function isUnreachableMember(member: RoomMember): boolean {
+  return member.wakeable === false && member.session_kind !== HUMAN_CHAT_SESSION_KIND &&
+    member.process_liveness !== "gone" && (member.status === "active" || member.process_liveness === "alive");
+}
+
+export function describeUnreachableRemedy(names: readonly string[]): string {
+  return `Unreachable: ${names.join(", ")}. Nothing wakes ${names.length === 1 ? "it" : "them"} for a message; ` +
+    "in its pane, run `tt standby --json` or keep `tt wait --park --json` running.";
+}
+
 export function describeMemberState(
   member: RoomMember,
   input: ChatStatusInput
@@ -661,6 +677,7 @@ export function describeMemberState(
       : busy.label;
     return `${base}${queuedSuffix}`;
   }
+  if (isUnreachableMember(member)) return UNREACHABLE_STATE;
   if (member.standby_transport) {
     return `standby${queuedSuffix}`;
   }

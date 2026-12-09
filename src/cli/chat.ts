@@ -115,6 +115,8 @@ import {
   formatRoomStrip,
   buildNameResolver,
   ROSTER_LEGEND,
+  describeUnreachableRemedy,
+  isUnreachableMember,
   formatChatEvent,
   chatSectionLabel,
   startsChatConversation,
@@ -266,16 +268,18 @@ export function chatTerminalCapable(
 }
 
 // Labels say what is known, never more. "unreachable" needs a definite
-// transport failure; an agent with nothing to wake it yet, such as a Grok that
-// will pick the message up at its next tool call, is only "not acknowledged yet".
+// transport failure, or a server that found no receiver, wake route or
+// check-in history for the member. One that reads held messages between turns,
+// such as a Grok that will pick it up at its next tool call, is only held.
 export function describeChatDelivery(delivery: MessageDelivery): string {
   if (delivery.transport === "codex_queue") {
     if (delivery.status === "pending" && !delivery.state) return "not acknowledged yet";
     const diagnostic = describeCodexWakeError(delivery.error, delivery.error_detail);
     if (diagnostic) return diagnostic;
   }
-  if (delivery.state === "failed") return "unreachable";
+  if (delivery.state === "failed" || delivery.status === "unreachable") return "unreachable";
   if (delivery.status === "receiver") return "queued";
+  if (delivery.error === "held_for_wait") return "held until it next checks in";
   if (delivery.error === "manual_standby") return "waiting for resume";
   if (delivery.state === "queued" && delivery.interrupt_status === "unsupported") return "queued; immediate interrupt unavailable";
   if (delivery.state === "queued" && delivery.interrupt_status === "injected") return "urgent prompt injected";
@@ -2643,7 +2647,9 @@ export async function runChatSession(
             members, owner, owner_since: ownerSince, reserved_for: reservedFor, now: new Date(),
             columns: dimensions().columns, interrupt_statuses: interruptStatuses(), busy_members: busyMembers()
           }))}`);
-        print([describeRoom(), ...(states.length ? [states.join(" · "), ROSTER_LEGEND] : []), ...describeHeadless()].join("\n"));
+        const unreachable = members.filter(isUnreachableMember).map(member => coloredName(member.agent_id));
+        const remedies = unreachable.length ? [describeUnreachableRemedy(unreachable)] : [];
+        print([describeRoom(), ...(states.length ? [states.join(" · "), ROSTER_LEGEND] : []), ...remedies, ...describeHeadless()].join("\n"));
         return;
       }
       case "roles": {
@@ -3016,6 +3022,19 @@ export async function runChatSession(
   let lastPrinted: "message" | "system" | "info" = "info";
   const printEvent = (event: RoomEvent, historical = false) => {
     if (event.event_seq <= clearedThrough) return;
+    if (terminal && !historical && event.event_type === "message_sent" && !event.from_agent_id?.startsWith("human:")) {
+      // A message from elsewhere to a member nothing can wake is marked
+      // undelivered until that member's receipt arrives.
+      const payload = event.payload as { recipients?: unknown } | null;
+      const recipients = event.to_agent_id ? [event.to_agent_id]
+        : Array.isArray(payload?.recipients) ? payload.recipients.filter((id): id is string => typeof id === "string") : [];
+      const stranded = recipients.filter(agent => members.some(member => member.agent_id === agent && isUnreachableMember(member)));
+      if (stranded.length > 0) trackedEvents.set(event.event_seq, event);
+      for (const agent of stranded) {
+        if (!deliveryStates.get(event.event_seq)?.has(agent)) rememberDelivery(event.event_seq, agent, "unreachable");
+        trackReceipt(event.event_seq, agent);
+      }
+    }
     if (!historical && event.event_type === "message_sent" && event.from_agent_id?.startsWith("human:")) {
       // Named recipients are known from the event itself; a room message's
       // recipients come from this console's own send result instead.
@@ -3029,7 +3048,8 @@ export async function runChatSession(
       while (trackedEvents.size > 2_000) trackedEvents.delete(trackedEvents.keys().next().value!);
       for (const agent of recipients) {
         const states = deliveryStates.get(event.event_seq);
-        if (!states?.has(agent)) rememberDelivery(event.event_seq, agent, "sent");
+        const stranded = members.some(member => member.agent_id === agent && isUnreachableMember(member));
+        if (!states?.has(agent)) rememberDelivery(event.event_seq, agent, stranded ? "unreachable" : "sent");
         if (deliveryStates.get(event.event_seq)?.get(agent) !== "delivered") trackReceipt(event.event_seq, agent);
       }
     }

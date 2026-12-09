@@ -7965,6 +7965,10 @@ export class TalkingStickService {
       "SELECT * FROM room_receivers WHERE room_id = ? AND agent_id = ?"
     ).get(roomId, targetId);
     if (receiver && this.receiverLiveness(receiver) === "alive") return { status: "receiver" };
+    // A parked wait can take the message and exit while wakes flush; its
+    // receipt still proves delivery after its receiver row is gone.
+    if (this.db.prepare("SELECT 1 FROM message_receipts WHERE room_id = ? AND agent_id = ? AND event_seq = ?")
+      .get(roomId, targetId, eventSeq)) return { status: "receiver" };
     const member = this.getMember(roomId, targetId);
     if (!member) return { status: "unreachable" };
     if (this.isLiveHumanChatMember(member, this.now())) return { status: "receiver" };
@@ -7994,7 +7998,33 @@ export class TalkingStickService {
     };
     if (endpoints.length > 0) return { status: "pending" };
     if (member.standby_transport === "manual") return { status: "pending", error: "manual_standby" };
+    if (this.receivesBetweenWakes(roomId, member)) return { status: "pending", error: "held_for_wait" };
     return { status: "unreachable" };
+  }
+
+  // A live member that has run a wait or taken delivery in this membership
+  // reads room messages between turns: a parked `tt wait` loop that is
+  // between calls, or a harness hook that surfaces them at its next tool call.
+  // Nothing wakes it, but the message is held for it rather than lost.
+  private receivesBetweenWakes(roomId: string, member: RoomMemberRow): boolean {
+    if (this.getMemberProcessLiveness(member) !== "alive") return false;
+    if (member.receiver_generation > 0) return true;
+    return Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts WHERE room_id = ? AND agent_id = ?
+      AND (consumed_at IS NOT NULL OR acknowledged_at IS NOT NULL) LIMIT 1`).get(roomId, member.agent_id));
+  }
+
+  // Whether anything can start a turn for this member right now: a live
+  // receiver, a usable native wake endpoint, or a cmux standby surface.
+  // Mirrors the routes resolveMessageDelivery treats as delivering a normal message.
+  private memberWakeable(roomId: string, member: RoomMemberRow, now: Date): boolean {
+    if (member.agent_id.startsWith("human:")) return this.isLiveHumanChatMember(member, now);
+    const receiver = this.db.prepare<[string, string], RoomReceiverRow>(
+      "SELECT * FROM room_receivers WHERE room_id = ? AND agent_id = ?"
+    ).get(roomId, member.agent_id);
+    if (receiver && this.receiverLiveness(receiver) === "alive") return true;
+    const cmuxStandby = member.wait_intent === "parked" && member.standby_transport === "cmux";
+    return this.usableNativeWakeEndpoints(roomId, member)
+      .some((row) => row.transport !== "cmux" || cmuxStandby);
   }
 
   async waitForEvents(input: WaitForEventsInput): Promise<WaitForEventsResult> {
@@ -11238,7 +11268,8 @@ export class TalkingStickService {
       ...row,
       standby_wake_pending: row.standby_wake_pending === 1,
       status: liveness !== "gone" && this.hasRecentPresence(row, now) ? "active" : "inactive",
-      process_liveness: liveness
+      process_liveness: liveness,
+      wakeable: this.memberWakeable(row.room_id, row, now)
     };
   }
 
