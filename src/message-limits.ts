@@ -1,0 +1,2 @@
+export const MAX_MESSAGE_BODY_BYTES = 4096;
+export const MESSAGE_BODY_BYTE_WARNING = 256;

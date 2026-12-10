@@ -1,3 +1,4 @@
+import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "./message-limits.js";
 import { workerRemovalFingerprint, workerStartFingerprint } from "./portal/worker-removal.js";
 import { DOWN_ROOM_WORKER_REASON, downRoomRecoveryCommand } from "./server/down-room-recovery.js";
 import { heldDeliveryLabel, heldDeliveryRemedy } from "./held-delivery.js";
@@ -569,6 +570,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     rev: service?.getHostEventCursor() ?? 0,
     generated_at: now.toISOString(),
     operator: { id: operatorId },
+    message_body_limit: { max_bytes: MAX_MESSAGE_BODY_BYTES, warn_bytes: MESSAGE_BODY_BYTE_WARNING },
     needs: buildNeeds(rooms, routed, now, archived, ackReminderSupported, workerId => {
       const record = server.kind === "ready" ? server.workers.find(entry => entry.worker_id === workerId) : undefined;
       return record ? service?.peekRoomForPath({ context_path: record.cwd }).room?.room_id ?? null : null;

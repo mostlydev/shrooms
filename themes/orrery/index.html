@@ -74,9 +74,10 @@
       <div class="compose-completions" id="compose-completions" role="listbox" aria-label="Suggestions" hidden></div>
       <button class="compose-private" id="compose-private" type="button" aria-pressed="false" hidden></button>
       <div class="compose-row">
-        <textarea class="compose-body" id="compose-body" rows="2" placeholder="Message room, @mention, or /command…" aria-label="Message"></textarea>
+        <textarea class="compose-body" id="compose-body" rows="2" placeholder="Message room, @mention, or /command…" aria-label="Message" aria-describedby="compose-limit"></textarea>
         <button class="compose-send" id="compose-send" type="submit" disabled>Send</button>
       </div>
+      <p class="reason compose-limit" id="compose-limit" hidden></p>
       <p class="reason" id="compose-reason"></p>
     </form>
   </aside>

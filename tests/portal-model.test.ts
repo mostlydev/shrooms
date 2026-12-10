@@ -117,6 +117,7 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
 
   expect(snapshot).toMatchObject({
     api: 1, launch: null, rev: service.getHostEventCursor(), generated_at: AT, operator: { id: OPERATOR },
+    message_body_limit: { max_bytes: 4096, warn_bytes: 256 },
     keepers: [{ alias: "desk", harness: "codex", reachable: true, rooms: [room,pendingRoom], sets: ["sample"] }],
     starting_keepers: [],
     keeper_menu: [{ action: "keeper.start", label: "Start", choices: [

@@ -1018,6 +1018,7 @@ export interface ChatScreenInput {
   format: ChatFormatContext;
   status: Omit<ChatStatusInput, "columns">;
   draft: ChatDraft;
+  draft_bytes?: { label: string; over: boolean };
   // A transient dim hint for the footer, e.g. "type /quit to exit".
   hint: string | null;
   completions?: ChatCompletion[];
@@ -1380,7 +1381,11 @@ function renderFooter(input: ChatScreenInput, width: number, onMember?: (agent_i
   const context = input.format;
   const transcript = input.transcript;
   let suffix = "";
-  if (!transcript.following) {
+  if (input.draft_bytes) {
+    suffix = input.draft_bytes.over
+      ? paintStyle(context.color, `1;${themeStyle("error", context.color_mode)}`, input.draft_bytes.label)
+      : dim(context, input.draft_bytes.label);
+  } else if (!transcript.following) {
     const label =
       transcript.unread > 0
         ? `↓ ${transcript.unread} more · ctrl+end`
@@ -1411,7 +1416,7 @@ function renderFooter(input: ChatScreenInput, width: number, onMember?: (agent_i
   }
 
   // A narrow footer keeps the stick holder and next member ahead of auxiliary hints.
-  if (input.status.owner && input.status.reserved_for && width - textWidth(suffix) < 24) suffix = "";
+  if (!input.draft_bytes && input.status.owner && input.status.reserved_for && width - textWidth(suffix) < 24) suffix = "";
   const gap = suffix ? 2 : 0;
   const suffixWidth = textWidth(suffix);
   const statusWidth = Math.max(0, width - suffixWidth - gap);

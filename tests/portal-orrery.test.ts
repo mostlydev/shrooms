@@ -328,6 +328,7 @@ function fixtureSnapshot() {
     rev: 1,
     generated_at: minutesAgo(0),
     operator: { id: "human:operator" },
+    message_body_limit: { max_bytes: 4096, warn_bytes: 256 },
     keepers: [
       { alias: "keeper-one", inbox: "inbox-one", harness: "claude", reachable: true, rooms: ["room-a"], sets: [] },
       { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: false, rooms: [], sets: [] }
@@ -511,7 +512,7 @@ async function loadTheme(options: {
     location: { replace: (url: string) => { replaced.push(url); } },
     fetch,
     URLSearchParams,
-    TextDecoder,
+    TextDecoder, TextEncoder,
     setTimeout: () => 0,
     encodeURIComponent,
     innerWidth: options.width ?? 1280,
@@ -3086,6 +3087,34 @@ test("Remove keeper asks once in plain words, and the keeper's sheet closes when
   await view.pushFrame("keeper", { alias: "keeper-two", inbox: "inbox-two", harness: "codex", reachable: false, rooms: [], sets: [], menu: [] });
   await view.click(view.byKey("orbit:keeper-two")!);
   expect(findAll([view.dom.byId.get("sheet-sub")!], hasClass("dot"))[0]!.className).toBe("dot dot-held");
+});
+
+test("Orrery shows the exact UTF-8 body limit and keeps oversized directed drafts", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  const limit = t.dom.byId.get("compose-limit")!;
+  const send = t.dom.byId.get("compose-send")!;
+  t.type("short note");
+  expect(limit.hidden).toBe(true);
+  const prefix = "é".repeat(2047) + "a";
+  t.type("@codex " + prefix);
+  expect(limit._text).toBe("4095/4096 bytes");
+  expect(send.disabled).toBe(false);
+  t.type("@codex " + prefix + "b");
+  expect(limit._text).toBe("4096/4096 bytes");
+  expect(send.disabled).toBe(false);
+  const over = "@codex " + prefix + "bc";
+  t.type(over);
+  expect(limit._text).toBe("1 byte over the 4096-byte limit");
+  expect(send.disabled).toBe(true);
+  expect(t.body.attributes.get("aria-invalid")).toBe("true");
+  await t.submit();
+  expect(t.calls).toHaveLength(0);
+  expect(t.body.value).toBe(over);
+  t.type("@codex " + prefix + "b");
+  expect(t.body.attributes.get("aria-invalid")).toBe("false");
+  await t.submit();
+  expect(t.calls.at(-1)).toMatchObject({ name: "room.message", args: { to_agent_id: "codex:5e6f7a8b", body: prefix + "b" } });
 });
 
 test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slash commands, orb clicks, and Escape seam", async () => {

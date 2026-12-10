@@ -1,3 +1,4 @@
+import { MAX_MESSAGE_BODY_BYTES } from "./message-limits.js";
 import { RoomMoveStore, type RoomMove, type RoomMovePlan } from "./room-move.js";
 import { readHeldDeliveries, type HeldDelivery } from "./held-delivery.js";
 import { registeredByProcess } from "./keeper-link.js";
@@ -505,7 +506,6 @@ function livenessIdentity(member: RoomMemberRow): string {
   return JSON.stringify([member.host_id, member.pid, member.process_started_at?.trim() ?? null,
     member.harness_host_id, member.harness_pid, member.harness_process_started_at?.trim() ?? null]);
 }
-const MAX_MESSAGE_BODY_BYTES = 4096;
 // Wake failure detail is a phase and a known system code, never transport
 // output: anything outside these lists is dropped rather than shown.
 const WAKE_DETAIL_CODES = new Set(["ENOENT", "ECONNREFUSED", "ECONNRESET", "EACCES", "EPERM", "EPIPE", "ETIMEDOUT",

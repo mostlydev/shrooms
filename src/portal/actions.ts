@@ -1,3 +1,4 @@
+import { MAX_MESSAGE_BODY_BYTES } from "../message-limits.js";
 import { confirmPortalHeadlessAccess } from "../headless-access.js";
 import { stopAndRemovePortalWorker, workerStartFingerprint, type WorkerRemoval } from "./worker-removal.js";
 import type { DerivedIdentity } from "../identity.js";
@@ -196,7 +197,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
         }
         deliveryHint = args.delivery_hint;
       }
-      input = { name, args: { room_id: scope(args), body: string(args, "body", 4096),
+      input = { name, args: { room_id: scope(args), body: string(args, "body", MAX_MESSAGE_BODY_BYTES),
         ...(args.to_agent_id === undefined ? {} : { to_agent_id: string(args, "to_agent_id") }),
         ...(toAgentIds === undefined ? {} : { to_agent_ids: toAgentIds }),
         ...(deliveryHint === undefined ? {} : { delivery_hint: deliveryHint }) } };
@@ -346,7 +347,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
         name,
         args: {
           alias: string(args, "alias", 80),
-          body: string(args, "body", 4096),
+          body: string(args, "body", MAX_MESSAGE_BODY_BYTES),
           ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox") })
         }
       };
