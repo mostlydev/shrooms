@@ -18,6 +18,7 @@ import {
   startsChatConversation,
   buildNameResolver,
   formatChatStatus,
+  ROSTER_LEGEND,
   formatDuration,
   formatChatEvent,
   parseChatInput,
@@ -375,6 +376,25 @@ describe("chat status line", () => {
         context(ids)
       )
     ).toBe("codex ◇ · agy ◇ · grok ○");
+  });
+
+  test("a live member nothing can wake reads as unreachable, explained in the legend (#509)", () => {
+    const members = [
+      member({ agent_id: "agy:cc", process_liveness: "alive", wakeable: false }),
+      member({ agent_id: "claude:bb", process_liveness: "alive", wakeable: true }),
+      member({ agent_id: "codex:aa", process_liveness: "alive", wakeable: false }),
+      member({ agent_id: "grok:dd", status: "inactive", process_liveness: "gone", wakeable: false }),
+      // Between waits, its messages are held; in manual standby, it waits for its harness to resume.
+      member({ agent_id: "opencode:ee", process_liveness: "alive", wakeable: false, checks_in: true }),
+      member({ agent_id: "claude:ff", process_liveness: "alive", wakeable: false, standby_transport: "manual" })
+    ];
+    const ids = members.map((row: { agent_id: string }) => row.agent_id);
+    expect(formatChatStatus({ members, owner: "codex:aa", owner_since: minutesAgo(1), reserved_for: null, now, columns: 200 },
+      context(ids))).toBe("codex holding · agy ! · claude:bb ● · opencode ● · claude:ff ○");
+    expect(ROSTER_LEGEND).toContain("! unreachable");
+    // Older servers do not report wakeability; that is not read as unreachable.
+    expect(formatChatStatus({ members: [member({ agent_id: "agy:cc" })], owner: null, owner_since: null,
+      reserved_for: null, now, columns: 200 }, context(["agy:cc"]))).toBe("agy ●");
   });
 
   test("transient interrupt indicators replace member state without changing the transcript", () => {
@@ -2303,8 +2323,9 @@ test.each([false, true])("inline delivery replaces pending status with delivered
   try {
     await until(() => bytes.includes("Room ·"));
     input.write("@codex first message\r");
-    // Pending and manual-standby recipients both show the pending mark.
-    await until(() => bytes.includes("first message") && bytes.includes("you → codex …"));
+    // A member with no wake route shows the undelivered mark; a manual-standby
+    // member is waiting for its harness to resume, so it shows the pending mark.
+    await until(() => bytes.includes("first message") && bytes.includes(`you → codex ${manualStandby ? "…" : "!"}`));
     input.write("unfinished draft");
     await flush();
     const history = vt.buffer.active.baseY;
@@ -2521,7 +2542,8 @@ test.each([true, false])("receipts update the matching transcript message, never
     // Icons sit on each message's own header, directly above its body.
     let firstRow = rendered.findIndex(line => line.includes("first distinct message"));
     let secondRow = rendered.findIndex(line => line.includes("second distinct message"));
-    expect(rendered[firstRow - 1]).toContain("you → codex …");
+    // Nothing can wake codex, so the unreceived message stays marked undelivered.
+    expect(rendered[firstRow - 1]).toContain("you → codex !");
     expect(rendered[secondRow - 1]).toContain("you → codex ✓");
     const roomBar = rendered.length - 1 - [...rendered].reverse().findIndex(line => line.includes("Room ·"));
     if (inline) expect(rendered.slice(roomBar).join("\n")).not.toMatch(/[✓…]|delivered/);
@@ -2589,7 +2611,7 @@ test("a plain chat message is one room message that reports every agent", async 
   try {
     await until(() => transcript.includes("Talking Stick chat"));
     input.write("status everyone\n");
-    await until(() => transcript.includes("claude: queued") && transcript.includes("codex: not acknowledged yet"));
+    await until(() => transcript.includes("claude: queued") && transcript.includes("codex: unreachable"));
     const copies = service.getRoomEvents({ room_id: joined.room_id, include_all: true })
       .filter((event) => event.payload?.body === "status everyone");
     expect(copies).toHaveLength(1);
@@ -2604,6 +2626,56 @@ test("a plain chat message is one room message that reports every agent", async 
     input.write("/quit\n");
     await session;
   }
+});
+
+test("chat shows an unreachable member in the footer and /who, and marks messages to it undelivered (#509)", async () => {
+  const { root, service } = setupService({ processLivenessChecker: () => "alive" });
+  const joined = service.joinPath({ agent_id: "claude:aa", context_path: root, process_metadata: { harness_session_id: "aa" } });
+  service.joinPath({ agent_id: "agy:cc", context_path: root });
+  service.joinPath({ agent_id: "codex:dd", context_path: root });
+  service.registerNativeWakeEndpoint({ room_id: joined.room_id, agent_id: "claude:aa", transport: "claude_inbox",
+    address: "aa", secret: "private", harness_session_id: "aa", host_id: os.hostname() });
+  // codex has run a parked wait before and is between waits now.
+  service.registerReceiver({ agent_id: "codex:dd", room_id: joined.room_id, receiver_id: "r-dd", host_id: os.hostname(),
+    pid: 7001, process_started_at: "t", cursor_event_seq: 0 });
+  service.unregisterReceiver({ agent_id: "codex:dd", room_id: joined.room_id, receiver_id: "r-dd", cursor_event_seq: 0 });
+  const input = new PassThrough();
+  const output = Object.assign(new PassThrough(), { columns: 120, rows: 30 });
+  const vt = new Terminal({ cols: 120, rows: 30, allowProposedApi: true });
+  let bytes = "";
+  output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+  const flush = () => new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
+  const text = () => Array.from({ length: vt.buffer.active.length }, (_, i) => vt.buffer.active.getLine(i)?.translateToString(true) ?? "").join("\n");
+  const session = runChatSession({ runtime: { commands: new TalkingStickCommands(service), close() {} },
+    identity: observerIdentity(), context_path: root, input, output, terminal: true, inline: true,
+    color: false, history: 0, show_turn_events: false, poll_ms: 5 });
+  try {
+    await until(() => bytes.includes("agy !"));
+    input.write("/who\r");
+    await until(() => bytes.includes("Unreachable: agy"));
+    await flush();
+    expect(text()).toContain("agy unreachable");
+    expect(text()).not.toContain("codex unreachable");
+    expect(text()).not.toMatch(/Unreachable: .*codex/);
+    expect(text()).toContain("tt standby --json");
+    const note = service.sendMessage({ agent_id: "claude:aa", room_id: joined.room_id, to_agent_id: "agy:cc", body: "design notes" });
+    await until(() => bytes.includes("design notes"));
+    await flush();
+    expect(text().replace(/\s/g, "")).toContain("claude→agy!");
+    service.db.prepare("INSERT INTO message_receipts (room_id, agent_id, event_seq, delivered_at) VALUES (?, ?, ?, ?)")
+      .run(joined.room_id, "agy:cc", note.event_seq, new Date().toISOString());
+    await until(() => bytes.includes("✓"));
+    await flush();
+    expect(text().replace(/\s/g, "")).toContain("claude→agy✓");
+    // A peer's message to a member between waits is held, not undelivered.
+    const held = service.sendMessage({ agent_id: "claude:aa", room_id: joined.room_id, to_agent_id: "codex:dd", body: "held notes" });
+    await until(() => bytes.includes("held notes"));
+    await flush();
+    expect(text().replace(/\s/g, "")).toContain("claude→codex…");
+    service.db.prepare("INSERT INTO message_receipts (room_id, agent_id, event_seq, delivered_at) VALUES (?, ?, ?, ?)")
+      .run(joined.room_id, "codex:dd", held.event_seq, new Date().toISOString());
+    await until(() => text().replace(/\s/g, "").includes("claude→codex✓"));
+  } finally { input.write("\u0003\u0004"); await session; vt.dispose(); }
 });
 
 test.each([100, 18])("a room message header updates delivery marks across wrapped rows (width=%s)", async (columns) => {
@@ -2623,7 +2695,7 @@ test.each([100, 18])("a room message header updates delivery marks across wrappe
   try {
     await until(() => bytes.length > 0);
     input.write("status everyone\r");
-    await until(() => bytes.replace(/\s/g, "").includes("you→claude…,codex…"));
+    await until(() => bytes.replace(/\s/g, "").includes("you→claude!,codex!"));
     const sent = service.getRoomEvents({ room_id: joined.room_id, include_all: true }).find(event => event.payload?.body === "status everyone")!;
     input.write("draft");
     service.db.prepare("INSERT INTO message_receipts (room_id, agent_id, event_seq, delivered_at) VALUES (?, ?, ?, ?)")
@@ -2631,7 +2703,7 @@ test.each([100, 18])("a room message header updates delivery marks across wrappe
     await until(() => bytes.includes("✓"));
     await flush();
     const screen = text();
-    expect(screen.replace(/\s/g, "")).toContain("you→claude…,codex✓");
+    expect(screen.replace(/\s/g, "")).toContain("you→claude!,codex✓");
     expect(screen.match(/status everyone/g)).toHaveLength(1);
     expect(screen).not.toMatch(/delivered|queued/);
     expect(screen).toContain("> draft");

@@ -1605,3 +1605,79 @@ test("plain string artifacts from tt release render as paths, never undefined", 
   expect(text).toContain("  artifacts: src/a.ts; docs/b.md");
   expect(text).not.toContain("undefined");
 });
+
+describe("delivery to a member nothing can wake (#509)", () => {
+  function joinAgy(service: TalkingStickService, project: string) {
+    service.joinPath({ agent_id: "agy:cc", context_path: project, process_metadata: metadata("antigravity", "agy-session") });
+  }
+  const member = (service: TalkingStickService, roomId: string, agentId: string) =>
+    service.getRoomState({ room_id: roomId, agent_id: "human:op:chat:1", read_only: true }).members
+      .find((row) => row.agent_id === agentId)!;
+  const checkIn = (service: TalkingStickService, roomId: string) => {
+    service.registerReceiver({ agent_id: "agy:cc", room_id: roomId, receiver_id: "r-1", host_id: HOST, pid: 7001,
+      process_started_at: "t", cursor_event_seq: 0 });
+    service.unregisterReceiver({ agent_id: "agy:cc", room_id: roomId, receiver_id: "r-1", cursor_event_seq: 0 });
+  };
+
+  test("a live member that never waited is unreachable and shown as not wakeable", async () => {
+    const { service, project } = harness();
+    const roomId = joinPair(service, project);
+    joinAgy(service, project);
+    const sent = await service.sendMessageAndWake({ agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "agy:cc", body: "design?" });
+    expect(sent.delivery_status).toBe("unreachable");
+    expect(member(service, roomId, "agy:cc").wakeable).toBe(false);
+    expect(member(service, roomId, "claude:aa").wakeable).toBe(true);
+  });
+
+  test("a live member between parked waits holds the message instead of reporting unreachable", async () => {
+    const { service, project } = harness();
+    const roomId = joinPair(service, project);
+    joinAgy(service, project);
+    checkIn(service, roomId);
+    const sent = await service.sendMessageAndWake({ agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "agy:cc", body: "design?" });
+    expect(sent).toMatchObject({ delivery_status: "pending", delivery_error: "held_for_wait" });
+    // Nothing can start a turn for it, so chat still shows it as unreachable.
+    expect(member(service, roomId, "agy:cc").wakeable).toBe(false);
+    await service.waitForTurn({ agent_id: "agy:cc", room_id: roomId, max_wait_ms: 0, mode: "parked",
+      include_events: true, after_event_seq: 0 });
+    expect(service.getMessageReceipts({ room_id: roomId, event_seqs: [sent.event_seq] }).map((row) => row.agent_id))
+      .toEqual(["agy:cc"]);
+  });
+
+  test("a member whose process has ended is unreachable even with a wait history", async () => {
+    const { service, project } = harness({ processAlive: false });
+    const roomId = joinPair(service, project);
+    joinAgy(service, project);
+    checkIn(service, roomId);
+    const sent = service.sendMessage({ agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "agy:cc", body: "design?" });
+    expect(sent.delivery_status).toBe("unreachable");
+  });
+
+  test("a live receiver makes a member wakeable", () => {
+    const { service, project } = harness({ receiverAlive: true });
+    const roomId = joinPair(service, project);
+    joinAgy(service, project);
+    service.registerReceiver({ agent_id: "agy:cc", room_id: roomId, receiver_id: "r-1", host_id: HOST, pid: 7001,
+      process_started_at: "t", cursor_event_seq: 0 });
+    expect(member(service, roomId, "agy:cc").wakeable).toBe(true);
+    const sent = service.sendMessage({ agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "agy:cc", body: "design?" });
+    expect(sent.delivery_status).toBe("receiver");
+  });
+
+  test("a receipt taken while wakes flush reports receiver, not unreachable", async () => {
+    let service!: TalkingStickService;
+    let roomId = "";
+    const made = harness({
+      native: async () => {
+        // The member's parked wait takes the message and exits before the wake settles.
+        await service.waitForTurn({ agent_id: "claude:aa", room_id: roomId, max_wait_ms: 0, mode: "parked",
+          include_events: true, after_event_seq: 0 });
+        return { outcome: "failed", error: "claude_inbox_unreachable" };
+      }
+    });
+    service = made.service;
+    roomId = joinPair(service, made.project);
+    const sent = await service.sendMessageAndWake({ agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "claude:aa", body: "hi" });
+    expect(sent.delivery_status).toBe("receiver");
+  });
+});

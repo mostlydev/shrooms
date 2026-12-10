@@ -140,6 +140,12 @@ export interface RoomMember {
   // Whether the member's harness process is still running on this host;
   // unknown for other hosts or missing process identity.
   process_liveness: "alive" | "gone" | "unknown";
+  // Whether a message can start a turn for the member now (live receiver,
+  // native wake endpoint, or cmux standby). Absent from older servers.
+  wakeable?: boolean;
+  // A live member that has read room messages before (a wait or a hook), so a
+  // message is held for its next check-in even when nothing can wake it.
+  checks_in?: boolean;
   invited_by?: AgentId | null;
 }
 
