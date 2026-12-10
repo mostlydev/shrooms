@@ -107,8 +107,10 @@ describe("worker environments", () => {
     fs.mkdirSync(quotedDir);
     fs.writeFileSync(path.join(quotedDir, "codex"), `#!/usr/bin/env bash\nexec "${spacedElf}" "$@"\n`, { mode: 0o700 });
     expect(resolveCodexExecutable({ PATH: quotedDir })).toBe(fs.realpathSync(spacedElf));
-    fs.writeFileSync(path.join(quotedDir, "codex"), `#!/bin/sh\nexec '${spacedElf}'\n`, { mode: 0o700 });
-    expect(resolveCodexExecutable({ PATH: quotedDir })).toBe(fs.realpathSync(spacedElf));
+    for (const config of ["check_for_update_on_startup=false", "'check_for_update_on_startup=false'", '"check_for_update_on_startup=false"']) {
+      fs.writeFileSync(path.join(quotedDir, "codex"), `#!/bin/sh\nexec '${spacedElf}' -c ${config} "$@"\n`, { mode: 0o700 });
+      expect(resolveCodexExecutable({ PATH: quotedDir })).toBe(fs.realpathSync(spacedElf));
+    }
 
     // Any wrapper with relative exec, env/shell logic, exec flags, expansions, redirection,
     // a second script hop, missing +x, or oversized body is rejected.
@@ -129,6 +131,16 @@ describe("worker environments", () => {
     assertRejected(`#!/bin/sh\nexec "${fakeElf}$EXTRA" "$@"\n`);
     assertRejected(`#!/bin/sh\nexec '${fakeElf}\`id\`' "$@"\n`);
     assertRejected(`#!/bin/sh\nexec ${fakeElf} "$@" >/dev/null\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} -c model_provider=corp --profile work "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} $CODEX_FLAGS "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} login\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} 'oops "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf}\n`);
+    assertRejected(`#!/bin/sh\nexec '${spacedElf}'\n`);
+    const globNative = path.join(nativeDir, "codex*");
+    fs.copyFileSync(fakeElf, globNative);
+    assertRejected(`#!/bin/sh\nexec ${globNative} "$@"\n`);
+    expect(resolveCodexExecutable({ PATH: [badDir, pkgBinDir].join(path.delimiter) })).toBe(fs.realpathSync(fakeElf));
     assertRejected(`#!/bin/sh\nexec ${archWrapper} "$@"\n`);
     assertRejected(`#!/bin/sh\nexec ${fakeElf} "$@"\n`, 0o644);
     assertRejected(`#!/bin/sh\n#${"x".repeat(4100)}\nexec ${fakeElf} "$@"\n`);

@@ -119,13 +119,14 @@ function isNativeExecutable(filePath: string): boolean {
   }
 }
 
+// Recognize literal absolute paths and a forwarding-only command. This is not a shell parser.
+const PACKAGE_EXEC = /^exec[ \t]+(?:'(\/[^']+)'|"(\/[^"\\$`]+)"|(\/[A-Za-z0-9._/@:+-]+))[ \t]+(?:-c[ \t]+(?:check_for_update_on_startup=false|'check_for_update_on_startup=false'|"check_for_update_on_startup=false")[ \t]+)?"\$@"$/;
+
 /**
- * Unwrap a minimal package shell wrapper (such as Arch/Omarchy `/usr/bin/codex`)
- * whose only non-comment statement is `exec <abs-path> [args...]`, without executing
- * the script. Trailing wrapper args (e.g. `-c check_for_update_on_startup=false`)
- * are ignored because app-server mode does not need them. Any wrapper that sets
- * environment variables, uses `exec` flags, or runs other shell logic is rejected
- * so resolution falls through rather than silently dropping wrapper behavior.
+ * Unwrap a minimal package shell wrapper without executing it. Only an explicit
+ * "$@" forwarder is supported. The Arch package's optional update-notice flag
+ * does not affect app-server operation and is intentionally not forwarded.
+ * Reject other wrapper behavior instead of silently changing the worker config.
  */
 function resolveNativeExecWrapper(wrapperPath: string): string | null {
   try {
@@ -141,30 +142,9 @@ function resolveNativeExecWrapper(wrapperPath: string): string | null {
       const trimmed = lines[i].trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
       if (target !== null) return null;
-      const execMatch = /^exec[ \t]+(.+)$/.exec(trimmed);
+      const execMatch = PACKAGE_EXEC.exec(trimmed);
       if (!execMatch) return null;
-      const rest = execMatch[1];
-      let candidate: string;
-      let trailing: string;
-      if (rest.startsWith("'")) {
-        const quoted = /^'([^']+)'(?:[ \t]+(.*))?$/.exec(rest);
-        if (!quoted) return null;
-        candidate = quoted[1];
-        trailing = quoted[2] ?? "";
-      } else if (rest.startsWith("\"")) {
-        const quoted = /^"([^"\\]+)"(?:[ \t]+(.*))?$/.exec(rest);
-        if (!quoted) return null;
-        candidate = quoted[1];
-        trailing = quoted[2] ?? "";
-      } else {
-        const bare = /^([^\s"'`$;|&<>\\]+)(?:[ \t]+(.*))?$/.exec(rest);
-        if (!bare) return null;
-        candidate = bare[1];
-        trailing = bare[2] ?? "";
-      }
-      if (!path.isAbsolute(candidate) || candidate.includes("$") || candidate.includes("`")) return null;
-      if (/[;|&<>`]|\$\(/.test(trailing) || trailing.endsWith("\\")) return null;
-      target = candidate;
+      target = execMatch[1] ?? execMatch[2] ?? execMatch[3];
     }
     if (!target) return null;
     const resolved = fs.realpathSync(target);
