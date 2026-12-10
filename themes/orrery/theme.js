@@ -607,6 +607,7 @@
   var composeBody = byId("compose-body");
   var composeSend = byId("compose-send");
   var composeReason = byId("compose-reason");
+  var composeLimit = byId("compose-limit");
   var composePrivate = byId("compose-private");
   // The SVG namespace, read from the inline glyph so no address appears in this file.
   var glyph = byId("brand-glyph");
@@ -5344,6 +5345,20 @@
     if (typeof composeBody.focus === "function") composeBody.focus();
   }
 
+  function composeByteUsage(planned) {
+    var limit = data.message_body_limit;
+    if (!limit || !Number.isSafeInteger(limit.max_bytes) || limit.max_bytes <= 0 ||
+        !Number.isSafeInteger(limit.warn_bytes) || !planned || planned.kind !== "action" ||
+        (planned.name !== "room.message" && planned.name !== "keeper.message")) return null;
+    // Count the planned action body, not routing mentions or draft whitespace.
+    var bytes = new TextEncoder().encode(planned.args.body).length;
+    if (bytes < limit.max_bytes - limit.warn_bytes) return null;
+    var excess = bytes - limit.max_bytes;
+    return { over: excess > 0, label: excess > 0
+      ? excess + (excess === 1 ? " byte" : " bytes") + " over the " + limit.max_bytes + "-byte limit"
+      : bytes + "/" + limit.max_bytes + " bytes" };
+  }
+
   /** Shows on Send what a click would do with the words now in the box. */
   function showComposeSend() {
     var view = composeView();
@@ -5354,6 +5369,11 @@
       : Boolean(alias && actionAvailable("keeper.message") && keeperInbox(alias) !== "");
     var raw = str(composeBody.value);
     var planned = view ? planCompose(raw) : { kind: "empty" };
+    var usage = composeByteUsage(planned);
+    composeLimit.textContent = usage ? usage.label : "";
+    composeLimit.hidden = !usage;
+    composeLimit.classList.toggle("is-over-limit", Boolean(usage && usage.over));
+    composeBody.setAttribute("aria-invalid", usage && usage.over ? "true" : "false");
     showComposePrivate(room);
     composeBody.setAttribute("aria-label", composeAccessibleLabel(room, alias, planned));
     composeBody.placeholder = alias
@@ -5386,6 +5406,13 @@
       ? planned
       : (room ? { name: "room.message", args: roomMessageArgs(room.id, "", null) }
         : alias ? { name: "keeper.message", args: keeperMessageArgs(alias, "") } : null);
+    if (usage && usage.over) {
+      composeSend.disabled = true;
+      composeSend.title = usage.label;
+      composeSend.textContent = "Send";
+      composeReason.textContent = ui.composeMoved ? COMPOSE_MOVED_TEXT : ui.composeNote || "";
+      return;
+    }
     var sendable = canSend(actionPlan);
     composeSend.disabled = !sendable;
     composeSend.title = sendable ? "" : SEND_LATER;
@@ -5582,6 +5609,11 @@
     if (planned.kind === "command") {
       ui.composeMoved = false;
       runSlashCommand(planned.name, planned.args, draftKey, rawText);
+      return;
+    }
+    var usage = composeByteUsage(planned);
+    if (usage && usage.over) {
+      showComposeSend();
       return;
     }
     if (!canSend(planned)) {

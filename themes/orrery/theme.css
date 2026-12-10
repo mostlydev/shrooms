@@ -2126,3 +2126,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .archive-panel { min-width: min(225px, calc(100vw - 32px)); padding: .6rem; border: 1px solid var(--glass-edge); border-radius: .6rem; background: var(--bg-b); }
 .archive-rows { list-style: none; margin: 0; padding: 0; }
 .archive-row { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+
+
+.compose-limit { font-variant-numeric: tabular-nums; }
+.compose-limit.is-over-limit { color: var(--blocker); }

@@ -213,7 +213,7 @@
     return {
       launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
       sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
-      starting_keepers: [],
+      starting_keepers: [], message_body_limit: null,
       keeper_arrivals: new Map(), keeper_dropped: new Set()
     };
   }
@@ -248,6 +248,7 @@
     state.launch = snapshot.launch || null;
     state.rev = snapshot.rev || 0;
     state.operator = snapshot.operator || null;
+    state.message_body_limit = snapshot.message_body_limit || null;
     state.portal = snapshot.portal || null;
     state.needs = snapshot.needs || [];
     state.archived_rooms = Array.isArray(snapshot.archived_rooms) ? snapshot.archived_rooms : [];
