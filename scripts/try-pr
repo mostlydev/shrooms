@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Try a pull request in a terminal without touching live rooms.
 #
-#   scripts/try-pr <pr-number>[@<full-sha>] [scenario] [--no-chat]
+#   scripts/try-pr <pr-number>[@<full-sha>] [scenario] [--no-chat] [--fullscreen] [--mouse]
 #
 # Builds the PR's head in its own clone under /tmp, points tt at a throwaway
 # data directory, seeds a mock room, and opens `tt chat` on it. The live
@@ -18,10 +18,12 @@ set -euo pipefail
 usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 pr="" scenario="" open_chat=1
+chat_args=()
 for arg in "$@"; do
   case "$arg" in
     -h|--help) usage 0 ;;
     --no-chat) open_chat=0 ;;
+    --fullscreen|--mouse) chat_args+=("$arg") ;;
     -*) echo "Unknown option $arg" >&2; usage 2 ;;
     *) if [ -z "$pr" ]; then pr="$arg"; elif [ -z "$scenario" ]; then scenario="$arg"; else usage 2; fi ;;
   esac
@@ -128,5 +130,6 @@ if [ "$open_chat" -eq 1 ]; then
       "$work"/*) [ -x "$editor_path" ] && export VISUAL="$editor_path" ;;
     esac
   fi
+  if [ "${#chat_args[@]}" -gt 0 ]; then exec tt chat "${chat_args[@]}"; fi
   exec tt chat
 fi
