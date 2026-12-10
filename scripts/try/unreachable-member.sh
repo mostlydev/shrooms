@@ -66,10 +66,10 @@ chmod +x "$TRY_WORK/agy-reads.sh"
 
 cat <<TEXT
 Use a terminal of about 100 columns.
-1. The footer reads "agy !" for the member nothing can wake and that has never
+1. The footer reads "agy unreachable" for the member nothing can wake and that has never
    checked in. "claude" (listening) and "codex" (between waits, messages held)
-   are not marked "!".
-2. /who lists "agy unreachable". The legend explains "!", and one line names agy
+   are not marked "unreachable".
+2. /who lists "agy unreachable". One line names agy
    with the fix: run tt standby --json in its pane, or keep tt wait --park --json
    running. codex is not listed there.
 3. Send "@agy hello". Its header shows "you → agy !" (not delivered).
@@ -78,7 +78,7 @@ Use a terminal of about 100 columns.
    Send "@claude hello". It shows "…" until a receipt arrives.
 4. In a second terminal run: $TRY_WORK/agy-reads.sh
    Within a second the "@agy hello" header turns from "!" to "✓".
-Fail if agy shows "●" or "◇", if codex or claude shows "!", if /who has no
+Fail if agy shows active or idle, if codex or claude shows unreachable, if /who has no
 explanation or fix, if "@agy hello" shows "…" or "✓" before step 4, if
 "@codex hello" shows "!", or if the "!" never turns to "✓" after step 4.
 TEXT

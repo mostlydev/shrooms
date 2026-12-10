@@ -556,8 +556,24 @@ export interface ChatStatusInput {
   lifecycle?: string | null;
 }
 
-export const ROSTER_LEGEND = "Footer: ● active · ○ standby · ◇ away/idle · ! unreachable (nothing can wake it) · × lost/dormant · +N more";
-const rosterGlyphs = { active: "●", standby: "○", away: "◇", unreachable: "!", lost: "×" } as const;
+export const ROSTER_LEGEND = "Footer: click +N or run /who to see more members.";
+
+function rosterStateStyle(mode: ChatColorMode | undefined, label: string): string {
+  switch (label) {
+    case "idle":
+    case "away":
+    case "standby":
+      return "2";
+    case "active":
+      return themeStyle("ok", mode);
+    case UNREACHABLE_STATE:
+      return themeStyle("warn", mode);
+    case "lost":
+      return themeStyle("error", mode);
+    default:
+      return themeStyle("accent", mode);
+  }
+}
 
 function compactFooterName(name: string, width: number): string {
   if (stringWidth(name) <= width) return name;
@@ -583,24 +599,24 @@ export function formatChatStatus(
     .sort((left, right) => rankMember(left, input) - rankMember(right, input));
   const segments = [...agents.map(member => {
     const pinned = member.agent_id === input.owner || member.agent_id === input.reserved_for;
-    const state = describeMemberState(member, input);
     const label = member.agent_id === input.owner ? "holding" : member.agent_id === input.reserved_for ? "next"
       : input.interrupt_statuses?.get(member.agent_id) ?? input.busy_members?.get(member.agent_id)?.label
-      ?? (state === UNREACHABLE_STATE ? rosterGlyphs.unreachable
-      : state.startsWith("standby") ? rosterGlyphs.standby
-      : /^(away|idle)\b/.test(state) ? rosterGlyphs.away
-      : rosterGlyphs.active);
+      ?? describeMemberState(member, input).split(" ", 1)[0];
     return { id: member.agent_id, pinned, label };
   }), ...(input.lost_members ?? []).filter(lost => !agents.some(member => member.agent_id === lost.agent_id))
-    .map(lost => ({ id: lost.agent_id, pinned: false, label: rosterGlyphs.lost }))];
+    .map(lost => ({ id: lost.agent_id, pinned: false, label: "lost" }))];
   const nameOf = (id: AgentId) => sanitizeChatText(context.name_of(id)).replace(/\s+/g, " ");
   const separator = " · ";
   const pinned = segments.filter(segment => segment.pinned);
-  const remainingWidth = budget - (pinned.length - 1) * separator.length
-    - pinned.reduce((sum, segment) => sum + segment.label.length + 1, 0);
-  const pinnedWidth = Math.max(1, Math.floor(remainingWidth / Math.max(pinned.length, 1)));
-  const compactPinned = pinned.reduce((sum, segment) => sum + stringWidth(nameOf(segment.id)) + 1 + segment.label.length, 0)
-    + (pinned.length - 1) * separator.length > budget;
+  const hidden = segments.length - pinned.length;
+  const reservedOverflow = pinned.length && hidden ? stringWidth(separator + `+${hidden}`) : 0;
+  const pinnedLabelWidth = Math.max(0, pinned.length - 1) * separator.length
+    + pinned.reduce((sum, segment) => sum + stringWidth(segment.label) + 1, 0);
+  // Keep enough cells for +N even if long pinned names could fill the entire row.
+  // On a pane too narrow to fit both, give the stick roles the available space.
+  const pinnedBudget = budget - reservedOverflow >= pinnedLabelWidth + pinned.length ? budget - reservedOverflow : budget;
+  const pinnedWidth = Math.max(1, Math.floor((pinnedBudget - pinnedLabelWidth) / Math.max(pinned.length, 1)));
+  const compactPinned = pinnedLabelWidth + pinned.reduce((sum, segment) => sum + stringWidth(nameOf(segment.id)), 0) > pinnedBudget;
   let result = "";
   let width = 0;
   for (const [index, segment] of segments.entries()) {
@@ -621,7 +637,7 @@ export function formatChatStatus(
     const start = width + gap.length;
     onMember?.(segment.id, start, start + length);
     result += paint(context, "2", gap) + formatChatAgent({ ...context, name_of: () => name }, segment.id)
-      + paint(context, "2", " " + segment.label);
+      + paint(context, rosterStateStyle(context.color_mode, segment.label), " " + segment.label);
     width = start + length;
   }
   return result;

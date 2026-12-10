@@ -358,7 +358,7 @@ describe("chat status line", () => {
         context(ids)
       )
     ).toBe(
-      "codex holding · claude next · agy ◇ · opencode ○ · grok ◇"
+      "codex holding · claude next · agy idle · opencode standby · grok away"
     );
   });
 
@@ -375,10 +375,10 @@ describe("chat status line", () => {
         { members, owner: null, owner_since: null, reserved_for: null, now, columns: 200 },
         context(ids)
       )
-    ).toBe("codex ◇ · agy ◇ · grok ○");
+    ).toBe("codex idle · agy away · grok standby");
   });
 
-  test("a live member nothing can wake reads as unreachable, explained in the legend (#509)", () => {
+  test("a live member nothing can wake reads as unreachable (#509)", () => {
     const members = [
       member({ agent_id: "agy:cc", process_liveness: "alive", wakeable: false }),
       member({ agent_id: "claude:bb", process_liveness: "alive", wakeable: true }),
@@ -390,11 +390,11 @@ describe("chat status line", () => {
     ];
     const ids = members.map((row: { agent_id: string }) => row.agent_id);
     expect(formatChatStatus({ members, owner: "codex:aa", owner_since: minutesAgo(1), reserved_for: null, now, columns: 200 },
-      context(ids))).toBe("codex holding · agy ! · claude:bb ● · opencode ● · claude:ff ○");
-    expect(ROSTER_LEGEND).toContain("! unreachable");
+      context(ids))).toBe("codex holding · agy unreachable · claude:bb active · opencode active · claude:ff standby");
+    expect(ROSTER_LEGEND).toContain("+N");
     // Older servers do not report wakeability; that is not read as unreachable.
     expect(formatChatStatus({ members: [member({ agent_id: "agy:cc" })], owner: null, owner_since: null,
-      reserved_for: null, now, columns: 200 }, context(["agy:cc"]))).toBe("agy ●");
+      reserved_for: null, now, columns: 200 }, context(["agy:cc"]))).toBe("agy active");
   });
 
   test("transient interrupt indicators replace member state without changing the transcript", () => {
@@ -408,7 +408,7 @@ describe("chat status line", () => {
     expect(formatChatStatus({ ...base, interrupt_statuses: new Map([
       ["codex:aa", "interrupted"], ["claude:bb", "stopping"]
     ]) }, names)).toBe("codex holding · claude stopping");
-    expect(formatChatStatus(base, names)).toBe("codex holding · claude ○");
+    expect(formatChatStatus(base, names)).toBe("codex holding · claude standby");
     expect(formatChatStatus({
       ...base,
       busy_members: new Map([["claude:bb", { label: "working", since: minutesAgo(4), queued: 1 }]])
@@ -423,7 +423,7 @@ describe("chat status line", () => {
         ["codex:aa", { label: "working", since: minutesAgo(2), queued: 2 }],
         ["claude:bb", { label: null, since: null, queued: 1 }]
       ])
-    }, names)).toBe("codex holding · claude ○");
+    }, names)).toBe("codex holding · claude standby");
     expect(formatChatStatus({
       ...base,
       interrupt_statuses: new Map([["claude:bb", "stopping…"]]),
@@ -446,8 +446,16 @@ describe("chat status line", () => {
       },
       context(members.map((row: { agent_id: string }) => row.agent_id))
     );
-    expect(line).toBe("codex ● · claude ● · agy ●");
+    expect(line).toBe("codex active · claude active · +1");
     expect(line.length).toBeLessThan(36);
+  });
+
+  test("keeps overflow reachable even with long pinned names", () => {
+    const members = ["claude:a", "codex:b", "agy:c"].map(agent_id => member({ agent_id }));
+    const line = formatChatStatus({ members, owner: "claude:a", owner_since: null, reserved_for: "codex:b",
+      now, columns: 44 }, { ...context([]), name_of: id => `${id}-long-display-name` });
+    expect(line).toMatch(/… holding · .*… next · \+1$/);
+    expect(line.length).toBeLessThan(44);
   });
 
   test("bounds tiny terminals and wide or multiline names", () => {
@@ -2650,7 +2658,7 @@ test("chat shows an unreachable member in the footer and /who, and marks message
     identity: observerIdentity(), context_path: root, input, output, terminal: true, inline: true,
     color: false, history: 0, show_turn_events: false, poll_ms: 5 });
   try {
-    await until(() => bytes.includes("agy !"));
+    await until(() => bytes.includes("agy unreachable"));
     input.write("/who\r");
     await until(() => bytes.includes("Unreachable: agy"));
     await flush();
@@ -2848,7 +2856,7 @@ test.each([true, false])("roster overflow opens the full roster without changing
     expect(row).toBeGreaterThanOrEqual(0);
     const column = screen()[row].search(/\+\d/);
     input.write(`\u001b[<0;${column + 1};${row + 1}M`);
-    await until(() => bytes.includes("Footer: ● active"));
+    await until(() => bytes.includes(ROSTER_LEGEND));
     expect(bytes).toContain("codex:fixture-5");
     await flush();
     expect(screen().some(line => line.includes("keep this draft"))).toBe(true);

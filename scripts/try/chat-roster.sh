@@ -40,7 +40,7 @@ Use a terminal at roughly 60, 80, and 120 columns.
 The rule above the prompt shows the room path and [floor-keeper]. The bottom line
 shows members and a +N overflow where names do not fit. It does not show the
 keeper alias or a reconfirm count. In /who, both Claude IDs are visible, the one
-parked member says standby, and the roster glyph legend explains the footer.
+parked member says standby, and the footer explains how to reach the rest.
 Open slash completion and check the blank row before choices. If you attach with
 tt chat --mouse, clicking +N opens the same roster without discarding a draft.
 Fail if the footer hides the keeper by taking over the rule, renames two members

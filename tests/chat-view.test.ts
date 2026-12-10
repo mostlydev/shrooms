@@ -709,6 +709,39 @@ test.each([60, 80, 120])("room bar and roster fit %i columns with keeper and fou
   }
 });
 
+test.each([60, 80, 120])("roster states stay recognizable without color at %i columns", columns => {
+  const now = new Date("2026-12-10T12:00:00Z");
+  const fresh = now.toISOString();
+  const members = [
+    { agent_id: "a", last_seen_at: fresh },
+    { agent_id: "b", last_seen_at: fresh },
+    { agent_id: "c", last_seen_at: fresh, standby_transport: "manual" },
+    { agent_id: "d", last_seen_at: fresh, wakeable: false },
+    { agent_id: "e", last_seen_at: fresh },
+    { agent_id: "f", last_seen_at: "2026-12-10T11:55:00Z" },
+    { agent_id: "g", last_seen_at: fresh, status: "inactive", process_liveness: "unknown" }
+  ].map(member => ({ status: "active", process_liveness: "alive", ...member }));
+  const status = { members, owner: "a", owner_since: null, reserved_for: "b", now, lost_members: [{ agent_id: "h" }] };
+  const base = { room_path: "/workspace", transcript: new ChatTranscript(),
+    format: { ...context, color: false, name_of: (id: string) => id },
+    status, draft: { line: "", cursor: 0 }, columns, rows: 24 };
+  for (const render of [renderInlinePanel, renderChatScreen]) {
+    const frame = render(base as never);
+    const footer = frame.lines.at(-1)!;
+    expect(footer).toContain("a holding · b next · c standby");
+    expect(footer).not.toContain("\u001b[");
+    expect(textWidth(footer)).toBeLessThan(columns);
+    if (columns === 120) {
+      expect(footer).toContain("d unreachable · e active · f idle · g away · h lost");
+      expect(frame.roster_overflow).toBeUndefined();
+    } else {
+      const hit = frame.roster_overflow!;
+      expect(hit).toBeDefined();
+      expect(chatRosterAt(frame, hit.start + 1, hit.row + 1)).toBe(true);
+    }
+  }
+});
+
 test("the room path uses tilde only inside home", () => {
   expect(displayRoomPath("/Users/operator", "/Users/operator")).toBe("~");
   expect(displayRoomPath("/Users/operator/dev/shrooms", "/Users/operator")).toBe("~/dev/shrooms");
