@@ -11,8 +11,22 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.6] — 2026-12-10
+
+Full notes: [`docs/releases/0.51.6.md`](docs/releases/0.51.6.md).
+
+### Changed
+
+- `tt up` opens chat in the calling pane as soon as the agent panes exist, instead of waiting for every agent start to return. Start results and launch failures appear in chat as they arrive. Room-wide operator messages written after the panes are ready remain available to the newly started harness when it checks in. Directed messages are not replayed to additional recipients. `--timeout`, `--json`, a pipe, a harness shell, `--new-tab` and `--new-workspace` still wait for the starts before finishing.
+- The `tt chat` footer spells out each member's state (active, standby, away, idle, unreachable, lost) in words, so it reads without colour or a glyph key. The stick holder and next member stay first, and `+N` still opens `/who`.
+- `/goals` in `tt chat` opens the list and the selected goal under a faint labelled rule, such as `─ Goals · 2 open · ○ open · ✓ done … ─` and `─ G29 · ○ open · details ─`. The list and the reader share one height, so the rule stays on the same row through Enter, Esc and refreshes, and the drawer no longer looks as if it closed into the transcript.
+
 ### Fixed
 
+- Launch catch-up and native wake delivery preserve message recipient scope.
+- Chat distinguishes different sessions of the same harness in membership history, so kicking one and later losing another no longer looks like the same session left twice. Live roster names and mention routing are unchanged.
+- A live member between parked waits, or one that reads through a harness hook, has messages held for the next check-in and reports `pending`. A live member nothing can wake that has never checked in is labeled `unreachable` in the footer, and `/who` explains the remedy. The `!` marker is in the message header, not the footer, and changes when a receipt arrives. Sending to a member whose process has ended can also report `unreachable`. Room state reports `wakeable` and `checks_in` for current members.
+- Headless Codex workers can resolve the native binary through a minimal shell wrapper such as the Arch `openai-codex` package wrapper, without running the wrapper. Shrooms requires explicit argument forwarding and accepts the package’s optional update-notice setting. Wrappers with other fixed arguments, settings, or shell logic are skipped in favour of the next `PATH` entry.
 - The shipped rooms skills now explain how to track, verify, and close goals with evidence, distinguish partial work from completion, and correctly describe which items can need review after a room resumes.
 
 ## [0.51.5] — 2026-12-08
@@ -1734,6 +1748,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.6]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.6
 [0.51.5]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.5
 [0.51.4]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.4
 [0.51.3]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.3
