@@ -1091,6 +1091,10 @@ export class TalkingStickService {
       }
       const recoveryCredential = joiningObserver ? undefined
         : this.issueRecoveryCredential(freshRoom.room_id, input.agent_id, joinMetadata, timestamp);
+      const latestCursor = (phase === "closing" ? this.roomDown.parkCursor(freshRoom.room_id, input.agent_id) : undefined)
+        ?? this.latestEventSeq(freshRoom.room_id);
+      const cursor = joiningObserver ? latestCursor
+        : this.launchCatchupCursor(freshRoom.room_id, joinMetadata.harness_name, input.agent_id, latestCursor, joinMetadata);
       const warning = joinWarnings(
         roomSelection.warning,
         movedFrom.length > 0
@@ -1118,8 +1122,7 @@ export class TalkingStickService {
         requested_path: resolved.requested_path,
         workspace_root: resolved.workspace_root,
         joined_existing_room: roomSelection.joinedExistingRoom,
-        cursor_event_seq: (phase === "closing" ? this.roomDown.parkCursor(freshRoom.room_id, input.agent_id) : undefined)
-          ?? this.latestEventSeq(freshRoom.room_id),
+        cursor_event_seq: cursor,
         warning,
         members,
         policy: { ...this.policy },
@@ -2292,6 +2295,9 @@ export class TalkingStickService {
           input.agent_id
         );
 
+      // A launch catchup wake is queued after standby's epoch reset, so the
+      // reset cannot drop the operator messages this agent joined too late to see.
+      this.replayLaunchCatchup(input.room_id, input.agent_id);
       const wakeTransports = this.usableNativeWakeEndpoints(input.room_id, member)
         // A registered Desktop thread may be unknown to the local Codex CLI.
         // Keep trying delivery, but do not promise an idle wake after that
@@ -10362,6 +10368,91 @@ export class TalkingStickService {
     return Number(result.lastInsertRowid);
   }
 
+  // How long a launch window keeps replaying operator messages to agents that
+  // have not joined yet. The next tt up for the room replaces it sooner.
+  private static readonly LAUNCH_CATCHUP_MS = 15 * 60_000;
+  // The start call is already in flight when the window is armed, so the
+  // launched process can be a few seconds older than armed_at. An unrelated
+  // session of the same harness is older than this and must not take the replay.
+  private static readonly LAUNCH_CATCHUP_GRACE_MS = 15_000;
+
+  armLaunchCatchup(input: { room_id: string; from_seq: number; harnesses: readonly string[] }): void {
+    assertEventCursor(input.from_seq);
+    const harnesses = [...new Set(input.harnesses.filter((harness) => harness.trim().length > 0))];
+    this.writeTransaction(() => {
+      this.requireRoom(input.room_id);
+      if (harnesses.length === 0) {
+        this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(input.room_id);
+        return;
+      }
+      this.db.prepare(`INSERT INTO launch_catchup (room_id, from_seq, harnesses_json, armed_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(room_id) DO UPDATE SET from_seq = excluded.from_seq,
+          harnesses_json = excluded.harnesses_json, armed_at = excluded.armed_at`)
+        .run(input.room_id, input.from_seq, JSON.stringify(harnesses), this.now().toISOString());
+    });
+  }
+
+  // The launched harness's own new process, not whichever same-named session
+  // joins first. Room-wide operator messages typed after the panes were ready
+  // are still unread for that process.
+  private launchCatchupCursor(roomId: string, harness: string | null, agentId: AgentId, latest: number, metadata: ProcessMetadata): number {
+    if (!harness) return latest;
+    const row = this.db.prepare<[string], { from_seq: number; harnesses_json: string; armed_at: string }>(
+      "SELECT from_seq, harnesses_json, armed_at FROM launch_catchup WHERE room_id = ?"
+    ).get(roomId);
+    if (!row) return latest;
+    const armed = Date.parse(row.armed_at);
+    if (!Number.isFinite(armed) || this.now().getTime() - armed > TalkingStickService.LAUNCH_CATCHUP_MS) {
+      this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(roomId);
+      return latest;
+    }
+    let harnesses: unknown;
+    try { harnesses = JSON.parse(row.harnesses_json); } catch { return latest; }
+    if (!Array.isArray(harnesses) || !harnesses.includes(harness)) return latest;
+    if (!this.launchCatchupOwns(metadata, armed)) return latest;
+    const events = this.db.prepare<[string, number], { event_seq: number }>(
+      `SELECT event_seq FROM room_events
+       WHERE room_id = ? AND event_seq > ? AND event_type = 'message_sent'
+         AND from_agent_id LIKE 'human:%' AND to_agent_id IS NULL
+       ORDER BY event_seq`
+    ).all(roomId, row.from_seq);
+    const remaining = harnesses.filter((name) => name !== harness);
+    if (remaining.length === 0) this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(roomId);
+    else this.db.prepare("UPDATE launch_catchup SET harnesses_json = ? WHERE room_id = ?")
+      .run(JSON.stringify(remaining), roomId);
+    if (events.length === 0) return latest;
+    const insert = this.db.prepare("INSERT OR IGNORE INTO launch_catchup_events (room_id, agent_id, event_seq) VALUES (?, ?, ?)");
+    const receipt = this.db.prepare("INSERT OR IGNORE INTO native_event_receipts (room_id, agent_id, event_seq) VALUES (?, ?, ?)");
+    for (const event of events) {
+      insert.run(roomId, agentId, event.event_seq);
+      receipt.run(roomId, agentId, event.event_seq);
+    }
+    return events[0]!.event_seq - 1;
+  }
+
+  // True for the process this launch started. A session that was already
+  // running does not consume the harness slot.
+  private launchCatchupOwns(metadata: ProcessMetadata, armedMs: number): boolean {
+    const raw = metadata.harness_process_started_at ?? metadata.process_started_at;
+    const started = Date.parse(raw ?? "");
+    return Number.isFinite(started) && started >= armedMs - TalkingStickService.LAUNCH_CATCHUP_GRACE_MS;
+  }
+
+  private replayLaunchCatchup(roomId: string, agentId: AgentId): void {
+    const seqs = this.db.prepare<[string, string], { event_seq: number }>(
+      `SELECT e.event_seq FROM launch_catchup_events e
+       WHERE e.room_id = ? AND e.agent_id = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM native_event_receipts n
+           WHERE n.room_id = e.room_id AND n.agent_id = e.agent_id
+             AND n.event_seq = e.event_seq AND n.consumed_at IS NOT NULL
+         )
+       ORDER BY e.event_seq`
+    ).all(roomId, agentId);
+    for (const row of seqs) this.queueNativeWake(roomId, agentId, "message", null, row.event_seq);
+  }
+
   private queueStandbyWake(roomId: string, agentId: AgentId): void {
     this.db
       .prepare(
@@ -10879,6 +10970,8 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM room_blockers WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_events WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_members WHERE room_id = ?").run(roomId);
+    this.db.prepare("DELETE FROM launch_catchup_events WHERE room_id = ?").run(roomId);
+    this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(roomId);
     this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
     this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);

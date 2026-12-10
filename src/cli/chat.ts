@@ -248,6 +248,10 @@ export interface ChatSessionOptions {
   inline?: boolean;
   /** Timing and clock overrides for visible-while-active message reading. */
   read_presence?: ChatReadTrackerOptions;
+  /** Shown once when tt up opens chat before agent starts have settled. */
+  launch_notice?: string;
+  /** Agent outcomes that arrive while this console is open. */
+  launch_status?: AsyncIterable<{ agent: string; state: string; detail: string }>;
 }
 
 // Native terminal scrollback owns wheel scrolling and selection. --fullscreen
@@ -294,7 +298,8 @@ export function describeChatDelivery(delivery: MessageDelivery): string {
 
 export async function handleChatCommand(
   runtime: Runtime,
-  parsed: ParsedCommand
+  parsed: ParsedCommand,
+  launch?: { launch_notice?: string; launch_status?: ChatSessionOptions["launch_status"] }
 ): Promise<void> {
   if (parsed.options.get("theme") === true) throw new Error("--theme needs lantern, tide or dusk.");
   const agentId = getStringOption(parsed, "agent");
@@ -333,7 +338,9 @@ export async function handleChatCommand(
     mouse: hasOption(parsed, "no-mouse") ? false : hasOption(parsed, "mouse") ? true : undefined,
     inline: chatInlineEnabled(parsed),
     herdr: herdr ? { pane_id: herdr.pane_id, runner: createSystemHerdrRunner(),
-      socket_path: process.env.HERDR_SOCKET_PATH?.trim() || undefined } : undefined
+      socket_path: process.env.HERDR_SOCKET_PATH?.trim() || undefined } : undefined,
+    launch_notice: launch?.launch_notice,
+    launch_status: launch?.launch_status
   });
 }
 
@@ -3463,6 +3470,22 @@ export async function runChatSession(
     print(
       "Type to message the room, @agent anywhere in the text to message matching agents, /help for commands."
     );
+    if (options.launch_notice) print(options.launch_notice, "info");
+    if (options.launch_status) {
+      const status = options.launch_status;
+      void (async () => {
+        try {
+          for await (const update of status) {
+            if (closed) return;
+            const kind: ChatNoticeKind = update.state === "failed" || update.state === "blocked" || update.state === "ambiguous"
+              ? "error"
+              : update.state === "confirmed" || update.state === "joined_unverified" || update.state === "started"
+                ? "ok" : "info";
+            print(`${update.agent}: ${update.state} — ${update.detail}`, kind);
+          }
+        } catch { /* The launch feed closed. */ }
+      })();
+    }
 
     const head = runtime.commands.getLatestEventSeq({ room_id: roomId });
     const historyEvents =

@@ -344,6 +344,10 @@ export class TalkingStickCommands {
     return this.service.globalEventSeq();
   }
 
+  armLaunchCatchup(input: { room_id: string; from_seq: number; harnesses: readonly string[] }): void {
+    this.service.armLaunchCatchup(input);
+  }
+
   summarizeRoomActivity(agentId: string, rooms: Array<{ room_id: string; after_event_seq: number }>) {
     return this.service.summarizeRoomActivity({ agent_id: agentId, rooms });
   }

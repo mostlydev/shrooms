@@ -3,6 +3,7 @@ import {
   deriveHumanCliIdentity,
   type DerivedIdentity
 } from "../index.js";
+import type { ProcessInspector } from "../process-utils.js";
 import { resolveDatabasePath } from "../db.js";
 import { resolveDataDir } from "../config.js";
 import { openSqlite } from "../sqlite.js";
@@ -173,11 +174,14 @@ export function shouldUseOperatorOverride(
 }
 
 export function isKnownHarnessCliEnv(
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  // A substituted environment is the whole simulation. Walking the live
+  // process tree would make a suite inside a harness look like that harness.
+  inspector?: ProcessInspector
 ): boolean {
   if (env.TT_HARNESS_AGENT_ID?.trim()) {
     return true;
   }
 
-  return deriveHarnessCliIdentity({ env }) !== null;
+  return deriveHarnessCliIdentity({ env, ...(inspector ? { inspector } : {}) }) !== null;
 }

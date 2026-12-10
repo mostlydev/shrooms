@@ -1,10 +1,14 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { runChatSession } from "../src/cli/chat.js";
 import { handleUpCommand, renderPlan, renderResult } from "../src/cli/up.js";
 import { parseCommand } from "../src/cli/parser.js";
 import type { Runtime } from "../src/cli/runtime.js";
+import { deriveHumanCliIdentity } from "../src/identity.js";
+import { TalkingStickCommands, TalkingStickService } from "../src/index.js";
 import { acquireLaunchLock, readLaunchRecord, launchRecordPath, writeLaunchRecord } from "../src/launch-record.js";
 import { deriveHarnessCliIdentity } from "../src/identity.js";
 import { proveMemberInPane } from "../src/launch-identity.js";
@@ -297,27 +301,32 @@ describe("tt up execution", () => {
     }
   );
 
-  test("tt up opens chat in the invoking pane after releasing the launch lock", async () => {
+  test("tt up opens chat while the launch lock is still held, then releases it", async () => {
     const { herdr, repo, home, bin, dataDir } = setup();
     const runtime = { commands: {
       listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1" }] }),
       getRoomState: () => ({ members: herdr.members() })
     } } as unknown as Runtime;
     const started: Array<{ path: string; room: string }> = [];
+    let heldWhileChat = false;
     const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     try {
       await handleUpCommand(runtime, parseCommand(["up", "--agents", "claude", "--path", repo, "--text"]), {
         env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
         homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
         stdinIsTTY: true, stdoutIsTTY: true,
-        startLocalChat: async (_runtime, contextPath, roomId) => {
-          const unlock = acquireLaunchLock(dataDir, repo, { timeoutMs: 0 });
-          unlock();
+        startLocalChat: async (_runtime, contextPath, roomId, launch) => {
+          try { acquireLaunchLock(dataDir, repo, { timeoutMs: 0 })(); }
+          catch { heldWhileChat = true; }
           started.push({ path: contextPath, room: roomId });
+          await launch?.settled;
         }
       });
     } finally { stdout.mockRestore(); }
+    expect(heldWhileChat).toBe(true);
     expect(started).toEqual([{ path: repo, room: "room-1" }]);
+    const unlock = acquireLaunchLock(dataDir, repo, { timeoutMs: 0 });
+    unlock();
     expect(herdr.calls.some((call) => call[0] === "pane" && call[1] === "run")).toBe(false);
   });
 
@@ -880,7 +889,10 @@ describe("chat handover", () => {
         homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
         stdinIsTTY: options.tty ?? true, stdoutIsTTY: options.tty ?? true,
         sleep: async (ms) => { clock += ms; }, now: () => clock,
-        startLocalChat: async () => { chatStartedAt = clock; },
+        startLocalChat: async (_runtime, _contextPath, _roomId, launch) => {
+          chatStartedAt = clock;
+          await launch?.settled;
+        },
         ...(options.onResult ? { onResult: (value: WorkspaceLaunchResult) => { result = value; } } : {})
       });
     } finally { stdout.mockRestore(); stderr.mockRestore(); }
@@ -890,10 +902,10 @@ describe("chat handover", () => {
       json: () => JSON.parse(output.join("")) as WorkspaceLaunchResult, dataDir, repo };
   }
 
-  test("an agent that has not joined is reported as still starting and chat opens after the short window", async () => {
+  test("an agent that has not joined is reported as still starting and chat opens when the panes exist", async () => {
     const run = await up(["--agents", "claude,codex", "--text"], { never: ["codex"] });
     expect(run.clock).toBe(CHAT_HANDOVER_MS);
-    expect(run.chatStartedAt).toBe(CHAT_HANDOVER_MS);
+    expect(run.chatStartedAt).toBe(0);
     expect(run.exitCode).toBeUndefined();
     expect(run.progress).toContain("[tt up] Waiting for joins (up to 15s, then chat opens): chat ready, claude started, codex started.");
     expect(run.progress).toContain("[tt up] codex: started in pane w1:p3; not joined yet. It will appear in chat when it joins.");
@@ -920,7 +932,7 @@ describe("chat handover", () => {
       unverified: ["codex"], members: (herdr, clock) => (clock < 4_000 ? [] : herdr.members())
     });
     expect(run.clock).toBe(4_000);
-    expect(run.chatStartedAt).toBe(4_000);
+    expect(run.chatStartedAt).toBe(0);
     expect(run.exitCode).toBeUndefined();
   });
 
@@ -941,8 +953,8 @@ describe("chat handover", () => {
     expect(run.output).toContain("Herdr no longer reports an agent in pane w1:p2");
     expect(run.output).not.toContain("still starting");
     expect(run.exitCode).toBe(1);
-    // Chat still opens; the failure is reported, not hidden.
-    expect(run.chatStartedAt).toBe(CHAT_HANDOVER_MS);
+    // Chat opens as soon as the pane exists; the failure is reported, not hidden.
+    expect(run.chatStartedAt).toBe(0);
   });
 
   test("a failed start stays a failure", async () => {
@@ -958,7 +970,8 @@ describe("chat handover", () => {
       await handleUpCommand(runtime, parseCommand(["up", "--path", repo, "--agents", "claude,codex", "--text"]), {
         env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
         homeDir: home, runner: herdr.runner, readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
-        stdinIsTTY: true, stdoutIsTTY: true, sleep: async () => {}, now: () => 0, startLocalChat: async () => {}
+        stdinIsTTY: true, stdoutIsTTY: true, sleep: async () => {}, now: () => 0,
+        startLocalChat: async (_runtime, _contextPath, _roomId, launch) => { await launch?.settled; }
       });
     } finally { stdout.mockRestore(); stderr.mockRestore(); }
     expect(process.exitCode).toBe(1);
@@ -982,6 +995,130 @@ describe("chat handover", () => {
     else expect(run.output).toContain("no verified join within 120s");
     expect(run.output).not.toContain("still starting");
     if (!onResult) expect(run.exitCode).toBe(1);
+  });
+
+  test("a hanging start lets the composer send before it returns, then shows the outcome", async () => {
+    const { herdr, repo, home, bin, dataDir } = setup();
+    const service = new TalkingStickService({ dataDir });
+    const runtime = { commands: new TalkingStickCommands(service), close: () => service.close() };
+    let releaseCodex: (() => void) | undefined;
+    let codexSettled = false;
+    const output: string[] = [];
+    let clock = 0;
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => { output.push(String(chunk)); return true; });
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await handleUpCommand(runtime, parseCommand(["up", "--path", repo, "--agents", "claude,codex", "--text"]), {
+        env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_WORKSPACE_ID: "w1" },
+        homeDir: home, runner: herdr.runner,
+        startRunner: async (args, options) => {
+          if (args[args.indexOf("--kind") + 1] === "codex") {
+            await new Promise<void>((resolve) => {
+              releaseCodex = resolve;
+              options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+            if (options?.signal?.aborted) throw new Error("aborted");
+            codexSettled = true;
+          }
+          return herdr.runner(args);
+        },
+        readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
+        stdinIsTTY: true, stdoutIsTTY: true,
+        // Yield so the chat session can read a line while join polling runs.
+        sleep: async (ms) => { clock += ms; await new Promise((resolve) => setTimeout(resolve, 0)); },
+        now: () => clock,
+        startLocalChat: async (_runtime, contextPath, roomId, launch) => {
+          const input = new PassThrough();
+          const shown: string[] = [];
+          const chatOutput = new PassThrough();
+          chatOutput.on("data", (chunk) => shown.push(String(chunk)));
+          const session = runChatSession({
+            runtime, identity: deriveHumanCliIdentity({ agentId: "human:operator" }),
+            context_path: contextPath, room_id: roomId, input, output: chatOutput,
+            terminal: false, color: false, history: 20, show_turn_events: false, poll_ms: 20,
+            launch_notice: "Starting claude, codex.", launch_status: launch?.updates
+          });
+          input.write("hold this for codex\n");
+          await vi.waitFor(() => {
+            const body = service.db.prepare<[], { payload_json: string | null }>(
+              "SELECT payload_json FROM room_events WHERE event_type = 'message_sent'"
+            ).all().map((row) => row.payload_json ?? "").join("\n");
+            expect(body).toContain("hold this for codex");
+          });
+          expect(codexSettled).toBe(false);
+          const message = service.db.prepare<[], { event_seq: number }>(
+            "SELECT event_seq FROM room_events WHERE event_type = 'message_sent' ORDER BY event_seq DESC LIMIT 1"
+          ).get()!;
+          const older = service.joinPath({
+            agent_id: "codex:already", context_path: contextPath,
+            process_metadata: {
+              harness_name: "codex", session_kind: "harness_cli", harness_session_id: "already",
+              harness_process_started_at: "2020-01-01T00:00:00.000Z"
+            }
+          });
+          expect(older.cursor_event_seq).toBeGreaterThanOrEqual(message.event_seq);
+          const joined = service.joinPath({
+            agent_id: "codex:slow", context_path: contextPath,
+            process_metadata: {
+              harness_name: "codex", session_kind: "harness_cli", harness_session_id: "slow",
+              harness_process_started_at: new Date().toISOString()
+            }
+          });
+          expect(joined.cursor_event_seq).toBeLessThan(message.event_seq);
+          const replay = await service.waitForEvents({
+            agent_id: joined.agent_id, room_id: roomId, after_event_seq: joined.cursor_event_seq,
+            target_agent_id: "any", max_wait_ms: 0
+          });
+          expect(replay.events.some((event) => event.payload?.body === "hold this for codex")).toBe(true);
+          releaseCodex?.();
+          await vi.waitFor(() => expect(shown.join("")).toContain("codex:"));
+          input.write("/quit\n");
+          await session;
+        }
+      });
+    } finally {
+      stdout.mockRestore();
+      stderr.mockRestore();
+      service.close();
+    }
+    expect(codexSettled).toBe(true);
+    expect(output.join("")).toContain("— launched");
+    process.exitCode = undefined;
+  });
+
+  test("a launch failure while chat is open is shown there and does not abandon the console", async () => {
+    const { herdr, repo, home, bin, dataDir } = setup();
+    let releaseCodex: (() => void) | undefined;
+    const runtime = { commands: {
+      listRooms: () => ({ rooms: [{ canonical_path: repo, room_id: "room-1" }] }),
+      getRoomState: () => ({ members: [] })
+    } } as unknown as Runtime;
+    const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    try {
+      await handleUpCommand(runtime, parseCommand(["up", "--path", repo, "--agents", "claude,codex", "--text"]), {
+        env: { PATH: bin, TALKING_STICK_DATA_DIR: dataDir, HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_WORKSPACE_ID: "w1" },
+        homeDir: home, runner: herdr.runner,
+        startRunner: async (args, options) => {
+          if (args[args.indexOf("--kind") + 1] === "codex") {
+            await new Promise<void>((resolve) => {
+              releaseCodex = resolve;
+              options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          }
+          return herdr.runner(args);
+        },
+        readStartTime: (pid) => herdr.startTimes.get(pid) ?? null,
+        stdinIsTTY: true, stdoutIsTTY: true, sleep: async () => { throw new Error("roster exploded"); }, now: () => 0,
+        startLocalChat: async (_runtime, _contextPath, _roomId, launch) => {
+          releaseCodex?.();
+          const lines: string[] = [];
+          for await (const update of launch!.updates) lines.push(`${update.agent}: ${update.state} — ${update.detail}`);
+          expect(lines.join("\n")).toContain("launch: failed — roster exploded");
+        }
+      });
+    } finally { stdout.mockRestore(); stderr.mockRestore(); }
+    expect(process.exitCode).toBeUndefined();
   });
 });
 

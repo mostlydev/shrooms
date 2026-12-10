@@ -1041,6 +1041,23 @@ const migrations: Migration[] = [
       ON room_events (room_id, event_type, event_seq);
     CREATE INDEX IF NOT EXISTS room_events_room_created_idx
       ON room_events (room_id, created_at);`
+  }, {
+    id: 61,
+    name: "launch_catchup",
+    // Operator messages typed while tt up is still starting agents. A launched
+    // harness that joins later reads from just before the first one, once.
+    up: `CREATE TABLE launch_catchup (
+      room_id TEXT PRIMARY KEY REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      from_seq INTEGER NOT NULL,
+      harnesses_json TEXT NOT NULL,
+      armed_at TEXT NOT NULL
+    );
+    CREATE TABLE launch_catchup_events (
+      room_id TEXT NOT NULL REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,
+      event_seq INTEGER NOT NULL,
+      PRIMARY KEY (room_id, agent_id, event_seq)
+    );`
   }
 ];
 
