@@ -68,6 +68,7 @@ import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
 import type { WakeTransport } from "./wake.js";
 import {
   NATIVE_WAKE_TRANSPORTS,
+  eventInNativeRecipientScope,
   formatNativeWakeText,
   formatKeeperDigestText,
   formatNativeEventText,
@@ -478,6 +479,26 @@ export type HarnessProcessKind = "single_session" | "shared_host";
 const UNFENCED_WAKE_RECEIPT = `NOT EXISTS (SELECT 1 FROM native_delivery_batches mb, json_each(mb.event_seqs_json) mj
   WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq
     AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`;
+
+// An event e within recipient n.agent_id's delivery scope for member wakes.
+const WAKE_EVENT_IN_SCOPE_SQL = `(
+  e.event_type NOT IN ('message_sent', 'pass', 'down_requested', 'worker_approval_denied')
+  OR (e.event_type IN ('pass', 'down_requested', 'worker_approval_denied') AND e.to_agent_id = n.agent_id)
+  OR (e.event_type = 'message_sent' AND (
+    e.to_agent_id = n.agent_id
+    OR (e.to_agent_id IS NULL AND (
+      e.payload_json IS NULL OR (
+        json_valid(e.payload_json)
+        AND json_type(e.payload_json, '$.in_reply_to') IS NULL
+        AND (
+          json_type(e.payload_json, '$.recipients') IS NULL
+          OR (json_type(e.payload_json, '$.recipients') = 'array'
+            AND EXISTS (SELECT 1 FROM json_each(e.payload_json, '$.recipients') WHERE value = n.agent_id))
+        )
+      )
+    ))
+  ))
+)`;
 
 /** The process fields a liveness reading of a member depends on. */
 function livenessIdentity(member: RoomMemberRow): string {
@@ -4253,7 +4274,9 @@ export class TalkingStickService {
       // A new server generation is offered what the last one never got:
       // unread work outside every fenced batch.
       if (input.transport === "server" && this.db.prepare(`SELECT 1 FROM native_event_receipts n
-        WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND ${UNFENCED_WAKE_RECEIPT} LIMIT 1`)
+        JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
+        WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+          AND ${UNFENCED_WAKE_RECEIPT} AND ${WAKE_EVENT_IN_SCOPE_SQL} LIMIT 1`)
         .get(input.room_id, input.agent_id)) {
         this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 1, wake_reason = COALESCE(wake_reason, 'message')
           WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND awaiting_wait = 0`).run(input.room_id, input.agent_id);
@@ -7155,11 +7178,15 @@ export class TalkingStickService {
         return null;
       }
       const endpoints = this.usableNativeWakeEndpoints(row.room_id, member);
-      const event = this.db.prepare<[number], { from_agent_id: string | null; created_at: string }>(
-        "SELECT from_agent_id, created_at FROM room_events WHERE event_seq = ?"
-      ).get(row.event_seq);
+      const event = this.db.prepare<[number, string], RoomEventRow>(
+        "SELECT * FROM room_events WHERE event_seq = ? AND room_id = ?"
+      ).get(row.event_seq, row.room_id);
       if (!event || this.now().getTime() - Date.parse(event.created_at) > 60_000) {
         finish({ outcome: "failed", error: "interrupt_expired" });
+        return null;
+      }
+      if (!this.isEventInWakeRecipientScope(event, row.agent_id)) {
+        finish({ outcome: "failed", error: "interrupt_out_of_scope" });
         return null;
       }
       const text = formatNativeWakeText({ reason: "interrupt",
@@ -7216,6 +7243,7 @@ export class TalkingStickService {
       const steer = Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
         JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+          AND ${WAKE_EVENT_IN_SCOPE_SQL}
           AND e.event_type = 'message_sent' AND (e.from_agent_id LIKE 'human:%' OR json_extract(e.payload_json, '$.resolves') IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
             WHERE b.room_id = n.room_id AND b.agent_id = n.agent_id AND j.value = n.event_seq
@@ -7237,12 +7265,15 @@ export class TalkingStickService {
         return null;
       }
       if (!endpoints.some((row) => row.wake_pending && !row.awaiting_wait)) return null;
-      // An envelope already handed to a queue or server stays fenced:
-      // no wake re-offers it across standby or generation changes.
-      const pending = (fenced: boolean) => Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
+      // An envelope already handed to a queue or server stays fenced, and an
+      // out-of-scope receipt never wakes a non-recipient.
+      const hasAnyUnread = Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
+        WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL LIMIT 1`).get(roomId, agentId));
+      const hasEligibleUnread = Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
+        JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
-        AND ${fenced ? "NOT " : ""}${UNFENCED_WAKE_RECEIPT} LIMIT 1`).get(roomId, agentId));
-      if (pending(true) && !pending(false)) {
+          AND ${UNFENCED_WAKE_RECEIPT} AND ${WAKE_EVENT_IN_SCOPE_SQL} LIMIT 1`).get(roomId, agentId));
+      if (hasAnyUnread && !hasEligibleUnread) {
         this.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 0 WHERE room_id = ? AND agent_id = ?").run(roomId, agentId);
         return null;
       }
@@ -7367,11 +7398,13 @@ export class TalkingStickService {
   }
 
   private steeringText(batch: SteeringBatch): { text: string; seqs: number[] } | undefined {
-    const events = this.db.prepare(`SELECT e.* FROM native_event_receipts n JOIN room_events e
+    const events = (this.db.prepare(`SELECT e.* FROM native_event_receipts n JOIN room_events e
       ON e.room_id = n.room_id AND e.event_seq = n.event_seq
       WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+        AND ${WAKE_EVENT_IN_SCOPE_SQL}
         AND n.event_seq IN (SELECT value FROM json_each(?)) ORDER BY n.event_seq`)
-      .all(batch.room_id, batch.agent_id, batch.event_seqs_json) as RoomEventRow[];
+      .all(batch.room_id, batch.agent_id, batch.event_seqs_json) as RoomEventRow[])
+      .filter((row) => this.isEventInWakeRecipientScope(row, batch.agent_id));
     if (!events.length) return;
     const text = formatNativeEventText({ token: batch.token, room_id: batch.room_id,
       path: this.requireRoom(batch.room_id).canonical_path, recipient: batch.agent_id,
@@ -7551,7 +7584,9 @@ export class TalkingStickService {
 
   private hasQueueableCodexEvent(roomId: string, agentId: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM native_event_receipts n
-      WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND ${UNFENCED_WAKE_RECEIPT} AND NOT EXISTS (
+      JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
+      WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+        AND ${UNFENCED_WAKE_RECEIPT} AND ${WAKE_EVENT_IN_SCOPE_SQL} AND NOT EXISTS (
         SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
         WHERE b.room_id = n.room_id AND b.agent_id = n.agent_id AND j.value = n.event_seq
           AND b.source = 'codex_hook' AND b.acknowledged_at IS NULL AND b.created_at > ?)
@@ -7619,9 +7654,10 @@ export class TalkingStickService {
             recovered.push(replay.text);
           }
         }
-        const events = this.db.prepare(`SELECT e.* FROM room_events e JOIN native_event_receipts n
+        const events = (this.db.prepare(`SELECT e.* FROM room_events e JOIN native_event_receipts n
           ON n.room_id = e.room_id AND n.event_seq = e.event_seq
           WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND e.event_seq > ?
+            AND ${WAKE_EVENT_IN_SCOPE_SQL}
             AND NOT EXISTS (
               SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
               WHERE b.room_id = n.room_id AND b.agent_id = n.agent_id AND j.value = n.event_seq
@@ -7634,7 +7670,8 @@ export class TalkingStickService {
                     AND i.status IN ('dispatching', 'queued', 'woken', 'steered', 'ambiguous')))))
             ) AND ${UNFENCED_WAKE_RECEIPT} ORDER BY e.event_seq LIMIT 32`)
           .all(member.room_id, member.agent_id, activity.last_hook_event_seq,
-            new Date(this.now().getTime() - 5 * 60_000).toISOString()) as RoomEventRow[];
+            new Date(this.now().getTime() - 5 * 60_000).toISOString()) as RoomEventRow[])
+          .filter((row) => this.isEventInWakeRecipientScope(row, member.agent_id));
         pending.push(...events.map(event => ({ member, event })));
       }
       const selected = pending.sort((a, b) => a.event.event_seq - b.event.event_seq).slice(0, 32);
@@ -7686,20 +7723,22 @@ export class TalkingStickService {
     // already held for a Codex queue or server write.
     const fenced = this.db.prepare(`SELECT 1 FROM native_event_receipts n WHERE n.room_id = ? AND n.agent_id = ?
       AND n.event_seq = ? AND NOT ${UNFENCED_WAKE_RECEIPT}`);
-    const rows = exactSeqs
+    const rows = (exactSeqs
       ? exactSeqs.map(seq => this.db.prepare<[number, string], RoomEventRow>(
           "SELECT * FROM room_events WHERE event_seq = ? AND room_id = ?").get(seq, roomId))
           .filter((row): row is RoomEventRow => !!row && !fenced.get(roomId, agentId, row.event_seq))
       : this.db.prepare<[string, string, string], RoomEventRow>(`SELECT e.* FROM room_events e
           JOIN native_event_receipts n ON n.event_seq = e.event_seq AND n.room_id = e.room_id
           WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+            AND ${WAKE_EVENT_IN_SCOPE_SQL}
             AND NOT EXISTS (SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
               WHERE b.room_id = n.room_id AND b.agent_id = n.agent_id AND j.value = n.event_seq
                 AND b.source = 'codex_hook' AND b.acknowledged_at IS NULL AND b.created_at > ?)
             AND ${UNFENCED_WAKE_RECEIPT}
           ORDER BY e.event_seq LIMIT ${NATIVE_EVENT_MAX_COUNT + (managed ? 0 : 1)}`)
-          .all(roomId, agentId, new Date(this.now().getTime() - 5 * 60_000).toISOString());
-    if (exactSeqs && !rows.length) return null;
+          .all(roomId, agentId, new Date(this.now().getTime() - 5 * 60_000).toISOString()))
+      .filter((row) => this.isEventInWakeRecipientScope(row, agentId));
+    if (!rows.length) return null;
     // Only piggyback on an ordinary managed wake that already has work.
     // Before that wake there is no receipt, batch or queued input for a denial.
     if (managed && !exactSeqs && rows.length && rows.length < NATIVE_EVENT_MAX_COUNT) {
@@ -7787,8 +7826,10 @@ export class TalkingStickService {
     // for those calls; revalidate membership and pending events inside below.
     const pendingForSession = this.db.prepare(`SELECT 1 FROM room_members m
       JOIN native_event_receipts n ON n.room_id = m.room_id AND n.agent_id = m.agent_id
+      JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
       WHERE m.room_id = ? AND m.harness_session_id = ? AND m.harness_name = ?
-        AND COALESCE(m.harness_host_id, m.host_id) = ? AND n.consumed_at IS NULL LIMIT 1`)
+        AND COALESCE(m.harness_host_id, m.host_id) = ? AND n.consumed_at IS NULL
+        AND ${WAKE_EVENT_IN_SCOPE_SQL} LIMIT 1`)
       .get(room.room_id, input.harness_session_id, input.harness, this.hostId);
     if (!pendingForSession) return null;
     return this.writeTransaction(() => {
@@ -7822,9 +7863,11 @@ export class TalkingStickService {
       if (outstanding) return null;
       const pending = this.db.prepare<[string, string], RoomEventRow>(`SELECT e.* FROM room_events e
         JOIN native_event_receipts n ON n.room_id = e.room_id AND n.event_seq = e.event_seq
-        WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND ${UNFENCED_WAKE_RECEIPT}
+        WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+          AND ${UNFENCED_WAKE_RECEIPT} AND ${WAKE_EVENT_IN_SCOPE_SQL}
         ORDER BY e.event_seq LIMIT 32`)
-        .all(room.room_id, member.agent_id);
+        .all(room.room_id, member.agent_id)
+        .filter((row) => this.isEventInWakeRecipientScope(row, member.agent_id));
       if (pending.length === 0) return null;
       const token = this.newDeliveryToken();
       const selected: RoomEventRow[] = [];
@@ -10415,6 +10458,11 @@ export class TalkingStickService {
       `SELECT event_seq FROM room_events
        WHERE room_id = ? AND event_seq > ? AND event_type = 'message_sent'
          AND from_agent_id LIKE 'human:%' AND to_agent_id IS NULL
+         AND (payload_json IS NULL OR (
+           json_valid(payload_json)
+           AND json_type(payload_json, '$.recipients') IS NULL
+           AND json_type(payload_json, '$.in_reply_to') IS NULL
+         ))
        ORDER BY event_seq`
     ).all(roomId, row.from_seq);
     const remaining = harnesses.filter((name) => name !== harness);
@@ -10439,9 +10487,33 @@ export class TalkingStickService {
     return Number.isFinite(started) && started >= armedMs - TalkingStickService.LAUNCH_CATCHUP_GRACE_MS;
   }
 
+  private isEventInWakeRecipientScope(row: RoomEventRow, agentId: AgentId): boolean {
+    if (row.event_type === "message_sent") {
+      if (row.to_agent_id !== null) return row.to_agent_id === agentId;
+      if (!row.payload_json) return true;
+      let payload: { recipients?: unknown; in_reply_to?: unknown };
+      try {
+        payload = JSON.parse(row.payload_json) as { recipients?: unknown; in_reply_to?: unknown };
+      } catch {
+        return false;
+      }
+      if (!payload || typeof payload !== "object") return false;
+      if (payload.in_reply_to !== undefined && payload.in_reply_to !== null) return false;
+      return eventInNativeRecipientScope(
+        { event_type: row.event_type, to_agent_id: row.to_agent_id, payload: payload as MessagePayload },
+        agentId
+      );
+    }
+    return eventInNativeRecipientScope(
+      { event_type: row.event_type, to_agent_id: row.to_agent_id, payload: null },
+      agentId
+    );
+  }
+
   private replayLaunchCatchup(roomId: string, agentId: AgentId): void {
-    const seqs = this.db.prepare<[string, string], { event_seq: number }>(
-      `SELECT e.event_seq FROM launch_catchup_events e
+    const rows = this.db.prepare<[string, string], RoomEventRow>(
+      `SELECT r.* FROM launch_catchup_events e
+       JOIN room_events r ON r.room_id = e.room_id AND r.event_seq = e.event_seq
        WHERE e.room_id = ? AND e.agent_id = ?
          AND NOT EXISTS (
            SELECT 1 FROM native_event_receipts n
@@ -10450,7 +10522,10 @@ export class TalkingStickService {
          )
        ORDER BY e.event_seq`
     ).all(roomId, agentId);
-    for (const row of seqs) this.queueNativeWake(roomId, agentId, "message", null, row.event_seq);
+    for (const row of rows) {
+      if (!this.isEventInWakeRecipientScope(row, agentId)) continue;
+      this.queueNativeWake(roomId, agentId, "message", null, row.event_seq);
+    }
   }
 
   private queueStandbyWake(roomId: string, agentId: AgentId): void {

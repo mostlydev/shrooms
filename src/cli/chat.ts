@@ -102,6 +102,8 @@ import { createChatIdentity, runningInsideHarness, type DerivedIdentity } from "
 import { describeCodexWakeError, shouldUseJson } from "./output.js";
 import {
   HUMAN_CHAT_SESSION_KIND,
+  type AgentId,
+
   type EventType,
   type MessageDelivery,
   type PathRoom,
@@ -114,6 +116,7 @@ import type { ChatRoomCompletion } from "./chat-view.js";
 import {
   formatRoomStrip,
   buildNameResolver,
+  trackMembershipNames,
   ROSTER_LEGEND,
   describeUnreachableRemedy,
   isHeldMember,
@@ -1456,6 +1459,12 @@ export async function runChatSession(
   let exitReason: string | null = null;
 
   const transcript = new ChatTranscript();
+  const membershipNames = trackMembershipNames();
+  const observeMembershipNames = (events: readonly RoomEvent[]) => {
+    const changed = membershipNames.add(events);
+    if (changed) transcript.invalidate();
+    return changed;
+  };
   const images = consoleState?.images ?? new ChatImages({ dataDir: resolveDataDir() });
   let editor: ChatInputController | null = null;
   let rl: readline.Interface | null = null;
@@ -1519,6 +1528,7 @@ export async function runChatSession(
   const formatContext = () => ({
     self_agent_id: selfId,
     name_of: nameOf,
+    membership_name_of: (id: AgentId) => membershipNames.name(id, nameOf),
     color: options.color,
     color_mode: terminalColorMode(),
     show_turn_events: showTurnEvents,
@@ -2026,6 +2036,7 @@ export async function runChatSession(
         historyExhausted = earlier.length < 100;
         hydrateReceipts(earlier);
         const visible = earlier.filter((event) => render(event) !== null);
+        observeMembershipNames(visible);
         transcript.prependEvents(visible, height, columns - 1, formatContext());
         if (visible.length) break;
       }
@@ -2369,6 +2380,7 @@ export async function runChatSession(
       const existing = new Set(transcript.historyRows(columns - 1, context).map(row => transcript.eventSeqForRow(row)));
       const events = [...before, ...after].filter(event => event.event_seq > clearedThrough && !existing.has(event.event_seq) && render(event) !== null);
       hydrateReceipts(events);
+      observeMembershipNames(events);
       transcript.prependEvents(events, height, columns - 1, context);
       if (!transcript.scrollToEvent(next.event_seq, height, columns - 1, context)) { closeUnreadReview(); return false; }
     }
@@ -2432,6 +2444,7 @@ export async function runChatSession(
         // Persist first: a failed write must leave the current view intact.
         clearedThrough = runtime.commands.clearHumanChat(identity, { room_id: roomId }).event_seq;
         transcript.clear();
+        membershipNames.clear();
         readTracker.resetVisible();
         inlinePinHistory.reset();
         nativeScrollLedger.reset();
@@ -3066,6 +3079,7 @@ export async function runChatSession(
         if (deliveryStates.get(event.event_seq)?.get(agent) !== "delivered") trackReceipt(event.event_seq, agent);
       }
     }
+    const membershipNamesChanged = observeMembershipNames([event]);
     if (render(event) !== null && isChatConversationActivity(event)) {
       if (startsChatConversation(previousConversationEvent, event) &&
           (!historyBefore || Date.parse(event.created_at) > Date.parse(historyBefore))) {
@@ -3124,6 +3138,8 @@ export async function runChatSession(
     else print(forMe && terminal ? `${line}\u0007` : line);
     if (inline && deliveryStates.has(event.event_seq)) inlineReceiptRows.set(event.event_seq, headerRow);
     lastPrinted = isMessage ? "message" : "system";
+    // Revise the existing visible rows too, without clearing native scrollback.
+    if (inline && membershipNamesChanged && !historical) onResize();
   };
 
   // The input controller inserts the marker and holds later keys until then.
@@ -3522,6 +3538,7 @@ export async function runChatSession(
       }
     }
     hydrateReceipts(historyEvents);
+    observeMembershipNames(historyEvents);
     for (const event of historyEvents) {
       printEvent(event, true);
     }

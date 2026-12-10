@@ -147,6 +147,28 @@ export function newDeliveryToken(): string {
 
 export const NATIVE_EVENT_MAX_COUNT = 32;
 
+export function eventInNativeRecipientScope(
+  event: Pick<RoomEvent, "event_type" | "to_agent_id" | "payload">,
+  recipient: string
+): boolean {
+  if (event.event_type === "message_sent") {
+    if (event.to_agent_id !== null) return event.to_agent_id === recipient;
+    const payload = event.payload as { recipients?: unknown } | null | undefined;
+    if (payload && payload.recipients !== undefined && payload.recipients !== null) {
+      return Array.isArray(payload.recipients) && payload.recipients.includes(recipient);
+    }
+    return true;
+  }
+  if (
+    event.event_type === "pass" ||
+    event.event_type === "down_requested" ||
+    event.event_type === "worker_approval_denied"
+  ) {
+    return event.to_agent_id === recipient;
+  }
+  return true;
+}
+
 // Compact, attributed plain text: an agent reads a two-line chat message for
 // a few dozen tokens instead of a JSON document. Every line of room content is
 // indented, so nothing a sender writes can start a line that looks like an
@@ -154,10 +176,11 @@ export const NATIVE_EVENT_MAX_COUNT = 32;
 export function formatNativeEventText(input: {
   token: string; room_id: string; path: string; recipient: string; events: RoomEvent[];
 }): string | null {
-  if (input.events.length === 0 || input.events.length > NATIVE_EVENT_MAX_COUNT) return null;
+  const scopedEvents = input.events.filter((event) => eventInNativeRecipientScope(event, input.recipient));
+  if (scopedEvents.length === 0 || scopedEvents.length > NATIVE_EVENT_MAX_COUNT) return null;
   const quote = (text: string) => text.replace(/\r\n?/g, "\n").replace(/\s+$/, "").split("\n").map((line) => `  ${line}`);
   const lines = [`[talking-stick] room ${input.path} · ack: tt ack ${input.token}`];
-  for (const event of input.events) {
+  for (const event of scopedEvents) {
     const payload = (event.payload ?? {}) as { body?: unknown; delivery_hint?: unknown; recipients?: unknown;
       request_id?: unknown; in_reply_to?: unknown; resolves?: unknown; keeper_alias?: unknown };
     const recipients = Array.isArray(payload.recipients) ? payload.recipients.filter((id): id is string => typeof id === "string") : [];
