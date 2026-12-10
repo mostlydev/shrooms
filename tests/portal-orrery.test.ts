@@ -5323,4 +5323,13 @@ test("Orrery controls use theme-derived tokens, tonal disabled states, single fo
   expect(destructiveIndex).toBeGreaterThan(sepIndex);
   const destructiveButtons = findAll([menu.children[destructiveIndex]!], hasClass("is-destructive"));
   expect(destructiveButtons.map(b => b._text)).toEqual(["Close room", "Delete room"]);
+
+  // Entry scale transforms shrink getBoundingClientRect(); clamping must use unscaled layout dimensions.
+  (menu as unknown as { offsetWidth: number; offsetHeight: number; getBoundingClientRect: () => { width: number; height: number } }).offsetWidth = 260;
+  (menu as unknown as { offsetWidth: number; offsetHeight: number; getBoundingClientRect: () => { width: number; height: number } }).offsetHeight = 140;
+  (menu as unknown as { getBoundingClientRect: () => { width: number; height: number } }).getBoundingClientRect = () => ({ width: 249.6, height: 134.4 });
+  t.byKey("room:room-a")!.listeners.contextmenu![0]!({ clientX: 1270, clientY: 880, preventDefault() {} });
+  // Mock viewport defaults to 1280x800: 1280 - 260 - 8 = 1012, 800 - 140 - 8 = 652.
+  expect(menu.styles.get("left")).toBe("1012px");
+  expect(menu.styles.get("top")).toBe("652px");
 });

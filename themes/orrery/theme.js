@@ -1828,11 +1828,14 @@
     var w = root.innerWidth || 800;
     var h = root.innerHeight || 640;
     var rect = typeof managementBox.getBoundingClientRect === "function" && managementBox.getBoundingClientRect();
+    // Use layout dimensions so an entry scale transform never under-clamps the viewport edge.
+    var menuW = Number(managementBox.offsetWidth) || rect?.width || 240;
+    var menuH = Number(managementBox.offsetHeight) || rect?.height || 96;
     var anchor = opener?.getBoundingClientRect?.();
     var x = anchor ? anchor.left + ui.manage.dx : ui.manage.x;
     var y = anchor ? anchor.top + ui.manage.dy : ui.manage.y;
-    var clampedX = Math.max(padding, Math.min(x, w - (rect?.width || 240) - padding));
-    var clampedY = Math.max(padding, Math.min(y, h - (rect?.height || 96) - padding));
+    var clampedX = Math.max(padding, Math.min(x, w - menuW - padding));
+    var clampedY = Math.max(padding, Math.min(y, h - menuH - padding));
     place(managementBox, clampedX, clampedY);
     managementBox.style.setProperty("transform-origin", (anchor && clampedX < anchor.left ? "top right" : "top left"));
   }
