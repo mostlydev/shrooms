@@ -11269,7 +11269,8 @@ export class TalkingStickService {
       standby_wake_pending: row.standby_wake_pending === 1,
       status: liveness !== "gone" && this.hasRecentPresence(row, now) ? "active" : "inactive",
       process_liveness: liveness,
-      wakeable: this.memberWakeable(row.room_id, row, now)
+      wakeable: this.memberWakeable(row.room_id, row, now),
+      checks_in: this.receivesBetweenWakes(row.room_id, row)
     };
   }
 

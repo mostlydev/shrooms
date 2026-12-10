@@ -640,17 +640,23 @@ function rankMember(member: RoomMember, input: ChatStatusInput): number {
 
 export const UNREACHABLE_STATE = "unreachable";
 
-// A running member that no message can start a turn for: no live wait, no
-// native wake route, no cmux standby. It still reads what is held for it when
-// it next checks in, so it is not lost, but the operator must not count on it.
+// A running member that no message can start a turn for (no live wait, no
+// native wake route, no cmux standby) and that has never checked in for
+// messages. A member between waits, or one in standby, has its messages held.
 export function isUnreachableMember(member: RoomMember): boolean {
-  return member.wakeable === false && member.session_kind !== HUMAN_CHAT_SESSION_KIND &&
+  return member.wakeable === false && member.checks_in !== true && !member.standby_transport &&
+    member.session_kind !== HUMAN_CHAT_SESSION_KIND &&
     member.process_liveness !== "gone" && (member.status === "active" || member.process_liveness === "alive");
+}
+
+// Nothing wakes this member now, but it reads held messages when it next checks in.
+export function isHeldMember(member: RoomMember): boolean {
+  return member.wakeable === false && member.checks_in === true && member.process_liveness !== "gone";
 }
 
 export function describeUnreachableRemedy(names: readonly string[]): string {
   return `Unreachable: ${names.join(", ")}. Nothing wakes ${names.length === 1 ? "it" : "them"} for a message; ` +
-    "in its pane, run `tt standby --json` or keep `tt wait --park --json` running.";
+    `in ${names.length === 1 ? "its pane" : "each one's pane"}, run \`tt standby --json\` or keep \`tt wait --park --json\` running.`;
 }
 
 export function describeMemberState(

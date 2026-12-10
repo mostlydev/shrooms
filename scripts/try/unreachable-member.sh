@@ -66,18 +66,19 @@ chmod +x "$TRY_WORK/agy-reads.sh"
 
 cat <<TEXT
 Use a terminal of about 100 columns.
-1. The footer reads "claude ●" for the listening member and "agy !" and "codex !"
-   for the two that nothing can wake.
-2. /who lists "agy unreachable" and "codex unreachable". The legend explains "!",
-   and a line names both with the fix: run tt standby --json in its pane, or keep
-   tt wait --park --json running.
+1. The footer reads "agy !" for the member nothing can wake and that has never
+   checked in. "claude" (listening) and "codex" (between waits, messages held)
+   are not marked "!".
+2. /who lists "agy unreachable". The legend explains "!", and one line names agy
+   with the fix: run tt standby --json in its pane, or keep tt wait --park --json
+   running. codex is not listed there.
 3. Send "@agy hello". Its header shows "you → agy !" (not delivered).
    Send "@codex hello". Its header shows "…": codex has run a wait before, so the
    message is held for it and not reported as unreachable.
    Send "@claude hello". It shows "…" until a receipt arrives.
 4. In a second terminal run: $TRY_WORK/agy-reads.sh
    Within a second the "@agy hello" header turns from "!" to "✓".
-Fail if an unreachable member shows "●" or "◇", if /who has no explanation or fix,
-if "@agy hello" shows "…" or "✓" before step 4, if "@codex hello" shows "!", or if
-the "!" never turns to "✓" after step 4.
+Fail if agy shows "●" or "◇", if codex or claude shows "!", if /who has no
+explanation or fix, if "@agy hello" shows "…" or "✓" before step 4, if
+"@codex hello" shows "!", or if the "!" never turns to "✓" after step 4.
 TEXT

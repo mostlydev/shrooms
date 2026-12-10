@@ -116,6 +116,7 @@ import {
   buildNameResolver,
   ROSTER_LEGEND,
   describeUnreachableRemedy,
+  isHeldMember,
   isUnreachableMember,
   formatChatEvent,
   chatSectionLabel,
@@ -3028,10 +3029,15 @@ export async function runChatSession(
       const payload = event.payload as { recipients?: unknown } | null;
       const recipients = event.to_agent_id ? [event.to_agent_id]
         : Array.isArray(payload?.recipients) ? payload.recipients.filter((id): id is string => typeof id === "string") : [];
-      const stranded = recipients.filter(agent => members.some(member => member.agent_id === agent && isUnreachableMember(member)));
-      if (stranded.length > 0) trackedEvents.set(event.event_seq, event);
-      for (const agent of stranded) {
-        if (!deliveryStates.get(event.event_seq)?.has(agent)) rememberDelivery(event.event_seq, agent, "unreachable");
+      // One between waits has it held: pending until its receipt.
+      const marks = recipients.flatMap((agent): Array<[string, string]> => {
+        const member = members.find(row => row.agent_id === agent);
+        return !member ? [] : isUnreachableMember(member) ? [[agent, "unreachable"]]
+          : isHeldMember(member) ? [[agent, "sent"]] : [];
+      });
+      if (marks.length > 0) trackedEvents.set(event.event_seq, event);
+      for (const [agent, state] of marks) {
+        if (!deliveryStates.get(event.event_seq)?.has(agent)) rememberDelivery(event.event_seq, agent, state);
         trackReceipt(event.event_seq, agent);
       }
     }
