@@ -261,7 +261,8 @@ describe("controls", () => {
       "  next: restore the folder, then tt server restart w-gone --fresh; or remove it: tt server stop w-gone, then tt server remove w-gone");
     expect(text).toContain("w-roomless  claude  running (held: crash_loop)  never started · stale: no open room\n" +
       "  next: tt server resume w-roomless; or remove it: tt server stop w-roomless, then tt server remove w-roomless");
-    expect(text).not.toMatch(/w-auth[^\n]*\n  next:/);
+    expect(text).toContain("w-auth  claude  running (held: auth_required)  never started\n" +
+      "  next: sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume w-auth");
   });
 
   test("status keeps its worker JSON shape and omits the chat process binding", async () => {

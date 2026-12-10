@@ -46,7 +46,7 @@ import { handleServerTurnCommand } from "./server-turn-commands.js";
 import { formatWorkerTurn } from "./worker-turn-format.js";
 import { folderMissing, hasUnrestrictedPermissions, readRoomPresence, readServerDaemonStatus, readServerWorkers, withRoomStaleness,
   workerTotals, type ServerWorkerStatus, type WorkerTotals } from "../server/snapshot.js";
-import { staleLabel, staleRemedy } from "../server/hold-remedy.js";
+import { holdRemedy, isAuthHold, staleLabel, staleRemedy } from "../server/hold-remedy.js";
 import { deriveCliIdentity, resolveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
 import { getStringOption, getStringOptions, hasOption, parseDurationMs, type ParsedCommand } from "./parser.js";
@@ -1143,7 +1143,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.stale_reason && w.stale_reason !== "folder_missing" ? ` · stale: ${staleLabel(w.stale_reason, w.hold_boot_count)}` : w.stale ? " · stale" : ""}` +
           `${w.restart_pending ? " · restart pending" : ""}` +
           `${w.generation?.turn ? ` · ${formatWorkerTurn(now, w.generation.turn)}` : ""}` +
-          `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
+          `${w.unrestricted ? " · unrestricted" : ""}${!w.down_room_id && !isAuthHold(w.hold_reason) && w.start_remedy ? ` · ${[w.start_error, w.start_remedy].filter(Boolean).join(" ")}` : ""}` +
           `${w.queued_inputs ? ` · ${waitingLabel(w.queued_inputs, w.oldest_queued_at, now)}` : ""}` +
           `${w.waiting_steers ? ` · ${w.waiting_steers} steer waiting` : ""}` +
           `${w.held_delivery ? ` · ${heldDeliveryLabel(w.held_delivery)}` : ""}` +
@@ -1151,7 +1151,8 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
           ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :
-            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired, undefined, w.harness)}`] : []),
+            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired, undefined, w.harness)}`] :
+            isAuthHold(w.hold_reason) ? [`  next: ${holdRemedy(w.worker_id, w.hold_reason, w.harness)}`] : []),
           ...(w.held_delivery ? [`  next: ${heldDeliveryRemedy(w.worker_id, w.held_delivery.token)}`] : [])]);
         const lines = [
           ...(socketPath ? [`Socket: ${socketPath}`] : []),
