@@ -228,11 +228,12 @@ describe("rooms status <set>", () => {
 
   test.each<[HoldReason, string]>([
     ["bootstrap_failed", "tt server restart w-hold --fresh"],
-    ["wrong_auth_mode", "tt server resume w-hold"],
+    ["auth_required", "sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume w-hold"],
+    ["wrong_auth_mode", "sign in to claude with a subscription (not an API key or another provider); after signing in, run tt server resume w-hold"],
     ["resume_failed", "tt server restart w-hold --fresh"],
     ["crash_loop", "tt server resume w-hold"],
     ["folder_missing", "restore the folder; the server starts it again"]
-  ])("a worker held for %s shows its one repair command", async (reason, remedy) => {
+  ])("a worker held for %s shows its first repair step", async (reason, remedy) => {
     const f = createFixture();
     await seedFlux(f);
     withStore(f, (store) => {
@@ -385,7 +386,7 @@ describe("chat /set panel", () => {
     expect(ops.workers).toEqual([
       expect.objectContaining({ worker_id: "ops-gone", hold_reason: "auth_required", folder_missing: true, stale: true,
         stale_reason: "folder_missing",
-        remedy: "restore the folder, then tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone" }),
+        remedy: "restore the folder, then sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone" }),
       expect.objectContaining({ worker_id: "ops-ok", hold_reason: null, folder_missing: false, stale: false })
     ]);
     // The docs room is not open, so its held worker has no open room.
@@ -395,14 +396,14 @@ describe("chat /set panel", () => {
     const text = await runStatus(f, ["flux", "--text"]);
     expect(text).toContain("Set flux · 2/3 rooms open · 1 agent live · 1 worker running · 2 held · 2 stale · 1 folder missing · 1 open blocker");
     expect(text).toContain("     ops-gone (claude) · desired running · no generation · held: auth_required · folder missing · stale: folder missing\n" +
-      "       fix: restore the folder, then tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone");
+      "       fix: restore the folder, then sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone");
     expect(text).toContain("     docs-held (claude) · desired running · no generation · held: crash_loop · stale: no open room");
 
     const panel: SetPanel = { mode: "view", view, selected: 1, notice: null, picked: false };
     const lines = renderSetPanel(panel, 30, 200, plainContext);
     expect(lines[0]).toBe("Set flux · 2/3 rooms open · 1 agent live · 1 worker running · 2 held · 2 stale · 1 folder missing · 1 open blocker");
     expect(lines).toContain("› 2. ops · open · 1 held · 1 stale · 1 folder missing · stick nobody · 0 live · 2 workers");
-    expect(lines).toContain("     ! ops-gone (claude) held: auth_required · folder missing → restore the folder, then tt server resume ops-gone; " +
+    expect(lines).toContain("     ! ops-gone (claude) held: auth_required · folder missing → restore the folder, then sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume ops-gone; " +
       "or remove it: tt server stop ops-gone, then tt server remove ops-gone");
     expect(lines).toContain("     ! docs-held (claude) held: crash_loop · stale: no open room → tt server resume docs-held; " +
       "or remove it: tt server stop docs-held, then tt server remove docs-held");
@@ -555,7 +556,7 @@ describe("chat /set panel", () => {
     expect(set).toContain("docs-held (claude) · desired running · no generation · held: crash_loop · stale: no open room");
     const who = await chatTranscript(f, f.ops, "/who\n/quit\n");
     expect(who).toContain("ops-gone (claude) · held: auth_required · not joined · folder missing · stale: folder missing → " +
-      "restore the folder, then tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone");
+      "restore the folder, then sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume ops-gone; or remove it: tt server stop ops-gone, then tt server remove ops-gone");
     expect(who).toContain("ops-ok (claude) · ");
     const rooms = await chatTranscript(f, f.api, "/rooms\n/quit\n");
     // /rooms counts running workers apart from held, stale and folder-missing ones.

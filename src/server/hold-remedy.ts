@@ -24,8 +24,27 @@ export function holdAction(reason: HoldReason): "worker.resume" | "worker.restar
   return null;
 }
 
-/** The command (or step) that clears a worker's hold. */
-export function holdRemedy(workerId: string, reason: HoldReason): string {
+/** Authentication must be repaired before taking another worker action. */
+export function isAuthHold(reason: HoldReason | null | undefined): reason is "auth_required" | "wrong_auth_mode" {
+  return reason === "auth_required" || reason === "wrong_auth_mode";
+}
+
+/** Repair steps in order. A sign-in changes the credentials, not the worker's hold. */
+export function holdRemedy(workerId: string, reason: HoldReason, harness?: string): string {
+  if (isAuthHold(reason)) {
+    const resumeAfterSignIn = `; after signing in, run tt server resume ${workerId}`;
+    let signIn: string;
+    if (reason === "auth_required") {
+      signIn = harness === "claude" ? "sign in to claude with your subscription (claude, then /login)"
+        : harness === "antigravity" ? "sign in to antigravity with a Google account"
+        : `sign in to ${harness ?? "the harness"} in the worker's profile`;
+    } else {
+      signIn = harness === "claude" ? "sign in to claude with a subscription (not an API key or another provider)"
+        : harness === "opencode" ? "sign in to opencode with a supported subscription OAuth model"
+        : harness ? `sign in to ${harness} with a supported subscription` : "sign in with a supported subscription auth mode";
+    }
+    return signIn + resumeAfterSignIn;
+  }
   if (reason === "folder_missing") return "restore the folder; the server starts it again";
   if (RESUME_HOLDS.has(reason)) return `tt server resume ${workerId}`;
   if (FRESH_HOLDS.has(reason)) return `tt server restart ${workerId} --fresh`;
@@ -72,8 +91,9 @@ export function removeRemedy(workerId: string, desired: "running" | "paused" | "
  * given, is a more specific fix for its hold (for example a start remedy).
  */
 export function staleRemedy(workerId: string, reason: StaleReason, hold: HoldReason | null,
-  desired: "running" | "paused" | "stopped", next?: string): string {
+  desired: "running" | "paused" | "stopped", next?: string, harness?: string): string {
   const remove = `or remove it: ${removeRemedy(workerId, desired)}`;
-  const fix = next ?? (hold && hold !== "folder_missing" ? holdRemedy(workerId, hold) : `tt server resume ${workerId}`);
+  const fix = isAuthHold(hold) ? holdRemedy(workerId, hold, harness)
+    : next ?? (hold && hold !== "folder_missing" ? holdRemedy(workerId, hold, harness) : `tt server resume ${workerId}`);
   return reason === "folder_missing" ? `restore the folder, then ${fix}; ${remove}` : `${fix}; ${remove}`;
 }

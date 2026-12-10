@@ -157,8 +157,8 @@ function workerView(worker: ServerWorkerStatus, daemon: Extract<ServerSnapshot, 
     stale: worker.stale,
     stale_reason: worker.stale_reason,
     hold_boot_count: worker.hold_boot_count,
-    remedy: worker.stale_reason ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired)
-      : worker.hold_reason ? holdRemedy(worker.worker_id, worker.hold_reason) : shown.remedy,
+    remedy: worker.stale_reason ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired, undefined, worker.harness)
+      : worker.hold_reason ? holdRemedy(worker.worker_id, worker.hold_reason, worker.harness) : shown.remedy,
     ...(worker.start_error ? { start_error: worker.start_error } : {}),
     ...(worker.start_remedy ? { start_remedy: worker.start_remedy } : {})
   };

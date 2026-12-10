@@ -1109,16 +1109,16 @@ export class Server {
   private heldNotices(): Array<{ notice: HeldWorkerNotice; worker: WorkerRow }> {
     const notices: Array<{ notice: HeldWorkerNotice; worker: WorkerRow }> = [];
     for (const worker of this.store.heldWorkers()) {
-      let cwd: string;
+      let spec: WorkerSpec;
       try {
-        cwd = (JSON.parse(worker.spec_json) as WorkerSpec).cwd;
+        spec = JSON.parse(worker.spec_json) as WorkerSpec;
       } catch {
         continue;
       }
       const latest = this.store.latestGeneration(worker.worker_id);
       const rpc = latest && latest.generation === worker.generation ? parseExitRpc(latest.exit_json) : undefined;
       notices.push({ worker, notice: { worker_id: worker.worker_id, generation: worker.generation,
-        hold_reason: worker.hold_reason, cwd, ...(rpc ? { rpc } : {}) } });
+        hold_reason: worker.hold_reason, cwd: spec.cwd, harness: spec.harness, ...(rpc ? { rpc } : {}) } });
     }
     return notices;
   }

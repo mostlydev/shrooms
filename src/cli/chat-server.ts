@@ -236,10 +236,10 @@ export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStat
   Pick<HeadlessWorker, "state" | "held" | "blocked" | "remedy"> {
   // A stale worker offers its hold's fix and removal as the alternative.
   const stale = worker.stale_reason
-    ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired, worker.start_remedy) : null;
+    ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired, worker.start_remedy, worker.harness) : null;
   if (worker.hold_reason) {
     return { state: `held: ${worker.hold_reason}`, held: worker.hold_reason, blocked: true,
-      remedy: stale ?? holdRemedy(worker.worker_id, worker.hold_reason) };
+      remedy: stale ?? holdRemedy(worker.worker_id, worker.hold_reason, worker.harness) };
   }
   if (worker.folder_missing && worker.desired !== "stopped") {
     return { state: worker.desired === "paused" ? "paused" : "folder missing", held: null, blocked: worker.desired === "running", remedy: stale };

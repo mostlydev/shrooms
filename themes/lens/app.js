@@ -94,6 +94,9 @@
 
   function effectLabel(name, need) {
     if (name === "room.up") return "Bring room up";
+    if (name === "worker.resume" && ["auth_required", "wrong_auth_mode"].includes(need?.hold?.reason)) {
+      return "Resume after signing in";
+    }
     const verb = {
       "worker.restart": "Restart",
       "worker.resume": "Resume",

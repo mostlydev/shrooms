@@ -140,6 +140,7 @@ export interface HeldWorkerDigestEntry extends HeldWorkerNotice {
 
 export interface HeldWorkerNotice {
   worker_id: string;
+  harness?: string;
   /** The latest generation, or 0 when the worker never started one. */
   generation: number;
   hold_reason: HoldReason;
@@ -156,7 +157,7 @@ export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
     ? [rpc.method, rpc.code !== undefined ? `code ${rpc.code}` : null].filter(Boolean).join(", ")
     : "";
   const reasonLabel = rpcParts ? `${input.hold_reason} (${rpcParts})` : input.hold_reason;
-  const remedy = holdRemedy(input.worker_id, input.hold_reason);
+  const remedy = holdRemedy(input.worker_id, input.hold_reason, input.harness);
   const contextNote = input.hold_reason === "resume_failed" && rpcParts
     ? ". Starting fresh drops the saved conversation context."
     : "";
@@ -165,9 +166,9 @@ export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
 }
 
 /** The operator's choices for one held worker, each a command or step, removal always last. */
-export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id" | "hold_reason" | "folder_missing" | "desired">): string[] {
+export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id" | "hold_reason" | "folder_missing" | "desired" | "harness">): string[] {
   const choices: string[] = [];
-  const next = entry.hold_reason === "folder_missing" ? `tt server resume ${entry.worker_id}` : holdRemedy(entry.worker_id, entry.hold_reason);
+  const next = entry.hold_reason === "folder_missing" ? `tt server resume ${entry.worker_id}` : holdRemedy(entry.worker_id, entry.hold_reason, entry.harness);
   choices.push(entry.folder_missing ? `restore the folder, then ${next}` : next);
   choices.push(`or remove it: ${removeRemedy(entry.worker_id, entry.desired)}`);
   return choices;

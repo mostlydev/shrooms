@@ -179,7 +179,8 @@
         var parts = [];
         if (reason) parts.push("held: " + reason);
         if (hold && hold.folder_missing) parts.push("missing its folder");
-        return label + " is " + (parts.length ? parts.join(" and ") : "held");
+        var signIn = reason === "auth_required" || reason === "wrong_auth_mode" ? text(worker && worker.remedy) : "";
+        return label + " is " + (parts.length ? parts.join(" and ") : "held") + (signIn ? " · " + signIn : "");
       }
     }
     // Any other need about a worker of this room: the snapshot's sentence

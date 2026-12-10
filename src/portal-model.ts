@@ -10,7 +10,7 @@ import { resolveDatabasePath } from "./db.js";
 import { deriveHumanCliIdentity } from "./identity.js";
 import { TalkingStickService } from "./service.js";
 import { openSqlite } from "./sqlite.js";
-import { holdAction, type StaleReason } from "./server/hold-remedy.js";
+import { holdAction, isAuthHold, type StaleReason } from "./server/hold-remedy.js";
 import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
@@ -456,7 +456,8 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
     const room = rooms.find(entry => entry.id === worker.room_id);
     const down = room?.state === "down" && !worker.folder_missing;
     const recoverable = down && worker.down_room_id === room.id && worker.can_bring_room_up;
-    const action = down ? (recoverable ? "room.up" : null) : worker.held ? holdAction(worker.held) : null;
+    const action = down ? (recoverable ? "room.up" : null)
+      : worker.held && !(hold.folder_missing && isAuthHold(worker.held)) ? holdAction(worker.held) : null;
     holds.push({
       id: `held_worker:${worker.worker_id}`, kind: "held_worker", room_id: worker.room_id, subject_id: worker.worker_id,
       ...(down ? { room_down: true as const } : {}),
