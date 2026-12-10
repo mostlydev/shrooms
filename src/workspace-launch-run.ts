@@ -243,7 +243,9 @@ export async function executeWorkspaceLaunch(
       }
     }
     if (!partialLayout && deps.handoverMs !== undefined) deps.onPanesReady?.();
-    await Promise.all(chains);
+    const starts = Promise.all(chains);
+    if (!partialLayout) await observeAgyWhileStarting(starts);
+    await starts;
     checkCancelled();
     // A classified layout refusal/unknown ID is not cancellation of agents
     // already starting in known panes. Compute their outcomes after draining.
@@ -258,6 +260,52 @@ export async function executeWorkspaceLaunch(
   } finally {
     await Promise.allSettled(chains);
     deps.signal?.removeEventListener("abort", cancel);
+  }
+
+  // Herdr's agy start may keep waiting for input readiness after the room
+  // has matched the new pane, session, PID and process start time.
+  function checkAgyJoin(): string | null {
+    const outcome = outcomes.get("antigravity");
+    if (!outcome?.pane_id) return "no known Antigravity pane";
+    if (outcome.state === "confirmed") return null;
+    let herdrAgent: ReturnType<typeof listHerdrAgents>[number] | undefined;
+    let members: RoomMember[];
+    try {
+      herdrAgent = listHerdrAgents(deps.runner).find(candidate => candidate.pane_id === outcome.pane_id);
+      members = deps.readMembers() ?? [];
+    } catch {
+      return "could not read current pane and room membership";
+    }
+    if (!herdrAgent) return "Herdr reports no agent in the launched pane";
+    const proofDeps = { runner: deps.runner, readStartTime: deps.readStartTime, inspector: deps.inspector, hostId: deps.hostId };
+    let reason = "no matching member joined";
+    for (const member of members.filter(candidate => isLiveMember(candidate, "antigravity"))) {
+      const proof = proveMemberInPane(member, herdrAgent, launchAdapter("antigravity").executable, proofDeps);
+      if (proof.confirmed) {
+        outcome.member_id = member.agent_id;
+        track("antigravity", "confirmed", proof.reason);
+        return null;
+      }
+      reason = proof.reason;
+    }
+    return reason;
+  }
+
+  async function observeAgyWhileStarting(starts: Promise<unknown>): Promise<void> {
+    const agy = outcomes.get("antigravity");
+    if (!agy?.pane_id || agy.state !== "starting") return;
+    let settled = false;
+    const completion = starts.then(() => { settled = true; }, () => { settled = true; });
+    while (!settled && !abort.signal.aborted && agy.state === "starting") {
+      if (checkAgyJoin() === null) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const tick = new Promise<void>(resolve => { timer = setTimeout(resolve, JOIN_POLL_MS); });
+        await Promise.race([completion, tick]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
   }
 
   async function executeStep(step: LaunchStep): Promise<WorkspaceLaunchResult | undefined> {
@@ -329,7 +377,7 @@ export async function executeWorkspaceLaunch(
         save();
         progress(`Chat: submitted (${chat.pane_id}); waiting for live console proof.`);
       }
-      if ((step.kind === "start" || step.kind === "prompt") && step.agent) {
+      if ((step.kind === "start" || step.kind === "prompt") && step.agent && outcomes.get(step.agent)?.state !== "confirmed") {
         track(step.agent, "started", "Agent is running; waiting for it to join the room.");
       }
       if (step.kind === "focus" && destination) {
@@ -342,7 +390,19 @@ export async function executeWorkspaceLaunch(
     const state: LaunchAgentState = outcome.code === "agent_not_ready" ? "blocked"
       : outcome.code && ["pane_not_found", "agent_not_found", "agent_name_in_use", "agent_blocked", "invalid_params", "method_not_found"].includes(outcome.code)
         ? "failed" : "ambiguous";
-    progress(`${step.agent ?? step.kind}: ${state} — ${outcome.message}`);
+    let detail = outcome.message;
+    if (step.agent === "antigravity" && step.kind === "start" && state === "ambiguous") {
+      // A cancelled start cannot erase proof we already recorded. Do not
+      // query Herdr again after cancellation just to look for new proof.
+      const reason = outcomes.get(step.agent)?.state === "confirmed" ? null
+        : abort.signal.aborted ? undefined : checkAgyJoin();
+      if (reason === null) {
+        progress("antigravity: Herdr start did not confirm readiness, but the room join is verified.");
+        return;
+      }
+      if (reason !== undefined) detail = `${detail} No verified room join: ${reason}`;
+    }
+    progress(`${step.agent ?? step.kind}: ${state} — ${detail}`);
     if (step.kind === "focus") {
       if (destination) destination.focus_error = outcome.message;
       return;
@@ -366,7 +426,7 @@ export async function executeWorkspaceLaunch(
       return;
     }
     if (step.agent) {
-      track(step.agent, state, outcome.message);
+      track(step.agent, state, detail);
       stopped.add(step.agent);
     }
   }

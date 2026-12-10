@@ -1123,6 +1123,107 @@ describe("chat handover", () => {
 });
 
 describe("overlapping agent startup", () => {
+  test("confirms the launched agy while the Herdr start call is still pending", async () => {
+    const { herdr, run, dataDir, repo } = setup();
+    let settleStart: (() => void) | undefined;
+    const updates: string[] = [];
+    const running = run(["antigravity"], "here", undefined, {
+      startRunner: async (args) => {
+        herdr.runner(args);
+        await new Promise<void>(resolve => { settleStart = resolve; });
+        throw new Error("timed out waiting for agent startup");
+      },
+      onAgentUpdate: update => updates.push(update.state)
+    });
+    try {
+      await vi.waitFor(() => expect(updates).toContain("confirmed"), { timeout: 500 });
+      expect(readLaunchRecord(dataDir, repo)?.agents.antigravity).toMatchObject({ state: "confirmed", pane_id: "w1:p2" });
+    } finally {
+      settleStart?.();
+      await running;
+    }
+    expect((await running).agents[0]).toMatchObject({ state: "confirmed", pane_id: "w1:p2" });
+    expect(updates).not.toContain("ambiguous");
+    expect(herdr.calls.filter(call => call[1] === "start")).toHaveLength(1);
+  });
+
+  test("keeps a confirmed agy join when the console closes during startup", async () => {
+    const { herdr, run, dataDir, repo } = setup();
+    const abort = new AbortController();
+    const updates: string[] = [];
+    const running = run(["antigravity"], "here", undefined, {
+      signal: abort.signal,
+      returnOnInterrupt: true,
+      startRunner: async (args, options) => {
+        herdr.runner(args);
+        await new Promise<void>(resolve => {
+          if (options?.signal?.aborted) resolve();
+          else options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("start was cancelled");
+      },
+      onAgentUpdate: update => updates.push(update.state)
+    });
+    try {
+      await vi.waitFor(() => expect(updates).toContain("confirmed"), { timeout: 500 });
+    } finally {
+      abort.abort();
+      await running;
+    }
+    expect((await running).agents[0]).toMatchObject({ state: "confirmed", pane_id: "w1:p2" });
+    expect(readLaunchRecord(dataDir, repo)?.agents.antigravity).toMatchObject({ state: "confirmed", pane_id: "w1:p2" });
+    expect(updates).not.toContain("ambiguous");
+  });
+
+  test("continues checking a pending agy pane until a live join can be proven", async () => {
+    const { herdr, run } = setup();
+    let letMemberJoin: (() => void) | undefined;
+    let finishStart: (() => void) | undefined;
+    const updates: string[] = [];
+    const running = run(["antigravity"], "here", undefined, {
+      startRunner: async (args) => {
+        await new Promise<void>(resolve => { letMemberJoin = resolve; });
+        const result = herdr.runner(args);
+        await new Promise<void>(resolve => { finishStart = resolve; });
+        return result;
+      },
+      onAgentUpdate: update => updates.push(update.state)
+    });
+    try {
+      await vi.waitFor(() => expect(letMemberJoin).toBeDefined());
+      expect(updates).not.toContain("confirmed");
+      letMemberJoin!();
+      await vi.waitFor(() => expect(updates).toContain("confirmed"), { timeout: 3500 });
+    } finally {
+      letMemberJoin?.();
+      if (!finishStart) await vi.waitFor(() => expect(finishStart).toBeDefined());
+      finishStart?.();
+      await running;
+    }
+    expect((await running).agents[0].state).toBe("confirmed");
+    expect(updates.filter(state => state === "confirmed")).toHaveLength(1);
+  });
+
+  test.each(["no proof", "different session", "different process"] as const)(
+    "an agy start timeout with %s stays distinct from a proven join", async reason => {
+      const { herdr, run, setMembers } = setup();
+      setMembers(() => reason === "no proof" ? [] : herdr.members().map(member => ({
+        ...member,
+        ...(reason === "different session" ? { harness_session_id: "harness:different" } : { harness_pid: 1999 })
+      })));
+      const result = await run(["antigravity"], "here", undefined, {
+        startRunner: async (args) => {
+          herdr.runner(args);
+          throw new Error("timed out waiting for agent startup");
+        }
+      });
+      expect(result.agents[0]).toMatchObject({ state: "ambiguous", pane_id: "w1:p2" });
+      expect(result.agents[0].detail).toContain(reason === "no proof" ? "no matching member" :
+        reason === "different session" ? "different agy session" : "not running agy pid 1999");
+      expect(herdr.calls.filter(call => call[1] === "start")).toHaveLength(1);
+    }
+  );
+
   test("starts independent agents before either settles, keeps prompts ordered and focuses last", async () => {
     const { herdr, plan, dataDir, repo } = setup();
     const launch = plan(["claude", "codex"], "new-tab");
