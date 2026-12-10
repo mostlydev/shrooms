@@ -99,7 +99,63 @@ export interface CodexAdapterOptions {
   home?: string;
 }
 
-/** Resolve the official npm shim to the native executable, never own its Node wrapper. */
+const NATIVE_EXECUTABLE_MAGIC = new Set(["7f454c46", "cffaedfe", "cefaedfe", "feedfacf", "feedface", "cafebabe"]);
+const MAX_EXEC_WRAPPER_BYTES = 4096;
+const SHELL_SHEBANG = /^#!\s*(?:\/(?:usr\/)?bin\/(?:ba)?sh|\/usr\/bin\/env\s+(?:-S\s+)?(?:ba)?sh)\s*$/;
+
+function isNativeExecutable(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    const prefix = Buffer.alloc(4);
+    const fd = fs.openSync(filePath, "r");
+    let bytesRead = 0;
+    try { bytesRead = fs.readSync(fd, prefix, 0, 4, 0); } finally { fs.closeSync(fd); }
+    if (bytesRead < 4 || !NATIVE_EXECUTABLE_MAGIC.has(prefix.toString("hex"))) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Recognize literal absolute paths and a forwarding-only command. This is not a shell parser.
+const PACKAGE_EXEC = /^exec[ \t]+(?:'(\/[^']+)'|"(\/[^"\\$`]+)"|(\/[A-Za-z0-9._/@:+-]+))[ \t]+(?:-c[ \t]+(?:check_for_update_on_startup=false|'check_for_update_on_startup=false'|"check_for_update_on_startup=false")[ \t]+)?"\$@"$/;
+
+/**
+ * Unwrap a minimal package shell wrapper without executing it. Only an explicit
+ * "$@" forwarder is supported. The Arch package's optional update-notice flag
+ * does not affect app-server operation and is intentionally not forwarded.
+ * Reject other wrapper behavior instead of silently changing the worker config.
+ */
+function resolveNativeExecWrapper(wrapperPath: string): string | null {
+  try {
+    const stat = fs.statSync(wrapperPath);
+    if (!stat.isFile() || stat.size > MAX_EXEC_WRAPPER_BYTES) return null;
+    fs.accessSync(wrapperPath, fs.constants.X_OK);
+    const content = fs.readFileSync(wrapperPath, "utf8");
+    if (content.includes("\0")) return null;
+    const lines = content.split(/\r?\n/);
+    if (!SHELL_SHEBANG.test(lines[0] ?? "")) return null;
+    let target: string | null = null;
+    for (let i = 1; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (target !== null) return null;
+      const execMatch = PACKAGE_EXEC.exec(trimmed);
+      if (!execMatch) return null;
+      target = execMatch[1] ?? execMatch[2] ?? execMatch[3];
+    }
+    if (!target) return null;
+    const resolved = fs.realpathSync(target);
+    if (path.basename(resolved) === "mise" || path.basename(resolved) === "asdf") return null;
+    return isNativeExecutable(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Resolve the official npm shim or a minimal package exec wrapper to the native executable, never own a wrapper process. */
 export function resolveCodexExecutable(env: NodeJS.ProcessEnv): string {
   const explicit = env.CODEX_EXECUTABLE;
   if (explicit && !path.isAbsolute(explicit)) throw new WorkerExecutableError("CODEX_EXECUTABLE", "CODEX_EXECUTABLE must be an absolute native executable path.");
@@ -111,13 +167,9 @@ export function resolveCodexExecutable(env: NodeJS.ProcessEnv): string {
       const real = fs.realpathSync(candidate);
       // Version-manager shims are not the process the server can own.
       if (path.basename(real) === "mise" || path.basename(real) === "asdf") continue;
-      const prefix = Buffer.alloc(4);
-      const fd = fs.openSync(real, "r");
-      try { fs.readSync(fd, prefix, 0, 4, 0); } finally { fs.closeSync(fd); }
-      const magic = prefix.toString("hex");
-      if (["7f454c46", "cffaedfe", "cefaedfe", "feedfacf", "feedface", "cafebabe"].includes(magic)) {
-        fs.accessSync(real, fs.constants.X_OK); return real;
-      }
+      if (isNativeExecutable(real)) return real;
+      const wrapped = resolveNativeExecWrapper(real);
+      if (wrapped) return wrapped;
       const root = path.dirname(path.dirname(real));
       const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
       if (manifest.name !== "@openai/codex") continue;
