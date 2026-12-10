@@ -10940,6 +10940,8 @@ export class TalkingStickService {
     this.db.prepare("DELETE FROM room_blockers WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_events WHERE room_id = ?").run(roomId);
     this.db.prepare("DELETE FROM room_members WHERE room_id = ?").run(roomId);
+    this.db.prepare("DELETE FROM launch_catchup_events WHERE room_id = ?").run(roomId);
+    this.db.prepare("DELETE FROM launch_catchup WHERE room_id = ?").run(roomId);
     this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
     this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);

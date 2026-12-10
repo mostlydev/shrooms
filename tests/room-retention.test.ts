@@ -173,6 +173,10 @@ test("room deletion clears every room-owned table discovered through sqlite_mast
   db.prepare("INSERT INTO visitor_replies (request_id, event_seq) VALUES ('request', -2)").run();
   // A keeper summary's coverage of this room; room deletion voids the summary and removes it.
   db.prepare("INSERT INTO keeper_digest_rooms (event_seq, room_id) VALUES (-1, ?)").run(room);
+  db.prepare("INSERT INTO launch_catchup (room_id, from_seq, harnesses_json, armed_at) VALUES (?, 0, '[]', ?)")
+    .run(room, now().toISOString());
+  db.prepare("INSERT INTO launch_catchup_events (room_id, agent_id, event_seq) VALUES (?, ?, 1)")
+    .run(room, operator);
 
   // These ids are provenance owned by a different entity. The tests for
   // those owners define how long the records themselves can survive.
