@@ -77,6 +77,62 @@ describe("worker environments", () => {
     fs.rmSync(native);
     expect(() => resolveCodexExecutable({ PATH: npm })).toThrow("CODEX_EXECUTABLE");
   });
+  test.skipIf(process.platform === "win32")("unwraps a minimal shell exec wrapper and skips dispatchers or stateful scripts", () => {
+    const { root } = fixture();
+    const dispatcherDir = path.join(root, "dispatcher");
+    const pkgBinDir = path.join(root, "usr-bin");
+    const nativeDir = path.join(root, "usr-lib");
+    const spacedDir = path.join(root, "dir with spaces");
+    fs.mkdirSync(dispatcherDir);
+    fs.mkdirSync(pkgBinDir);
+    fs.mkdirSync(nativeDir);
+    fs.mkdirSync(spacedDir);
+
+    const fakeElf = path.join(nativeDir, "codex");
+    fs.writeFileSync(fakeElf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]), { mode: 0o700 });
+    const spacedElf = path.join(spacedDir, "codex");
+    fs.writeFileSync(spacedElf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]), { mode: 0o700 });
+
+    // Omarchy-style relative dispatcher is skipped so PATH falls through to the package wrapper.
+    const dispatcher = path.join(dispatcherDir, "codex");
+    fs.writeFileSync(dispatcher, "#!/bin/bash\nexec omarchy-agent-account-exec codex \"$@\"\n", { mode: 0o700 });
+    const archWrapper = path.join(pkgBinDir, "codex");
+    fs.writeFileSync(archWrapper, `#!/bin/sh\n# Arch package wrapper\n\nexec ${fakeElf} -c check_for_update_on_startup=false "$@"\n`, { mode: 0o700 });
+
+    expect(resolveCodexExecutable({ PATH: [dispatcherDir, pkgBinDir].join(path.delimiter) })).toBe(fs.realpathSync(fakeElf));
+    expect(resolveCodexExecutable({ CODEX_EXECUTABLE: archWrapper })).toBe(fs.realpathSync(fakeElf));
+
+    // Quoted paths with spaces and `/usr/bin/env bash` shebang resolve cleanly.
+    const quotedDir = path.join(root, "quoted");
+    fs.mkdirSync(quotedDir);
+    fs.writeFileSync(path.join(quotedDir, "codex"), `#!/usr/bin/env bash\nexec "${spacedElf}" "$@"\n`, { mode: 0o700 });
+    expect(resolveCodexExecutable({ PATH: quotedDir })).toBe(fs.realpathSync(spacedElf));
+    fs.writeFileSync(path.join(quotedDir, "codex"), `#!/bin/sh\nexec '${spacedElf}'\n`, { mode: 0o700 });
+    expect(resolveCodexExecutable({ PATH: quotedDir })).toBe(fs.realpathSync(spacedElf));
+
+    // Any wrapper with relative exec, env/shell logic, exec flags, expansions, redirection,
+    // a second script hop, missing +x, or oversized body is rejected.
+    const badDir = path.join(root, "bad");
+    fs.mkdirSync(badDir);
+    const badCodex = path.join(badDir, "codex");
+    const assertRejected = (content: string, mode = 0o700) => {
+      fs.writeFileSync(badCodex, content, { mode });
+      fs.chmodSync(badCodex, mode);
+      expect(() => resolveCodexExecutable({ PATH: badDir })).toThrow("CODEX_EXECUTABLE");
+    };
+    assertRejected("#!/bin/bash\nexec omarchy-agent-account-exec codex \"$@\"\n");
+    assertRejected(`#!/bin/sh\nexport CODEX_HOME=/tmp/alt\nexec ${fakeElf} "$@"\n`);
+    assertRejected(`#!/bin/sh\nCODEX_HOME=/tmp/alt exec ${fakeElf} "$@"\n`);
+    assertRejected(`#!/bin/sh\nset -e\nexec ${fakeElf} "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec -a codex ${fakeElf} "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} "$@"\nexec ${fakeElf} "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec "${fakeElf}$EXTRA" "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec '${fakeElf}\`id\`' "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} "$@" >/dev/null\n`);
+    assertRejected(`#!/bin/sh\nexec ${archWrapper} "$@"\n`);
+    assertRejected(`#!/bin/sh\nexec ${fakeElf} "$@"\n`, 0o644);
+    assertRejected(`#!/bin/sh\n#${"x".repeat(4100)}\nexec ${fakeElf} "$@"\n`);
+  });
   test("starts empty apart from required HOME/PATH, explicit refs, and protected runtime env", async () => {
     const f = fixture();
     f.spec.env.push({ name: "API_KEY", from: "inherit" }, { name: "TALKING_STICK_DATA_DIR", from: "literal", value: "wrong" });
