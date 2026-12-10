@@ -11,8 +11,20 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.6] — 2026-12-10
+
+Full notes: [`docs/releases/0.51.6.md`](docs/releases/0.51.6.md).
+
+### Changed
+
+- `tt up` opens chat in the calling pane as soon as the agent panes exist, instead of waiting for every agent start to return. Start results and launch failures appear in chat as they arrive. A message you type before a launched agent joins is replayed to that agent when it joins. `--timeout`, `--json`, a pipe, a harness shell, `--new-tab` and `--new-workspace` still wait for the starts before finishing.
+- The `tt chat` footer spells out each member's state (active, standby, away, idle, unreachable, lost) in words, so it reads without colour or a glyph key. The stick holder and next member stay first, and `+N` still opens `/who`.
+- `/goals` in `tt chat` opens the list and the selected goal under a faint labelled rule, such as `─ Goals · 2 open · ○ open · ✓ done … ─` and `─ G29 · ○ open · details ─`. The list and the reader share one height, so the rule stays on the same row through Enter, Esc and refreshes, and the drawer no longer looks as if it closed into the transcript.
+
 ### Fixed
 
+- A live member that is between parked waits, or that reads through a harness hook, is no longer reported as `unreachable`. Messages to it are held for its next check-in and reported as `pending`. `unreachable` now means a member nothing can wake that has never checked in, or one whose process has ended. Chat marks such a member `!` in the footer, names it with the fix in `/who`, and marks a message to it `!` until its receipt arrives. Room state reports `wakeable` and `checks_in` for each member.
+- Headless Codex workers start on systems where `codex` on `PATH` is a small shell wrapper around the native binary, such as the Arch `openai-codex` package. Shrooms reads a minimal wrapper without running it and uses the native executable it names. Wrappers that change arguments or settings are skipped in favour of the next `PATH` entry.
 - The shipped rooms skills now explain how to track, verify, and close goals with evidence, distinguish partial work from completion, and correctly describe which items can need review after a room resumes.
 
 ## [0.51.5] — 2026-12-08
@@ -1734,6 +1746,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.6]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.6
 [0.51.5]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.5
 [0.51.4]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.4
 [0.51.3]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.3
