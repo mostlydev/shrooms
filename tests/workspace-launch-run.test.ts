@@ -1147,6 +1147,34 @@ describe("overlapping agent startup", () => {
     expect(herdr.calls.filter(call => call[1] === "start")).toHaveLength(1);
   });
 
+  test("keeps a confirmed agy join when the console closes during startup", async () => {
+    const { herdr, run, dataDir, repo } = setup();
+    const abort = new AbortController();
+    const updates: string[] = [];
+    const running = run(["antigravity"], "here", undefined, {
+      signal: abort.signal,
+      returnOnInterrupt: true,
+      startRunner: async (args, options) => {
+        herdr.runner(args);
+        await new Promise<void>(resolve => {
+          if (options?.signal?.aborted) resolve();
+          else options?.signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        throw new Error("start was cancelled");
+      },
+      onAgentUpdate: update => updates.push(update.state)
+    });
+    try {
+      await vi.waitFor(() => expect(updates).toContain("confirmed"), { timeout: 500 });
+    } finally {
+      abort.abort();
+      await running;
+    }
+    expect((await running).agents[0]).toMatchObject({ state: "confirmed", pane_id: "w1:p2" });
+    expect(readLaunchRecord(dataDir, repo)?.agents.antigravity).toMatchObject({ state: "confirmed", pane_id: "w1:p2" });
+    expect(updates).not.toContain("ambiguous");
+  });
+
   test("continues checking a pending agy pane until a live join can be proven", async () => {
     const { herdr, run } = setup();
     let letMemberJoin: (() => void) | undefined;

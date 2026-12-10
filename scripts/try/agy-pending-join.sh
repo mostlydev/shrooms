@@ -22,5 +22,5 @@ export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_
 cd "$TRY_CLONE"
 printf '%s\n' 'Fixture only: no real Herdr or Antigravity process is started.'
 node node_modules/vitest/vitest.mjs run tests/workspace-launch-run.test.ts \
-  -t 'confirms the launched agy|continues checking a pending agy|an agy start timeout'
+  -t 'confirms the launched agy|keeps a confirmed agy join|continues checking a pending agy|an agy start timeout'
 printf '%s\n' 'For real acceptance, repeat a one-agent launch inside a dedicated Herdr session and isolated, authenticated agy profile. Verify that the launched pane is confirmed only when room membership and Herdr identify the same pane process. Do not retry the launch merely because startup readiness is still pending.'

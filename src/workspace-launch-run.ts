@@ -391,13 +391,16 @@ export async function executeWorkspaceLaunch(
       : outcome.code && ["pane_not_found", "agent_not_found", "agent_name_in_use", "agent_blocked", "invalid_params", "method_not_found"].includes(outcome.code)
         ? "failed" : "ambiguous";
     let detail = outcome.message;
-    if (step.agent === "antigravity" && step.kind === "start" && state === "ambiguous" && !abort.signal.aborted) {
-      const reason = checkAgyJoin();
+    if (step.agent === "antigravity" && step.kind === "start" && state === "ambiguous") {
+      // A cancelled start cannot erase proof we already recorded. Do not
+      // query Herdr again after cancellation just to look for new proof.
+      const reason = outcomes.get(step.agent)?.state === "confirmed" ? null
+        : abort.signal.aborted ? undefined : checkAgyJoin();
       if (reason === null) {
         progress("antigravity: Herdr start did not confirm readiness, but the room join is verified.");
         return;
       }
-      detail = `${detail} No verified room join: ${reason}`;
+      if (reason !== undefined) detail = `${detail} No verified room join: ${reason}`;
     }
     progress(`${step.agent ?? step.kind}: ${state} — ${detail}`);
     if (step.kind === "focus") {
