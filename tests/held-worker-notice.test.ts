@@ -151,7 +151,7 @@ describe("held-worker keeper notices", () => {
     expect(f.store.worker("w1")?.hold_reason).toBe("wrong_auth_mode");
     expect(await server.noticeHolds()).toBe(1);
     expect(f.requests[0].text).toContain("Server worker w1 is held (wrong_auth_mode, generation 1)");
-    expect(f.requests[0].text).toContain("Next: sign in to claude with a subscription (not an API key or another provider)");
+    expect(f.requests[0].text).toContain("Next: sign in to claude with a subscription (not an API key or another provider); after signing in, run tt server resume w1");
   });
 
   test("reserve and enqueue are one transaction: a failed enqueue leaves nothing, and the next pass delivers", async () => {
@@ -341,8 +341,8 @@ describe("held-worker keeper notices", () => {
 
   test.each([
     ["bootstrap_failed", "tt server restart w1 --fresh"],
-    ["auth_required", "sign in to claude with your subscription (claude, then /login)"],
-    ["wrong_auth_mode", "sign in to claude with a subscription (not an API key or another provider)"],
+    ["auth_required", "sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume w1"],
+    ["wrong_auth_mode", "sign in to claude with a subscription (not an API key or another provider); after signing in, run tt server resume w1"],
     ["resume_failed", "tt server restart w1 --fresh"],
     ["crash_loop", "tt server resume w1"],
     ["folder_missing", "restore the folder; the server starts it again"]

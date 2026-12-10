@@ -9,7 +9,7 @@ import { resolveContextPath } from "../path-resolution.js";
 import { preTrustFolder, type PreTrustResult } from "../pre-trust.js";
 import type { ProcessInspector } from "../process-utils.js";
 import { realDirectoryPath, roomResolver, seatHarnessLabel, workerBelongsToRoom } from "../seat-census.js";
-import { holdRemedy } from "../server/hold-remedy.js";
+import { holdRemedy, isAuthHold } from "../server/hold-remedy.js";
 import type { WorkerSpec } from "../server/adapter.js";
 import { STOP_GRACE_MS, type ProcessLivenessReader } from "../server/daemon.js";
 import {
@@ -369,7 +369,9 @@ function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members
           continue;
         }
         skip(worker, `Headless worker ${worker.worker_id} is ${worker.desired}; only running workers move.`,
-          `tt server resume ${worker.worker_id} runs it headless again first.`);
+          isAuthHold(worker.hold_reason)
+            ? `${holdRemedy(worker.worker_id, worker.hold_reason, worker.harness)}, then run rooms up --panes again.`
+            : `tt server resume ${worker.worker_id} runs it headless again first.`);
       }
       continue;
     }

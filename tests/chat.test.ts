@@ -1599,7 +1599,7 @@ describe("headless workers in chat", () => {
       await until(() => state.transcript.includes("Talking Stick chat"));
       input.write("/who\n");
       await until(() => state.transcript.includes("Headless workers here"));
-      expect(state.transcript).toContain("held1 (claude) · held: auth_required · not joined → sign in to claude with your subscription (claude, then /login)");
+      expect(state.transcript).toContain("held1 (claude) · held: auth_required · not joined → sign in to claude with your subscription (claude, then /login); after signing in, run tt server resume held1");
       expect(state.transcript).toMatch(/coder \(codex\) · ready · joined as \S+/);
       // The update itself is started from the portal; chat shows which build runs and how the last one went.
       expect(state.transcript).toMatch(/Server build: 0\.1\.0 · aaaaaaa · installed: \S.* \(runs after the server restarts\)/);

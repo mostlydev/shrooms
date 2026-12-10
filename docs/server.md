@@ -156,8 +156,8 @@ held:
 
 | Status | What to do |
 |---|---|
-| `auth_required` | Sign in to the harness in the worker’s profile with supported credentials. A waiting Codex worker rechecks the login itself. |
-| `wrong_auth_mode` | Check the worker’s harness profile and select a supported subscription authentication mode. |
+| `auth_required` | Sign in to the harness in the worker’s profile with supported credentials. After signing in, run `tt server resume <worker>` to clear an existing hold. A waiting Codex generation that is not held rechecks the login itself. |
+| `wrong_auth_mode` | Sign in to the worker’s harness profile using a supported subscription authentication mode. After signing in, run `tt server resume <worker>`. |
 | `auth_check_failed` | Transient hold: the subscription status check could not complete after bounded retries (never started without confirmation). Run `tt server resume <worker>` to retry with the same conversation. |
 | `start_timeout` | Transient hold: the startup handshake went unconfirmed after bounded retries. Run `tt server resume <worker>` to retry with the same conversation. |
 | `deny_undelivered` | Check `tt server approvals` and `tt server logs`, then resume the worker. |

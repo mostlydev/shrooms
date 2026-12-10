@@ -6,7 +6,7 @@ export type HoldKind = "transient" | "operator";
 const TRANSIENT_HOLDS: ReadonlySet<HoldReason> = new Set(["auth_check_failed", "start_timeout"]);
 /** Holds the operator clears with resume, per docs/server.md. */
 const RESUME_HOLDS: ReadonlySet<HoldReason> = new Set([
-  "auth_check_failed", "start_timeout",
+  "auth_required", "wrong_auth_mode", "auth_check_failed", "start_timeout",
   "deny_undelivered", "crash_loop", "executable_ready"
 ]);
 /** Holds that need a new conversation. */
@@ -29,17 +29,21 @@ export function isAuthHold(reason: HoldReason | null | undefined): reason is "au
   return reason === "auth_required" || reason === "wrong_auth_mode";
 }
 
-/** The first action needed to clear a worker's hold. */
+/** Repair steps in order. A sign-in changes the credentials, not the worker's hold. */
 export function holdRemedy(workerId: string, reason: HoldReason, harness?: string): string {
-  if (reason === "auth_required") {
-    if (harness === "claude") return "sign in to claude with your subscription (claude, then /login)";
-    if (harness === "antigravity") return "sign in to antigravity with a Google account";
-    return `sign in to ${harness ?? "the harness"} in the worker's profile`;
-  }
-  if (reason === "wrong_auth_mode") {
-    if (harness === "claude") return "sign in to claude with a subscription (not an API key or another provider)";
-    if (harness === "opencode") return "sign in to opencode with a supported subscription OAuth model";
-    return harness ? `sign in to ${harness} with a supported subscription` : "sign in with a supported subscription auth mode";
+  if (isAuthHold(reason)) {
+    const resumeAfterSignIn = `; after signing in, run tt server resume ${workerId}`;
+    let signIn: string;
+    if (reason === "auth_required") {
+      signIn = harness === "claude" ? "sign in to claude with your subscription (claude, then /login)"
+        : harness === "antigravity" ? "sign in to antigravity with a Google account"
+        : `sign in to ${harness ?? "the harness"} in the worker's profile`;
+    } else {
+      signIn = harness === "claude" ? "sign in to claude with a subscription (not an API key or another provider)"
+        : harness === "opencode" ? "sign in to opencode with a supported subscription OAuth model"
+        : harness ? `sign in to ${harness} with a supported subscription` : "sign in with a supported subscription auth mode";
+    }
+    return signIn + resumeAfterSignIn;
   }
   if (reason === "folder_missing") return "restore the folder; the server starts it again";
   if (RESUME_HOLDS.has(reason)) return `tt server resume ${workerId}`;

@@ -724,18 +724,20 @@ test("a held delivery shows an unbroken command chip and a confirmed one-click a
   expect(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!.disabled).toBe(true);
 });
 
-test("an auth hold gives the sign-in step in Needs without a Resume button", async () => {
+test("an auth hold gives both repair steps and labels Resume as after signing in", async () => {
   const snapshot = fixtureSnapshot();
   const worker = snapshot.workers.find(item => item.id === "w-codex")!;
   const need = snapshot.needs.find(item => item.subject_id === "w-codex")!;
   worker.hold_reason = "auth_required";
   worker.hold = { ...worker.hold!, reason: "auth_required" };
-  worker.remedy = "sign in to codex in the worker's profile";
-  Object.assign(need, { hold: worker.hold, actions: [] });
+  worker.remedy = "sign in to codex in the worker's profile; after signing in, run tt server resume w-codex";
+  Object.assign(need, { hold: worker.hold, actions: ["worker.resume"] });
   const { dom } = await loadTheme({ snapshot });
   const row = dom.byId.get("needs-list")!.children[2]!;
   expect(findAll([row], hasClass("need-text"))[0]!._text).toContain(worker.remedy);
-  expect(findAll([row], item => item.attributes.get("data-action") === "worker.resume")).toHaveLength(0);
+  const resumes = findAll([row], item => item.attributes.get("data-action") === "worker.resume");
+  expect(resumes).toHaveLength(1);
+  expect(resumes[0]!._text).toBe("Resume after signing in");
 });
 
 test("orrery renders needs, labels, the stick spoke, holds, queues and unknown states from a snapshot", async () => {

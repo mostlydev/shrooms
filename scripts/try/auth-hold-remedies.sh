@@ -21,5 +21,5 @@ export HOME="$TRY_WORK/home" TMPDIR="$TRY_WORK/tmp"
 export TALKING_STICK_DISABLE_SKILL_SYNC=1 TT_NO_AUTO_UPDATE=1 TT_DISABLE_KEEPER_PROMPTS=1
 cd "$TRY_CLONE"
 printf '%s\n' 'Fixture only: no harness sign-in, worker resume, or settings change is performed.'
-node node_modules/vitest/vitest.mjs run tests/chat-server.test.ts tests/held-worker-notice.test.ts tests/portal-model.test.ts tests/portal-orrery.test.ts \
-  -t 'server table.s remedy|first repair step|auth holds advise|an auth hold gives'
+node node_modules/vitest/vitest.mjs run tests/chat-server.test.ts tests/held-worker-notice.test.ts tests/portal-model.test.ts tests/portal-orrery.test.ts tests/restart-survival.test.ts \
+  -t 'server table.s remedy|first repair step|auth holds advise|an auth hold gives|sign-in alone does not clear'

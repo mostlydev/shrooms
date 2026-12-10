@@ -72,7 +72,7 @@ function capture() {
   return () => chunks.join("");
 }
 
-test("auth holds advise sign-in and never offer a blind Resume action", () => {
+test("auth holds advise sign-in before resuming and transient holds still offer Resume", () => {
   const { service, dataDir, makeRoomFolder } = fixture();
   const folder = makeRoomFolder("auth-holds");
   service.joinPath({ agent_id: OPERATOR, context_path: folder });
@@ -86,10 +86,10 @@ test("auth holds advise sign-in and never offer a blind Resume action", () => {
   const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) },
     OPERATOR, new Date(AT));
   for (const reason of ["auth_required", "wrong_auth_mode"]) {
-    expect(snapshot.needs.find(need => need.subject_id === reason)?.actions).toEqual([]);
+    expect(snapshot.needs.find(need => need.subject_id === reason)).toMatchObject({ actions: ["worker.resume"], hold: { reason } });
     const remedy = snapshot.workers.find(worker => worker.id === reason)?.remedy;
     expect(remedy).toContain("sign in to claude");
-    expect(remedy).not.toContain("resume");
+    expect(remedy).toContain(`; after signing in, run tt server resume ${reason}`);
   }
   for (const reason of ["start_timeout", "auth_check_failed", "crash_loop"]) {
     expect(snapshot.needs.find(need => need.subject_id === reason)?.actions).toEqual(["worker.resume"]);

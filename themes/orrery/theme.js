@@ -1142,8 +1142,9 @@
   }
 
   /** A button for a one-click action, or one that opens the inline field for an action that needs words. */
-  function actionButton(name, args, primary, openField) {
-    var button = el("button", "pill-btn" + (primary ? " is-primary" : ""), actionLabel(name));
+  function actionButton(name, args, primary, openField, label) {
+    label = label || actionLabel(name);
+    var button = el("button", "pill-btn" + (primary ? " is-primary" : ""), label);
     button.type = "button";
     button.setAttribute("data-action", name);
     if (!actionAvailable(name)) return disable(button);
@@ -1153,7 +1154,7 @@
       return button;
     }
     if (!args) return disable(button, "This entry does not say which item to act on");
-    showIntent(button, name, args, actionLabel(name));
+    showIntent(button, name, args, label);
     button.addEventListener("click", function () { requestAction(name, args); });
     return button;
   }
@@ -2403,7 +2404,9 @@
             focusKey("need-confirm:" + need.id);
           });
         } else {
-          button = actionButton(name, args, actionIndex === 0, field);
+          var holdReason = need.hold && need.hold.reason;
+          var afterSignIn = name === "worker.resume" && (holdReason === "auth_required" || holdReason === "wrong_auth_mode");
+          button = actionButton(name, args, actionIndex === 0, field, afterSignIn ? "Resume after signing in" : null);
         }
         keep(button, name === "blocker.answer" && fieldKey ? "open-" + fieldKey : "need-action:" + need.id + ":" + name);
         actions.appendChild(button);
