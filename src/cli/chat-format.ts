@@ -24,6 +24,7 @@ export type ChatInput =
 export interface ChatFormatContext {
   self_agent_id: AgentId;
   name_of: (agentId: AgentId) => string;
+  membership_name_of?: (agentId: AgentId) => string;
   color: boolean;
   color_mode?: ChatColorMode;
   show_turn_events: boolean;
@@ -241,6 +242,39 @@ export function buildNameResolver(
   };
 }
 
+// Keep transcript naming separate from the live roster and mention aliases.
+export function trackMembershipNames(): {
+  add(events: readonly RoomEvent[]): boolean;
+  name(id: AgentId, fallback: (id: AgentId) => string): string;
+  clear(): void;
+} {
+  // Per prefix, remember the first session or that multiple sessions appeared.
+  const seen = new Map<string, AgentId | null>();
+  return {
+    add(events) {
+      let changed = false;
+      for (const event of events) {
+        if (event.event_type !== "join" && event.event_type !== "leave" &&
+            event.event_type !== "kick" && event.event_type !== "kick_stop" &&
+            event.event_type !== "message_sent") continue;
+        for (const id of [event.from_agent_id, event.to_agent_id]) {
+          if (!id || id.startsWith("human:") || !id.includes(":")) continue;
+          const prefix = agentPrefix(id);
+          const previous = seen.get(prefix);
+          if (previous === undefined) seen.set(prefix, id);
+          else if (previous !== null && previous !== id) {
+            seen.set(prefix, null);
+            changed = true;
+          }
+        }
+      }
+      return changed;
+    },
+    name: (id, fallback) => seen.get(agentPrefix(id)) === null ? sanitizeChatText(id) : fallback(id),
+    clear: () => seen.clear()
+  };
+}
+
 function agentPrefix(agentId: AgentId): string {
   const index = agentId.indexOf(":");
   return index > 0 ? agentId.slice(0, index) : agentId;
@@ -363,20 +397,22 @@ function describeSystemEvent(
   const name = (agentId: AgentId | null) =>
     agentId ? context.name_of(agentId) : "someone";
 
+  const memberName = (agentId: AgentId | null) =>
+    agentId ? (context.membership_name_of?.(agentId) ?? name(agentId)) : "someone";
   switch (event.event_type) {
     case "join":
       return event.reason === "recovered"
-        ? `${name(event.from_agent_id)} recovered its membership`
-        : `${name(event.from_agent_id)} joined`;
+        ? `${memberName(event.from_agent_id)} recovered its membership`
+        : `${memberName(event.from_agent_id)} joined`;
     case "leave":
       // The session may still be open; messages to it wait for it to rejoin.
       return event.reason === "member_lost"
-        ? `${name(event.from_agent_id)} lost its membership: its harness reported the session ended`
-        : `${name(event.from_agent_id)} left`;
+        ? `${memberName(event.from_agent_id)} lost its membership: its harness reported the session ended`
+        : `${memberName(event.from_agent_id)} left`;
     case "kick":
-      return `${name(event.to_agent_id)} was removed by ${name(event.from_agent_id)}`;
+      return `${memberName(event.to_agent_id)} was removed by ${name(event.from_agent_id)}`;
     case "kick_stop":
-      return `${name(event.to_agent_id)} · ${sanitizeChatText(event.reason ?? "Stop result recorded")}`;
+      return `${memberName(event.to_agent_id)} · ${sanitizeChatText(event.reason ?? "Stop result recorded")}`;
     case "invite": {
       const target = event.invite
         ? `${event.invite.harness === "antigravity" ? "agy" : event.invite.harness} (${event.invite.mode})`
