@@ -4532,6 +4532,28 @@ describe("tt roles", () => {
     expect(JSON.parse(fs.readFileSync(path.join(dataDir, "roles.json"), "utf8"))).toEqual({});
     for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
   });
+  test("lists inactive exact overrides but not room assignments as stale", async () => {
+    const registry: string[] = [];
+    const { project } = setupIsolatedCli(registry);
+    try {
+      process.env.TT_HARNESS_AGENT_ID = "codex:live";
+      await captureStdout(["join", project, "--json"]);
+      delete process.env.TT_HARNESS_AGENT_ID;
+      const view = (json: boolean) => captureStdout(["roles", "show", "--in", "root", "--path", project, ...(json ? ["--json"] : [])]);
+      const set = (subject: string, role: string) => captureStdout(["roles", "set", subject, role, "--in", "root", "--path", project, "--json"]);
+      await set("codex", "tester");
+      await set("codex:gone", "reviewer");
+      const shown = JSON.parse(await view(true));
+      expect(shown.stale_assignments).toEqual([{ subject: "agent:codex:gone", roles: ["reviewer"] }]);
+      expect(shown.agents).toMatchObject([{ agent_id: "codex:live", roles: ["tester"], source: "room" }]);
+      expect(await view(false)).toContain("Stale session overrides (not active): codex:gone.");
+      await set("codex:gone", "clear");
+      expect(JSON.parse(await view(true)).stale_assignments).toEqual([]);
+    } finally {
+      for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
 });
 
 function setupIsolatedCli(registry: string[]): { dataDir: string; project: string } {

@@ -33,7 +33,7 @@ import { ChatImages } from "./chat-images.js";
 import { chatThemeName, paintStyle, setChatTheme, terminalColorMode, themeStyle } from "./theme.js";
 import { ChatInputController, type ChatModalKey } from "./chat-input.js";
 import { ChatReadTracker, type ChatReadTrackerOptions } from "./chat-read-tracker.js";
-import { createRolesEditor, renderRolesEditor, rolesEditorKey, rolesEditorDraft, rolesEditorDirty, refreshRolesEditor, type RolesEditorState } from "./roles-editor.js";
+import { createRolesEditor, renderRolesEditor, rolesEditorKey, rolesEditorDraft, rolesEditorDirty, rolesEditorRows, refreshRolesEditor, type RolesEditorState } from "./roles-editor.js";
 import { applyRoleChanges, liveAgents, parseRoleList, parseRoleSubject, roomRoleBlock } from "./role-commands.js";
 import { readUserRoleDefaults, harnessOf } from "../roles.js";
 import { resolveInstructionPaths } from "../instructions.js";
@@ -1310,7 +1310,7 @@ export async function runChatSession(
       rolesPanel = { ...rolesPanel, notice: `! ${error instanceof Error ? error.message : String(error)}` };
     }
   };
-  const openRolesPanel = (selection?: Pick<RolesEditorState, "tab" | "row" | "col">) => {
+  const openRolesPanel = (selection?: Pick<RolesEditorState, "tab" | "row" | "col" | "showSessions">) => {
     if (roomTree || memberMenu || setPanel || keeperPicker) { print("Close the current panel before opening /roles."); return; }
     const { version, assignments } = runtime.commands.getRoomRoles({ room_id: roomId });
     rolePreviewKey = null;
@@ -1407,7 +1407,7 @@ export async function runChatSession(
     if (action.kind === "preview") {
       try {
         const preview = previewRoleDraft(runtime, roomId, rolesEditorDraft(state), roleOptions);
-        const row = (state.tab === "room" ? state.rows : state.defaultRows).find(r => r.agent_id === action.agent);
+        const row = rolesEditorRows(state)[state.row];
         const defs = state.tab === "room" ? state.definitions : state.globalDefinitions;
         const shared = state.tab === "room" ? effectiveSharedInstructions(harnessOf(action.agent), roleOptions,
           preview.project ? { projectText: preview.project.after } : {}) : "Harness defaults apply in every room without a room/session override. Each project supplies its own shared instructions.";
@@ -1421,7 +1421,7 @@ export async function runChatSession(
       roleBusy = true;
       rolesPanel = { ...state, notice: "Applying…" };
       void applyRoleDraft(runtime, identity, roomId, rolesEditorDraft(state), { ...roleOptions, base: rolesBase })
-        .then(result => { if (!closed) { openRolesPanel({ tab: state.tab, row: state.row, col: state.col }); if (rolesPanel) rolesPanel.notice = result.summary; print(sanitizeChatText(result.summary), "ok"); } })
+        .then(result => { if (!closed) { openRolesPanel({ tab: state.tab, row: state.row, col: state.col, showSessions: state.showSessions }); if (rolesPanel) rolesPanel.notice = result.summary; print(sanitizeChatText(result.summary), "ok"); } })
         .catch(error => { rolesPanel = { ...state, notice: `! ${error instanceof Error ? error.message : String(error)}` }; })
         .finally(() => { roleBusy = false; redraw(); });
       return;
@@ -2678,7 +2678,7 @@ export async function runChatSession(
         try {
           if (!action) {
             if (editor) { openRolesPanel(); return; }
-            print(roomRoleBlock(runtime, roomId, null));
+            print(roomRoleBlock(runtime, roomId, null, true));
             return;
           }
           if (action === "default") {

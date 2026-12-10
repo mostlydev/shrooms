@@ -25,7 +25,7 @@ import {
   type RoleSubject,
   type RoomRoleAssignment
 } from "../roles.js";
-import { liveAgents } from "./role-commands.js";
+import { liveAgents, staleRoleAssignments } from "./role-commands.js";
 import type { Runtime } from "./runtime.js";
 
 // One editing session of the /roles grid: room assignments, harness
@@ -111,6 +111,7 @@ export function previewRoleDraft(runtime: Runtime, roomId: string, draft: RoleDr
   }
 
   const rooms: RoleRecipients[] = [];
+  let staleRemoved = 0;
   for (const candidate of runtime.commands.listRooms({}).rooms.filter((entry) => entry.state !== "closed")) {
     const isDraftRoom = candidate.room_id === roomId;
     const sharesProject = project !== null &&
@@ -122,7 +123,12 @@ export function previewRoleDraft(runtime: Runtime, roomId: string, draft: RoleDr
     const defsBefore = definitionMap(loadRoleDefinitions(context));
     const defsAfter = sharesProject ? definitionMap(loadRoleDefinitions(context, { projectText: project!.after })) : defsBefore;
     const agents = new Map<string, string[]>();
-    for (const agent of liveAgents(runtime, candidate.room_id)) {
+    const live = liveAgents(runtime, candidate.room_id);
+    if (isDraftRoom) {
+      const clears = new Set(draft.changes?.filter(change => change.roles === null).map(change => canonicalRoleSubject(change.subject)));
+      staleRemoved = staleRoleAssignments(assignments, live).filter(row => clears.has(row.subject)).length;
+    }
+    for (const agent of live) {
       const reasons: string[] = [];
       const rolesBefore = effectiveRoles(agent, assignments, defaultsBefore).roles;
       const rolesAfter = effectiveRoles(agent, assignmentsAfter, defaults?.after ?? defaultsBefore).roles;
@@ -148,7 +154,9 @@ export function previewRoleDraft(runtime: Runtime, roomId: string, draft: RoleDr
   const parts: string[] = [];
   for (const entry of rooms) for (const [agent, reasons] of entry.agents) parts.push(`${agent} ${reasons.join(", ")}`);
   const summary = told === 0
-    ? "Roles saved; no agent's roles or instructions changed."
+    ? staleRemoved
+      ? `Roles saved; cleared ${staleRemoved} stale session override${staleRemoved === 1 ? "" : "s"}. No live agent's instructions changed.`
+      : "Roles saved; no agent's roles or instructions changed."
     : `Roles applied; told ${told} agent${told === 1 ? "" : "s"}${rooms.length > 1 ? ` in ${rooms.length} rooms` : ""}: ${parts.join("; ")}.`;
   return { rooms, summary, project, defaults };
 }
