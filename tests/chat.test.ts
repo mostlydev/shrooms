@@ -812,6 +812,51 @@ describe("tt chat session", () => {
     await session;
   });
 
+  test.each([true, false])("membership lines distinguish a kicked session from a different lost session (live=%s)", async live => {
+    const { root, service } = setupService({ observerLiveness: "alive" });
+    const join = (id: string, pid: number) => service.joinPath({ agent_id: `claude:${id}`, context_path: root, process_metadata: {
+      host_id: os.hostname(), pid, process_started_at: "start", session_kind: "harness_cli", harness_name: "claude",
+      harness_session_id: `harness:${id}`, harness_host_id: os.hostname(), harness_pid: pid, harness_process_started_at: "start"
+    } });
+    const { room_id } = join("0b9e74c4", 600);
+    service.joinPath({ agent_id: "human:operator", context_path: root });
+    expect(service.kickMember({ room_id, agent_id: "human:operator", target_agent_id: "claude:0b9e74c4", force: true }).status).toBe("kicked");
+    const end = (sessionId: string, pid: number) => service.recordSessionLifecycle({ harness: "claude", sessionId, pid,
+      processStartedAt: "start", event: "SessionEnd" });
+    expect(end("0b9e74c4", 600)).toBe(0);
+    const loseOther = () => {
+      join("1457c008", 601);
+      expect(end("1457c008", 601)).toBe(1);
+    };
+    if (!live) loseOther();
+
+    const input = Object.assign(new PassThrough(), { setRawMode() {} });
+    const output = Object.assign(new PassThrough(), { columns: 120, rows: 32 });
+    const vt = new Terminal({ cols: 120, rows: 32, allowProposedApi: true });
+    let bytes = "";
+    output.on("data", chunk => { bytes += chunk.toString(); vt.write(chunk.toString()); });
+    const session = runChatSession({
+      runtime: { commands: new TalkingStickCommands(service), close: () => {} },
+      identity: observerIdentity(), context_path: root, input, output, terminal: true, inline: true,
+      color: false, history: 10, show_turn_events: false, poll_ms: 5
+    });
+    try {
+      await until(() => bytes.includes("was removed by"));
+      if (live) loseOther();
+      await until(() => bytes.includes("lost its membership"));
+      await new Promise<void>(resolve => vt.write("\u001b[0m", resolve));
+      const screen = Array.from({ length: output.rows }, (_, i) =>
+        vt.buffer.active.getLine(vt.buffer.active.baseY + i)?.translateToString(true) ?? "").join("\n");
+      expect(screen).toContain("claude:0b9e74c4 was removed by");
+      expect(screen).toContain("claude:1457c008 lost its membership");
+      expect(screen).not.toContain("claude:0b9e74c4 lost its membership");
+    } finally {
+      input.write("/quit\r");
+      await session;
+      vt.dispose();
+    }
+  });
+
   test("a running console delivers a wake its sender could not", async () => {
     const delivered: string[] = [];
     const { root, service } = setupService({ hostId: "host-a", processLivenessChecker: () => "alive",
