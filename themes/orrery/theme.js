@@ -608,7 +608,10 @@
   var composeSend = byId("compose-send");
   var composeReason = byId("compose-reason");
   var composeLimit = byId("compose-limit");
+  var composeScope = byId("compose-scope");
+  var composeRoom = byId("compose-room");
   var composePrivate = byId("compose-private");
+  var composeScopeNote = byId("compose-scope-note");
   // The SVG namespace, read from the inline glyph so no address appears in this file.
   var glyph = byId("brand-glyph");
   var SVG_NS = glyph && glyph.namespaceURI;
@@ -716,6 +719,44 @@
       if (Object.prototype.hasOwnProperty.call(attrs, key)) node.setAttribute(key, String(attrs[key]));
     }
     return node;
+  }
+
+  function svgPlusIcon() {
+    var svg = svgEl("svg", { "class": "icon-glyph icon-plus", width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" });
+    svg.appendChild(svgEl("path", { d: "M8 3.25V12.75M3.25 8H12.75", stroke: "currentColor", "stroke-width": "1.75", "stroke-linecap": "round" }));
+    return svg;
+  }
+
+  function svgCloseIcon() {
+    var svg = svgEl("svg", { "class": "icon-glyph", width: 14, height: 14, viewBox: "0 0 14 14", fill: "none", "aria-hidden": "true" });
+    svg.appendChild(svgEl("path", { d: "M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5", stroke: "currentColor", "stroke-width": "1.6", "stroke-linecap": "round" }));
+    return svg;
+  }
+
+  function svgMoreIcon() {
+    var svg = svgEl("svg", { "class": "icon-glyph", width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" });
+    svg.appendChild(svgEl("circle", { cx: "3.5", cy: "8", r: "1.35", fill: "currentColor" }));
+    svg.appendChild(svgEl("circle", { cx: "8", cy: "8", r: "1.35", fill: "currentColor" }));
+    svg.appendChild(svgEl("circle", { cx: "12.5", cy: "8", r: "1.35", fill: "currentColor" }));
+    return svg;
+  }
+
+  var DESTRUCTIVE_MENU_ACTIONS = {
+    "room.delete": true,
+    "room.close": true,
+    "room.archive": true,
+    "worker.remove": true,
+    "worker.stop": true,
+    "keeper.remove": true
+  };
+
+  function isDestructiveMenuButton(node) {
+    if (!node || typeof node.getAttribute !== "function") return false;
+    var key = node.getAttribute("data-key") || "";
+    var marker = key.lastIndexOf("|");
+    // key format: "manage:<targetKey>:<action>|<jsonArgs>"
+    var match = /:([a-z]+\.[a-z_]+)\|/.exec(key);
+    return Boolean(match && marker >= 0 && DESTRUCTIVE_MENU_ACTIONS[match[1]]);
   }
 
   function px(value) { return Math.round(value * 10) / 10 + "px"; }
@@ -1688,7 +1729,35 @@
     }) : null;
     renderManagementNotice();
     managementBox.hidden = !actions && !room && !remedyCmd;
-    if (actions) managementBox.appendChild(actions);
+    var primaryRows = [];
+    var destructiveGroup = null;
+    if (actions) {
+      var children = Array.from(actions.children || []);
+      var keptNormal = [];
+      var destructiveNodes = [];
+      var trailingNodes = [];
+      children.forEach(function (child) {
+        if (isDestructiveMenuButton(child)) {
+          child.classList.add("is-destructive");
+          destructiveNodes.push(child);
+        } else if (child.classList && (child.classList.contains("management-note") || (child.getAttribute && /:cancel$/.test(child.getAttribute("data-key") || "")))) {
+          trailingNodes.push(child);
+        } else {
+          keptNormal.push(child);
+        }
+      });
+      if (destructiveNodes.length) {
+        actions.textContent = "";
+        keptNormal.forEach(function (node) { actions.appendChild(node); });
+        if (keptNormal.length) primaryRows.push(actions);
+        destructiveGroup = el("div", "management-actions is-destructive-group");
+        destructiveNodes.forEach(function (node) { destructiveGroup.appendChild(node); });
+        trailingNodes.forEach(function (node) { destructiveGroup.appendChild(node); });
+      } else {
+        primaryRows.push(actions);
+      }
+    }
+    primaryRows.forEach(function (node) { managementBox.appendChild(node); });
     if (remedyCmd) {
       var copyBtn = el("button", "pill-btn", "Copy CLI command");
       copyBtn.type = "button";
@@ -1747,6 +1816,14 @@
         managementBox.appendChild(workerMenu);
       });
     }
+    if (destructiveGroup) {
+      if ((managementBox.children || []).length > 0) {
+        var sep = el("div", "menu-sep");
+        sep.setAttribute("role", "separator");
+        managementBox.appendChild(sep);
+      }
+      managementBox.appendChild(destructiveGroup);
+    }
     var padding = 8;
     var w = root.innerWidth || 800;
     var h = root.innerHeight || 640;
@@ -1754,8 +1831,10 @@
     var anchor = opener?.getBoundingClientRect?.();
     var x = anchor ? anchor.left + ui.manage.dx : ui.manage.x;
     var y = anchor ? anchor.top + ui.manage.dy : ui.manage.y;
-    place(managementBox, Math.max(padding, Math.min(x, w - (rect?.width || 240) - padding)),
-      Math.max(padding, Math.min(y, h - (rect?.height || 96) - padding)));
+    var clampedX = Math.max(padding, Math.min(x, w - (rect?.width || 240) - padding));
+    var clampedY = Math.max(padding, Math.min(y, h - (rect?.height || 96) - padding));
+    place(managementBox, clampedX, clampedY);
+    managementBox.style.setProperty("transform-origin", (anchor && clampedX < anchor.left ? "top right" : "top left"));
   }
 
   function wireManagement(node, target, focusTarget) {
@@ -1818,8 +1897,9 @@
   }
 
   function managementTrigger(target, keyPrefix) {
-    var button = el("button", "pill-btn management-trigger", "⋯");
+    var button = el("button", "pill-btn management-trigger");
     button.type = "button";
+    button.appendChild(svgMoreIcon());
     button.title = target.label + " actions";
     button.setAttribute("aria-label", button.title);
     keep(button, (keyPrefix || "manage-trigger:") + managementKey(target));
@@ -3187,7 +3267,9 @@
             (layout.scale < 0.75 ? " is-small" : "") + (isOpenHere ? " is-open" : "") +
             (startSpot.detached ? " is-detached" : ""));
           startBtn.type = "button";
-          startBtn.appendChild(el("span", "room-start-plus-glyph", "+"));
+          var plusWrap = el("span", "room-start-plus-glyph");
+          plusWrap.appendChild(svgPlusIcon());
+          startBtn.appendChild(plusWrap);
           startBtn.appendChild(el("span", "room-start-narrow-label", "Start room"));
           var startLabel = orbit.alias ? "Start room under " + orbit.alias : "Start room with no keeper";
           if (!isOpenHere) startBtn.title = startLabel;
@@ -3503,11 +3585,13 @@
     if (view.w >= 900) {
       var panX = computeFleetPan();
       var desiredLeft = state.anchorX + panX + 28;
-      if (desiredLeft + panelW > view.w - 12) desiredLeft = state.anchorX + panX - panelW - 28;
+      var openedLeft = false;
+      if (desiredLeft + panelW > view.w - 12) { desiredLeft = state.anchorX + panX - panelW - 28; openedLeft = true; }
       var clampedLeft = Math.max(12, Math.min(view.w - panelW - 12, desiredLeft));
       var estH = Math.min(440, Math.max(240, view.h - 24));
       var clampedTop = Math.max(12, Math.min(view.h - estH - 12, state.anchorY - 36));
       place(panel, clampedLeft, clampedTop);
+      panel.style.setProperty("transform-origin", openedLeft ? "right top" : "left top");
       panel.style.setProperty("max-height", px(Math.max(160, view.h - clampedTop - 12)));
     }
     panel.appendChild(fleetPanelHeader("room-start-panel", "Start room"));
@@ -3755,8 +3839,9 @@
     var heading = el("h3", "fleet-panel-title", title);
     heading.id = id + "-title";
     header.appendChild(heading);
-    var close = el("button", "fleet-panel-close", "×");
+    var close = el("button", "icon-btn fleet-panel-close");
     close.type = "button";
+    close.appendChild(svgCloseIcon());
     close.setAttribute("aria-label", "Close " + title);
     keep(close, id + ":close");
     close.addEventListener("click", function () { dismissFleetPanel(true); });
@@ -3823,8 +3908,9 @@
   // A dashed plus where keepers live, in the manner of a room's add-member orb.
   function renderNewKeeper(area, rooms) {
     if (typeof Portal.keeperOpenMenu !== "function" || !Portal.keeperOpenMenu(data)) return;
-    var plus = el("button", "invite-orb keeper-plus", "+");
+    var plus = el("button", "invite-orb keeper-plus");
     plus.type = "button";
+    plus.appendChild(svgPlusIcon());
     if (!ui.keeperOpen) plus.title = "New keeper";
     plus.setAttribute("aria-label", "New keeper");
     plus.setAttribute("aria-expanded", ui.keeperOpen ? "true" : "false");
@@ -4400,8 +4486,9 @@
   }
 
   function inviteToggle(room, className, label, key) {
-    var button = el("button", className, label);
+    var button = el("button", className, label === "+" ? null : label);
     button.type = "button";
+    if (label === "+") button.appendChild(svgPlusIcon());
     button.setAttribute("aria-label", "Add member");
     button.setAttribute("aria-expanded", ui.inviteRoom === room.id ? "true" : "false");
     button.setAttribute("aria-controls", "room-invite-picker");
@@ -5320,16 +5407,34 @@
   function showComposePrivate(room) {
     if (!composePrivate) return;
     var alias = roomPrivateKeeper(room);
+    if (composeScope) composeScope.hidden = !alias;
     composePrivate.hidden = !alias;
-    if (!alias) return;
+    if (!alias) {
+      if (composeScopeNote) composeScopeNote.hidden = true;
+      return;
+    }
     var on = draftIsPrivateTo(alias, composeBody.value);
     var usable = actionAvailable("keeper.message") && keeperInbox(alias) !== "";
+    if (composeRoom) {
+      composeRoom.setAttribute("aria-pressed", on ? "false" : "true");
+      composeRoom.classList.toggle("is-active", !on);
+    }
     composePrivate.disabled = !on && !usable;
     composePrivate.setAttribute("aria-pressed", on ? "true" : "false");
-    composePrivate.textContent = on ? "Private to " + alias + " · not posted in the room" : "Message " + alias + " privately";
+    composePrivate.classList.toggle("is-active", on);
+    composePrivate.textContent = alias;
+    composePrivate.setAttribute("aria-label", on ? "Private to " + alias + " · not posted in the room" : "Message " + alias + " privately");
     composePrivate.title = on ? "Only " + alias + " receives this. Click to write to the room instead."
       : usable ? "Write to this room's keeper without posting in the room."
         : alias + " cannot be messaged right now.";
+    if (composeScopeNote) composeScopeNote.hidden = !on;
+  }
+
+  function selectComposeRoom() {
+    var alias = roomPrivateKeeper(roomById(ui.roomId));
+    if (!alias) return;
+    if (draftIsPrivateTo(alias, str(composeBody.value))) toggleComposePrivate();
+    else if (typeof composeBody.focus === "function") composeBody.focus();
   }
 
   function toggleComposePrivate() {
@@ -5588,6 +5693,7 @@
     showComposeSend();
   }
   composeBody.addEventListener("input", composeEdited);
+  if (composeRoom) composeRoom.addEventListener("click", selectComposeRoom);
   if (composePrivate) composePrivate.addEventListener("click", toggleComposePrivate);
   composeBody.addEventListener("click", function () { updateCompletions(); });
   composeBody.addEventListener("keyup", function (event) {

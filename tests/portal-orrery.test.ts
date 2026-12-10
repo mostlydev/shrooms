@@ -1326,31 +1326,43 @@ test("an assignment is offered again only for the keeper that was asked for", as
 
 test("a room with a keeper shows a way to message it privately; the message goes to the keeper's inbox, not the room", async () => {
   const t = await themeWithActions();
+  const scope = t.dom.byId.get("compose-scope")!;
+  const roomBtn = t.dom.byId.get("compose-room")!;
   const button = t.dom.byId.get("compose-private")!;
+  const note = t.dom.byId.get("compose-scope-note")!;
   await t.click(t.byKey("room:room-a")!);
+  expect(scope.hidden).toBe(false);
   expect(button.hidden).toBe(false);
-  expect(button._text).toBe("Message keeper-one privately");
+  expect(roomBtn.attributes.get("aria-pressed")).toBe("true");
+  expect(button._text).toBe("keeper-one");
+  expect(button.attributes.get("aria-label")).toBe("Message keeper-one privately");
   expect(button.attributes.get("aria-pressed")).toBe("false");
+  expect(note.hidden).toBe(true);
 
   // Words already written become the private message.
   t.type("unique-private-check");
   await t.click(button);
   expect(t.body.value).toBe("/keeper message keeper-one unique-private-check");
+  expect(roomBtn.attributes.get("aria-pressed")).toBe("false");
   expect(button.attributes.get("aria-pressed")).toBe("true");
-  expect(button._text).toBe("Private to keeper-one · not posted in the room");
+  expect(button._text).toBe("keeper-one");
+  expect(button.attributes.get("aria-label")).toBe("Private to keeper-one · not posted in the room");
+  expect(note.hidden).toBe(false);
   await t.submit();
   expect(t.calls).toEqual([{ name: "keeper.message",
     args: { alias: "keeper-one", body: "unique-private-check", inbox: "inbox-one" }, options: { confirmed: false } }]);
   expect(t.calls.some(call => call.name === "room.message")).toBe(false);
 
-  // Pressed again, the words go back to being a room message.
+  // Pressed again, or clicking Room, the words go back to being a room message.
   t.type("");
   await t.click(button);
   expect(t.body.value).toBe("/keeper message keeper-one ");
   t.type("/keeper message keeper-one for the room after all");
-  await t.click(button);
+  await t.click(roomBtn);
   expect(t.body.value).toBe("for the room after all");
+  expect(roomBtn.attributes.get("aria-pressed")).toBe("true");
   expect(button.attributes.get("aria-pressed")).toBe("false");
+  expect(note.hidden).toBe(true);
 
   // A keeper the portal cannot reach: the route is shown, and off.
   const keepers = t.snapshot.keepers as Array<Record<string, unknown>>;
@@ -2071,7 +2083,7 @@ test("the orbit plus and sheet open the same invite picker, with full access def
     confirm: () => { throw Error("Invite should not ask separately"); },
     act: (...args) => { requests.push(args); return { ok: true, result: {} }; } });
   await view.click(view.byKey("room:room-a")!);
-  expect(view.byKey("invite-orbit")?._text).toBe("+");
+  expect(findAll([view.byKey("invite-orbit")!], hasClass("icon-plus"))).toHaveLength(1);
   expect(view.byKey("invite:mode")).toBeUndefined();
   await view.click(view.byKey("invite-orbit")!);
   expect(view.byKey("invite:harness:claude")?.disabled).toBe(true);
@@ -2244,7 +2256,7 @@ test("the keeper plus starts a keeper by name, waits for it to register and then
     for (const fn of name.listeners.input ?? []) fn();
   };
   const plus = view.byKey("keeper-plus")!;
-  expect(plus._text).toBe("+");
+  expect(findAll([plus], hasClass("icon-plus"))).toHaveLength(1);
   expect(plus.attributes.get("aria-label")).toBe("New keeper");
   expect(plus.title).toBe("New keeper");
   expect(view.byKey("keeper-open:name")).toBeUndefined();
@@ -5269,4 +5281,46 @@ test("a kept sheet width is used on load, and one that is not a sensible number 
     const t = await loadTheme({ storage: { "rooms.portal.pref.orrery.sheet-width": bad } });
     expect(t.dom.document.body.styles.get("--sheet-w"), bad).toBe("444px");
   }
+});
+
+test("Orrery controls use theme-derived tokens, tonal disabled states, single focus rings and bare SVG icons", async () => {
+  const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
+  const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
+  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
+  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
+    for (const token of ["surface-1", "surface-2", "surface-3", "edge-whisper", "danger-wash", "accent-fg"]) {
+      expect(vars[token], `${scheme} --${token}`).toBeTruthy();
+    }
+    expect(contrast(vars["accent-fg"]!, parseColor(vars["accent"]!)), `${scheme} primary button contrast`).toBeGreaterThanOrEqual(4.5);
+  }
+  for (const token of ["r-dialog", "r-popover", "r-control", "r-tag", "h-control", "h-compact", "t-fast", "t-move"]) {
+    expect(dark[token], `--${token}`).toBeTruthy();
+  }
+  expect(css).not.toMatch(/transition\s*:[^;]*\ball\b/);
+  expect(css).not.toContain("border-style: dashed");
+  expect(css).not.toContain("1px solid currentColor");
+
+  // Room actions menu puts destructive entries last after a separator and marks them destructive.
+  const snapshot = fixtureSnapshot();
+  const base = { room_id: "room-a", name: "alpha", members: "0123456789abcdef" };
+  Object.assign(snapshot.rooms[0]!, {
+    management_menu: [
+      { action: "room.close", args: { ...base, then: "archive" }, label: "Close room", effect: "Close alpha", enabled: true, reason: null },
+      { action: "room.close", args: { ...base, then: "delete" }, label: "Delete room", effect: "Delete alpha", enabled: true, reason: null }
+    ]
+  });
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "room.close", confirm: true }] });
+  await t.click(t.byKey("room:room-a")!);
+  const trigger = t.byKey("manage-trigger:room|room-a|room-a")!;
+  expect(findAll([trigger], node => node.tag === "svg")).toHaveLength(1);
+  await t.click(trigger);
+  const menu = findAll(t.roots(), hasClass("object-menu"))[0]!;
+  const sepIndex = menu.children.findIndex(node => hasClass("menu-sep")(node));
+  const keeperIndex = menu.children.findIndex(node => hasClass("room-keeper-controls")(node));
+  const destructiveIndex = menu.children.findIndex(node => hasClass("is-destructive-group")(node));
+  expect(keeperIndex).toBeGreaterThanOrEqual(0);
+  expect(sepIndex).toBeGreaterThan(keeperIndex);
+  expect(destructiveIndex).toBeGreaterThan(sepIndex);
+  const destructiveButtons = findAll([menu.children[destructiveIndex]!], hasClass("is-destructive"));
+  expect(destructiveButtons.map(b => b._text)).toEqual(["Close room", "Delete room"]);
 });
