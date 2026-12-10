@@ -382,7 +382,7 @@ function inventory(runtime: Runtime, db: SqliteDatabase, room: PathRoom, members
     // resume) has to be cleared first, or a pane would open over an unresolved state.
     if (!inflight && worker.hold_reason) {
       skip(worker, `Headless worker ${worker.worker_id} is held (${worker.hold_reason}); it was not moved.`,
-        `${holdRemedy(worker.worker_id, worker.hold_reason)}, then run rooms up --panes again.`);
+        `${holdRemedy(worker.worker_id, worker.hold_reason, worker.harness)}, then run rooms up --panes again.`);
       continue;
     }
     if (inflight && record!.room_id !== room.room_id) {

@@ -44,8 +44,8 @@ describe("headless worker state", () => {
 
   test("every hold names the server table's remedy", () => {
     const remedies: Record<HoldReason, string> = {
-      auth_required: "tt server resume w1",
-      wrong_auth_mode: "tt server resume w1",
+      auth_required: "sign in to the harness in the worker's profile",
+      wrong_auth_mode: "sign in with a supported subscription auth mode",
       auth_check_failed: "tt server resume w1",
       start_timeout: "tt server resume w1",
       deny_undelivered: "tt server resume w1",
@@ -62,8 +62,10 @@ describe("headless worker state", () => {
     };
     for (const [reason, remedy] of Object.entries(remedies) as Array<[HoldReason, string]>) {
       expect(holdRemedy("w1", reason)).toBe(remedy);
+      const contextual = reason === "auth_required" ? "sign in to claude with your subscription (claude, then /login)"
+        : reason === "wrong_auth_mode" ? "sign in to claude with a subscription (not an API key or another provider)" : remedy;
       expect(workerState(worker({ hold_reason: reason }), "running"))
-        .toEqual({ state: `held: ${reason}`, held: reason, blocked: true, remedy });
+        .toEqual({ state: `held: ${reason}`, held: reason, blocked: true, remedy: contextual });
     }
   });
 
@@ -180,11 +182,11 @@ describe("what chat shows", () => {
 
   test("/who lines carry the state, membership, counts and remedy", () => {
     expect(headlessWhoLines([
-      view({ state: "held: auth_required", held: "auth_required", blocked: true, remedy: "tt server resume w1", denied_requests: 2 }),
+      view({ state: "held: auth_required", held: "auth_required", blocked: true, remedy: "sign in to claude with your subscription (claude, then /login)", denied_requests: 2 }),
       view({ worker_id: "w2", harness: "codex", agent_id: "codex:abc", uncertain_inputs: 1 }),
       view({ worker_id: "w3", harness: "antigravity", agent_id: "antigravity:xyz", state: "working", busy_since: "2026-04-01T10:00:00.000Z", queued_inputs: 2 })
     ], (id) => `name(${id})`, new Date("2026-04-01T10:04:00.000Z"))).toEqual([
-      "w1 (claude) · held: auth_required · not joined · 2 denied (tt server approvals) → tt server resume w1",
+      "w1 (claude) · held: auth_required · not joined · 2 denied (tt server approvals) → sign in to claude with your subscription (claude, then /login)",
       "w2 (codex) · ready · joined as name(codex:abc) · 1 uncertain",
       "w3 (antigravity) · working 4m · joined as name(antigravity:xyz) · 2 waiting"
     ]);

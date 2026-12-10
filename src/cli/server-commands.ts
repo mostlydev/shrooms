@@ -1151,7 +1151,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
           ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :
-            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired)}`] : []),
+            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired, undefined, w.harness)}`] : []),
           ...(w.held_delivery ? [`  next: ${heldDeliveryRemedy(w.worker_id, w.held_delivery.token)}`] : [])]);
         const lines = [
           ...(socketPath ? [`Socket: ${socketPath}`] : []),

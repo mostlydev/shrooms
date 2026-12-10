@@ -151,7 +151,7 @@ describe("held-worker keeper notices", () => {
     expect(f.store.worker("w1")?.hold_reason).toBe("wrong_auth_mode");
     expect(await server.noticeHolds()).toBe(1);
     expect(f.requests[0].text).toContain("Server worker w1 is held (wrong_auth_mode, generation 1)");
-    expect(f.requests[0].text).toContain("Next: tt server resume w1");
+    expect(f.requests[0].text).toContain("Next: sign in to claude with a subscription (not an API key or another provider)");
   });
 
   test("reserve and enqueue are one transaction: a failed enqueue leaves nothing, and the next pass delivers", async () => {
@@ -341,17 +341,18 @@ describe("held-worker keeper notices", () => {
 
   test.each([
     ["bootstrap_failed", "tt server restart w1 --fresh"],
-    ["wrong_auth_mode", "tt server resume w1"],
+    ["auth_required", "sign in to claude with your subscription (claude, then /login)"],
+    ["wrong_auth_mode", "sign in to claude with a subscription (not an API key or another provider)"],
     ["resume_failed", "tt server restart w1 --fresh"],
     ["crash_loop", "tt server resume w1"],
     ["folder_missing", "restore the folder; the server starts it again"]
-  ] as const)("a %s notice carries its repair command", async (reason, remedy) => {
+  ] as const)("a %s notice carries its first repair step", async (reason, remedy) => {
     const f = setup();
     f.keeper("alpha", KEEPER, f.roomId);
     f.held("w1", reason);
     f.generation("w1", 2);
     expect(await f.make().noticeHolds()).toBe(1);
-    expect(heldWorkerNoticeText({ worker_id: "w1", generation: 2, hold_reason: reason, cwd: f.workspace }))
+    expect(heldWorkerNoticeText({ worker_id: "w1", generation: 2, hold_reason: reason, cwd: f.workspace, harness: "claude" }))
       .toBe(`Server worker w1 is held (${reason}, generation 2) in ${f.workspace}. Next: ${remedy}`);
     expect(f.requests[0].text).toContain(`Next: ${remedy}`);
   });

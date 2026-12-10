@@ -320,7 +320,7 @@ const NOW = Date.now();
 const minutesAgo = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
 function fixtureSnapshot() {
-  const codexHold = { reason: "auth_required", folder_missing: false, stale: "held_across_restarts", boots_held: 2 };
+  const codexHold = { reason: "crash_loop", folder_missing: false, stale: "held_across_restarts", boots_held: 2 };
   const grokHold = { reason: null, folder_missing: true, stale: "folder_missing", boots_held: 0 };
   return {
     api: 1,
@@ -366,14 +366,14 @@ function fixtureSnapshot() {
     ],
     workers: [
       { id: "w-claude", harness: "claude", room_id: "room-a", agent_id: "claude:1a2b9f00", desired: "running", hold_reason: null, hold: null, remedy: null, generation_state: "working", queued_inputs: 2 },
-      { id: "w-codex", harness: "codex", room_id: "room-a", agent_id: "codex:5e6f7a8b", desired: "running", hold_reason: "auth_required", hold: codexHold, remedy: "tt server resume w-codex", generation_state: null, queued_inputs: 0 },
+      { id: "w-codex", harness: "codex", room_id: "room-a", agent_id: "codex:5e6f7a8b", desired: "running", hold_reason: "crash_loop", hold: codexHold, remedy: "tt server resume w-codex", generation_state: null, queued_inputs: 0 },
       { id: "w-grok", harness: "grok", room_id: "room-b", agent_id: "grok:2222bbbb", desired: "running", hold_reason: null, hold: grokHold, remedy: "restore the folder, then tt server resume w-grok", generation_state: null, queued_inputs: 0 }
     ],
     shared_goals: [],
     needs: [
       { id: "blocker:room-a:b-1", kind: "blocker", room_id: "room-a", subject_id: "b-1", summary: "Choose which sample runs first", actions: ["blocker.answer"], informational: false },
       { id: "held_worker:w-grok", kind: "held_worker", room_id: "room-b", subject_id: "w-grok", summary: "w-grok is missing its folder", actions: ["worker.remove"], informational: false, hold: grokHold },
-      { id: "held_worker:w-codex", kind: "held_worker", room_id: "room-a", subject_id: "w-codex", summary: "w-codex is held: auth_required", actions: ["worker.resume", "worker.remove"], informational: false, hold: codexHold },
+      { id: "held_worker:w-codex", kind: "held_worker", room_id: "room-a", subject_id: "w-codex", summary: "w-codex is held: crash_loop", actions: ["worker.resume", "worker.remove"], informational: false, hold: codexHold },
       { id: "reconfirm:goal:room-a:g-1", kind: "reconfirm", room_id: "room-a", subject_id: "g-1", summary: "Reconfirm g-1: Ship the sample", actions: ["goal.confirm"], informational: false },
       { id: "long_tool:w-claude", kind: "long_tool", room_id: "room-a", subject_id: "w-claude", summary: "w-claude has run one tool for 20 minutes", actions: ["worker.restart"], informational: false },
       { id: "queued_input:w-claude", kind: "queued_input", room_id: "room-a", subject_id: "w-claude", summary: "w-claude has 2 inputs waiting", actions: [], informational: false },
@@ -724,6 +724,20 @@ test("a held delivery shows an unbroken command chip and a confirmed one-click a
   expect(byKey("need-action:held_delivery:shrooms-codex-worker:worker.ack_reminder")!.disabled).toBe(true);
 });
 
+test("an auth hold gives the sign-in step in Needs without a Resume button", async () => {
+  const snapshot = fixtureSnapshot();
+  const worker = snapshot.workers.find(item => item.id === "w-codex")!;
+  const need = snapshot.needs.find(item => item.subject_id === "w-codex")!;
+  worker.hold_reason = "auth_required";
+  worker.hold = { ...worker.hold!, reason: "auth_required" };
+  worker.remedy = "sign in to codex in the worker's profile";
+  Object.assign(need, { hold: worker.hold, actions: [] });
+  const { dom } = await loadTheme({ snapshot });
+  const row = dom.byId.get("needs-list")!.children[2]!;
+  expect(findAll([row], hasClass("need-text"))[0]!._text).toContain(worker.remedy);
+  expect(findAll([row], item => item.attributes.get("data-action") === "worker.resume")).toHaveLength(0);
+});
+
 test("orrery renders needs, labels, the stick spoke, holds, queues and unknown states from a snapshot", async () => {
   const { dom, portal, roots, click, byKey, snapshot } = await loadTheme();
   const needText = portal.needText as (need: unknown, state: unknown) => string;
@@ -736,7 +750,7 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   (portal.applySnapshot as (s: unknown, snap: unknown) => void)(state, snapshot);
   expect(rendered).toEqual(snapshot.needs.map(need => needText(need, state)));
   expect(rendered[1]).toBe("grok · beta is missing its folder");
-  expect(rendered[2]).toBe("codex · alpha is held: auth_required");
+  expect(rendered[2]).toBe("codex · alpha is held: crash_loop");
   expect(rendered[7]).toBe("claude · beta is lost");
   // A worker need of a known room is named as its member, not by worker id.
   expect(rendered[4]).toBe("claude 1a2b9 · alpha has run one tool for 20 minutes");

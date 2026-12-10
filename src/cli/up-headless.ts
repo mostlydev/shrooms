@@ -32,7 +32,7 @@ import {
   parseLaunchAgents,
   type LaunchAgent
 } from "../workspace-launch.js";
-import { holdRemedy } from "../server/hold-remedy.js";
+import { holdRemedy, isAuthHold } from "../server/hold-remedy.js";
 import type { DerivedIdentity } from "../identity.js";
 import { deriveCliIdentity } from "./identity.js";
 import { printResult } from "./output.js";
@@ -460,10 +460,10 @@ export async function runHeadlessRoom(
     const next: string[] = [];
     if (service.state === "not_started" || service.state === "unknown") next.push(service.remedy);
     for (const worker of workers) {
-      if (worker.action === "exists" && worker.desired && worker.desired !== "running") {
+      if (worker.action === "exists" && worker.desired && worker.desired !== "running" && !isAuthHold(worker.hold_reason)) {
         next.push(`${worker.worker} is ${worker.desired}; tt server resume ${worker.worker} starts it again.`);
       } else if (worker.action === "exists" && worker.hold_reason) {
-        next.push(`${worker.worker} is held (${worker.hold_reason}); ${holdRemedy(worker.worker, worker.hold_reason)}.`);
+        next.push(`${worker.worker} is held (${worker.hold_reason}); ${holdRemedy(worker.worker, worker.hold_reason, worker.agent)}.`);
       }
     }
     next.push(`Watch and direct the room: tt chat ${shellQuote(cwd)}`);

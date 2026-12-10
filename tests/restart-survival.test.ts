@@ -718,11 +718,11 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     expect(plain).toMatchObject({ hold_reason: "folder_missing", folder_missing: true, stale: true, stale_reason: "folder_missing" });
     expect(auth).toMatchObject({ hold_reason: "auth_required", folder_missing: true, stale: true, stale_reason: "folder_missing" });
     expect(workerState(auth, "running")).toEqual({ state: "held: auth_required", held: "auth_required", blocked: true,
-      remedy: "restore the folder, then tt server resume w-auth; or remove it: tt server stop w-auth, then tt server remove w-auth" });
+      remedy: "restore the folder, then sign in to claude with your subscription (claude, then /login); or remove it: tt server stop w-auth, then tt server remove w-auth" });
     const view = routeHeadlessWorkers({ kind: "ready", daemon: "running", workers: [auth] }, {
       membersForSession: () => [], memberAlive: () => false, roomForPath: () => ({ room_path: goneHeld, room_id: "room" }) });
     expect(headlessWhoLines(view.workers, (id) => id)[0]).toBe("w-auth (claude) · held: auth_required · not joined · " +
-      "folder missing · stale: folder missing → restore the folder, then tt server resume w-auth; " +
+      "folder missing · stale: folder missing → restore the folder, then sign in to claude with your subscription (claude, then /login); " +
       "or remove it: tt server stop w-auth, then tt server remove w-auth");
   });
 
@@ -758,7 +758,7 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     h.boot();
     expect(status("w1")).toMatchObject({ hold_boot_count: 2, stale: true, stale_reason: "held_across_restarts" });
     expect(workerState(status("w1"), "running").remedy)
-      .toBe("tt server resume w1; or remove it: tt server stop w1, then tt server remove w1");
+      .toBe("sign in to claude with your subscription (claude, then /login); or remove it: tt server stop w1, then tt server remove w1");
 
     // Resume clears the hold, and the count with it; a new hold starts again from zero.
     h.store.setDesired("w1", "running", OP, "t", true);
@@ -843,10 +843,10 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     for (const id of ["a-auth", "a-fresh", "b-crash", "b-gone"]) expect(alpha).toContain(`- ${id} in `);
     expect(alpha).not.toContain("c-boot");
     expect(alpha).toContain("The server restarted with 4 held workers in your rooms.");
-    expect(alpha).toContain("    tt server resume a-auth");
+    expect(alpha).toContain("    sign in to claude with your subscription (claude, then /login)");
     expect(alpha).toContain("    tt server restart a-fresh --fresh");
     expect(alpha).toContain(`- b-gone in ${b} · held: auth_required · folder missing · stale`);
-    expect(alpha).toContain("    restore the folder, then tt server resume b-gone");
+    expect(alpha).toContain("    restore the folder, then sign in to claude with your subscription (claude, then /login)");
     expect(alpha).toContain("    or remove it: tt server stop b-crash, then tt server remove b-crash");
     // The summary covers several rooms, so its header names none of them.
     expect(alpha.split("\n")[0]).toMatch(/^\[talking-stick\] held workers across your rooms · server summary · ack: tt ack \S+$/);

@@ -113,7 +113,7 @@ export function readSeatRoster(dataDir: string, env?: NodeJS.ProcessEnv): SeatRo
 
 function workerSeatState(worker: ServerWorkerStatus): { state: string; next?: string } {
   if (worker.desired === "running" && worker.hold_reason) {
-    return { state: `held: ${worker.hold_reason}`, next: holdRemedy(worker.worker_id, worker.hold_reason) };
+    return { state: `held: ${worker.hold_reason}`, next: holdRemedy(worker.worker_id, worker.hold_reason, worker.harness) };
   }
   if (worker.desired === "paused") return { state: "paused", next: `tt server resume ${worker.worker_id}` };
   if (worker.pane_handoff) {
