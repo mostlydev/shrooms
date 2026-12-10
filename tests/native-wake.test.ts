@@ -1681,3 +1681,229 @@ describe("delivery to a member nothing can wake (#509)", () => {
     expect(sent.delivery_status).toBe("receiver");
   });
 });
+
+describe("recipient scope in launch catch-up and native envelopes", () => {
+  test("launch catch-up replays true room-wide broadcasts and excludes direct and multi-recipient messages", async () => {
+    const { service, project, nativeRequests } = harness();
+    const roomId = joinPair(service, project);
+    service.joinPath({
+      agent_id: "grok:bb",
+      context_path: project,
+      process_metadata: metadata("grok", "grok-session")
+    });
+    const armedSeq = service.getRoomState({ room_id: roomId, agent_id: "human:op:chat:1", read_only: true }).cursor_event_seq;
+    service.armLaunchCatchup({ room_id: roomId, from_seq: armedSeq, harnesses: ["codex"] });
+
+    const direct = await service.sendMessageAndWake({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      to_agent_id: "claude:aa",
+      body: "direct-only note"
+    });
+    const multi = await service.sendMessageAndWake({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      to_agent_ids: ["claude:aa", "grok:bb"],
+      body: "pair-only note"
+    });
+    const broadcast = await service.sendMessageAndWake({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      body: "everyone note"
+    });
+
+    // Intended recipients still receive their scoped messages and the broadcast.
+    const claudeWake = nativeRequests.map((req) => req.text).join("\n");
+    expect(claudeWake).toContain("direct-only note");
+    const grokHook = service.prepareGrokHookDelivery({
+      context_path: project,
+      harness_session_id: "grok-session"
+    });
+    expect(grokHook).toContain("pair-only note");
+    expect(grokHook).toContain("everyone note");
+    expect(grokHook).not.toContain("direct-only note");
+
+    nativeRequests.length = 0;
+    const codexThread = "11111111-1111-1111-1111-111111111111";
+    const joined = service.joinPath({
+      agent_id: "codex:late",
+      context_path: project,
+      process_metadata: {
+        ...metadata("codex", codexThread),
+        harness_process_started_at: new Date().toISOString()
+      }
+    });
+    expect(joined.cursor_event_seq).toBe(broadcast.event_seq - 1);
+    const enrolled = service.db.prepare<[string, string], { event_seq: number }>(
+      "SELECT event_seq FROM launch_catchup_events WHERE room_id = ? AND agent_id = ? ORDER BY event_seq"
+    ).all(roomId, "codex:late").map((row) => row.event_seq);
+    expect(enrolled).toEqual([broadcast.event_seq]);
+
+    service.registerNativeWakeEndpoint({
+      room_id: roomId,
+      agent_id: "codex:late",
+      transport: "codex_queue",
+      address: codexThread,
+      secret: null,
+      harness_session_id: codexThread,
+      host_id: HOST
+    });
+    service.registerStandby({ room_id: roomId, agent_id: "codex:late", transport: "manual" });
+    await service.flushWakes(roomId, "codex:late");
+
+    expect(nativeRequests).toHaveLength(1);
+    const delivered = nativeRequests[0]!.text;
+    expect(delivered).toContain("everyone note");
+    expect(delivered).not.toContain("direct-only note");
+    expect(delivered).not.toContain("pair-only note");
+    expect(direct.event_seq).toBeLessThan(broadcast.event_seq);
+    expect(multi.event_seq).toBeLessThan(broadcast.event_seq);
+  });
+
+  test("launch catch-up enrolls nothing when only direct or multi-recipient messages were sent", async () => {
+    const { service, project, nativeRequests } = harness();
+    const roomId = joinPair(service, project);
+    service.joinPath({
+      agent_id: "grok:bb",
+      context_path: project,
+      process_metadata: metadata("grok", "grok-session")
+    });
+    const armedSeq = service.getRoomState({ room_id: roomId, agent_id: "human:op:chat:1", read_only: true }).cursor_event_seq;
+    service.armLaunchCatchup({ room_id: roomId, from_seq: armedSeq, harnesses: ["codex"] });
+
+    await service.sendMessageAndWake({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      to_agent_id: "claude:aa",
+      body: "direct-only"
+    });
+    const multi = await service.sendMessageAndWake({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      to_agent_ids: ["claude:aa", "grok:bb"],
+      body: "multi-only"
+    });
+
+    nativeRequests.length = 0;
+    const codexThread = "22222222-2222-2222-2222-222222222222";
+    const joined = service.joinPath({
+      agent_id: "codex:late",
+      context_path: project,
+      process_metadata: {
+        ...metadata("codex", codexThread),
+        harness_process_started_at: new Date().toISOString()
+      }
+    });
+    expect(joined.cursor_event_seq).toBeGreaterThanOrEqual(multi.event_seq);
+    expect(service.db.prepare("SELECT event_seq FROM launch_catchup_events WHERE room_id = ? AND agent_id = ?")
+      .all(roomId, "codex:late")).toEqual([]);
+
+    service.registerNativeWakeEndpoint({
+      room_id: roomId,
+      agent_id: "codex:late",
+      transport: "codex_queue",
+      address: codexThread,
+      secret: null,
+      harness_session_id: codexThread,
+      host_id: HOST
+    });
+    service.registerStandby({ room_id: roomId, agent_id: "codex:late", transport: "manual" });
+    await service.flushWakes(roomId, "codex:late");
+    expect(nativeRequests).toHaveLength(0);
+  });
+
+  test("envelope assembly excludes out-of-scope direct and multi-recipient events even when a receipt row exists", async () => {
+    const { service, project, nativeRequests } = harness();
+    const roomId = joinPair(service, project);
+    service.joinPath({
+      agent_id: "grok:bb",
+      context_path: project,
+      process_metadata: metadata("grok", "grok-session")
+    });
+    const codexThread = "33333333-3333-3333-3333-333333333333";
+    service.joinPath({
+      agent_id: "codex:other",
+      context_path: project,
+      process_metadata: metadata("codex", codexThread)
+    });
+    service.registerNativeWakeEndpoint({
+      room_id: roomId,
+      agent_id: "codex:other",
+      transport: "codex_queue",
+      address: codexThread,
+      secret: null,
+      harness_session_id: codexThread,
+      host_id: HOST
+    });
+
+    const direct = service.sendMessage({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      to_agent_id: "claude:aa",
+      body: "scoped-direct"
+    });
+    const multi = service.sendMessage({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      to_agent_ids: ["claude:aa", "grok:bb"],
+      body: "scoped-multi"
+    });
+
+    // Inject synthetic out-of-scope receipts directly to verify defense-in-depth at envelope assembly.
+    for (const seq of [direct.event_seq, multi.event_seq]) {
+      service.db.prepare("INSERT OR IGNORE INTO native_event_receipts (room_id, agent_id, event_seq) VALUES (?, ?, ?)")
+        .run(roomId, "codex:other", seq);
+    }
+    service.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 1, wake_reason = 'message', wake_event_seq = ? WHERE room_id = ? AND agent_id = ?")
+      .run(multi.event_seq, roomId, "codex:other");
+    nativeRequests.length = 0;
+    await service.flushWakes(roomId, "codex:other");
+    expect(nativeRequests).toHaveLength(0);
+
+    // Adding a legitimate room-wide message delivers only that broadcast, excluding the out-of-scope receipts.
+    const broadcast = await service.sendMessageAndWake({
+      agent_id: "human:op:chat:1",
+      room_id: roomId,
+      body: "legitimate-broadcast"
+    });
+    const codexWakes = nativeRequests.filter((req) => req.address === codexThread);
+    expect(codexWakes).toHaveLength(1);
+    expect(codexWakes[0]!.text).toContain("legitimate-broadcast");
+    expect(codexWakes[0]!.text).not.toContain("scoped-direct");
+    expect(codexWakes[0]!.text).not.toContain("scoped-multi");
+
+    // Direct formatter enforcement: out-of-scope events are dropped and an all-out-of-scope call returns null.
+    const allEvents = service.getRoomEvents({ room_id: roomId, include_all: true })
+      .filter((event) => [direct.event_seq, multi.event_seq, broadcast.event_seq].includes(event.event_seq));
+    const filtered = formatNativeEventText({
+      token: "t0k3n",
+      room_id: roomId,
+      path: project,
+      recipient: "codex:other",
+      events: allEvents
+    });
+    expect(filtered).toContain("legitimate-broadcast");
+    expect(filtered).not.toContain("scoped-direct");
+    expect(filtered).not.toContain("scoped-multi");
+    expect(formatNativeEventText({
+      token: "t0k3n",
+      room_id: roomId,
+      path: project,
+      recipient: "codex:other",
+      events: allEvents.filter((event) => event.event_seq !== broadcast.event_seq)
+    })).toBeNull();
+
+    // Active-turn hook enforcement: an out-of-scope receipt for a non-recipient produces no hook envelope.
+    service.joinPath({
+      agent_id: "grok:outside",
+      context_path: project,
+      process_metadata: metadata("grok", "grok-outside")
+    });
+    service.db.prepare("INSERT OR IGNORE INTO native_event_receipts (room_id, agent_id, event_seq) VALUES (?, ?, ?)")
+      .run(roomId, "grok:outside", multi.event_seq);
+    expect(service.prepareGrokHookDelivery({
+      context_path: project,
+      harness_session_id: "grok-outside"
+    })).toBeNull();
+  });
+});
