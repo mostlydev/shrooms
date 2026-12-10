@@ -1353,13 +1353,29 @@ test("a room with a keeper shows a way to message it privately; the message goes
     args: { alias: "keeper-one", body: "unique-private-check", inbox: "inbox-one" }, options: { confirmed: false } }]);
   expect(t.calls.some(call => call.name === "room.message")).toBe(false);
 
-  // Pressed again, or clicking Room, the words go back to being a room message.
-  t.type("");
-  await t.click(button);
-  expect(t.body.value).toBe("/keeper message keeper-one ");
-  t.type("/keeper message keeper-one for the room after all");
+  // Segmented control: clicking Room -> keeper -> keeper -> Room -> Room keeps draft words and never toggles off an active segment.
+  t.type("draft words stay");
   await t.click(roomBtn);
-  expect(t.body.value).toBe("for the room after all");
+  expect(t.body.value).toBe("draft words stay");
+  expect(roomBtn.attributes.get("aria-pressed")).toBe("true");
+  expect(button.attributes.get("aria-pressed")).toBe("false");
+
+  await t.click(button);
+  expect(t.body.value).toBe("/keeper message keeper-one draft words stay");
+  expect(roomBtn.attributes.get("aria-pressed")).toBe("false");
+  expect(button.attributes.get("aria-pressed")).toBe("true");
+  expect(note.hidden).toBe(false);
+
+  // Clicking the already-active keeper segment is idempotent and preserves the private draft.
+  await t.click(button);
+  expect(t.body.value).toBe("/keeper message keeper-one draft words stay");
+  expect(roomBtn.attributes.get("aria-pressed")).toBe("false");
+  expect(button.attributes.get("aria-pressed")).toBe("true");
+  expect(note.hidden).toBe(false);
+
+  // Clicking Room switches back to the room and keeps the draft words.
+  await t.click(roomBtn);
+  expect(t.body.value).toBe("draft words stay");
   expect(roomBtn.attributes.get("aria-pressed")).toBe("true");
   expect(button.attributes.get("aria-pressed")).toBe("false");
   expect(note.hidden).toBe(true);

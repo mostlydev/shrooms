@@ -5427,7 +5427,7 @@
     composePrivate.classList.toggle("is-active", on);
     composePrivate.textContent = alias;
     composePrivate.setAttribute("aria-label", on ? "Private to " + alias + " · not posted in the room" : "Message " + alias + " privately");
-    composePrivate.title = on ? "Only " + alias + " receives this. Click to write to the room instead."
+    composePrivate.title = on ? "Only " + alias + " receives this. Choose Room to write to the room instead."
       : usable ? "Write to this room's keeper without posting in the room."
         : alias + " cannot be messaged right now.";
     if (composeScopeNote) composeScopeNote.hidden = !on;
@@ -5437,6 +5437,13 @@
     var alias = roomPrivateKeeper(roomById(ui.roomId));
     if (!alias) return;
     if (draftIsPrivateTo(alias, str(composeBody.value))) toggleComposePrivate();
+    else if (typeof composeBody.focus === "function") composeBody.focus();
+  }
+
+  function selectComposePrivate() {
+    var alias = roomPrivateKeeper(roomById(ui.roomId));
+    if (!alias) return;
+    if (!draftIsPrivateTo(alias, str(composeBody.value))) toggleComposePrivate();
     else if (typeof composeBody.focus === "function") composeBody.focus();
   }
 
@@ -5697,7 +5704,7 @@
   }
   composeBody.addEventListener("input", composeEdited);
   if (composeRoom) composeRoom.addEventListener("click", selectComposeRoom);
-  if (composePrivate) composePrivate.addEventListener("click", toggleComposePrivate);
+  if (composePrivate) composePrivate.addEventListener("click", selectComposePrivate);
   composeBody.addEventListener("click", function () { updateCompletions(); });
   composeBody.addEventListener("keyup", function (event) {
     if (event && (event.key === "ArrowLeft" || event.key === "ArrowRight" || event.key === "Home" || event.key === "End")) {
