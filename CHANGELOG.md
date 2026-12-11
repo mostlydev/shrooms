@@ -11,6 +11,25 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+## [0.51.7] — 2026-12-11
+
+Full notes: [`docs/releases/0.51.7.md`](docs/releases/0.51.7.md).
+
+### Added
+
+- `tt chat` and the Orrery composer show the UTF-8 byte count of a draft as it nears the 4,096-byte message limit. Over the limit, Send is blocked and the draft stays editable with its original recipient. Nothing is truncated or split, and the count excludes the routing prefix.
+
+### Changed
+
+- The room tab in `/roles` shows persistent room-harness roles and exact-session overrides as separate rows. A room assignment keeps applying when a harness rejoins under a new session ID. Press `s` to show live session rows. Assignments for sessions that have gone are marked as gone and can be removed with `r` and Enter. Text and JSON listings flag them, and agent instructions and role notices leave them out.
+- Orrery dialogs, menus, buttons and the composer use consistent radii, control heights, tonal surfaces and keyboard focus. The updated controls use hover styling on hover-capable fine pointers. With reduced motion enabled, popovers fade in and orbits move without a transition. Map orbits, room and member dials, and spacing are unchanged.
+
+### Fixed
+
+- `tt up` confirms an Antigravity pane's join while its Herdr start call is still pending. A confirmed join is kept if the start later times out or reports ambiguous readiness, and no second session is started. Without proof, the report still tells apart no member, another session, and a different process.
+- For a headless worker held because sign-in is missing or the authentication mode is unsupported, chat, worker status and keeper notices explain how to sign in and then resume that worker. When the portal offers the action, it reads ‘Resume after signing in’. Transient startup failures that exhaust their retries still show ‘Resume’.
+- The portal's room snapshot includes the message byte limit, so the browser composer can warn and disable Send.
+
 ## [0.51.6] — 2026-12-10
 
 Full notes: [`docs/releases/0.51.6.md`](docs/releases/0.51.6.md).
@@ -1748,6 +1767,7 @@ Initial alpha. Core room protocol, SQLite-backed persistence, multi-process
 contention coverage, MCP smoke coverage, human guardian flow, harness
 installers, and the portable `talking-stick` skill.
 
+[0.51.7]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.7
 [0.51.6]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.6
 [0.51.5]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.5
 [0.51.4]: https://github.com/mostlydev/shrooms/releases/tag/v0.51.4
