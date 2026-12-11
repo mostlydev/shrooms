@@ -99,7 +99,9 @@ export function filterPortalSnapshot(
     launch,
     rev,
     generated_at: snapshot.generated_at,
-    operator: snapshot.operator
+    operator: snapshot.operator,
+    // Protocol metadata, not a theme-gated data section.
+    message_body_limit: snapshot.message_body_limit
   };
   // About the portal itself, not a room or worker: every theme receives it.
   if (portal !== undefined) out.portal = portal;

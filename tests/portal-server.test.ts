@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { afterEach, expect, test, vi } from "vitest";
 import { runCli } from "../src/cli.js";
 import { resolveDatabasePath } from "../src/db.js";
+import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "../src/message-limits.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
 import { PortalActions } from "../src/portal/actions.js";
 import { SERVER_CONTROL_CAPABILITIES, acquireOwnerLock } from "../src/server/daemon.js";
@@ -225,6 +226,22 @@ async function startServer(
   cleanups.push(() => handle.close());
   return handle;
 }
+
+test("the served portal snapshot includes message body limits without widening theme data access", async () => {
+  const { dataDir } = makeFixture();
+  const orrery = resolveBuiltinThemeByName("orrery");
+  const portal = await startServer(dataDir, { theme: { ...orrery, allowedData: new Set(["rooms"]) } });
+  const response = await rawRequest(portal.port, {
+    path: "/api/v1/snapshot",
+    headers: { Host: portal.host, "X-Portal-Token": portal.token }
+  });
+  expect(response.status).toBe(200);
+  const snapshot = JSON.parse(response.body);
+  expect(snapshot.message_body_limit).toEqual({ max_bytes: MAX_MESSAGE_BODY_BYTES, warn_bytes: MESSAGE_BODY_BYTE_WARNING });
+  expect(snapshot.rooms).toEqual([]);
+  expect(snapshot).not.toHaveProperty("workers");
+  expect(snapshot).not.toHaveProperty("keepers");
+});
 
 test("refuses missing/wrong/query token, wrong Host, foreign Origin, and sets strict CSP with no cookies", async () => {
   const { dataDir } = makeFixture();
