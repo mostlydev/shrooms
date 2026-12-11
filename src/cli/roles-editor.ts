@@ -1,4 +1,4 @@
-import { BUNDLED_ROLE_DEFAULTS, ROLE_PALETTE, canonicalRoleDefaults, effectiveRoles, harnessOf, type RoleSubject, type RoomRoleAssignment } from "../roles.js";
+import { BUNDLED_ROLE_DEFAULTS, ROLE_PALETTE, canonicalRoleDefaults, canonicalRoleSubject, effectiveRoles, harnessOf, type RoleSubject, type RoomRoleAssignment } from "../roles.js";
 import type { RoleDefinition } from "../role-definitions.js";
 import type { RoleDraft } from "./role-draft.js";
 import type { ChatModalKey } from "./chat-input.js";
@@ -16,6 +16,8 @@ export interface RolesEditorRow {
   source: string;
   edited: boolean;
   reset: boolean;
+  optionalSession?: boolean;
+  stale?: boolean;
 }
 export interface RolesEditorState {
   rows: RolesEditorRow[];
@@ -30,6 +32,7 @@ export interface RolesEditorState {
   col: number;
   version: number;
   tab: "room" | "defaults";
+  showSessions: boolean;
   view: "grid" | "preview" | "help" | "notifications";
   scroll: number;
   confirmDiscard: boolean;
@@ -63,12 +66,32 @@ export function createRolesEditor(input: {
 }): RolesEditorState {
   const definitions = input.definitions ?? Object.entries(ROLE_PALETTE).map(([name, text]) => ({ name, text, source: "bundled" as const }));
   const userDefaults = canonicalRoleDefaults(input.userDefaults);
-  const rows = input.agents.map((agent): RolesEditorRow => {
+  const live = new Set(input.agents);
+  const counts = new Map<string, number>();
+  for (const agent of live) {
+    const harness = harnessOf(agent);
+    counts.set(harness, (counts.get(harness) ?? 0) + 1);
+  }
+  const subjects = new Set(input.assignments.map(row => canonicalRoleSubject(row.subject)));
+  const roomHarnesses = new Set([...counts.keys()]);
+  const sessions = new Set(live);
+  for (const subject of subjects) {
+    if (subject.startsWith("harness:")) roomHarnesses.add(subject.slice(8));
+    else sessions.add(subject.slice(6));
+  }
+  const makeRow = (subject: RoleSubject, agent: string, label: string): RolesEditorRow => {
     const { roles, source } = effectiveRoles(agent, input.assignments, userDefaults);
-    const name = input.nameOf?.(agent) ?? agent;
-    return { subject: `agent:${agent}`, label: name === agent ? agent : `${name} · ${agent}`, agent_id: agent,
-      original: [...roles], roles: [...roles], source, edited: false, reset: false };
-  });
+    return { subject, label, agent_id: agent, original: [...roles], roles: [...roles], source, edited: false, reset: false };
+  };
+  const rows = [
+    ...[...roomHarnesses].map(harness => makeRow(`harness:${harness}`, `${harness}:`, harness)),
+    ...[...sessions].map(agent => {
+      const subject = `agent:${agent}` as const;
+      const name = input.nameOf?.(agent) ?? agent;
+      return { ...makeRow(subject, agent, name === agent ? agent : `${name} · ${agent}`),
+        stale: !live.has(agent), optionalSession: !subjects.has(subject) && counts.get(harnessOf(agent)) === 1 };
+    })
+  ];
   const harnesses = [...new Set(["claude", "codex", "grok", "antigravity", "opencode", ...Object.keys(userDefaults)])];
   const defaultRows = harnesses.map((harness): RolesEditorRow => {
     const roles = userDefaults[harness] ?? BUNDLED_ROLE_DEFAULTS[harness] ?? [];
@@ -79,12 +102,14 @@ export function createRolesEditor(input: {
     globalDefinitions: input.globalDefinitions ?? definitions.filter(d => d.source !== "project"),
     assignments: [...input.assignments], userDefaults,
     columns: [], row: 0, col: 0, version: input.version, tab: "room", view: "grid", scroll: 0,
-    confirmDiscard: false, notice: null, draft: {}, notifications: [], preview: "" };
+    showSessions: false, confirmDiscard: false, notice: null, draft: {}, notifications: [], preview: "" };
   return refreshRolesEditor(state);
 }
 
 export function rolesEditorRows(state: RolesEditorState): RolesEditorRow[] {
-  return state.tab === "room" ? state.rows : state.defaultRows;
+  return state.tab === "room"
+    ? state.rows.filter(row => state.showSessions || !row.optionalSession || row.edited)
+    : state.defaultRows;
 }
 
 /** Refresh inherited rows without turning a defaults change into a session override. */
@@ -95,14 +120,24 @@ export function refreshRolesEditor(state: RolesEditorState): RolesEditorState {
     if (row.reset) delete defaults[harnessOf(row.agent_id)];
     else defaults[harnessOf(row.agent_id)] = row.roles;
   }
+  const staged = new Map<RoleSubject, string[]>();
+  for (const row of state.assignments) {
+    const subject = canonicalRoleSubject(row.subject);
+    if (row.subject === subject || !staged.has(subject)) staged.set(subject, row.roles);
+  }
+  for (const row of state.rows) if (row.edited) {
+    if (row.reset) staged.delete(row.subject);
+    else staged.set(row.subject, row.roles);
+  }
+  const assignments = [...staged].map(([subject, roles]) => ({ subject, roles }));
   const rows = state.rows.map(row => {
     if (row.edited && !row.reset) return row;
-    const assignments = row.reset ? state.assignments.filter(a => a.subject !== row.subject) : state.assignments;
+    if (row.stale && row.reset) return { ...row, roles: [], source: "none" };
     const effective = effectiveRoles(row.agent_id, assignments, defaults);
     return { ...row, roles: [...effective.roles], source: effective.source };
   });
   const definitions = state.tab === "room" ? state.definitions : state.globalDefinitions;
-  const visibleRows = state.tab === "room" ? rows : state.defaultRows;
+  const visibleRows = rolesEditorRows({ ...state, rows });
   const names = definitions.map(d => d.name);
   const extra = [...new Set(visibleRows.flatMap(row => row.roles))].filter(name => !names.includes(name)).sort();
   const columns = [...names, ...extra];
@@ -111,7 +146,7 @@ export function refreshRolesEditor(state: RolesEditorState): RolesEditorState {
 }
 
 export function rolesEditorChanges(state: RolesEditorState): NonNullable<RoleDraft["changes"]> {
-  return state.rows.filter(row => row.edited && ((row.reset ? state.assignments.some(a => a.subject === row.subject) : !same(row.roles, row.original))))
+  return state.rows.filter(row => row.edited && (!row.reset || state.assignments.some(a => canonicalRoleSubject(a.subject) === row.subject)))
     .map(row => ({ subject: row.subject, roles: row.reset ? null : [...row.roles] }));
 }
 export function rolesEditorDraft(state: RolesEditorState): RoleDraft {
@@ -150,18 +185,36 @@ export function rolesEditorKey(state: RolesEditorState, key: ChatModalKey): { st
       return none({ ...next, col: state.columns.length ? (state.col + (key === "left" ? -1 : 1) + state.columns.length) % state.columns.length : 0 });
     case "tab": case "default":
       return none(refreshRolesEditor({ ...next, tab: state.tab === "room" ? "defaults" : "room", row: 0, col: 0 }));
+    case "sort": {
+      if (state.tab !== "room") return none();
+      const visible = rolesEditorRows({ ...next, showSessions: !state.showSessions });
+      const row = visible.findIndex(item => item.subject === rows[state.row]?.subject);
+      return none(refreshRolesEditor({ ...next, showSessions: !state.showSessions, row: Math.max(0, row) }));
+    }
     case "space": case "reset": {
       const target = rows[state.row];
       const role = state.columns[state.col];
       if (!target || (key === "space" && !role)) return none();
+      if (state.tab === "room" && key === "reset" && !target.edited &&
+          !state.assignments.some(row => canonicalRoleSubject(row.subject) === target.subject)) return none();
+      if (target.stale && key === "space") return none({ ...next, notice: "Session is gone. Press r to remove its override." });
       // An inherited project-specific role may be displayed in defaults only
       // because it was previously configured. Don't silently remove it.
       const updated = { ...target, edited: true, reset: key === "reset",
         roles: key === "reset" ? [...(BUNDLED_ROLE_DEFAULTS[harnessOf(target.agent_id)] ?? [])]
           : target.roles.includes(role) ? target.roles.filter(r => r !== role) : [...target.roles, role] };
-      if (key === "space" && same(updated.roles, target.original)) updated.edited = false;
-      const changed = rows.map((row, i) => i === state.row ? updated : row);
-      next = state.tab === "room" ? { ...next, rows: changed } : { ...next, defaultRows: changed };
+      if (state.tab === "room") {
+        if (key === "space") {
+          const baseline = refreshRolesEditor({ ...state, rows: state.rows.map(row =>
+            row.subject === target.subject ? { ...row, edited: false, reset: false } : row) })
+            .rows.find(row => row.subject === target.subject);
+          if (baseline && same(updated.roles, baseline.roles)) updated.edited = false;
+        }
+        next = { ...next, rows: state.rows.map(row => row.subject === target.subject ? updated : row) };
+      } else {
+        if (key === "space" && same(updated.roles, target.original)) updated.edited = false;
+        next = { ...next, defaultRows: state.defaultRows.map(row => row.subject === target.subject ? updated : row) };
+      }
       return none(refreshRolesEditor(next));
     }
     case "enter": return state.rejectedText ? none({ ...next, notice: "Correct the rejected editor text first, or u discards the draft." }) : { state: next, action: { kind: "apply", changes: rolesEditorChanges(state) } };
@@ -172,6 +225,7 @@ export function rolesEditorKey(state: RolesEditorState, key: ChatModalKey): { st
     case "help": return none({ ...next, view: "help", scroll: 0 });
     case "preview": {
       const agent = rows[state.row];
+      if (agent?.stale) return none({ ...next, notice: "Session is gone. Press r to remove its override." });
       return agent ? { state: { ...next, view: "preview", scroll: 0 }, action: { kind: "preview", agent: agent.agent_id } } : none();
     }
     case "edit": case "instructions": case "no":
@@ -187,7 +241,9 @@ const HELP = [
   "Arrow keys select an agent/harness and role. Space toggles membership.",
   "Enter applies the entire draft, including changes in both tabs.",
   "Tab switches This room / Harness defaults (all rooms).",
-  "r removes a session override, or restores bundled harness defaults.",
+  "Room rows survive relaunch. Session rows apply to one session only.",
+  "s shows or hides optional live session rows. Gone rows are stale overrides.",
+  "r clears the selected override or restores bundled defaults.",
   "e edits the selected role definition; n creates one; i edits project instructions.",
   "The external editor uses $VISUAL, $EDITOR, or vi. Save and exit to return to the draft.",
   "p previews instructions; v lists all notifications; u undoes the whole draft; Esc/q closes (confirms if dirty).",
@@ -241,11 +297,12 @@ export function renderRolesEditor(state: RolesEditorState, context: ChatFormatCo
     }).join("");
     const identity = row.agent_id.slice(row.agent_id.indexOf(":") + 1);
     const display = row.label === row.agent_id ? harnessOf(row.agent_id) : row.label.split(" · ")[0];
-    const suffix = state.tab === "room" ? ` ${clean(identity).slice(-8)}` : "";
+    const suffix = state.tab === "defaults" ? "" : row.stale ? ` ${clean(identity).slice(-5)} gone`
+      : row.subject.startsWith("harness:") ? " room" : ` ${clean(identity).slice(-6)}`;
     const name = truncateStyled(clean(display), Math.max(1, nameWidth - 3 - textWidth(suffix))) + paint("2", suffix);
     set(2 + i, fit(`${state.row === top + i ? "›" : " "} ${name}`, nameWidth) + marks);
   });
-  if (!rows.length) set(2, paint("2", "No live agents. Tab edits harness defaults."));
+  if (!rows.length) set(2, paint("2", "No room assignments or live agents. Tab edits harness defaults."));
   const selected = rows[state.row];
   const role = state.columns[state.col];
   const defs = state.tab === "room" ? state.definitions : state.globalDefinitions;
@@ -256,12 +313,14 @@ export function renderRolesEditor(state: RolesEditorState, context: ChatFormatCo
   body.split("\n").flatMap(line => wrapStyledLine(highlight(line), width)).slice(0, 2)
     .forEach((line, i) => set(defTop + 1 + i, line));
   const notesTop = height - 6;
-  set(notesTop, paint("2", rolesEditorDirty(state) ? "On apply · affected agents" : selected ? `${clean(selected.label)} · ${selected.reset ? "inherit" : selected.edited ? "override (draft)" : selected.source}` : "No changes"));
+  const selectedScope = state.tab === "defaults" ? "all rooms" : selected?.stale ? "gone · r removes"
+    : selected?.subject.startsWith("harness:") ? "this room" : "session only";
+  set(notesTop, paint("2", selected ? `${selectedScope} · ${clean(selected.label)} · ${selected.reset ? "clear (draft)" : selected.edited ? "override (draft)" : selected.source}` : "No changes"));
   const notes = state.notifications;
   notes.slice(0, notes.length > 2 ? 1 : 2).forEach((line, i) => set(notesTop + 1 + i, clean(line)));
   if (notes.length > 2) set(notesTop + 2, paint("2", `… ${notes.length - 1} more · v lists all notifications`));
   if (rolesEditorDirty(state) && !notes.length) set(notesTop + 1, paint("2", "No agent's effective instructions change."));
   set(height - 2, state.confirmDiscard ? paint("33", "Discard this draft? y/N") : clean(state.notice ?? ""));
-  set(height - 1, paint("2", "Space toggle · Enter apply · Tab scope · e edit · p preview · ? help"));
+  set(height - 1, paint("2", "Space toggle · Enter apply · Tab scope · s sessions · ? help"));
   return lines;
 }

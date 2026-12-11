@@ -29,12 +29,24 @@ export function liveAgents(runtime: Runtime, roomId: string): string[] {
     .map((member) => member.agent_id);
 }
 
+export function staleRoleAssignments(assignments: readonly RoomRoleAssignment[], agents: readonly string[]): RoomRoleAssignment[] {
+  const live = new Set(agents);
+  return assignments.filter(({ subject }) => subject.startsWith("agent:") && !live.has(subject.slice(6)));
+}
+
+function staleRoleFooter(stale: readonly RoomRoleAssignment[]): string {
+  if (!stale.length) return "";
+  return `\nStale session overrides (not active): ${stale.map(row => row.subject.slice(6)).join(", ")}. Clear in /roles or with tt roles set <id> clear.`;
+}
+
 /** The block `tt instructions show` and role notices share. */
-export function roomRoleBlock(runtime: Runtime, roomId: string, self: string | null): string {
+export function roomRoleBlock(runtime: Runtime, roomId: string, self: string | null, showStale = false): string {
   const { version, assignments } = runtime.commands.getRoomRoles({ room_id: roomId });
   const room = runtime.commands.getRoomState({ room_id: roomId }).room;
-  return renderRoleBlock({ self, agents: liveAgents(runtime, roomId), assignments, userDefaults: readUserRoleDefaults(), version,
-    definitions: definitionMap(loadRoleDefinitions({ contextPath: room.canonical_path })) });
+  const agents = liveAgents(runtime, roomId);
+  return renderRoleBlock({ self, agents, assignments, userDefaults: readUserRoleDefaults(), version,
+    definitions: definitionMap(loadRoleDefinitions({ contextPath: room.canonical_path })) }) +
+    (showStale ? staleRoleFooter(staleRoleAssignments(assignments, agents)) : "");
 }
 
 // Parse `architect,reviewer`, `none` ([] = deliberately no role), or `clear`
@@ -133,8 +145,11 @@ export async function handleRolesCommand(runtime: Runtime, parsed: ParsedCommand
   const identity = deriveCliIdentity(parsed);
   const { version, assignments } = runtime.commands.getRoomRoles({ room_id: room.room_id });
   const defaults = readUserRoleDefaults();
-  const agents = liveAgents(runtime, room.room_id).map((agent) => ({ agent_id: agent, harness: harnessOf(agent), ...effectiveRoles(agent, assignments, defaults) }));
-  printResult(parsed, { room_id: room.room_id, version, assignments, agents, palette: Object.fromEntries(definitionMap(loadRoleDefinitions({ contextPath: room.canonical_path }))) },
-    () => renderRoleBlock({ self: agents.some((agent) => agent.agent_id === identity.agent_id) ? identity.agent_id : null,
-      agents: agents.map((agent) => agent.agent_id), assignments, userDefaults: defaults, version, definitions: definitionMap(loadRoleDefinitions({ contextPath: room.canonical_path })) }));
+  const ids = liveAgents(runtime, room.room_id);
+  const agents = ids.map((agent) => ({ agent_id: agent, harness: harnessOf(agent), ...effectiveRoles(agent, assignments, defaults) }));
+  const stale = staleRoleAssignments(assignments, ids);
+  const definitions = definitionMap(loadRoleDefinitions({ contextPath: room.canonical_path }));
+  printResult(parsed, { room_id: room.room_id, version, assignments, stale_assignments: stale, agents, palette: Object.fromEntries(definitions) },
+    () => renderRoleBlock({ self: ids.includes(identity.agent_id) ? identity.agent_id : null,
+      agents: ids, assignments, userDefaults: defaults, version, definitions }) + staleRoleFooter(stale));
 }

@@ -2819,19 +2819,19 @@ test("/roles opens a key-driven editor; Enter applies and tells only the changed
   input.write("\r");
   await until(() => service.getRoomRoles({ room_id: joined.room_id }).version === 1);
   expect(service.getRoomRoles({ room_id: joined.room_id }).assignments)
-    .toEqual([{ subject: "agent:codex:bb", roles: ["implementer", "reviewer"] }]);
+    .toEqual([{ subject: "harness:codex", roles: ["implementer", "reviewer"] }]);
   await until(() => out.includes("Roles applied; told 1 agent"));
   const messages = service.getRecentRoomEvents({ room_id: joined.room_id, limit: 20 })
     .filter((event) => event.event_type === "message_sent");
   expect(messages).toHaveLength(1);
   expect(messages[0].to_agent_id).toBe("codex:bb");
-  // Apply keeps the same cell: toggling again removes that exact assignment.
+  // Apply keeps the same cell. Reset clears the room override instead of hardcoding the default.
   out = "";
-  input.write(" "); input.write("\r");
+  input.write("r"); input.write("\r");
   await until(() => out.includes("Roles applied; told 1 agent"));
   expect(service.getRoomRoles({ room_id: joined.room_id }).version).toBe(2);
   expect(service.getRoomRoles({ room_id: joined.room_id }).assignments)
-    .toEqual([{ subject: "agent:codex:bb", roles: ["implementer"] }]);
+    .toEqual([]);
   input.write("q");
   input.write("/quit\r");
   await session;

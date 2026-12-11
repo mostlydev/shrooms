@@ -1430,11 +1430,18 @@ before display.
 
 ### Role assignments and harness defaults
 
-`/roles` opens a fixed-size keyboard grid. **This room** contains exact live
-sessions. **Harness defaults · all rooms** (Tab) contains harnesses even when no
-session is present. Defaults apply only when no room or session override exists;
-`r` removes the selected override, restoring inheritance (or bundled defaults).
-`u` undoes the draft. Enter applies both tabs together; Esc asks before discarding.
+`/roles` opens a fixed-size keyboard grid. In **This room**, a row tagged
+`room` applies to that harness in the current room and survives relaunch.
+Session rows are shown for each existing override or when multiple sessions use
+the same harness. Press `s` to show otherwise hidden live session rows.
+`gone` identifies an inactive session override. Space cannot edit it: press
+`r` and apply to remove it. `tt roles --json` lists these under
+`stale_assignments`.
+
+**Harness defaults · all rooms** (Tab) lists defaults that apply where no room
+or session override exists. `r` clears the selected override or restores
+bundled defaults. `u` undoes the draft. Enter applies both tabs together.
+Esc asks before discarding.
 
 In This room, `e` edits the focused definition, `n` creates a role, and `i` edits
 shared project instructions in `$VISUAL`, `$EDITOR`, or `vi`. Save and exit the

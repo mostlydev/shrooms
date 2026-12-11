@@ -1,7 +1,7 @@
 import { PassThrough } from "node:stream";
 import { expect, test } from "vitest";
 import { ChatInputController, type ChatModalKey } from "../src/cli/chat-input.js";
-import { createRolesEditor, renderRolesEditor, rolesEditorKey, rolesEditorDraft, rolesEditorDirty, type RolesEditorState } from "../src/cli/roles-editor.js";
+import { createRolesEditor, renderRolesEditor, rolesEditorKey, rolesEditorDraft, rolesEditorDirty, rolesEditorRows, type RolesEditorState } from "../src/cli/roles-editor.js";
 import { textWidth } from "../src/cli/chat-view.js";
 
 function editor(): RolesEditorState {
@@ -15,11 +15,11 @@ function press(state: RolesEditorState, ...keys: ChatModalKey[]) {
   return { state: current, action };
 }
 
-test("room rows are exact sessions; harness defaults have their own scope", () => {
+test("room harness and session rows are explicit; all-room defaults have a separate tab", () => {
   const state = editor();
-  expect(state.rows.map(r => r.agent_id)).toEqual(["claude:a", "codex:b"]);
+  expect(rolesEditorRows(state).map(r => r.subject)).toEqual(["harness:claude", "harness:codex", "agent:codex:b"]);
   expect(state.columns).toContain("lint-czar");
-  expect(state.rows[1].source).toBe("agent");
+  expect(rolesEditorRows(state)[2].source).toBe("agent");
   const defaults = press(state, "tab").state;
   expect(defaults.tab).toBe("defaults");
   expect(defaults.defaultRows.map(r => r.label)).toContain("grok");
@@ -27,7 +27,7 @@ test("room rows are exact sessions; harness defaults have their own scope", () =
 });
 
 test("many-to-many toggles stay draft until Enter, and dirty Esc confirms", () => {
-  const { state, action } = press(editor(), "down", "right", "right", "space", "enter");
+  const { state, action } = press(editor(), "down", "down", "right", "right", "space", "enter");
   expect(action).toEqual({ kind: "apply", changes: [{ subject: "agent:codex:b", roles: ["implementer", "lint-czar", "reviewer"] }] });
   expect(rolesEditorDirty(state)).toBe(true);
   const confirm = press(state, "escape");
@@ -43,15 +43,15 @@ test("default edits update inherited rows without creating exact-session overrid
   expect(state.rows[0].roles).toEqual([]);
   expect(rolesEditorDraft(state)).toEqual({ changes: [], defaults: { claude: [] } });
   state = press(state, "tab").state;
-  expect(state.rows[1].roles).toEqual(["implementer", "lint-czar"]);
+  expect(rolesEditorRows(state)[2].roles).toEqual(["implementer", "lint-czar"]);
   expect(state.rows[0].edited).toBe(false);
 });
 
 test("reset removes an override instead of saving equivalent explicit roles", () => {
   const state = createRolesEditor({ agents: ["codex:a"], assignments: [{ subject: "agent:codex:a", roles: ["reviewer"] }],
     userDefaults: { codex: ["tester"] }, version: 0 });
-  const room = press(state, "reset").state;
-  expect(room.rows[0].roles).toEqual(["tester"]);
+  const room = press(state, "down", "reset").state;
+  expect(rolesEditorRows(room)[1].roles).toEqual(["tester"]);
   expect(rolesEditorDraft(room).changes).toEqual([{ subject: "agent:codex:a", roles: null }]);
   const defaults = press(state, "tab", "down", "reset").state;
   expect(rolesEditorDraft(defaults).defaults).toEqual({ codex: null });
@@ -148,5 +148,45 @@ test("Antigravity role defaults use one canonical editor row and reach short mem
     assignments: [{ subject: "agent:agy:one", roles: [] }], userDefaults: { agy: ["architect"] } });
   expect(state.defaultRows.filter(row => row.label === "agy" || row.label === "antigravity"))
     .toMatchObject([{ subject: "harness:antigravity", roles: ["architect"] }]);
-  expect(state.rows.map(row => row.roles)).toEqual([[], ["architect"]]);
+  expect(rolesEditorRows(state).map(row => row.roles)).toEqual([["architect"], [], ["architect"]]);
+});
+
+test("room edits survive relaunch without altering an explicit session override", () => {
+  let state = createRolesEditor({ agents: ["agy:one", "agy:two"], version: 1,
+    assignments: [{ subject: "agent:agy:one", roles: ["reviewer"] }], userDefaults: { agy: ["architect"] } });
+  state = press(state, "right", "space").state;
+  const changes = rolesEditorDraft(state).changes!;
+  expect(changes).toEqual([{ subject: "harness:antigravity", roles: ["architect", "implementer"] }]);
+  expect(rolesEditorRows(state).map(row => row.roles)).toEqual([
+    ["architect", "implementer"], ["reviewer"], ["architect", "implementer"]
+  ]);
+  state = createRolesEditor({ agents: ["agy:one", "agy:new"], version: 2, userDefaults: { agy: ["architect"] },
+    assignments: [...changes.map(change => ({ ...change, roles: change.roles! })), { subject: "agent:agy:one", roles: ["reviewer"] }] });
+  expect(rolesEditorRows(state).at(-1)).toMatchObject({ subject: "agent:agy:new", roles: ["architect", "implementer"], source: "room" });
+  expect(rolesEditorDraft(press(state, "reset").state).changes).toEqual([{ subject: "harness:antigravity", roles: null }]);
+  const resetSession = press(state, "down", "reset").state;
+  expect(rolesEditorRows(resetSession)[1].roles).toEqual(["architect", "implementer"]);
+  expect(rolesEditorDraft(resetSession).changes).toEqual([{ subject: "agent:agy:one", roles: null }]);
+});
+
+test("s reveals optional sessions and gone overrides remain until explicitly cleared", () => {
+  const state = createRolesEditor({ agents: ["codex:live"], userDefaults: {}, version: 2,
+    assignments: [{ subject: "agent:codex:gone", roles: ["reviewer"] }] });
+  expect(rolesEditorRows(state).map(row => row.subject)).toEqual(["harness:codex", "agent:codex:gone"]);
+  expect(rolesEditorRows(press(state, "sort").state).map(row => row.subject)).toEqual([
+    "harness:codex", "agent:codex:live", "agent:codex:gone"
+  ]);
+  const gone = press(state, "down", "space").state;
+  expect(gone.notice).toContain("Session is gone");
+  expect(rolesEditorDraft(gone).changes).toEqual([]);
+  expect(press(gone, "reset", "enter").action).toEqual({ kind: "apply", changes: [{ subject: "agent:codex:gone", roles: null }] });
+});
+
+test("an explicitly edited session stays reachable when optional sessions are hidden", () => {
+  const state = createRolesEditor({ agents: ["claude:live"], userDefaults: {}, version: 0, assignments: [] });
+  const staged = press(state, "sort", "down", "space", "sort").state;
+  expect(rolesEditorRows(staged)[staged.row].subject).toBe("agent:claude:live");
+  expect(rolesEditorDraft(staged).changes).toEqual([{ subject: "agent:claude:live", roles: [] }]);
+  const reset = press(staged, "reset").state;
+  expect(rolesEditorDraft(reset).changes).toEqual([]);
 });

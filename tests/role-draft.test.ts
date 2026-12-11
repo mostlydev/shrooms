@@ -115,3 +115,16 @@ test("a newer assignment rejects an old draft and restores instruction files", a
   expect(fs.existsSync(path.join(f.data, "roles.json"))).toBe(false);
   expect(f.notices("claude:a", f.main.room_id)).toHaveLength(count);
 });
+
+test("stale room roles are visible to operators and clear only when explicitly applied", async () => {
+  const f = fixture();
+  const subject = "agent:claude:gone" as const;
+  await applyRoleDraft(f.runtime, f.operator, f.main.room_id, { changes: [{ subject, roles: ["reviewer"] }] }, f.options);
+  const draft = { changes: [{ subject, roles: null }] };
+  expect(roomRoleBlock(f.runtime, f.main.room_id, null, true)).toContain("Stale session overrides (not active): claude:gone.");
+  expect(roomRoleBlock(f.runtime, f.main.room_id, "claude:a")).not.toContain("claude:gone");
+  expect(previewRoleDraft(f.runtime, f.main.room_id, draft, f.options).summary).toContain("cleared 1 stale session override");
+  expect(f.service.getRoomRoles({ room_id: f.main.room_id }).assignments).toEqual([{ subject, roles: ["reviewer"] }]);
+  await applyRoleDraft(f.runtime, f.operator, f.main.room_id, draft, f.options);
+  expect(f.service.getRoomRoles({ room_id: f.main.room_id }).assignments).toEqual([]);
+});
