@@ -66,13 +66,19 @@
       </div>
       <div class="sheet-actions">
         <div id="sheet-actions"></div>
-        <button class="sheet-close" id="sheet-close" type="button" aria-label="Close">×</button>
+        <button class="icon-btn sheet-close" id="sheet-close" type="button" aria-label="Close"><svg class="icon-glyph" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
       </div>
     </div>
     <div class="sheet-body" id="sheet-body"></div>
     <form class="compose" id="compose" aria-label="Write a message">
       <div class="compose-completions" id="compose-completions" role="listbox" aria-label="Suggestions" hidden></div>
-      <button class="compose-private" id="compose-private" type="button" aria-pressed="false" hidden></button>
+      <div class="compose-head" id="compose-scope" hidden>
+        <div class="compose-segment" role="group" aria-label="Message recipient">
+          <button class="compose-seg-btn is-active" id="compose-room" type="button" aria-pressed="true">Room</button>
+          <button class="compose-seg-btn compose-private" id="compose-private" type="button" aria-pressed="false" hidden></button>
+        </div>
+        <span class="compose-scope-note" id="compose-scope-note" hidden>Not posted in room</span>
+      </div>
       <div class="compose-row">
         <textarea class="compose-body" id="compose-body" rows="2" placeholder="Message room, @mention, or /command…" aria-label="Message" aria-describedby="compose-limit"></textarea>
         <button class="compose-send" id="compose-send" type="submit" disabled>Send</button>
