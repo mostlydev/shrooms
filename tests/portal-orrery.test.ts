@@ -3159,6 +3159,23 @@ test("Orrery shows the exact UTF-8 body limit and keeps oversized directed draft
   expect(t.body.attributes.get("aria-invalid")).toBe("false");
   await t.submit();
   expect(t.calls.at(-1)).toMatchObject({ name: "room.message", args: { to_agent_id: "codex:5e6f7a8b", body: prefix + "b" } });
+
+  // Switching segmented destination preserves an over-limit draft and counts body bytes only.
+  const roomBtn = t.dom.byId.get("compose-room")!;
+  const keeperBtn = t.dom.byId.get("compose-private")!;
+  t.type(prefix + "bc");
+  expect(limit._text).toBe("1 byte over the 4096-byte limit");
+  expect(send.disabled).toBe(true);
+  await t.click(keeperBtn);
+  expect(t.body.value).toBe("/keeper message keeper-one " + prefix + "bc");
+  expect(limit._text).toBe("1 byte over the 4096-byte limit");
+  expect(send.disabled).toBe(true);
+  await t.click(keeperBtn);
+  expect(t.body.value).toBe("/keeper message keeper-one " + prefix + "bc");
+  await t.click(roomBtn);
+  expect(t.body.value).toBe(prefix + "bc");
+  expect(limit._text).toBe("1 byte over the 4096-byte limit");
+  expect(send.disabled).toBe(true);
 });
 
 test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slash commands, orb clicks, and Escape seam", async () => {
