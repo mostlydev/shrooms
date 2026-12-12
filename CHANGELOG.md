@@ -11,6 +11,10 @@ changes will be called out under **Breaking changes**.
 
 ## Unreleased
 
+### Changed
+
+- The `rooms-keeper` skill explains why a Codex keeper open in a terminal is locked in the ChatGPT desktop app, and how to move it there without losing its conversation or rooms.
+
 ## [0.51.7] — 2026-12-11
 
 Full notes: [`docs/releases/0.51.7.md`](docs/releases/0.51.7.md).
