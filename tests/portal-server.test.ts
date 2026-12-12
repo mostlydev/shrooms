@@ -25,7 +25,8 @@ import { PortalUpdater } from "../src/portal/update.js";
 import { workerRemovalFingerprint } from "../src/portal/worker-removal.js";
 import { updateCheckoutFixture } from "./fixtures/update-checkout.js";
 
-const AT = "2026-12-05T10:00:00.000Z";
+// Use the same wall clock as the portal server when it checks idleRoomTtlMs.
+const AT = new Date().toISOString();
 const HOST = "fixture-host";
 
 const cleanups: Array<() => Promise<void> | void> = [];
