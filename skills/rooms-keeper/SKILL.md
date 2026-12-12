@@ -63,8 +63,8 @@ Codex lets one app at a time continue a session. A keeper that is open in a term
 
 1. Wait until the keeper is idle, then run `/quit` in the terminal and note the session id that Codex prints.
 2. Give Codex's background service time to let go of the session. It holds the lock after the terminal closes and releases it once the session has been idle with nothing attached, which took about a minute when tested. Do not stop the service to speed this up: other Codex sessions share it.
-3. Open the session in the app, from its list or with `open "codex://threads/<session-id>"` on macOS, and choose **Retry** if it still shows the lock. **Branch chat** makes a separate session, which is not the registered keeper.
-4. In the app, have the keeper run `rooms keeper register <alias>`. The operator may get one approval prompt. The agent id and the rooms stay the same. Check with `rooms keeper show --in <room> --json`.
+3. Open the original chat from the app's session list or run `open "codex://threads/<session-id>"` on macOS. If the lock message is still visible, stay in that chat and choose **Retry** once the lock clears.
+4. In the app, have the keeper run `rooms keeper register <alias>`. In the macOS test, the operator approved the request once and the keeper kept its agent id and room designations. Verify each room with `rooms keeper show --in <room> --json`.
 
 Then keep it open in one place only. The app lists the session under the title Codex gave it, which may not be the alias.
 
