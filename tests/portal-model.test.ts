@@ -22,7 +22,10 @@ import { readRoomPresence, readServerSnapshot, readServerWorkers } from "../src/
 import { requestWorkerControl } from "../src/server/worker-control.js";
 import { ServerStore } from "../src/server/state.js";
 
-const AT = "2026-12-05T08:00:00.000Z";
+// Portal and CLI helpers check idleRoomTtlMs against wall time. Leave five
+// minutes for later fixture events to occur before the helpers run.
+const AT_MS = Date.now() - 5 * 60_000;
+const AT = new Date(AT_MS).toISOString();
 const OPERATOR = "human:operator";
 const HOST = "fixture-host";
 const cleanup: Array<() => void> = [];
@@ -541,7 +544,7 @@ test("a Start offered for one worker record does not start a later one, or one t
     const offered = menu(id)[0]!;
     const versionThen = store.worker(id)!.desired_version;
     store.removeWorker(id);
-    add(id, "2026-12-05T09:30:00.000Z", departed);
+    add(id, new Date(AT_MS + 180_000).toISOString(), departed);
     expect(store.worker(id)!.desired_version).toBe(versionThen);
     expect(await run(offered, true)).toMatchObject({ status: 409, body: { code: "target_active" } });
     expect(store.worker(id)).toMatchObject({ desired: "stopped", restart_next: 0, fresh_next: 0 });
@@ -600,11 +603,11 @@ test("a down-room completed bootstrap offers Bring room up and retries only its 
 
   const store = new ServerStore(serverPaths(prepareServerRoot(dataDir).dir).database);
   cleanup.push(() => store.close());
-  const later = "2026-12-05T08:01:00.000Z";
-  // Admission was sealed at 08:00; the clean bootstrap failed to enrol
+  const later = new Date(AT_MS + 60_000).toISOString();
+  // Admission was sealed at AT; the clean bootstrap failed to enrol
   // before the other workers finished stopping and the room became down.
   service.db.prepare("UPDATE room_down_attempts SET ended_at = ? WHERE attempt_id = ?")
-    .run("2026-12-05T08:02:00.000Z", closed.attempt_id);
+    .run(new Date(AT_MS + 120_000).toISOString(), closed.attempt_id);
   function held(worker_id: string, finished: boolean) {
     store.addWorker({ worker_id, cwd: folder, harness: "claude", env: [], permissions: { harness: "claude", mode: "default" } }, OPERATOR, later);
     store.recordGeneration({ worker_id, generation: 1, pid: null, process_started_at: null, pgid: null,
