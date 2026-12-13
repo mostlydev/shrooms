@@ -12,7 +12,7 @@ import { CodexAdapter } from "../src/server/adapters/codex.js";
 import { GrokAdapter } from "../src/server/adapters/grok.js";
 import { BOOT_STAGGER_MS, Server, type ProcessLivenessReader, type ServerOptions } from "../src/server/daemon.js";
 import { holdKind, STALE_HOLD_BOOT_COUNT } from "../src/server/hold-remedy.js";
-import { createRoomBridge, heldWorkerNoticeText } from "../src/server/room-bridge.js";
+import { createRoomBridge, heldWorkerChoices, heldWorkerDigestText, heldWorkerNoticeText } from "../src/server/room-bridge.js";
 import { readTurnLog, workerTurnLogPath } from "../src/server/turn-log.js";
 import { readServerWorkers, withRoomStaleness, workerTotals } from "../src/server/snapshot.js";
 import { ServerStore, serverDatabasePath } from "../src/server/state.js";
@@ -1092,6 +1092,123 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     await server.tick();
     expect(await server.noticeHolds()).toBe(0);
     expect(r.requests).toHaveLength(1);
+  });
+
+  test("keeper restart digest omits stop/remove for pin_unavailable holds, keeps model details off room notices, and preserves unrelated remedies", async () => {
+    const h = createRestartHarness();
+    const r = withRooms(h);
+    const a = r.folder("a");
+    const roomA = r.room(a);
+    r.keeper("alpha", [roomA]);
+
+    // 1. Marked pin_unavailable hold on a worker with a configured model, even across repeated boots.
+    h.store.addWorker({
+      worker_id: "w-pin", harness: "grok", cwd: a, model: "grok-4.6",
+      permissions: { harness: "grok", mode: "default" }, env: []
+    }, OP, "t");
+    h.store.recordGeneration({
+      worker_id: "w-pin", generation: 1, pid: 101, process_started_at: "s1", pgid: 101,
+      session_id: null, state: "dead", started_at: "t"
+    });
+    h.store.endGeneration("w-pin", 1, "t", {
+      error: 'Configured model "grok-4.6" is unavailable.',
+      rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true }
+    });
+    h.store.hold("w-pin", "protocol_error", "t");
+    h.store.db.prepare("UPDATE workers SET hold_boot_count = 3 WHERE worker_id = ?").run("w-pin");
+
+    // 2. Unrelated generic protocol_error hold (no pin_unavailable marker) and crash_loop hold in the same digest.
+    h.store.addWorker({
+      worker_id: "w-proto", harness: "grok", cwd: a,
+      permissions: { harness: "grok", mode: "default" }, env: []
+    }, OP, "t");
+    h.store.recordGeneration({
+      worker_id: "w-proto", generation: 1, pid: 102, process_started_at: "s2", pgid: 102,
+      session_id: null, state: "dead", started_at: "t"
+    });
+    h.store.endGeneration("w-proto", 1, "t", {
+      error: "bad frame",
+      rpc: { method: "session/set_model", phase: "rejected", code: -32602 }
+    });
+    h.store.hold("w-proto", "protocol_error", "t");
+    r.held("w-crash", a, "crash_loop");
+
+    const server = h.boot({ bridge: r.bridge, bootDigest: true });
+    await server.tick();
+    expect(await server.noticeHolds()).toBe(3);
+
+    const digest = r.requests.find((request) => request.address === "alpha")!.text;
+    expect(digest).toContain("The server restarted with 3 held workers in your rooms.");
+
+    // Pin hold block points only to tt server status, with zero stop/remove and zero configured model ID.
+    const pinIdx = digest.indexOf("- w-pin in ");
+    const protoIdx = digest.indexOf("- w-proto in ");
+    const crashIdx = digest.indexOf("- w-crash in ");
+    expect(pinIdx).toBeGreaterThanOrEqual(0);
+    expect(protoIdx).toBeGreaterThanOrEqual(0);
+    expect(crashIdx).toBeGreaterThanOrEqual(0);
+    const ordered = [pinIdx, protoIdx, crashIdx].sort((x, y) => x - y);
+    const nextAfterPin = ordered.find((idx) => idx > pinIdx) ?? digest.length;
+    const pinBlock = digest.slice(pinIdx, nextAfterPin);
+    const expectedPinRemedy = "check tt server status for the configured model; restore its availability before tt server resume w-pin; " +
+      "if permanently unavailable, leave w-pin held and start a separate worker";
+    expect(pinBlock).toContain(`- w-pin in ${a} · held: configured model unavailable · stale: held across 4 restarts`);
+    expect(pinBlock).toContain(`    ${expectedPinRemedy}`);
+    expect(pinBlock.indexOf("tt server status")).toBeLessThan(pinBlock.indexOf("tt server resume w-pin"));
+    expect(pinBlock.indexOf("tt server resume w-pin")).toBeLessThan(pinBlock.indexOf("leave w-pin held and start a separate worker"));
+    expect(pinBlock).not.toContain("grok-4.6");
+    expect(pinBlock).not.toContain("session/set_model");
+    expect(pinBlock).not.toMatch(/or remove it|tt server stop|tt server remove/i);
+
+    // Unrelated generic protocol_error and crash_loop holds preserve their exact remedies including remove.
+    expect(digest).toContain(`- w-proto in ${a} · held: protocol_error`);
+    expect(digest).toContain("    or remove it: tt server stop w-proto, then tt server remove w-proto");
+    expect(digest).toContain(`- w-crash in ${a} · held: crash_loop`);
+    expect(digest).toContain("    or remove it: tt server stop w-crash, then tt server remove w-crash");
+
+    // Room-wide worker_held event for w-pin shares the exact remedy order and omits the model ID and stop/remove too.
+    const bodies = r.events(roomA).map((event) => JSON.parse(event.payload_json).body as string);
+    const pinRoomNotice = bodies.find((body) => body.includes("w-pin"))!;
+    expect(pinRoomNotice).toBe(`Server worker w-pin is held (configured model unavailable, generation 1) in ${a}. Next: ${expectedPinRemedy}.`);
+    expect(pinRoomNotice).not.toContain("grok-4.6");
+    expect(pinRoomNotice).not.toContain("session/set_model");
+
+    // Direct helper coverage: pin_unavailable with folder_missing keeps restore-folder first and omits removal; non-protocol_error ignores marker.
+    const folderMissingChoices = heldWorkerChoices({
+      worker_id: "w-pin", hold_reason: "protocol_error", folder_missing: true, desired: "running", harness: "grok",
+      rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true }
+    });
+    expect(folderMissingChoices).toEqual([`restore the folder, then ${expectedPinRemedy}`]);
+    expect(folderMissingChoices[0].indexOf("restore the folder")).toBeLessThan(folderMissingChoices[0].indexOf("tt server status"));
+
+    expect(heldWorkerDigestText([{
+      worker_id: "w-other", generation: 1, hold_reason: "crash_loop", cwd: a, harness: "grok",
+      rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
+      folder_missing: false, hold_boot_count: 2, desired: "running", room_path: a, room_open: true
+    }])).toContain("or remove it: tt server stop w-other, then tt server remove w-other");
+
+    // Byte-cap truncation preserves whole pin_unavailable entries under maxBytes and omits remove.
+    const capped = heldWorkerDigestText([
+      {
+        worker_id: "w-pin-1", generation: 1, hold_reason: "protocol_error", cwd: "/rooms/alpha", harness: "grok",
+        rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
+        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: "/rooms/alpha", room_open: true
+      },
+      {
+        worker_id: "w-pin-2", generation: 1, hold_reason: "protocol_error", cwd: "/rooms/alpha", harness: "grok",
+        rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
+        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: "/rooms/alpha", room_open: true
+      },
+      {
+        worker_id: "w-other-3", generation: 1, hold_reason: "crash_loop", cwd: "/rooms/alpha", harness: "grok",
+        folder_missing: false, hold_boot_count: 0, desired: "running", room_path: "/rooms/alpha", room_open: true
+      }
+    ], 520);
+    expect(Buffer.byteLength(capped, "utf8")).toBeLessThanOrEqual(520);
+    expect(capped).toContain("- w-pin-1 in /rooms/alpha");
+    expect(capped).toContain("tt server resume w-pin-1");
+    expect(capped).toContain("... and 2 more held workers. Run tt server status for the full list.");
+    expect(capped).not.toMatch(/or remove it|tt server stop|tt server remove/i);
   });
 });
 
