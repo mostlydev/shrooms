@@ -218,6 +218,11 @@ export async function runServer(options: RunServerOptions): Promise<void> {
         } catch {
           log("worker attention notice could not be checked");
         }
+        try {
+          await server.checkIdleRooms();
+        } catch {
+          log("idle room progress check failed");
+        }
       }
       if (intakeHealthy && !stopping) {
         try {

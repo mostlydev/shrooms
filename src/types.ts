@@ -189,6 +189,9 @@ export type EventType =
   | "worker_approval_denied"
   | "worker_steered"
   | "pane_handoff"
+  | "room_idle_check"
+  | "room_idle_wait"
+  | "room_idle_escalated"
   | "message_sent";
 
 export type DeliveryHint = "normal" | "interrupt";
@@ -210,6 +213,8 @@ export interface MessagePayload {
   request_id?: string;
   in_reply_to?: string;
   resolves?: string;
+  /** Idle stall episode key bound to a room_idle_check event for dispatch-time stale revalidation. */
+  idle_episode_key?: string;
   keeper_alias?: string;
   /** Event-time verified registered keeper attribution for authorized traffic views; never grants room designation. */
   traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean };
@@ -1061,6 +1066,8 @@ export interface MessageReceipt {
 
 export interface SendMessageResult {
   warning?: string;
+  passive_broadcast?: boolean;
+  hint?: string;
   event_seq: number;
   resolves?: string;
   deduplicated?: boolean;

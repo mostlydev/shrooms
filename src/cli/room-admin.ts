@@ -86,8 +86,30 @@ export function handleRoomCommand(runtime: Runtime, parsed: ParsedCommand): void
         { ...parsed, positionals: parsed.positionals.slice(1) },
         () => briefTarget(runtime, parsed, undefined)
       );
+    case "idle-wait": {
+      const reason = [target, ...rest].filter(Boolean).join(" ").trim();
+      const episodeKey = getStringOption(parsed, "episode")?.trim() ?? "";
+      const goalsRaw = getStringOption(parsed, "goals")?.trim() ?? "";
+      const blockersRaw = getStringOption(parsed, "blockers")?.trim() ?? "";
+      if (!reason || !episodeKey || !goalsRaw || !blockersRaw) {
+        throw new Error("Usage: tt room idle-wait --episode <key> --goals <G1,...> --blockers <B1,...> <reason...> [--in ROOM] [--json]");
+      }
+      const room = briefTarget(runtime, parsed, undefined);
+      const result = runtime.commands.recordRoomIdleWait(deriveCliIdentity(parsed), {
+        room_id: room.room_id,
+        episode_key: episodeKey,
+        goal_ids: goalsRaw.split(","),
+        blocker_ids: blockersRaw.split(","),
+        reason
+      });
+      return printResult(
+        parsed,
+        result,
+        () => `Recorded idle-wait disposition for ${result.open_goal_ids.join(", ")} awaiting ${result.open_blocker_ids.join(", ")} (episode ${result.episode_key}): ${result.reason}`
+      );
+    }
     default:
-      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all|--archived] | archive <room> [--confirm TOKEN] | restore <room> | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | adopt [path] | remove [room] [--confirm TOKEN] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
+      throw new Error(`Usage: tt room create [path] [--name NAME] | ensure <path> [--name NAME] | list [path] [--all|--archived] | archive <room> [--confirm TOKEN] | restore <room> | brief [room] [--limit N] [--before SEQ] | ask <room> --to <agents|room> <body> | send <room> --resolves <id> <body> | replies <request-id> [--timeout S] | idle-wait --episode <key> --goals <G1,...> --blockers <B1,...> <reason...> [--in ROOM] | adopt [path] | remove [room] [--confirm TOKEN] | invite <harness> [--in ROOM] [--headless|--pane] [--model M] [--restricted] [--print]\n${ROOM_INVITE_USAGE}\n${ROOM_DOWN_USAGE}\nUsage: tt room up <held-worker>\n${ROOM_MOVE_USAGE}`);
   }
 }
 
@@ -892,7 +914,7 @@ const BRIEF_MAX_MESSAGES = 200;
 const BRIEF_BODY_CHARS = 1000;
 const BRIEF_NOTES = 10;
 const BRIEF_GOALS = 10;
-const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_resumed", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "goal_confirmed", "goal_updated", "blocker_added", "blocker_withdrawn", "blocker_confirmed", "worker_held", "pane_handoff"] as const;
+const BRIEF_EVENT_TYPES = ["message_sent", "keeper_changed", "room_closing", "room_down", "room_reopened", "room_resumed", "room_moved", "release", "pass", "takeover", "goal_added", "goal_closed", "goal_confirmed", "goal_updated", "blocker_added", "blocker_withdrawn", "blocker_confirmed", "worker_held", "pane_handoff", "room_idle_check", "room_idle_wait", "room_idle_escalated"] as const;
 
 function clip(text: string, limit: number): { text: string; truncated: boolean } {
   return text.length > limit ? { text: `${text.slice(0, limit - 1)}…`, truncated: true } : { text, truncated: false };
@@ -980,6 +1002,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
   const hasOlder = oldest !== undefined && runtime.commands.getRecentRoomEvents({ room_id: room.room_id, limit: 1,
     event_types: eventTypes, before_event_seq: oldest }).length > 0;
   const goals = runtime.commands.listGoals({ room_id: room.room_id, limit: BRIEF_GOALS + 1 });
+  const idleWait = runtime.commands.getRoomIdleWait(room.room_id);
   const move = runtime.commands.getRoomMove(room.room_id);
   // A member that never acknowledged its last server delivery gets nothing newer until it does.
   // Only an idle worker has passed its delivery by; a busy one may still be reading it.
@@ -1021,6 +1044,7 @@ function briefRoom(runtime: Runtime, parsed: ParsedCommand, target: string | und
     goals: goals.slice(0, BRIEF_GOALS).map(goal => ({ ...goal, brief: clip(goal.brief, BRIEF_BODY_CHARS).text,
       completion_criterion: clip(goal.completion_criterion, BRIEF_BODY_CHARS).text })),
     more_goals: goals.length > BRIEF_GOALS,
+    idle_wait: idleWait,
     blockers: runtime.commands.listBlockers({ room_id: room.room_id }),
     recent,
     older: hasOlder ? `tt room brief ${room.room_id} --before ${oldest} --limit ${limit} --json` : null,
@@ -1043,6 +1067,7 @@ function formatBrief(brief: {
   keeper: RoomKeeperSummary | null;
   goals: RoomGoal[];
   more_goals: boolean;
+  idle_wait: ReturnType<Runtime["commands"]["getRoomIdleWait"]>;
   blockers: RoomBlocker[];
   recent: { event_seq: number; event_type: string; from_agent_id: string | null; to: unknown; created_at: string;
     body?: string; goal?: RoomGoalEvent; blocker?: RoomBlockerEvent; status?: string; next_action?: string; full?: string; request_id?: string; in_reply_to?: string; resolves?: string; keeper_alias?: string }[];
@@ -1067,6 +1092,12 @@ function formatBrief(brief: {
   if (brief.more_goals) lines.push(`  More goals in tt goal list --in ${brief.room_id}`);
   if (brief.blockers.length) lines.push("", "Open blockers",
     ...brief.blockers.map(blocker => `  ${blocker.blocker_id}${blocker.goal_id ? ` → ${blocker.goal_id}` : ""} (${sanitizeChatText(blocker.author_agent_id)})  ${sanitizeChatText(blocker.body).replace(/\s+/g, " ")}`));
+  if (brief.idle_wait) {
+    lines.push(
+      "",
+      `Idle wait (${brief.idle_wait.open_goal_ids.join(", ")} awaiting ${brief.idle_wait.open_blocker_ids.join(", ")}): ${sanitizeChatText(brief.idle_wait.reason)}`
+    );
+  }
   const handoff = brief.last_handoff;
   if (handoff) {
     lines.push("", `last handoff ${formatRelativeTime(handoff.created_at)}, ${handoff.event_type} from ${handoff.from_agent_id ?? "unknown"}${handoff.to_agent_id ? ` to ${handoff.to_agent_id}` : ""}:`,

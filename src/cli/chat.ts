@@ -180,7 +180,7 @@ const STATE_CHANGE_EVENTS = new Set<EventType>([
   "pass",
   "takeover",
   "reservation_expired", "keeper_changed", "room_closing", "down_requested", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_moved",
-  "worker_held", "worker_attention", "worker_steered", "pane_handoff"
+  "worker_held", "worker_attention", "worker_steered", "pane_handoff", "room_idle_check", "room_idle_wait", "room_idle_escalated"
 ]);
 const OWNERSHIP_EVENTS: EventType[] = ["claim", "takeover"];
 const CONVERSATION_EVENTS: EventType[] = [
@@ -190,7 +190,7 @@ const CONVERSATION_EVENTS: EventType[] = [
   "kick",
   "invite",
   "close", "keeper_changed", "room_closing", "room_parked", "room_stopping", "room_down_cancelled", "room_down", "room_reopened", "room_resumed", "room_handoff_saved", "room_moved",
-  "worker_held", "worker_attention", "worker_steered", "worker_approval_denied", "pane_handoff"
+  "worker_held", "worker_attention", "worker_steered", "worker_approval_denied", "pane_handoff", "room_idle_check", "room_idle_wait", "room_idle_escalated"
 ];
 
 // Shared across room switches within one `tt chat` process.
@@ -1131,12 +1131,20 @@ export async function runChatSession(
         const brief = sanitizeChatText(goal.brief).replace(/\s+/g, " ").trim();
         return `  ${reconfirmLabel(goal.goal_id, goal.needs_reconfirm)}${link} (${goal.status}) · ${brief}`;
       });
+      const idleWait = runtime.commands.getRoomIdleWait(roomId);
+      if (idleWait) {
+        lines.push(`  Idle wait (${idleWait.open_goal_ids.join(", ")} awaiting ${idleWait.open_blocker_ids.join(", ")}): ${sanitizeChatText(idleWait.reason)}`);
+      }
       print([heading, ...lines].join("\n"));
       return;
     }
     if (modalActive()) { print("Close the current menu first."); return; }
     const { goals, blockers } = readGoals();
     goalsPanel = createGoalsPanel(goals, blockers, all);
+    const activeIdleWait = runtime.commands.getRoomIdleWait(roomId);
+    if (activeIdleWait) {
+      goalsPanel.notice = `Idle wait (${activeIdleWait.open_goal_ids.join(", ")} awaiting ${activeIdleWait.open_blocker_ids.join(", ")}): ${sanitizeChatText(activeIdleWait.reason)}`;
+    }
     editor.setModal(key => {
       if (!goalsPanel || goalsBusy) return;
       const panel = goalsPanel;
