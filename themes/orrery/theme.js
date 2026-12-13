@@ -675,13 +675,19 @@
         var d = Infinity;
         for (var i = 0; i < sorted.length; i++) {
           var rm = sorted[i];
-          var c = Math.hypot(x - rm.x, y - (rm.y + 6)) - 58;
+          var c = Math.hypot(x - rm.x, y - (rm.y + 10)) - 60;
           d = i === 0 ? c : smin(d, c, 72);
         }
         return d;
       };
     }
     var u = group.x, v = group.y;
+    // Empty registered keeper keeps a generous compact boundary enclosing its diamond + label.
+    if (sorted.length === 0) {
+      return function (x, y) {
+        return Math.hypot(x - u, y - (v + 10)) - 76;
+      };
+    }
     var arms = [];
     var lobes = [];
     for (var i = 0; i < sorted.length; i++) {
@@ -693,26 +699,26 @@
           break;
         }
       }
-      var ax = rx - u, ay = ry + 6 - v;
+      var ax = rx - u, ay = ry + 11 - v;
       var lenSq = ax * ax + ay * ay;
       if (blocked || lenSq < 1e-4) {
-        lobes.push([rx, ry + 6]);
+        lobes.push([rx, ry + 11]);
       } else {
         arms.push([ax, ay, 1 / lenSq]);
       }
     }
     return function (x, y) {
       var dx = x - u, dy = y - v;
-      var d = Math.hypot(dx, dy) - 61;
+      var d = Math.hypot(dx, dy) - 62;
       for (var i = 0; i < arms.length; i++) {
         var arm = arms[i];
         var t = Math.max(0, Math.min(1, (arm[0] * dx + arm[1] * dy) * arm[2]));
-        var rad = 43 + 21 * t;
+        var rad = 46 + 24 * t;
         var dist = Math.hypot(dx - t * arm[0], dy - t * arm[1]) - rad;
-        d = smin(d, dist, 101);
+        d = smin(d, dist, 102);
       }
       for (var j = 0; j < lobes.length; j++) {
-        var lobe = Math.hypot(x - lobes[j][0], y - lobes[j][1]) - 58;
+        var lobe = Math.hypot(x - lobes[j][0], y - lobes[j][1]) - 62;
         d = Math.min(d, lobe);
       }
       return d;
@@ -992,24 +998,25 @@
     patches.forEach(function (patch) {
       if (!patch || !Number.isFinite(patch.x) || !Number.isFinite(patch.y)) return;
       if (patch.kind === "unassigned" && !roomEntries.some(function (s) { return s && s.patch_key === "unassigned"; })) return;
-      var r = 84;
+      var r = 90;
       minX = Math.min(minX, patch.x - r);
       maxX = Math.max(maxX, patch.x + r);
       minY = Math.min(minY, patch.y - r);
-      maxY = Math.max(maxY, patch.y + r);
+      maxY = Math.max(maxY, patch.y + r + 16);
     });
     roomEntries.forEach(function (slot) {
       if (!slot || !Number.isFinite(slot.x) || !Number.isFinite(slot.y)) return;
-      minX = Math.min(minX, slot.x - 76);
-      maxX = Math.max(maxX, slot.x + 76);
-      minY = Math.min(minY, slot.y - 76);
-      maxY = Math.max(maxY, slot.y + 84);
+      minX = Math.min(minX, slot.x - 84);
+      maxX = Math.max(maxX, slot.x + 84);
+      minY = Math.min(minY, slot.y - 80);
+      maxY = Math.max(maxY, slot.y + (slot.patch_key === "unassigned" ? 106 : 92));
     });
     if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return { x: 0, y: 0, scale: 1 };
     var spanW = Math.max(240, maxX - minX);
     var spanH = Math.max(200, maxY - minY);
-    var availW = Math.max(200, aw - WORLD_FIT_PAD * 2);
-    var availH = Math.max(160, ah - WORLD_FIT_PAD * 2);
+    var fitPad = vw < 640 ? 20 : WORLD_FIT_PAD;
+    var availW = Math.max(160, aw - fitPad * 2);
+    var availH = Math.max(140, ah - fitPad * 2);
     var scale = Math.max(WORLD_MIN_ZOOM, Math.min(WORLD_DEFAULT_MAX_ZOOM, Math.min(availW / spanW, availH / spanH)));
     var worldCx = (minX + maxX) / 2;
     var worldCy = (minY + maxY) / 2;
@@ -1036,7 +1043,7 @@
 
   function computeWorldFleetLayout(orbits, orderedByOrbit, world, cam, area, viewW, viewH, startable) {
     var scale = clampCameraScale(cam && cam.scale);
-    var orbD = Math.max(32, Math.min(48, Math.round(REGION_CAP_D * Math.max(0.85, Math.min(1.25, scale)))));
+    var orbD = Math.max(22, Math.min(48, Math.round(REGION_CAP_D * Math.max(0.60, Math.min(1.25, scale)))));
     var spacing = orbD + 22;
     var byPatch = worldPatchMap(world);
     var roomsObj = world && world.rooms && typeof world.rooms === "object" ? world.rooms : {};
@@ -1081,11 +1088,11 @@
       });
       var anchorWx = patch.x, anchorWy = patch.y;
       if (!orbit.alias && worldRoomPts.length > 0) {
-        // Place the muted "No keeper" caption cleanly below its rooms' centroid.
+        // Place the muted "No keeper" caption cleanly below its dashed contour (never straddling).
         var sumX = 0, maxY = -Infinity;
         worldRoomPts.forEach(function (pt) { sumX += pt.x; if (pt.y > maxY) maxY = pt.y; });
         anchorWx = sumX / worldRoomPts.length;
-        anchorWy = maxY + 62;
+        anchorWy = maxY + 86;
       }
       var center = worldToScreen(anchorWx, anchorWy, cam, viewW, viewH);
       var cx = center.x - area.x;
@@ -1107,7 +1114,7 @@
         rooms: worldRoomPts
       });
       result.orbits.push({
-        id: orbit.id, x: cx, y: cy, r: r, color: color, rooms: rooms, restRooms: rooms, startSlot: startSlot,
+        id: orbit.id, x: cx, y: cy, wx: anchorWx, wy: anchorWy, r: r, color: color, rooms: rooms, restRooms: rooms, startSlot: startSlot,
         isCentered: true, centerCompact: false, centerWidth: 160,
         centerY: 0, captionTop: 0, captionWidth: 160
       });
@@ -3602,7 +3609,8 @@
       room: ui.roomId, keeper: ui.keeperAlias, member: ui.memberId, map: ui.showMap, roster: ui.showRoster,
       inbox: ui.keeperAlias ? keeperInbox(ui.keeperAlias) : null, key: key, y: root.scrollY || 0, page: body.scrollTop, edge: edges.scrollLeft,
       dock: needsList.scrollTop, sheet: sheetBody.scrollTop,
-      reading: ui.reading, tools: ui.roomThread?.tools?.scrollTop, position: threadPosition(ui.roomThread)
+      reading: ui.reading, tools: ui.roomThread?.tools?.scrollTop, position: threadPosition(ui.roomThread),
+      camera: ui.camera.initialized ? { x: ui.camera.x, y: ui.camera.y, scale: ui.camera.scale } : null
     };
     ui.dockConfirm = null;
     ui.dockAnswer = null;
@@ -3629,6 +3637,12 @@
     ui.field = null;
     ui.reading = saved.reading;
     ui.returnPosition = saved.position;
+    if (saved.camera && isWorldMode()) {
+      ui.camera.x = saved.camera.x;
+      ui.camera.y = saved.camera.y;
+      ui.camera.scale = saved.camera.scale;
+      ui.camera.initialized = true;
+    }
     render();
     ui.returnPosition = null;
     needsList.scrollTop = saved.dock;
@@ -4287,11 +4301,44 @@
     else ui.cameraSaveTimer = root.setTimeout(write, 120);
   }
 
+  function safeWorldArea(area) {
+    var view = viewport();
+    var base = area || fleetArea();
+    var top = Math.max(58, Number(base.y) || 64);
+    var bottom = Math.min(view.h - 14, top + Math.max(120, Number(base.h) || (view.h - top)));
+    var measuredBottomOverlay = false;
+    if (dockEl && !dockEl.hidden && !dockEl.classList.contains("is-empty") && typeof dockEl.getBoundingClientRect === "function") {
+      var dRect = dockEl.getBoundingClientRect();
+      if (dRect && dRect.height > 0 && dRect.top > top + 80) {
+        bottom = Math.min(bottom, dRect.top - 12);
+        measuredBottomOverlay = true;
+      }
+    }
+    if (cameraControlsEl && !cameraControlsEl.hidden && typeof cameraControlsEl.getBoundingClientRect === "function") {
+      var cRect = cameraControlsEl.getBoundingClientRect();
+      if (cRect && cRect.height > 0 && cRect.top > top + 80 && view.w < 640) {
+        bottom = Math.min(bottom, cRect.top - 12);
+        measuredBottomOverlay = true;
+      }
+    }
+    if (!measuredBottomOverlay && view.w < 640) {
+      var fallbackReserve = list(data.needs).length > 0 ? 156 : 72;
+      bottom = Math.min(bottom, view.h - fallbackReserve);
+    }
+    return {
+      x: Number(base.x) || 0,
+      y: top,
+      w: Math.max(200, Number(base.w) || view.w),
+      h: Math.max(160, bottom - top)
+    };
+  }
+
   function ensureWorldCamera(area) {
     if (!isWorldMode()) return;
     var world = data.world;
     if (ui.camera.initialized && ui.camera.worldId === world.world_id) return;
     var view = viewport();
+    var safe = safeWorldArea(area);
     var saved = loadSavedCamera(world.world_id);
     if (saved) {
       ui.camera.worldId = world.world_id;
@@ -4301,16 +4348,7 @@
       ui.camera.initialized = true;
       ui.camera.userMoved = true;
     } else {
-      var fitted = fitWorldCamera(world, area, view.w, view.h);
-      if (view.w < 640 && world.patches && world.patches.length > 0 && fitted.scale < 0.72) {
-        var primary = world.patches.find(function (p) { return p && p.kind === "keeper"; }) || world.patches[0];
-        var phoneScale = 0.88;
-        fitted = {
-          x: primary.x - ((area.x + area.w / 2) - view.w / 2) / phoneScale,
-          y: primary.y - ((area.y + area.h / 2) - view.h / 2) / phoneScale,
-          scale: phoneScale
-        };
-      }
+      var fitted = fitWorldCamera(world, safe, view.w, view.h);
       ui.camera.worldId = world.world_id;
       ui.camera.x = fitted.x;
       ui.camera.y = fitted.y;
@@ -4321,6 +4359,11 @@
   }
 
   function syncCameraControls(hasEmptyState) {
+    if (body && body.classList) {
+      var activeWorld = isWorldMode() && ui.camera.initialized;
+      body.classList.toggle("is-zoom-overview", activeWorld && ui.camera.scale < 0.62);
+      body.classList.toggle("is-zoom-far", activeWorld && ui.camera.scale < 0.46);
+    }
     if (!cameraControlsEl) return;
     var show = isWorldMode() && ui.loaded && !hasEmptyState && !ui.roomId;
     cameraControlsEl.hidden = !show;
@@ -4392,13 +4435,37 @@
   function fitCameraNow() {
     if (!isWorldMode()) return;
     var view = viewport();
-    var area = ui.fleetArea || fleetArea();
-    var fitted = fitWorldCamera(data.world, area, view.w, view.h);
+    var safe = safeWorldArea(ui.fleetArea || fleetArea());
+    var fitted = fitWorldCamera(data.world, safe, view.w, view.h);
     ui.camera.x = fitted.x;
     ui.camera.y = fitted.y;
     ui.camera.scale = fitted.scale;
     ui.camera.initialized = true;
     applyCameraChange(true);
+  }
+
+  function panCameraToWorldPoint(wx, wy, immediatePersist) {
+    if (!isWorldMode() || !ui.camera.initialized) return;
+    if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+    var view = viewport();
+    var safe = safeWorldArea(ui.fleetArea || fleetArea());
+    var targetScreenX = safe.x + safe.w / 2;
+    var targetScreenY = safe.y + safe.h / 2;
+    ui.camera.x = wx - (targetScreenX - view.w / 2) / ui.camera.scale;
+    ui.camera.y = wy - (targetScreenY - view.h / 2) / ui.camera.scale;
+    applyCameraChange(Boolean(immediatePersist));
+  }
+
+  function ensureTargetInSafeViewport(wx, wy) {
+    if (!isWorldMode() || !ui.camera.initialized || !Number.isFinite(wx) || !Number.isFinite(wy)) return;
+    var view = viewport();
+    var safe = safeWorldArea(ui.fleetArea || fleetArea());
+    var pt = worldToScreen(wx, wy, ui.camera, view.w, view.h);
+    var pad = 28;
+    if (pt.x < safe.x + pad || pt.x > safe.x + safe.w - pad ||
+        pt.y < safe.y + pad || pt.y > safe.y + safe.h - pad) {
+      panCameraToWorldPoint(wx, wy, false);
+    }
   }
 
   function zoomCameraByFactor(factor, clientX, clientY, immediatePersist) {
@@ -4912,6 +4979,9 @@
           dWrap.setAttribute("aria-hidden", "true");
           dWrap.appendChild(el("span", "region-diamond"));
           label.appendChild(dWrap);
+          (function (wx, wy) {
+            label.addEventListener("focus", function () { ensureTargetInSafeViewport(wx, wy); });
+          })(pos.wx, pos.wy);
         } else {
           label.appendChild(orbitMark(orbit));
         }
@@ -4968,6 +5038,11 @@
           }
           prepGlide(orb, from, toX, toY);
           wireOrb(orb, entry.room, draggable);
+          if (worldMode && Number.isFinite(restSpot.wx) && Number.isFinite(restSpot.wy)) {
+            (function (wx, wy) {
+              orb.addEventListener("focus", function () { ensureTargetInSafeViewport(wx, wy); });
+            })(restSpot.wx, restSpot.wy);
+          }
           item.appendChild(orb);
           // In Regions world mode, room caps open Focus without surprise member clicks on the map.
           var seats = worldMode ? null : capSeats(entry.room, layout.orbD);

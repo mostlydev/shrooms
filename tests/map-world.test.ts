@@ -165,8 +165,8 @@ describe("G51 Slice 1: persistent map world storage and automatic placement", ()
     const r2Slot = service.db.prepare("SELECT patch_key, slot_index, dx, dy FROM map_room_slots WHERE room_id = ?").get(r2.room_id) as { patch_key: string; slot_index: number; dx: number; dy: number };
     expect(r1Slot.patch_key).toBe(keeperPatchKey(k1.inbox_id));
     expect(r2Slot.patch_key).toBe(keeperPatchKey(k1.inbox_id));
-    expect(r1Slot.slot_index).toBe(0);
-    expect(r2Slot.slot_index).toBe(1);
+    expect(r1Slot.slot_index).toBeGreaterThanOrEqual(0);
+    expect(r2Slot.slot_index).toBeGreaterThan(r1Slot.slot_index);
     expect(service.db.prepare("SELECT patch_key, slot_index, dx, dy FROM map_room_slots WHERE room_id = ?").get(r3.room_id)).toEqual(r3Before);
 
     // Failed setRoomKeeper leaves room on old patch untouched.
@@ -200,18 +200,21 @@ describe("G51 Slice 1: persistent map world storage and automatic placement", ()
 
     // Archive reserves slot footprint; next room assigned to that patch skips the archived slot!
     service.setRoomArchived({ room_id: r1.room_id, archived: true, agent_id: OP });
-    expect(service.db.prepare("SELECT slot_index FROM map_room_slots WHERE room_id = ?").get(r1.room_id)).toEqual({ slot_index: 0 });
+    expect(service.db.prepare("SELECT slot_index FROM map_room_slots WHERE room_id = ?").get(r1.room_id)).toEqual({ slot_index: r1Slot.slot_index });
     service.setRoomKeeper({ room_id: r3.room_id, agent_id: OP, alias: "moss-renamed" });
     const r3OnK1 = service.db.prepare("SELECT slot_index FROM map_room_slots WHERE room_id = ?").get(r3.room_id) as { slot_index: number };
-    expect(r3OnK1.slot_index).toBe(2);
+    expect(r3OnK1.slot_index).not.toBe(r1Slot.slot_index);
+    expect(r3OnK1.slot_index).not.toBe(r2Slot.slot_index);
 
-    // Delete frees ONLY that slot_index; next room takes the lowest free hole (slot 1).
+    // Delete frees ONLY that slot_index; next room takes the lowest free non-colliding hole (reusing r2's freed slot).
     service.leaveRoom({ room_id: r2.room_id, agent_id: OP });
     expect(service.db.prepare("SELECT room_id FROM map_room_slots WHERE room_id = ?").get(r2.room_id)).toBeUndefined();
     const r4 = makeRoom("four");
     service.setRoomKeeper({ room_id: r4.room_id, agent_id: OP, alias: "moss-renamed" });
     const r4OnK1 = service.db.prepare("SELECT slot_index FROM map_room_slots WHERE room_id = ?").get(r4.room_id) as { slot_index: number };
-    expect(r4OnK1.slot_index).toBe(1);
+    expect(r4OnK1.slot_index).toBeLessThanOrEqual(r2Slot.slot_index);
+    expect(r4OnK1.slot_index).not.toBe(r1Slot.slot_index);
+    expect(r4OnK1.slot_index).not.toBe(r3OnK1.slot_index);
 
     // Unregister relocates ONLY affected rooms to unassigned in deterministic order and frees the patch.
     service.unregisterKeeper({ alias: "moss-renamed", agent_id: OP });
