@@ -4523,11 +4523,12 @@
     state.error = message;
   }
 
-  function submitModelChange(state, key, workerId, roomId, fence, modelValue, mode, confirmed) {
+  function submitModelChange(state, key, workerId, roomId, fence, modelValue, mode, confirmed, timingKind) {
     if (!actionsReady() || state.pending) return;
     state.pending = true;
     state.error = "";
-    state.note = mode === "cancel_queued" ? "Cancelling…" : "Updating model…";
+    state.note = mode === "cancel_queued" ? "Cancelling…"
+      : timingKind === "now" ? "Applying to thread now…" : "Updating model…";
     render();
     var args = {
       worker_id: workerId,
@@ -4547,8 +4548,10 @@
         state.userTouchedModel = false;
         state.userTouchedMode = false;
         state.error = "";
+        var immediate = Boolean(timingKind === "now" || (answer.result && answer.result.applies_immediately));
+        var nextStart = Boolean(timingKind === "next_start" || (answer.result && answer.result.running === false));
         state.note = mode === "cancel_queued" ? "Cancelled queued switch."
-          : mode === "next_turn" ? "Queued for the next turn."
+          : mode === "next_turn" ? (immediate ? "Switching thread now (same session)." : nextStart ? "Queued for next start." : "Queued for the next turn.")
           : mode === "restart_same_session" ? "Graceful restart queued (same session)."
           : "Fresh session restart queued.";
       } else {
@@ -4588,6 +4591,10 @@
     }
     wrap.appendChild(turnRow);
 
+    var nextTurnModeObj = list(model.modes).find(function (m) { return m.mode === "next_turn"; }) || null;
+    var nextTurnTimingKind = nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
+      : nextTurnModeObj && nextTurnModeObj.label === "Next start" ? "next_start" : "next_turn";
+
     var state = modelViewState(keyPrefix, model, workerId);
     var change = model.change || null;
     if (change) {
@@ -4601,7 +4608,10 @@
         : change.applying_phase === "control" ? "applying now" : "current turn";
       var appliedPrefix = (change.applied_evidence === "thread_settings" || change.applied_evidence === "startup")
         ? "Applied to thread: " : "Applied: ";
-      var text = change.status === "queued" ? "Queued: " + targetLabel + " (next turn)"
+      var queuedText = nextTurnTimingKind === "now" ? "Pending: " + targetLabel + " (applying now)"
+        : nextTurnTimingKind === "next_start" ? "Queued: " + targetLabel + " (next start)"
+        : "Queued: " + targetLabel + " (next turn)";
+      var text = change.status === "queued" ? queuedText
         : change.status === "applying" ? "Applying: " + targetLabel + " (" + applyingLabel + ")"
         : change.status === "applied" ? appliedPrefix + targetLabel
         : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
@@ -4631,7 +4641,7 @@
           revertBtn.disabled = state.pending;
           keep(revertBtn, keyPrefix + ":revert");
           revertBtn.addEventListener("click", function () {
-            submitModelChange(state, keyPrefix, revertWorker, roomId, revertFence, change.previous_model, "next_turn", false);
+            submitModelChange(state, keyPrefix, revertWorker, roomId, revertFence, change.previous_model, "next_turn", false, nextTurnTimingKind);
           });
           statusRow.appendChild(revertBtn);
         }
@@ -4845,7 +4855,8 @@
       btnRow.appendChild(backBtnModel);
     } else {
       var applyLabel = !activeMode ? "Switch model"
-        : activeMode.mode === "next_turn" ? "Apply on next turn"
+        : activeMode.mode === "next_turn"
+          ? (nextTurnTimingKind === "now" ? "Apply now" : nextTurnTimingKind === "next_start" ? "Apply on next start" : "Apply on next turn")
         : activeMode.mode === "restart_same_session" ? "Restart for model…"
         : "Start new session…";
       var applyBtn = el("button", "pill-btn is-primary", applyLabel);
@@ -4878,7 +4889,7 @@
           render();
           focusKey(keyPrefix + ":confirm");
         } else {
-          submitModelChange(state, keyPrefix, workerId, roomId, currentFence, commitValue, activeMode.mode, false);
+          submitModelChange(state, keyPrefix, workerId, roomId, currentFence, commitValue, activeMode.mode, false, nextTurnTimingKind);
         }
       });
       btnRow.appendChild(applyBtn);

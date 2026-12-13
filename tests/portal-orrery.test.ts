@@ -5644,7 +5644,7 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
     supported: true,
     unsupported_reason: null,
     modes: [
-      { mode: "next_turn", label: "Next turn", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "next_turn", label: "Now", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
       { mode: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
       { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
     ],
@@ -5697,7 +5697,7 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
   expect(t.byKey("member-model:claude:1a2b9f00:apply")!.disabled).toBe(true);
   expect(t.calls).toHaveLength(0);
 
-  // Reselect exact [1m] specifier and dispatch cleanly.
+  // Reselect exact [1m] specifier and dispatch cleanly ("Apply now" button + immediate submit note).
   const sel2 = t.byKey("member-model:claude:1a2b9f00:model")!;
   sel2.value = "claude-fable-5-2[1m]";
   t.fire(sel2, "change", {});
@@ -5706,13 +5706,23 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
   mode2.value = "next_turn";
   t.fire(mode2, "change", {});
   await sleep(10);
+  expect(t.byKey("member-model:claude:1a2b9f00:apply")!._text).toBe("Apply now");
   await t.click(t.byKey("member-model:claude:1a2b9f00:apply")!);
   expect(t.calls).toEqual([{
     name: "worker.set_model",
     args: { worker_id: "w-claude", model: "claude-fable-5-2[1m]", mode: "next_turn", fence: "fence-claude-1", room_id: "room-a" },
     options: { confirmed: false }
   }]);
-  await t.answer({ ok: true, result: { worker_id: "w-claude", mode: "next_turn" }, request_id: "cl-ui-1" });
+  await t.answer({ ok: true, result: { worker_id: "w-claude", mode: "next_turn", applies_immediately: true }, request_id: "cl-ui-1" });
+  const noteText = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-note")).map(n => n._text).join(" ");
+  expect(noteText).toContain("Switching thread now");
+
+  // Pending banner for live Claude uses immediate wording rather than "(next turn)".
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    change: { request_id: "q-now", revision: 1, mode: "next_turn", requested_model: "sonnet", target_model: "sonnet", previous_model: null, status: "queued", error: null }
+  })));
+  const statusText = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-status-text")).map(n => n._text).join(" ");
+  expect(statusText).toBe("Pending: sonnet (applying now)");
 
   // Alias-aware Revert: when a failed change has previous_model "sonnet" (resolved claude-sonnet-5-5)
   // and thread is already claude-sonnet-5-5 with configured "sonnet", Revert is hidden; when thread differs, Revert offers "Revert to sonnet".

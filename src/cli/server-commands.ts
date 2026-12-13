@@ -1324,7 +1324,8 @@ export function formatWorkerModelLines(workerId: string, model: WorkerModelSnaps
   if (model.configured) lines.push(`  configured: ${model.configured}`);
   else if (model.default_model) lines.push(`  configured: harness default (${model.default_model})`);
   if (model.change) {
-    const label = model.change.requested_model ?? `default (${model.change.target_model ?? "pending"})`;
+    const resolved = model.change.expected_resolved_model ?? model.change.target_model ?? "pending";
+    const label = model.change.requested_model ?? `default (${resolved})`;
     lines.push(`  change: ${model.change.status} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
   }
   if (!model.supported) {
@@ -1341,8 +1342,15 @@ export function formatWorkerModelChangeResult(result: ReturnType<typeof requestW
   if (result.mode === "cancel_queued") {
     return `${result.worker_id}: cancelled queued model change (reverted to ${result.configured_model ?? "harness default"}).`;
   }
-  const target = result.change?.requested_model ?? `default (${result.change?.target_model ?? "resolved on start"})`;
+  const resolved = result.change?.expected_resolved_model ?? result.change?.target_model ?? "resolved on start";
+  const target = result.change?.requested_model ?? `default (${resolved})`;
   if (result.mode === "next_turn") {
+    if (result.applies_immediately) {
+      return `${result.worker_id}: switching thread to ${target} now (same session, no restart).`;
+    }
+    if (!result.running) {
+      return `${result.worker_id}: queued ${target} for next start (keeps saved conversation).`;
+    }
     return `${result.worker_id}: queued ${target} for the next turn (keeps this session, no restart).`;
   }
   if (result.mode === "restart_same_session") {

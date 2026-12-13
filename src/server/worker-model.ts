@@ -221,7 +221,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   const modes: WorkerModelModeOption[] = [
     {
       mode: "next_turn",
-      label: stopped ? "Next start" : "Next turn",
+      label: stopped ? "Next start" : input.harness === "claude" ? "Now" : "Next turn",
       timing: stopped ? "Applies when the worker starts"
         : input.harness === "claude" ? "Changes the thread now" : "Applies on the next turn",
       continuity: stopped ? "Keeps saved conversation"
@@ -287,7 +287,10 @@ export interface RequestWorkerModelChangeInput {
 
 export interface RequestWorkerModelChangeResult {
   worker_id: string;
+  harness: Harness;
   mode: WorkerModelActionMode;
+  running: boolean;
+  applies_immediately: boolean;
   change: WorkerModelChangeState | null;
   configured_model: string | null;
   desired_version: number;
@@ -369,7 +372,10 @@ export function requestWorkerModelChange(
       });
       return {
         worker_id: worker.worker_id,
+        harness: spec.harness,
         mode: "cancel_queued",
+        running: worker.desired === "running" && liveGen !== null,
+        applies_immediately: false,
         change: null,
         configured_model: revertedSpec.model ?? null,
         desired_version: worker.desired_version,
@@ -430,9 +436,10 @@ export function requestWorkerModelChange(
       targetModel = entry.id;
       expectedResolvedModel = entry.resolved_model ?? entry.id;
     } else {
-      // Never reset an existing session blindly without verifying the harness's effective default.
+      // Never reset without verifying the harness's effective default. For Claude,
+      // even fresh restarts require a proved default because startup revalidates via set_model("default").
       const effectiveDefault = catalog?.default_model ?? null;
-      if (!effectiveDefault && input.mode !== "restart_fresh") {
+      if (!effectiveDefault && (spec.harness === "claude" || input.mode !== "restart_fresh")) {
         throw new ProtocolError(
           "invalid_input",
           "Cannot reset to default until the harness default model is verified from its live catalog."
@@ -516,7 +523,10 @@ export function requestWorkerModelChange(
 
     return {
       worker_id: worker.worker_id,
+      harness: spec.harness,
       mode: input.mode,
+      running,
+      applies_immediately: spec.harness === "claude" && input.mode === "next_turn" && running,
       change,
       configured_model: nextSpec.model ?? null,
       desired_version: nextDesiredVersion,

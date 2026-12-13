@@ -14,6 +14,7 @@ import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { readServerSnapshot, readServerWorkers } from "../src/server/snapshot.js";
 import { ServerStore } from "../src/server/state.js";
 import { buildWorkerModelSnapshot, requestWorkerModelChange } from "../src/server/worker-model.js";
+import { formatWorkerModelChangeResult } from "../src/cli/server-commands.js";
 import { TalkingStickService } from "../src/service.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 
@@ -790,11 +791,13 @@ test("ServerDaemon drives Claude live set_model, serializes submit/cancel races,
 
   // 1. Live set_model + cancel race + submit serialization while gated.
   let snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
-  expect(snap.model.modes[0]).toMatchObject({ timing: "Changes the thread now", continuity: "same session · no restart" });
+  expect(snap.model.modes[0]).toMatchObject({ label: "Now", timing: "Changes the thread now", continuity: "same session · no restart" });
   const qSonnet = requestWorkerModelChange(store, {
     worker_id: "w-claude", model: "sonnet", mode: "next_turn",
     fence: snap.model.fence!, request_id: "cl-1", actor: OPERATOR, at
   });
+  expect(qSonnet.applies_immediately).toBe(true);
+  expect(formatWorkerModelChangeResult(qSonnet)).toContain("switching thread to sonnet now (same session, no restart)");
   const tickPromise = daemon.tick();
   await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "w-claude")?.model?.change?.status === "applying");
   const applyingSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
@@ -1040,4 +1043,113 @@ test("Claude capability gate rejects #538 daemon lacking worker_model_claude whi
     request_id: "cap-non-op",
     args: { worker_id: "w-claude", model: "opus", mode: "next_turn", fence: freshClaudeSnap.model.fence!, room_id: room.room_id }
   })).toMatchObject({ status: 403, body: { code: "operator_only" } });
+
+  // Claude null reset on restart_fresh with NO catalog must fail closed with zero spec/version/restart writes.
+  store.addWorker(claudeSpec("w-claude-nocat", roomDir), OPERATOR, at);
+  store.recordGeneration({
+    worker_id: "w-claude-nocat", generation: 1, pid: 3003, process_started_at: at, pgid: 3003,
+    session_id: "cls-nocat", state: "idle", started_at: at
+  });
+  const noCatBefore = store.worker("w-claude-nocat")!;
+  const noCatSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude-nocat")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-claude-nocat", model: null, mode: "restart_fresh",
+    fence: noCatSnap.model.fence!, request_id: "cl-fresh-nocat", actor: OPERATOR, at
+  })).toThrow(/default model is verified/);
+  const noCatAfter = store.worker("w-claude-nocat")!;
+  expect(noCatAfter.desired_version).toBe(noCatBefore.desired_version);
+  expect(noCatAfter.restart_next).toBe(0);
+  expect(noCatAfter.fresh_next).toBe(0);
+  expect(noCatAfter.spec_json).toBe(noCatBefore.spec_json);
+  expect(noCatAfter.model_revision).toBe(noCatBefore.model_revision);
+  expect(noCatAfter.model_change_json).toBeNull();
+});
+
+test("Claude invalidates stale prior catalog on empty initialize, revalidates catalog drift at control claim with zero wire write, and never spins drainOnce on restart_next", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const trace = path.join(roomDir, "claude-hardening-trace.jsonl");
+
+  // 1. Seed a stale prior catalog, then start Claude whose initialize returns models: [] -> catalog is cleared.
+  store.addWorker(claudeSpec("w-empty-init", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: trace },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify([]) }
+    ]
+  }), OPERATOR, at);
+  store.updateWorkerModelCatalog("w-empty-init", {
+    models: [{ id: "sonnet", label: "Sonnet", resolved_model: "claude-sonnet-5-5" }],
+    default_model: "claude-opus-5-5",
+    fetched_at: at
+  });
+
+  const adapter = new ClaudeAdapter({ command: process.execPath, argsPrefix: [CLAUDE_FIXTURE], startTimeoutMs: 5_000, requestTimeoutMs: 2_000 });
+  const daemon = new Server({
+    store,
+    adapters: { claude: adapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-empty-init");
+    return w?.generation?.state === "idle" && w.model?.choices.length === 0 && w.model?.default_model === null;
+  });
+  const emptySnap = readServerWorkers(store.db).find(w => w.worker_id === "w-empty-init")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-empty-init", model: "sonnet", mode: "next_turn",
+    fence: emptySnap.model.fence!, request_id: "stale-after-empty", actor: OPERATOR, at
+  })).toThrow(/live Claude model list is discovered/);
+
+  // 2. Queue sonnet, then drift/remove sonnet from store catalog BEFORE daemon.tick -> fails & reverts with ZERO set_model write!
+  const trace2 = path.join(roomDir, "claude-drift-trace.jsonl");
+  store.addWorker(claudeSpec("w-drift", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: trace2 },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(CLAUDE_MODELS) }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-drift")?.model?.choices.length === 4);
+  const driftSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-drift")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-drift", model: "sonnet", mode: "next_turn",
+    fence: driftSnap.model.fence!, request_id: "q-drift", actor: OPERATOR, at
+  });
+  // Mutate stored catalog to remove "sonnet" before daemon claims it.
+  store.updateWorkerModelCatalog("w-drift", {
+    models: [{ id: "opus", label: "Opus", resolved_model: "claude-opus-5-5" }],
+    default_model: "claude-opus-5-5",
+    fetched_at: at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-drift")?.model?.change?.status === "failed");
+  const afterDrift = readServerWorkers(store.db).find(w => w.worker_id === "w-drift")!;
+  expect(afterDrift.model.change?.error).toContain("no longer in the worker's live model list");
+  expect(afterDrift.model.configured).toBeNull();
+  const driftTrace = fs.readFileSync(trace2, "utf8").trim().split("\n").map(l => JSON.parse(l));
+  expect(driftTrace.some(m => m.type === "control_request" && m.request?.subtype === "set_model")).toBe(false);
+
+  // 3. Queued Claude switch + intake + separate restart_next must NOT spin drainOnce or starve restart!
+  store.updateWorkerModelCatalog("w-drift", {
+    models: [{ id: "opus", label: "Opus", resolved_model: "claude-opus-5-5" }, { id: "haiku", label: "Haiku", resolved_model: "claude-haiku-5-5" }],
+    default_model: "claude-opus-5-5",
+    fetched_at: at
+  });
+  const preRestartSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-drift")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-drift", model: "haiku", mode: "next_turn",
+    fence: preRestartSnap.model.fence!, request_id: "q-before-restart", actor: OPERATOR, at
+  });
+  // Simulate separate restart_next set while queued switch + journaled intake exist.
+  store.db.prepare("UPDATE workers SET restart_next = 1, desired_version = desired_version + 1 WHERE worker_id = 'w-drift'").run();
+  store.journalInput({ input_id: "in-wait", worker_id: "w-drift", generation: 1, mode: "start_turn", source: "tt_envelope", created_at: at, batch_token: "bt-1" });
+  // Trigger tick: restart proceeds promptly without starving on drainOnce.
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-drift")?.generation?.generation === 2);
 });

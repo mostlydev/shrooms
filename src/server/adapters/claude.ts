@@ -313,11 +313,12 @@ class ClaudeHandle implements WorkerHandle {
     const response = await this.control({ subtype: "initialize" }, timeout);
     if (response.subtype !== "success") throw new ControlError("Claude did not initialize the session.", "rejected", "initialize");
     this.emit({ type: "session", session_id: this.session });
-    const catalog = parseClaudeModelCatalog(response, new Date().toISOString());
-    if (catalog) {
-      this.catalog = catalog;
-      this.emit({ type: "model", catalog });
-    }
+    const catalog = parseClaudeModelCatalog(response, new Date().toISOString())
+      ?? { models: [], default_model: null, fetched_at: new Date().toISOString() };
+    this.catalog = catalog;
+    // Always publish the current generation's catalog (even when empty) so a
+    // restarted generation never inherits stale choices from an earlier one.
+    this.emit({ type: "model", catalog });
     // Only invoke set_model during startup when an explicit startup model change
     // (restart or next-start) is pending; ordinary starts and discovery never call it.
     if (this.spec.model_override_reset || this.spec.model_override !== undefined) {

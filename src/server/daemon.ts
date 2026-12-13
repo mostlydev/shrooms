@@ -6,7 +6,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import { parseWorkerModelChange, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
+import { parseWorkerModelCatalog, parseWorkerModelChange, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
@@ -2364,7 +2364,8 @@ export class Server {
       const worker = this.store.worker(workerId);
       const token = this.deliveryTokens.get(workerId);
       if (!handle || !worker || !token || token.generation !== handle.generation || !this.bridge) return;
-      if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
+      if (this.shuttingDown || worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
+          this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
           this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.modelSwitching.has(workerId) ||
           this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) return;
       const input = this.store.nextIntake(workerId, handle.generation);
@@ -2378,8 +2379,10 @@ export class Server {
       const busy = state === "busy";
       if (!(state === "idle" || (busy && spec.harness === "codex" && this.activeTurn.has(workerId)))) return;
       if (!busy && handle.setModel && parseWorkerModelChange(worker.model_change_json)?.status === "queued") {
+        // Attempt live control switch once; settlement schedules drain() on progress,
+        // and returning on no-progress avoids spinning while restart/shutdown is pending.
         await this.applyLiveModelChange(workerId, handle);
-        continue;
+        return;
       }
       const fence = (transition: "writing" | "written" | "unsent") => this.bridge!.fence({ endpoint_address: token.address,
         delivery_secret: token.token, batch_token: input.batch_token!, transition });
@@ -2590,6 +2593,43 @@ export class Server {
     const expectedSession = handle.sessionId();
     const expectedRev = claimed.revision;
     const expectedConcrete = claimed.expected_resolved_model ?? claimed.target_model ?? null;
+
+    // Revalidate live catalog option/default binding at atomic claim BEFORE writing set_model
+    // so catalog drift or removal between queueing and dispatch fails closed with zero wire write.
+    const claimedWorker = this.store.worker(workerId);
+    const liveCatalog = parseWorkerModelCatalog(claimedWorker?.model_catalog_json);
+    let driftError: string | null = null;
+    if (claimed.requested_model === null) {
+      const freshDefault = liveCatalog?.default_model ?? null;
+      if (!freshDefault) {
+        driftError = "Cannot reset to default: the worker's live model catalog no longer verifies a default model.";
+      } else if (expectedConcrete && freshDefault !== expectedConcrete) {
+        driftError = `Harness default model changed from ${expectedConcrete} to ${freshDefault} before applying; retry to confirm.`;
+      }
+    } else {
+      const liveEntry = liveCatalog?.models.find((entry) => entry.id === claimed.requested_model) ?? null;
+      if (!liveEntry) {
+        driftError = `Model "${claimed.requested_model}" is no longer in the worker's live model list.`;
+      } else {
+        const freshResolved = liveEntry.resolved_model ?? liveEntry.id;
+        if (expectedConcrete && freshResolved !== expectedConcrete) {
+          driftError = `Model "${claimed.requested_model}" now resolves to ${freshResolved} instead of expected ${expectedConcrete}; retry to confirm.`;
+        }
+      }
+    }
+    if (driftError && claimedWorker) {
+      const at = this.at();
+      const reverted = this.revertedSpecForChange(claimedWorker, claimed);
+      this.store.updateWorkerModelChange(workerId, {
+        ...claimed, status: "failed", error: driftError, updated_at: at, applying_phase: null
+      }, reverted);
+      this.store.audit(at, "server", "worker_model_failed", workerId, {
+        request_id: claimed.request_id, generation: expectedGen,
+        target: claimed.target_model, expected: expectedConcrete, error: driftError
+      });
+      if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
+      return;
+    }
 
     this.modelSwitching.add(workerId);
     let result:
