@@ -725,6 +725,7 @@
     archivePanelEl: null,
     archiveViews: new Map(),
     inviteRoom: null,
+    inviteOpener: null,
     inviteViews: new Map(),
     modelViews: new Map(),
     keeperOpen: false,
@@ -1329,6 +1330,7 @@
   function openRoom(roomId) {
     closeManagement();
     ui.inviteRoom = null;
+    ui.inviteOpener = null;
     ui.startRoom = null;
     ui.startRoomPanelEl = null;
     ui.roomId = roomId;
@@ -1357,6 +1359,7 @@
   function openKeeper(alias) {
     closeManagement();
     ui.inviteRoom = null;
+    ui.inviteOpener = null;
     ui.startRoom = null;
     ui.startRoomPanelEl = null;
     var from = ui.roomId;
@@ -1375,6 +1378,7 @@
     var alias = str(item.args && item.args.alias);
     if (!alias) return;
     ui.inviteRoom = null;
+    ui.inviteOpener = null;
     ui.roomId = null;
     ui.memberId = null;
     ui.keeperAlias = alias;
@@ -1474,6 +1478,7 @@
     closeManagement();
     ui.rename = null;
     ui.inviteRoom = null;
+    ui.inviteOpener = null;
     var returnKey = ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "orbit:" + ui.keeperAlias : null;
     ui.roomId = null;
     ui.keeperAlias = null;
@@ -1556,8 +1561,12 @@
   }
 
   function focusKey(key) {
-    var node = key ? keyed.get(key) : null;
-    if (node && typeof node.focus === "function") node.focus();
+    var node = key === "compose-body" ? composeBody : (key ? keyed.get(key) : null);
+    if (node && !node.hidden && !node.disabled && typeof node.focus === "function") {
+      node.focus();
+      return true;
+    }
+    return false;
   }
 
   // ── Rendering ─────────────────────────────────────────────────────────
@@ -2942,6 +2951,7 @@
     ui.dockAnswer = null;
     closeManagement();
     ui.inviteRoom = null;
+    ui.inviteOpener = null;
     ui.roomId = roomById(saved.room) ? saved.room : null;
     ui.keeperAlias = data.keepers.has(saved.keeper) && keeperInbox(saved.keeper) === saved.inbox ? saved.keeper : null;
     ui.memberId = saved.member;
@@ -5812,6 +5822,7 @@
       var opening = ui.inviteRoom !== room.id;
       ui.reading = null;
       ui.inviteRoom = opening ? room.id : null;
+      ui.inviteOpener = opening ? key : null;
       render();
       focusKey(opening ? "invite:mode" : key);
     });
@@ -6820,6 +6831,8 @@
     }
     if (name === "invite") {
       if (!actionAvailable("room.invite")) { say(ACTIONS_LATER + "."); return; }
+      var catInvite = catalogueEntry("room.invite");
+      if (catInvite && catInvite.confirm) { say("Adding members requires confirmation not supported here."); return; }
       var inviteMenu = typeof Portal.memberInviteMenu === "function" ? Portal.memberInviteMenu(room) : null;
       if (!inviteMenu) { say("Adding members is not available here."); return; }
       var wanted = str(args).trim().toLowerCase();
@@ -6827,6 +6840,7 @@
         clear();
         ui.reading = null;
         ui.inviteRoom = room.id;
+        ui.inviteOpener = "compose-body";
         render();
         focusKey("invite:mode");
         return;
@@ -6836,11 +6850,14 @@
       });
       if (!choice) { say("Choose a supported harness: " + inviteMenu.choices.map(function (c) { return c.args.harness; }).join(", ") + "."); return; }
       if (!choice.enabled) { say(choice.reason || "That harness is unavailable here."); return; }
-      ui.composeNote = "";
-      requestAction("room.invite", choice.args, function () {
-        clearCurrentComposeDraft(draftKey, rawText);
-        showComposeSend();
-      });
+      // Open the room-scoped picker focused on the chosen harness so access mode and any new-session reuse effect
+      // stay visible before explicit operator selection (never dispatch directly from /invite <harness>).
+      clear();
+      ui.reading = null;
+      ui.inviteRoom = room.id;
+      ui.inviteOpener = "compose-body";
+      render();
+      if (!focusKey("invite:harness:" + choice.args.harness)) focusKey("invite:mode");
       return;
     }
     if (name === "keeper") {
@@ -6932,15 +6949,42 @@
       var kickItem = member && list(member.menu).find(function (item) { return item.action === "member.remove"; });
       if (!kickItem) { say("Use the member's menu (⋯) to stop or remove managed workers."); return; }
       if (!kickItem.enabled) { say(kickItem.reason || "That member cannot be removed."); return; }
-      // Always honor confirmation parity with the member menu (never bypass confirm: true).
-      clear();
+      // Always honor confirmation parity with the member menu (never bypass confirm: true or overwrite pending/retry state).
       var mTarget = { kind: "member", room: room.id, id: member.id, label: Portal.memberLabel(member, room) };
       var mKey = managementKey(mTarget);
-      ui.managementViews.set(mKey, { confirm: kickItem });
-      ui.manage = { target: mTarget, opener: "member:" + member.id, x: 48, y: 120, dx: 0, dy: 0 };
+      var confirmKey = kickItem.action + "|" + JSON.stringify(kickItem.args);
+      var existingView = ui.managementViews.get(mKey);
+      if (existingView && existingView.pending) {
+        ui.completions = [];
+        ui.completionDismissed = true;
+        renderCompletions();
+        ui.manage = { target: mTarget, opener: "compose", focusKey: "compose-body", x: 48, y: 120, dx: 0, dy: 0 };
+        renderManagement();
+        say("Removal is already in progress.");
+        return;
+      }
+      if (existingView && existingView.retry) {
+        clear();
+        ui.manage = { target: mTarget, opener: "compose", focusKey: "compose-body", x: 48, y: 120, dx: 0, dy: 0 };
+        renderManagement();
+        if (!focusKey("manage:" + mKey + ":cancel")) {
+          var retryBtn = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
+          if (retryBtn && typeof retryBtn.focus === "function") retryBtn.focus();
+        }
+        return;
+      }
+      clear();
+      ui.managementViews.set(mKey, {
+        confirm: confirmKey,
+        note: typeof kickItem.note === "string" ? kickItem.note : ""
+      });
+      ui.manage = { target: mTarget, opener: "compose", focusKey: "compose-body", x: 48, y: 120, dx: 0, dy: 0 };
       renderManagement();
-      var firstBtn = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
-      if (firstBtn && typeof firstBtn.focus === "function") firstBtn.focus();
+      // Focus Cancel first so pressing Enter to submit /kick never clicks through destructive confirmation.
+      if (!focusKey("manage:" + mKey + ":cancel")) {
+        var firstBtn = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
+        if (firstBtn && typeof firstBtn.focus === "function") firstBtn.focus();
+      }
       return;
     }
     if (name === "up") {
@@ -7132,6 +7176,7 @@
   }
 
   function renderCompose(room, alias) {
+    if (composeForm) keep(composeForm, "compose");
     var view = composeView();
     var draftKey = composeDraftKey(view);
     var moved = false;
@@ -7204,6 +7249,7 @@
         ui.showRoster = false;
         ui.memberId = null;
         ui.inviteRoom = null;
+        ui.inviteOpener = null;
       });
       tab("Members · " + list(room.agents).length, "tab-members", Boolean(ui.showRoster), function () {
         ui.showRoster = true;
@@ -7563,6 +7609,15 @@
       } else {
         closeTrafficPanel(true);
       }
+      return;
+    }
+    if (ui.inviteRoom) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      var inviteReturn = ui.inviteOpener || "invite-sheet";
+      ui.inviteRoom = null;
+      ui.inviteOpener = null;
+      render();
+      if (!focusKey(inviteReturn)) focusKey("invite-sheet");
       return;
     }
     if ((ui.archiveOpen || ui.keeperOpen || ui.startRoom) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {

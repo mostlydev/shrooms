@@ -6793,3 +6793,349 @@ test("G47 polish guards slash drafts on Private toggle, closes snippet dialog on
   expect(seats.classList.contains("is-glide-prep")).toBe(false);
   expect(alertBtn.classList.contains("is-glide-prep")).toBe(false);
 });
+
+test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper boundaries, and single-member cap targets", async () => {
+  const base = fixtureSnapshot();
+  const roomA = base.rooms[0]!;
+  const joinedOld = minutesAgo(20);
+  const joinedNew = minutesAgo(1);
+  const managedAgent = {
+    id: "codex:11111111", harness: "codex", state: "idle", hold: null, worker_id: "w-codex",
+    doing: null, since: minutesAgo(5),
+    menu: [{ action: "worker.stop_remove", args: { room_id: "room-a", worker_id: "w-codex" }, label: "Stop & remove", enabled: true }]
+  };
+  const externalRemovable = {
+    id: "claude:22222222", harness: "claude", state: "idle", hold: null, worker_id: null,
+    doing: null, since: joinedOld,
+    menu: [{ action: "member.remove", args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedOld }, label: "Remove", effect: "Remove claude", enabled: true, note: "Removes claude from alpha." }]
+  };
+  const disabledRemovable = {
+    id: "grok:33333333", harness: "grok", state: "working", hold: null, worker_id: null,
+    doing: "working", since: minutesAgo(2),
+    menu: [{ action: "member.remove", args: { room_id: "room-a", agent_id: "grok:33333333", joined_at: minutesAgo(2) }, label: "Remove", enabled: false, reason: "Active turn" }]
+  };
+  const inviteMenu = [{
+    action: "room.invite",
+    label: "Add member",
+    choices: [
+      { args: { room_id: "room-a", harness: "codex" }, label: "Codex", enabled: true, effect: "Reuses the stopped worker seat with a new session" },
+      { args: { room_id: "room-a", harness: "claude" }, label: "Claude", enabled: false, reason: "Seat occupied" }
+    ]
+  }];
+  const snap = {
+    ...base,
+    rooms: [
+      { ...roomA, agents: [managedAgent, externalRemovable, disabledRemovable], menu: inviteMenu },
+      { ...base.rooms[1]!, id: "room-solo", name: "solo", keeper: null, agents: [externalRemovable], counts: { ...base.rooms[1]!.counts, agents: 1 } }
+    ],
+    archived_rooms: [
+      { id: "arch-1", name: "old-room", path: "/fixture/old-room", archived_at: minutesAgo(30) },
+      { id: "arch-dup-1", name: "dup-room", path: "/fixture/dup-1", archived_at: minutesAgo(40) },
+      { id: "arch-dup-2", name: "dup-room", path: "/fixture/dup-2", archived_at: minutesAgo(50) }
+    ]
+  };
+  let actionsList = [
+    { name: "room.message", confirm: false },
+    { name: "keeper.message", confirm: false },
+    { name: "room.invite", confirm: false },
+    { name: "room.restore", confirm: false },
+    { name: "member.remove", confirm: true }
+  ];
+  const t = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    actions: () => actionsList
+  });
+  const reason = t.dom.byId.get("compose-reason")!;
+  const sendBtn = t.dom.byId.get("compose-send")!;
+  const pressEsc = () => {
+    for (const fn of t.dom.documentListeners.keydown ?? []) {
+      fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    }
+  };
+  const manageBox = () => findAll([t.dom.document.body], hasClass("object-menu"))[0]!;
+
+  // ── 0. Single-member cap targets (room orb vs center cap seat) on wide desktop ──
+  await t.click(t.byKey("room:room-solo")!);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("solo");
+  expect(t.byKey("member-mention:claude:22222222")).toBeUndefined();
+  await t.click(t.byKey("seat:room-solo:claude:22222222")!);
+  expect(t.byKey("member-mention:claude:22222222")).toBeDefined();
+  expect(t.calls).toHaveLength(0);
+
+  // Open room-a (starts on Conversation tab, ui.showRoster = false).
+  await t.click(t.byKey("room:room-a")!);
+
+  // ── 1. /help (room sheet) ──
+  t.type("/help");
+  await t.submit();
+  expect(t.body.value).toBe("");
+  expect(reason.textContent).toContain("@name directs");
+  expect(reason.textContent).toContain("/kick");
+  expect(reason.textContent).toContain("/restore");
+  expect(t.calls).toHaveLength(0);
+
+  // ── 2. /bottom from paused older page with unread arrival ──
+  const thread = () => t.byKey("room-messages")!;
+  const pill = () => t.byKey("new-messages")!;
+  for (let i = 10; i <= 70; i++) {
+    await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: i, body: `Row ${i}` } });
+  }
+  // Pause on an older page via Older button, then receive a new arrival so unread pill appears.
+  const olderBtn = findAll([t.dom.byId.get("sheet-body")!], n => n.tag === "button" && n.textContent === "Older")[0]!;
+  await t.click(olderBtn);
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 71, body: "Arrival 71" } });
+  expect(pill().hidden).toBe(false);
+  expect(pill().textContent).toContain("1 new");
+  t.type("/bottom");
+  await t.submit();
+  expect(t.body.value).toBe("");
+  expect(pill().hidden).toBe(true);
+  expect(thread().textContent).toContain("Arrival 71");
+  expect(t.calls).toHaveLength(0);
+
+  // ── 3. /invite (both forms open picker, no direct dispatch, Escape closes only picker) ──
+  // 3a. /invite (no args) opens picker with Restricted switch focused; Escape closes only picker.
+  t.type("/invite");
+  await t.submit();
+  expect(t.body.value).toBe("");
+  expect(t.calls).toHaveLength(0);
+  expect(t.byKey("invite:mode")).toBeDefined();
+  expect(t.dom.document.activeElement).toBe(t.byKey("invite:mode"));
+  // Toggle Restricted on and verify it persists across re-opening via /invite codex.
+  const modeToggle = t.byKey("invite:mode")!;
+  (modeToggle as unknown as { checked: boolean }).checked = true;
+  t.fire(modeToggle, "change");
+  pressEsc();
+  expect(t.byKey("invite:mode")).toBeUndefined();
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.document.activeElement).toBe(t.body);
+
+  // 3b. /invite bogus and disabled /invite claude refuse inline with zero dispatch.
+  t.type("/invite bogus");
+  await t.submit();
+  expect(reason.textContent).toContain("Choose a supported harness:");
+  expect(t.body.value).toBe("/invite bogus");
+  expect(t.calls).toHaveLength(0);
+
+  t.type("/invite claude");
+  await t.submit();
+  expect(reason.textContent).toContain("Seat occupied");
+  expect(t.body.value).toBe("/invite claude");
+  expect(t.calls).toHaveLength(0);
+
+  // 3c. /invite codex opens the picker focused on Codex (preserving Restricted=true & showing new-session note), ZERO dispatch until clicked!
+  t.type("/invite codex");
+  await t.submit();
+  expect(t.body.value).toBe("");
+  expect(t.calls).toHaveLength(0);
+  const codexInviteBtn = t.byKey("invite:harness:codex")!;
+  expect(codexInviteBtn).toBeDefined();
+  expect(codexInviteBtn.textContent).toContain("new session");
+  expect(t.dom.document.activeElement).toBe(codexInviteBtn);
+  // Explicit click inside picker dispatches room.invite with restricted: true (never silent full access!).
+  await t.click(codexInviteBtn);
+  expect(t.calls).toHaveLength(1);
+  expect(t.calls[0]).toMatchObject({ name: "room.invite", args: { room_id: "room-a", harness: "codex", restricted: true } });
+  await t.answer({ ok: true, result: { worker_id: "w-new-codex" } });
+  pressEsc();
+  expect(t.byKey("invite:mode")).toBeUndefined();
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+
+  // 3d. Catalogue confirm: true or missing room.invite refuses /invite cleanly with zero dispatch.
+  const savedActions = actionsList;
+  actionsList = savedActions.map(a => a.name === "room.invite" ? { ...a, confirm: true } : a);
+  t.type("/invite codex");
+  await t.submit();
+  expect(reason.textContent).toContain("confirmation");
+  expect(t.calls).toHaveLength(1);
+  actionsList = savedActions.filter(a => a.name !== "room.invite");
+  t.type("/invite");
+  await t.submit();
+  expect(t.calls).toHaveLength(1);
+  actionsList = savedActions;
+
+  // ── 4. /restore (empty, missing, ambiguous, unavailable, exact, stale failure) ──
+  t.type("/restore");
+  await t.submit();
+  expect(reason.textContent).toContain("Name a room.");
+  expect(t.calls).toHaveLength(1);
+
+  t.type("/restore ghost");
+  await t.submit();
+  expect(reason.textContent).toContain("No room matches 'ghost'.");
+  expect(t.calls).toHaveLength(1);
+
+  t.type("/restore dup-room");
+  await t.submit();
+  expect(reason.textContent).toContain("More than one room matches 'dup-room'.");
+  expect(t.calls).toHaveLength(1);
+
+  actionsList = savedActions.filter(a => a.name !== "room.restore");
+  t.type("/restore old-room");
+  await t.submit();
+  expect(t.calls).toHaveLength(1);
+  actionsList = savedActions;
+
+  // Stale archive failure preserves draft and dispatches no room/keeper message.
+  t.type("/restore old-room");
+  await t.submit();
+  expect(t.calls).toHaveLength(2);
+  expect(t.calls[1]).toMatchObject({ name: "room.restore", args: { room_id: "arch-1" } });
+  await t.answer({ ok: false, code: "not_archived", message: "Room is already open." });
+  expect(t.body.value).toBe("/restore old-room");
+
+  // Exact success clears draft and dispatches only room.restore.
+  t.type("/restore old-room");
+  await t.submit();
+  expect(t.calls).toHaveLength(3);
+  expect(t.calls[2]).toMatchObject({ name: "room.restore", args: { room_id: "arch-1" } });
+  await t.answer({ ok: true, result: { room_id: "arch-1" } });
+  expect(t.body.value).toBe("");
+
+  // ── 5. /kick (Conversation tab, Enter submit, Cancel focus, Escape, rejoin invalidation, exact confirm) ──
+  t.type("/kick");
+  await t.submit();
+  expect(reason.textContent).toContain("Usage: /kick <member>");
+
+  t.type("/kick ghost");
+  await t.submit();
+  expect(t.calls).toHaveLength(3);
+
+  // Managed worker without member.remove refuses without implicit worker removal.
+  t.type("/kick codex");
+  await t.submit();
+  expect(reason.textContent).toContain("member's menu");
+  expect(t.calls).toHaveLength(3);
+
+  // Disabled member.remove refuses with reason.
+  t.type("/kick grok");
+  await t.submit();
+  expect(reason.textContent).toContain("Active turn");
+  expect(t.calls).toHaveLength(3);
+
+  // Submitting /kick claude via Enter on Conversation tab opens confirmation popover, focuses Cancel, dispatches NOTHING!
+  t.type("/kick claude");
+  (sendBtn as unknown as { click: () => void }).click = () => { t.fire(t.dom.byId.get("compose")!, "submit"); };
+  t.fire(t.body, "keydown", { key: "Enter", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+  await sleep(20);
+  expect(t.body.value).toBe("");
+  expect(t.calls).toHaveLength(3);
+  expect(manageBox().hidden).toBe(false);
+  const kickKey = `member|room-a|claude:22222222`;
+  const confirmBtnKey = `manage:${kickKey}:member.remove|${JSON.stringify({ room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedOld })}`;
+  expect(t.byKey(confirmBtnKey)).toBeDefined();
+  expect(t.byKey(confirmBtnKey)!.textContent).toBe("Remove claude");
+  expect(t.dom.document.activeElement).toBe(t.byKey(`manage:${kickKey}:cancel`));
+
+  // Escape closes confirmation and returns focus to compose-body with zero dispatch.
+  pressEsc();
+  expect(manageBox().hidden).toBe(true);
+  expect(t.dom.document.activeElement).toBe(t.body);
+  expect(t.calls).toHaveLength(3);
+
+  // Re-open /kick claude, then same-ID rejoin updates joined_at -> confirmation is invalidated immediately!
+  t.type("/kick claude");
+  await t.submit();
+  expect(manageBox().hidden).toBe(false);
+  const rejoined = {
+    ...externalRemovable,
+    since: joinedNew,
+    menu: [{ action: "member.remove", args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew }, label: "Remove", effect: "Remove claude", enabled: true }]
+  };
+  await t.pushFrame("room", { ...snap.rooms[0]!, agents: [managedAgent, rejoined, disabledRemovable] });
+  expect(manageBox().textContent).toContain("This changed before you confirmed, so nothing was done.");
+  expect(t.byKey(`manage:${kickKey}:cancel`)).toBeUndefined();
+  expect(t.calls).toHaveLength(3);
+  pressEsc();
+
+  // Re-open /kick claude on the rejoined member and explicitly confirm -> sends exact new joined_at + confirmed: true!
+  // 5a. While pending: Escape and re-running /kick claude reopens the disabled pending menu with ZERO duplicate dispatch.
+  t.type("/kick claude");
+  await t.submit();
+  const newConfirmKey = `manage:${kickKey}:member.remove|${JSON.stringify({ room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew })}`;
+  await t.click(t.byKey(newConfirmKey)!);
+  expect(t.calls).toHaveLength(4);
+  expect(t.calls[3]).toMatchObject({
+    name: "member.remove",
+    args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew },
+    options: { confirmed: true }
+  });
+  pressEsc();
+  expect(manageBox().hidden).toBe(true);
+  t.type("/kick claude");
+  await t.submit();
+  expect(manageBox().hidden).toBe(false);
+  expect(t.byKey(newConfirmKey)!.disabled).toBe(true);
+  expect(reason.textContent).toContain("already in progress");
+  await t.click(t.byKey(newConfirmKey)!);
+  expect(t.calls).toHaveLength(4);
+
+  // 5b. Uncertain outcome (retry: true, request_id) -> Escape -> /kick claude reopens explicit Retry reusing original requestId!
+  await t.answer({ ok: false, retry: true, request_id: "orig-kick-1", code: "unreachable", message: "Lost contact" });
+  pressEsc();
+  expect(manageBox().hidden).toBe(true);
+  t.type("/kick claude");
+  await t.submit();
+  expect(manageBox().hidden).toBe(false);
+  const retryRemoveBtn = t.byKey(newConfirmKey)!;
+  expect(retryRemoveBtn.textContent).toBe("Retry Remove");
+  expect(t.dom.document.activeElement).toBe(t.byKey(`manage:${kickKey}:cancel`));
+  expect(t.calls).toHaveLength(4);
+  await t.click(retryRemoveBtn);
+  expect(t.calls).toHaveLength(5);
+  expect(t.calls[4]).toMatchObject({
+    name: "member.remove",
+    args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew },
+    options: { confirmed: true, requestId: "orig-kick-1" }
+  });
+
+  // 5c. Uncertain outcome again -> Escape -> joined_at drifts -> /kick claude invalidates stale retry without silently confirming replacement!
+  await t.answer({ ok: false, retry: true, request_id: "orig-kick-2", code: "unreachable", message: "Lost contact" });
+  pressEsc();
+  const joinedThird = minutesAgo(0);
+  const rejoinedThird = {
+    ...externalRemovable,
+    since: joinedThird,
+    menu: [{ action: "member.remove", args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedThird }, label: "Remove", effect: "Remove claude", enabled: true }]
+  };
+  await t.pushFrame("room", { ...snap.rooms[0]!, agents: [managedAgent, rejoinedThird, disabledRemovable] });
+  t.type("/kick claude");
+  await t.submit();
+  const thirdBtnKey = `manage:${kickKey}:member.remove|${JSON.stringify({ room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedThird })}`;
+  expect(t.byKey(thirdBtnKey)!.textContent).toBe("Remove");
+  expect(t.byKey(`manage:${kickKey}:cancel`)).toBeUndefined();
+  expect(t.calls).toHaveLength(5);
+  pressEsc();
+
+  // ── 6. Keeper sheet boundaries: /help works locally; /bottom, /invite, /restore, /kick refuse with zero dispatch ──
+  await t.click(t.byKey("orbit:keeper-one")!);
+  t.type("/help");
+  await t.submit();
+  expect(t.body.value).toBe("");
+  expect(reason.textContent).toContain("Commands: /go /rooms /help");
+  for (const cmd of ["/bottom", "/invite", "/restore old-room", "/kick claude"]) {
+    t.type(cmd);
+    await t.submit();
+    expect(reason.textContent).toContain("is available in a room or in tt chat.");
+    expect(t.body.value).toBe(cmd);
+  }
+  expect(t.calls.some(c => c.name === "room.message" || c.name === "keeper.message")).toBe(false);
+
+  // ── 7. Narrow phone (390px): /kick confirmation + single-member cap targets ──
+  const phoneT = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 390,
+    actions: () => savedActions
+  });
+  await phoneT.click(phoneT.byKey("room:room-solo")!);
+  expect(phoneT.dom.byId.get("sheet-title")!.textContent).toBe("solo");
+  expect(phoneT.byKey("member-mention:claude:22222222")).toBeUndefined();
+  await phoneT.click(phoneT.byKey("seat:room-solo:claude:22222222")!);
+  expect(phoneT.byKey("member-mention:claude:22222222")).toBeDefined();
+  await phoneT.click(phoneT.byKey("room:room-a")!);
+  phoneT.type("/kick claude");
+  await phoneT.submit();
+  expect(findAll([phoneT.dom.document.body], hasClass("object-menu"))[0]!.hidden).toBe(false);
+  expect(phoneT.calls).toHaveLength(0);
+});
