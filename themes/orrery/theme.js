@@ -3379,6 +3379,8 @@
     if (!canPlacePatch(alias)) return false;
     var patch = findKeeperWorldPatch(alias);
     if (!patch || !data.world) return false;
+    if (ui.focusTransition) cancelFocusTransitionHard();
+    ui.focusCamera = null;
     closeManagement();
     dismissFleetPanel(false);
     ui.rename = null;
@@ -3707,6 +3709,7 @@
   }
 
   function closeAll() {
+    ui.placePatch = null;
     var activeRoomId = ui.focusTransition && ui.focusTransition.roomId
       ? ui.focusTransition.roomId
       : ui.roomId;
@@ -11407,7 +11410,7 @@
         }
         if (cameraPointers.size === 1 && !ui.placePatch.pending) {
           ui.placePatch.pointerId = event.pointerId;
-          var pView = viewport();
+          var pView = projectionViewport();
           var wp = screenToWorld(event.clientX, event.clientY, ui.camera, pView.w, pView.h);
           setPlacePatchWorldPos(wp.x, wp.y);
           cameraPanAnchor = null;
@@ -11475,7 +11478,7 @@
         return;
       }
       if (ui.placePatch && ui.placePatch.pointerId === event.pointerId && cameraPointers.size === 1) {
-        var pmView = viewport();
+        var pmView = projectionViewport();
         var pmWorld = screenToWorld(event.clientX, event.clientY, ui.camera, pmView.w, pmView.h);
         setPlacePatchWorldPos(pmWorld.x, pmWorld.y);
         return;
