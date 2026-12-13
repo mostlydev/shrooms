@@ -7813,4 +7813,77 @@ test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-re
   expect(rmAfter.focusDim).toBe(1);
   expect(rmAfter.cam.scale).toBeGreaterThan(rmBaseScale);
   expect(findAll([rmTest.dom.document.body], hasClass("focus-flight-disk"))[0]!.hidden).toBe(true);
+  // 7. Early Escape sheet monotonicity, mid-entry 1105->899 resize axis remap & deadline re-arming (#51053 R1/R2, #51055).
+  const t2 = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1105,
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  const orrery2 = (t2.context as unknown as { RoomsOrrery: typeof orrery }).RoomsOrrery;
+  const sheet2 = t2.dom.byId.get("sheet")!;
+  const parseTx2 = () => {
+    const m = /translate3d\(([-\d.]+)(?:px)?,\s*([-\d.]+)(?:px)?/.exec(String(styleOf(sheet2).transform || ""));
+    return m ? { x: Number(m[1]), y: Number(m[2]) } : { x: 0, y: 0 };
+  };
+  orrery2.setMotionClock(clock);
+  timerQueue.clear();
+  nowMs = 5000;
+  await t2.click(t2.byKey("room:room-east")!);
+  stepTo(5060);
+  const sheetLeftBeforeEsc = settledSheetLeft + parseTx2().x;
+  expect(sheetLeftBeforeEsc).toBeGreaterThan(settledSheetLeft + 10);
+  await t2.click(t2.byKey("back")!);
+  const sheetLeftAtEsc = settledSheetLeft + parseTx2().x;
+  // Reversal carries exact painted sheet fraction (no backward jump to 641).
+  expect(sheetLeftAtEsc).toBeGreaterThanOrEqual(sheetLeftBeforeEsc - 1);
+  stepTo(5140);
+  const sheetLeftMidExit = settledSheetLeft + parseTx2().x;
+  expect(sheetLeftMidExit).toBeGreaterThanOrEqual(sheetLeftAtEsc - 0.5);
+  stepTo(5500);
+  expect(orrery2.getMotionState().active).toBe(false);
+
+  // Mid-entry resize 1105 -> 899 at +60ms remaps sheet to vertical axis immediately with disk clearance & re-arms deadline.
+  timerQueue.clear();
+  nowMs = 6000;
+  await t2.click(t2.byKey("room:room-east")!);
+  const initialDeadlines = [...timerQueue.values()].map((entry) => entry.at);
+  expect(initialDeadlines).toHaveLength(1);
+  stepTo(6060);
+  (t2.context as unknown as { innerWidth: number }).innerWidth = 899;
+  nowMs = 6065;
+  for (const fn of (t2.context as unknown as { __resizeListeners?: Array<() => void> }).__resizeListeners ?? []) fn();
+  // Fire resize via the registered window listener (captured on loadTheme globals or trigger stepTo on new width).
+  stepTo(6080);
+  const narrowAfterResize = orrery2.getMotionState();
+  const tfAfterResize = parseTx2();
+  expect(narrowAfterResize.active).toBe(true);
+  expect(tfAfterResize.x).toBe(0);
+  const expectedNarrowTop = 56 + Math.max(188, Math.min(340, Math.round((800 - 56) * 0.42)));
+  expect(expectedNarrowTop + tfAfterResize.y).toBeGreaterThanOrEqual(narrowAfterResize.disk!.y + narrowAfterResize.disk!.d / 2 + 11.5);
+  // Second resize at +180ms re-arms deadline strictly past original deadline and cancels old timer.
+  (t2.context as unknown as { innerWidth: number }).innerWidth = 900;
+  stepTo(6180);
+  const rearmedDeadlines = [...timerQueue.values()].map((entry) => entry.at);
+  expect(rearmedDeadlines).toHaveLength(1);
+  expect(rearmedDeadlines[0]!).toBeGreaterThan(initialDeadlines[0]!);
+  stepTo(6600);
+  expect(orrery2.getMotionState().active).toBe(false);
+
+  // Sub-320px viewport uses the same unified viewport width across projection and in-flight camera (#51053 R2, #51056).
+  const tinyTest = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 280
+  });
+  const tinyOrrery = (tinyTest.context as unknown as { RoomsOrrery: typeof orrery }).RoomsOrrery;
+  tinyOrrery.setMotionClock(clock);
+  nowMs = 7000;
+  await tinyTest.click(tinyTest.byKey("room:room-east")!);
+  stepTo(7120);
+  const tinyMid = tinyOrrery.getMotionState();
+  expect(tinyMid.active).toBe(true);
+  const tinyProj = tinyOrrery.projectWorldPoint(420, -80, tinyMid.cam, 280, 800);
+  expect(Math.abs(tinyProj.x - tinyMid.disk!.x)).toBeLessThan(0.1);
+  expect(Math.abs(tinyProj.y - tinyMid.disk!.y)).toBeLessThan(0.1);
+  stepTo(7500);
+  expect(tinyOrrery.getMotionState().active).toBe(false);
 });

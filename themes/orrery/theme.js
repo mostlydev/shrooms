@@ -1272,8 +1272,8 @@
     var ctx = canvas?.getContext?.("2d");
     if (!ctx) return;
     var view = typeof viewport === "function" ? viewport() : { w: 1360, h: 850 };
-    var vw = Math.max(320, Math.round(view.w || 1360));
-    var vh = Math.max(240, Math.round(view.h || 850));
+    var vw = Math.max(1, Math.round(view.w || 1360));
+    var vh = Math.max(1, Math.round(view.h || 850));
     var dpr = Math.min(2, Math.max(1, Number(root.devicePixelRatio) || 1));
     var targetW = Math.round(vw * dpr);
     var targetH = Math.round(vh * dpr);
@@ -2255,10 +2255,18 @@
     };
   }
 
+  function projectionViewport() {
+    var view = typeof viewport === "function" ? viewport() : { w: 1360, h: 850 };
+    return {
+      w: Math.max(1, Math.round(view.w || 1360)),
+      h: Math.max(1, Math.round(view.h || 850))
+    };
+  }
+
   function computeFocusTargetCamera(roomId, fromCam, targetCore, startD) {
     var slot = worldRoomSlot(roomId);
     if (!slot || !targetCore) return null;
-    var view = viewport();
+    var view = projectionViewport();
     var s0 = effectivePoseScale(fromCam || ui.camera);
     var capD = Math.max(22, Number(startD) || capDiameterForScale(s0));
     // Target genuine zoom >= max(1.35 * s0, 1.35) subject to keeper-boundary context fit,
@@ -2361,7 +2369,8 @@
     } catch (error) { /* ignore */ }
     var slot = worldRoomSlot(roomId);
     if (slot) {
-      var pt = projectWorldPoint(slot.x, slot.y, cam, view.w, view.h);
+      var pView = projectionViewport();
+      var pt = projectWorldPoint(slot.x, slot.y, cam, pView.w, pView.h);
       return { x: pt.x, y: pt.y, d: capDiameterForScale(cam.scale), cam: cam, focusDim: 0 };
     }
     var pos = ui.fleetPositions && ui.fleetPositions.rooms ? ui.fleetPositions.rooms.get(roomId) : null;
@@ -2477,11 +2486,15 @@
   }
 
   function applyFocusTransitionFrame(tr, rawT) {
+    var viewNow = projectionViewport();
+    if (!tr._inRetarget && (viewNow.w !== tr.viewW || viewNow.h !== tr.viewH)) {
+      retargetActiveTransition();
+      return;
+    }
     var t = Math.max(0, Math.min(1, Number(rawT) || 0));
     var e = 1 - Math.pow(1 - t, 3);
-    var view = viewport();
-    var vw = Math.max(320, view.w || 1360);
-    var vh = Math.max(240, view.h || 850);
+    var vw = viewNow.w;
+    var vh = viewNow.h;
     var x = lerpNum(tr.from.x, tr.to.x, e);
     var y = lerpNum(tr.from.y, tr.to.y, e);
     var d = lerpNum(tr.from.d, tr.to.d, e);
@@ -2552,20 +2565,24 @@
 
     if (sheetEl && tr.animateSheet && tr.sheetSettled) {
       var settled = tr.sheetSettled;
+      var targetHiddenFrac = lerpNum(tr.fromSheetHiddenFrac, tr.toSheetHiddenFrac, e);
       if (vw >= 900) {
-        var travelX = Math.max(0, vw - settled.left + 24);
-        var naturalTx = tr.mode === "exit-back" ? (e * travelX) : ((1 - e) * travelX);
+        var travelX = Math.max(1, vw - settled.left + 24);
+        var naturalTx = targetHiddenFrac * travelX;
         var minClearTx = Math.max(0, (x + d / 2 + 12) - settled.left);
         var tx = Math.max(naturalTx, minClearTx);
+        tr.sheetHiddenFrac = Math.max(0, Math.min(1, tx / travelX));
         sheetEl.style.transform = tx > 0.1 ? ("translate3d(" + tx.toFixed(2) + "px, 0, 0)") : "";
       } else {
-        var travelY = Math.max(0, vh - settled.top + 24);
-        var naturalTy = tr.mode === "exit-back" ? (e * travelY) : ((1 - e) * travelY);
+        var travelY = Math.max(1, vh - settled.top + 24);
+        var naturalTy = targetHiddenFrac * travelY;
         var minClearTy = Math.max(0, (y + d / 2 + 12) - settled.top);
         var ty = Math.max(naturalTy, minClearTy);
+        tr.sheetHiddenFrac = Math.max(0, Math.min(1, ty / travelY));
         sheetEl.style.transform = ty > 0.1 ? ("translate3d(0, " + ty.toFixed(2) + "px, 0)") : "";
       }
     } else if (sheetEl) {
+      tr.sheetHiddenFrac = 0;
       sheetEl.style.transform = "";
     }
 
@@ -2581,6 +2598,10 @@
     if (tr.mode === "enter" || tr.mode === "switch") {
       ui.focusCamera = cloneCam(tr.targetCam);
       syncInFlightOrbClass(null);
+      if (ui.renderAfterTransition) {
+        ui.renderAfterTransition = false;
+        render();
+      }
       if (body && body.classList) body.classList.remove("is-focus-transitioning", "is-focus-exiting");
       if (sheetEl) { sheetEl.style.transform = ""; sheetEl.inert = false; }
       if (stageEl) stageEl.style.opacity = "";
@@ -2599,10 +2620,6 @@
         if (!active || active === "room:" + tr.roomId || active === tr.returnFocusKey) {
           focusKey(tr.returnFocusKey);
         }
-      }
-      if (ui.renderAfterTransition) {
-        ui.renderAfterTransition = false;
-        scheduleRender();
       }
       return;
     }
@@ -2655,10 +2672,14 @@
     cancelFocusTransitionTimers(ui.focusTransition);
     var token = ++ui.motionToken;
     var startTime = motionNow();
-    var viewNow = viewport();
+    var viewNow = projectionViewport();
     var fromWorld = spec.fromWorldPt
       ? { x: spec.fromWorldPt.x, y: spec.fromWorldPt.y }
       : { x: spec.worldPt.x, y: spec.worldPt.y };
+    var defaultFromSheetFrac = spec.mode === "exit-back" ? 0 : (spec.animateSheet ? 1 : 0);
+    var defaultToSheetFrac = spec.mode === "exit-back" ? 1 : 0;
+    var fromSheetFrac = Number.isFinite(spec.fromSheetHiddenFrac) ? Math.max(0, Math.min(1, spec.fromSheetHiddenFrac)) : defaultFromSheetFrac;
+    var toSheetFrac = Number.isFinite(spec.toSheetHiddenFrac) ? Math.max(0, Math.min(1, spec.toSheetHiddenFrac)) : defaultToSheetFrac;
     var tr = {
       token: token,
       mode: spec.mode,
@@ -2679,11 +2700,15 @@
       focusDim: spec.from.focusDim,
       progress: 0,
       animateSheet: Boolean(spec.animateSheet),
+      fromSheetHiddenFrac: fromSheetFrac,
+      toSheetHiddenFrac: toSheetFrac,
+      sheetHiddenFrac: fromSheetFrac,
       sheetSettled: spec.sheetSettled || settledSheetRect(spec.mode === "to-map"),
       returnFocusKey: spec.returnFocusKey || null,
       exitState: spec.exitState || null,
       rafId: null,
-      deadlineId: null
+      deadlineId: null,
+      _inRetarget: false
     };
     ui.focusTransition = tr;
     ui.renderAfterTransition = false;
@@ -2724,53 +2749,77 @@
 
   function retargetActiveTransition() {
     var tr = ui.focusTransition;
-    if (!tr || tr.token !== ui.motionToken) return;
+    if (!tr || tr.token !== ui.motionToken || tr._inRetarget) return;
     var slot = worldRoomSlot(tr.roomId);
     if (!slot || !roomById(tr.roomId)) {
       settleFocusTransition(tr);
       return;
     }
-    var view = viewport();
-    tr.fromWorldPt = tr.currentWorldPt ? { x: tr.currentWorldPt.x, y: tr.currentWorldPt.y } : { x: slot.x, y: slot.y };
-    tr.worldPt = { x: slot.x, y: slot.y };
-    tr.currentWorldPt = { x: tr.fromWorldPt.x, y: tr.fromWorldPt.y };
-    tr.viewW = view.w;
-    tr.viewH = view.h;
-    tr.dockH = measureDockH();
-    tr.from = {
-      x: tr.disk.x,
-      y: tr.disk.y,
-      d: tr.disk.d,
-      scale: effectivePoseScale(tr.cam),
-      focusDim: tr.focusDim
-    };
-    tr.startTime = motionNow();
-    tr.duration = Math.max(140, Math.round(tr.duration * Math.max(0.35, 1 - tr.progress)));
-    if (tr.mode === "enter" || tr.mode === "switch") {
-      var targetCore = computeFocusCoreTarget(tr.roomId, null);
-      if (!targetCore) { settleFocusTransition(tr); return; }
-      var baseCam = ui.savedUserCamera || ui.camera;
-      var nextCam = computeFocusTargetCamera(tr.roomId, baseCam, targetCore, capDiameterForScale(baseCam.scale));
-      if (!nextCam) { settleFocusTransition(tr); return; }
-      tr.to = { x: targetCore.x, y: targetCore.y, d: targetCore.d, scale: nextCam.scale, focusDim: 1 };
-      tr.targetCam = nextCam;
-      tr.sheetSettled = settledSheetRect(false);
-    } else if (tr.mode === "to-map") {
-      var mapCam = computeMapSelectionCamera(tr.roomId);
-      var mapPt = projectWorldPoint(slot.x, slot.y, mapCam, view.w, view.h);
-      tr.to = { x: mapPt.x, y: mapPt.y, d: capDiameterForScale(mapCam.scale), scale: mapCam.scale, focusDim: 0 };
-      tr.targetCam = mapCam;
-      tr.sheetSettled = settledSheetRect(true);
-    } else if (tr.mode === "exit-back") {
-      var destCam = tr.exitState && tr.exitState.preserveExplicitCamera
-        ? cloneCam(ui.camera)
-        : cloneCam(ui.savedUserCamera || ui.camera);
-      var destPt = projectWorldPoint(slot.x, slot.y, destCam, view.w, view.h);
-      tr.to = { x: destPt.x, y: destPt.y, d: capDiameterForScale(destCam.scale), scale: destCam.scale, focusDim: 0 };
-      tr.targetCam = destCam;
-      tr.sheetSettled = settledSheetRect(false);
+    tr._inRetarget = true;
+    try {
+      var view = projectionViewport();
+      // Keep CSS vars aligned with the new viewport before measuring settledSheetRect / computeFocusCoreTarget.
+      var topBarHNow = measureTopBarBottom();
+      if (body && body.style) {
+        body.style.setProperty("--top-bar-h", px(topBarHNow));
+        body.style.setProperty("--focus-band-h", px(computeNarrowFocusBandH(view.h, topBarHNow)));
+      }
+      tr.fromWorldPt = tr.currentWorldPt ? { x: tr.currentWorldPt.x, y: tr.currentWorldPt.y } : { x: slot.x, y: slot.y };
+      tr.worldPt = { x: slot.x, y: slot.y };
+      tr.currentWorldPt = { x: tr.fromWorldPt.x, y: tr.fromWorldPt.y };
+      tr.viewW = view.w;
+      tr.viewH = view.h;
+      tr.dockH = measureDockH();
+      tr.from = {
+        x: tr.disk.x,
+        y: tr.disk.y,
+        d: tr.disk.d,
+        scale: effectivePoseScale(tr.cam),
+        focusDim: tr.focusDim
+      };
+      // Carry the actual painted sheet fraction across retarget/breakpoint change (never restarting from 0 or 1).
+      tr.fromSheetHiddenFrac = Number.isFinite(tr.sheetHiddenFrac) ? tr.sheetHiddenFrac : tr.fromSheetHiddenFrac;
+      tr.startTime = motionNow();
+      tr.duration = Math.max(140, Math.round(tr.duration * Math.max(0.35, 1 - tr.progress)));
+      // Re-arm safety deadline to match the retargeted duration (Claude #51053 R1).
+      if (tr.deadlineId !== null && tr.deadlineId !== undefined) {
+        motionClearTimeout(tr.deadlineId);
+        tr.deadlineId = null;
+      }
+      tr.deadlineId = motionSetTimeout(function () {
+        if (ui.focusTransition === tr && tr.token === ui.motionToken) {
+          settleFocusTransition(tr);
+        }
+      }, tr.duration + 180);
+
+      if (tr.mode === "enter" || tr.mode === "switch") {
+        var targetCore = computeFocusCoreTarget(tr.roomId, null);
+        if (!targetCore) { settleFocusTransition(tr); return; }
+        var baseCam = ui.savedUserCamera || ui.camera;
+        var nextCam = computeFocusTargetCamera(tr.roomId, baseCam, targetCore, capDiameterForScale(baseCam.scale));
+        if (!nextCam) { settleFocusTransition(tr); return; }
+        tr.to = { x: targetCore.x, y: targetCore.y, d: targetCore.d, scale: nextCam.scale, focusDim: 1 };
+        tr.targetCam = nextCam;
+        tr.sheetSettled = settledSheetRect(false);
+      } else if (tr.mode === "to-map") {
+        var mapCam = computeMapSelectionCamera(tr.roomId);
+        var mapPt = projectWorldPoint(slot.x, slot.y, mapCam, view.w, view.h);
+        tr.to = { x: mapPt.x, y: mapPt.y, d: capDiameterForScale(mapCam.scale), scale: mapCam.scale, focusDim: 0 };
+        tr.targetCam = mapCam;
+        tr.sheetSettled = settledSheetRect(true);
+      } else if (tr.mode === "exit-back") {
+        var destCam = tr.exitState && tr.exitState.preserveExplicitCamera
+          ? cloneCam(ui.camera)
+          : cloneCam(ui.savedUserCamera || ui.camera);
+        var destPt = projectWorldPoint(slot.x, slot.y, destCam, view.w, view.h);
+        tr.to = { x: destPt.x, y: destPt.y, d: capDiameterForScale(destCam.scale), scale: destCam.scale, focusDim: 0 };
+        tr.targetCam = destCam;
+        tr.sheetSettled = settledSheetRect(false);
+      }
+      applyFocusTransitionFrame(tr, 0);
+    } finally {
+      tr._inRetarget = false;
     }
-    applyFocusTransitionFrame(tr, 0);
   }
 
   if (doc && typeof doc.addEventListener === "function") {
@@ -2856,6 +2905,7 @@
       : null;
     ui.focusCamera = targetCam;
 
+    var prevSheetHiddenFrac = prevTr && Number.isFinite(prevTr.sheetHiddenFrac) ? prevTr.sheetHiddenFrac : (wasSheetOpen ? 0 : 1);
     if (shouldAnimateFocusTransition() && slot && startDisk && targetCore && targetCam) {
       var mode = (wasWorldFocus && !wasSameRoom) ? "switch" : "enter";
       startFocusTransition({
@@ -2881,6 +2931,8 @@
         fromCam: startDisk.cam,
         targetCam: targetCam,
         animateSheet: !wasSheetOpen,
+        fromSheetHiddenFrac: !wasSheetOpen ? prevSheetHiddenFrac : 0,
+        toSheetHiddenFrac: 0,
         sheetSettled: settledSheetRect(false),
         returnFocusKey: "back",
         preRender: true
@@ -2921,7 +2973,7 @@
       if (ui.focusTransition) cancelFocusTransitionHard();
       var mapCam = slot ? computeMapSelectionCamera(roomId) : null;
       if (shouldAnimateFocusTransition() && slot && startCore && mapCam) {
-        var view = viewport();
+        var view = projectionViewport();
         var mapPt = projectWorldPoint(slot.x, slot.y, mapCam, view.w, view.h);
         startFocusTransition({
           mode: "to-map",
@@ -3244,12 +3296,15 @@
       var startCore = capturePaintedFocusCore(activeRoomId);
       var preserveExplicit = Boolean(ui.framingOverride);
       var destCam = preserveExplicit ? cloneCam(ui.camera) : cloneCam(ui.savedUserCamera || ui.camera);
-      var view = viewport();
+      var view = projectionViewport();
       var destPt = projectWorldPoint(slot.x, slot.y, destCam, view.w, view.h);
       var returnKey = "room:" + activeRoomId;
       var exitFromWorld = ui.focusTransition && ui.focusTransition.currentWorldPt
         ? { x: ui.focusTransition.currentWorldPt.x, y: ui.focusTransition.currentWorldPt.y }
         : { x: slot.x, y: slot.y };
+      var exitFromSheetFrac = ui.focusTransition && Number.isFinite(ui.focusTransition.sheetHiddenFrac)
+        ? ui.focusTransition.sheetHiddenFrac
+        : 0;
       if (ui.focusTransition) cancelFocusTransitionHard();
       if (startCore) {
         startFocusTransition({
@@ -3275,6 +3330,8 @@
           fromCam: startCore.cam,
           targetCam: destCam,
           animateSheet: true,
+          fromSheetHiddenFrac: exitFromSheetFrac,
+          toSheetHiddenFrac: 1,
           sheetSettled: settledSheetRect(false),
           exitState: { returnKey: returnKey, preserveExplicitCamera: preserveExplicit },
           preRender: false
@@ -3411,7 +3468,7 @@
     }
     if (ui.focusTransition) {
       var tr = ui.focusTransition;
-      var viewNow = viewport();
+      var viewNow = projectionViewport();
       var slotNow = worldRoomSlot(tr.roomId);
       var dockNow = measureDockH();
       var structuralChange = !slotNow ||
@@ -10250,7 +10307,15 @@
       closeAll();
     }
   });
-  if (typeof root.addEventListener === "function") root.addEventListener("resize", scheduleRender);
+  if (typeof root.addEventListener === "function") {
+    root.addEventListener("resize", function () {
+      if (ui.focusTransition) {
+        // Remap axis & sheet clearance synchronously BEFORE the browser paints the resized frame (#51055).
+        retargetActiveTransition();
+      }
+      scheduleRender();
+    });
+  }
   if (typeof root.ResizeObserver === "function") {
     var dockClearObserver = new root.ResizeObserver(function () {
       syncDockClearance();
