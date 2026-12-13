@@ -1712,7 +1712,9 @@ export class TalkingStickService {
       // envelope from what remains unread. A denial notice is pre-consumed
       // only to keep it out of the wake queue, not because the member read it.
       if (input.transition === "writing") {
-        const stale = (JSON.parse(batch.event_seqs_json) as number[]).some((seq) => !this.db.prepare(`SELECT 1
+        const batchSeqs = JSON.parse(batch.event_seqs_json) as number[];
+        this.retireStaleIdleCheckReceipts(input.room_id, input.agent_id, this.now(), batchSeqs);
+        const stale = batchSeqs.some((seq) => !this.db.prepare(`SELECT 1
           FROM native_event_receipts n JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
           WHERE n.room_id = ? AND n.agent_id = ? AND n.event_seq = ?
             AND (n.consumed_at IS NULL OR (e.event_type = 'worker_approval_denied' AND n.acknowledged_at IS NULL))
@@ -1778,6 +1780,7 @@ export class TalkingStickService {
       reason?: NativeWakeReason;
     }
   ): { rearmed: boolean; latestSeq: number | null } {
+    this.retireStaleIdleCheckReceipts(roomId, agentId, this.now());
     const uncovered = this.db.prepare<[string, string], RoomEventRow>(`
       SELECT e.*
       FROM native_event_receipts n
@@ -8939,6 +8942,7 @@ export class TalkingStickService {
           if (changed.changes) {
             this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ? AND delivery_mode IS NULL AND acknowledged_at IS NULL")
               .run(batchId);
+            if (remaining) this.wakeRooms.add(roomId);
           }
           return true;
         });

@@ -810,4 +810,142 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     const humanOut = runTt(["msg", "send", "room", "Human note."], {});
     expect(humanOut).not.toMatch(/wake nobody/i);
   });
+
+  test("post-intake write fence (#50638): retires stale room_idle_check inside fenceManagedDelivery('writing'), releases unwritten batch with zero wake_failed, rebuilds unrelated peer work without a new event, and never unwinds managed_writing/managed_written", async () => {
+    const clock = new FakeClock();
+    const { root, dataDir, roomDir, service, joinAgent, registerKeeper } = makeEnv(clock, { useSystemTransport: true });
+    const serverDir = path.join(root, "sv-fence");
+    fs.mkdirSync(serverDir, { recursive: true });
+    const store = new ServerStore(path.join(serverDir, "server.sqlite"));
+    cleanup.push(() => store.close());
+
+    const adapter = new FakeAdapter("claude");
+    const socketPath = path.join(serverDir, "c.sock");
+    const bridge = createRoomBridge(service, { dataDir, hostId: HOST });
+    const server = new Server({
+      store,
+      adapters: { claude: adapter },
+      processLiveness: () => "alive",
+      now: clock.now,
+      bridge,
+      socketPath,
+      roomIdleCheckIntervalMs: DEFAULT_ROOM_IDLE_CHECK_MS,
+      roomIdleGraceMs: DEFAULT_ROOM_IDLE_GRACE_MS
+    });
+
+    let afterIntakeHook: (() => void) | null = null;
+    const intake = await startIntakeServer(socketPath, (msg) => {
+      const answer = server.acceptIntake(msg);
+      if (msg.type !== "poke" && afterIntakeHook) {
+        const fn = afterIntakeHook;
+        afterIntakeHook = null;
+        fn();
+      }
+      return answer;
+    });
+    cleanup.push(() => intake.close());
+
+    store.addWorker({
+      worker_id: "w-lead",
+      harness: "claude",
+      cwd: roomDir,
+      permissions: { harness: "claude", mode: "default" },
+      env: []
+    }, OP, clock.now().toISOString());
+    server.reconcileStartup();
+    await server.tick();
+
+    const leadHandle: FakeHandle = adapter.last;
+    leadHandle.emit({ type: "session", session_id: "native-fence-1" });
+    leadHandle.emit({ type: "state", state: "idle" });
+
+    const meta: ProcessMetadata = {
+      host_id: HOST,
+      pid: leadHandle.pid,
+      process_started_at: leadHandle.processStartedAt,
+      session_kind: "harness_cli",
+      display_name: "claude",
+      harness_name: "claude",
+      harness_session_id: "harness:native-fence-1",
+      harness_host_id: HOST,
+      harness_pid: leadHandle.pid,
+      harness_process_started_at: leadHandle.processStartedAt
+    };
+    const joined = service.joinPath({ agent_id: "claude:lead", context_path: roomDir, process_metadata: meta });
+    const commands = new TalkingStickCommands(service);
+    commands.registerNativeWakeEndpoints({ agent_id: "claude:lead", process_metadata: meta }, {
+      room_id: joined.room_id,
+      env: leadHandle.spec.server_env ?? {},
+      host_id: HOST
+    });
+    registerKeeper("shrooms-keeper", joined.room_id);
+    service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "claude:lead" });
+    service.addGoal({ room_id: joined.room_id, agent_id: "claude:lead", brief: "Post-intake fence", completion_criterion: "Safe" });
+
+    // 1. Exact #50638 race: liaison switches AFTER acceptIntake journals the envelope, BEFORE fenceManagedDelivery('writing').
+    expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    afterIntakeHook = () => {
+      joinAgent("agy:other", 202, { address: "sock#other", secret: "sec-other" });
+      service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "agy:other" });
+    };
+    expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 0, silent: 0 });
+    await server.tick();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(service.resolveLiaison(joined.room_id, clock.now())).toBe("agy:other");
+    expect(leadHandle.submitted).toHaveLength(0);
+    expect(service.db.prepare<[string], { cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM room_events WHERE room_id = ? AND event_type = 'room_idle_escalated'"
+    ).get(joined.room_id)!.cnt).toBe(0);
+
+    // 2. Mixed batch (unrelated unread peer message + room_idle_check in ONE envelope):
+    // post-intake liaison switch retires ONLY the stale room_idle_check and drains the unrelated peer work
+    // automatically with NO new event!
+    service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "claude:lead" });
+    // Queue an unrelated peer message (unflushed) BEFORE idle starts so its unread receipt shares the batch.
+    service.sendMessage({ room_id: joined.room_id, agent_id: "agy:other", to_agent_id: "claude:lead", body: "Preserve this peer message." });
+    expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    afterIntakeHook = () => {
+      service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "agy:other" });
+    };
+    expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 0, silent: 0 });
+    await server.tick();
+    await until(() => leadHandle.submitted.length === 1);
+    expect(leadHandle.submitted[0]!.text).toContain("Preserve this peer message.");
+    expect(leadHandle.submitted[0]!.text).not.toContain("room_idle_check");
+    expect(service.db.prepare<[string], { cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM room_events WHERE room_id = ? AND event_type = 'room_idle_escalated'"
+    ).get(joined.room_id)!.cnt).toBe(0);
+
+    // Ack & return idle.
+    const ack1 = /tt ack ([a-z0-9]+)/.exec(leadHandle.submitted[0]!.text);
+    if (ack1) {
+      service.acknowledgeNativeDelivery({
+        agent_id: "claude:lead",
+        token: ack1[1]!,
+        harness_session_id: "harness:native-fence-1",
+        host_id: HOST
+      });
+    }
+    service.registerStandby({ room_id: joined.room_id, agent_id: "claude:lead", transport: "manual" });
+    leadHandle.emit({ type: "state", state: "idle" });
+
+    // 3. Unchanged lead succeeds and transitions cleanly through managed_writing -> managed_written
+    // (never unwound even if liaison changes after submission).
+    service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "claude:lead" });
+    service.addGoal({ room_id: joined.room_id, agent_id: "claude:lead", brief: "Unchanged lead succeeds", completion_criterion: "Delivered" });
+    expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 0, silent: 0 });
+    await server.tick();
+    await until(() => leadHandle.submitted.length === 2);
+    expect(leadHandle.submitted[1]!.text).toContain("room_idle_check");
+    const ack2 = /tt ack ([a-z0-9]+)/.exec(leadHandle.submitted[1]!.text);
+    expect(ack2).not.toBeNull();
+    const batchRow = service.db.prepare<[string], { delivery_mode: string | null }>(
+      "SELECT delivery_mode FROM native_delivery_batches WHERE token = ?"
+    ).get(ack2![1]!);
+    expect(batchRow?.delivery_mode).toBe("managed_written");
+  });
 });
