@@ -118,6 +118,7 @@ interface PortalNeed {
   informational: boolean;
   /** Held-worker entries only. */
   hold?: PortalHold;
+  pin_unavailable?: true;
   room_down?: true;
   remedy?: "room.delete";
   /** Held-delivery entries only: the unacknowledged room, token and CLI remedy that clears it. */
@@ -470,6 +471,7 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
     holds.push({
       id: `held_worker:${worker.worker_id}`, kind: "held_worker", room_id: worker.room_id, subject_id: worker.worker_id,
       ...(down ? { room_down: true as const } : {}),
+      ...(worker.pin_unavailable ? { pin_unavailable: true as const } : {}),
       summary: down ? `${room.name} is down, so ${worker.worker_id} cannot start.`
         : pinSummary ?? `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
           ...(hold.folder_missing ? ["missing its folder"] : [])].join(" and ")}`,

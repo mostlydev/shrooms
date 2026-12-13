@@ -2562,9 +2562,10 @@ test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog,
   expect(pinChatLine).toContain("tt server resume w-pin-empty");
   expect(pinChatLine).not.toMatch(/\bremove\b/i);
 
-  // 4c. Rendered Portal snapshot (`buildPortalSnapshot`: held_worker need summary + worker remedy).
+  // 4c. Rendered Portal snapshot (`buildPortalSnapshot`: held_worker need summary + pin_unavailable marker + worker remedy).
   const portalSnap = buildPortalSnapshot(statusService, serverSnap, OPERATOR, new Date());
   const pinNeed = portalSnap.needs.find(n => n.id === "held_worker:w-pin-empty")!;
+  expect(pinNeed.pin_unavailable).toBe(true);
   expect(pinNeed.summary).toContain('Configured model "grok-4.6" is unavailable');
   expect(pinNeed.summary).toContain("tt server resume w-pin-empty");
   expect(pinNeed.summary).toContain("separate worker");
@@ -2576,8 +2577,32 @@ test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog,
 
   // 4d. Generic protocol_error (contradictory startup update without pin_unavailable) stays generic on all surfaces!
   const genericNeed = portalSnap.needs.find(n => n.id === "held_worker:w-agy-boot-match-then-mismatch")!;
+  expect(genericNeed.pin_unavailable).toBeUndefined();
   expect(genericNeed.summary).toBe("w-agy-boot-match-then-mismatch is held: protocol_error");
   const genericChatLine = chatLines.find(line => line.startsWith("w-agy-boot-match-then-mismatch "))!;
   expect(genericChatLine).toContain("Startup protocol request rejected (session/set_model)");
   expect(genericChatLine).toContain("Check tt server status and logs");
+
+  // 4e. Repeated server boots (hold_boot_count >= 2) MUST NOT append `remove` via staleRemedy on marked pin_unavailable holds,
+  //     while unrelated stale holds keep their existing staleRemedy!
+  store.db.prepare("UPDATE workers SET hold_boot_count = 3 WHERE worker_id IN ('w-pin-empty', 'w-agy-boot-match-then-mismatch')").run();
+  const staleServerSnap = readServerSnapshot(dataDir);
+  const staleRouted = routeHeadlessWorkers(staleServerSnap, {
+    membersForSession: () => [],
+    memberAlive: () => false,
+    roomForPath: () => ({ room_path: roomDir, room_id: statusService.peekRoomForPath({ context_path: roomDir }).room?.room_id ?? null })
+  });
+  const stalePinChat = headlessWhoLines(staleRouted.workers, id => id).find(line => line.startsWith("w-pin-empty "))!;
+  expect(stalePinChat).toContain("tt server resume w-pin-empty");
+  expect(stalePinChat).not.toMatch(/\bremove\b/i);
+  const stalePortal = buildPortalSnapshot(statusService, staleServerSnap, OPERATOR, new Date());
+  const stalePinNeed = stalePortal.needs.find(n => n.id === "held_worker:w-pin-empty")!;
+  expect(stalePinNeed.summary).toContain("tt server resume w-pin-empty");
+  expect(stalePinNeed.summary).not.toMatch(/\bremove\b/i);
+  const stalePinWorker = stalePortal.workers.find(w => w.id === "w-pin-empty")!;
+  expect(stalePinWorker.remedy).toContain("tt server resume w-pin-empty");
+  expect(stalePinWorker.remedy).not.toMatch(/\bremove\b/i);
+  // Unrelated generic hold still gets staleRemedy (unchanged).
+  const staleGenericWorker = stalePortal.workers.find(w => w.id === "w-agy-boot-match-then-mismatch")!;
+  expect(staleGenericWorker.remedy).toContain("remove");
 });

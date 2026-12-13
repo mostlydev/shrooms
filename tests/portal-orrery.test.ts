@@ -6232,3 +6232,78 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   }]);
   expect(t.body.value).toBe("Keep ACP draft");
 });
+
+test("RoomsPortal.needText and Orrery dock preserve marked pin_unavailable hold text for linked and worker-only needs without altering generic/auth/down holds", async () => {
+  const pinSummary = 'w-pin-empty is held: Configured model "grok-4.6" is unavailable in Grok\'s live model list. Restore "grok-4.6" and run tt server resume w-pin-empty; if permanently unavailable, leave w-pin-empty held to preserve records and start a separate worker.';
+  const pinRemedy = 'Restore "grok-4.6" and run tt server resume w-pin-empty; if permanently unavailable, leave w-pin-empty held to preserve records and start a separate worker.';
+
+  // 1. Linked room member (`grok:12345678`, worker_id: "w-pin-empty") + worker-only (`w-pin-solo`) + generic + auth + down.
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  snapshot.rooms[0] = {
+    ...baseRoom,
+    agents: [
+      ...baseRoom.agents,
+      { id: "grok:12345678", harness: "grok", state: "held", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, worker_id: "w-pin-empty", doing: null, since: null },
+      { id: "codex:99990000", harness: "codex", state: "held", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, worker_id: "w-generic", doing: null, since: null },
+      { id: "claude:88880000", harness: "claude", state: "held", hold: { reason: "auth_required", folder_missing: false, stale: null, boots_held: 0 }, worker_id: "w-auth", doing: null, since: null }
+    ]
+  } as typeof baseRoom;
+  snapshot.workers = [
+    { id: "w-pin-empty", harness: "grok", room_id: "room-a", agent_id: "grok:12345678", desired: "running", hold_reason: "protocol_error", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, remedy: pinRemedy, generation_state: null, queued_inputs: 0 },
+    { id: "w-pin-solo", harness: "grok", room_id: "room-a", agent_id: null, desired: "running", hold_reason: "protocol_error", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, remedy: pinRemedy.replaceAll("w-pin-empty", "w-pin-solo"), generation_state: null, queued_inputs: 0 },
+    { id: "w-generic", harness: "codex", room_id: "room-a", agent_id: "codex:99990000", desired: "running", hold_reason: "protocol_error", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, remedy: "Check tt server status and logs", generation_state: null, queued_inputs: 0 },
+    { id: "w-auth", harness: "claude", room_id: "room-a", agent_id: "claude:88880000", desired: "running", hold_reason: "auth_required", hold: { reason: "auth_required", folder_missing: false, stale: null, boots_held: 0 }, remedy: "Sign in to Claude", generation_state: null, queued_inputs: 0 }
+  ] as unknown as typeof snapshot.workers;
+  snapshot.needs = [
+    {
+      id: "held_worker:w-pin-empty", kind: "held_worker", room_id: "room-a", subject_id: "w-pin-empty",
+      pin_unavailable: true, summary: pinSummary, actions: ["worker.resume"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-pin-solo", kind: "held_worker", room_id: "room-a", subject_id: "w-pin-solo",
+      pin_unavailable: true, summary: pinSummary.replaceAll("w-pin-empty", "w-pin-solo"), actions: ["worker.resume"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-generic", kind: "held_worker", room_id: "room-a", subject_id: "w-generic",
+      summary: "w-generic is held: protocol_error", actions: ["worker.resume"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-auth", kind: "held_worker", room_id: "room-a", subject_id: "w-auth",
+      summary: "w-auth is held: auth_required", actions: ["worker.resume"], informational: false,
+      hold: { reason: "auth_required", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-down", kind: "held_worker", room_id: "room-a", subject_id: "w-down",
+      room_down: true, summary: "alpha is down, so w-down cannot start.", actions: ["room.up"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    }
+  ] as unknown as typeof snapshot.needs;
+
+  const t = await themeWithActions({ snapshot });
+  const needsList = t.dom.byId.get("needs-list")!;
+  const toggleBtn = t.dom.byId.get("needs-toggle");
+  if (toggleBtn && !toggleBtn.hidden) await t.click(toggleBtn);
+  const rowText = (id: string) => t.byKey(`need-row:${id}`)!.textContent;
+
+  // Linked member pin_unavailable: renamed leading subject to `grok · alpha` while preserving model ID + safe resume remedy!
+  const linked = rowText("held_worker:w-pin-empty");
+  expect(linked).toContain('grok · alpha is held: Configured model "grok-4.6" is unavailable');
+  expect(linked).toContain("tt server resume w-pin-empty");
+  expect(linked).not.toContain("grok · alpha is held: protocol_error");
+  expect(linked).not.toMatch(/\bremove\b/i);
+
+  // Worker-only pin_unavailable (no linked member): preserves full pin summary!
+  const solo = rowText("held_worker:w-pin-solo");
+  expect(solo).toContain('w-pin-solo is held: Configured model "grok-4.6" is unavailable');
+  expect(solo).toContain("tt server resume w-pin-solo");
+  expect(solo).not.toMatch(/\bremove\b/i);
+
+  // Generic, auth, and down holds remain completely unchanged!
+  expect(rowText("held_worker:w-generic")).toContain("codex 9999 · alpha is held: protocol_error");
+  expect(rowText("held_worker:w-auth")).toContain("claude 8888 · alpha is held: auth_required · Sign in to Claude");
+  expect(rowText("held_worker:w-down")).toContain("alpha is down, so w-down cannot start.");
+});
