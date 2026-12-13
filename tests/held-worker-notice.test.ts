@@ -368,4 +368,39 @@ describe("held-worker keeper notices", () => {
     expect(await f.make().noticeHolds()).toBe(1);
     expect(f.notices()).toMatchObject([{ room_id: room }]);
   });
+
+  test("a pin_unavailable hold notice points to tt server status without leaking model details or remove steps", async () => {
+    const f = setup();
+    f.keeper("alpha", KEEPER, f.roomId);
+    f.store.addWorker({ ...f.spec("w-pin"), model: "grok-4.6" }, "human:op", "t");
+    f.generation("w-pin", 1);
+    f.store.endGeneration("w-pin", 1, "t", {
+      error: 'Configured model "grok-4.6" is unavailable.',
+      rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true }
+    });
+    f.store.hold("w-pin", "protocol_error", "t");
+
+    f.store.addWorker(f.spec("w-proto"), "human:op", "t");
+    f.generation("w-proto", 1);
+    f.store.endGeneration("w-proto", 1, "t", {
+      error: "bad frame",
+      rpc: { method: "session/set_model", phase: "rejected", code: -32602 }
+    });
+    f.store.hold("w-proto", "protocol_error", "t");
+
+    expect(await f.make().noticeHolds()).toBe(2);
+    const pinBody = f.events().map((e) => JSON.parse(e.payload_json).body as string).find((b) => b.includes("w-pin"))!;
+    expect(pinBody).toBe(`Server worker w-pin is held (configured model unavailable, generation 1) in ${f.workspace}. Next: run tt server status for safe recovery options.`);
+    expect(pinBody).not.toContain("grok-4.6");
+    expect(pinBody).not.toMatch(/\b(stop|remove)\b/i);
+
+    const protoBody = f.events().map((e) => JSON.parse(e.payload_json).body as string).find((b) => b.includes("w-proto"))!;
+    expect(protoBody).toBe(`Server worker w-proto is held (protocol_error (session/set_model, code -32602), generation 1) in ${f.workspace}. Next: tt server status`);
+
+    // A non-protocol_error hold keeps its ordinary notice even if a stale pin_unavailable marker is passed.
+    expect(heldWorkerNoticeText({
+      worker_id: "w-crash", generation: 2, hold_reason: "crash_loop", cwd: f.workspace, harness: "grok",
+      rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true }
+    })).toBe(`Server worker w-crash is held (crash_loop (session/set_model), generation 2) in ${f.workspace}. Next: tt server resume w-crash`);
+  });
 });

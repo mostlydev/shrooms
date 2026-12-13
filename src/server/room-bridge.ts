@@ -149,9 +149,17 @@ export interface HeldWorkerNotice {
   rpc?: SanitizedRpcFailure;
 }
 
+function isPinUnavailableHold(input: { hold_reason: HoldReason; rpc?: SanitizedRpcFailure }): boolean {
+  return input.hold_reason === "protocol_error" && sanitizeRpcFailure(input.rpc)?.pin_unavailable === true;
+}
+
 /** One line naming the worker, its folder, the hold and the command that clears it. */
 export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
   const when = input.generation > 0 ? `generation ${input.generation}` : "never started";
+  if (isPinUnavailableHold(input)) {
+    return `Server worker ${input.worker_id} is held (configured model unavailable, ${when}) in ${input.cwd}. ` +
+      "Next: run tt server status for safe recovery options.";
+  }
   const rpc = sanitizeRpcFailure(input.rpc);
   const rpcParts = rpc
     ? [rpc.method, rpc.code !== undefined ? `code ${rpc.code}` : null].filter(Boolean).join(", ")
@@ -165,8 +173,12 @@ export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
     `Next: ${remedy}${contextNote}`;
 }
 
-/** The operator's choices for one held worker, each a command or step, removal always last. */
-export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id" | "hold_reason" | "folder_missing" | "desired" | "harness">): string[] {
+/** The operator's choices for one held worker, each a command or step, removal last when applicable. */
+export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id" | "hold_reason" | "folder_missing" | "desired" | "harness" | "rpc">): string[] {
+  if (isPinUnavailableHold(entry)) {
+    const next = "tt server status (inspect configured model hold and safe recovery options)";
+    return [entry.folder_missing ? `restore the folder, then ${next}` : next];
+  }
   const choices: string[] = [];
   const next = entry.hold_reason === "folder_missing" ? `tt server resume ${entry.worker_id}` : holdRemedy(entry.worker_id, entry.hold_reason, entry.harness);
   choices.push(entry.folder_missing ? `restore the folder, then ${next}` : next);
@@ -202,7 +214,7 @@ export function heldWorkerDigestText(entries: ReadonlyArray<HeldWorkerDigestEntr
   let used = size(lines[0]);
   for (const [index, entry] of ordered.entries()) {
     const stale: StaleReason | null = staleReason(entry, entry.room_open);
-    const state = [`held: ${entry.hold_reason}`, ...(entry.folder_missing ? ["folder missing"] : []),
+    const state = [isPinUnavailableHold(entry) ? "held: configured model unavailable" : `held: ${entry.hold_reason}`, ...(entry.folder_missing ? ["folder missing"] : []),
       ...(stale && stale !== "folder_missing" ? [`stale: ${staleLabel(stale, entry.hold_boot_count)}`]
         : stale ? ["stale"] : [])].join(" · ");
     const block = [`- ${entry.worker_id} in ${entry.room_path} · ${state}`,
