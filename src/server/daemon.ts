@@ -2516,7 +2516,11 @@ export class Server {
         return { input_id: inputId, outcome: "rejected" };
       }
     }
-    if (mode === "start_turn" && handle.setModel) {
+    if (
+      mode === "start_turn" &&
+      handle.setModel &&
+      parseWorkerModelChange(this.store.worker(workerId)?.model_change_json)?.status === "queued"
+    ) {
       await this.applyLiveModelChange(workerId, handle);
       const afterModelWorker = this.store.worker(workerId);
       if (
