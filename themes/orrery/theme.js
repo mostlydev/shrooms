@@ -3075,6 +3075,7 @@
     orb.setAttribute("aria-label", summary);
     orb.title = summary;
     keep(orb, "room:" + room.id);
+    orb.setAttribute("data-room-id", room.id);
     var dial = el("span", "orb-dial");
     dial.style.setProperty("--cap-tone", capTone(room.id));
     dial.appendChild(roomDial(room, state === "open" && !counts.held && !attentionRooms.has(room.id)));
@@ -3594,6 +3595,7 @@
         label.setAttribute("aria-label", "Keeper " + orbit.alias + ", " + orbitMeta(orbit) + ". Open keeper view");
         label.addEventListener("click", function () { openKeeper(orbit.alias); });
         keep(label, "orbit:" + orbit.alias);
+        if (orbit.keeper?.inbox) label.setAttribute("data-keeper-inbox", orbit.keeper.inbox);
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
         label.appendChild(orbitMark(orbit));
       } else {
