@@ -396,6 +396,14 @@ class CodexHandle implements WorkerHandle {
     this.bindSession?.(thread.id);
     this.thread = thread.id;
     this.emit({ type: "session", session_id: this.thread });
+    // Name our new chat before a bootstrap prompt can supply the sidebar title.
+    // Even a blank resumed title belongs to the operator. A cosmetic RPC failure
+    // must never retry startup or create another conversation.
+    if (!resume) {
+      const name = this.spec.keeper?.alias ?? this.spec.worker_id;
+      await this.rpc.request("thread/name/set", { threadId: this.thread, name },
+        Math.min(this.options.requestTimeoutMs ?? 2_000, 2_000)).catch(() => {});
+    }
     const observedModel = typeof result.model === "string" && result.model.trim()
       ? result.model.trim()
       : typeof thread.model === "string" && thread.model.trim() ? thread.model.trim() : null;

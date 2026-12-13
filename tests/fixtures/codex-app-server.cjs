@@ -38,6 +38,11 @@ input.on("line", line => {
     return reply(m.id, { userAgent: "codex-fixture" });
   }
   if (m.method === "initialized") return;
+  if (m.method === "thread/name/set") {
+    if (mode === "title-timeout") return;
+    if (mode === "title-rejected") return output({ id: m.id, error: { code: -32601, message: "unknown method" } });
+    return reply(m.id, {});
+  }
   if (m.method === "thread/start" || m.method === "thread/resume") {
     if (m.method === "thread/resume" && mode === "unload-fail") return output({ id: m.id, error: { code: -32600, message: "no rollout found" } });
     if (m.params.threadId === "missing") return output({ id: m.id, error: { code: -32600, message: "no rollout found" } });
@@ -52,6 +57,7 @@ input.on("line", line => {
       ...(activeModel ? { model: activeModel } : {}),
       thread: {
         id: thread,
+        name: process.env.FIXTURE_TITLE ?? null,
         ...(activeModel ? { model: activeModel } : {}),
         status: { type: m.method === "thread/resume" && mode === "unload-stays-unloaded" ? "notLoaded" : "idle" }
       },

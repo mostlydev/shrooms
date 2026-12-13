@@ -174,6 +174,36 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
     expect(fs.existsSync(f.home)).toBe(false);
     expect(fs.existsSync(path.join(f.spec.server_env!.TALKING_STICK_DATA_DIR, "server"))).toBe(false);
   });
+  test.each([false, true])("names a fresh thread once before the first turn (keeper=%s)", async keeper => {
+    const f = fixture();
+    if (keeper) f.spec.keeper = { alias: "atlas", remote_control: false };
+    const handle = await f.start();
+    const names = () => f.messages().filter(m => m.method === "thread/name/set");
+    expect(names().map(m => m.params)).toEqual([{ threadId: "owned-thread", name: keeper ? "atlas" : "w1" }]);
+    expect(f.messages().some(m => m.method === "turn/start")).toBe(false);
+    for (const text of ["fast", "second"]) {
+      expect(await handle.submit({ input_id: text, text, mode: "start_turn" })).toBe("accepted");
+    }
+    expect(names()).toHaveLength(1);
+  });
+  test.each(["", "My custom title", "atlas"])("resume preserves title %j without a naming RPC", async title => {
+    const f = fixture();
+    f.spec.resume_session_id = "native-old";
+    f.spec.env.push({ name: "FIXTURE_TITLE", from: "literal", value: title });
+    if (title === "atlas") f.spec.keeper = { alias: "atlas", remote_control: false };
+    const handle = await f.start();
+    expect(handle.sessionId()).toBe("native-old");
+    expect(f.messages().some(m => ["thread/name/set", "thread/start", "turn/start"].includes(m.method))).toBe(false);
+  });
+  test.each(["title-rejected", "title-timeout"])("naming failure %s leaves the original session usable", async mode => {
+    const f = fixture(mode);
+    const handle = await f.start();
+    expect(handle.sessionId()).toBe("owned-thread");
+    expect(await handle.submit({ input_id: "only", text: "fast", mode: "start_turn" })).toBe("accepted");
+    for (const method of ["thread/start", "thread/name/set", "turn/start"]) {
+      expect(f.messages().filter(m => m.method === method)).toHaveLength(1);
+    }
+  });
   test("binds only its own conversation: pending at spawn, then the started or resumed thread", async () => {
     const f = fixture();
     const env = (file: string) => ({ TT_SERVER_PROCESS_FILE: file,
@@ -361,6 +391,7 @@ describe.skipIf(process.platform === "win32")("owned Codex app-server", () => {
   });
   test.each(["malformed", "overflow", "unsafe"])("refuses %s and stops the owned child before rejecting", async mode => {
     const f = fixture(mode); await expect(f.start()).rejects.toThrow();
+    expect(f.messages().some(m => m.method === "thread/name/set")).toBe(false);
     expect(f.spawned).toHaveLength(1);
     expect(createSystemProcessInspector().inspect(f.spawned[0])).toBeNull();
   });
