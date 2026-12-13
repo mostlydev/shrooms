@@ -163,7 +163,8 @@ export function eventInNativeRecipientScope(
   if (
     event.event_type === "pass" ||
     event.event_type === "down_requested" ||
-    event.event_type === "worker_approval_denied"
+    event.event_type === "worker_approval_denied" ||
+    event.event_type === "room_idle_check"
   ) {
     return event.to_agent_id === recipient;
   }

@@ -258,6 +258,10 @@ export class TalkingStickCommands {
     return this.service.confirmBlockers({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
   }
 
+  recordRoomIdleWait(identity: DerivedIdentity, input: { room_id: string; reason: string }) {
+    return this.service.recordRoomIdleWait({ ...input, agent_id: identity.agent_id, process_metadata: identity.process_metadata });
+  }
+
   listGoals(input: Parameters<TalkingStickService["listGoals"]>[0]) {
     return this.service.listGoals(input);
   }

@@ -189,6 +189,8 @@ export type EventType =
   | "worker_approval_denied"
   | "worker_steered"
   | "pane_handoff"
+  | "room_idle_check"
+  | "room_idle_escalated"
   | "message_sent";
 
 export type DeliveryHint = "normal" | "interrupt";
@@ -1061,6 +1063,8 @@ export interface MessageReceipt {
 
 export interface SendMessageResult {
   warning?: string;
+  passive_broadcast?: boolean;
+  hint?: string;
   event_seq: number;
   resolves?: string;
   deduplicated?: boolean;

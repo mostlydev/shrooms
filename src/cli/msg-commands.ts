@@ -111,7 +111,8 @@ async function handleMsgSendCommand(
         }.`
       : "";
     if (result.resolves) return `${result.deduplicated ? "Already resolved" : "Resolved"} ${result.resolves} in message #${result.event_seq}.${delivery}${result.warning ? `\n${result.warning}` : ""}`;
-    return `Sent${hint} message ${shortEventId(result.event_id)} to ${target}.${delivery}`;
+    const passiveNote = result.passive_broadcast && result.hint ? ` (${result.hint})` : "";
+    return `Sent${hint} message ${shortEventId(result.event_id)} to ${target}.${delivery}${passiveNote}`;
   });
 }
 

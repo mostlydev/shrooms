@@ -1224,6 +1224,24 @@ const migrations: Migration[] = [
     after: (db) => {
       seedMapWorld(db, new Date().toISOString());
     }
+  }, {
+    id: 65,
+    name: "room_idle_watch",
+    up: `CREATE TABLE room_idle_watch (
+      room_id TEXT PRIMARY KEY REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      idle_since_at TEXT,
+      last_eval_at TEXT,
+      episode_key TEXT,
+      woken_at TEXT,
+      woken_agent_id TEXT,
+      woken_event_seq INTEGER,
+      wait_episode_key TEXT,
+      wait_explained_at TEXT,
+      wait_reason TEXT,
+      escalated_at TEXT,
+      escalated_event_seq INTEGER,
+      updated_at TEXT NOT NULL
+    );`
   }
 ];
 

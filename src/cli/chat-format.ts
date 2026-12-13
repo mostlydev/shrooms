@@ -461,6 +461,10 @@ function describeSystemEvent(
       return `${sanitizeChatText(event.payload?.body ?? "A server worker was interrupted")} · /who`;
     case "pane_handoff":
       return `${sanitizeChatText(event.payload?.body ?? "A headless worker moved to a pane")} · /who`;
+    case "room_idle_check":
+      return `${sanitizeChatText(event.payload?.body ?? "Idle room progress check")} · /goals`;
+    case "room_idle_escalated":
+      return `${sanitizeChatText(event.payload?.body ?? "Idle room escalated to keeper")} · /goals`;
     case "session_superseded":
       return context.show_turn_events
         ? `${name(event.to_agent_id ?? event.from_agent_id)} restarted its session`

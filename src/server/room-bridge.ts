@@ -1,6 +1,7 @@
 import os from "node:os";
 import type { HeldDelivery } from "../held-delivery.js";
 import type { TalkingStickService } from "../service.js";
+import type { EvaluateIdleRoomInput, EvaluateIdleRoomResult } from "../room-idle.js";
 import type { ProcessMetadata } from "../types.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
@@ -93,6 +94,18 @@ export interface RoomBridge {
   recordWorkerApprovalDenied?(input: Parameters<TalkingStickService["recordWorkerApprovalDenied"]>[0]): void;
   /** Records one room event for a headless worker interrupt action. */
   recordWorkerInterrupt?(input: WorkerInterruptNotice): { room_id: string; event_seq: number } | null;
+  /** Lists open non-archived rooms that have at least one open goal for G53 idle monitoring. */
+  listIdleWatchRooms?(): Array<{ room_id: string; canonical_path: string }>;
+  /** Resolves the open room_id owning a worker's working directory (read-only). */
+  workerRoomId?(cwd: string): string | null;
+  /** Lists rooms and agent IDs currently bound to one live server delivery endpoint address. */
+  endpointMembers?(endpointAddress: string): Array<{ room_id: string; agent_id: string }>;
+  /** Atomically evaluates one room for G53 continuous room-wide inactivity. */
+  evaluateIdleRoom?(input: EvaluateIdleRoomInput): EvaluateIdleRoomResult;
+  /** Escalates once per episode if a committed idle-check wake fails definitively on flush. */
+  recordFailedIdleWake?(input: { room_id: string; episode_key: string; lead_agent_id: string | null; now?: Date }): { event_seq: number; keeper_notified: boolean } | null;
+  /** Flushes non-server pending wakes for one room (e.g. a native non-server lead). */
+  flushRoomWakes?(roomId: string): Promise<void>;
   recordWorkerSteer?(input: {
     cwd: string; room_id: string | null; actor: string; keeper_alias: string | null; worker_id: string;
     outcome: SteerOutcome; how: SteerMode | null; text: string | null; request_id: string;
@@ -245,6 +258,14 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     workerTurnRoom: input => service.workerTurnRoom(input),
     fence: (input) => { service.fenceManagedBatch(input); },
     flushServerEndpointWake: (input) => service.flushServerEndpointWakes(input),
+    listIdleWatchRooms: () => service.listIdleWatchRooms(),
+    workerRoomId: (cwd) => service.workerRoomId(cwd),
+    endpointMembers: (endpointAddress) => service.db.prepare<[string], { room_id: string; agent_id: string }>(
+      "SELECT room_id, agent_id FROM member_wake_endpoints WHERE transport = 'server' AND address = ?"
+    ).all(endpointAddress),
+    evaluateIdleRoom: (input) => service.evaluateIdleRoom(input),
+    recordFailedIdleWake: (input) => service.recordFailedIdleWake(input),
+    flushRoomWakes: async (roomId) => { await service.flushWakes(roomId); },
     heldDelivery: (endpointAddress) => service.heldDeliveries(endpointAddress)[0] ?? null,
     claimHeldDeliveryReminder: (endpointAddress, token) => service.claimHeldDeliveryReminder(endpointAddress, token),
     recover(input) {

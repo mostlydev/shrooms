@@ -10,6 +10,11 @@ import { parseWorkerModelCatalog, parseWorkerModelChange, type ControlRequestRow
 import { modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
+import {
+  DEFAULT_ROOM_IDLE_CHECK_MS,
+  DEFAULT_ROOM_IDLE_GRACE_MS,
+  type IdleRoomEndpointRef
+} from "../room-idle.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
 import { TurnObservation } from "./turn-activity.js";
 import type { HeldWorkerDigestEntry, HeldWorkerNotice, RoomBridge } from "./room-bridge.js";
@@ -107,6 +112,8 @@ export interface ServerOptions {
    */
   toolNoticeMs?: number;
   queueNoticeMs?: number;
+  roomIdleCheckIntervalMs?: number;
+  roomIdleGraceMs?: number;
   bootDigest?: boolean;
   /** How long that digest may wait for boot starts; BOOT_DIGEST_MAX_WAIT_MS by default. */
   bootDigestMaxWaitMs?: number;
@@ -223,6 +230,8 @@ export class Server {
   private readonly enrolmentInput = new Map<string, { handle: WorkerHandle; inputId: string }>();
   private readonly toolNoticeMs: number;
   private readonly queueNoticeMs: number;
+  private readonly roomIdleCheckIntervalMs: number;
+  private readonly roomIdleGraceMs: number;
   private readonly queueEpisodes = new Map<string, { generation: number; key: string }>();
   private readonly activeTurn = new Map<string, string>();
   /** Workers whose last probe could not be read get no input until it reads alive. */
@@ -289,6 +298,8 @@ export class Server {
     this.retryJitter = options.retryJitter ?? Math.random;
     this.toolNoticeMs = options.toolNoticeMs ?? DEFAULT_TOOL_NOTICE_MS;
     this.queueNoticeMs = options.queueNoticeMs ?? DEFAULT_QUEUE_NOTICE_MS;
+    this.roomIdleCheckIntervalMs = Math.max(1, options.roomIdleCheckIntervalMs ?? DEFAULT_ROOM_IDLE_CHECK_MS);
+    this.roomIdleGraceMs = Math.max(1, options.roomIdleGraceMs ?? DEFAULT_ROOM_IDLE_GRACE_MS);
     this.bootDigestPending = options.bootDigest ?? false;
     this.bootDigestMaxWaitMs = Math.max(0, options.bootDigestMaxWaitMs ?? BOOT_DIGEST_MAX_WAIT_MS);
   }
@@ -1129,6 +1140,153 @@ export class Server {
       }
     }
     if (foundAttention) await bridge.flushHoldNotices?.();
+  }
+
+  /**
+   * G53: Periodic server-side sweep for open rooms with open goals that have
+   * been continuously idle room-wide (default 15 minutes). Evaluates actual
+   * worker/turn/input/ownership activity, wakes one verified current liaison
+   * atomically on the first stall or new actionable state, rechecks silently
+   * every 15 minutes for explained unchanged waits, and escalates once to the
+   * designated keeper on missing lead, failed wake, or expired grace without
+   * progress. Never starts, resumes, steers, or wakes stopped or held workers.
+   */
+  async checkIdleRooms(): Promise<{ woke: number; escalated: number; silent: number }> {
+    const bridge = this.bridge;
+    if (this.shuttingDown || !bridge?.listIdleWatchRooms || !bridge.evaluateIdleRoom) {
+      return { woke: 0, escalated: 0, silent: 0 };
+    }
+    const candidates = bridge.listIdleWatchRooms();
+    if (candidates.length === 0) return { woke: 0, escalated: 0, silent: 0 };
+
+    const busyRooms = new Set<string>();
+    const queuedRooms = new Set<string>();
+    const idleEndpointsByRoom = new Map<string, IdleRoomEndpointRef[]>();
+    const addBusyRoom = (roomId: string | null | undefined) => {
+      if (roomId) busyRooms.add(roomId);
+    };
+    const addQueuedRoom = (roomId: string | null | undefined) => {
+      if (roomId) queuedRooms.add(roomId);
+    };
+
+    for (const worker of this.store.workers()) {
+      const workerId = worker.worker_id;
+      let spec: WorkerSpec;
+      try {
+        spec = JSON.parse(worker.spec_json) as WorkerSpec;
+      } catch {
+        continue;
+      }
+      const handle = this.handles.get(workerId);
+      const token = this.deliveryTokens.get(workerId);
+      const enrolled = token && handle && token.generation === handle.generation && bridge.endpointMembers
+        ? bridge.endpointMembers(token.address)
+        : [];
+      const fallbackRoomId = bridge.workerRoomId ? bridge.workerRoomId(spec.cwd) : null;
+      const roomIds = [...new Set([
+        ...enrolled.map((e) => e.room_id),
+        ...(fallbackRoomId ? [fallbackRoomId] : [])
+      ])];
+      if (roomIds.length === 0) continue;
+
+      const reported = this.reportedState.get(workerId);
+      const waitingInputs = handle ? this.store.waitingWorkerInputs(workerId, handle.generation).count : 0;
+      const isBusy = Boolean(
+        this.starting.has(workerId) ||
+        this.stopping.has(workerId) ||
+        this.interrupting.has(workerId) ||
+        this.promptWriting.has(workerId) ||
+        this.probeUnknown.has(workerId) ||
+        this.activeTurn.has(workerId) ||
+        this.modelSwitching.has(workerId) ||
+        (handle && (this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.())) ||
+        reported === "busy" ||
+        reported === "starting" ||
+        reported === "awaiting_approval"
+      );
+      if (isBusy) {
+        for (const rid of roomIds) addBusyRoom(rid);
+        continue;
+      }
+      if (waitingInputs > 0) {
+        for (const rid of roomIds) addQueuedRoom(rid);
+        continue;
+      }
+
+      // Only live, running, non-held, idle workers with a verified current-generation endpoint are eligible.
+      if (!handle || !token || token.generation !== handle.generation ||
+          worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
+          reported !== "idle") {
+        continue;
+      }
+      if (!this.adapters[spec.harness]?.capabilities().prompt) continue;
+      for (const entry of enrolled) {
+        const list = idleEndpointsByRoom.get(entry.room_id) ?? [];
+        list.push({
+          agent_id: entry.agent_id,
+          endpoint_address: token.address,
+          delivery_secret: token.token
+        });
+        idleEndpointsByRoom.set(entry.room_id, list);
+      }
+    }
+
+    let woke = 0;
+    let escalated = 0;
+    let silent = 0;
+    let needKeeperFlush = false;
+    const now = this.now();
+
+    for (const room of candidates) {
+      const outcome = bridge.evaluateIdleRoom({
+        room_id: room.room_id,
+        now,
+        check_interval_ms: this.roomIdleCheckIntervalMs,
+        grace_ms: this.roomIdleGraceMs,
+        has_busy_worker: busyRooms.has(room.room_id),
+        has_queued_input: queuedRooms.has(room.room_id),
+        idle_server_endpoints: idleEndpointsByRoom.get(room.room_id) ?? []
+      });
+      if (outcome.action === "silent_recheck") {
+        silent += 1;
+      } else if (outcome.action === "escalated") {
+        escalated += 1;
+        if (outcome.keeper_notified) needKeeperFlush = true;
+      } else if (outcome.action === "woke_lead") {
+        woke += 1;
+        let dispatchFailed = false;
+        try {
+          if (outcome.endpoint && bridge.flushServerEndpointWake) {
+            const flushed = await bridge.flushServerEndpointWake({
+              endpoint_address: outcome.endpoint.endpoint_address,
+              delivery_secret: outcome.endpoint.delivery_secret
+            });
+            if (flushed === 0) dispatchFailed = true;
+          } else if (bridge.flushRoomWakes) {
+            await bridge.flushRoomWakes(outcome.room_id);
+          }
+        } catch {
+          dispatchFailed = true;
+        }
+        if (dispatchFailed && bridge.recordFailedIdleWake) {
+          const esc = bridge.recordFailedIdleWake({
+            room_id: outcome.room_id,
+            episode_key: outcome.episode_key,
+            lead_agent_id: outcome.lead_agent_id,
+            now
+          });
+          if (esc) {
+            escalated += 1;
+            if (esc.keeper_notified) needKeeperFlush = true;
+          }
+        }
+      }
+    }
+
+    if (needKeeperFlush) {
+      await bridge.flushHoldNotices?.();
+    }
+    return { woke, escalated, silent };
   }
 
   private recordStartup(): void {

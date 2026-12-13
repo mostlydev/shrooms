@@ -73,6 +73,19 @@ import {
   type PortalWorldSnapshot
 } from "./map-world.js";
 import { pruneRoomHistory, type RoomHistoryPruneResult } from "./room-history.js";
+import {
+  DEFAULT_ROOM_IDLE_CHECK_MS,
+  DEFAULT_ROOM_IDLE_GRACE_MS,
+  computeRoomIdleEpisode,
+  formatRoomIdleCheckBody,
+  formatRoomIdleEscalationBody,
+  hasMapIdleWatchTable,
+  hasValidRoomOwnership,
+  type EvaluateIdleRoomInput,
+  type EvaluateIdleRoomResult,
+  type IdleRoomEndpointRef,
+  type RoomIdleWatchRow
+} from "./room-idle.js";
 import { pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
 import {
   extractReferencedAttachmentNames,
@@ -609,8 +622,8 @@ const UNCOVERED_WAKE_RECEIPT = `NOT EXISTS (SELECT 1 FROM native_delivery_batche
 
 // An event e within recipient n.agent_id's delivery scope for member wakes.
 const WAKE_EVENT_IN_SCOPE_SQL = `(
-  e.event_type NOT IN ('message_sent', 'pass', 'down_requested', 'worker_approval_denied')
-  OR (e.event_type IN ('pass', 'down_requested', 'worker_approval_denied') AND e.to_agent_id = n.agent_id)
+  e.event_type NOT IN ('message_sent', 'pass', 'down_requested', 'worker_approval_denied', 'room_idle_check')
+  OR (e.event_type IN ('pass', 'down_requested', 'worker_approval_denied', 'room_idle_check') AND e.to_agent_id = n.agent_id)
   OR (e.event_type = 'message_sent' AND (
     e.to_agent_id = n.agent_id
     OR (e.to_agent_id IS NULL AND (
@@ -688,6 +701,8 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "worker_approval_denied",
   "worker_steered",
   "pane_handoff",
+  "room_idle_check",
+  "room_idle_escalated",
   "message_sent",
   "room_closing",
   "down_requested",
@@ -4197,6 +4212,17 @@ export class TalkingStickService {
 
     const { wake_target_ids: wakeTargetIds, ...sendResult } = result;
     if (wakeTargetIds.length === 0) {
+      const passiveBroadcast = !input.agent_id.startsWith("human:") &&
+        input.resolves === undefined &&
+        !input.to_agent_id &&
+        !(input.to_agent_ids && input.to_agent_ids.length > 0);
+      if (passiveBroadcast) {
+        return {
+          ...sendResult,
+          passive_broadcast: true,
+          hint: "Agent room broadcasts are passive and wake nobody; pass comma-separated agent IDs to wake peers."
+        };
+      }
       return sendResult;
     }
     const deliveries = wakeTargetIds.map((agentId) =>
@@ -7371,6 +7397,389 @@ export class TalkingStickService {
       return this.appendEvent({ room_id: room.room_id, turn_id: room.turn_id, event_type: "pane_handoff",
         from_agent_id: input.actor, to_agent_id: null, handoff: null, reason: null, created_at: this.now().toISOString(),
         payload: { body: input.body, delivery_hint: "normal" } });
+    });
+  }
+
+  /** Read-only resolution of the open room_id owning a worker's directory. */
+  workerRoomId(cwd: string): string | null {
+    return this.workerRoom(cwd)?.room_id ?? null;
+  }
+
+  /** Read-only list of open, non-archived rooms that currently have at least one open goal. */
+  listIdleWatchRooms(): Array<{ room_id: string; canonical_path: string }> {
+    return this.db.prepare<[], { room_id: string; canonical_path: string }>(`
+      SELECT r.room_id, r.canonical_path
+      FROM path_rooms r
+      WHERE r.state != 'closed'
+        AND r.archived_at IS NULL
+        AND EXISTS (SELECT 1 FROM room_goals g WHERE g.room_id = r.room_id AND g.status = 'open')
+      ORDER BY r.room_id ASC
+    `).all();
+  }
+
+  /**
+   * Records an explicit durable lead/member wait disposition explaining why all
+   * current open goals genuinely wait on the current open human decision(s).
+   * Validated against the exact episode_key (open goals + open blockers + last
+   * substantive event); any new goal, substantive message, or resolved blocker
+   * changes the episode_key and automatically rearms idle checks.
+   */
+  recordRoomIdleWait(input: {
+    room_id: string;
+    agent_id: AgentId;
+    reason: string;
+    process_metadata?: ProcessMetadata;
+  }): {
+    room_id: string;
+    episode_key: string;
+    open_goal_ids: string[];
+    open_blocker_ids: string[];
+    wait_explained_at: string;
+    reason: string;
+  } {
+    assertNonEmpty(input.room_id, "room_id");
+    assertNonEmpty(input.agent_id, "agent_id");
+    const reason = input.reason.trim();
+    if (!reason || Buffer.byteLength(reason, "utf8") > 512) {
+      throw new ProtocolError("invalid_body", "Provide a wait explanation in 1–512 bytes.");
+    }
+    return this.writeTransaction(() => {
+      const room = this.requireRoom(input.room_id);
+      this.assertRoomNotArchived(room);
+      if (room.state === "closed") {
+        throw new ProtocolError("room_closed", "Cannot record an idle wait in a closed room.");
+      }
+      this.touchMember(room.room_id, input.agent_id, this.now().toISOString(), input.process_metadata);
+      const lead = this.resolveLiaison(room.room_id, this.now());
+      if (!input.agent_id.startsWith("human:") && lead && lead !== input.agent_id) {
+        throw new ProtocolError("not_liaison", `Only the room lead (${lead}) or a human operator can record an idle-wait disposition.`);
+      }
+      const episode = computeRoomIdleEpisode(this.db, room.room_id);
+      if (episode.open_goals.length === 0) {
+        throw new ProtocolError("invalid_input", "This room has no open goals to explain a wait for.");
+      }
+      if (episode.open_blockers.length === 0) {
+        throw new ProtocolError("invalid_input", "Cannot record an unchanged-decision wait when no open blocker exists.");
+      }
+      const nowIso = this.now().toISOString();
+      if (hasMapIdleWatchTable(this.db)) {
+        this.db.prepare(`
+          INSERT INTO room_idle_watch (room_id, episode_key, wait_episode_key, wait_explained_at, wait_reason, last_eval_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(room_id) DO UPDATE SET
+            episode_key = excluded.episode_key,
+            wait_episode_key = excluded.wait_episode_key,
+            wait_explained_at = excluded.wait_explained_at,
+            wait_reason = excluded.wait_reason,
+            last_eval_at = excluded.last_eval_at,
+            updated_at = excluded.updated_at
+        `).run(room.room_id, episode.episode_key, episode.episode_key, nowIso, reason, nowIso, nowIso);
+      }
+      return {
+        room_id: room.room_id,
+        episode_key: episode.episode_key,
+        open_goal_ids: episode.open_goals.map((g) => g.goal_id),
+        open_blocker_ids: episode.open_blockers.map((b) => b.blocker_id),
+        wait_explained_at: nowIso,
+        reason
+      };
+    });
+  }
+
+  /**
+   * Atomically evaluates one room for G53 continuous room-wide inactivity.
+   * Commits episode claim + durable directed lead wake (or single keeper
+   * escalation) in ONE write transaction so rollback leaves zero claim and
+   * restart after commit never duplicates a wake or escalation.
+   */
+  evaluateIdleRoom(input: EvaluateIdleRoomInput): EvaluateIdleRoomResult {
+    if (!hasMapIdleWatchTable(this.db)) {
+      return { action: "none", reason: "ineligible" };
+    }
+    const now = input.now ?? this.now();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const checkIntervalMs = Math.max(1, input.check_interval_ms ?? DEFAULT_ROOM_IDLE_CHECK_MS);
+    const graceMs = Math.max(1, input.grace_ms ?? DEFAULT_ROOM_IDLE_GRACE_MS);
+    const idleEndpointMap = new Map<AgentId, IdleRoomEndpointRef>();
+    for (const ep of input.idle_server_endpoints) {
+      idleEndpointMap.set(ep.agent_id, ep);
+    }
+
+    return this.writeTransaction((): EvaluateIdleRoomResult => {
+      const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
+      if (!room || room.state === "closed" || Boolean(room.archived_at)) {
+        return { action: "none", reason: "ineligible" };
+      }
+      if (this.roomDown.phase(room.room_id)) {
+        this.db.prepare("UPDATE room_idle_watch SET idle_since_at = NULL, updated_at = ? WHERE room_id = ?").run(nowIso, room.room_id);
+        return { action: "none", reason: "ineligible" };
+      }
+      if (this.roomMoves.source(room.room_id) || this.roomMoves.destination(room.room_id)) {
+        this.db.prepare("UPDATE room_idle_watch SET idle_since_at = NULL, updated_at = ? WHERE room_id = ?").run(nowIso, room.room_id);
+        return { action: "none", reason: "ineligible" };
+      }
+
+      const episode = computeRoomIdleEpisode(this.db, room.room_id);
+      if (episode.open_goals.length === 0) {
+        this.db.prepare("DELETE FROM room_idle_watch WHERE room_id = ?").run(room.room_id);
+        return { action: "none", reason: "ineligible" };
+      }
+
+      const existing = this.db.prepare<[string], RoomIdleWatchRow>(
+        "SELECT * FROM room_idle_watch WHERE room_id = ?"
+      ).get(room.room_id);
+      const sameEpisode = Boolean(existing && existing.episode_key === episode.episode_key);
+
+      // Revalidate actual room-wide busy work and valid unexpired ownership/reservation.
+      // Queued waiting inputs suppress starting a fresh idle clock, but never suppress or reset
+      // an already-woken check's grace (preventing a wedged check from blocking its own escalation).
+      const activeBeforeWake = Boolean(input.has_queued_input) && !(sameEpisode && existing?.woken_at !== null);
+      if (input.has_busy_worker || activeBeforeWake || hasValidRoomOwnership(room, nowMs)) {
+        if (existing) {
+          if (sameEpisode && existing.woken_at !== null) {
+            // Preserve woken_at while same episode is still in progress/grace so the check's
+            // own brief pickup turn or ACK cannot reset the grace deadline.
+            this.db.prepare("UPDATE room_idle_watch SET updated_at = ? WHERE room_id = ?").run(nowIso, room.room_id);
+          } else {
+            this.db.prepare("UPDATE room_idle_watch SET idle_since_at = NULL, updated_at = ? WHERE room_id = ?").run(nowIso, room.room_id);
+          }
+        }
+        return { action: "none", reason: "busy" };
+      }
+
+      // Fresh episode (new/changed goal, resolved blocker, or substantive room work) starts a new idle clock.
+      if (!existing || !sameEpisode) {
+        this.db.prepare(`
+          INSERT INTO room_idle_watch (
+            room_id, idle_since_at, last_eval_at, episode_key,
+            woken_at, woken_agent_id, woken_event_seq,
+            wait_episode_key, wait_explained_at, wait_reason,
+            escalated_at, escalated_event_seq, updated_at
+          ) VALUES (?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?)
+          ON CONFLICT(room_id) DO UPDATE SET
+            idle_since_at = excluded.idle_since_at,
+            last_eval_at = NULL,
+            episode_key = excluded.episode_key,
+            woken_at = NULL,
+            woken_agent_id = NULL,
+            woken_event_seq = NULL,
+            wait_episode_key = CASE WHEN room_idle_watch.wait_episode_key = excluded.episode_key THEN room_idle_watch.wait_episode_key ELSE NULL END,
+            wait_explained_at = CASE WHEN room_idle_watch.wait_episode_key = excluded.episode_key THEN room_idle_watch.wait_explained_at ELSE NULL END,
+            wait_reason = CASE WHEN room_idle_watch.wait_episode_key = excluded.episode_key THEN room_idle_watch.wait_reason ELSE NULL END,
+            escalated_at = NULL,
+            escalated_event_seq = NULL,
+            updated_at = excluded.updated_at
+        `).run(room.room_id, nowIso, episode.episode_key, nowIso);
+        return { action: "none", reason: "idle_started" };
+      }
+
+      // Transitioned back to idle on the same unwoken episode -> restart continuous idle clock.
+      if (!existing.idle_since_at && existing.woken_at === null) {
+        this.db.prepare("UPDATE room_idle_watch SET idle_since_at = ?, updated_at = ? WHERE room_id = ?")
+          .run(nowIso, nowIso, room.room_id);
+        return { action: "none", reason: "idle_restarted" };
+      }
+
+      // Check continuous inactivity boundary (14:59 silent, 15:00 eligible).
+      if (existing.woken_at === null) {
+        const idleSinceMs = existing.idle_since_at ? Date.parse(existing.idle_since_at) : nowMs;
+        if (!Number.isFinite(idleSinceMs) || nowMs - idleSinceMs < checkIntervalMs) {
+          return { action: "none", reason: "below_threshold" };
+        }
+      }
+
+      // Valid durable wait disposition covering the exact current goals + open blockers -> silent 15m recheck.
+      if (existing.wait_episode_key === episode.episode_key && episode.open_blockers.length > 0) {
+        const lastEvalMs = existing.last_eval_at ? Date.parse(existing.last_eval_at) : 0;
+        if (Number.isFinite(lastEvalMs) && nowMs - lastEvalMs < checkIntervalMs) {
+          return { action: "none", reason: "below_threshold" };
+        }
+        this.db.prepare("UPDATE room_idle_watch SET last_eval_at = ?, updated_at = ? WHERE room_id = ?")
+          .run(nowIso, nowIso, room.room_id);
+        return { action: "silent_recheck", reason: "explained_wait", episode_key: episode.episode_key };
+      }
+
+      const escalateOnce = (reason: "no_eligible_lead" | "no_progress_after_wake", leadId: AgentId | null): EvaluateIdleRoomResult => {
+        if (existing.escalated_at !== null) {
+          this.db.prepare("UPDATE room_idle_watch SET last_eval_at = ?, updated_at = ? WHERE room_id = ?")
+            .run(nowIso, nowIso, room.room_id);
+          return { action: "none", reason: "already_escalated" };
+        }
+        const body = formatRoomIdleEscalationBody({
+          roomPath: room.canonical_path,
+          reason,
+          openGoals: episode.open_goals,
+          openBlockers: episode.open_blockers,
+          leadId
+        });
+        const seq = this.appendEvent({
+          room_id: room.room_id,
+          turn_id: room.turn_id,
+          event_type: "room_idle_escalated",
+          from_agent_id: null,
+          to_agent_id: null,
+          handoff: null,
+          reason,
+          created_at: nowIso,
+          payload: { body, delivery_hint: "normal" }
+        });
+        const hasKeeper = Boolean(this.designatedKeeper(room.room_id));
+        if (hasKeeper) {
+          this.queueKeeperEvent(room.room_id, seq, WORKER_HOLD_ACTOR, body);
+        }
+        this.db.prepare(`
+          UPDATE room_idle_watch
+          SET escalated_at = ?, escalated_event_seq = ?, last_eval_at = ?, updated_at = ?
+          WHERE room_id = ?
+        `).run(nowIso, seq, nowIso, nowIso, room.room_id);
+        return {
+          action: "escalated",
+          room_id: room.room_id,
+          episode_key: episode.episode_key,
+          event_seq: seq,
+          reason,
+          keeper_notified: hasKeeper
+        };
+      };
+
+      // Already woken on this episode: wait through bounded grace, then escalate once if no progress/explained wait.
+      if (existing.woken_at !== null) {
+        if (existing.escalated_at !== null) {
+          this.db.prepare("UPDATE room_idle_watch SET last_eval_at = ?, updated_at = ? WHERE room_id = ?")
+            .run(nowIso, nowIso, room.room_id);
+          return { action: "none", reason: "already_escalated" };
+        }
+        const wokenMs = Date.parse(existing.woken_at);
+        if (!Number.isFinite(wokenMs) || nowMs - wokenMs < graceMs) {
+          return { action: "none", reason: "within_grace" };
+        }
+        return escalateOnce("no_progress_after_wake", existing.woken_agent_id);
+      }
+
+      // First stall check for this episode: revalidate current liaison + live idle wakeable endpoint right at dispatch!
+      const lead = this.resolveLiaison(room.room_id, now);
+      if (!lead) {
+        return escalateOnce("no_eligible_lead", null);
+      }
+      const leadEndpointRows = this.db.prepare<
+        [string, string],
+        { transport: string; address: string; secret: string | null; host_id: string }
+      >(`
+        SELECT transport, address, secret, host_id
+        FROM member_wake_endpoints
+        WHERE room_id = ? AND agent_id = ?
+      `).all(room.room_id, lead);
+      if (leadEndpointRows.length === 0) {
+        return escalateOnce("no_eligible_lead", lead);
+      }
+      const serverEndpointRow = leadEndpointRows.find((r) => r.transport === "server");
+      let matchedServerEndpoint: IdleRoomEndpointRef | null = null;
+      if (serverEndpointRow) {
+        const ep = idleEndpointMap.get(lead);
+        if (
+          !ep ||
+          serverEndpointRow.host_id !== this.hostId ||
+          ep.endpoint_address !== serverEndpointRow.address ||
+          ep.delivery_secret !== (serverEndpointRow.secret ?? "")
+        ) {
+          return escalateOnce("no_eligible_lead", lead);
+        }
+        matchedServerEndpoint = ep;
+      } else {
+        const member = this.getMember(room.room_id, lead);
+        const usableNonServer = member && this.getMemberProcessLiveness(member) !== "gone"
+          ? leadEndpointRows.find((r) =>
+              r.host_id === this.hostId &&
+              (r.transport !== "cmux" || (member.wait_intent === "parked" && member.standby_transport === "cmux"))
+            )
+          : undefined;
+        if (!usableNonServer) {
+          return escalateOnce("no_eligible_lead", lead);
+        }
+      }
+
+      // Atomic commit: durable directed room_idle_check + wake queue + episode claim in ONE transaction!
+      const body = formatRoomIdleCheckBody(episode.open_goals, episode.open_blockers);
+      const seq = this.appendEvent({
+        room_id: room.room_id,
+        turn_id: room.turn_id,
+        event_type: "room_idle_check",
+        from_agent_id: null,
+        to_agent_id: lead,
+        handoff: null,
+        reason: "idle_room_check",
+        created_at: nowIso,
+        payload: { body, delivery_hint: "normal" }
+      });
+      this.queueStandbyWake(room.room_id, lead);
+      this.queueNativeWake(room.room_id, lead, "message", null, seq);
+      this.db.prepare(`
+        UPDATE room_idle_watch
+        SET woken_at = ?, woken_agent_id = ?, woken_event_seq = ?, last_eval_at = ?, updated_at = ?
+        WHERE room_id = ?
+      `).run(nowIso, lead, seq, nowIso, nowIso, room.room_id);
+
+      return {
+        action: "woke_lead",
+        room_id: room.room_id,
+        episode_key: episode.episode_key,
+        lead_agent_id: lead,
+        event_seq: seq,
+        endpoint: matchedServerEndpoint
+      };
+    });
+  }
+
+  /**
+   * Escalates once per episode when a committed lead idle-check wake fails
+   * definitively on dispatch, without clearing woken_at or retrying the wake.
+   */
+  recordFailedIdleWake(input: {
+    room_id: string;
+    episode_key: string;
+    lead_agent_id: AgentId | null;
+    now?: Date;
+  }): { event_seq: number; keeper_notified: boolean } | null {
+    if (!hasMapIdleWatchTable(this.db)) return null;
+    const nowIso = (input.now ?? this.now()).toISOString();
+    return this.writeTransaction(() => {
+      const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
+      if (!room || room.state === "closed" || Boolean(room.archived_at)) return null;
+      const existing = this.db.prepare<[string], RoomIdleWatchRow>(
+        "SELECT * FROM room_idle_watch WHERE room_id = ?"
+      ).get(room.room_id);
+      if (!existing || existing.episode_key !== input.episode_key || existing.escalated_at !== null) return null;
+      const episode = computeRoomIdleEpisode(this.db, room.room_id);
+      if (episode.episode_key !== input.episode_key || episode.open_goals.length === 0) return null;
+      const body = formatRoomIdleEscalationBody({
+        roomPath: room.canonical_path,
+        reason: "wake_failed",
+        openGoals: episode.open_goals,
+        openBlockers: episode.open_blockers,
+        leadId: input.lead_agent_id
+      });
+      const seq = this.appendEvent({
+        room_id: room.room_id,
+        turn_id: room.turn_id,
+        event_type: "room_idle_escalated",
+        from_agent_id: null,
+        to_agent_id: null,
+        handoff: null,
+        reason: "wake_failed",
+        created_at: nowIso,
+        payload: { body, delivery_hint: "normal" }
+      });
+      const hasKeeper = Boolean(this.designatedKeeper(room.room_id));
+      if (hasKeeper) {
+        this.queueKeeperEvent(room.room_id, seq, WORKER_HOLD_ACTOR, body);
+      }
+      this.db.prepare(`
+        UPDATE room_idle_watch
+        SET escalated_at = ?, escalated_event_seq = ?, last_eval_at = ?, updated_at = ?
+        WHERE room_id = ?
+      `).run(nowIso, seq, nowIso, nowIso, room.room_id);
+      return { event_seq: seq, keeper_notified: hasKeeper };
     });
   }
 
