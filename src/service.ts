@@ -8649,7 +8649,7 @@ export class TalkingStickService {
       return { endpoints, text: nativeText ?? text, token };
     });
     if (!reservation) return;
-    let last: NativeWakeResult = { outcome: "failed", error: "interrupt_endpoint_unavailable" };
+    let last: NativeWakeResult & { ownership_lost?: true } = { outcome: "failed", error: "interrupt_endpoint_unavailable" };
     let transport: NativeWakeTransportName | undefined;
     for (const endpoint of reservation.endpoints) {
       const current = this.getNativeWakeEndpoint(row.room_id, row.agent_id, endpoint.transport);
@@ -8663,8 +8663,12 @@ export class TalkingStickService {
       // repeat dispatches of this exact interrupt, never a later urgent event.
       if (endpoint.transport === "codex_queue") this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = 'steering' WHERE token = ?").run(reservation.token);
       last = await this.deliverWakeEndpoint(endpoint, reservation.text, true, false, reservation.token);
-      if (endpoint.transport === "codex_queue") this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = ?, recovery_checked_at = NULL WHERE token = ? AND delivery_mode = 'steering'")
-        .run(last.outcome === "steered" ? "steered" : last.outcome === "ambiguous" ? "uncertain" : null, reservation.token);
+      if (last.ownership_lost) {
+        this.db.prepare(`UPDATE interrupt_deliveries SET status = 'skipped', error = 'interrupt_ownership_lost', attempted_at = ?
+          WHERE room_id = ? AND agent_id = ? AND event_seq = ? AND status = 'dispatching'`)
+          .run(this.now().toISOString(), ...key);
+        return;
+      }
       transport = endpoint.transport;
       if (last.outcome !== "failed") break;
       if (this.getNativeWakeEndpoint(row.room_id, row.agent_id, endpoint.transport)?.generation !== endpoint.generation) {
@@ -8997,10 +9001,8 @@ export class TalkingStickService {
           .run(roomId, agentId, batchId);
       }
       const result = await this.deliverWakeEndpoint(endpoint, text, false, steer, batchId);
-      if (steer && endpoint.transport === "codex_queue") {
-        const mode = result.outcome === "steered" ? "steered"
-          : result.outcome === "ambiguous" ? "uncertain" : null;
-        this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = ?, recovery_checked_at = NULL WHERE token = ? AND delivery_mode = 'steering'").run(mode, batchId);
+      if (result.ownership_lost) {
+        return { dispatched: true, outcome: "skipped", includesTarget };
       }
       const storedOutcome = result.outcome === "steered" ? "woken"
         : steer && endpoint.transport === "codex_queue" && result.outcome === "ambiguous" ? "queued" : result.outcome;
@@ -9231,9 +9233,12 @@ export class TalkingStickService {
     return [roomId, agentId, newest, ...endpoints.map((row) => `${row.transport}:${row.generation}`).sort()].join("|");
   }
 
-  private async deliverWakeEndpoint(endpoint: NativeWakeEndpointRow, text: string, interrupt = false, steer = false, deliveryToken?: string): Promise<NativeWakeResult> {
+  private async deliverWakeEndpoint(endpoint: NativeWakeEndpointRow, text: string, interrupt = false, steer = false, deliveryToken?: string): Promise<NativeWakeResult & { ownership_lost?: true }> {
     const { room_id: roomId, agent_id: agentId } = endpoint;
     let result: NativeWakeResult;
+    let tentativeSteerTarget: { turnId: string; stamp: string } | null = null;
+    let acquiredQueueHold = false;
+    let ownershipLost = false;
     try {
       if (endpoint.transport === "cmux") {
         const address = JSON.parse(endpoint.address) as { workspace_id: string; surface_id: string };
@@ -9247,7 +9252,6 @@ export class TalkingStickService {
         const member = this.getMember(roomId, agentId);
         const startQueued = endpoint.transport === "codex_queue" &&
           !!member && this.getMemberProcessLiveness(member) === "alive";
-        let tentativeSteerTarget: { turnId: string; stamp: string } | null = null;
         result = this.nativeWakeTransport ? await this.nativeWakeTransport.deliver({
           transport: endpoint.transport, address: endpoint.address, secret: endpoint.secret, text, interrupt,
           steer,
@@ -9256,40 +9260,42 @@ export class TalkingStickService {
             ? { queue_correlation: { token: deliveryToken, expected_text: text } } : {}),
           ...(deliveryToken && endpoint.transport === "codex_queue" ? {
             on_queue: () => {
-              if (tentativeSteerTarget) {
-                return Boolean(this.db.prepare(`UPDATE native_delivery_batches
-                  SET delivery_mode = 'codex_queue_held', target_turn_id = NULL, recovery_checked_at = NULL
-                  WHERE token = ? AND room_id = ? AND agent_id = ?
-                    AND delivery_mode = 'steering'
-                    AND target_turn_id = ?
-                    AND recovery_checked_at = ?
-                    AND acknowledged_at IS NULL AND EXISTS (
-                      SELECT 1 FROM member_wake_endpoints e WHERE e.room_id = ? AND e.agent_id = ?
-                        AND e.transport = 'codex_queue' AND e.harness_session_id = ? AND e.host_id = ? AND e.generation = ?
-                        AND (e.batch_id = ? OR EXISTS (SELECT 1 FROM interrupt_deliveries i
-                          WHERE i.delivery_token = ? AND i.status = 'dispatching')))`)
-                  .run(
-                    deliveryToken, roomId, agentId,
-                    tentativeSteerTarget.turnId, tentativeSteerTarget.stamp,
-                    roomId, agentId, endpoint.harness_session_id, endpoint.host_id, endpoint.generation,
-                    deliveryToken, deliveryToken
-                  ).changes);
-              }
-              return Boolean(this.db.prepare(`UPDATE native_delivery_batches
-                SET delivery_mode = 'codex_queue_held'
-                WHERE token = ? AND room_id = ? AND agent_id = ?
-                  AND (delivery_mode IS NULL OR delivery_mode = 'steering')
-                  AND target_turn_id IS NULL
-                  AND acknowledged_at IS NULL AND EXISTS (
-                    SELECT 1 FROM member_wake_endpoints e WHERE e.room_id = ? AND e.agent_id = ?
-                      AND e.transport = 'codex_queue' AND e.harness_session_id = ? AND e.host_id = ? AND e.generation = ?
-                      AND (e.batch_id = ? OR EXISTS (SELECT 1 FROM interrupt_deliveries i
-                        WHERE i.delivery_token = ? AND i.status = 'dispatching')))`)
-                .run(
-                  deliveryToken, roomId, agentId,
-                  roomId, agentId, endpoint.harness_session_id, endpoint.host_id, endpoint.generation,
-                  deliveryToken, deliveryToken
-                ).changes);
+              const acquired = tentativeSteerTarget
+                ? Boolean(this.db.prepare(`UPDATE native_delivery_batches
+                    SET delivery_mode = 'codex_queue_held', target_turn_id = NULL, recovery_checked_at = NULL
+                    WHERE token = ? AND room_id = ? AND agent_id = ?
+                      AND delivery_mode = 'steering'
+                      AND target_turn_id = ?
+                      AND recovery_checked_at = ?
+                      AND acknowledged_at IS NULL AND EXISTS (
+                        SELECT 1 FROM member_wake_endpoints e WHERE e.room_id = ? AND e.agent_id = ?
+                          AND e.transport = 'codex_queue' AND e.harness_session_id = ? AND e.host_id = ? AND e.generation = ?
+                          AND (e.batch_id = ? OR EXISTS (SELECT 1 FROM interrupt_deliveries i
+                            WHERE i.delivery_token = ? AND i.status = 'dispatching')))`)
+                    .run(
+                      deliveryToken, roomId, agentId,
+                      tentativeSteerTarget.turnId, tentativeSteerTarget.stamp,
+                      roomId, agentId, endpoint.harness_session_id, endpoint.host_id, endpoint.generation,
+                      deliveryToken, deliveryToken
+                    ).changes)
+                : Boolean(this.db.prepare(`UPDATE native_delivery_batches
+                    SET delivery_mode = 'codex_queue_held'
+                    WHERE token = ? AND room_id = ? AND agent_id = ?
+                      AND (delivery_mode IS NULL OR delivery_mode = 'steering')
+                      AND target_turn_id IS NULL
+                      AND acknowledged_at IS NULL AND EXISTS (
+                        SELECT 1 FROM member_wake_endpoints e WHERE e.room_id = ? AND e.agent_id = ?
+                          AND e.transport = 'codex_queue' AND e.harness_session_id = ? AND e.host_id = ? AND e.generation = ?
+                          AND (e.batch_id = ? OR EXISTS (SELECT 1 FROM interrupt_deliveries i
+                            WHERE i.delivery_token = ? AND i.status = 'dispatching')))`)
+                    .run(
+                      deliveryToken, roomId, agentId,
+                      roomId, agentId, endpoint.harness_session_id, endpoint.host_id, endpoint.generation,
+                      deliveryToken, deliveryToken
+                    ).changes);
+              if (acquired) acquiredQueueHold = true;
+              else ownershipLost = true;
+              return acquired;
             }
           } : {}),
           ...(deliveryToken && endpoint.transport === "codex_queue" && (steer || interrupt) ? {
@@ -9306,14 +9312,23 @@ export class TalkingStickService {
               const current = this.getNativeWakeEndpoint(roomId, agentId, endpoint.transport);
               if (current?.generation !== endpoint.generation ||
                   current.harness_session_id !== endpoint.harness_session_id ||
-                  current.host_id !== endpoint.host_id) return false;
+                  current.host_id !== endpoint.host_id) {
+                ownershipLost = true;
+                return false;
+              }
               const batch = this.db.prepare("SELECT acknowledged_at FROM native_delivery_batches WHERE token = ?")
                 .get(deliveryToken) as { acknowledged_at: string | null } | undefined;
-              if (!batch || batch.acknowledged_at) return false;
+              if (!batch || batch.acknowledged_at) {
+                ownershipLost = true;
+                return false;
+              }
               if (interrupt) {
                 const held = this.db.prepare("SELECT 1 FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND delivery_token = ? AND status = 'dispatching'")
                   .get(roomId, agentId, deliveryToken);
-                if (!held) return false;
+                if (!held) {
+                  ownershipLost = true;
+                  return false;
+                }
               }
               // A wait subprocess may have received the data while its model
               // is busy. Still steer this active turn; never queue it later.
@@ -9327,7 +9342,10 @@ export class TalkingStickService {
                   AND target_turn_id IS NULL
                   AND acknowledged_at IS NULL`)
                 .run(turnId, stamp, deliveryToken, roomId, agentId);
-              if (stamped.changes !== 1) return false;
+              if (stamped.changes !== 1) {
+                ownershipLost = true;
+                return false;
+              }
               tentativeSteerTarget = { turnId, stamp };
               return true;
             }
@@ -9338,9 +9356,38 @@ export class TalkingStickService {
     } catch {
       result = { outcome: "ambiguous", error: "wake_delivery_unconfirmed" };
     }
-    if (deliveryToken && endpoint.transport === "codex_queue" && result.outcome === "failed") {
-      this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = NULL WHERE token = ? AND delivery_mode = 'codex_queue_held'")
-        .run(deliveryToken);
+    if (deliveryToken && endpoint.transport === "codex_queue" && !ownershipLost) {
+      if (acquiredQueueHold) {
+        if (result.outcome === "failed") {
+          this.db.prepare(`UPDATE native_delivery_batches SET delivery_mode = NULL
+            WHERE token = ? AND room_id = ? AND agent_id = ?
+              AND delivery_mode = 'codex_queue_held' AND target_turn_id IS NULL AND acknowledged_at IS NULL`)
+            .run(deliveryToken, roomId, agentId);
+        }
+      } else if (steer || interrupt) {
+        const mode = result.outcome === "steered" ? "steered"
+          : result.outcome === "ambiguous" ? "uncertain" : null;
+        const steerTarget = tentativeSteerTarget as { turnId: string; stamp: string } | null;
+        const finalized = steerTarget
+          ? this.db.prepare(`UPDATE native_delivery_batches
+              SET delivery_mode = ?,
+                  target_turn_id = CASE WHEN ? IS NULL THEN NULL ELSE target_turn_id END,
+                  recovery_checked_at = NULL
+              WHERE token = ? AND room_id = ? AND agent_id = ?
+                AND delivery_mode = 'steering'
+                AND target_turn_id = ?
+                AND recovery_checked_at = ?
+                AND acknowledged_at IS NULL`)
+              .run(mode, mode, deliveryToken, roomId, agentId, steerTarget.turnId, steerTarget.stamp)
+          : this.db.prepare(`UPDATE native_delivery_batches
+              SET delivery_mode = ?, recovery_checked_at = NULL
+              WHERE token = ? AND room_id = ? AND agent_id = ?
+                AND delivery_mode = 'steering'
+                AND target_turn_id IS NULL
+                AND acknowledged_at IS NULL`)
+              .run(mode, deliveryToken, roomId, agentId);
+        if (finalized.changes !== 1) ownershipLost = true;
+      }
     }
     // Even injected transports must not leak raw errors through public JSON.
     const safeError = result.error && [
@@ -9354,6 +9401,7 @@ export class TalkingStickService {
       ? result.turn_id.trim() : undefined;
     return { outcome: result.outcome, ...(safeError ? { error: safeError } : {}),
       ...(safeTurnId ? { turn_id: safeTurnId } : {}),
+      ...(ownershipLost ? { ownership_lost: true as const } : {}),
       ...(result.detail ? { detail: result.detail } : {}), ...(result.local && result.outcome === "failed" ? { local: true } : {}) };
   }
 

@@ -142,11 +142,21 @@ export function readCodexTurnBaseline(
   });
 }
 
+function validateUserMessageItem(item: Record<string, unknown>): boolean {
+  if (!Array.isArray(item.content)) return false;
+  for (const part of item.content) {
+    if (!isRecord(part) || typeof part.type !== "string" || !part.type) return false;
+    if (part.type === "text" && typeof part.text !== "string") return false;
+  }
+  return true;
+}
+
 function validateFullTurnItems(record: Record<string, unknown>): unknown[] | null {
   if (record.itemsView !== "full") return null;
   if (!Array.isArray(record.items)) return null;
   for (const item of record.items) {
     if (!isRecord(item) || typeof item.type !== "string" || !item.type) return null;
+    if (item.type === "userMessage" && !validateUserMessageItem(item)) return null;
   }
   return record.items;
 }

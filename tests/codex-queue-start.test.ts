@@ -275,6 +275,22 @@ test("auto-drain correlation rejects unrelated, wrapped, multi-item, duplicate, 
       ]
     },
     {
+      name: "exact full match alongside full neighbor missing userMessage content",
+      baseline: { kind: "empty" },
+      data: [
+        { id: "t1", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: expectedText }] }] },
+        { id: "other", status: "completed", itemsView: "full", items: [{ type: "userMessage" }] }
+      ]
+    },
+    {
+      name: "exact full match alongside full neighbor with malformed text part",
+      baseline: { kind: "empty" },
+      data: [
+        { id: "t1", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: expectedText }] }] },
+        { id: "other", status: "completed", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text" }] }] }
+      ]
+    },
+    {
       name: "repeated same turn id in page",
       baseline: { kind: "empty" },
       data: [

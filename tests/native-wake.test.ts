@@ -1052,11 +1052,11 @@ test("G34: queue confirmation never overwrites an existing target_turn_id, never
   expect(envelope(nativeRequests.at(-1)!).events.map((e) => e.payload?.body)).toContain("urgent escalation");
 });
 
-test("G34: tentative steer pin cleanup is scoped to this call's unchanged steering claim; ambiguous steer retains target", async () => {
+test("G34: tentative steer pin cleanup is scoped to this call's unchanged steering claim; lost ownership skips cleanly; ordinary spawn failure releases own hold", async () => {
   type DbLike = { prepare(sql: string): { get(...args: unknown[]): unknown; run(...args: unknown[]): unknown } };
-  let step: "steer_reject_fallback" | "steer_stamp_drift" | "steer_ambiguous" = "steer_reject_fallback";
+  let step: "steer_reject_fallback" | "steer_stamp_drift" | "steer_held_drift" | "interrupt_drift" | "ordinary_spawn_failure" | "steer_ambiguous" = "steer_reject_fallback";
   let onQueueCalled = false;
-  const { service, project, nativeRequests } = harness({
+  const { service, project, nativeRequests, cmuxRequests } = harness({
     native: (request) => {
       onQueueCalled = false;
       if (step === "steer_reject_fallback") {
@@ -1067,7 +1067,7 @@ test("G34: tentative steer pin cleanup is scoped to this call's unchanged steeri
         return { outcome: "woken", turn_id: "turn-queued-after-reject-2" };
       }
       if (step === "steer_stamp_drift") {
-        // If stamp/target changed before on_queue, admission MUST fail closed with zero queue write and prior target retained.
+        // If stamp changed before on_queue, admission fails closed and post-return completion leaves the other claim untouched.
         expect(request.on_steer_target?.("turn-dead-3")).toBe(true);
         const token = envelope(request).delivery_token;
         (service as unknown as { db: DbLike }).db
@@ -1076,6 +1076,32 @@ test("G34: tentative steer pin cleanup is scoped to this call's unchanged steeri
         onQueueCalled = true;
         expect(request.on_queue?.()).toBe(false);
         return { outcome: "failed", error: "native_wake_unavailable", local: true };
+      }
+      if (step === "steer_held_drift") {
+        // If another owner moved the batch to codex_queue_held during drift, this call MUST NOT clear that held fence.
+        expect(request.on_steer_target?.("turn-dead-5")).toBe(true);
+        const token = envelope(request).delivery_token;
+        (service as unknown as { db: DbLike }).db
+          .prepare("UPDATE native_delivery_batches SET delivery_mode = 'codex_queue_held', recovery_checked_at = ? WHERE token = ?")
+          .run("2000-01-01T00:00:00.000Z", token);
+        onQueueCalled = true;
+        expect(request.on_queue?.()).toBe(false);
+        return { outcome: "failed", error: "native_wake_unavailable", local: true };
+      }
+      if (step === "interrupt_drift") {
+        expect(request.on_steer_target?.("turn-int-6")).toBe(true);
+        const token = envelope(request).delivery_token;
+        (service as unknown as { db: DbLike }).db
+          .prepare("UPDATE native_delivery_batches SET delivery_mode = 'codex_queue_held', recovery_checked_at = ? WHERE token = ?")
+          .run("2001-01-01T00:00:00.000Z", token);
+        onQueueCalled = true;
+        expect(request.on_queue?.()).toBe(false);
+        return { outcome: "failed", error: "native_wake_unavailable", local: true };
+      }
+      if (step === "ordinary_spawn_failure") {
+        onQueueCalled = true;
+        expect(request.on_queue?.()).toBe(true);
+        return { outcome: "failed", error: "codex_thread_not_found" };
       }
       // Ambiguous steer: retains T, NEVER calls on_queue.
       expect(request.on_steer_target?.("turn-ambig-4")).toBe(true);
@@ -1088,9 +1114,16 @@ test("G34: tentative steer pin cleanup is scoped to this call's unchanged steeri
     room_id: roomId, agent_id: "codex:dd", transport: "codex_queue",
     address: "thread-d", secret: null, harness_session_id: "thread-d", host_id: HOST
   });
+  service.registerNativeWakeEndpoint({
+    room_id: roomId, agent_id: "codex:dd", transport: "cmux",
+    address: JSON.stringify({ workspace_id: "ws-d", surface_id: "sf-d" }), secret: null, harness_session_id: "thread-d", host_id: HOST
+  });
   const readBatch = (token: string) => (service as unknown as { db: DbLike }).db
-    .prepare("SELECT delivery_mode, target_turn_id FROM native_delivery_batches WHERE token = ?")
-    .get(token) as { delivery_mode: string | null; target_turn_id: string | null };
+    .prepare("SELECT delivery_mode, target_turn_id, recovery_checked_at FROM native_delivery_batches WHERE token = ?")
+    .get(token) as { delivery_mode: string | null; target_turn_id: string | null; recovery_checked_at: string | null };
+  const readEndpoint = () => (service as unknown as { db: DbLike }).db
+    .prepare("SELECT last_status, last_error, batch_id, awaiting_wait, wake_pending FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'codex_queue'")
+    .get(roomId, "codex:dd") as { last_status: string | null; last_error: string | null; batch_id: string | null; awaiting_wait: number; wake_pending: number };
 
   // 1. Definite rejection after on_steer_target clears only that tentative pin and records the confirmed queue turn.
   const fallback = await service.sendMessageAndWake({
@@ -1101,21 +1134,70 @@ test("G34: tentative steer pin cleanup is scoped to this call's unchanged steeri
     delivery_status: "endpoint", delivery_state: "woken", delivery_turn_id: "turn-queued-after-reject-2"
   });
   const tok1 = envelope(nativeRequests.at(-1)!).delivery_token;
-  expect(readBatch(tok1)).toEqual({ delivery_mode: "codex_queue_held", target_turn_id: "turn-queued-after-reject-2" });
+  expect(readBatch(tok1)).toEqual({ delivery_mode: "codex_queue_held", target_turn_id: "turn-queued-after-reject-2", recovery_checked_at: null });
   service.acknowledgeNativeDelivery({ agent_id: "codex:dd", token: tok1, harness_session_id: "thread-d", host_id: HOST });
 
-  // 2. Changed capture stamp fails on_queue admission with prior target untouched.
+  // 2. Changed capture stamp fails on_queue admission AND preserves mode, target, stamp, and endpoint untouched (no fallback/rearm).
   step = "steer_stamp_drift";
   const drifted = await service.sendMessageAndWake({
     agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:dd", body: "drifted stamp"
   });
   expect(onQueueCalled).toBe(true);
   expect(drifted.delivery_turn_id).toBeUndefined();
+  expect(cmuxRequests).toHaveLength(0);
   const tok2 = envelope(nativeRequests.at(-1)!).delivery_token;
-  expect(readBatch(tok2).target_turn_id).toBe("turn-dead-3");
+  expect(readBatch(tok2)).toEqual({
+    delivery_mode: "steering", target_turn_id: "turn-dead-3", recovery_checked_at: "1999-01-01T00:00:00.000Z"
+  });
+  expect(readEndpoint()).toEqual({
+    last_status: "queued", last_error: null, batch_id: tok2, awaiting_wait: 1, wake_pending: 0
+  });
   service.acknowledgeNativeDelivery({ agent_id: "codex:dd", token: tok2, harness_session_id: "thread-d", host_id: HOST });
 
-  // 3. Ambiguous steer retains target_turn_id and never calls on_queue.
+  // 3. Mode shifted to codex_queue_held during drift preserves that held fence and endpoint untouched.
+  step = "steer_held_drift";
+  await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:dd", body: "drifted to held"
+  });
+  expect(onQueueCalled).toBe(true);
+  expect(cmuxRequests).toHaveLength(0);
+  const tokHeld = envelope(nativeRequests.at(-1)!).delivery_token;
+  expect(readBatch(tokHeld)).toEqual({
+    delivery_mode: "codex_queue_held", target_turn_id: "turn-dead-5", recovery_checked_at: "2000-01-01T00:00:00.000Z"
+  });
+  expect(readEndpoint()).toEqual({
+    last_status: "queued", last_error: null, batch_id: tokHeld, awaiting_wait: 1, wake_pending: 0
+  });
+  service.acknowledgeNativeDelivery({ agent_id: "codex:dd", token: tokHeld, harness_session_id: "thread-d", host_id: HOST });
+
+  // 4. Interrupt path losing ownership also skips cleanly without touching another claim or falling back to cmux.
+  step = "interrupt_drift";
+  const interrupted = await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:dd", body: "interrupt drift", delivery_hint: "interrupt"
+  });
+  expect(onQueueCalled).toBe(true);
+  expect(cmuxRequests).toHaveLength(0);
+  const tokInt = envelope(nativeRequests.at(-1)!).delivery_token;
+  expect(readBatch(tokInt)).toEqual({
+    delivery_mode: "codex_queue_held", target_turn_id: "turn-int-6", recovery_checked_at: "2001-01-01T00:00:00.000Z"
+  });
+  const intRow = (service as unknown as { db: DbLike }).db
+    .prepare("SELECT status, error FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND event_seq = ?")
+    .get(roomId, "codex:dd", interrupted.event_seq) as { status: string; error: string | null };
+  expect(intRow).toEqual({ status: "skipped", error: "interrupt_ownership_lost" });
+  service.acknowledgeNativeDelivery({ agent_id: "codex:dd", token: tokInt, harness_session_id: "thread-d", host_id: HOST });
+
+  // 5. Ordinary definite spawn failure after acquiring THIS call's hold still releases its own codex_queue_held fence.
+  step = "ordinary_spawn_failure";
+  await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:dd", body: "ordinary spawn fail"
+  });
+  expect(onQueueCalled).toBe(true);
+  const tokFail = envelope(nativeRequests.at(-1)!).delivery_token;
+  expect(readBatch(tokFail)).toEqual({ delivery_mode: null, target_turn_id: null, recovery_checked_at: null });
+  service.acknowledgeNativeDelivery({ agent_id: "codex:dd", token: tokFail, harness_session_id: "thread-d", host_id: HOST });
+
+  // 6. Ambiguous steer retains target_turn_id and never calls on_queue.
   step = "steer_ambiguous";
   const ambig = await service.sendMessageAndWake({
     agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:dd", body: "ambiguous steer"
@@ -1124,7 +1206,7 @@ test("G34: tentative steer pin cleanup is scoped to this call's unchanged steeri
   expect(ambig).toMatchObject({ delivery_status: "endpoint", delivery_state: "ambiguous" });
   expect(ambig.delivery_turn_id).toBeUndefined();
   const tok3 = envelope(nativeRequests.at(-1)!).delivery_token;
-  expect(readBatch(tok3)).toEqual({ delivery_mode: "uncertain", target_turn_id: "turn-ambig-4" });
+  expect(readBatch(tok3)).toEqual({ delivery_mode: "uncertain", target_turn_id: "turn-ambig-4", recovery_checked_at: null });
 });
 
 test.each(["manual", "cmux"] as const)("a %s receipt does not credit a failed Codex queue", async (transport) => {
