@@ -26,6 +26,17 @@ const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
 // Claude reports the session it was given, unless a test asks for another.
 const session = mode === "foreign-session" ? "33333333-3333-4333-8333-333333333333" : flag("--resume") ?? flag("--session-id");
+const fixtureModels = process.env.FIXTURE_MODELS ? JSON.parse(process.env.FIXTURE_MODELS) : null;
+const resolveFixtureModel = (specifier) => {
+  if (!fixtureModels) return specifier ?? null;
+  if (!specifier || specifier === "default") {
+    const def = fixtureModels.find((entry) => entry.value === "default");
+    return def?.resolvedModel ?? null;
+  }
+  const found = fixtureModels.find((entry) => entry.value === specifier || entry.resolvedModel === specifier);
+  return found?.resolvedModel ?? specifier;
+};
+let activeModel = process.env.FIXTURE_INITIAL_MODEL || resolveFixtureModel(flag("--model"));
 let busy = false;
 let pendingTool = null;
 const result = (subtype, extra = {}) => { busy = false;
@@ -36,7 +47,40 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (message.type === "control_request") {
     if (message.request.subtype === "initialize") {
       if (mode === "hang-init") return;
-      return out({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: { pid: process.pid } } });
+      return out({ type: "control_response", response: { subtype: "success", request_id: message.request_id,
+        response: { pid: process.pid, ...(fixtureModels ? { models: fixtureModels } : {}) } } });
+    }
+    if (message.request.subtype === "set_model") {
+      const setMode = process.env.FIXTURE_SET_MODEL_MODE ?? "";
+      const finishSetModel = () => {
+        if (setMode === "reject") {
+          return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "model rejected" } });
+        }
+        if (setMode === "mismatch") {
+          activeModel = "claude-wrong-1-0";
+          return out({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: { model: activeModel } } });
+        }
+        if (setMode === "unreadable") {
+          return out({ type: "control_response", response: { request_id: message.request_id } });
+        }
+        const requested = message.request.model;
+        if (fixtureModels && requested !== "default" && requested !== null && !fixtureModels.some((e) => e.value === requested)) {
+          return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "unknown model" } });
+        }
+        activeModel = resolveFixtureModel(requested) || requested || activeModel;
+        return out({ type: "control_response", response: { subtype: "success", request_id: message.request_id, response: { model: activeModel } } });
+      };
+      if (setMode === "hang") return;
+      if (process.env.FIXTURE_SET_MODEL_GATE && !fs.existsSync(process.env.FIXTURE_SET_MODEL_GATE)) {
+        const gate = setInterval(() => {
+          if (!fs.existsSync(process.env.FIXTURE_SET_MODEL_GATE)) return;
+          clearInterval(gate);
+          finishSetModel();
+        }, 10);
+        gate.unref();
+        return;
+      }
+      return finishSetModel();
     }
     if (message.request.subtype === "interrupt") {
       if (mode === "interrupt-rejected") return out({ type: "control_response", response: { subtype: "error", request_id: message.request_id, error: "not accepted" } });
@@ -99,7 +143,42 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (message.type !== "user") return;
   busy = true;
-  out({ type: "system", subtype: "init", session_id: session, apiKeySource: mode === "init-api-key" ? "ANTHROPIC_API_KEY" : "none" });
+  const promptText = message.message?.content ?? "";
+  out({ type: "system", subtype: "init", session_id: session,
+    ...(activeModel ? { model: activeModel } : {}),
+    apiKeySource: mode === "init-api-key" ? "ANTHROPIC_API_KEY" : "none" });
+  if (promptText === "subagent") {
+    out({ type: "assistant", session_id: session, parent_tool_use_id: null,
+      message: { model: activeModel || "claude-sonnet-5-5", content: [{ type: "text", text: "main" }] } });
+    out({ type: "assistant", session_id: session, parent_tool_use_id: "toolu_task_1",
+      message: { model: "claude-haiku-5-5", content: [{ type: "text", text: "subagent" }] } });
+    return result("success", {
+      result: "ok",
+      modelUsage: { [activeModel || "claude-sonnet-5-5"]: { inputTokens: 10 }, "claude-haiku-5-5": { inputTokens: 5 } }
+    });
+  }
+  if (promptText === "synthetic-only") {
+    out({ type: "assistant", session_id: session, parent_tool_use_id: null,
+      message: { model: "<synthetic>", content: [{ type: "text", text: "synthetic" }] } });
+    return result("success", { result: "ok" });
+  }
+  if (promptText === "mixed-top-level") {
+    out({ type: "assistant", session_id: session, parent_tool_use_id: null,
+      message: { model: "claude-sonnet-5-5", content: [{ type: "text", text: "part1" }] } });
+    out({ type: "assistant", session_id: session, parent_tool_use_id: null,
+      message: { model: "claude-opus-5-5", content: [{ type: "text", text: "part2" }] } });
+    return result("success", { result: "ok" });
+  }
+  if (promptText === "unobserved") {
+    out({ type: "assistant", session_id: session, parent_tool_use_id: null,
+      message: { content: [{ type: "text", text: "no model field" }] } });
+    return result("success", { result: "ok" });
+  }
+  if (promptText === "normal-turn") {
+    out({ type: "assistant", session_id: session, parent_tool_use_id: null,
+      message: { ...(activeModel ? { model: activeModel } : {}), content: [{ type: "text", text: "ok" }] } });
+    return result("success", { result: "ok" });
+  }
   if (mode === "steer-gated" && message.message.content === "fixture hold turn") {
     const gate = setInterval(() => {
       if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;

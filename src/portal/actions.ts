@@ -23,7 +23,7 @@ import { ServerStore, serverDatabasePath } from "../server/state.js";
 import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
 import { readServerOwnerLock } from "../server/daemon.js";
 import { systemProcessLiveness } from "../server/run.js";
-import { requestWorkerModelChange, type WorkerModelActionMode } from "../server/worker-model.js";
+import { requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
@@ -664,14 +664,22 @@ export class PortalActions {
       }
       const state = inspectServerState(this.dataDir);
       if (state.kind !== "ready") throw new ProtocolError("invalid_input", "Worker state is unavailable.");
-      const lockPath = `${state.root.dir}/owner.lock`;
-      const owner = readServerOwnerLock(lockPath);
-      if (typeof owner === "object" && systemProcessLiveness()(owner.pid, owner.process_started_at) === "alive" &&
-          !(owner.capabilities ?? []).includes("worker_model")) {
-        throw new ProtocolError("daemon_upgrade_required", "Restart the rooms server to enable live worker model switching.");
-      }
       const store = new ServerStore(serverDatabasePath(state.root.dir));
       try {
+        const targetWorker = store.worker(input.args.worker_id);
+        const targetSpec = targetWorker ? JSON.parse(targetWorker.spec_json) as WorkerSpec : null;
+        const requiredCap = targetSpec ? requiredModelCapability(targetSpec.harness) : "worker_model";
+        const lockPath = `${state.root.dir}/owner.lock`;
+        const owner = readServerOwnerLock(lockPath);
+        if (typeof owner === "object" && systemProcessLiveness()(owner.pid, owner.process_started_at) === "alive" &&
+            !(owner.capabilities ?? []).includes(requiredCap)) {
+          throw new ProtocolError(
+            "daemon_upgrade_required",
+            targetSpec?.harness === "claude"
+              ? "Restart the rooms server to enable live Claude model switching."
+              : "Restart the rooms server to enable live worker model switching."
+          );
+        }
         return requestWorkerModelChange(store, {
           worker_id: input.args.worker_id,
           model: input.args.model,

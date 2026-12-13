@@ -11,11 +11,17 @@ export interface WorkerModelOption {
   label: string;
   description?: string;
   is_default?: boolean;
+  /** Concrete resolved model id when `id` is an alias or variant specifier. */
+  resolved_model?: string | null;
 }
 
 /** Live model catalog and effective default observed from a harness without prompting. */
 export interface WorkerModelCatalog {
   models: WorkerModelOption[];
+  /**
+   * Concrete resolved default model for display and response comparison.
+   * Never sent directly as a Claude specifier (Claude resets use literal "default").
+   */
   default_model: string | null;
   fetched_at: string;
 }
@@ -59,6 +65,16 @@ export interface WorkerSpec {
    * for example passing a proven effective default to `thread/resume` during reset.
    */
   model_override?: string;
+  /**
+   * Transient per-start flag indicating an explicit pending reset-to-default
+   * startup override (never persisted in spec_json).
+   */
+  model_override_reset?: boolean;
+  /**
+   * Transient concrete resolved model pinned when a startup override was
+   * requested, so startup revalidation can detect catalog alias/default drift.
+   */
+  expected_resolved_model?: string | null;
   permissions: WorkerPermissions;
   /** Resume this native session; a worker that cannot resume is held, never restarted fresh. */
   resume_session_id?: string;
@@ -217,7 +233,7 @@ export type WorkerEvent =
   /** The harness settled a pending request itself, such as Codex's serverRequest/resolved after an interrupt. */
   | { type: "approval_resolved"; native_request_id: string }
   /** wrong_auth_mode: the harness is signed in with an API key, not a subscription; the server holds it. */
-  | { type: "state"; state: "idle" | "awaiting_input" | "auth_required" | "wrong_auth_mode" | "disconnected" }
+  | { type: "state"; state: "idle" | "busy" | "awaiting_input" | "auth_required" | "wrong_auth_mode" | "disconnected" }
   | { type: "resume_failed" }
   | { type: "request_refused"; method: string }
   /** The harness broke its protocol, such as naming another session: the server holds the worker. */
@@ -272,6 +288,16 @@ export interface WorkerHandle {
    * without interrupting an active turn or restarting the process.
    */
   setNextTurnModel?(model: string | null): void;
+  /**
+   * Applies a model change immediately on an idle running generation via a native
+   * control request (e.g. Claude Code `set_model`) without restarting.
+   */
+  setModel?(input: { model: string | null }): Promise<
+    | { status: "applied"; model: string }
+    | { status: "busy"; error?: string }
+    | { status: "rejected"; error: string }
+    | { status: "uncertain"; error: string }
+  >;
   /** Reads the harness's live model catalog and effective default without prompting or restarting. */
   refreshModelCatalog?(): Promise<WorkerModelCatalog>;
   /** Stdin EOF, then the process group, then SIGKILL after the grace. */

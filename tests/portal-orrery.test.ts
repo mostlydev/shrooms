@@ -5625,3 +5625,119 @@ test("Orrery pins worker fence, choice, mode, and default during model confirmat
   });
   await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "restart_same_session" }, request_id: "m-pin-1" });
 });
+
+test("Orrery supports managed Claude workers and keepers, keeps exact [1m] specifiers without inferring aliases, and invalidates on alias resolved_model drift", async () => {
+  const makeClaudeModel = (overrides: Record<string, unknown> = {}) => ({
+    worker_id: "w-claude",
+    configured: null,
+    thread: "claude-opus-5-5",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "claude-opus-5-5",
+    choices: [
+      { id: "opus", label: "Opus (claude-opus-5-5)", is_default: false, resolved_model: "claude-opus-5-5" },
+      { id: "claude-fable-5-2[1m]", label: "Fable (claude-fable-5-2)", is_default: false, resolved_model: "claude-fable-5-2" },
+      { id: "sonnet", label: "Sonnet (claude-sonnet-5-5)", is_default: false, resolved_model: "claude-sonnet-5-5" }
+    ],
+    catalog_fetched_at: "2026-12-13T06:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", label: "Now", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: null,
+    fence: "fence-claude-1",
+    revision: 0,
+    ...overrides
+  });
+
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  const roomWithClaude = (model: Record<string, unknown>) => ({
+    ...baseRoom,
+    agents: baseRoom.agents.map((a: Record<string, unknown>) =>
+      a.id === "claude:1a2b9f00" ? { ...a, worker_id: "w-claude", model } : a
+    )
+  });
+  snapshot.rooms[0] = roomWithClaude(makeClaudeModel()) as typeof baseRoom;
+
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+
+  // With configured: null and thread: claude-opus-5-5, initial select chooses Harness default (never infers "opus").
+  const sel = t.byKey("member-model:claude:1a2b9f00:model")!;
+  expect(sel.value).toBe("__shrooms_default__");
+  const preview = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-preview"))[0]!;
+  expect(preview._text).toBe("Changes the thread now · same session · no restart");
+
+  // Select "sonnet" + restart_same_session, enter confirm, then drift sonnet's resolved_model on re-render -> invalidates with ZERO dispatch!
+  sel.value = "sonnet";
+  t.fire(sel, "change", {});
+  await sleep(10);
+  const modeSel = t.byKey("member-model:claude:1a2b9f00:mode")!;
+  modeSel.value = "restart_same_session";
+  t.fire(modeSel, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:claude:1a2b9f00:apply")!);
+  expect(t.byKey("member-model:claude:1a2b9f00:confirm")).toBeDefined();
+
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    // Even if fence were unchanged, alias resolved_model drift alone must invalidate!
+    choices: [
+      { id: "opus", label: "Opus (claude-opus-5-5)", is_default: false, resolved_model: "claude-opus-5-5" },
+      { id: "claude-fable-5-2[1m]", label: "Fable (claude-fable-5-2)", is_default: false, resolved_model: "claude-fable-5-2" },
+      { id: "sonnet", label: "Sonnet (claude-sonnet-5-6)", is_default: false, resolved_model: "claude-sonnet-5-6" }
+    ]
+  })));
+  expect(t.byKey("member-model:claude:1a2b9f00:confirm")).toBeUndefined();
+  expect(t.byKey("member-model:claude:1a2b9f00:apply")!.disabled).toBe(true);
+  expect(t.calls).toHaveLength(0);
+
+  // Reselect exact [1m] specifier and dispatch cleanly ("Apply now" button + immediate submit note).
+  const sel2 = t.byKey("member-model:claude:1a2b9f00:model")!;
+  sel2.value = "claude-fable-5-2[1m]";
+  t.fire(sel2, "change", {});
+  await sleep(10);
+  const mode2 = t.byKey("member-model:claude:1a2b9f00:mode")!;
+  mode2.value = "next_turn";
+  t.fire(mode2, "change", {});
+  await sleep(10);
+  expect(t.byKey("member-model:claude:1a2b9f00:apply")!._text).toBe("Apply now");
+  await t.click(t.byKey("member-model:claude:1a2b9f00:apply")!);
+  expect(t.calls).toEqual([{
+    name: "worker.set_model",
+    args: { worker_id: "w-claude", model: "claude-fable-5-2[1m]", mode: "next_turn", fence: "fence-claude-1", room_id: "room-a" },
+    options: { confirmed: false }
+  }]);
+  await t.answer({ ok: true, result: { worker_id: "w-claude", mode: "next_turn", applies_immediately: true }, request_id: "cl-ui-1" });
+  const noteText = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-note")).map(n => n._text).join(" ");
+  expect(noteText).toContain("Switching thread now");
+
+  // Pending banner for live Claude uses immediate wording rather than "(next turn)".
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    change: { request_id: "q-now", revision: 1, mode: "next_turn", requested_model: "sonnet", target_model: "sonnet", previous_model: null, status: "queued", error: null }
+  })));
+  const statusText = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-status-text")).map(n => n._text).join(" ");
+  expect(statusText).toBe("Pending: sonnet (applying now)");
+
+  // Alias-aware Revert: when a failed change has previous_model "sonnet" (resolved claude-sonnet-5-5)
+  // and thread is already claude-sonnet-5-5 with configured "sonnet", Revert is hidden; when thread differs, Revert offers "Revert to sonnet".
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    configured: "sonnet",
+    thread: "claude-sonnet-5-5",
+    change: { request_id: "f-1", revision: 1, mode: "next_turn", requested_model: "haiku", target_model: "haiku", previous_model: "sonnet", status: "failed", error: "rejected" }
+  })));
+  expect(t.byKey("member-model:claude:1a2b9f00:revert")).toBeUndefined();
+
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    configured: "sonnet",
+    thread: "claude-opus-5-5",
+    change: { request_id: "f-2", revision: 2, mode: "next_turn", requested_model: "haiku", target_model: "haiku", previous_model: "sonnet", status: "failed", error: "mismatched" }
+  })));
+  const revertBtn = t.byKey("member-model:claude:1a2b9f00:revert")!;
+  expect(revertBtn._text).toBe("Revert to sonnet");
+});
