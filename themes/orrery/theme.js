@@ -626,6 +626,7 @@
     archiveViews: new Map(),
     inviteRoom: null,
     inviteViews: new Map(),
+    modelViews: new Map(),
     keeperOpen: false,
     keeperPanelEl: null,
     keeperOpenView: {},
@@ -1372,33 +1373,34 @@
     return shortName && shortName.indexOf(" ") < 0 ? shortName : str(agent.id);
   }
 
-  function selectMember(memberId) {
-    var selecting = ui.memberId !== memberId;
-    ui.memberId = selecting ? memberId : null;
-    var room = roomById(ui.roomId);
-    if (selecting && room) {
-      var agent = list(room.agents).find(function (entry) { return entry.id === memberId; });
-      if (agent && typeof Portal.addLeadingMention === "function") {
-        var view = composeView();
-        var draftKey = view ? composeDraftKey(view) : null;
-        var current = draftKey ? str(ui.drafts.get(draftKey) || composeBody.value) : str(composeBody.value);
-        var updated = Portal.addLeadingMention(current, memberMentionName(agent, room));
-        if (draftKey) ui.drafts.set(draftKey, updated);
-        composeBody.value = updated;
-        syncRoomKeeperBinding(room, updated, false);
-        ui.composeNote = "";
-        ui.composeMoved = false;
-        ui.completionDismissed = false;
-      }
-    }
+  function mentionMember(memberId, room) {
+    if (!room) return;
+    var agent = list(room.agents).find(function (entry) { return entry.id === memberId; });
+    if (!agent || typeof Portal.addLeadingMention !== "function") return;
+    var view = composeView();
+    var draftKey = view ? composeDraftKey(view) : null;
+    var current = draftKey ? str(ui.drafts.get(draftKey) || composeBody.value) : str(composeBody.value);
+    var updated = Portal.addLeadingMention(current, memberMentionName(agent, room));
+    if (draftKey) ui.drafts.set(draftKey, updated);
+    composeBody.value = updated;
+    syncRoomKeeperBinding(room, updated, false);
+    ui.composeNote = "";
+    ui.composeMoved = false;
+    ui.completionDismissed = false;
     render();
-    if (selecting && composeBody && !composeBody.disabled && typeof composeBody.focus === "function") {
+    if (composeBody && !composeBody.disabled && typeof composeBody.focus === "function") {
       composeBody.focus();
       if (typeof composeBody.setSelectionRange === "function") {
         var len = str(composeBody.value).length;
         try { composeBody.setSelectionRange(len, len); } catch (error) { /* ignore */ }
       }
     }
+  }
+
+  function selectMember(memberId) {
+    var selecting = ui.memberId !== memberId;
+    ui.memberId = selecting ? memberId : null;
+    render();
   }
 
   // ── Focus keeping across re-renders ──────────────────────────────────
@@ -4468,11 +4470,281 @@
     return box;
   }
 
+  var MODEL_DEFAULT_VALUE = "__shrooms_default__";
+
+  function modelViewState(key, model) {
+    var current = ui.modelViews.get(key);
+    var defaultSelected = model && model.configured ? model.configured
+      : (model && model.thread ? model.thread : (model && model.default_model ? MODEL_DEFAULT_VALUE : ""));
+    if (!current) {
+      current = { selectedModel: defaultSelected, mode: "next_turn", confirming: false, pending: false, note: "", error: "" };
+      ui.modelViews.set(key, current);
+    }
+    var choices = list(model && model.choices);
+    if (current.selectedModel === "" && choices.length > 0) {
+      current.selectedModel = defaultSelected || choices[0].id;
+    }
+    return current;
+  }
+
+  function submitModelChange(state, key, workerId, roomId, fence, modelValue, mode, confirmed) {
+    if (!actionsReady() || state.pending) return;
+    state.pending = true;
+    state.error = "";
+    state.note = mode === "cancel_queued" ? "Cancelling…" : "Updating model…";
+    render();
+    var args = {
+      worker_id: workerId,
+      model: modelValue,
+      mode: mode,
+      fence: fence
+    };
+    if (roomId) args.room_id = roomId;
+    Promise.resolve(Portal.act("worker.set_model", args, { confirmed: Boolean(confirmed) })).then(function (answer) {
+      state.pending = false;
+      state.confirming = false;
+      if (answer && answer.ok) {
+        state.error = "";
+        state.note = mode === "cancel_queued" ? "Cancelled queued switch."
+          : mode === "next_turn" ? "Queued for the next turn."
+          : mode === "restart_same_session" ? "Graceful restart queued (same session)."
+          : "Fresh session restart queued.";
+      } else {
+        state.note = "";
+        state.error = str(answer && answer.message) || "Could not update model.";
+      }
+      render();
+      focusKey(key + ":apply");
+    }, function (error) {
+      state.pending = false;
+      state.confirming = false;
+      state.note = "";
+      state.error = str(error && error.message) || "Could not update model.";
+      render();
+    });
+  }
+
+  function modelControlBlock(model, workerId, roomId, keyPrefix) {
+    var wrap = el("div", "model-box");
+    if (!model) {
+      wrap.appendChild(el("p", "detail-line model-muted", "Model: unknown"));
+      return wrap;
+    }
+    var threadRow = el("p", "detail-line model-kv");
+    threadRow.appendChild(el("span", "model-k", "Thread model: "));
+    threadRow.appendChild(el("span", "model-v", model.thread ? str(model.thread) : "unknown"));
+    if (model.thread_source) {
+      threadRow.appendChild(el("span", "model-source", str(model.thread_source)));
+    }
+    wrap.appendChild(threadRow);
+
+    var turnRow = el("p", "detail-line model-kv");
+    turnRow.appendChild(el("span", "model-k", "Last turn: "));
+    turnRow.appendChild(el("span", "model-v", model.last_turn ? str(model.last_turn) : "none observed yet"));
+    if (model.last_turn && model.last_turn_source) {
+      turnRow.appendChild(el("span", "model-source", str(model.last_turn_source)));
+    }
+    wrap.appendChild(turnRow);
+
+    var state = modelViewState(keyPrefix, model);
+    var change = model.change || null;
+    if (change) {
+      var statusCls = "model-status is-" + str(change.status);
+      var statusRow = el("div", statusCls);
+      var targetLabel = change.requested_model ? str(change.requested_model)
+        : "default" + (change.target_model ? " (" + str(change.target_model) + ")" : "");
+      var text = change.status === "queued" ? "Queued: " + targetLabel + " (next turn)"
+        : change.status === "applying" ? "Applying: " + targetLabel + " (" + (change.mode === "restart_fresh" ? "new session" : "same session") + ")"
+        : change.status === "applied" ? "Applied: " + targetLabel
+        : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
+      statusRow.appendChild(el("span", "model-status-text", text));
+      if (change.status === "queued" && change.mode === "next_turn" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
+        var cancelBtn = el("button", "pill-btn model-inline-btn", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.disabled = state.pending;
+        keep(cancelBtn, keyPrefix + ":cancel-queued");
+        cancelBtn.addEventListener("click", function () {
+          submitModelChange(state, keyPrefix, workerId, roomId, model.fence, null, "cancel_queued", false);
+        });
+        statusRow.appendChild(cancelBtn);
+      }
+      if (change.status === "failed" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
+        var revertTarget = change.previous_model || model.default_model || null;
+        if (revertTarget) {
+          var revertBtn = el("button", "pill-btn model-inline-btn", "Revert to " + (change.previous_model || "default"));
+          revertBtn.type = "button";
+          revertBtn.disabled = state.pending;
+          keep(revertBtn, keyPrefix + ":revert");
+          revertBtn.addEventListener("click", function () {
+            submitModelChange(state, keyPrefix, workerId, roomId, model.fence, change.previous_model, "next_turn", false);
+          });
+          statusRow.appendChild(revertBtn);
+        }
+      }
+      wrap.appendChild(statusRow);
+    }
+
+    if (!model.supported) {
+      wrap.appendChild(el("p", "detail-line model-muted", str(model.unsupported_reason) || "Model switching is not supported for this session."));
+      return wrap;
+    }
+    if (!workerId || !model.fence || !actionAvailable("worker.set_model")) {
+      return wrap;
+    }
+
+    var choices = list(model.choices);
+    var modes = list(model.modes);
+    var form = el("div", "model-form");
+    var selectRow = el("div", "model-selects");
+
+    var modelSelect = el("select", "model-select");
+    modelSelect.setAttribute("aria-label", "Choose model");
+    keep(modelSelect, keyPrefix + ":model");
+    if (model.default_model) {
+      var defOpt = el("option", null, "Harness default (" + str(model.default_model) + ")");
+      defOpt.value = MODEL_DEFAULT_VALUE;
+      modelSelect.appendChild(defOpt);
+    }
+    choices.forEach(function (choice) {
+      var opt = el("option", null, str(choice.label || choice.id) + (choice.is_default ? " · default" : ""));
+      opt.value = str(choice.id);
+      modelSelect.appendChild(opt);
+    });
+    if (!choices.length && !model.default_model) {
+      var emptyOpt = el("option", null, "Waiting for live model list…");
+      emptyOpt.value = "";
+      modelSelect.appendChild(emptyOpt);
+      modelSelect.disabled = true;
+    } else {
+      var hasVal = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(model.default_model)) ||
+        choices.some(function (c) { return c.id === state.selectedModel; });
+      if (!hasVal) state.selectedModel = choices.length ? choices[0].id : MODEL_DEFAULT_VALUE;
+      modelSelect.value = state.selectedModel;
+    }
+    modelSelect.addEventListener("change", function () {
+      state.selectedModel = modelSelect.value;
+      state.confirming = false;
+      state.error = "";
+      render();
+      focusKey(keyPrefix + ":model");
+    });
+    selectRow.appendChild(modelSelect);
+
+    var modeSelect = el("select", "model-select model-mode-select");
+    modeSelect.setAttribute("aria-label", "Switch timing");
+    keep(modeSelect, keyPrefix + ":mode");
+    var activeMode = modes.find(function (m) { return m.mode === state.mode; }) || modes[0] || null;
+    if (activeMode) state.mode = activeMode.mode;
+    modes.forEach(function (mode) {
+      var opt = el("option", null, str(mode.label));
+      opt.value = str(mode.mode);
+      if (!mode.enabled) opt.disabled = true;
+      modeSelect.appendChild(opt);
+    });
+    if (activeMode) modeSelect.value = activeMode.mode;
+    modeSelect.addEventListener("change", function () {
+      state.mode = modeSelect.value;
+      state.confirming = false;
+      state.error = "";
+      render();
+      focusKey(keyPrefix + ":mode");
+    });
+    selectRow.appendChild(modeSelect);
+    form.appendChild(selectRow);
+
+    if (activeMode) {
+      var previewText = activeMode.enabled
+        ? str(activeMode.timing) + " · " + str(activeMode.continuity)
+        : str(activeMode.reason) || "Unavailable right now.";
+      form.appendChild(el("p", "model-preview" + (activeMode.enabled ? "" : " is-disabled"), previewText));
+      if (activeMode.enabled && activeMode.warning) {
+        form.appendChild(el("p", "model-warning", str(activeMode.warning)));
+      }
+    }
+
+    var canCommit = Boolean(activeMode && activeMode.enabled && (choices.length > 0 || model.default_model) && state.selectedModel !== "");
+    var commitValue = state.selectedModel === MODEL_DEFAULT_VALUE ? null : state.selectedModel;
+
+    var btnRow = el("div", "model-actions");
+    if (state.confirming && activeMode && activeMode.requires_confirmation) {
+      var confirmBtn = el("button", "pill-btn " + (activeMode.mode === "restart_fresh" ? "is-danger" : "is-primary"),
+        activeMode.mode === "restart_fresh" ? "Confirm new session" : "Confirm restart");
+      confirmBtn.type = "button";
+      confirmBtn.disabled = state.pending || !canCommit;
+      keep(confirmBtn, keyPrefix + ":confirm");
+      confirmBtn.addEventListener("click", function () {
+        submitModelChange(state, keyPrefix, workerId, roomId, model.fence, commitValue, activeMode.mode, true);
+      });
+      var backBtnModel = el("button", "pill-btn", "Cancel");
+      backBtnModel.type = "button";
+      backBtnModel.disabled = state.pending;
+      keep(backBtnModel, keyPrefix + ":cancel-confirm");
+      backBtnModel.addEventListener("click", function () {
+        state.confirming = false;
+        render();
+        focusKey(keyPrefix + ":apply");
+      });
+      btnRow.appendChild(confirmBtn);
+      btnRow.appendChild(backBtnModel);
+    } else {
+      var applyLabel = !activeMode ? "Switch model"
+        : activeMode.mode === "next_turn" ? "Apply on next turn"
+        : activeMode.mode === "restart_same_session" ? "Restart for model…"
+        : "Start new session…";
+      var applyBtn = el("button", "pill-btn is-primary", applyLabel);
+      applyBtn.type = "button";
+      applyBtn.disabled = state.pending || !canCommit;
+      keep(applyBtn, keyPrefix + ":apply");
+      applyBtn.addEventListener("click", function () {
+        if (!activeMode || !canCommit) return;
+        if (activeMode.requires_confirmation) {
+          state.confirming = true;
+          state.error = "";
+          render();
+          focusKey(keyPrefix + ":confirm");
+        } else {
+          submitModelChange(state, keyPrefix, workerId, roomId, model.fence, commitValue, activeMode.mode, false);
+        }
+      });
+      btnRow.appendChild(applyBtn);
+    }
+    form.appendChild(btnRow);
+    if (state.note) form.appendChild(el("p", "reason model-note", state.note));
+    if (state.error) {
+      var errEl = el("p", "reason model-error", state.error);
+      errEl.setAttribute("role", "alert");
+      form.appendChild(errEl);
+    }
+    wrap.appendChild(form);
+    return wrap;
+  }
+
   function memberDetailBlock(room, agent) {
     var section = el("section", "detail");
+    var head = el("div", "detail-head");
     var title = el("p", "detail-title");
     labelled(title, Portal.memberLabel(agent, room), Portal.memberDetail(agent));
-    section.appendChild(title);
+    head.appendChild(title);
+    var actions = el("div", "detail-actions");
+    var mentionBtn = el("button", "pill-btn detail-mention-btn", "Mention");
+    mentionBtn.type = "button";
+    mentionBtn.setAttribute("aria-label", "Mention " + Portal.memberLabel(agent, room) + " in message");
+    keep(mentionBtn, "member-mention:" + agent.id);
+    mentionBtn.addEventListener("click", function () { mentionMember(agent.id, room); });
+    actions.appendChild(mentionBtn);
+    var closeBtn = el("button", "icon-btn detail-close-btn");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close member details");
+    closeBtn.appendChild(svgCloseIcon());
+    keep(closeBtn, "member-close:" + agent.id);
+    closeBtn.addEventListener("click", function () {
+      ui.memberId = null;
+      render();
+      focusKey("member:" + agent.id);
+    });
+    actions.appendChild(closeBtn);
+    head.appendChild(actions);
+    section.appendChild(head);
     var state = agentState(agent);
     section.appendChild(el("p", "detail-line", "State: " + state + (agent.since && state !== "idle" ? " · since " + clock(agent.since) : "")));
     if (agent.doing) section.appendChild(el("p", "detail-line", "Doing: " + agent.doing));
@@ -4481,6 +4753,7 @@
     });
     var queued = queuedOf(agent);
     if (queued) section.appendChild(el("p", "detail-line", queuedText(queued)));
+    section.appendChild(modelControlBlock(agent.model || null, (agent.model && agent.model.worker_id) || agent.worker_id || null, room.id, "member-model:" + agent.id));
     return section;
   }
 
@@ -5595,11 +5868,11 @@
       var picker = renderInvitePicker(room);
       var needs = roomNeedsLink(room);
       if (needs) tools.appendChild(needs);
+      var selected = list(room.agents).find(function (agent) { return agent.id === ui.memberId; });
       if (narrow) {
         tools.appendChild(membersBlock(room, picker));
-        var selected = list(room.agents).find(function (agent) { return agent.id === ui.memberId; });
-        if (selected) tools.appendChild(memberDetailBlock(room, selected));
       }
+      if (selected) tools.appendChild(memberDetailBlock(room, selected));
       if (!narrow && picker) tools.appendChild(picker);
       // Wide tools and narrow sheet reading positions are separate from the conversation.
       if (tools.children.length) sheetBody.appendChild(tools);
@@ -5633,6 +5906,16 @@
         sheetSub.appendChild(renameNote);
       }
       sheetBody.appendChild(keeperTalkBlock(alias, keeper ? str(keeper.harness) : ""));
+      if (keeper && keeper.model) {
+        var keeperModelSection = block("Model");
+        keeperModelSection.appendChild(modelControlBlock(
+          keeper.model,
+          keeper.model.worker_id || null,
+          null,
+          "keeper-model:" + alias
+        ));
+        sheetBody.appendChild(keeperModelSection);
+      }
       var sets = keeper ? list(keeper.sets).filter(function (name) { return typeof name === "string"; }) : [];
       if (sets.length) {
         var setsBlock = block("Saved sets");

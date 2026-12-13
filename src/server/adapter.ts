@@ -5,6 +5,21 @@
 
 export type Harness = "claude" | "codex" | "grok" | "antigravity" | "opencode";
 
+/** One model advertised by a harness's live model catalog (never invented). */
+export interface WorkerModelOption {
+  id: string;
+  label: string;
+  description?: string;
+  is_default?: boolean;
+}
+
+/** Live model catalog and effective default observed from a harness without prompting. */
+export interface WorkerModelCatalog {
+  models: WorkerModelOption[];
+  default_model: string | null;
+  fetched_at: string;
+}
+
 /** What an adapter has proven it can do. False means unavailable, never assumed. */
 export interface Capabilities {
   prompt: boolean;
@@ -13,6 +28,8 @@ export interface Capabilities {
   resume: boolean;
   interrupt: boolean;
   approvals: boolean;
+  /** Proven model switching path. Absent means unsupported. */
+  model_switch?: "next_turn" | "restart_only";
 }
 
 /** Explicit per-harness permissions, applied on top of the user's own harness settings. */
@@ -37,6 +54,11 @@ export interface WorkerSpec {
   harness: Harness;
   cwd: string;
   model?: string;
+  /**
+   * Transient single-start model target set by the daemon (never persisted in spec_json),
+   * for example passing a proven effective default to `thread/resume` during reset.
+   */
+  model_override?: string;
   permissions: WorkerPermissions;
   /** Resume this native session; a worker that cannot resume is held, never restarted fresh. */
   resume_session_id?: string;
@@ -175,6 +197,14 @@ export type TurnActivity = "text" | "thought" | "plan" | "tool_started" | "tool_
 
 export type WorkerEvent =
   | { type: "session"; session_id: string }
+  | {
+      type: "model";
+      thread_model?: string | null;
+      thread_model_source?: "observed" | "configured" | "unknown";
+      last_turn_model?: string | null;
+      last_turn_model_source?: "observed" | "rerouted";
+      catalog?: WorkerModelCatalog;
+    }
   | { type: "input"; input_id: string; outcome: InputOutcome; native_turn_id?: string }
   | { type: "turn_started"; native_turn_id: string; input_id?: string }
   /** Only the private turn log may serialize detail. Never write it to shared logs or SQLite. */
@@ -237,6 +267,13 @@ export interface WorkerHandle {
   renameRemoteControl?(entryId: string, title: string): Promise<boolean>;
   /** A non-model liveness check: the process, and a protocol ping where one exists. */
   probe(): Promise<"alive" | "gone" | "unknown">;
+  /**
+   * Arms (or clears) a native next-turn model override on this running generation
+   * without interrupting an active turn or restarting the process.
+   */
+  setNextTurnModel?(model: string | null): void;
+  /** Reads the harness's live model catalog and effective default without prompting or restarting. */
+  refreshModelCatalog?(): Promise<WorkerModelCatalog>;
   /** Stdin EOF, then the process group, then SIGKILL after the grace. */
   stop(graceMs: number): Promise<void>;
 }

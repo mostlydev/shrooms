@@ -3,6 +3,8 @@ const fs = require("node:fs");
 const { spawn } = require("node:child_process");
 const mode = process.env.FIXTURE_MODE;
 let thread = process.env.FIXTURE_UNICODE ? "owned-界" : "owned-thread";
+const fixtureModels = process.env.FIXTURE_MODELS ? JSON.parse(process.env.FIXTURE_MODELS) : null;
+let activeModel = process.env.FIXTURE_INITIAL_MODEL || (fixtureModels ? fixtureModels[0]?.model || null : null);
 let turn = null, counter = 0, approval = false, unloaded = false;
 // "two-approvals" raises requests 1 and 2 together; each reply resolves only its own.
 const pendingPair = new Set();
@@ -41,9 +43,22 @@ input.on("line", line => {
     if (m.params.threadId === "missing") return output({ id: m.id, error: { code: -32600, message: "no rollout found" } });
     thread = m.params.threadId || thread;
     unloaded = false;
-    reply(m.id, { thread: { id: thread, status: { type: m.method === "thread/resume" && mode === "unload-stays-unloaded" ? "notLoaded" : "idle" } }, approvalPolicy: mode === "unsafe" ? "never" : m.params.approvalPolicy,
+    if (process.env.FIXTURE_RESUME_MISMATCH && m.method === "thread/resume") {
+      activeModel = process.env.FIXTURE_RESUME_MISMATCH;
+    } else if (m.params.model) {
+      activeModel = m.params.model;
+    }
+    reply(m.id, {
+      ...(activeModel ? { model: activeModel } : {}),
+      thread: {
+        id: thread,
+        ...(activeModel ? { model: activeModel } : {}),
+        status: { type: m.method === "thread/resume" && mode === "unload-stays-unloaded" ? "notLoaded" : "idle" }
+      },
+      approvalPolicy: mode === "unsafe" ? "never" : m.params.approvalPolicy,
       sandbox: { type: ({ "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" })[m.params.sandbox], networkAccess: false,
-        writableRoots: m.params.config["sandbox_workspace_write.writable_roots"] || [] } });
+        writableRoots: m.params.config["sandbox_workspace_write.writable_roots"] || [] }
+    });
     if (m.method === "thread/start" && mode === "steer-turn-event") {
       const gate = setInterval(() => {
         if (!fs.existsSync(process.env.FIXTURE_STEER_GATE)) return;
@@ -60,13 +75,38 @@ input.on("line", line => {
   if (m.method === "account/read") return reply(m.id, mode === "external-provider" ? { account: null, requiresOpenaiAuth: false }
     : { account: mode === "no-auth" ? null : mode === "api-key" ? { type: "apiKey" } : mode === "unknown-account" ? { type: "somethingElse" }
       : { type: "chatgpt", email: "user@example.com", planType: "pro" }, requiresOpenaiAuth: true });
-  if (m.method === "thread/read") return reply(m.id, { thread: { id: thread, status: { type: unloaded ? "notLoaded" : turn ? "active" : "idle" } } });
+  if (m.method === "model/list") {
+    if (!fixtureModels) return output({ id: m.id, error: { code: -32601, message: "not implemented" } });
+    // Support 2-page pagination to exercise cursor looping.
+    if (!m.params?.cursor) {
+      const split = fixtureModels.length > 1 ? 1 : fixtureModels.length;
+      return reply(m.id, {
+        data: fixtureModels.slice(0, split),
+        nextCursor: fixtureModels.length > split ? "page-2" : null
+      });
+    }
+    return reply(m.id, { data: fixtureModels.slice(1), nextCursor: null });
+  }
+  if (m.method === "config/read") {
+    if (!process.env.FIXTURE_CONFIG_MODEL && !fixtureModels) {
+      return output({ id: m.id, error: { code: -32601, message: "not implemented" } });
+    }
+    return reply(m.id, { config: { model: process.env.FIXTURE_CONFIG_MODEL || null } });
+  }
+  if (m.method === "thread/read") return reply(m.id, { thread: { id: thread, ...(activeModel ? { model: activeModel } : {}), status: { type: unloaded ? "notLoaded" : turn ? "active" : "idle" } } });
   if (m.method === "turn/start") {
     if (mode === "no-reply") return;
     turn = `turn-${++counter}`;
     const id = turn, text = m.params.input[0].text;
+    if (m.params.model) {
+      activeModel = m.params.model;
+      notify("thread/settings/updated", { threadSettings: { model: activeModel } });
+    }
     notify("turn/started", { turn: { id, status: "inProgress" } });
-    if (text === "fast") complete("completed");
+    if (text === "reroute" && process.env.FIXTURE_REROUTE_TO) {
+      notify("model/rerouted", { turnId: id, fromModel: activeModel, toModel: process.env.FIXTURE_REROUTE_TO, reason: "highRiskCyberActivity" });
+    }
+    if (text === "fast" || text === "reroute") complete("completed");
     reply(m.id, { turn: { id, status: "inProgress" } });
     if (text === "late-tool-output") {
       const item = { type: "commandExecution", id: "tool-1", command: "echo 1" };

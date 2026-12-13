@@ -55,7 +55,7 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
-    "worker.resume", "worker.restart", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
+    "worker.resume", "worker.restart", "worker.set_model", "worker.ack_reminder", "room.up", "room.reopen", "room.invite", "room.start", "worker.pause", "worker.stop", "worker.remove", "worker.stop_remove",
     "room.delete", "room.close", "room.archive", "room.restore", "member.remove", "keeper.unassign", "portal.restart",
     "portal.update.check", "portal.update.build", "portal.update.install", "portal.update.discard"
   ]);
@@ -849,11 +849,13 @@ test("orrery renders needs, labels, the stick spoke, holds, queues and unknown s
   expect(dom.byId.get("compose-body")!.disabled).toBe(true);
   expect(dom.byId.get("compose-reason")!._text).toBe("Sending arrives with the next portal update.");
 
-  // Selecting the queued member adds its @mention to the composer without duplicating orbit status.
+  // Selecting the queued member opens member inspect without mutating composer; explicit Mention inserts @mention.
   await click(satellites[2]!);
-  expect(dom.byId.get("compose-body")!.value).toBe("@claude:1a2b9f00 ");
-  expect(sheetTexts()).not.toContain("2 waiting · oldest 5m");
+  expect(dom.byId.get("compose-body")!.value).toBe("");
+  expect(findAll([dom.byId.get("sheet-body")!], hasClass("detail"))).toHaveLength(1);
   expect(findAll([dom.byId.get("sheet-body")!], hasClass("member-row"))).toHaveLength(0);
+  await click(byKey("member-mention:claude:1a2b9f00")!);
+  expect(dom.byId.get("compose-body")!.value).toBe("@claude:1a2b9f00 ");
   assertNoFullIdsInText(roots());
 
   // Escape returns to the fleet.
@@ -3209,11 +3211,12 @@ test("Orrery composer mirrors tt chat: @mention completion, multi-mentions, slas
   expect(box.hidden).toBe(true);
   expect(t.body.attributes.get("aria-label")).toBe("Message room alpha");
 
-  // Clicking a second member orb appends its @mention (deduped) instead of replacing.
+  // Clicking a second member orb inspects without mutating the draft; explicit Mention appends (deduped).
   await t.click(t.byKey("member:agy:1111aaaa")!);
+  expect(t.body.value).toBe("@codex ");
+  await t.click(t.byKey("member-mention:agy:1111aaaa")!);
   expect(t.body.value).toBe("@codex @agy ");
-  await t.click(t.byKey("member:agy:1111aaaa")!);
-  await t.click(t.byKey("member:agy:1111aaaa")!);
+  await t.click(t.byKey("member-mention:agy:1111aaaa")!);
   expect(t.body.value).toBe("@codex @agy ");
 
   // Multi-mention + urgent sends one room.message with to_agent_ids and delivery_hint.
@@ -5365,4 +5368,106 @@ test("Orrery controls use theme-derived tokens, tonal disabled states, single fo
   // Mock viewport defaults to 1280x800: 1280 - 260 - 8 = 1012, 800 - 140 - 8 = 652.
   expect(menu.styles.get("left")).toBe("1012px");
   expect(menu.styles.get("top")).toBe("652px");
+});
+
+test("Orrery member inspect displays Thread vs Last turn models, switches Codex models with timing/continuity confirmation, and keeps external/unsupported honest", async () => {
+  const snapshot = fixtureSnapshot();
+  const room = snapshot.rooms[0]!;
+  const codexAgent = room.agents.find((a: { id: string }) => a.id === "codex:5e6f7a8b")! as Record<string, unknown>;
+  const claudeAgent = room.agents.find((a: { id: string }) => a.id === "claude:1a2b9f00")! as Record<string, unknown>;
+  codexAgent.worker_id = "w-codex";
+  codexAgent.model = {
+    worker_id: "w-codex",
+    configured: null,
+    thread: "gpt-6.3-astra",
+    thread_source: "observed",
+    last_turn: "gpt-6-luna",
+    last_turn_source: "rerouted",
+    default_model: "gpt-6.3-astra",
+    choices: [
+      { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", is_default: true },
+      { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" }
+    ],
+    catalog_fetched_at: "2026-12-12T10:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", label: "Next turn", timing: "Applies on the next turn", continuity: "Keeps this session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: null,
+    fence: "fence-codex-1",
+    revision: 0
+  };
+  claudeAgent.model = {
+    worker_id: null,
+    configured: null,
+    thread: null,
+    thread_source: "unknown",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: null,
+    choices: [],
+    catalog_fetched_at: null,
+    supported: false,
+    unsupported_reason: "External session — shrooms cannot inspect or switch its model.",
+    modes: [],
+    change: null,
+    fence: null,
+    revision: 0
+  };
+
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
+  await t.click(t.byKey("room:room-a")!);
+  t.type("existing draft");
+
+  // Clicking Codex orb inspects model without mutating composer draft.
+  await t.click(t.byKey("member:codex:5e6f7a8b")!);
+  expect(t.body.value).toBe("existing draft");
+  const detailText = findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))
+    .flatMap(n => findAll([n], () => true).map(c => c._text)).join(" ");
+  expect(detailText).toContain("gpt-6.3-astra");
+  expect(detailText).toContain("observed");
+  expect(detailText).toContain("gpt-6-luna");
+  expect(detailText).toContain("rerouted");
+
+  // Select gpt-6.2-sol and apply on next turn (no confirmation required).
+  const modelSelect = t.byKey("member-model:codex:5e6f7a8b:model")!;
+  modelSelect.value = "gpt-6.2-sol";
+  t.fire(modelSelect, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  expect(t.calls.at(-1)).toEqual({
+    name: "worker.set_model",
+    args: { worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn", fence: "fence-codex-1", room_id: "room-a" },
+    options: { confirmed: false }
+  });
+  await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "next_turn" }, request_id: "m-1" });
+
+  // Selecting restart_fresh shows explicit warning and requires inline confirmation before acting.
+  const modeSelect = t.byKey("member-model:codex:5e6f7a8b:mode")!;
+  modeSelect.value = "restart_fresh";
+  t.fire(modeSelect, "change", {});
+  await sleep(10);
+  const warnings = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-warning"));
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]!._text).toContain("brand-new conversation");
+  const countBefore = t.calls.length;
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  expect(t.calls).toHaveLength(countBefore);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:confirm")!);
+  expect(t.calls.at(-1)).toEqual({
+    name: "worker.set_model",
+    args: { worker_id: "w-codex", model: "gpt-6.2-sol", mode: "restart_fresh", fence: "fence-codex-1", room_id: "room-a" },
+    options: { confirmed: true }
+  });
+  await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "restart_fresh" }, request_id: "m-2" });
+
+  // External session shows honest unsupported reason and zero model select dropdowns.
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  expect(t.byKey("member-model:claude:1a2b9f00:model")).toBeUndefined();
+  const extText = findAll([t.dom.byId.get("sheet-body")!], hasClass("detail"))
+    .flatMap(n => findAll([n], () => true).map(c => c._text)).join(" ");
+  expect(extText).toContain("External session — shrooms cannot inspect or switch its model.");
 });

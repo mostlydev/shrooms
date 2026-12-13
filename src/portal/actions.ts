@@ -21,6 +21,9 @@ import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { inspectServerState, prepareServerRoot, workerStateDirectory } from "../server/root.js";
 import { ServerStore, serverDatabasePath } from "../server/state.js";
 import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
+import { readServerOwnerLock } from "../server/daemon.js";
+import { systemProcessLiveness } from "../server/run.js";
+import { requestWorkerModelChange, type WorkerModelActionMode } from "../server/worker-model.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
@@ -52,6 +55,7 @@ const actionInfo = {
   "goal.close": false,
   "worker.resume": false,
   "worker.restart": true,
+  "worker.set_model": false,
   "worker.ack_reminder": true,
   "worker.pause": true,
   "worker.stop": true,
@@ -125,6 +129,7 @@ type ActionInput =
   | { name: "portal.update.build" | "portal.update.discard"; args: { to: string } }
   | { name: "portal.update.install"; args: { from: string; to: string; confirm: string } }
   | { name: "worker.ack_reminder"; args: { room_id: string; worker_id: string; token: string } }
+  | { name: "worker.set_model"; args: { worker_id: string; model: string | null; mode: WorkerModelActionMode; fence: string; room_id?: string } }
   | { name: "worker.stop_remove"; args: WorkerRemoval }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number; fresh?: true; record?: string } };
@@ -316,6 +321,30 @@ function parseRequest(name: ActionName, value: unknown): Request {
       input = { name, args: { room_id: scope(args), worker_id, token } };
       break;
     }
+    case "worker.set_model": {
+      const args = object(root.args, ["worker_id", "model", "mode", "fence", "room_id"]);
+      const worker_id = string(args, "worker_id", 48);
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(worker_id)) throw new ProtocolError("invalid_input", "Invalid worker_id.");
+      const mode = args.mode;
+      if (mode !== "next_turn" && mode !== "restart_same_session" && mode !== "restart_fresh" && mode !== "cancel_queued") {
+        throw new ProtocolError("invalid_input", "Choose next_turn, restart_same_session, restart_fresh, or cancel_queued.");
+      }
+      const model = args.model === null || args.model === undefined ? null : string(args, "model", 128);
+      if (mode !== "cancel_queued" && args.model === undefined) {
+        throw new ProtocolError("invalid_input", "Provide a model id or null to reset to default.");
+      }
+      input = {
+        name,
+        args: {
+          worker_id,
+          model,
+          mode,
+          fence: string(args, "fence", 64),
+          ...(args.room_id === undefined ? {} : { room_id: scope(args) })
+        }
+      };
+      break;
+    }
     case "worker.stop_remove": {
       const args = object(root.args, ["room_id", "worker_id", "agent_id", "joined_at", "worker"]);
       const worker_id = string(args, "worker_id", 48);
@@ -490,6 +519,17 @@ export class PortalActions {
     if (actionInfo[action] && !request.confirmed) {
       return actionFailure(409, "confirmation_required", "Confirm this action before running it.");
     }
+    if (request.input.name === "worker.set_model" &&
+        (request.input.args.mode === "restart_same_session" || request.input.args.mode === "restart_fresh") &&
+        !request.confirmed) {
+      return actionFailure(
+        409,
+        "confirmation_required",
+        request.input.args.mode === "restart_fresh"
+          ? "Confirm restarting this worker into a brand-new conversation (prior session context will be cleared)."
+          : "Confirm gracefully restarting this worker into the same conversation to apply the model change."
+      );
+    }
 
     const now = this.now();
     for (const [key, entry] of this.requests) if (entry.expires <= now) this.requests.delete(key);
@@ -504,7 +544,7 @@ export class PortalActions {
     }
     // Reserve before invoking any command, including across asynchronous wakes.
     // Keep failures too: a send may commit before a transport reports an error.
-    const result = Promise.resolve().then(() => this.execute(request.input, request.confirmed)).then(
+    const result = Promise.resolve().then(() => this.execute(request.input, request.confirmed, request.requestId)).then(
       (value): PortalActionReply => ({ status: 200, body: { ok: true, result: value } }),
       errorReply
     ).finally(() => { entry.expires = this.now() + REQUEST_TTL_MS; });
@@ -557,7 +597,7 @@ export class PortalActions {
     this.rooms.delete(roomId);
   }
 
-  private async execute(input: ActionInput, confirmed: boolean): Promise<unknown> {
+  private async execute(input: ActionInput, confirmed: boolean, requestId: string): Promise<unknown> {
     if (input.name === "portal.restart") {
       const portal = this.portal;
       if (!portal?.restart) {
@@ -617,6 +657,42 @@ export class PortalActions {
     }
     if (input.name === "worker.ack_reminder") {
       return steerHeldDeliveryFromPortal(this.dataDir, this.operator, input.args, { now: this.now });
+    }
+    if (input.name === "worker.set_model") {
+      if (!this.operator.agent_id.startsWith("human:")) {
+        throw new ProtocolError("operator_only", "Only the operator can change a worker's model.");
+      }
+      const state = inspectServerState(this.dataDir);
+      if (state.kind !== "ready") throw new ProtocolError("invalid_input", "Worker state is unavailable.");
+      const lockPath = `${state.root.dir}/owner.lock`;
+      const owner = readServerOwnerLock(lockPath);
+      if (typeof owner === "object" && systemProcessLiveness()(owner.pid, owner.process_started_at) === "alive" &&
+          !(owner.capabilities ?? []).includes("worker_model")) {
+        throw new ProtocolError("daemon_upgrade_required", "Restart the rooms server to enable live worker model switching.");
+      }
+      const store = new ServerStore(serverDatabasePath(state.root.dir));
+      try {
+        return requestWorkerModelChange(store, {
+          worker_id: input.args.worker_id,
+          model: input.args.model,
+          mode: input.args.mode,
+          fence: input.args.fence,
+          request_id: requestId,
+          actor: this.operator.agent_id,
+          at: new Date(this.now()).toISOString(),
+          roomCheck: (cwd) => {
+            const room = this.roomCommands().peekRoomForPath({ context_path: cwd }).room;
+            if (input.args.room_id && room?.room_id !== input.args.room_id) {
+              throw new ProtocolError("target_active", "The worker no longer belongs to that room.");
+            }
+            if (room?.archived_at) throw new ProtocolError("room_archived", ARCHIVED_ROOM_WORKER_REASON);
+            if (room?.lifecycle === "down") throw new ProtocolError("room_down", "The room is down. Reopen it first.");
+            if (room?.lifecycle || room?.move === "moving" || room?.move === "moved") {
+              throw new ProtocolError("room_closing", "The room is closing or moving. Try again when it is open.");
+            }
+          }
+        });
+      } finally { store.close(); }
     }
     if (input.name === "worker.stop_remove") {
       return stopAndRemovePortalWorker(this.roomCommands(), this.dataDir, this.operator, input.args, { now: this.now });

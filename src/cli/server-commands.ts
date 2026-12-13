@@ -36,8 +36,9 @@ import { isStandalone, isInstalledRelease, standaloneRoot } from "../standalone-
 import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTERVAL_MS } from "../server/run.js";
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
-import { removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
-import { ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
+import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
+import { buildWorkerModelSnapshot, requestWorkerModelChange, workerModelFingerprint, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
+import { parseWorkerModelCatalog, parseWorkerModelChange, ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
 import { openSqlite } from "../sqlite.js";
@@ -66,6 +67,7 @@ export const SERVER_USAGE = [
   "  Headless workers bypass tool prompts by default. Use --restricted for standard harness permissions.",
   "tt server pause|resume|stop|remove <worker>",
   "tt server restart <worker> [--fresh]",
+  "tt server model <worker> [<model> | --default | --cancel] [--mode next-turn|restart|fresh] [--yes] [--json]",
   "tt server interrupt <worker> [--reason TEXT] [--or-restart]",
   "tt server steer <worker> [<text> | --stdin] [--interrupt] [--timeout S]",
   "tt server steer --status <request-id> [--wait S]",
@@ -80,7 +82,7 @@ export const RESTRICTED_WORKER_NOTE =
   "Restricted: anything this harness would ask about is refused, not prompted. It can only do what its own settings already allow.";
 
 const WORKER_ID = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "interrupt", "steer", "remove",
+const KNOWN_ACTIONS = new Set(["status", "approvals", "logs", "gc", "add", "pause", "resume", "stop", "restart", "model", "interrupt", "steer", "remove",
   "run", "install", "uninstall", "migrate", "watch", "turn"]);
 const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   status: new Set(["json", "text", "agent"]),
@@ -95,6 +97,7 @@ const ALLOWED_OPTIONS: Record<string, ReadonlySet<string>> = {
   stop: new Set(["json", "text"]),
   remove: new Set(["json", "text"]),
   restart: new Set(["json", "text", "fresh"]),
+  model: new Set(["json", "text", "default", "cancel", "mode", "yes", "fence"]),
   interrupt: new Set(["json", "text", "reason", "or-restart"]),
   steer: new Set(["json", "text", "stdin", "interrupt", "timeout", "status", "wait"]),
   run: new Set(["json", "text"]),
@@ -1214,6 +1217,95 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `within ${Math.round(TICK_INTERVAL_MS / 1000)}s. tt server status shows "restart pending" until the new generation starts.`);
       return;
     }
+    if (action === "model") {
+      const workerId = workerArg(parsed);
+      const row = store.worker(workerId);
+      if (!row) fail(`No worker named ${workerId}.`);
+      const spec = JSON.parse(row.spec_json) as WorkerSpec;
+      const latest = store.latestGeneration(workerId);
+      const modelSnap = buildWorkerModelSnapshot({
+        worker_id: row.worker_id,
+        harness: spec.harness,
+        created_at: row.created_at,
+        configured_model: spec.model ?? null,
+        desired: row.desired,
+        desired_version: row.desired_version,
+        hold_reason: row.hold_reason,
+        restart_next: row.restart_next,
+        model_revision: row.model_revision ?? 0,
+        model_change: parseWorkerModelChange(row.model_change_json),
+        model_catalog: parseWorkerModelCatalog(row.model_catalog_json),
+        generation: latest ? {
+          generation: latest.generation,
+          state: latest.state,
+          session_id: latest.session_id,
+          ended_at: latest.ended_at,
+          thread_model: latest.thread_model ?? null,
+          thread_model_source: latest.thread_model_source ?? null,
+          last_turn_model: latest.last_turn_model ?? null,
+          last_turn_model_source: latest.last_turn_model_source ?? null
+        } : null
+      });
+      const positionalModel = parsed.positionals[2];
+      const useDefault = hasOption(parsed, "default");
+      const cancelQueued = hasOption(parsed, "cancel");
+      const mutateCount = (positionalModel ? 1 : 0) + (useDefault ? 1 : 0) + (cancelQueued ? 1 : 0);
+      if (mutateCount > 1) fail("Choose one of <model>, --default, or --cancel.");
+      if (mutateCount === 0) {
+        printResult(parsed, { worker: workerId, harness: spec.harness, model: modelSnap },
+          () => formatWorkerModelLines(workerId, modelSnap).join("\n"));
+        return;
+      }
+      const modeArg = getStringOption(parsed, "mode");
+      let mode: WorkerModelActionMode;
+      if (cancelQueued) {
+        if (modeArg) fail("--cancel cannot be combined with --mode.");
+        mode = "cancel_queued";
+      } else if (!modeArg || modeArg === "next-turn" || modeArg === "next_turn") {
+        mode = "next_turn";
+      } else if (modeArg === "restart" || modeArg === "restart_same_session") {
+        mode = "restart_same_session";
+      } else if (modeArg === "fresh" || modeArg === "restart_fresh") {
+        mode = "restart_fresh";
+      } else {
+        fail("--mode must be next-turn, restart, or fresh.");
+      }
+      if ((mode === "restart_same_session" || mode === "restart_fresh") && !hasOption(parsed, "yes")) {
+        const warning = mode === "restart_fresh"
+          ? `Restarting ${workerId} into a brand-new session clears prior conversation context. Re-run with --yes to confirm.`
+          : `Restarting ${workerId} gracefully keeps its conversation and queued work. Re-run with --yes to confirm.`;
+        fail(warning);
+      }
+      const lockPath = serverPaths(root.dir).lock;
+      const owner = readServerOwnerLock(lockPath);
+      if (typeof owner === "object" && (options.liveness ?? systemProcessLiveness())(owner.pid, owner.process_started_at) === "alive" &&
+          !(owner.capabilities ?? []).includes("worker_model")) {
+        fail("Restart the rooms server to enable live worker model switching.");
+      }
+      const fence = getStringOption(parsed, "fence") ?? workerModelFingerprint({
+        worker_id: row.worker_id,
+        created_at: row.created_at,
+        desired_version: row.desired_version,
+        model_revision: row.model_revision ?? 0,
+        generation: latest?.generation ?? null,
+        session_id: latest?.session_id ?? null
+      });
+      const result = requestWorkerModelChange(store, {
+        worker_id: workerId,
+        model: cancelQueued || useDefault ? null : positionalModel!,
+        mode,
+        fence,
+        request_id: `cli-${randomUUID()}`,
+        actor,
+        at: now(),
+        roomCheck: (cwd) => {
+          const presence = readRoomPresence(dataDir);
+          if (presence.roomArchived(cwd)) throw new ProtocolError("room_archived", ARCHIVED_ROOM_WORKER_REASON);
+        }
+      });
+      printResult(parsed, result, () => formatWorkerModelChangeResult(result));
+      return;
+    }
     if (action === "remove") {
       const workerId = workerArg(parsed);
       removeStoppedWorker(store, workerStateDirectory(root), workerId, actor, now());
@@ -1224,4 +1316,41 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
   } finally {
     store.close();
   }
+}
+
+export function formatWorkerModelLines(workerId: string, model: WorkerModelSnapshot): string[] {
+  const lines: string[] = [];
+  const threadText = model.thread ? `${model.thread} (${model.thread_source})` : "unknown";
+  const lastTurnText = model.last_turn
+    ? `${model.last_turn} (${model.last_turn_source ?? "observed"})`
+    : "none observed yet";
+  lines.push(`${workerId} · Thread: ${threadText} · Last turn: ${lastTurnText}`);
+  if (model.configured) lines.push(`  configured: ${model.configured}`);
+  else if (model.default_model) lines.push(`  configured: harness default (${model.default_model})`);
+  if (model.change) {
+    const label = model.change.requested_model ?? `default (${model.change.target_model ?? "pending"})`;
+    lines.push(`  change: ${model.change.status} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
+  }
+  if (!model.supported) {
+    lines.push(`  switching: unsupported — ${model.unsupported_reason ?? "not supported"}`);
+  } else if (model.choices.length > 0) {
+    lines.push(`  models: ${model.choices.map((m) => m.id + (m.is_default ? " (default)" : "")).join(", ")}`);
+  } else {
+    lines.push("  models: live catalog not yet fetched from harness");
+  }
+  return lines;
+}
+
+export function formatWorkerModelChangeResult(result: ReturnType<typeof requestWorkerModelChange>): string {
+  if (result.mode === "cancel_queued") {
+    return `${result.worker_id}: cancelled queued model change (reverted to ${result.configured_model ?? "harness default"}).`;
+  }
+  const target = result.change?.requested_model ?? `default (${result.change?.target_model ?? "resolved on start"})`;
+  if (result.mode === "next_turn") {
+    return `${result.worker_id}: queued ${target} for the next turn (keeps this session, no restart).`;
+  }
+  if (result.mode === "restart_same_session") {
+    return `${result.worker_id}: graceful restart queued to apply ${target} in the same conversation.`;
+  }
+  return `${result.worker_id}: fresh restart queued to apply ${target} in a new conversation.`;
 }

@@ -6,7 +6,7 @@ import { writeFileAtomic } from "../atomic-write.js";
 import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, StartProtocolError, TransientStartError, WorkerExecutableError,
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
-import type { ControlRequestRow, GenerationRow, GenerationState, HoldReason, SharedHostCensus, ServerStore, SteerMode, SteerOutcome, WorkerRow } from "./state.js";
+import { parseWorkerModelChange, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerRow } from "./state.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
@@ -1397,6 +1397,7 @@ export class Server {
       if (liveness === "unknown") this.probeUnknown.add(worker.worker_id);
       else this.probeUnknown.delete(worker.worker_id);
       if (liveness === "alive") void this.syncKeeperRemoteTitle(worker.worker_id, handle).catch(() => undefined);
+      this.syncNextTurnModel(worker.worker_id, handle);
       if (liveness === "alive") {
         this.recoverMembership(worker, handle);
         this.retractOperatorDeparture(worker, handle);
@@ -1596,8 +1597,15 @@ export class Server {
     this.starting.add(worker.worker_id);
     let spawned: SpawnedProcess | null = null;
     let handle: WorkerHandle;
+    const pendingModelChange = parseWorkerModelChange(worker.model_change_json);
+    const modelOverride = pendingModelChange &&
+      (pendingModelChange.status === "applying" || pendingModelChange.status === "queued") &&
+      pendingModelChange.target_model
+      ? pendingModelChange.target_model
+      : undefined;
     try {
       handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
+        ...(modelOverride ? { model_override: modelOverride } : {}),
         ...(this.stateDir ? { state_dir: this.stateDir } : {}),
         ...(supervised || this.dataDir ? { server_env: {
           ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
@@ -1670,6 +1678,7 @@ export class Server {
           if (isCurrentControl(this.store.worker(worker.worker_id))) {
             this.store.hold(worker.worker_id, holdReason, this.at());
           }
+          this.failApplyingModelChange(worker.worker_id, error.message);
           this.store.audit(this.at(), "server", holdReason, worker.worker_id, { generation, ...detail });
         });
         return;
@@ -1686,6 +1695,7 @@ export class Server {
           if (isCurrentControl(this.store.worker(worker.worker_id))) {
             this.store.hold(worker.worker_id, error.reason, this.at());
           }
+          this.failApplyingModelChange(worker.worker_id, error.message);
           this.store.audit(this.at(), "server", error.reason, worker.worker_id, { generation, error: error.message });
         });
         return;
@@ -1700,6 +1710,7 @@ export class Server {
           if (isCurrentControl(this.store.worker(worker.worker_id))) {
             this.store.hold(worker.worker_id, "start_failed", this.at());
           }
+          this.failApplyingModelChange(worker.worker_id, error.message);
         });
         return;
       }
@@ -1716,6 +1727,7 @@ export class Server {
               this.store.hold(worker.worker_id, "protocol_error", this.at());
             }
           }
+          this.failApplyingModelChange(worker.worker_id, error.message);
         });
         return;
       }
@@ -1725,6 +1737,7 @@ export class Server {
           if (resume) this.store.hold(worker.worker_id, "resume_failed", this.at());
           else this.crashed(worker.worker_id, { reason: "start_failed", error: String(error) });
         }
+        this.failApplyingModelChange(worker.worker_id, error instanceof Error ? error.message : String(error));
       });
       return;
     }
@@ -1755,6 +1768,7 @@ export class Server {
     this.probeUnknown.delete(worker.worker_id);
     if (supervised) this.deliveryTokens.set(worker.worker_id, { generation, ...supervised });
     handle.onEvent((event) => this.onEvent(worker.worker_id, generation, event));
+    this.syncNextTurnModel(worker.worker_id, handle);
     // A control change while it started wins: the start was for an older version.
     const current = this.store.worker(worker.worker_id);
     if (superseded || !current || current.desired !== "running" || current.desired_version !== worker.desired_version || current.restart_next) {
@@ -1974,6 +1988,23 @@ export class Server {
       case "session":
         this.store.updateGeneration(workerId, generation, { session_id: event.session_id });
         break;
+      case "model": {
+        const fields: Partial<Pick<GenerationRow, "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">> = {};
+        if (event.thread_model !== undefined) {
+          fields.thread_model = event.thread_model;
+          fields.thread_model_source = event.thread_model_source ?? (event.thread_model ? "observed" : "unknown");
+        }
+        if (event.last_turn_model !== undefined) {
+          fields.last_turn_model = event.last_turn_model;
+          fields.last_turn_model_source = event.last_turn_model_source ?? "observed";
+        }
+        if (Object.keys(fields).length) this.store.updateGeneration(workerId, generation, fields);
+        if (event.catalog) this.store.updateWorkerModelCatalog(workerId, event.catalog);
+        if (event.thread_model !== undefined) {
+          this.settleModelChangeOnObservedThread(workerId, generation, event.thread_model, at);
+        }
+        break;
+      }
       case "input":
         this.store.updateInput(event.input_id, workerId, generation, event.outcome, at, event.native_turn_id);
         this.observeSteerInput(workerId, generation, event.input_id);
@@ -2280,6 +2311,7 @@ export class Server {
       let outcome: InputOutcome;
       this.promptWriting.add(workerId);
       try {
+        if (!busy) this.syncNextTurnModel(workerId, handle);
         outcome = await handle.submit({ input_id: input.input_id, text, mode: busy ? "steer" : "start_turn" });
       } catch {
         outcome = "uncertain";
@@ -2381,6 +2413,7 @@ export class Server {
     let outcome: InputOutcome;
     this.promptWriting.add(workerId);
     try {
+      if (mode === "start_turn") this.syncNextTurnModel(workerId, handle);
       outcome = await handle.submit({ input_id: inputId, text, mode });
     } catch {
       outcome = "uncertain";
@@ -2411,9 +2444,69 @@ export class Server {
       return { status: "failed" };
     }
   }
+  private syncNextTurnModel(workerId: string, handle: WorkerHandle): void {
+    if (!handle.setNextTurnModel) return;
+    const worker = this.store.worker(workerId);
+    const change = parseWorkerModelChange(worker?.model_change_json);
+    if (change?.mode === "next_turn" && change.status === "queued" && change.target_model) {
+      handle.setNextTurnModel(change.target_model);
+    } else {
+      handle.setNextTurnModel(null);
+    }
+  }
+
+  private settleModelChangeOnObservedThread(workerId: string, generation: number, observed: string | null, at: string): void {
+    const worker = this.store.worker(workerId);
+    const change = parseWorkerModelChange(worker?.model_change_json);
+    if (!change || (change.status !== "applying" && change.status !== "queued")) return;
+    if (change.status === "applying") {
+      if (observed && (change.target_model === null || observed === change.target_model)) {
+        this.store.updateWorkerModelChange(workerId, {
+          ...change, status: "applied", error: null, updated_at: at, applied_generation: generation
+        });
+        this.store.audit(at, "server", "worker_model_applied", workerId, {
+          request_id: change.request_id, generation, model: observed, mode: change.mode
+        });
+      } else {
+        const message = observed
+          ? `Harness started on ${observed} instead of requested ${change.target_model}.`
+          : "Harness did not confirm the requested model after restart.";
+        this.store.updateWorkerModelChange(workerId, {
+          ...change, status: "failed", error: message, updated_at: at
+        });
+        this.store.audit(at, "server", "worker_model_failed", workerId, {
+          request_id: change.request_id, generation, observed, target: change.target_model, error: message
+        });
+      }
+      return;
+    }
+    if (change.status === "queued" && change.mode === "next_turn" && observed &&
+        change.target_model !== null && observed === change.target_model) {
+      this.store.updateWorkerModelChange(workerId, {
+        ...change, status: "applied", error: null, updated_at: at, applied_generation: generation
+      });
+      this.store.audit(at, "server", "worker_model_applied", workerId, {
+        request_id: change.request_id, generation, model: observed, mode: change.mode
+      });
+    }
+  }
+
+  private failApplyingModelChange(workerId: string, reason: string): void {
+    const worker = this.store.worker(workerId);
+    const change = parseWorkerModelChange(worker?.model_change_json);
+    if (!change || change.status !== "applying") return;
+    const at = this.at();
+    const message = displayText(reason, 240) || "Worker failed to start with the requested model.";
+    this.store.updateWorkerModelChange(workerId, {
+      ...change, status: "failed", error: message, updated_at: at
+    });
+    this.store.audit(at, "server", "worker_model_failed", workerId, {
+      request_id: change.request_id, mode: change.mode, target: change.target_model, error: message
+    });
+  }
 }
 
-export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder"] as const;
+export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder", "worker_model"] as const;
 export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];
 
 function isSteerRequest(request: Pick<ControlRequestRow, "kind">): boolean {
