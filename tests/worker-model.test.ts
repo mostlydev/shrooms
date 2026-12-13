@@ -18,6 +18,7 @@ import { readServerSnapshot, readServerWorkers } from "../src/server/snapshot.js
 import { ServerStore } from "../src/server/state.js";
 import { buildWorkerModelSnapshot, requestWorkerModelChange } from "../src/server/worker-model.js";
 import { formatWorkerModelChangeResult, formatWorkerModelLines } from "../src/cli/server-commands.js";
+import { headlessWhoLines, routeHeadlessWorkers } from "../src/cli/chat-server.js";
 import { TalkingStickService } from "../src/service.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 
@@ -2529,4 +2530,54 @@ test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog,
     expect(after.model.thread_source).toBe("configured");
     expect(readTraceJsonl(traceFile).filter(m => m.method === "session/prompt")).toHaveLength(0);
   }
+
+  // 4. Operator-visible hold surfaces (F3 / #49825): rendered tt server status, tt chat summary, and portal snapshot
+  //    MUST derive start_error + remedy from the typed pin_unavailable marker (naming configured model + resume + separate worker, NO remove),
+  //    while generic protocol_error holds (e.g. contradictory startup update) stay generic!
+  const statusService = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => statusService.close());
+  statusService.joinPath({ context_path: roomDir, agent_id: "codex:observer" });
+
+  // 4a. Rendered `tt server status` CLI output.
+  const statusChunks: string[] = [];
+  vi.spyOn(process.stdout, "write").mockImplementation(chunk => { statusChunks.push(String(chunk)); return true; });
+  await runCli(["server", "status"]);
+  const statusOut = statusChunks.join("");
+  const pinLineBlock = statusOut.slice(statusOut.indexOf("w-pin-empty"), statusOut.indexOf("w-pin-omitted"));
+  expect(pinLineBlock).toContain('Configured model "grok-4.6" is unavailable in Grok\'s live model list.');
+  expect(pinLineBlock).toContain('Restore "grok-4.6" and run tt server resume w-pin-empty');
+  expect(pinLineBlock).toContain("separate worker");
+  expect(pinLineBlock).not.toMatch(/\bremove\b/i);
+
+  // 4b. Rendered `tt chat` headless summary (`routeHeadlessWorkers` + `formatHeadlessSummary`).
+  const serverSnap = readServerSnapshot(dataDir);
+  const routed = routeHeadlessWorkers(serverSnap, {
+    membersForSession: () => [],
+    memberAlive: () => false,
+    roomForPath: () => ({ room_path: roomDir, room_id: statusService.peekRoomForPath({ context_path: roomDir }).room?.room_id ?? null })
+  });
+  const chatLines = headlessWhoLines(routed.workers, id => id);
+  const pinChatLine = chatLines.find(line => line.startsWith("w-pin-empty "))!;
+  expect(pinChatLine).toContain('Configured model "grok-4.6" is unavailable');
+  expect(pinChatLine).toContain("tt server resume w-pin-empty");
+  expect(pinChatLine).not.toMatch(/\bremove\b/i);
+
+  // 4c. Rendered Portal snapshot (`buildPortalSnapshot`: held_worker need summary + worker remedy).
+  const portalSnap = buildPortalSnapshot(statusService, serverSnap, OPERATOR, new Date());
+  const pinNeed = portalSnap.needs.find(n => n.id === "held_worker:w-pin-empty")!;
+  expect(pinNeed.summary).toContain('Configured model "grok-4.6" is unavailable');
+  expect(pinNeed.summary).toContain("tt server resume w-pin-empty");
+  expect(pinNeed.summary).toContain("separate worker");
+  expect(pinNeed.summary).not.toMatch(/\bremove\b/i);
+  const pinWorker = portalSnap.workers.find(w => w.id === "w-pin-empty")!;
+  expect(pinWorker.remedy).toContain('"grok-4.6"');
+  expect(pinWorker.remedy).toContain("tt server resume w-pin-empty");
+  expect(pinWorker.remedy).not.toMatch(/\bremove\b/i);
+
+  // 4d. Generic protocol_error (contradictory startup update without pin_unavailable) stays generic on all surfaces!
+  const genericNeed = portalSnap.needs.find(n => n.id === "held_worker:w-agy-boot-match-then-mismatch")!;
+  expect(genericNeed.summary).toBe("w-agy-boot-match-then-mismatch is held: protocol_error");
+  const genericChatLine = chatLines.find(line => line.startsWith("w-agy-boot-match-then-mismatch "))!;
+  expect(genericChatLine).toContain("Startup protocol request rejected (session/set_model)");
+  expect(genericChatLine).toContain("Check tt server status and logs");
 });

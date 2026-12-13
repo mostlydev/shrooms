@@ -66,6 +66,7 @@ export interface HeadlessWorker {
   down_room_id?: string;
   can_bring_room_up?: true;
   start_error?: string;
+  pin_unavailable?: true;
   unrestricted?: boolean;
   busy_since: string | null;
   turn?: WorkerTurnStatus;
@@ -401,6 +402,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       stale_reason: worker.stale_reason,
       hold_boot_count: worker.hold_boot_count,
       start_error: worker.start_error,
+      ...(worker.pin_unavailable ? { pin_unavailable: true as const } : {}),
       ...(worker.down_room_id && worker.down_room_id === room.room_id ? { down_room_id: worker.down_room_id,
         can_bring_room_up: worker.can_bring_room_up,
         remedy: worker.can_bring_room_up ? `${DOWN_ROOM_WORKER_REASON} Bring room up: ${downRoomRecoveryCommand(worker.worker_id)}` :

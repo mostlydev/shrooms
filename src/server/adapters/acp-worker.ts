@@ -353,7 +353,11 @@ export class AcpWorkerHandle implements WorkerHandle {
             ` (${catalog.models.length === 0 ? "catalog empty or omitted" : "model unavailable"}).` +
             ` Restore availability of "${targetToEnforce}" and run tt server resume ${workerRef};` +
             ` if "${targetToEnforce}" is permanently unavailable, leave ${workerRef} held to preserve its records and start a separate worker (without implicit continuity).`;
-        throw new StartProtocolError(recovery, { method: "session/set_model", phase: "rejected" });
+        throw new StartProtocolError(recovery, {
+          method: "session/set_model",
+          phase: "rejected",
+          ...(explicitOverride ? {} : { pin_unavailable: true as const })
+        });
       }
       if (explicitOverride && startupModel?.expectedResolved && targetToEnforce !== startupModel.expectedResolved) {
         throw new StartProtocolError(

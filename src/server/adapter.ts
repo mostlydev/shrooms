@@ -136,6 +136,8 @@ export interface SanitizedRpcFailure {
   method?: string;
   code?: number;
   phase?: "unsent" | "uncertain" | "rejected";
+  /** True when ordinary ACP startup held because a configured model pin could not be verified in the live catalog. */
+  pin_unavailable?: true;
 }
 
 /** Keeps only safe method characters before recording RPC context in SQLite or UI. */
@@ -153,6 +155,7 @@ export function sanitizeRpcFailure(rpc?: SanitizedRpcFailure | null): SanitizedR
   if (method) out.method = method;
   if (typeof rpc.code === "number" && Number.isFinite(rpc.code) && Number.isInteger(rpc.code)) out.code = rpc.code;
   if (rpc.phase === "unsent" || rpc.phase === "uncertain" || rpc.phase === "rejected") out.phase = rpc.phase;
+  if (rpc.pin_unavailable === true) out.pin_unavailable = true;
   return Object.keys(out).length ? out : undefined;
 }
 

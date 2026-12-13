@@ -464,11 +464,15 @@ function buildNeeds(rooms: PortalRoom[], workers: RoutedWorker[], now: Date, arc
     const recoverable = down && worker.down_room_id === room.id && worker.can_bring_room_up;
     const action = down ? (recoverable ? "room.up" : null)
       : worker.held && !(hold.folder_missing && isAuthHold(worker.held)) ? holdAction(worker.held) : null;
+    const pinSummary = !down && worker.pin_unavailable && worker.start_error && worker.remedy
+      ? `${worker.worker_id} is held: ${worker.start_error} ${worker.remedy}${hold.folder_missing ? " Also missing its folder." : ""}`
+      : null;
     holds.push({
       id: `held_worker:${worker.worker_id}`, kind: "held_worker", room_id: worker.room_id, subject_id: worker.worker_id,
       ...(down ? { room_down: true as const } : {}),
-      summary: down ? `${room.name} is down, so ${worker.worker_id} cannot start.` : `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
-        ...(hold.folder_missing ? ["missing its folder"] : [])].join(" and ")}`,
+      summary: down ? `${room.name} is down, so ${worker.worker_id} cannot start.`
+        : pinSummary ?? `${worker.worker_id} is ${[...(worker.held ? [`held: ${worker.held}`] : []),
+          ...(hold.folder_missing ? ["missing its folder"] : [])].join(" and ")}`,
       // Removal lives in the worker menu, after the worker has stopped.
       actions: action ? [action] : [], informational: false, hold
     });
