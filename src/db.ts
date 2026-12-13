@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { openSqlite, type SqliteDatabase } from "./sqlite.js";
 import { resolveDataDir } from "./config.js";
+import { seedMapWorld } from "./map-world.js";
 import { RENAME_NOTICE_ID } from "./profile-notices.js";
 import { membershipGcSchema } from "./server/membership-gc.js";
 
@@ -1186,6 +1187,43 @@ const migrations: Migration[] = [
     name: "keeper_tool_hints",
     up: `ALTER TABLE keeper_deliveries ADD COLUMN keeper_hint_sent INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE visitor_reply_deliveries ADD COLUMN keeper_hint_sent INTEGER NOT NULL DEFAULT 0;`
+  }, {
+    id: 64,
+    name: "persistent_map_world",
+    up: `CREATE TABLE map_world (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      world_id TEXT NOT NULL,
+      layout_version INTEGER NOT NULL,
+      terrain_seed TEXT NOT NULL,
+      topology_revision INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE map_patches (
+      patch_key TEXT PRIMARY KEY,
+      x REAL NOT NULL,
+      y REAL NOT NULL,
+      radius REAL NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE map_room_slots (
+      room_id TEXT PRIMARY KEY REFERENCES path_rooms(room_id) ON DELETE CASCADE,
+      patch_key TEXT NOT NULL REFERENCES map_patches(patch_key),
+      slot_index INTEGER NOT NULL,
+      dx REAL NOT NULL,
+      dy REAL NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (patch_key, slot_index)
+    );
+    CREATE INDEX map_room_slots_patch ON map_room_slots (patch_key, slot_index);
+    CREATE TRIGGER map_room_slots_after_delete
+    AFTER DELETE ON map_room_slots
+    BEGIN
+      UPDATE map_world SET topology_revision = topology_revision + 1 WHERE id = 1;
+    END;`,
+    after: (db) => {
+      seedMapWorld(db, new Date().toISOString());
+    }
   }
 ];
 

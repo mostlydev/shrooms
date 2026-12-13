@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
 import type { KeeperConversationMessage, PortalTrafficItem, RoomEvent } from "../types.js";
-import { hasPortalTrafficAccess, type PortalDataSection } from "./theme.js";
+import { hasPortalTrafficAccess, hasPortalWorldAccess, type PortalDataSection } from "./theme.js";
 
 export type PortalSnapshot = ReturnType<typeof readPortalSnapshot>;
 
@@ -33,6 +33,7 @@ export type PortalStreamEventKind =
   | "keeper_message"
   | "traffic"
   | "traffic_removed"
+  | "world"
   | "removed"
   | "reset";
 
@@ -121,6 +122,9 @@ export function filterPortalSnapshot(
     out.workers = snapshot.workers;
     out.workers_problem = snapshot.workers_problem;
   }
+  if (hasPortalWorldAccess(allowedData) && snapshot.world !== undefined) {
+    out.world = snapshot.world;
+  }
   return out;
 }
 
@@ -153,6 +157,7 @@ export function eventMatchesAllowedData(
     case "keeper_message": return allowedData.has("keeper_messages");
     case "traffic":
     case "traffic_removed": return hasPortalTrafficAccess(allowedData);
+    case "world": return hasPortalWorldAccess(allowedData);
     case "removed": {
       const payload = event.payload as { kind?: PortalRemovedKind } | null;
       return payload?.kind ? allowedData.has(sectionForRemovedKind(payload.kind)) : false;
@@ -501,6 +506,9 @@ export class PortalStream {
 
     if (JSON.stringify(prev.needs) !== JSON.stringify(next.needs)) {
       this.pushEvent("needs", next.needs);
+    }
+    if (JSON.stringify(prev.world ?? null) !== JSON.stringify(next.world ?? null)) {
+      this.pushEvent("world", next.world ?? null);
     }
   }
 

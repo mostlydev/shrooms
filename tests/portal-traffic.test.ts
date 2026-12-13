@@ -1177,8 +1177,8 @@ test("Orrery polish pins non-duplicated unknown Keeper label, snippet Escape clo
   expect(themeCss).toContain("calc(var(--orb-d) * .38 - 17px + var(--glide-x, 0px))");
   expect(themeCss).toContain("calc(var(--orb-d) * -.38 - 17px + var(--glide-x, 0px))");
 
-  // 4. Traffic panel uses high-contrast parchment surface with dynamic dock clearance.
-  expect(themeCss).toMatch(/\.traffic-panel \{[\s\S]*?top: var\(--traffic-top, 64px\);[\s\S]*?bottom: var\(--traffic-bottom, 16px\);[\s\S]*?background: #f5f3ec;/);
+  // 4. Traffic panel uses high-contrast night-ink surface with dynamic dock clearance.
+  expect(themeCss).toMatch(/\.traffic-panel \{[\s\S]*?top: var\(--traffic-top, 64px\);[\s\S]*?bottom: var\(--traffic-bottom, 16px\);[\s\S]*?background: #0c1726;/);
 
   // 5. scripts/try/keeper-picker.sh help documents impact preview, visible-only y confirm, Esc, and clipped resize.
   expect(pickerHelp).toContain("Enter opens the impact preview");

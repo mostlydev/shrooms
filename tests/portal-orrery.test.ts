@@ -48,11 +48,12 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest).toMatchObject({ name: "orrery", title: "Orrery", api: 1, entry: "index.html" });
   expect(theme.manifest.uses.data).toEqual(["needs", "rooms", "keepers", "workers", "shared_goals", "messages"]);
   expect(theme.manifest.uses.actions).toEqual([]);
-  // Keeper history, folder lookup, and traffic are optional: the theme reads them when the portal offers them.
-  expect(theme.manifest.optional.data).toEqual(["keeper_messages", "folders", "traffic"]);
+  // Keeper history, folder lookup, traffic, and world topology are optional: the theme reads them when the portal offers them.
+  expect(theme.manifest.optional.data).toEqual(["keeper_messages", "folders", "traffic", "world"]);
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.allowedData.has("folders")).toBe(true);
   expect(theme.allowedData.has("traffic")).toBe(true);
+  expect(theme.allowedData.has("world")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",
@@ -160,48 +161,44 @@ function palette(block: string): Record<string, string> {
 function orreryContrast() {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
-  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
-  const result: Record<string, Record<string, number>> = {};
-  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
-    const bgA = parseColor(vars["bg-a"]!);
-    const bgB = parseColor(vars["bg-b"]!);
-    const backgrounds = [bgA, bgB, over(parseColor(vars["glass-strong"]!), bgA), over(parseColor(vars["orb-fill"]!), bgA)];
-    const worst = (token: string) => Math.min(...backgrounds.map(bg => contrast(vars[token]!, bg)));
-    const rows: Record<string, number> = {};
-    for (const token of ["text", "text-2", "text-3", "working", "held", "blocker", "accent", "stick", "idle-text", "lost-text", "idle", "lost"]) {
-      rows[token] = Math.round(worst(token) * 100) / 100;
-    }
-    result[scheme] = rows;
+  const bgA = parseColor(dark["bg-a"]!);
+  const bgB = parseColor(dark["bg-b"]!);
+  const backgrounds = [bgA, bgB, over(parseColor(dark["glass-strong"]!), bgA), over(parseColor(dark["orb-fill"]!), bgA)];
+  const worst = (token: string) => Math.min(...backgrounds.map(bg => contrast(dark[token]!, bg)));
+  const rows: Record<string, number> = {};
+  for (const token of ["text", "text-2", "text-3", "working", "held", "blocker", "accent", "stick", "idle-text", "lost-text", "idle", "lost"]) {
+    rows[token] = Math.round(worst(token) * 100) / 100;
   }
-  return result;
+  return { dark: rows };
 }
 
-test("state text reaches 4.5:1 and state rings 3:1 on both backgrounds", () => {
+test("state text reaches 4.5:1 and state rings 3:1 on night-ink backgrounds", () => {
   const ratios = orreryContrast();
-  for (const scheme of ["dark", "light"]) {
-    const rows = ratios[scheme]!;
-    for (const token of ["text", "text-2", "text-3", "working", "held", "blocker", "accent", "stick", "idle-text", "lost-text"]) {
-      expect(rows[token], `${scheme} ${token}`).toBeGreaterThanOrEqual(4.5);
-    }
-    for (const token of ["idle", "lost"]) expect(rows[token], `${scheme} ${token} ring`).toBeGreaterThanOrEqual(3);
+  const rows = ratios.dark!;
+  for (const token of ["text", "text-2", "text-3", "working", "held", "blocker", "accent", "stick", "idle-text", "lost-text"]) {
+    expect(rows[token], `dark ${token}`).toBeGreaterThanOrEqual(4.5);
   }
+  for (const token of ["idle", "lost"]) expect(rows[token], `dark ${token} ring`).toBeGreaterThanOrEqual(3);
+  // Regions Messages panel dark surface (#0c1726) contrast checks
+  const panelBg = parseColor("#0c1726");
+  expect(contrast("#e2effa", panelBg)).toBeGreaterThanOrEqual(4.5);
+  expect(contrast("#a3bed4", panelBg)).toBeGreaterThanOrEqual(4.5);
+  expect(contrast("#8cb0cc", panelBg)).toBeGreaterThanOrEqual(4.5);
+  expect(contrast("#080f19", parseColor("#ffbe6b"))).toBeGreaterThanOrEqual(4.5);
 });
 
-test("the small print on the operator's own message bubble reaches 4.5:1 in both schemes", () => {
+test("the small print on the operator's own message bubble reaches 4.5:1", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
-  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
   // The time and the delivery word use text-2; held and refused use their state colours.
   expect(css).toMatch(/\.msg\.is-human \.msg-meta, \.msg-delivery \{ color: var\(--text-2\); \}/);
-  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
-    const bgA = parseColor(vars["bg-a"]!);
-    const tint = parseColor(vars["accent-soft"]!);
-    // The bubble sits on the sheet (glass over the page) or, in a narrow window, on the page itself.
-    const bubbles = [over(tint, over(parseColor(vars["glass-strong"]!), bgA)), over(tint, bgA)];
-    for (const token of ["text-2", "held", "blocker"]) {
-      const worst = Math.min(...bubbles.map(bg => contrast(vars[token]!, bg)));
-      expect(worst, `${scheme} ${token} on the operator bubble`).toBeGreaterThanOrEqual(4.5);
-    }
+  const bgA = parseColor(dark["bg-a"]!);
+  const tint = parseColor(dark["accent-soft"]!);
+  // The bubble sits on the sheet (glass over the page) or, in a narrow window, on the page itself.
+  const bubbles = [over(tint, over(parseColor(dark["glass-strong"]!), bgA)), over(tint, bgA)];
+  for (const token of ["text-2", "held", "blocker"]) {
+    const worst = Math.min(...bubbles.map(bg => contrast(dark[token]!, bg)));
+    expect(worst, `dark ${token} on the operator bubble`).toBeGreaterThanOrEqual(4.5);
   }
 });
 
@@ -587,7 +584,7 @@ async function loadTheme(options: {
     for (const fn of windowListeners.resize ?? []) fn();
     await sleep(10);
   };
-  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced };
+  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced, windowListeners };
 }
 
 test("a page that is given no animation frames is still drawn, once per change", async () => {
@@ -1255,11 +1252,13 @@ test("the compose Send is off in the page itself, before any view has been opene
   expect(html).toMatch(/<button[^>]*\bid="compose-send"[^>]*\bdisabled\b[^>]*>/);
 });
 
-test("orrery has one look: system colour scheme and reduced motion, no toggles", () => {
+test("orrery has one look: night ink and reduced motion, no toggles", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const html = fs.readFileSync(path.join(THEME_DIR, "index.html"), "utf8");
   const js = fs.readFileSync(path.join(THEME_DIR, "theme.js"), "utf8");
-  expect(css).toContain("@media (prefers-color-scheme: light)");
+  expect(html).toContain('<meta name="color-scheme" content="dark">');
+  expect(css).not.toContain("@media (prefers-color-scheme: light)");
+  expect(css).toMatch(/--bg-a:\s*#080f19;/);
   expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*animation: none !important;[\s\S]*transition: none !important;/);
   for (const source of [css, html, js]) expect(source).not.toMatch(/data-theme|data-mush|toggle-theme|mush-toggle/);
 });
@@ -5415,23 +5414,20 @@ test("each sender has its own colour on its name and bar, and the operator's own
   expect(css).toMatch(/\.msg \{[^}]*border-left: 3px solid var\(--tone\);/);
 });
 
-test("sender colours reach 4.5:1 on a message in both schemes", () => {
+test("sender colours reach 4.5:1 on a message in night ink", () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
-  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
-  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
-    const bgA = parseColor(vars["bg-a"]!);
-    const sheet = over(parseColor(vars["glass-strong"]!), bgA);
-    const fill = parseColor(vars["msg-fill"]!);
-    // A message sits on the sheet, or on the page itself in a narrow window. The operator's own is tinted.
-    const surfaces = [over(fill, sheet), over(fill, bgA), over(parseColor(vars["accent-soft"]!), sheet)];
-    for (const token of ["who-claude", "who-codex", "who-grok", "who-agy", "who-opencode", "who-human", "who-spare-1", "who-spare-2", "who-spare-3", "accent"]) {
-      const worst = Math.min(...surfaces.map(bg => contrast(vars[token]!, bg)));
-      expect(worst, `${scheme} ${token} on a message`).toBeGreaterThanOrEqual(4.5);
-    }
-    // The quiet time is text-3 on a member's message; the operator's own tinted one uses text-2, checked above.
-    expect(Math.min(...surfaces.slice(0, 2).map(bg => contrast(vars["text-3"]!, bg))), `${scheme} time`).toBeGreaterThanOrEqual(4.5);
+  const bgA = parseColor(dark["bg-a"]!);
+  const sheet = over(parseColor(dark["glass-strong"]!), bgA);
+  const fill = parseColor(dark["msg-fill"]!);
+  // A message sits on the sheet, or on the page itself in a narrow window. The operator's own is tinted.
+  const surfaces = [over(fill, sheet), over(fill, bgA), over(parseColor(dark["accent-soft"]!), sheet)];
+  for (const token of ["who-claude", "who-codex", "who-grok", "who-agy", "who-opencode", "who-human", "who-spare-1", "who-spare-2", "who-spare-3", "accent"]) {
+    const worst = Math.min(...surfaces.map(bg => contrast(dark[token]!, bg)));
+    expect(worst, `dark ${token} on a message`).toBeGreaterThanOrEqual(4.5);
   }
+  // The quiet time is text-3 on a member's message; the operator's own tinted one uses text-2, checked above.
+  expect(Math.min(...surfaces.slice(0, 2).map(bg => contrast(dark["text-3"]!, bg))), "dark time").toBeGreaterThanOrEqual(4.5);
 });
 
 test("the sheet is resized from its left edge by dragging or by keys, within limits, and the width is kept for the tab", async () => {
@@ -5496,13 +5492,10 @@ test("a kept sheet width is used on load, and one that is not a sensible number 
 test("Orrery controls use theme-derived tokens, tonal disabled states, single focus rings and bare SVG icons", async () => {
   const css = fs.readFileSync(path.join(THEME_DIR, "theme.css"), "utf8");
   const dark = palette(/:root\s*\{([\s\S]*?)\n\}/.exec(css)![1]!);
-  const light = palette(/@media \(prefers-color-scheme: light\)\s*\{\s*:root\s*\{([\s\S]*?)\n {2}\}/.exec(css)![1]!);
-  for (const [scheme, vars] of [["dark", dark], ["light", light]] as const) {
-    for (const token of ["surface-1", "surface-2", "surface-3", "edge-whisper", "danger-wash", "accent-fg"]) {
-      expect(vars[token], `${scheme} --${token}`).toBeTruthy();
-    }
-    expect(contrast(vars["accent-fg"]!, parseColor(vars["accent"]!)), `${scheme} primary button contrast`).toBeGreaterThanOrEqual(4.5);
+  for (const token of ["surface-1", "surface-2", "surface-3", "edge-whisper", "danger-wash", "accent-fg"]) {
+    expect(dark[token], `dark --${token}`).toBeTruthy();
   }
+  expect(contrast(dark["accent-fg"]!, parseColor(dark["accent"]!)), "dark primary button contrast").toBeGreaterThanOrEqual(4.5);
   for (const token of ["r-dialog", "r-popover", "r-control", "r-tag", "h-control", "h-compact", "t-fast", "t-move"]) {
     expect(dark[token], `--${token}`).toBeTruthy();
   }
@@ -7138,4 +7131,65 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   await phoneT.submit();
   expect(findAll([phoneT.dom.document.body], hasClass("object-menu"))[0]!.hidden).toBe(false);
   expect(phoneT.calls).toHaveLength(0);
+});
+
+test("G51 Regions camera restores and persists per world_id via Portal.preference, isolates different worlds, and flushes on pagehide", async () => {
+  const makeWorldSnap = (worldId: string) => ({
+    ...fixtureSnapshot(),
+    world: {
+      world_id: worldId,
+      layout_version: 1,
+      terrain_seed: "seed-1",
+      topology_revision: 1,
+      patches: [
+        { key: "keeper:k1", kind: "keeper", alias: "keeper-one", x: 0, y: 0, radius: 136, version: 1 },
+        { key: "unassigned", kind: "unassigned", alias: null, x: 320, y: 0, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-a": { patch_key: "keeper:k1", slot_index: 0, x: -120, y: -40, dx: -120, dy: -40 },
+        "room-b": { patch_key: "unassigned", slot_index: 0, x: 320, y: 0, dx: 0, dy: 0 }
+      }
+    }
+  });
+
+  // 1. Pre-saved preference for world "abc" restores 70% immediately on load.
+  const t1 = await loadTheme({
+    snapshot: makeWorldSnap("abc") as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: { "rooms.portal.pref.orrery.cam.abc": "0,0,0.7" }
+  });
+  expect(t1.dom.byId.get("camera-zoom-readout")!.textContent).toBe("70%");
+
+  // 2. Clicking zoom-out updates the readout and persists to Portal.preference immediately.
+  const zoomOut = t1.dom.byId.get("camera-zoom-out")!;
+  await t1.click(zoomOut);
+  const savedAfterZoomOut = t1.storage.get("rooms.portal.pref.orrery.cam.abc");
+  expect(savedAfterZoomOut).toBeDefined();
+  expect(savedAfterZoomOut).not.toBe("0,0,0.7");
+  const expectedZoomOutPct = `${Math.round(Number(savedAfterZoomOut!.split(",")[2]) * 100)}%`;
+  expect(t1.dom.byId.get("camera-zoom-readout")!.textContent).toBe(expectedZoomOutPct);
+
+  // 3. Reloading the same tab and world restores the exact saved zoom.
+  const t2 = await loadTheme({
+    snapshot: makeWorldSnap("abc") as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: Object.fromEntries(t1.storage.entries())
+  });
+  expect(t2.dom.byId.get("camera-zoom-readout")!.textContent).toBe(expectedZoomOutPct);
+
+  // 4. Opening a different world_id ignores "abc"'s saved camera and performs independent Fit.
+  const tOther = await loadTheme({
+    snapshot: makeWorldSnap("xyz") as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: Object.fromEntries(t1.storage.entries())
+  });
+  expect(tOther.dom.byId.get("camera-zoom-readout")!.textContent).not.toBe(expectedZoomOutPct);
+  expect(tOther.storage.get("rooms.portal.pref.orrery.cam.xyz")).toBeUndefined();
+
+  // 5. Immediate pagehide during a debounced pointer pan flushes the pending camera save.
+  const stage = t2.dom.byId.get("stage")!;
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 1, button: 0, clientX: 200, clientY: 200, target: stage });
+  for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 1, clientX: 260, clientY: 240, target: stage });
+  // Before the 120ms debounce timer fires, fire pagehide on window.
+  for (const fn of t2.windowListeners.pagehide ?? []) fn();
+  const savedAfterPan = t2.storage.get("rooms.portal.pref.orrery.cam.abc");
+  expect(savedAfterPan).toBeDefined();
+  expect(savedAfterPan).not.toBe(savedAfterZoomOut);
 });
