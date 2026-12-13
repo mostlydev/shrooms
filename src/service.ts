@@ -593,6 +593,11 @@ const UNFENCED_WAKE_RECEIPT = `NOT EXISTS (SELECT 1 FROM native_delivery_batches
   WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq
     AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`;
 
+// A receipt n outside every open (unacknowledged) delivery batch, including unfenced (NULL-mode) batches.
+const UNCOVERED_WAKE_RECEIPT = `NOT EXISTS (SELECT 1 FROM native_delivery_batches mb, json_each(mb.event_seqs_json) mj
+  WHERE mb.room_id = n.room_id AND mb.agent_id = n.agent_id AND mj.value = n.event_seq
+    AND mb.acknowledged_at IS NULL)`;
+
 // An event e within recipient n.agent_id's delivery scope for member wakes.
 const WAKE_EVENT_IN_SCOPE_SQL = `(
   e.event_type NOT IN ('message_sent', 'pass', 'down_requested', 'worker_approval_denied')
@@ -810,7 +815,7 @@ export class TalkingStickService {
   // Batches this process already failed to deliver for local reasons. Another
   // process may retry them; this one never repeats the same attempt.
   private readonly localWakeFailures = new Set<string>();
-  private readonly wakeJobs = new Map<Promise<void>, { room: string; agent: string }>();
+  private readonly wakeJobs = new Map<Promise<unknown>, { room: string; agent: string }>();
   private readonly now: () => Date;
   private readonly ownsDatabase: boolean;
   private readonly processLivenessChecker: ProcessLivenessChecker;
@@ -1686,18 +1691,12 @@ export class TalkingStickService {
                 AND mb.acknowledged_at IS NULL AND mb.delivery_mode IN ('codex_queue_held', 'managed_writing', 'managed_written'))`)
           .get(input.room_id, input.agent_id, seq, input.batch_token));
         if (stale) {
-          this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ?").run(input.batch_token);
-          this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, wake_pending = 1, batch_id = NULL
-            WHERE room_id = ? AND agent_id = ? AND batch_id = ?`).run(input.room_id, input.agent_id, input.batch_token);
-          this.wakeRooms.add(input.room_id);
+          this.releaseManagedBatchAndRearm(input.room_id, input.agent_id, input.batch_token, endpoint);
           return { stale: "That batch repeats an event that was read or is already being delivered; it was released unwritten." };
         }
       }
       if (input.transition === "unsent") {
-        this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ?").run(input.batch_token);
-        this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, wake_pending = 1, batch_id = NULL
-          WHERE room_id = ? AND agent_id = ? AND batch_id = ?`).run(input.room_id, input.agent_id, input.batch_token);
-        this.wakeRooms.add(input.room_id);
+        this.releaseManagedBatchAndRearm(input.room_id, input.agent_id, input.batch_token, endpoint);
         return { status: "unsent" as const };
       }
       const mode = input.transition === "writing" ? "managed_writing" : "managed_written";
@@ -1706,6 +1705,90 @@ export class TalkingStickService {
     });
     if ("stale" in result) throw new ProtocolError("stale_batch", result.stale);
     return result;
+  }
+
+  /**
+   * Releases an unwritten managed batch and atomically rearms the exact server
+   * endpoint only if eligible unread work remains outside every open batch.
+   */
+  private releaseManagedBatchAndRearm(
+    roomId: string,
+    agentId: AgentId,
+    batchToken: string,
+    endpoint: Pick<NativeWakeEndpointRow, "address" | "secret" | "harness_session_id" | "host_id">
+  ): void {
+    this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ?").run(batchToken);
+    this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, batch_id = NULL
+      WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+        AND address = ? AND secret IS ? AND harness_session_id = ? AND host_id = ?
+        AND batch_id = ?`).run(
+      roomId,
+      agentId,
+      endpoint.address,
+      endpoint.secret,
+      endpoint.harness_session_id,
+      endpoint.host_id,
+      batchToken
+    );
+    this.rearmUncoveredServerEndpointWork(roomId, agentId, { serverEndpoint: endpoint });
+  }
+
+  /**
+   * Atomically rearms eligible unread work on supervised server endpoints when
+   * it is not covered by any open (unacknowledged) delivery batch. Must be
+   * called inside a write transaction. Ordinary unconsumed in-scope receipts
+   * only; pre-consumed notices such as worker_approval_denied never rearm a
+   * wake on their own.
+   */
+  private rearmUncoveredServerEndpointWork(
+    roomId: string,
+    agentId: AgentId,
+    options?: {
+      serverEndpoint?: Pick<NativeWakeEndpointRow, "address" | "secret" | "harness_session_id" | "host_id">;
+      reason?: NativeWakeReason;
+    }
+  ): { rearmed: boolean; latestSeq: number | null } {
+    const uncovered = this.db.prepare<[string, string], RoomEventRow>(`
+      SELECT e.*
+      FROM native_event_receipts n
+      JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
+      WHERE n.room_id = ? AND n.agent_id = ?
+        AND n.consumed_at IS NULL
+        AND ${WAKE_EVENT_IN_SCOPE_SQL}
+        AND ${UNCOVERED_WAKE_RECEIPT}
+      ORDER BY e.event_seq DESC
+    `).all(roomId, agentId).filter((row) => this.isEventInWakeRecipientScope(row, agentId));
+    if (!uncovered.length) return { rearmed: false, latestSeq: null };
+    const latestSeq = uncovered[0].event_seq;
+    const reason = options?.reason ?? "message";
+    let changes = 0;
+    if (options?.serverEndpoint) {
+      const ep = options.serverEndpoint;
+      changes = this.db.prepare(`
+        UPDATE member_wake_endpoints
+        SET wake_pending = 1,
+            wake_reason = COALESCE(wake_reason, ?),
+            wake_event_seq = MAX(COALESCE(wake_event_seq, 0), ?)
+        WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+          AND address = ? AND secret IS ? AND harness_session_id = ? AND host_id = ?
+          AND awaiting_wait = 0 AND batch_id IS NULL
+      `).run(reason, latestSeq, roomId, agentId, ep.address, ep.secret, ep.harness_session_id, ep.host_id).changes;
+    } else {
+      const member = this.getMember(roomId, agentId);
+      if (!member) return { rearmed: false, latestSeq };
+      const sessionId = member.harness_session_id ?? `member:${member.agent_id}`;
+      changes = this.db.prepare(`
+        UPDATE member_wake_endpoints
+        SET wake_pending = 1,
+            wake_reason = COALESCE(wake_reason, ?),
+            wake_event_seq = MAX(COALESCE(wake_event_seq, 0), ?)
+        WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+          AND harness_session_id = ? AND host_id = ?
+          AND awaiting_wait = 0 AND batch_id IS NULL
+      `).run(reason, latestSeq, roomId, agentId, sessionId, this.hostId).changes;
+    }
+    if (changes > 0) this.wakeRooms.add(roomId);
+    return { rearmed: changes > 0, latestSeq };
   }
 
   /** Server-written deliveries still unacknowledged with unread work waiting behind them. */
@@ -2431,6 +2514,7 @@ export class TalkingStickService {
       // A launch catchup wake is queued after standby's epoch reset, so the
       // reset cannot drop the operator messages this agent joined too late to see.
       this.replayLaunchCatchup(input.room_id, input.agent_id);
+      this.rearmUncoveredServerEndpointWork(input.room_id, input.agent_id);
       const wakeTransports = this.usableNativeWakeEndpoints(input.room_id, member)
         // A registered Desktop thread may be unknown to the local Codex CLI.
         // Keep trying delivery, but do not promise an idle wake after that
@@ -4323,6 +4407,10 @@ export class TalkingStickService {
       if (input.transport === "server") {
         this.db.prepare("DELETE FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport != 'server'")
           .run(input.room_id, input.agent_id);
+        // Unfenced batches from a replaced endpoint/generation can never be
+        // fenced by this generation; fenced batches stay intact until ACKed.
+        this.db.prepare("DELETE FROM native_delivery_batches WHERE room_id = ? AND agent_id = ? AND delivery_mode IS NULL AND acknowledged_at IS NULL")
+          .run(input.room_id, input.agent_id);
       } else if (this.getNativeWakeEndpoint(input.room_id, input.agent_id, "server")) {
         throw new ProtocolError("invalid_input", "This member is supervised; only its server endpoint can wake it.");
       }
@@ -4649,6 +4737,55 @@ export class TalkingStickService {
     if (!targets.length) return 0;
     await Promise.all(targets.map((target) => this.flushWakes(target.room_id, target.agent_id)));
     return targets.length;
+  }
+
+  /**
+   * Flushes eligible pending wakes for one exact verified server endpoint
+   * (address + secret + session + host + generation) when no live reservation
+   * or open batch covers them. Revalidates the pinned endpoint tuple inside
+   * dispatchWake's reservation transaction and dispatches only that server wake.
+   */
+  async flushServerEndpointWakes(input: { endpoint_address: string; delivery_secret: string }): Promise<number> {
+    type PinnedTarget = {
+      room_id: string;
+      agent_id: string;
+      address: string;
+      secret: string | null;
+      harness_session_id: string;
+      host_id: string;
+      generation: number;
+    };
+    const targets = this.writeTransaction(() => {
+      const rows = this.db.prepare<[string, string, string], PinnedTarget>(`
+        SELECT w.room_id, w.agent_id, w.address, w.secret, w.harness_session_id, w.host_id, w.generation
+        FROM member_wake_endpoints w
+        WHERE w.transport = 'server' AND w.host_id = ?
+          AND w.address = ? AND w.secret = ?
+          AND w.awaiting_wait = 0 AND w.wake_pending = 1 AND w.batch_id IS NULL
+      `).all(this.hostId, input.endpoint_address, input.delivery_secret);
+      return rows.filter(({ room_id, agent_id }) => this.db.prepare<[string, string], RoomEventRow>(`
+        SELECT e.*
+        FROM native_event_receipts n
+        JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
+        WHERE n.room_id = ? AND n.agent_id = ?
+          AND n.consumed_at IS NULL
+          AND ${WAKE_EVENT_IN_SCOPE_SQL}
+          AND ${UNCOVERED_WAKE_RECEIPT}
+      `).all(room_id, agent_id).some((row) => this.isEventInWakeRecipientScope(row, agent_id)));
+    });
+    if (!targets.length) return 0;
+    const dispatched = await Promise.all(targets.map((target) => {
+      const job = this.dispatchWake(target.room_id, target.agent_id, {
+        address: target.address,
+        secret: target.secret,
+        harness_session_id: target.harness_session_id,
+        host_id: target.host_id,
+        generation: target.generation
+      });
+      this.wakeJobs.set(job, { room: target.room_id, agent: target.agent_id });
+      return job.finally(() => this.wakeJobs.delete(job));
+    }));
+    return dispatched.filter(Boolean).length;
   }
 
   /** Returns which of the candidate socket paths still have room membership or guard rows. */
@@ -7809,12 +7946,38 @@ export class TalkingStickService {
     finish(last, transport);
   }
 
-  private async dispatchWake(roomId: string, agentId: AgentId): Promise<void> {
+  private async dispatchWake(
+    roomId: string,
+    agentId: AgentId,
+    pinnedServerEndpoint?: {
+      address: string;
+      secret: string | null;
+      harness_session_id: string;
+      host_id: string;
+      generation: number;
+    }
+  ): Promise<boolean> {
     const reservation = this.writeTransaction(() => {
+      if (pinnedServerEndpoint) {
+        const pinned = this.getNativeWakeEndpoint(roomId, agentId, "server");
+        if (
+          !pinned ||
+          pinned.address !== pinnedServerEndpoint.address ||
+          pinned.secret !== pinnedServerEndpoint.secret ||
+          pinned.harness_session_id !== pinnedServerEndpoint.harness_session_id ||
+          pinned.host_id !== pinnedServerEndpoint.host_id ||
+          pinned.generation !== pinnedServerEndpoint.generation ||
+          pinned.wake_pending !== 1 ||
+          pinned.awaiting_wait !== 0 ||
+          pinned.batch_id !== null
+        ) {
+          return null;
+        }
+      }
       const member = this.getMember(roomId, agentId);
       if (!member) return null;
       if (member.harness_name === "codex" && !this.hasQueueableCodexEvent(roomId, agentId)) {
-        this.clearReadWake(roomId, agentId);
+        if (!pinnedServerEndpoint) this.clearReadWake(roomId, agentId);
         return null;
       }
       const steer = Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
@@ -7835,50 +7998,86 @@ export class TalkingStickService {
       ).get(roomId, agentId);
       const usable = this.usableNativeWakeEndpoints(roomId, member);
       const wakeReason = usable.find((row) => row.wake_pending && !row.awaiting_wait)?.wake_reason;
-      const endpoints = usable.filter((row) => row.transport !== "cmux" || wakeReason === "interrupt" ||
-        (member.wait_intent === "parked" && member.standby_transport === "cmux"));
+      const endpoints = pinnedServerEndpoint
+        ? usable.filter((row) =>
+            row.transport === "server" &&
+            row.address === pinnedServerEndpoint.address &&
+            row.secret === pinnedServerEndpoint.secret &&
+            row.harness_session_id === pinnedServerEndpoint.harness_session_id &&
+            row.host_id === pinnedServerEndpoint.host_id &&
+            row.generation === pinnedServerEndpoint.generation)
+        : usable.filter((row) => row.transport !== "cmux" || wakeReason === "interrupt" ||
+            (member.wait_intent === "parked" && member.standby_transport === "cmux"));
+      if (pinnedServerEndpoint && endpoints.length !== 1) return null;
       if (receiver && this.receiverLiveness(receiver) === "alive" && !(steer && member.harness_name === "codex")) {
-        this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 0 WHERE room_id = ? AND agent_id = ?`).run(roomId, agentId);
+        if (!pinnedServerEndpoint) {
+          this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 0 WHERE room_id = ? AND agent_id = ?`).run(roomId, agentId);
+        }
         return null;
       }
       if (!endpoints.some((row) => row.wake_pending && !row.awaiting_wait)) return null;
       // An envelope already handed to a queue or server stays fenced, and an
       // out-of-scope receipt never wakes a non-recipient.
+      const managed = endpoints.some((endpoint) => endpoint.transport === "server");
       const hasAnyUnread = Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL LIMIT 1`).get(roomId, agentId));
-      const hasEligibleUnread = Boolean(this.db.prepare(`SELECT 1 FROM native_event_receipts n
+      const hasEligibleUnread = this.db.prepare<[string, string], RoomEventRow>(`SELECT e.* FROM native_event_receipts n
         JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
-          AND ${UNFENCED_WAKE_RECEIPT} AND ${WAKE_EVENT_IN_SCOPE_SQL} LIMIT 1`).get(roomId, agentId));
+          AND ${managed ? UNCOVERED_WAKE_RECEIPT : UNFENCED_WAKE_RECEIPT} AND ${WAKE_EVENT_IN_SCOPE_SQL}`)
+        .all(roomId, agentId).some((row) => this.isEventInWakeRecipientScope(row, agentId));
       if (hasAnyUnread && !hasEligibleUnread) {
-        this.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 0 WHERE room_id = ? AND agent_id = ?").run(roomId, agentId);
+        if (!pinnedServerEndpoint) {
+          this.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 0 WHERE room_id = ? AND agent_id = ?").run(roomId, agentId);
+        }
         return null;
       }
+      if (pinnedServerEndpoint && !hasEligibleUnread) return null;
       const failureKey = this.localWakeFailureKey(roomId, agentId, endpoints);
       if (this.localWakeFailures.has(failureKey)) return null;
       const batchId = this.newDeliveryToken();
-      this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 1,
-        batch_id = ?, batch_started_at = ?, dispatch_event_seq = wake_event_seq, last_status = NULL, last_error = NULL,
-        last_error_detail = NULL
-        WHERE room_id = ? AND agent_id = ?`).run(batchId, this.now().toISOString(), roomId, agentId);
+      if (pinnedServerEndpoint) {
+        const reserved = this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 1,
+          batch_id = ?, batch_started_at = ?, dispatch_event_seq = wake_event_seq, last_status = NULL, last_error = NULL,
+          last_error_detail = NULL
+          WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+            AND address = ? AND secret IS ? AND harness_session_id = ? AND host_id = ? AND generation = ?
+            AND awaiting_wait = 0 AND wake_pending = 1 AND batch_id IS NULL`)
+          .run(
+            batchId,
+            this.now().toISOString(),
+            roomId,
+            agentId,
+            pinnedServerEndpoint.address,
+            pinnedServerEndpoint.secret,
+            pinnedServerEndpoint.harness_session_id,
+            pinnedServerEndpoint.host_id,
+            pinnedServerEndpoint.generation
+          );
+        if (reserved.changes !== 1) return null;
+      } else {
+        this.db.prepare(`UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 1,
+          batch_id = ?, batch_started_at = ?, dispatch_event_seq = wake_event_seq, last_status = NULL, last_error = NULL,
+          last_error_detail = NULL
+          WHERE room_id = ? AND agent_id = ?`).run(batchId, this.now().toISOString(), roomId, agentId);
+      }
       const reason = endpoints.find((row) => row.wake_pending && row.wake_reason);
       const text = formatNativeWakeText({ reason: reason?.wake_reason ?? "room_update",
         sender: reason?.wake_from_agent_id ? this.describeWakeSender(roomId, reason.wake_from_agent_id) : null,
         path: this.requireRoom(roomId).canonical_path });
-      const managed = endpoints.some((endpoint) => endpoint.transport === "server");
       const nativeText = this.prepareNativeEnvelope(roomId, agentId, undefined, batchId, managed);
       return { endpoints, batchId, text: nativeText ?? text, wakeReason, steer, standbyGeneration: member.standby_generation, failureKey };
     });
-    if (!reservation) return;
+    if (!reservation) return false;
     const { endpoints, batchId, text, wakeReason, steer, standbyGeneration, failureKey } = reservation;
     let anyLocal = false;
     for (const endpoint of endpoints) {
       // Another wait, leave, or session replacement may have invalidated this
       // batch while a previous transport was in flight. Never fall back then.
       const current = this.getNativeWakeEndpoint(roomId, agentId, endpoint.transport);
-      if (current?.batch_id !== batchId || current.generation !== endpoint.generation) return;
+      if (current?.batch_id !== batchId || current.generation !== endpoint.generation) return true;
       const member = this.getMember(roomId, agentId);
-      if (!member || !this.usableNativeWakeEndpoints(roomId, member).some((row) => row.transport === endpoint.transport)) return;
+      if (!member || !this.usableNativeWakeEndpoints(roomId, member).some((row) => row.transport === endpoint.transport)) return true;
       if (this.codexTurnActive(member) && !(steer && endpoint.transport === "codex_queue")) {
         // A prompt started after our reservation (or during a failed transport).
         // Return only our batch to pending so the Stop hook can reserve it.
@@ -7888,10 +8087,10 @@ export class TalkingStickService {
             .run(roomId, agentId, batchId);
           if (changed.changes) this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ?").run(batchId);
         });
-        return;
+        return true;
       }
       if (endpoint.transport === "cmux" && wakeReason !== "interrupt" &&
-          !(member.wait_intent === "parked" && member.standby_transport === "cmux")) return;
+          !(member.wait_intent === "parked" && member.standby_transport === "cmux")) return true;
       if (steer && endpoint.transport === "codex_queue") {
         this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = 'steering' WHERE token = ?").run(batchId);
         // Legacy flushers also see a held submission. They must not retry a
@@ -7916,14 +8115,14 @@ export class TalkingStickService {
         WHERE room_id = ? AND agent_id = ? AND transport = ? AND generation = ? AND batch_id = ?`
       ).run(this.now().toISOString(), storedOutcome, safeError, detail,
         roomId, agentId, endpoint.transport, endpoint.generation, batchId);
-      if (recorded.changes !== 1) return;
+      if (recorded.changes !== 1) return true;
       if (result.outcome === "failed" && result.local) anyLocal = true;
       if (result.outcome !== "failed") {
         this.db.prepare(`UPDATE room_members SET standby_wake_pending = 0,
           standby_delivered_at = ?, standby_last_error = ?
           WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
         ).run(this.now().toISOString(), safeError, roomId, agentId, standbyGeneration);
-        return;
+        return true;
       }
     }
     // Every eligible transport definitely failed, so nothing reached the
@@ -7932,6 +8131,12 @@ export class TalkingStickService {
     // any failure was this sender's own, keep the work pending so the next tt
     // process on this host retries it without waiting for another message.
     if (anyLocal) this.localWakeFailures.add(failureKey);
+    if (endpoints.every((endpoint) => endpoint.transport === "server")) {
+      // Every server attempt definitely failed before journalling; drop the
+      // never-delivered unfenced batch so retry/rearm sees its receipts free.
+      this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ? AND delivery_mode IS NULL AND acknowledged_at IS NULL")
+        .run(batchId);
+    }
     this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0,
         wake_pending = CASE WHEN ? THEN 1 ELSE wake_pending END
       WHERE room_id = ? AND agent_id = ? AND batch_id = ?`
@@ -7939,6 +8144,7 @@ export class TalkingStickService {
     this.db.prepare(`UPDATE room_members SET standby_last_error = 'wake_delivery_failed'
       WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
     ).run(roomId, agentId, standbyGeneration);
+    return true;
   }
 
   // A batch whose delivery could not be confirmed (or whose sender died before
@@ -7962,6 +8168,20 @@ export class TalkingStickService {
           WHERE batch_id = ? AND EXISTS (SELECT 1 FROM native_event_receipts n WHERE n.room_id = member_wake_endpoints.room_id
             AND n.agent_id = member_wake_endpoints.agent_id AND n.consumed_at IS NULL)`).run(token);
       }
+      // Drop expired unfenced server batches whose reservation is being released
+      // after five minutes so reconstruction can re-offer their unread receipts.
+      this.db.prepare(`DELETE FROM native_delivery_batches
+        WHERE delivery_mode IS NULL AND acknowledged_at IS NULL
+          AND token IN (
+            SELECT w.batch_id FROM member_wake_endpoints w
+            WHERE w.transport = 'server' AND w.awaiting_wait = 1 AND w.batch_id IS NOT NULL
+              AND COALESCE(w.batch_started_at, w.last_attempt_at, w.recorded_at) <= ?
+              AND NOT EXISTS (SELECT 1 FROM member_wake_endpoints o WHERE o.room_id = w.room_id
+                AND o.agent_id = w.agent_id AND o.awaiting_wait = 1
+                AND (o.last_status IN ('queued', 'woken', 'steered') OR COALESCE(o.batch_started_at, o.last_attempt_at, o.recorded_at) > ?))
+              AND EXISTS (SELECT 1 FROM native_event_receipts n WHERE n.room_id = w.room_id
+                AND n.agent_id = w.agent_id AND n.consumed_at IS NULL)
+          )`).run(before, before);
     });
     this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, batch_id = NULL, wake_pending = 1
       WHERE awaiting_wait = 1 AND COALESCE(batch_started_at, last_attempt_at, recorded_at) <= ?
@@ -8311,7 +8531,7 @@ export class TalkingStickService {
             AND NOT EXISTS (SELECT 1 FROM native_delivery_batches b, json_each(b.event_seqs_json) j
               WHERE b.room_id = n.room_id AND b.agent_id = n.agent_id AND j.value = n.event_seq
                 AND b.source = 'codex_hook' AND b.acknowledged_at IS NULL AND b.created_at > ?)
-            AND ${UNFENCED_WAKE_RECEIPT}
+            AND ${managed ? UNCOVERED_WAKE_RECEIPT : UNFENCED_WAKE_RECEIPT}
           ORDER BY e.event_seq LIMIT ${NATIVE_EVENT_MAX_COUNT + (managed ? 0 : 1)}`)
           .all(roomId, agentId, new Date(this.now().getTime() - 5 * 60_000).toISOString()))
       .filter((row) => this.isEventInWakeRecipientScope(row, agentId));
@@ -8547,8 +8767,13 @@ export class TalkingStickService {
         FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND consumed_at IS NULL`)
         .get(batch.room_id, input.agent_id)?.seq;
       this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, wake_pending = ?, batch_id = NULL,
-        wake_event_seq = ?, wake_reason = ?, wake_from_agent_id = NULL WHERE room_id = ? AND agent_id = ? AND batch_id = ?`)
+        wake_event_seq = ?, wake_reason = ?, wake_from_agent_id = NULL
+        WHERE room_id = ? AND agent_id = ? AND transport != 'server' AND batch_id = ?`)
         .run(pending ? 1 : 0, pending ?? null, pending ? "room_update" : null, batch.room_id, input.agent_id, batch.token);
+      this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, wake_pending = 0, batch_id = NULL,
+        wake_event_seq = NULL, wake_reason = NULL, wake_from_agent_id = NULL
+        WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND batch_id = ?`)
+        .run(batch.room_id, input.agent_id, batch.token);
       if (!pending) {
         // A hook batch has no endpoint batch_id. Clear leftover pending flags
         // after its exact receipts are consumed, preserving native reservations.
@@ -8556,8 +8781,13 @@ export class TalkingStickService {
           wake_event_seq = NULL, wake_reason = NULL, wake_from_agent_id = NULL
           WHERE room_id = ? AND agent_id = ? AND awaiting_wait = 0`)
           .run(batch.room_id, input.agent_id);
+      } else {
+        this.rearmUncoveredServerEndpointWork(batch.room_id, input.agent_id, { reason: "room_update" });
+        const hasNonServer = Boolean(this.db.prepare<[string, string], { found: number }>(
+          "SELECT 1 AS found FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport != 'server' LIMIT 1"
+        ).get(batch.room_id, input.agent_id));
+        if (hasNonServer) this.wakeRooms.add(batch.room_id);
       }
-      if (pending) this.wakeRooms.add(batch.room_id);
       return { status: "acknowledged", event_seqs: seqs };
     });
   }
@@ -12037,13 +12267,27 @@ export class TalkingStickService {
         WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL) THEN 1 ELSE 0 END,
       wake_event_seq = (SELECT MAX(event_seq) FROM native_event_receipts n WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL),
       wake_reason = 'room_update', wake_from_agent_id = NULL
-      WHERE room_id = ? AND agent_id = ? AND batch_id IN (
+      WHERE room_id = ? AND agent_id = ? AND transport != 'server' AND batch_id IN (
         SELECT b.token FROM native_delivery_batches b WHERE b.room_id = ? AND b.agent_id = ?
           AND b.delivery_mode IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM json_each(b.event_seqs_json) j JOIN native_event_receipts n
               ON n.room_id = b.room_id AND n.agent_id = b.agent_id AND n.event_seq = j.value
             WHERE n.consumed_at IS NULL))`)
       .run(roomId, agentId, roomId, agentId, roomId, agentId, roomId, agentId);
+    // For supervised server endpoints, rearm only uncovered eligible unread
+    // arrivals rather than waking for receipts already covered by an open batch.
+    const clearedServer = this.db.prepare(`UPDATE member_wake_endpoints SET awaiting_wait = 0, wake_pending = 0, batch_id = NULL,
+      wake_event_seq = NULL, wake_reason = NULL, wake_from_agent_id = NULL
+      WHERE room_id = ? AND agent_id = ? AND transport = 'server' AND batch_id IN (
+        SELECT b.token FROM native_delivery_batches b WHERE b.room_id = ? AND b.agent_id = ?
+          AND b.delivery_mode IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM json_each(b.event_seqs_json) j JOIN native_event_receipts n
+              ON n.room_id = b.room_id AND n.agent_id = b.agent_id AND n.event_seq = j.value
+            WHERE n.consumed_at IS NULL))`)
+      .run(roomId, agentId, roomId, agentId);
+    if (clearedServer.changes > 0) {
+      this.rearmUncoveredServerEndpointWork(roomId, agentId, { reason: "room_update" });
+    }
     // A room or multi-recipient message counts as delivered only to members it
     // was routed to at send time, which is exactly who holds a receipt row.
     const routed = this.db.prepare<[string, string, number], { found: number }>(

@@ -204,9 +204,9 @@ describe("hook and interrupt paths", () => {
   });
 });
 
-// Codex's second review of #204 (#32419, #32420, #32424).
+// Codex's second review of #204 (#32419, #32420, #32424) and G49-1 open-batch exclusion.
 describe("overlapping envelopes", () => {
-  test("two batches holding one event cannot both be fenced for writing", async () => {
+  test("a supervised member skips receipts already covered by an open batch, and two overlapping batches still cannot both be fenced", async () => {
     const { service, roomId, requests, register, send, fence, offered } = setup();
     register(1);
     const firstSeq = await send("one event");
@@ -214,28 +214,42 @@ describe("overlapping envelopes", () => {
     service.registerStandby({ agent_id: "claude:w", room_id: roomId, transport: "manual" });
     const secondSeq = await send("another event");
     expect(requests).toHaveLength(2);
-    const second = requests[1].delivery_token!;
-    expect(second).not.toBe(first);
+    // Open unfenced batch first already covers firstSeq, so the new envelope carries only secondSeq.
+    expect(offered()).toEqual([[firstSeq], [secondSeq]]);
+
+    // Even if an overlapping batch row exists (e.g. legacy or concurrent producer), fencing refuses it
+    // and rearms only uncovered unread receipts.
+    const thirdSeq = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: "claude:w", body: "third event" }).event_seq;
+    const overlapping = "overlap-batch-1";
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json)
+      VALUES (?, ?, 'claude:w', 'harness:w', ?, ?)`).run(overlapping, roomId, HOST, JSON.stringify([firstSeq, thirdSeq]));
     fence(1, first, "writing");
-    expect(() => fence(1, second, "writing")).toThrow(expect.objectContaining({ code: "stale_batch" }));
-    // The stale batch was released unwritten; tt offers only what is still free.
+    expect(() => fence(1, overlapping, "writing")).toThrow(expect.objectContaining({ code: "stale_batch" }));
+    expect(service.db.prepare("SELECT 1 FROM native_delivery_batches WHERE token = ?").get(overlapping)).toBeUndefined();
+    // The stale batch was released unwritten; tt offers only what is still free (thirdSeq, not firstSeq or secondSeq).
+    service.db.prepare("UPDATE member_wake_endpoints SET awaiting_wait = 0, batch_id = NULL WHERE room_id = ? AND agent_id = 'claude:w'").run(roomId);
+    service.registerStandby({ agent_id: "claude:w", room_id: roomId, transport: "manual" });
     await service.flushWakes();
-    expect(offered().at(-1)).toEqual([secondSeq]);
+    expect(offered().at(-1)).toEqual([thirdSeq]);
     expect(offered().at(-1)).not.toContain(firstSeq);
+    expect(offered().at(-1)).not.toContain(secondSeq);
   });
 
   test("a partly consumed queued envelope is refused before it is written", async () => {
     const { service, roomId, requests, register, send, fence } = setup();
     register(1);
-    await send("one event");
+    const firstSeq = await send("one event");
     const first = requests[0].delivery_token!;
-    service.registerStandby({ agent_id: "claude:w", room_id: roomId, transport: "manual" });
-    await send("another event");
-    const second = requests[1].delivery_token!;
+    const secondSeq = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: "claude:w", body: "another event" }).event_seq;
+    const overlapping = "overlap-batch-2";
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json)
+      VALUES (?, ?, 'claude:w', 'harness:w', ?, ?)`).run(overlapping, roomId, HOST, JSON.stringify([firstSeq, secondSeq]));
     fence(1, first, "writing");
     service.acknowledgeNativeDelivery({ agent_id: "claude:w", token: first, harness_session_id: "harness:w", host_id: HOST });
-    expect(() => fence(1, second, "writing")).toThrow(expect.objectContaining({ code: "stale_batch" }));
-    expect(service.db.prepare("SELECT 1 FROM native_delivery_batches WHERE token = ?").get(second)).toBeUndefined();
+    expect(() => fence(1, overlapping, "writing")).toThrow(expect.objectContaining({ code: "stale_batch" }));
+    expect(service.db.prepare("SELECT 1 FROM native_delivery_batches WHERE token = ?").get(overlapping)).toBeUndefined();
   });
 });
 
