@@ -197,15 +197,41 @@ export async function handleKeeperCommand(
       () => result?.keeper_message ?? formatKeeper(keeper));
     return;
   }
+  const moveBefore = action === "show" ? null : runtime.commands.getRoomKeeperMoveState(room.room_id);
   const inbox = action === "show" ? runtime.commands.getRoomKeeper(room.room_id)
-    : runtime.commands.setRoomKeeper(identity, { room_id: room.room_id, alias: action === "clear" ? null : alias });
-  printResult(parsed, { room_id: room.room_id, keeper: inbox }, () => {
-    const line = formatKeeper(inbox);
-    if (action !== "show" || !inbox || inbox.reachable) return line;
+    : runtime.commands.setRoomKeeper(identity, {
+        room_id: room.room_id,
+        alias: action === "clear" ? null : alias,
+        expected: {
+          move_fence: {
+            v: 1,
+            current_inbox: moveBefore!.keeper_inbox,
+            revision: moveBefore!.revision,
+            pending_digest: moveBefore!.pending_digest
+          }
+        }
+      });
+  const changed = moveBefore !== null && moveBefore.keeper_alias !== (inbox?.alias ?? null);
+  const failedPending = changed ? moveBefore.pending_deliveries : 0;
+  const dispatching = changed ? moveBefore.dispatching_deliveries : 0;
+  printResult(parsed, {
+    room_id: room.room_id,
+    keeper: inbox,
+    ...(moveBefore !== null ? { failed_pending_deliveries: failedPending, dispatching_deliveries: dispatching } : {})
+  }, () => {
+    const lines = [formatKeeper(inbox)];
+    if (failedPending > 0) {
+      lines.push(`  ${failedPending} pending keeper ${failedPending === 1 ? "delivery" : "deliveries"} failed.`);
+    }
+    if (dispatching > 0) {
+      lines.push(`  ${dispatching} in-flight ${dispatching === 1 ? "delivery continues" : "deliveries continue"} on the previous keeper.`);
+    }
+    if (action !== "show" || !inbox || inbox.reachable) return lines.join("\n");
     const hint = inbox.transport === "claude_inbox"
       ? `  reattach: resume the session and run rooms keeper register ${inbox.alias} (or remove with rooms keeper unregister ${inbox.alias})`
       : `  stale: remove with rooms keeper unregister ${inbox.alias}, or run rooms keeper register ${inbox.alias} from the new session`;
-    return `${line}\n${hint}`;
+    lines.push(hint);
+    return lines.join("\n");
   });
 }
 

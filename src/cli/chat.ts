@@ -1242,8 +1242,27 @@ export async function runChatSession(
       const action = keeperPickerKey(picker, key);
       if (action.kind === "close") closeKeeperPicker();
       else if (action.kind === "designate") {
-        // The same designation as /keeper set <alias>.
-        runtime.commands.setRoomKeeper(identity, { room_id: roomId, alias: action.alias });
+        // The same fenced designation as /keeper set <alias>.
+        const moveBefore = runtime.commands.getRoomKeeperMoveState(roomId);
+        const nextKeeper = runtime.commands.setRoomKeeper(identity, {
+          room_id: roomId,
+          alias: action.alias,
+          expected: {
+            move_fence: {
+              v: 1,
+              current_inbox: moveBefore.keeper_inbox,
+              revision: moveBefore.revision,
+              pending_digest: moveBefore.pending_digest
+            }
+          }
+        });
+        const changed = moveBefore.keeper_alias !== (nextKeeper?.alias ?? null);
+        if (changed && moveBefore.pending_deliveries > 0) {
+          print(`${moveBefore.pending_deliveries} pending keeper ${moveBefore.pending_deliveries === 1 ? "delivery" : "deliveries"} failed.`);
+        }
+        if (changed && moveBefore.dispatching_deliveries > 0) {
+          print(`${moveBefore.dispatching_deliveries} in-flight ${moveBefore.dispatching_deliveries === 1 ? "delivery continues" : "deliveries continue"} on the previous keeper.`);
+        }
         closeKeeperPicker();
         refreshMembers();
       } else if (action.kind === "unregister") {
@@ -2673,7 +2692,26 @@ export async function runChatSession(
         } else if (verb === "set" && !alias) {
           openKeeperPicker();
         } else if (!rest.length && ((verb === "set" && alias) || (verb === "clear" && !alias))) {
-          runtime.commands.setRoomKeeper(identity, { room_id: roomId, alias: alias ?? null });
+          const moveBefore = runtime.commands.getRoomKeeperMoveState(roomId);
+          const nextKeeper = runtime.commands.setRoomKeeper(identity, {
+            room_id: roomId,
+            alias: alias ?? null,
+            expected: {
+              move_fence: {
+                v: 1,
+                current_inbox: moveBefore.keeper_inbox,
+                revision: moveBefore.revision,
+                pending_digest: moveBefore.pending_digest
+              }
+            }
+          });
+          const changed = moveBefore.keeper_alias !== (nextKeeper?.alias ?? null);
+          if (changed && moveBefore.pending_deliveries > 0) {
+            print(`${moveBefore.pending_deliveries} pending keeper ${moveBefore.pending_deliveries === 1 ? "delivery" : "deliveries"} failed.`);
+          }
+          if (changed && moveBefore.dispatching_deliveries > 0) {
+            print(`${moveBefore.dispatching_deliveries} in-flight ${moveBefore.dispatching_deliveries === 1 ? "delivery continues" : "deliveries continue"} on the previous keeper.`);
+          }
           refreshMembers();
           redraw();
         } else {

@@ -7,7 +7,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { afterEach, expect, test, vi } from "vitest";
 import { runCli } from "../src/cli.js";
-import { resolveDatabasePath } from "../src/db.js";
+import { openDatabase, resolveDatabasePath } from "../src/db.js";
 import { MAX_MESSAGE_BODY_BYTES, MESSAGE_BODY_BYTE_WARNING } from "../src/message-limits.js";
 import { createPortalServer, type PortalServerHandle } from "../src/portal/server.js";
 import { PortalActions } from "../src/portal/actions.js";
@@ -2429,4 +2429,146 @@ test("worker.ack_reminder requires declaration, confirmation, operator identity,
   const cleared = await post(portal, { request_id: "ack-2", args: validArgs, confirmed: true });
   expect(cleared.status).toBe(409);
   expect(JSON.parse(cleared.body)).toMatchObject({ ok: false, code: "held_delivery_cleared" });
+});
+
+test("G47-C: keeper.assign and keeper.unassign validate move_fence transactionally across pending/dispatching deliveries, A->B->A round-trips, target rebinding, and retry idempotency while staying backward-compatible", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const cwd = makeRoomDir("alpha");
+  const room = service.joinPath({ context_path: cwd, agent_id: "claude:member" });
+  const roomId = room.room_id;
+
+  const registrar = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => registrar.close());
+  for (const alias of ["first", "second"]) {
+    registrar.registerKeeper({
+      alias,
+      agent_id: `codex:${alias}`,
+      endpoint: {
+        transport: "codex_queue", address: alias, secret: null,
+        harness_session_id: `harness:${alias}`, host_id: HOST, pid: 4242, process_started_at: AT
+      }
+    });
+  }
+  service.setRoomKeeper({ room_id: roomId, agent_id: "human:operator", alias: "first" });
+
+  // Raise two blockers so keeper_deliveries has two status='pending' rows, then mark one as 'dispatching'.
+  service.addBlocker({ room_id: roomId, agent_id: "claude:member", body: "Need decision one?" });
+  service.addBlocker({ room_id: roomId, agent_id: "claude:member", body: "Need decision two?" });
+  const db = openDatabase({ dataDir });
+  cleanups.push(() => { db.close(); });
+  const rows = db.prepare("SELECT event_seq, status FROM keeper_deliveries WHERE room_id = ? ORDER BY event_seq ASC")
+    .all(roomId) as Array<{ event_seq: number; status: string }>;
+  expect(rows).toHaveLength(2);
+  expect(rows.every(r => r.status === "pending")).toBe(true);
+  db.prepare("UPDATE keeper_deliveries SET status = 'dispatching' WHERE event_seq = ?").run(rows[0]!.event_seq);
+
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const getSnapshot = async () => {
+    const res = await rawRequest(portal.port, {
+      method: "GET", path: "/api/v1/snapshot",
+      headers: { Host: portal.host, "X-Portal-Token": portal.token }
+    });
+    expect(res.status).toBe(200);
+    return JSON.parse(res.body) as {
+      keepers: Array<{ alias: string; inbox: string | null }>;
+      rooms: Array<{
+        id: string; keeper: string | null;
+        keeper_move: {
+          keeper_alias: string | null; keeper_inbox: string | null; revision: number | null;
+          pending_deliveries: number; dispatching_deliveries: number; pending_digest: string;
+        };
+      }>;
+    };
+  };
+  let seq = 0;
+  const post = (name: string, args: unknown, requestId = `mv-${++seq}`) => rawRequest(portal.port, {
+    method: "POST", path: `/api/v1/actions/${name}`,
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id: requestId, args })
+  });
+
+  // 1. Snapshot exposes exact pending (1) vs dispatching (1) counts and move_fence inputs.
+  const snap1 = await getSnapshot();
+  const room1 = snap1.rooms.find(r => r.id === roomId)!;
+  const secondInbox = snap1.keepers.find(k => k.alias === "second")!.inbox!;
+  expect(room1.keeper_move.keeper_alias).toBe("first");
+  expect(room1.keeper_move.pending_deliveries).toBe(1);
+  expect(room1.keeper_move.dispatching_deliveries).toBe(1);
+  expect(room1.keeper_move.revision).not.toBeNull();
+  const fence1 = {
+    v: 1 as const,
+    current_inbox: room1.keeper_move.keeper_inbox,
+    revision: room1.keeper_move.revision,
+    pending_digest: room1.keeper_move.pending_digest
+  };
+
+  // 2. Malformed move_fence rejected with 400 invalid_input.
+  expect((await post("keeper.assign", { room_id: roomId, alias: "second", move_fence: { ...fence1, v: 2 } })).status).toBe(400);
+
+  // 3. Pending delivery set changes after preview -> 409 keeper_changed!
+  service.addBlocker({ room_id: roomId, agent_id: "claude:member", body: "Need decision three?" });
+  const stalePending = await post("keeper.assign", { room_id: roomId, alias: "second", inbox: secondInbox, move_fence: fence1 });
+  expect(stalePending.status).toBe(409);
+  expect(JSON.parse(stalePending.body)).toMatchObject({ ok: false, code: "keeper_changed" });
+  expect(service.getRoomKeeper(roomId)?.alias).toBe("first");
+
+  // 4. Refresh fence, then perform A -> B -> A round-trip: same current_inbox, bumped revision -> 409 keeper_changed!
+  const snap2 = await getSnapshot();
+  const room2 = snap2.rooms.find(r => r.id === roomId)!;
+  expect(room2.keeper_move.pending_deliveries).toBe(2);
+  expect(room2.keeper_move.dispatching_deliveries).toBe(1);
+  const fence2 = {
+    v: 1 as const,
+    current_inbox: room2.keeper_move.keeper_inbox,
+    revision: room2.keeper_move.revision,
+    pending_digest: room2.keeper_move.pending_digest
+  };
+  service.setRoomKeeper({ room_id: roomId, agent_id: "human:operator", alias: "second" });
+  service.setRoomKeeper({ room_id: roomId, agent_id: "human:operator", alias: "first" });
+  const staleRoundTrip = await post("keeper.assign", { room_id: roomId, alias: "first", inbox: room2.keeper_move.keeper_inbox, move_fence: fence2 });
+  expect(staleRoundTrip.status).toBe(409);
+  expect(JSON.parse(staleRoundTrip.body)).toMatchObject({ ok: false, code: "keeper_changed" });
+
+  // 5. Withdraw one blocker and add a fresh pending delivery, take fresh fence3, commit valid fenced move: fails ONLY status='pending', leaves 'dispatching' untouched!
+  const openBlockers = service.listBlockers({ room_id: roomId });
+  service.withdrawBlocker({ room_id: roomId, blocker_id: openBlockers[0]!.blocker_id, agent_id: "claude:member", reason: "Withdrawn" });
+  service.addBlocker({ room_id: roomId, agent_id: "claude:member", body: "Need decision four?" });
+  const snap3 = await getSnapshot();
+  const room3 = snap3.rooms.find(r => r.id === roomId)!;
+  expect(room3.keeper_move.pending_deliveries).toBe(2);
+  expect(room3.keeper_move.dispatching_deliveries).toBe(1);
+  const fence3 = {
+    v: 1 as const,
+    current_inbox: room3.keeper_move.keeper_inbox,
+    revision: room3.keeper_move.revision,
+    pending_digest: room3.keeper_move.pending_digest
+  };
+  const moved = await post("keeper.assign", { room_id: roomId, alias: "second", inbox: secondInbox, move_fence: fence3 }, "req-same");
+  expect(moved.status).toBe(200);
+  expect(service.getRoomKeeper(roomId)?.alias).toBe("second");
+  // Transport retry with the exact same request_id + args is idempotent; changed fence conflicts with 409.
+  expect((await post("keeper.assign", { room_id: roomId, alias: "second", inbox: secondInbox, move_fence: fence3 }, "req-same")).status).toBe(200);
+  expect((await post("keeper.assign", { room_id: roomId, alias: "second", inbox: secondInbox, move_fence: fence1 }, "req-same")).status).toBe(409);
+
+  // Verify dispatching row remained 'dispatching' while the pending row became 'failed' with error 'keeper_changed'.
+  const afterRows = db.prepare("SELECT event_seq, status, error FROM keeper_deliveries WHERE room_id = ? ORDER BY event_seq ASC")
+    .all(roomId) as Array<{ event_seq: number; status: string; error: string | null }>;
+  expect(afterRows[0]).toMatchObject({ status: "dispatching", error: null });
+  expect(afterRows.at(-1)).toMatchObject({ status: "failed", error: "keeper_changed" });
+
+  // 6. Older client omitting move_fence remains backward-compatible, and keeper.unassign also honors move_fence.
+  const snap4 = await getSnapshot();
+  const room4 = snap4.rooms.find(r => r.id === roomId)!;
+  expect((await post("keeper.unassign", {
+    room_id: roomId, alias: "second",
+    move_fence: { v: 1, current_inbox: room4.keeper_move.keeper_inbox, revision: (room4.keeper_move.revision ?? 0) - 1, pending_digest: room4.keeper_move.pending_digest }
+  })).status).toBe(409);
+  expect((await post("keeper.unassign", {
+    room_id: roomId, alias: "second",
+    move_fence: { v: 1, current_inbox: room4.keeper_move.keeper_inbox, revision: room4.keeper_move.revision, pending_digest: room4.keeper_move.pending_digest }
+  })).status).toBe(200);
+  expect(service.getRoomKeeper(roomId)).toBeNull();
+  // Backward-compatible call without move_fence still works.
+  expect((await post("keeper.assign", { room_id: roomId, alias: "first" })).status).toBe(200);
+  expect(service.getRoomKeeper(roomId)?.alias).toBe("first");
 });

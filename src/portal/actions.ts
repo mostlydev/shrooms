@@ -25,6 +25,7 @@ import { readServerOwnerLock } from "../server/daemon.js";
 import { systemProcessLiveness } from "../server/run.js";
 import { modelUpgradeMessage, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
 import { TalkingStickService } from "../service.js";
+import type { RoomKeeperMoveFence } from "../types.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
 import { renameKeeper, tellRenamedKeeper } from "../keeper-rename.js";
@@ -116,13 +117,13 @@ type ActionInput =
   | { name: "room.close"; args: { room_id: string; name: string; then: "archive" | "delete"; members: string } }
   | { name: "room.up"; args: { room_id: string; worker_id: string } }
   | { name: "keeper.message"; args: { alias: string; body: string; inbox?: string } }
-  | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string } }
+  | { name: "keeper.assign"; args: { room_id: string; alias: string | null; if_unassigned?: true; inbox?: string; move_fence?: RoomKeeperMoveFence } }
   | { name: "keeper.open"; args: { alias: string; harness: string } }
   | { name: "keeper.start"; args: { alias: string; full: boolean } }
   | { name: "keeper.restart" | "keeper.stop"; args: { alias: string } }
   | { name: "keeper.remove"; args: { alias: string; inbox?: string } }
   | { name: "keeper.rename"; args: { alias: string; new_alias: string; inbox?: string } }
-  | { name: "keeper.unassign"; args: { room_id: string; alias: string } }
+  | { name: "keeper.unassign"; args: { room_id: string; alias: string; move_fence?: RoomKeeperMoveFence } }
   | { name: "member.remove"; args: { room_id: string; agent_id: string; joined_at: string } }
   | { name: "goal.confirm"; args: { room_id: string; goal_id: string } }
   | { name: "goal.close"; args: { room_id: string; goal_id: string; status: "done" | "failed" | "withdrawn"; evidence: string } }
@@ -135,6 +136,29 @@ type ActionInput =
   | { name: "worker.stop_remove"; args: WorkerRemoval }
   | { name: "worker.remove"; args: { worker_id: string; room_id: string } }
   | { name: `worker.${WorkerControlAction}`; args: { worker_id: string; room_id?: string; desired_version?: number; fresh?: true; record?: string } };
+
+function parseMoveFence(raw: unknown): RoomKeeperMoveFence {
+  const obj = object(raw, ["v", "current_inbox", "revision", "pending_digest"]);
+  if (obj.v !== 1) throw new ProtocolError("invalid_input", "move_fence.v must be 1.");
+  if (
+    obj.current_inbox !== null &&
+    (typeof obj.current_inbox !== "string" || !obj.current_inbox.trim() || obj.current_inbox.length > 128 || obj.current_inbox.includes("\0"))
+  ) {
+    throw new ProtocolError("invalid_input", "move_fence.current_inbox must be null or a non-empty string.");
+  }
+  if (
+    obj.revision !== null &&
+    (typeof obj.revision !== "number" || !Number.isSafeInteger(obj.revision) || obj.revision < 0)
+  ) {
+    throw new ProtocolError("invalid_input", "move_fence.revision must be null or a non-negative integer.");
+  }
+  return {
+    v: 1,
+    current_inbox: obj.current_inbox,
+    revision: obj.revision,
+    pending_digest: string(obj, "pending_digest", 128)
+  };
+}
 
 function object(value: unknown, allowed: string[]): Args {
   if (!value || typeof value !== "object" || Array.isArray(value) ||
@@ -393,8 +417,15 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "keeper.unassign": {
-      const args = object(root.args, ["room_id", "alias"]);
-      input = { name, args: { room_id: scope(args), alias: string(args, "alias", 80) } };
+      const args = object(root.args, ["room_id", "alias", "move_fence"]);
+      input = {
+        name,
+        args: {
+          room_id: scope(args),
+          alias: string(args, "alias", 80),
+          ...(args.move_fence === undefined ? {} : { move_fence: parseMoveFence(args.move_fence) })
+        }
+      };
       break;
     }
     case "member.remove": {
@@ -403,7 +434,7 @@ function parseRequest(name: ActionName, value: unknown): Request {
       break;
     }
     case "keeper.assign": {
-      const args = object(root.args, ["room_id", "alias", "if_unassigned", "inbox"]);
+      const args = object(root.args, ["room_id", "alias", "if_unassigned", "inbox", "move_fence"]);
       if (args.if_unassigned !== undefined && args.if_unassigned !== true) {
         throw new ProtocolError("invalid_input", "When present, if_unassigned must be true.");
       }
@@ -413,7 +444,8 @@ function parseRequest(name: ActionName, value: unknown): Request {
       }
       input = { name, args: { room_id: scope(args), alias,
         ...(args.if_unassigned === true ? { if_unassigned: true as const } : {}),
-        ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox", 128) }) } };
+        ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox", 128) }),
+        ...(args.move_fence === undefined ? {} : { move_fence: parseMoveFence(args.move_fence) }) } };
       break;
     }
     case "keeper.open": {
@@ -864,7 +896,11 @@ export class PortalActions {
         return { alias: name, removed: true };
       }
       case "keeper.unassign": {
-        commands.setRoomKeeper(this.operator, { room_id: input.args.room_id, alias: null, expected_alias: input.args.alias });
+        const expected = input.args.move_fence ? { move_fence: input.args.move_fence } : undefined;
+        commands.setRoomKeeper(this.operator, {
+          room_id: input.args.room_id, alias: null, expected_alias: input.args.alias,
+          ...(expected ? { expected } : {})
+        });
         return { room_id: input.args.room_id, alias: null };
       }
       case "member.remove": {
@@ -873,9 +909,14 @@ export class PortalActions {
           force: true, preserve_room: true, unmanaged_joined_at: input.args.joined_at });
       }
       case "keeper.assign": {
-        const { room_id, alias, if_unassigned, inbox } = input.args;
-        const expected = if_unassigned || inbox !== undefined
-          ? { ...(if_unassigned ? { unassigned: true } : {}), ...(inbox !== undefined ? { inbox } : {}) } : undefined;
+        const { room_id, alias, if_unassigned, inbox, move_fence } = input.args;
+        const expected = if_unassigned || inbox !== undefined || move_fence !== undefined
+          ? {
+              ...(if_unassigned ? { unassigned: true } : {}),
+              ...(inbox !== undefined ? { inbox } : {}),
+              ...(move_fence !== undefined ? { move_fence } : {})
+            }
+          : undefined;
         const keeper = commands.setRoomKeeper(this.operator, { room_id, alias, ...(expected ? { expected } : {}) });
         return { room_id: input.args.room_id, alias: keeper?.alias ?? null };
       }
