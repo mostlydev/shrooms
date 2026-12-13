@@ -407,7 +407,7 @@ const CODEX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 // Only simultaneous, definitely-unsent keeper fallbacks share a hint. Close
 // admission before spawning: a reader may consume the hint before queue()
 // returns. Never suppress a later wake based on an unacknowledged receipt.
-const KEEPER_HINT = "[tt] Run tt keeper inbox --json. If empty, do nothing. Read and ack each new item once. [/tt]";
+const KEEPER_HINT = "[shrooms] Run tt keeper inbox --json. If empty, do nothing. Read and ack each new item once. [/shrooms]";
 
 type HintWaiter = { request: NativeWakeRequest; resolve: (result: NativeWakeResult) => void };
 

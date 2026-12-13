@@ -113,7 +113,7 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
     expect(page.items[0].text).toContain("Sensitive blocker");
     expect(page.items[3].text).toContain("Sensitive reply");
     expect(f.argv()).toHaveLength(2);
-    const expectedHint = "[tt] Run tt keeper inbox --json. If empty, do nothing. Read and ack each new item once. [/tt]";
+    const expectedHint = "[shrooms] Run tt keeper inbox --json. If empty, do nothing. Read and ack each new item once. [/shrooms]";
     for (const argv of f.argv()) {
       expect(argv).toEqual(["queue", "--thread", thread, "--message", expectedHint]);
     }
