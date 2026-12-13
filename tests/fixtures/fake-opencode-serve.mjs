@@ -71,6 +71,10 @@ function configuredModels() {
   return rows;
 }
 function configuredDefaultModel(models) {
+  if (process.env.FAKE_OPENCODE_DEFAULT_MODEL_FILE && fs.existsSync(process.env.FAKE_OPENCODE_DEFAULT_MODEL_FILE)) {
+    const raw = fs.readFileSync(process.env.FAKE_OPENCODE_DEFAULT_MODEL_FILE, "utf8").trim();
+    return raw === "null" ? null : JSON.parse(raw);
+  }
   if (process.env.FAKE_OPENCODE_DEFAULT_MODEL === "null") return null;
   if (process.env.FAKE_OPENCODE_DEFAULT_MODEL) return JSON.parse(process.env.FAKE_OPENCODE_DEFAULT_MODEL);
   return models[0] ?? defaultAnthropicModel;

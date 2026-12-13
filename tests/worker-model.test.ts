@@ -1352,12 +1352,16 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
   expect(s.model.thread_source).toBe("unknown");
   expect(s.hold_reason).toBe("protocol_error");
   expect(s.model.change?.error).toContain("reconciliation");
+  expect(fs.readFileSync(noopLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(1);
   await expect(daemon.submit("w-noop", "must not run", "start_turn", "operator")).rejects.toThrow();
 
-  // B. Variant mismatch after POST (returns variant "high" instead of "default") -> fails, reverts, clears stale thread, holds worker.
+  // B. Variant mismatch after POST (returns variant "high" instead of "default") -> exactly 1 POST, fails, reverts, clears stale thread, holds worker.
+  const varLog = path.join(roomDir, "var.jsonl");
   store.addWorker(opencodeSpec("w-var", roomDir, {
     env: [
       { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: varLog },
       { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
       { name: "FAKE_OPENCODE_MISMATCH_MODEL", from: "literal", value: JSON.stringify({ providerID: "anthropic", id: "claude-haiku", variant: "high" }) }
     ]
@@ -1376,11 +1380,15 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
   expect(s.model.thread).toBeNull();
   expect(s.hold_reason).toBe("protocol_error");
   expect(s.model.change?.error).toContain("variant high");
+  expect(fs.readFileSync(varLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(1);
 
-  // C. POST timeout -> uncertain, restores spec, clears stale thread, holds worker, no replay.
+  // C. POST timeout -> exactly 1 POST, uncertain, restores spec, clears stale thread, holds worker, no replay.
+  const hangLog = path.join(roomDir, "hang.jsonl");
   store.addWorker(opencodeSpec("w-hang", roomDir, {
     env: [
       { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: hangLog },
       { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
       { name: "FAKE_OPENCODE_HANG_MODEL", from: "literal", value: "1" }
     ]
@@ -1398,6 +1406,8 @@ test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, time
   expect(s.model.configured).toBeNull();
   expect(s.model.thread).toBeNull();
   expect(s.hold_reason).toBe("protocol_error");
+  expect(fs.readFileSync(hangLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(1);
 
   // D. Guard loss before POST -> wrong_auth_mode hold with ZERO POST /model write.
   const guardLog = path.join(roomDir, "guard.jsonl");
@@ -1601,4 +1611,171 @@ test("OpenCode capability gate refuses old daemon lacking worker_model_opencode,
   expect(afterClaim.model.configured).toBeNull();
   expect(fs.readFileSync(claimLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
     .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
+
+  // 5. Default-only variant invariant at request and claim (explicit + reset, including default_variant and default entry) -> ZERO POSTs.
+  // 5a. Request-time rejection for explicit custom variant and reset default_variant/default entry variant.
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "high", applies_live: true, is_default: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "high", applies_live: true }
+    ],
+    default_model: "anthropic/claude-sonnet",
+    default_variant: "default",
+    allowed_providers: ["anthropic", "openai"],
+    fetched_at: at
+  });
+  let vSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  const vVer = store.worker("w-oc-claim")!.desired_version;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: "openai/gpt-6.3-astra", mode: "next_turn",
+    fence: vSnap.model.fence!, request_id: "oc-req-var-explicit", actor: OPERATOR, at
+  })).toThrow(/unsupported variant "high"/);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: "openai/gpt-6.3-astra", mode: "restart_same_session",
+    fence: vSnap.model.fence!, request_id: "oc-req-var-restart", actor: OPERATOR, at
+  })).toThrow(/unsupported variant "high"/);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: null, mode: "next_turn",
+    fence: vSnap.model.fence!, request_id: "oc-req-var-default-entry", actor: OPERATOR, at
+  })).toThrow(/unsupported variant "high"/);
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true }
+    ],
+    default_model: "anthropic/claude-sonnet",
+    default_variant: "high",
+    allowed_providers: ["anthropic", "openai"],
+    fetched_at: at
+  });
+  vSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: null, mode: "restart_fresh",
+    fence: vSnap.model.fence!, request_id: "oc-req-var-default-field", actor: OPERATOR, at
+  })).toThrow(/unsupported variant "high"/);
+  expect(store.worker("w-oc-claim")!.desired_version).toBe(vVer);
+
+  // 5b. Claim-time variant drift: queue with default variant, then mutate ONLY choice.variant to "high" before tick -> ZERO POSTs, failed & reverted.
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: true }
+    ],
+    default_model: "anthropic/claude-sonnet",
+    default_variant: "default",
+    allowed_providers: ["anthropic", "openai"],
+    fetched_at: at
+  });
+  vSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: "openai/gpt-6.3-astra", mode: "next_turn",
+    fence: vSnap.model.fence!, request_id: "oc-claim-var-explicit", actor: OPERATOR, at
+  });
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "high", applies_live: true }
+    ],
+    default_model: "anthropic/claude-sonnet",
+    default_variant: "default",
+    allowed_providers: ["anthropic", "openai"],
+    fetched_at: at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")?.model?.change?.request_id === "oc-claim-var-explicit" &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")?.model?.change?.status === "failed");
+  let afterVar = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  expect(afterVar.model.change?.error).toContain('unsupported variant "high"');
+  expect(afterVar.model.configured).toBeNull();
+
+  // 5c. Claim-time default_variant drift on queued reset -> ZERO POSTs, failed & reverted.
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: true }
+    ],
+    default_model: "openai/gpt-6.3-astra",
+    default_variant: "default",
+    allowed_providers: ["anthropic", "openai"],
+    fetched_at: at
+  });
+  vSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: null, mode: "next_turn",
+    fence: vSnap.model.fence!, request_id: "oc-claim-var-reset", actor: OPERATOR, at
+  });
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: true, is_default: true }
+    ],
+    default_model: "openai/gpt-6.3-astra",
+    default_variant: "high",
+    allowed_providers: ["anthropic", "openai"],
+    fetched_at: at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")?.model?.change?.request_id === "oc-claim-var-reset" &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")?.model?.change?.status === "failed");
+  afterVar = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  expect(afterVar.model.change?.error).toContain('unsupported variant "high"');
+  expect(fs.readFileSync(claimLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(0);
+
+  // 6. When verifyModelSwitch detects a changed live verified default, publish fresh catalog WITHOUT changing Thread so retry confirms the new default.
+  const defLog = path.join(roomDir, "default-drift.jsonl");
+  const defFile = path.join(roomDir, "default-model.json");
+  fs.writeFileSync(defFile, JSON.stringify(OPENCODE_MODELS[0])); // anthropic/claude-sonnet initially
+  store.addWorker(opencodeSpec("w-oc-def-drift", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: defLog },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_DEFAULT_MODEL_FILE", from: "literal", value: defFile }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")?.model?.choices.length === 3);
+  // First switch live to anthropic/claude-haiku so we can request a reset to default.
+  let dSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc-def-drift", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: dSnap.model.fence!, request_id: "oc-def-prep", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")?.model?.thread === "anthropic/claude-haiku");
+
+  // Queue reset expecting anthropic/claude-sonnet, then change live OpenCode /api/model/default to openai/gpt-6.3-astra BEFORE tick!
+  dSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")!;
+  expect(dSnap.model.default_model).toBe("anthropic/claude-sonnet");
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc-def-drift", model: null, mode: "next_turn",
+    fence: dSnap.model.fence!, request_id: "oc-def-stale-reset", actor: OPERATOR, at
+  });
+  fs.writeFileSync(defFile, JSON.stringify(OPENCODE_MODELS[2])); // openai/gpt-6.3-astra
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")?.model?.change?.request_id === "oc-def-stale-reset" &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")?.model?.change?.status === "failed");
+  const afterDefDrift = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")!;
+  expect(afterDefDrift.model.change?.error).toContain("changed from anthropic/claude-sonnet to openai/gpt-6.3-astra");
+  // Fresh catalog published with new default, Thread stayed unchanged on anthropic/claude-haiku, ZERO extra POSTs (only the prep haiku POST).
+  expect(afterDefDrift.model.default_model).toBe("openai/gpt-6.3-astra");
+  expect(afterDefDrift.model.thread).toBe("anthropic/claude-haiku");
+  expect(afterDefDrift.model.configured).toBe("anthropic/claude-haiku");
+  expect(afterDefDrift.hold_reason).toBeNull();
+  expect(fs.readFileSync(defLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(1);
+
+  // Retry reset using the refreshed catalog & fence now confirms openai/gpt-6.3-astra cleanly!
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc-def-drift", model: null, mode: "next_turn",
+    fence: afterDefDrift.model.fence!, request_id: "oc-def-retry-ok", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")?.model?.change?.request_id === "oc-def-retry-ok" &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")?.model?.change?.status === "applied");
+  const afterRetry = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-def-drift")!;
+  expect(afterRetry.model.thread).toBe("openai/gpt-6.3-astra");
+  expect(afterRetry.model.configured).toBeNull();
+  expect(fs.readFileSync(defLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(2);
 });

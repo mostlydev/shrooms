@@ -148,6 +148,12 @@ export function modelProviderPrefix(modelId: string | null | undefined): string 
   return modelId.slice(0, slash);
 }
 
+/** Returns the unsupported variant string if a catalog binding deviates from the default-only invariant. */
+export function unsupportedModelVariant(variant: string | null | undefined): string | null {
+  if (variant == null || variant === "default") return null;
+  return variant;
+}
+
 export interface WorkerModelSnapshotInput {
   worker_id: string;
   harness: Harness;
@@ -467,6 +473,13 @@ export function requestWorkerModelChange(
       if (!entry) {
         throw new ProtocolError("invalid_input", `Model "${requestedModel}" is not in this worker's verified ${label} model list.`);
       }
+      const badVariant = unsupportedModelVariant(entry.variant);
+      if (badVariant !== null) {
+        throw new ProtocolError(
+          "invalid_input",
+          `Model "${requestedModel}" specifies unsupported variant "${badVariant}"; only the default variant is supported.`
+        );
+      }
       if (input.mode === "next_turn" && running) {
         if (entry.applies_live === false) {
           throw new ProtocolError(
@@ -496,8 +509,17 @@ export function requestWorkerModelChange(
           "Cannot reset to default until the harness default model is verified from its live catalog."
         );
       }
+      const defaultEntry = effectiveDefault
+        ? (catalog?.models.find((item) => item.id === effectiveDefault) ?? null)
+        : null;
+      const badDefaultVariant = unsupportedModelVariant(catalog?.default_variant) ?? unsupportedModelVariant(defaultEntry?.variant);
+      if (badDefaultVariant !== null) {
+        throw new ProtocolError(
+          "invalid_input",
+          `Resetting to default${effectiveDefault ? ` (${effectiveDefault})` : ""} specifies unsupported variant "${badDefaultVariant}"; only the default variant is supported.`
+        );
+      }
       if (input.mode === "next_turn" && running && effectiveDefault) {
-        const defaultEntry = catalog?.models.find((item) => item.id === effectiveDefault) ?? null;
         if (defaultEntry?.applies_live === false) {
           throw new ProtocolError(
             "invalid_input",

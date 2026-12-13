@@ -7,7 +7,7 @@ import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, 
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
-import { modelProviderPrefix } from "./worker-model.js";
+import { modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
@@ -2612,7 +2612,10 @@ export class Server {
         driftError = `Harness default model changed from ${expectedConcrete} to ${freshDefault} before applying; retry to confirm.`;
       } else {
         const defEntry = liveCatalog?.models.find((entry) => entry.id === freshDefault) ?? null;
-        if (defEntry?.applies_live === false) {
+        const badDefVariant = unsupportedModelVariant(liveCatalog?.default_variant) ?? unsupportedModelVariant(defEntry?.variant);
+        if (badDefVariant !== null) {
+          driftError = `Resetting to default (${freshDefault}) specifies unsupported variant "${badDefVariant}"; only the default variant is supported.`;
+        } else if (defEntry?.applies_live === false) {
           driftError = `Resetting to default (${freshDefault}) requires a restart under this worker's current provider policy.`;
         } else if (liveCatalog?.allowed_providers) {
           const provider = modelProviderPrefix(freshDefault);
@@ -2623,8 +2626,11 @@ export class Server {
       }
     } else {
       const liveEntry = liveCatalog?.models.find((entry) => entry.id === claimed.requested_model) ?? null;
+      const badVariant = liveEntry ? unsupportedModelVariant(liveEntry.variant) : null;
       if (!liveEntry) {
         driftError = `Model "${claimed.requested_model}" is no longer in the worker's live model list.`;
+      } else if (badVariant !== null) {
+        driftError = `Model "${claimed.requested_model}" specifies unsupported variant "${badVariant}"; only the default variant is supported.`;
       } else if (liveEntry.applies_live === false) {
         driftError = `Model "${claimed.requested_model}" requires a restart under this worker's current provider policy.`;
       } else if (liveCatalog?.allowed_providers) {

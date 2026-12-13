@@ -448,6 +448,9 @@ export class OpencodeWorkerHandle implements WorkerHandle {
       const verifiedKey = `${verified.model.providerID}/${verified.model.id}`;
       const expectedVariant = verified.model.variant ?? "default";
       if (input.expectedResolved && verifiedKey !== input.expectedResolved) {
+        // Publish the freshly verified catalog WITHOUT changing Thread so a retry can
+        // confirm the newly verified default/route instead of repeating a stale selection.
+        this.emit({ type: "model", catalog: verified.catalog });
         return {
           status: "rejected",
           error: `OpenCode model route changed from ${input.expectedResolved} to ${verifiedKey} before applying; retry to confirm.`
