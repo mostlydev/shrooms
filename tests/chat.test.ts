@@ -4283,6 +4283,29 @@ describe("/keeper list and the /keeper set picker", () => {
       const worldAfter = service.readMapWorld(new Set(), new Set(["alpha", "beta"]))!;
       expect(worldAfter.patches.find(p => p.alias === "alpha")).toMatchObject({ x: 1850, y: -925, version: 2 });
       expect(worldAfter.patches.find(p => p.alias === "beta")).toMatchObject({ x: betaPatch.x, y: betaPatch.y, version: betaPatch.version });
+
+      // Legal registered keeper alias literally named "none" resolves before the No keeper fixed hint,
+      // while the real unassigned patch stays untouched.
+      service.registerKeeper({
+        alias: "none",
+        agent_id: "codex:none",
+        endpoint: {
+          transport: "codex_queue",
+          address: "none",
+          secret: null,
+          harness_session_id: "harness:none",
+          host_id: KEEPER_HOST,
+          pid: 4249,
+          process_started_at: "exact start"
+        }
+      });
+      const unassignedBefore = service.readMapWorld(new Set(), new Set(["alpha", "beta", "none"]))!
+        .patches.find(p => p.kind === "unassigned")!;
+      input.write("/keeper place none 2400 -1100\r");
+      await until(() => state.out.includes("Placed keeper none patch at (2400, -1100) (v2)."));
+      const worldAfterNone = service.readMapWorld(new Set(), new Set(["alpha", "beta", "none"]))!;
+      expect(worldAfterNone.patches.find(p => p.alias === "none")).toMatchObject({ x: 2400, y: -1100, version: 2 });
+      expect(worldAfterNone.patches.find(p => p.kind === "unassigned")).toEqual(unassignedBefore);
     } finally {
       input.write("/quit\r");
       await session;

@@ -2869,13 +2869,13 @@ export async function runChatSession(
             return;
           }
           const lowerAlias = alias.trim().toLowerCase();
-          if (lowerAlias === "unassigned" || lowerAlias === "none" || lowerAlias === "no-keeper") {
-            print("! Only keeper patches can be placed; No keeper stays fixed.");
-            return;
-          }
           const patch = keeperPatches.find(entry => (entry.alias ?? "").toLowerCase() === lowerAlias);
           if (!patch) {
-            print("! No registered keeper matches that alias.");
+            if (lowerAlias === "unassigned" || lowerAlias === "none" || lowerAlias === "no-keeper") {
+              print("! Only keeper patches can be placed; No keeper stays fixed.");
+            } else {
+              print("! No registered keeper matches that alias.");
+            }
             return;
           }
           if (rest.length === 0) {

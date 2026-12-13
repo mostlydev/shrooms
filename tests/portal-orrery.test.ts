@@ -7964,9 +7964,9 @@ test("G51 Slice 2: Orrery explicit Place patch mode gates on map.place_patch, pr
     }
   });
   const stage = t.dom.byId.get("stage")!;
-  const fireKey = (key: string, shiftKey = false) => {
+  const fireKey = (key: string, shiftKey = false, repeat = false) => {
     for (const fn of t.dom.documentListeners.keydown ?? []) {
-      fn({ key, shiftKey, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+      fn({ key, shiftKey, repeat, target: t.dom.document.activeElement, defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
     }
   };
 
@@ -7988,10 +7988,22 @@ test("G51 Slice 2: Orrery explicit Place patch mode gates on map.place_patch, pr
   expect(t.dom.document.body.classList.contains("is-placing-patch")).toBe(true);
   expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
 
+  // Focusing a nudge button and activating it twice retains focus on that button across redraws
+  // (never dropping to BODY or firing global Enter confirm) with zero map.place_patch calls (#51082).
+  t.byKey("place-patch-nudge:right")!.focus();
+  await t.click(t.byKey("place-patch-nudge:right")!);
+  expect(bar().textContent).toContain("(520, -20)");
+  expect(t.dom.document.activeElement).toBe(t.byKey("place-patch-nudge:right"));
+  fireKey("Enter"); // button is focused -> global Enter must NOT dispatch confirm
+  await t.click(t.byKey("place-patch-nudge:right")!);
+  expect(bar().textContent).toContain("(560, -20)");
+  expect(t.dom.document.activeElement).toBe(t.byKey("place-patch-nudge:right"));
+  expect(calls).toHaveLength(0);
+
   // Keyboard Arrow nudges update preview coordinates; Escape cancels with zero dispatch and returns to keeper sheet.
-  fireKey("ArrowRight", true); // +160 -> 640
+  fireKey("ArrowRight", true); // +160 -> 720
   fireKey("ArrowUp", true); // -160 -> -180
-  expect(bar().textContent).toContain("(640, -180)");
+  expect(bar().textContent).toContain("(720, -180)");
   fireKey("Escape");
   expect(calls).toHaveLength(0);
   expect(bar().hidden).toBe(true);
@@ -8018,6 +8030,9 @@ test("G51 Slice 2: Orrery explicit Place patch mode gates on map.place_patch, pr
   expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
 
   // Uncertain network outcome preserves request_id for idempotent retry!
+  // Even when the first write actually committed on the server and SSE delivers v+1 at the EXACT
+  // target (x, y) with matching world/topology fences, do NOT false-lock as stale; allow exact
+  // unchanged request_id replay to confirm the server outcome (#51081/#51083).
   nextReply = { ok: false, retry: true, request_id: "req-place-retry-1", message: "Connection dropped." };
   await t.click(t.byKey("place-patch-confirm")!);
   expect(calls).toHaveLength(1);
@@ -8029,28 +8044,49 @@ test("G51 Slice 2: Orrery explicit Place patch mode gates on map.place_patch, pr
     conversation_inbox: eastInbox,
     expected_version: 2
   });
+  const targetX = Number(calls[0]!.args.x);
+  const targetY = Number(calls[0]!.args.y);
+  await t.pushFrame("world", makePlaceSnap({ eastVersion: 3, eastX: targetX, eastY: targetY }).world);
   expect(bar().hidden).toBe(false);
+  expect(bar().classList.contains("is-stale")).toBe(false);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
   expect(t.byKey("place-patch-confirm")!.textContent).toBe("Retry confirm");
 
   // Retrying Confirm at the same spot reuses exact requestId and closes placement cleanly on ok.
-  nextReply = { ok: true, result: { conversation_inbox: eastInbox, alias: "east-keeper", x: calls[0]!.args.x, y: calls[0]!.args.y, version: 3 } };
+  nextReply = { ok: true, result: { conversation_inbox: eastInbox, alias: "east-keeper", x: targetX, y: targetY, version: 3 } };
   await t.click(t.byKey("place-patch-confirm")!);
   expect(calls).toHaveLength(2);
   expect(calls[1]!.options).toMatchObject({ requestId: "req-place-retry-1" });
   expect(bar().hidden).toBe(true);
   expect(t.dom.document.body.classList.contains("is-placing-patch")).toBe(false);
 
-  // 3. Stale SSE drift while placing locks Confirm and refuses Enter with ZERO dispatch.
+  // 3. Uncertain retry followed by v+1 at a DIFFERENT spot locks as stale with zero dispatch (#51081).
   await t.click(t.byKey("orbit:east-keeper")!);
   await t.click(t.byKey("keeper-place-patch:east-keeper")!);
   fireKey("ArrowRight", true);
-  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
-  await t.pushFrame("world", makePlaceSnap({ topologyRevision: 8 }).world);
+  nextReply = { ok: false, retry: true, request_id: "req-place-retry-other", message: "Connection dropped." };
+  await t.click(t.byKey("place-patch-confirm")!);
+  expect(calls).toHaveLength(3);
+  await t.pushFrame("world", makePlaceSnap({ eastVersion: 4, eastX: targetX + 320, eastY: targetY + 120 }).world);
   expect(bar().classList.contains("is-stale")).toBe(true);
   expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
   t.dom.document.body.focus();
   fireKey("Enter");
-  expect(calls).toHaveLength(2); // zero new dispatch!
+  expect(calls).toHaveLength(3); // zero new dispatch!
+  fireKey("Escape");
+  expect(bar().hidden).toBe(true);
+
+  // 4. Stale topology_revision SSE drift while placing locks Confirm and refuses Enter with ZERO dispatch.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  await t.click(t.byKey("keeper-place-patch:east-keeper")!);
+  fireKey("ArrowRight", true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(false);
+  await t.pushFrame("world", makePlaceSnap({ topologyRevision: 8, eastVersion: 4, eastX: targetX + 320, eastY: targetY + 120 }).world);
+  expect(bar().classList.contains("is-stale")).toBe(true);
+  expect(t.byKey("place-patch-confirm")!.disabled).toBe(true);
+  t.dom.document.body.focus();
+  fireKey("Enter");
+  expect(calls).toHaveLength(3); // zero new dispatch!
   fireKey("Escape");
   expect(bar().hidden).toBe(true);
 });

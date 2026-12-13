@@ -3320,6 +3320,18 @@
     return { ok: true, message: "" };
   }
 
+  function placePatchArgsFor(p) {
+    return {
+      world_id: p.worldId,
+      layout_version: p.layoutVersion,
+      topology_revision: p.topologyRevision,
+      conversation_inbox: p.conversationInbox,
+      expected_version: p.expectedVersion,
+      x: roundWorldCoord(p.x),
+      y: roundWorldCoord(p.y)
+    };
+  }
+
   function syncPlacePatchDrift() {
     var p = ui.placePatch;
     if (!p || p.pending) return;
@@ -3345,6 +3357,20 @@
       return;
     }
     if (live.version !== p.expectedVersion) {
+      // Allow exact unchanged request-ID replay when the live patch matches v+1 at the exact
+      // target with all world/topology/identity fences intact, so the server can confirm whether
+      // this request committed or reject if another client raced to the same coordinates.
+      var exactReplayMatch = Boolean(
+        p.requestId &&
+        p.requestArgsKey === JSON.stringify(placePatchArgsFor(p)) &&
+        live.version === p.expectedVersion + 1 &&
+        roundWorldCoord(live.x) === roundWorldCoord(p.x) &&
+        roundWorldCoord(live.y) === roundWorldCoord(p.y)
+      );
+      if (exactReplayMatch) {
+        p.staleReason = "";
+        return;
+      }
       p.staleReason = "That keeper patch moved elsewhere. Cancel and start again to refresh.";
     }
   }
@@ -3452,15 +3478,7 @@
       renderPlacePatchBar();
       return;
     }
-    var args = {
-      world_id: p.worldId,
-      layout_version: p.layoutVersion,
-      topology_revision: p.topologyRevision,
-      conversation_inbox: p.conversationInbox,
-      expected_version: p.expectedVersion,
-      x: roundWorldCoord(p.x),
-      y: roundWorldCoord(p.y)
-    };
+    var args = placePatchArgsFor(p);
     var argsKey = JSON.stringify(args);
     var options = { confirmed: false };
     if (p.requestId && p.requestArgsKey === argsKey) options.requestId = p.requestId;
@@ -3527,6 +3545,8 @@
       return;
     }
     syncPlacePatchDrift();
+    var prevBarKey = activeKey();
+    var hadBarFocus = Boolean(prevBarKey && prevBarKey.indexOf("place-patch-") === 0);
     var bar = ensurePlacePatchBar();
     var check = evaluatePlacePatchCollision(p);
     var blocked = Boolean(p.pending || p.staleReason || !check.ok);
@@ -3576,6 +3596,11 @@
     controls.appendChild(confirmBtn);
 
     bar.appendChild(controls);
+    if (hadBarFocus) {
+      var retained = keyed.get(prevBarKey);
+      if (retained && !retained.disabled) focusKey(prevBarKey);
+      else focusKey("place-patch-cancel");
+    }
   }
 
   function isReturnTargetOnScreen(returnKey) {
@@ -11532,7 +11557,15 @@
         return;
       }
       if (pKey === "Enter") {
-        if (active && typeof active.closest === "function" && active.closest("button, a")) return;
+        if (event.repeat) return;
+        var isBtnOrControl = function (node) {
+          if (!node) return false;
+          var rawTag = typeof node.tagName === "string" ? node.tagName : (typeof node.tag === "string" ? node.tag : "");
+          var tag = rawTag.toUpperCase();
+          if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+          return Boolean(typeof node.closest === "function" && node.closest("button, a, input, textarea, select"));
+        };
+        if (isBtnOrControl(active) || isBtnOrControl(event.target)) return;
         if (typeof event.preventDefault === "function") event.preventDefault();
         confirmPlacePatch();
         return;
