@@ -223,7 +223,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
       mode: "next_turn",
       label: stopped ? "Next start" : "Next turn",
       timing: stopped ? "Applies when the worker starts"
-        : input.harness === "claude" ? "Applies before the next turn" : "Applies on the next turn",
+        : input.harness === "claude" ? "Changes the thread now" : "Applies on the next turn",
       continuity: stopped ? "Keeps saved conversation"
         : input.harness === "claude" ? "same session · no restart" : "Keeps this session · no restart",
       enabled: nextTurnReason === null,

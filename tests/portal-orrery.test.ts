@@ -5644,7 +5644,7 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
     supported: true,
     unsupported_reason: null,
     modes: [
-      { mode: "next_turn", label: "Next turn", timing: "Applies before the next turn", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "next_turn", label: "Next turn", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
       { mode: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
       { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
     ],
@@ -5672,7 +5672,7 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
   const sel = t.byKey("member-model:claude:1a2b9f00:model")!;
   expect(sel.value).toBe("__shrooms_default__");
   const preview = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-preview"))[0]!;
-  expect(preview._text).toBe("Applies before the next turn · same session · no restart");
+  expect(preview._text).toBe("Changes the thread now · same session · no restart");
 
   // Select "sonnet" + restart_same_session, enter confirm, then drift sonnet's resolved_model on re-render -> invalidates with ZERO dispatch!
   sel.value = "sonnet";
@@ -5713,4 +5713,21 @@ test("Orrery supports managed Claude workers and keepers, keeps exact [1m] speci
     options: { confirmed: false }
   }]);
   await t.answer({ ok: true, result: { worker_id: "w-claude", mode: "next_turn" }, request_id: "cl-ui-1" });
+
+  // Alias-aware Revert: when a failed change has previous_model "sonnet" (resolved claude-sonnet-5-5)
+  // and thread is already claude-sonnet-5-5 with configured "sonnet", Revert is hidden; when thread differs, Revert offers "Revert to sonnet".
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    configured: "sonnet",
+    thread: "claude-sonnet-5-5",
+    change: { request_id: "f-1", revision: 1, mode: "next_turn", requested_model: "haiku", target_model: "haiku", previous_model: "sonnet", status: "failed", error: "rejected" }
+  })));
+  expect(t.byKey("member-model:claude:1a2b9f00:revert")).toBeUndefined();
+
+  await t.pushFrame("room", roomWithClaude(makeClaudeModel({
+    configured: "sonnet",
+    thread: "claude-opus-5-5",
+    change: { request_id: "f-2", revision: 2, mode: "next_turn", requested_model: "haiku", target_model: "haiku", previous_model: "sonnet", status: "failed", error: "mismatched" }
+  })));
+  const revertBtn = t.byKey("member-model:claude:1a2b9f00:revert")!;
+  expect(revertBtn._text).toBe("Revert to sonnet");
 });

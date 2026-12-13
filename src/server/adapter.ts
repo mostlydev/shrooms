@@ -18,6 +18,10 @@ export interface WorkerModelOption {
 /** Live model catalog and effective default observed from a harness without prompting. */
 export interface WorkerModelCatalog {
   models: WorkerModelOption[];
+  /**
+   * Concrete resolved default model for display and response comparison.
+   * Never sent directly as a Claude specifier (Claude resets use literal "default").
+   */
   default_model: string | null;
   fetched_at: string;
 }

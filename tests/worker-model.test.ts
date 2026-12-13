@@ -790,7 +790,7 @@ test("ServerDaemon drives Claude live set_model, serializes submit/cancel races,
 
   // 1. Live set_model + cancel race + submit serialization while gated.
   let snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
-  expect(snap.model.modes[0]).toMatchObject({ timing: "Applies before the next turn", continuity: "same session · no restart" });
+  expect(snap.model.modes[0]).toMatchObject({ timing: "Changes the thread now", continuity: "same session · no restart" });
   const qSonnet = requestWorkerModelChange(store, {
     worker_id: "w-claude", model: "sonnet", mode: "next_turn",
     fence: snap.model.fence!, request_id: "cl-1", actor: OPERATOR, at
@@ -848,7 +848,7 @@ test("ServerDaemon drives Claude live set_model, serializes submit/cancel races,
   expect(snap.model.change?.status).toBe("failed");
   expect(snap.model.thread_source).toBe("configured");
 
-  // 3. Live reset to default sends "default" and confirms concrete default_model (claude-opus-5-5) while clearing spec.model.
+  // 3. Live reset to default sends literal "default" (never default_model/resolved_model) and confirms concrete default_model (claude-opus-5-5) while clearing spec.model.
   requestWorkerModelChange(store, {
     worker_id: "w-claude", model: null, mode: "next_turn",
     fence: snap.model.fence!, request_id: "cl-reset-live", actor: OPERATOR, at
@@ -859,6 +859,11 @@ test("ServerDaemon drives Claude live set_model, serializes submit/cancel races,
   expect(snap.model.configured).toBeNull();
   expect(snap.model.thread).toBe("claude-opus-5-5");
   expect(snap.model.thread_source).toBe("observed");
+  const setModelRequests = fs.readFileSync(trace, "utf8").trim().split("\n")
+    .map(l => JSON.parse(l))
+    .filter(m => m.type === "control_request" && m.request?.subtype === "set_model")
+    .map(m => m.request.model);
+  expect(setModelRequests).toEqual(["sonnet", "haiku", "default"]);
 
   // 4. Managed Claude keeper: foreign turn makes keeper busy (model switch rejected), then idle allows live set_model.
   store.addWorker(claudeSpec("keeper-claude", roomDir, {
