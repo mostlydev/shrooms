@@ -555,6 +555,110 @@ describe("G49-1 idle worker recovery after overlapping stale refusals", () => {
     expect(store.auditRows("w1").filter(row => row.action === "intake_rearm_flushed")).toHaveLength(0);
   });
 
+  test("endpoint rotation with new pending wake between discovery and reservation writes nothing and preserves replacement wake", async () => {
+    const { root, service, roomId, agent, socketPath, workerJoins, startWorker, direct, ack, standby, endpoint, openBatches } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+    const oldAddress = handle.spec.server_env!.TT_SERVER_ENDPOINT;
+    const oldSecret = handle.spec.server_env!.TT_SERVER_TOKEN;
+
+    // Complete first turn and leave a pending uncovered unread message on generation 1.
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    const m2 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "old-gen pending" }).event_seq;
+    standby();
+    expect(endpoint()).toMatchObject({
+      address: oldAddress,
+      secret: oldSecret,
+      generation: 1,
+      wake_pending: 1,
+      awaiting_wait: 0,
+      batch_id: null
+    });
+
+    // Seed an unrelated pending interrupt row to prove flushServerEndpointWakes never runs generic flushWakes.
+    service.db.prepare(`INSERT INTO interrupt_deliveries
+      (room_id, agent_id, event_seq, harness_session_id, host_id, status)
+      VALUES (?, ?, ?, 'harness:native-1', ?, 'pending')`).run(roomId, agent, m1, HOST);
+
+    // Open a second independent SQLite writer on the same data directory.
+    const otherWriter = new TalkingStickService({
+      dataDir: path.join(root, "data"),
+      hostId: HOST,
+      processLivenessChecker: () => "alive",
+      receiverLivenessChecker: () => "gone",
+      nativeWakeTransport: { deliver() { throw new Error("otherWriter should not deliver"); } },
+      wakeTransport: { deliver() { return { delivered: false, definite_failure: true }; } }
+    });
+    cleanup.push(() => otherWriter.close());
+
+    // Intercept the exact boundary between flushServerEndpointWakes discovery and dispatchWake reservation.
+    const internal = service as unknown as {
+      dispatchWake: (r: string, a: string, pinned?: unknown) => Promise<boolean>;
+    };
+    const realDispatchWake = internal.dispatchWake.bind(service);
+    let raced = false;
+    let mNewGen = 0;
+    const newAddress = `${socketPath}#w1@2`;
+    const newSecret = "gen-2-secret-after-discovery";
+    internal.dispatchWake = async (r, a, pinned) => {
+      if (!raced) {
+        raced = true;
+        // Second SQLite writer rotates the server endpoint to generation 2 and enqueues a new wake.
+        otherWriter.registerNativeWakeEndpoint({
+          agent_id: agent,
+          room_id: roomId,
+          transport: "server",
+          address: newAddress,
+          secret: newSecret,
+          harness_session_id: "harness:native-1",
+          host_id: HOST
+        });
+        mNewGen = otherWriter.sendMessage({
+          agent_id: OP,
+          room_id: roomId,
+          to_agent_id: agent,
+          body: "new-gen pending wake"
+        }).event_seq;
+      }
+      return realDispatchWake(r, a, pinned);
+    };
+
+    try {
+      const flushed = await service.flushServerEndpointWakes({
+        endpoint_address: oldAddress,
+        delivery_secret: oldSecret
+      });
+      expect(raced).toBe(true);
+      expect(flushed).toBe(0);
+    } finally {
+      internal.dispatchWake = realDispatchWake;
+    }
+
+    // Zero writes occurred for the old flush (neither old nor replacement got a batch),
+    // the replacement endpoint still has wake_pending=1 intact, and the pending interrupt was untouched.
+    expect(handle.submitted).toHaveLength(1);
+    expect(mNewGen).toBeGreaterThan(m2);
+    expect(endpoint()).toMatchObject({
+      address: newAddress,
+      secret: newSecret,
+      generation: 2,
+      wake_pending: 1,
+      awaiting_wait: 0,
+      batch_id: null
+    });
+    expect(service.db.prepare(
+      "SELECT COUNT(*) AS count FROM native_delivery_batches WHERE room_id = ? AND agent_id = ? AND acknowledged_at IS NULL"
+    ).get(roomId, agent)).toEqual({ count: 0 });
+    expect(service.db.prepare(
+      "SELECT status FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND event_seq = ?"
+    ).get(roomId, agent, m1)).toEqual({ status: "pending" });
+  });
+
   test("daemon skips stale-drain flush when worker becomes held or restart_next before flush runs", async () => {
     const flushCalls: Array<{ endpoint_address: string; delivery_secret: string }> = [];
     const ctx = await setup({
