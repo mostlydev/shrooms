@@ -228,6 +228,22 @@ test("auto-drain correlation rejects unrelated, wrapped, multi-item, duplicate, 
         { id: "t1", status: "inProgress", itemsView: "summary", items: [{ type: "userMessage", content: [{ type: "text", text: expectedText }] }] },
         { id: "t0", status: "completed", itemsView: "summary", items: [] }
       ]
+    },
+    {
+      name: "exact full match alongside another incomplete notLoaded new turn",
+      baseline: { kind: "empty" },
+      data: [
+        { id: "t1", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: expectedText }] }] },
+        { id: "other", status: "completed", itemsView: "notLoaded" }
+      ]
+    },
+    {
+      name: "repeated same turn id in page",
+      baseline: { kind: "empty" },
+      data: [
+        { id: "t1", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: expectedText }] }] },
+        { id: "t1", status: "inProgress", itemsView: "full", items: [] }
+      ]
     }
   ];
 
@@ -248,6 +264,49 @@ test("auto-drain correlation rejects unrelated, wrapped, multi-item, duplicate, 
       tc.name
     ).toEqual({ started: false });
   }
+
+  // Malformed thread/queue/list entry [{}] must NOT be treated as "absent from queue".
+  const malformedQueue = await mockRpcServer((method, params) => {
+    if (method === "thread/read") return { result: { thread: { id: threadId, status: { type: "idle" } } } };
+    if (method === "thread/turns/list" && params.itemsView === "notLoaded") {
+      return { result: { data: [{ id: "t1", status: "inProgress" }], nextCursor: null } };
+    }
+    if (method === "thread/turns/list" && params.itemsView === "full") {
+      return {
+        result: {
+          data: [{ id: "t1", status: "inProgress", itemsView: "full", items: [{ type: "userMessage", content: [{ type: "text", text: expectedText }] }] }],
+          nextCursor: null
+        }
+      };
+    }
+    if (method === "thread/queue/list") return { result: { data: [{}] } };
+    return { result: {} };
+  });
+  expect(await startQueuedCodexThread(threadId, queuedId, malformedQueue.socket, 500, {
+    token,
+    expectedText,
+    baseline: { kind: "empty" }
+  })).toEqual({ started: false });
+
+  // Null JSON RPC frames must fail closed cleanly without throwing in baseline or queue start.
+  const nullFrameDir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-codex-null-frame-"));
+  const nullSock = path.join(nullFrameDir, "control.sock");
+  const nullHttp = http.createServer();
+  const nullWss = new WebSocketServer({ server: nullHttp });
+  nullWss.on("connection", (ws) => {
+    ws.on("message", () => { ws.send("null"); });
+  });
+  await new Promise<void>((resolve) => nullHttp.listen(nullSock, resolve));
+  cleanup.push(async () => {
+    await new Promise<void>((resolve) => nullWss.close(() => nullHttp.close(() => resolve())));
+    fs.rmSync(nullFrameDir, { recursive: true, force: true });
+  });
+  expect(await readCodexTurnBaseline(threadId, nullSock, 300)).toBeNull();
+  expect(await startQueuedCodexThread(threadId, queuedId, nullSock, 300, {
+    token,
+    expectedText,
+    baseline: { kind: "empty" }
+  })).toEqual({ started: false });
 
   // Submission sitting behind another head in the queue must never start the unrelated head.
   const behind = await mockRpcServer((method) => {

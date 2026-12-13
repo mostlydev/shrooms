@@ -4212,7 +4212,8 @@ console.log("Queued message " + ids[idx] + " for thread ${threadId}.");
 
     const { WebSocketServer } = await import("ws");
     const http = await import("node:http");
-    let mode: "unconfirmed" | "auto_drain" = "unconfirmed";
+    let mode: "unconfirmed" | "auto_drain" | "steered" = "unconfirmed";
+    let lastSteeredText = "";
     const turns: Array<{ id: string; status: string; itemsView: string; items: unknown[] }> = [
       { id: "turn-cli-0", status: "completed", itemsView: "full", items: [] }
     ];
@@ -4230,7 +4231,17 @@ console.log("Queued message " + ids[idx] + " for thread ${threadId}.");
         client.send(JSON.stringify({ id: req.id, result: { data: [] } }));
         return;
       }
+      if (req.method === "turn/steer") {
+        const input = req.params.input as Array<{ text?: string }> | undefined;
+        lastSteeredText = input?.[0]?.text ?? "";
+        client.send(JSON.stringify({ id: req.id, result: { turnId: req.params.expectedTurnId } }));
+        return;
+      }
       if (req.method === "thread/turns/list") {
+        if (mode === "steered") {
+          client.send(JSON.stringify({ id: req.id, result: { data: [{ id: "turn-active-steer", status: "inProgress", itemsView: "full", items: [] }], nextCursor: null } }));
+          return;
+        }
         if (mode === "auto_drain" && fs.existsSync(capture)) {
           const lines = fs.readFileSync(capture, "utf8").trim().split("\n").filter(Boolean);
           if (lines.length >= 2 && turns[0]?.id !== "turn-cli-auto-1") {
@@ -4313,6 +4324,25 @@ console.log("Queued message " + ids[idx] + " for thread ${threadId}.");
       await captureStdout(["ack", secondToken, "--json"]);
       const statusDelivered = await captureStdout(["status", project, "--text"]);
       expect(statusDelivered).toContain("codex_queue (delivered)");
+
+      // 4. Accepted steer must report steering accepted (not turn started) before ACK, and delivered after ACK.
+      mode = "steered";
+      delete process.env.CODEX_THREAD_ID;
+      process.env.TT_HARNESS_AGENT_ID = "human:op";
+      const steeredJson = JSON.parse(await captureStdout(["msg", "send", codexAgentId, "third steered check", "--path", project, "--json"]));
+      expect(steeredJson).toMatchObject({ delivery_status: "endpoint", delivery_transport: "codex_queue", delivery_state: "steered" });
+      expect(steeredJson.delivery_turn_id).toBeUndefined();
+
+      process.env.CODEX_THREAD_ID = threadId;
+      delete process.env.TT_HARNESS_AGENT_ID;
+      const statusSteered = await captureStdout(["status", project, "--text"]);
+      expect(statusSteered).toContain("codex_queue (steering accepted; awaiting ack)");
+      expect(statusSteered).not.toContain("turn started");
+      expect(statusSteered).not.toContain("codex_queue (delivered)");
+      const steerToken = lastSteeredText.match(/ack: tt ack (\S+)/)![1]!;
+      await captureStdout(["ack", steerToken, "--json"]);
+      const statusSteeredDelivered = await captureStdout(["status", project, "--text"]);
+      expect(statusSteeredDelivered).toContain("codex_queue (delivered)");
     } finally {
       for (const client of wsServer.clients) client.terminate();
       await new Promise<void>((resolve) => wsServer.close(() => resolve()));

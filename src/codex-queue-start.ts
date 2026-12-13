@@ -31,11 +31,38 @@ export function codexControlSocket(env: NodeJS.ProcessEnv = process.env): string
   return path.join(home, "app-server-control", "app-server-control.sock");
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function parseRpcMessage(data: WebSocket.RawData): RpcMessage | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(data.toString()); }
+  catch { return null; }
+  if (!isRecord(parsed)) return null;
+  return parsed as RpcMessage;
+}
+
 function nonEmptyTurnId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > 128 || /[\r\n\0]/.test(trimmed)) return null;
   return trimmed;
+}
+
+function parseQueuedIds(result: Record<string, unknown>): string[] | null {
+  if (result.nextCursor != null) return null;
+  if (!Array.isArray(result.data)) return null;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of result.data) {
+    if (!isRecord(entry)) return null;
+    const id = nonEmptyTurnId(entry.id);
+    if (!id || seen.has(id)) return null;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
 }
 
 function isUnmaterializedThreadTurnsError(error: { code?: number; message?: string } | undefined): boolean {
@@ -81,21 +108,20 @@ export function readCodexTurnBaseline(
       capabilities: { experimentalApi: true }
     }));
     socket.on("message", (data) => {
-      let message: RpcMessage;
-      try { message = JSON.parse(data.toString()) as RpcMessage; }
-      catch { finish(null); return; }
+      const message = parseRpcMessage(data);
+      if (!message) { finish(null); return; }
       if (!message.id || settled) return;
       if (message.id === 3 && isUnmaterializedThreadTurnsError(message.error)) {
         finish({ kind: "empty" });
         return;
       }
-      if (message.error || !message.result) { finish(null); return; }
+      if (message.error || !isRecord(message.result)) { finish(null); return; }
       if (message.id === 1) {
         send("initialized", undefined, {});
         send("thread/read", 2, { threadId, includeTurns: false });
       } else if (message.id === 2) {
         const thread = message.result.thread as { id?: string; status?: { type?: string } } | undefined;
-        if (thread?.id !== threadId ||
+        if (!isRecord(thread) || thread.id !== threadId ||
             !["idle", "active"].includes(thread.status?.type ?? "")) { finish(null); return; }
         send("thread/turns/list", 3, { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
       } else if (message.id === 3) {
@@ -105,7 +131,9 @@ export function readCodexTurnBaseline(
           finish(message.result.nextCursor == null ? { kind: "empty" } : null);
           return;
         }
-        const latest = nonEmptyTurnId((turns[0] as { id?: unknown } | undefined)?.id);
+        const first = turns[0];
+        if (!isRecord(first)) { finish(null); return; }
+        const latest = nonEmptyTurnId(first.id);
         finish(latest ? { kind: "turn", latestTurnId: latest } : null);
       }
     });
@@ -114,24 +142,26 @@ export function readCodexTurnBaseline(
   });
 }
 
-function turnMatchesExactEnvelope(turn: unknown, expectedText: string, token: string): string | null {
-  if (!turn || typeof turn !== "object") return null;
-  const record = turn as { id?: unknown; itemsView?: unknown; items?: unknown };
-  const turnId = nonEmptyTurnId(record.id);
-  if (!turnId) return null;
-  if (record.itemsView !== undefined && record.itemsView !== "full") return null;
+function validateFullTurnItems(record: Record<string, unknown>): unknown[] | null {
+  if (record.itemsView !== "full") return null;
   if (!Array.isArray(record.items)) return null;
-  const userMessages = record.items.filter(
+  for (const item of record.items) {
+    if (!isRecord(item) || typeof item.type !== "string" || !item.type) return null;
+  }
+  return record.items;
+}
+
+function itemsMatchExactEnvelope(items: unknown[], expectedText: string, token: string): boolean {
+  const userMessages = items.filter(
     (item): item is { type: "userMessage"; content?: unknown } =>
-      Boolean(item && typeof item === "object" && (item as { type?: unknown }).type === "userMessage")
+      isRecord(item) && item.type === "userMessage"
   );
-  if (userMessages.length !== 1) return null;
+  if (userMessages.length !== 1) return false;
   const content = userMessages[0]!.content;
-  if (!Array.isArray(content) || content.length !== 1) return null;
-  const part = content[0] as { type?: unknown; text?: unknown } | undefined;
-  if (!part || part.type !== "text" || typeof part.text !== "string") return null;
-  if (part.text !== expectedText || !part.text.includes(token)) return null;
-  return turnId;
+  if (!Array.isArray(content) || content.length !== 1) return false;
+  const part = content[0];
+  if (!isRecord(part) || part.type !== "text" || typeof part.text !== "string") return false;
+  return part.text === expectedText && part.text.includes(token);
 }
 
 function matchAutoDrainedTurns(
@@ -143,25 +173,38 @@ function matchAutoDrainedTurns(
   const data = turnsResult.data;
   if (!Array.isArray(data)) return { kind: "invalid" };
 
-  let newTurns: unknown[];
+  // Require every entry in the returned page to be a valid object with a distinct non-empty turn ID.
+  const validated: Array<{ id: string; record: Record<string, unknown> }> = [];
+  const seenIds = new Set<string>();
+  for (const entry of data) {
+    if (!isRecord(entry)) return { kind: "invalid" };
+    const id = nonEmptyTurnId(entry.id);
+    if (!id || seenIds.has(id)) return { kind: "invalid" };
+    seenIds.add(id);
+    validated.push({ id, record: entry });
+  }
+
+  let newTurns: Array<{ id: string; record: Record<string, unknown> }>;
   if (baseline.kind === "empty") {
     // Require contiguous history back to empty (no truncated tail).
     if (turnsResult.nextCursor != null) return { kind: "invalid" };
-    newTurns = data;
+    newTurns = validated;
   } else {
-    const boundaryIdx = data.findIndex(
-      (entry) => Boolean(entry && typeof entry === "object" && (entry as { id?: unknown }).id === baseline.latestTurnId)
-    );
+    const boundaryIdx = validated.findIndex((entry) => entry.id === baseline.latestTurnId);
     if (boundaryIdx < 0) return { kind: "invalid" };
-    newTurns = data.slice(0, boundaryIdx);
+    newTurns = validated.slice(0, boundaryIdx);
   }
 
   if (newTurns.length === 0) return { kind: "empty_new" };
 
+  // Require every new turn to carry complete full items before trusting any match.
   const matches: string[] = [];
-  for (const turn of newTurns) {
-    const matchedId = turnMatchesExactEnvelope(turn, correlation.expectedText, correlation.token);
-    if (matchedId) matches.push(matchedId);
+  for (const { id, record } of newTurns) {
+    const items = validateFullTurnItems(record);
+    if (!items) return { kind: "invalid" };
+    if (itemsMatchExactEnvelope(items, correlation.expectedText, correlation.token)) {
+      matches.push(id);
+    }
   }
   if (matches.length === 1) return { kind: "matched", turnId: matches[0]! };
   if (matches.length > 1) return { kind: "invalid" };
@@ -244,15 +287,15 @@ export function startQueuedCodexThread(
       capabilities: { experimentalApi: true }
     }));
     socket.on("message", (data) => {
-      let message: RpcMessage;
-      try { message = JSON.parse(data.toString()) as RpcMessage; }
-      catch { finish({ started: false }); return; }
+      const message = parseRpcMessage(data);
+      if (!message) { finish({ started: false }); return; }
       if (!message.id || settled) return;
 
       if (message.id === 5) {
         // Response to exact thread/queue/start.
-        if (!message.error && message.result) {
-          const turnId = nonEmptyTurnId((message.result.turn as { id?: unknown } | undefined)?.id);
+        if (!message.error && isRecord(message.result)) {
+          const turn = message.result.turn;
+          const turnId = isRecord(turn) ? nonEmptyTurnId(turn.id) : null;
           finish(turnId ? { started: true, turnId, mode: "queue_start" } : { started: false });
           return;
         }
@@ -278,33 +321,39 @@ export function startQueuedCodexThread(
         finish({ started: false });
         return;
       }
-      if (message.error || !message.result) { finish({ started: false }); return; }
+      if (message.error || !isRecord(message.result)) { finish({ started: false }); return; }
 
       if (message.id === 1) {
         send("initialized", undefined, {});
         send("thread/read", 2, { threadId, includeTurns: false });
       } else if (message.id === 2) {
         const thread = message.result.thread as { id?: string; status?: { type?: string } } | undefined;
-        if (thread?.id !== threadId ||
+        if (!isRecord(thread) || thread.id !== threadId ||
             !["idle", "active"].includes(thread.status?.type ?? "")) { finish({ started: false }); return; }
         send("thread/turns/list", 3, { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
       } else if (message.id === 3) {
-        const turns = message.result.data as Array<{ status?: string }> | undefined;
+        const turns = message.result.data;
         if (!Array.isArray(turns)) { finish({ started: false }); return; }
-        hasInProgressTurn = turns[0]?.status === "inProgress";
+        for (const entry of turns) {
+          if (!isRecord(entry) || !nonEmptyTurnId(entry.id) || typeof entry.status !== "string") {
+            finish({ started: false });
+            return;
+          }
+        }
+        hasInProgressTurn = (turns[0] as { status?: string } | undefined)?.status === "inProgress";
         if (hasInProgressTurn && !canCorrelate) { finish({ started: false }); return; }
         send("thread/queue/list", 4, { threadId });
       } else if (message.id === 4) {
-        const queued = message.result.data as Array<{ id?: string }> | undefined;
-        if (!Array.isArray(queued)) { finish({ started: false }); return; }
-        const present = queued.some((entry) => entry?.id === queuedSubmissionId);
+        const queuedIds = parseQueuedIds(message.result);
+        if (!queuedIds) { finish({ started: false }); return; }
+        const present = queuedIds.includes(queuedSubmissionId);
         if (hasInProgressTurn) {
           // If still queued, another turn is running; never claim start.
           if (present) { finish({ started: false }); return; }
           requestAutoDrainTurns();
           return;
         }
-        if (queued[0]?.id === queuedSubmissionId) {
+        if (queuedIds[0] === queuedSubmissionId) {
           send("thread/queue/start", 5, { threadId, queuedSubmissionId });
           return;
         }
@@ -312,8 +361,8 @@ export function startQueuedCodexThread(
         if (present || !canCorrelate) { finish({ started: false }); return; }
         requestAutoDrainTurns();
       } else if (message.id === 6) {
-        const queued = message.result.data as Array<{ id?: string }> | undefined;
-        if (!Array.isArray(queued) || queued.some((entry) => entry?.id === queuedSubmissionId)) {
+        const queuedIds = parseQueuedIds(message.result);
+        if (!queuedIds || queuedIds.includes(queuedSubmissionId)) {
           finish({ started: false });
           return;
         }

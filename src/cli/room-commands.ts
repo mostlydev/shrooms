@@ -584,6 +584,9 @@ function renderHealthSummaryText(summary: HealthSummaryResult): string {
           if (endpoint.transport === "codex_queue" && endpoint.last_status === "woken") {
             return `${endpoint.transport} (turn started; awaiting ack)`;
           }
+          if (endpoint.transport === "codex_queue" && endpoint.last_status === "steered") {
+            return `${endpoint.transport} (steering accepted; awaiting ack)`;
+          }
           const detail = [endpoint.last_error, endpoint.last_error_detail].filter(Boolean).join(" ");
           return `${endpoint.transport} (last ${endpoint.last_status}${detail ? `: ${detail}` : ""})`;
         })
