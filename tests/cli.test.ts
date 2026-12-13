@@ -4181,6 +4181,151 @@ describe("tt room", () => {
     for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  test("tt msg send and tt status distinguish Codex queued-unconfirmed, confirmed turn started with turn_id, and acknowledged delivered", async () => {
+    const registry: string[] = [];
+    const { project } = setupIsolatedCli(registry);
+    const scratch = fs.mkdtempSync("/tmp/tt-cli-g34-");
+    registry.push(scratch);
+    const codexHome = path.join(scratch, "codex-home");
+    const binDir = path.join(scratch, "bin");
+    const capture = path.join(scratch, "argv.jsonl");
+    const sockDir = path.join(codexHome, "app-server-control");
+    const sockPath = path.join(sockDir, "app-server-control.sock");
+    fs.mkdirSync(sockDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    const threadId = "01a0e1e6-eaba-7db2-aafc-832187d822a0";
+    const queuedIds = [
+      "01a0e353-509b-7932-9915-b082b8169a01",
+      "01a0e353-509b-7932-9915-b082b8169a02"
+    ];
+    fs.writeFileSync(
+      path.join(binDir, "codex"),
+      `#!${process.execPath}
+const fs = require("node:fs");
+const idx = fs.existsSync(process.env.G34_CAPTURE) ? fs.readFileSync(process.env.G34_CAPTURE, "utf8").trim().split("\\n").filter(Boolean).length : 0;
+fs.appendFileSync(process.env.G34_CAPTURE, JSON.stringify(process.argv.slice(2)) + "\\n");
+const ids = ${JSON.stringify(queuedIds)};
+console.log("Queued message " + ids[idx] + " for thread ${threadId}.");
+`,
+      { mode: 0o700 }
+    );
+
+    const { WebSocketServer } = await import("ws");
+    const http = await import("node:http");
+    let mode: "unconfirmed" | "auto_drain" = "unconfirmed";
+    const turns: Array<{ id: string; status: string; itemsView: string; items: unknown[] }> = [
+      { id: "turn-cli-0", status: "completed", itemsView: "full", items: [] }
+    ];
+    const httpServer = http.createServer();
+    const wsServer = new WebSocketServer({ server: httpServer });
+    wsServer.on("connection", (client) => client.on("message", (raw) => {
+      const req = JSON.parse(raw.toString()) as { id?: number; method: string; params: Record<string, unknown> };
+      if (req.id === undefined) return;
+      if (req.method === "initialize") { client.send(JSON.stringify({ id: req.id, result: {} })); return; }
+      if (req.method === "thread/read") {
+        client.send(JSON.stringify({ id: req.id, result: { thread: { id: threadId, status: { type: mode === "unconfirmed" ? "notLoaded" : "active" } } } }));
+        return;
+      }
+      if (req.method === "thread/queue/list") {
+        client.send(JSON.stringify({ id: req.id, result: { data: [] } }));
+        return;
+      }
+      if (req.method === "thread/turns/list") {
+        if (mode === "auto_drain" && fs.existsSync(capture)) {
+          const lines = fs.readFileSync(capture, "utf8").trim().split("\n").filter(Boolean);
+          if (lines.length >= 2 && turns[0]?.id !== "turn-cli-auto-1") {
+            const argv = JSON.parse(lines[1]!) as string[];
+            const msgIdx = argv.indexOf("--message");
+            const msgText = msgIdx >= 0 ? argv[msgIdx + 1]! : "";
+            turns.unshift({
+              id: "turn-cli-auto-1",
+              status: "inProgress",
+              itemsView: "full",
+              items: [{ type: "userMessage", content: [{ type: "text", text: msgText }] }]
+            });
+          }
+        }
+        client.send(JSON.stringify({ id: req.id, result: { data: turns, nextCursor: null } }));
+        return;
+      }
+      client.send(JSON.stringify({ id: req.id, result: {} }));
+    }));
+    await new Promise<void>((resolve) => httpServer.listen(sockPath, resolve));
+
+    const prevPath = process.env.PATH;
+    const prevCodexHome = process.env.CODEX_HOME;
+    const prevCapture = process.env.G34_CAPTURE;
+    const prevCodexThread = process.env.CODEX_THREAD_ID;
+    const prevHarnessAgent = process.env.TT_HARNESS_AGENT_ID;
+    try {
+      process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ""}`;
+      process.env.CODEX_HOME = codexHome;
+      process.env.G34_CAPTURE = capture;
+
+      // Join idle Codex member with verified live process & codex_queue endpoint.
+      process.env.CODEX_THREAD_ID = threadId;
+      delete process.env.TT_HARNESS_AGENT_ID;
+      const joinedCodex = JSON.parse(await captureStdout(["join", project, "--json"]));
+      const codexAgentId = joinedCodex.agent_id as string;
+      await captureStdout(["standby", project, "--json"]);
+
+      // Switch to human sender.
+      delete process.env.CODEX_THREAD_ID;
+      process.env.TT_HARNESS_AGENT_ID = "human:op";
+      await captureStdout(["join", project, "--json"]);
+
+      // 1. Unconfirmed queued send (notLoaded thread): no turn_id, status prints saved in Codex queue; turn unconfirmed.
+      const unconfirmedJson = JSON.parse(await captureStdout(["msg", "send", codexAgentId, "first benign check", "--path", project, "--json"]));
+      expect(unconfirmedJson).toMatchObject({
+        delivery_status: "endpoint",
+        delivery_transport: "codex_queue",
+        delivery_state: "queued",
+        delivery_error: "codex_turn_start_unconfirmed"
+      });
+      expect(unconfirmedJson.delivery_turn_id).toBeUndefined();
+      expect(unconfirmedJson.deliveries?.[0]?.turn_id).toBeUndefined();
+
+      process.env.CODEX_THREAD_ID = threadId;
+      delete process.env.TT_HARNESS_AGENT_ID;
+      const statusQueued = await captureStdout(["status", project, "--text"]);
+      expect(statusQueued).toContain("codex_queue (saved in Codex queue; turn unconfirmed)");
+      // ACK first batch so second send dispatches fresh.
+      const firstArgv = JSON.parse(fs.readFileSync(capture, "utf8").trim().split("\n")[0]!) as string[];
+      const firstToken = firstArgv[firstArgv.indexOf("--message") + 1]!.match(/ack: tt ack (\S+)/)![1]!;
+      await captureStdout(["ack", firstToken, "--json"]);
+
+      // 2. Confirmed auto-drain send: text prints turn started <turn_id>; awaiting ack, status prints turn started; awaiting ack.
+      mode = "auto_drain";
+      delete process.env.CODEX_THREAD_ID;
+      process.env.TT_HARNESS_AGENT_ID = "human:op";
+      const confirmedText = await captureStdout(["msg", "send", codexAgentId, "second benign check", "--path", project, "--text"]);
+      expect(confirmedText).toContain(`Delivery to ${codexAgentId}: endpoint (turn started turn-cli-auto-1; awaiting ack).`);
+
+      process.env.CODEX_THREAD_ID = threadId;
+      delete process.env.TT_HARNESS_AGENT_ID;
+      const statusWoken = await captureStdout(["status", project, "--text"]);
+      expect(statusWoken).toContain("codex_queue (turn started; awaiting ack)");
+      expect(statusWoken).not.toContain("codex_queue (delivered)");
+
+      // 3. Explicit tt ack transitions status to codex_queue (delivered).
+      const secondArgv = JSON.parse(fs.readFileSync(capture, "utf8").trim().split("\n")[1]!) as string[];
+      const secondToken = secondArgv[secondArgv.indexOf("--message") + 1]!.match(/ack: tt ack (\S+)/)![1]!;
+      await captureStdout(["ack", secondToken, "--json"]);
+      const statusDelivered = await captureStdout(["status", project, "--text"]);
+      expect(statusDelivered).toContain("codex_queue (delivered)");
+    } finally {
+      for (const client of wsServer.clients) client.terminate();
+      await new Promise<void>((resolve) => wsServer.close(() => resolve()));
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      if (prevPath === undefined) delete process.env.PATH; else process.env.PATH = prevPath;
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodexHome;
+      if (prevCapture === undefined) delete process.env.G34_CAPTURE; else process.env.G34_CAPTURE = prevCapture;
+      if (prevCodexThread === undefined) delete process.env.CODEX_THREAD_ID; else process.env.CODEX_THREAD_ID = prevCodexThread;
+      if (prevHarnessAgent === undefined) delete process.env.TT_HARNESS_AGENT_ID; else process.env.TT_HARNESS_AGENT_ID = prevHarnessAgent;
+      for (const dir of registry) fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("list --all keeps live members by liveness, not recency, and orders rooms newest first", async () => {
     const registry: string[] = [];
     const { project } = setupIsolatedCli(registry);

@@ -858,6 +858,189 @@ test("Codex queueing fences the exact envelope across standby and health reports
   expect(health()).toContainEqual(expect.objectContaining({ transport: "cmux", last_status: null, last_received_at: null }));
 });
 
+test("G34: confirmed Codex turn_id stays separate from room receipt, never leaks to unrelated pending sends, yields to racing ACK, and never triggers steer recovery", async () => {
+  let pendingResolve: ((res: NativeWakeResult) => void) | null = null;
+  let deliverMode: "woken" | "racing_ack" = "woken";
+  const { service, project, nativeRequests } = harness({
+    native: (request) => {
+      expect(request.on_queue?.()).toBe(true);
+      expect(request.queue_correlation).toEqual({
+        token: envelope(request).delivery_token,
+        expected_text: request.text
+      });
+      if (deliverMode === "racing_ack") {
+        return new Promise<NativeWakeResult>((resolve) => { pendingResolve = resolve; });
+      }
+      return { outcome: "woken", turn_id: "turn-codex-101" };
+    }
+  });
+  const roomId = joinPair(service, project);
+  service.joinPath({ agent_id: "codex:bb", context_path: project, process_metadata: metadata("codex", "thread-b") });
+  service.registerNativeWakeEndpoint({
+    room_id: roomId, agent_id: "codex:bb", transport: "codex_queue",
+    address: "thread-b", secret: null, harness_session_id: "thread-b", host_id: HOST
+  });
+  const health = () => service.getRoomHealth({ context_path: project, agent_id: "codex:bb" }).wake_endpoints
+    .find((row) => row.agent_id === "codex:bb" && row.transport === "codex_queue");
+
+  // 1. Confirmed turn start reports state=woken + turn_id, clears last_error, leaves last_received_at=null until ACK.
+  const first = await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:bb", body: "check status"
+  });
+  expect(first).toMatchObject({
+    delivery_status: "endpoint",
+    delivery_transport: "codex_queue",
+    delivery_state: "woken",
+    delivery_turn_id: "turn-codex-101"
+  });
+  expect(first.delivery_error).toBeUndefined();
+  expect(first.deliveries?.[0]).toMatchObject({
+    agent_id: "codex:bb", status: "endpoint", transport: "codex_queue", state: "woken", turn_id: "turn-codex-101"
+  });
+  expect(health()).toMatchObject({ last_status: "woken", last_error: null, last_received_at: null });
+  expect(service.getMessageReceipts({ room_id: roomId, event_seqs: [first.event_seq] })).toEqual([]);
+
+  // 2. Unrelated second send while first batch is awaiting ACK stays pending and NEVER inherits turn_id or error.
+  const second = await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:bb", body: "unrelated follow-up"
+  });
+  expect(second).toMatchObject({ delivery_status: "pending", delivery_transport: "codex_queue" });
+  expect(second.delivery_state).toBeUndefined();
+  expect(second.delivery_turn_id).toBeUndefined();
+  expect(second.delivery_error).toBeUndefined();
+  expect(second.deliveries?.[0]?.turn_id).toBeUndefined();
+  expect(second.deliveries?.[0]?.error).toBeUndefined();
+
+  // 3. flushWakes (which runs recoverUncertainSteering) and Codex Stop hook NEVER replay a codex_queue_held batch even with target_turn_id set.
+  const token1 = envelope(nativeRequests[0]).delivery_token;
+  await service.flushWakes();
+  const stopResult = service.handleCodexTurnHook({
+    sessionId: "thread-b",
+    turnId: "turn-codex-101",
+    pid: 202,
+    processStartedAt: "2026-04-06T00:00:00Z",
+    event: "Stop"
+  });
+  // Second message is still pending & unfenced (not part of token1's batch), so Stop hook must NOT replay token1's batch!
+  expect(stopResult ?? "").not.toContain(token1);
+  expect(stopResult ?? "").not.toContain("check status");
+  const batchRow = (service as unknown as { db: { prepare(sql: string): { get(...args: unknown[]): unknown } } }).db
+    .prepare("SELECT delivery_mode, target_turn_id, acknowledged_at FROM native_delivery_batches WHERE token = ?")
+    .get(token1) as { delivery_mode: string | null; target_turn_id: string | null; acknowledged_at: string | null };
+  expect(batchRow).toEqual({ delivery_mode: "codex_queue_held", target_turn_id: "turn-codex-101", acknowledged_at: null });
+
+  // 4. Explicit tt ack records room receipt and advances last_received_at.
+  const acked1 = service.acknowledgeNativeDelivery({
+    agent_id: "codex:bb", token: token1, harness_session_id: "thread-b", host_id: HOST
+  });
+  expect(acked1.event_seqs).toEqual([first.event_seq]);
+  expect(service.getMessageReceipts({ room_id: roomId, event_seqs: [first.event_seq] }).map(r => r.agent_id)).toEqual(["codex:bb"]);
+
+  // 5. ACK racing confirmation wins cleanly: late woken resolution must not overwrite ACK or resurrect endpoint.
+  deliverMode = "racing_ack";
+  const thirdPromise = service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:bb", body: "racing ack"
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const token2 = envelope(nativeRequests.at(-1)!).delivery_token;
+  service.acknowledgeNativeDelivery({
+    agent_id: "codex:bb", token: token2, harness_session_id: "thread-b", host_id: HOST
+  });
+  pendingResolve!({ outcome: "woken", turn_id: "turn-late-999" });
+  await thirdPromise;
+  expect(health()).toMatchObject({ last_received_at: expect.any(String) });
+  const racedBatch = (service as unknown as { db: { prepare(sql: string): { get(...args: unknown[]): unknown } } }).db
+    .prepare("SELECT target_turn_id, acknowledged_at FROM native_delivery_batches WHERE token = ?")
+    .get(token2) as { target_turn_id: string | null; acknowledged_at: string | null };
+  expect(racedBatch.acknowledged_at).toEqual(expect.any(String));
+  expect(racedBatch.target_turn_id).toBeNull();
+});
+
+test("G34: queue confirmation never overwrites an existing target_turn_id, never reads back a steer id, and never copies last_error onto unrelated pending sends", async () => {
+  type DbLike = { prepare(sql: string): { get(...args: unknown[]): unknown; run(...args: unknown[]): unknown } };
+  let mode: "unconfirmed" | "steered" | "existing_target" = "unconfirmed";
+  const { service, project, nativeRequests } = harness({
+    native: (request) => {
+      if (mode === "steered") {
+        expect(request.on_steer_target?.("turn-steer-77")).toBe(true);
+        return { outcome: "steered" };
+      }
+      expect(request.on_queue?.()).toBe(true);
+      if (mode === "existing_target") {
+        const token = envelope(request).delivery_token;
+        (service as unknown as { db: DbLike }).db
+          .prepare("UPDATE native_delivery_batches SET target_turn_id = ? WHERE token = ?")
+          .run("turn-preexisting-55", token);
+        return { outcome: "woken", turn_id: "turn-new-88" };
+      }
+      return { outcome: "queued", error: "codex_turn_start_unconfirmed" };
+    }
+  });
+  const roomId = joinPair(service, project);
+  service.joinPath({ agent_id: "codex:cc", context_path: project, process_metadata: metadata("codex", "thread-c") });
+  service.registerNativeWakeEndpoint({
+    room_id: roomId, agent_id: "codex:cc", transport: "codex_queue",
+    address: "thread-c", secret: null, harness_session_id: "thread-c", host_id: HOST
+  });
+
+  // 1. Unconfirmed queued send sets last_error on its own event, NEVER on an unrelated pending send.
+  const unconfirmed = await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:cc", body: "unconfirmed first"
+  });
+  expect(unconfirmed).toMatchObject({
+    delivery_status: "endpoint", delivery_state: "queued", delivery_error: "codex_turn_start_unconfirmed"
+  });
+  expect(unconfirmed.delivery_turn_id).toBeUndefined();
+  const unrelatedPending = await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:cc", body: "unrelated second"
+  });
+  expect(unrelatedPending).toMatchObject({ delivery_status: "pending", delivery_transport: "codex_queue" });
+  expect(unrelatedPending.delivery_error).toBeUndefined();
+  expect(unrelatedPending.delivery_turn_id).toBeUndefined();
+  expect(unrelatedPending.deliveries?.[0]?.error).toBeUndefined();
+  expect(unrelatedPending.deliveries?.[0]?.turn_id).toBeUndefined();
+
+  // Ack first batch, flush & ack the pending second event so next send starts cleanly.
+  const tok1 = envelope(nativeRequests[0]).delivery_token;
+  service.acknowledgeNativeDelivery({ agent_id: "codex:cc", token: tok1, harness_session_id: "thread-c", host_id: HOST });
+  await service.flushWakes();
+  const tok2 = envelope(nativeRequests[1]).delivery_token;
+  service.acknowledgeNativeDelivery({ agent_id: "codex:cc", token: tok2, harness_session_id: "thread-c", host_id: HOST });
+
+  // 2. Steer target_turn_id is NEVER read back as queue confirmation turn_id.
+  mode = "steered";
+  const steered = await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:cc", body: "steered turn"
+  });
+  expect(steered).toMatchObject({ delivery_status: "endpoint", delivery_state: "steered" });
+  expect(steered.delivery_turn_id).toBeUndefined();
+  expect(steered.deliveries?.[0]?.turn_id).toBeUndefined();
+  const tokSteer = envelope(nativeRequests.at(-1)!).delivery_token;
+  service.acknowledgeNativeDelivery({ agent_id: "codex:cc", token: tokSteer, harness_session_id: "thread-c", host_id: HOST });
+
+  // 3. A batch that already has target_turn_id stays unchanged on queue confirmation (target_turn_id IS NULL guard).
+  mode = "existing_target";
+  await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:cc", body: "guard existing target"
+  });
+  const tokExisting = envelope(nativeRequests.at(-1)!).delivery_token;
+  const row = (service as unknown as { db: DbLike }).db
+    .prepare("SELECT delivery_mode, target_turn_id FROM native_delivery_batches WHERE token = ?")
+    .get(tokExisting) as { delivery_mode: string | null; target_turn_id: string | null };
+  expect(row).toEqual({ delivery_mode: "codex_queue_held", target_turn_id: "turn-preexisting-55" });
+
+  // 4. P4: confirmed turn_id with no ACK stays tracked; aging the held batch + urgent escalation still re-delivers.
+  (service as unknown as { db: DbLike }).db
+    .prepare("UPDATE member_wake_endpoints SET batch_started_at = ? WHERE room_id = ? AND agent_id = ?")
+    .run(new Date(Date.now() - 6 * 60_000).toISOString(), roomId, "codex:cc");
+  const priorCount = nativeRequests.length;
+  await service.sendMessageAndWake({
+    agent_id: "human:op:chat:1", room_id: roomId, to_agent_id: "codex:cc", body: "urgent escalation", delivery_hint: "interrupt"
+  });
+  expect(nativeRequests.length).toBeGreaterThan(priorCount);
+  expect(envelope(nativeRequests.at(-1)!).events.map((e) => e.payload?.body)).toContain("urgent escalation");
+});
+
 test.each(["manual", "cmux"] as const)("a %s receipt does not credit a failed Codex queue", async (transport) => {
   const { service, project, cmuxRequests } = harness({
     native: () => ({ outcome: "failed", error: "codex_thread_not_found" })

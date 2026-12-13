@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import net from "node:net";
 import { attachmentInstruction, payloadAttachments } from "./attachments.js";
-import { codexControlSocket, startQueuedCodexThread } from "./codex-queue-start.js";
+import { codexControlSocket, readCodexTurnBaseline, startQueuedCodexThread, type CodexTurnWatermark } from "./codex-queue-start.js";
 import { inspectCodexTurn, steerCodexThread, type CodexTurnStatus } from "./codex-steer.js";
 import type { ProcessMetadata, RoomEvent, VisitorReturnAddressInput } from "./types.js";
 
@@ -36,6 +36,8 @@ export interface NativeWakeRequest extends NativeWakeRegistration {
   interrupt?: boolean;
   steer?: boolean;
   start_queued?: boolean;
+  /** Optional strict auto-drain correlation for unique native room wake envelopes only. */
+  queue_correlation?: { token: string; expected_text: string };
   keeper_hint?: { queue: KeeperHintQueue; incarnation: string };
   /** Persist and revalidate the exact target before any steering input is sent. */
   on_steer_target?(turnId: string): boolean;
@@ -55,6 +57,8 @@ export interface NativeWakeResult {
   /** Where it failed and the system's reason, e.g. "connect:EPERM" or
    * "exit:1 rpc:-32603"; never message text or credentials. */
   detail?: string;
+  /** Confirmed harness turn ID on the target session, distinct from room receipt. */
+  turn_id?: string;
   /** A definite failure caused by this sender's own environment (permission
    * denied, codex not launchable), which another local process may not hit. */
   local?: boolean;
@@ -434,7 +438,7 @@ export class KeeperHintQueue {
           // Starting the hint says nothing about delivery of any individual item.
           for (const entry of ready) entry.resolve(result.outcome === "woken" ? { outcome: "queued" } : result);
         };
-        void spawnCodexQueue({ ...ready[0].request, text: KEEPER_HINT }, options)
+        void spawnCodexQueue({ ...ready[0].request, text: KEEPER_HINT, queue_correlation: undefined }, options, null)
           .then(finish, () => finish({ outcome: "ambiguous", error: "codex_queue_unconfirmed" }));
       }, 50);
     });
@@ -466,11 +470,21 @@ export async function deliverCodexQueue(request: NativeWakeRequest, options: Nat
       options.codex_socket ?? codexControlSocket(options.env)]);
     return request.keeper_hint.queue.enqueue(key, request, options);
   }
+  const socketPath = options.codex_socket ?? codexControlSocket(options.env);
+  let baseline: CodexTurnWatermark | null = null;
+  if (request.start_queued && request.queue_correlation) {
+    const baselineTimeoutMs = Math.min(400, options.timeout_ms ?? 3_000);
+    baseline = await readCodexTurnBaseline(request.address, socketPath, baselineTimeoutMs);
+  }
   if (!admitQueue(request)) return { outcome: "failed", error: "native_wake_unavailable", local: true };
-  return spawnCodexQueue(request, options);
+  return spawnCodexQueue(request, options, baseline);
 }
 
-function spawnCodexQueue(request: NativeWakeRequest, options: NativeWakeOptions): Promise<NativeWakeResult> {
+function spawnCodexQueue(
+  request: NativeWakeRequest,
+  options: NativeWakeOptions,
+  baseline: CodexTurnWatermark | null
+): Promise<NativeWakeResult> {
   return new Promise((resolve) => {
     // Keep queue insertion and the loaded-thread start on the same daemon.
     const child = execFile("codex", ["queue", ...(options.codex_socket ? ["--remote", `unix://${options.codex_socket}`] : []), "--thread", request.address, "--message", request.text], {
@@ -490,9 +504,12 @@ function spawnCodexQueue(request: NativeWakeRequest, options: NativeWakeOptions)
         // confirms storage only. Do not retry it or claim a turn began.
         const unconfirmed: NativeWakeResult = { outcome: "queued", error: "codex_turn_start_unconfirmed" };
         if (!request.start_queued) { resolve(unconfirmed); return; }
+        const correlation = request.queue_correlation
+          ? { token: request.queue_correlation.token, expectedText: request.queue_correlation.expected_text, baseline }
+          : undefined;
         void startQueuedCodexThread(request.address, receipt[1],
-          options.codex_socket ?? codexControlSocket(options.env), options.timeout_ms ?? 3_000)
-          .then((started) => resolve(started ? { outcome: "woken" } : unconfirmed), () => resolve(unconfirmed));
+          options.codex_socket ?? codexControlSocket(options.env), options.timeout_ms ?? 3_000, correlation)
+          .then((started) => resolve(started.started ? { outcome: "woken", turn_id: started.turnId } : unconfirmed), () => resolve(unconfirmed));
         return;
       }
       // A child that never started cannot have queued anything.

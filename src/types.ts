@@ -1046,6 +1046,8 @@ export interface MessageDelivery {
   status: MessageDeliveryStatus;
   transport?: NativeWakeTransportName;
   state?: "woken" | "queued" | "steered" | "ambiguous" | "failed";
+  /** Confirmed harness turn ID on the target session (distinct from room receipt). */
+  turn_id?: string;
   error?: string;
   /** Where delivery failed and why, e.g. "connect:EPERM" or "exit:1 rpc:-32603". */
   error_detail?: string;
@@ -1079,6 +1081,8 @@ export interface SendMessageResult {
   delivery_error_detail?: string;
   delivery_transport?: NativeWakeTransportName;
   delivery_state?: "woken" | "queued" | "steered" | "ambiguous" | "failed";
+  /** Confirmed harness turn ID on the target session for a single recipient (distinct from room receipt). */
+  delivery_turn_id?: string;
   interrupt_status?: "injected" | "unsupported";
   // Every agent this message was routed to, in send order. A single directed
   // message also fills the delivery_* fields above for existing callers.
