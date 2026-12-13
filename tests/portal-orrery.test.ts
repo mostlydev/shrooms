@@ -5366,3 +5366,110 @@ test("Orrery controls use theme-derived tokens, tonal disabled states, single fo
   expect(menu.styles.get("left")).toBe("1012px");
   expect(menu.styles.get("top")).toBe("652px");
 });
+
+test("room alerts group current decisions, exclude notices and never substitute new decisions", async () => {
+  const t = await themeWithActions();
+  const marker = t.byKey("attention:room-b")!;
+  expect(marker.textContent).toBe("1");
+  expect(marker.attributes.get("aria-label")).toContain("beta");
+  expect(t.byKey("edge:room-b")!.hidden).toBe(true);
+  await t.click(marker);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
+  expect(t.dom.document.activeElement).toBe(t.dom.byId.get("needs-heading"));
+  expect(t.byKey("need-row:held_worker:w-grok")).toBeDefined();
+  expect(t.dom.byId.get("back-btn")!.hidden).toBe(true);
+  expect(t.needButton("worker.remove").className).toContain("is-destructive");
+  expect(t.needButton("worker.remove").className).not.toContain("is-primary");
+  expect(t.byKey("need-row:blocker:room-a:b-1")).toBeUndefined();
+  await t.pushFrame("needs", [{ ...t.snapshot.needs[1], id: "held_worker:replacement", subject_id: "replacement" }]);
+  expect(t.dom.byId.get("needs-heading")!.textContent).toContain("No longer pending");
+  expect(t.byKey("need-row:held_worker:replacement")).toBeUndefined();
+  await t.click(t.byKey("attention-back")!);
+  expect(t.byKey("need-row:held_worker:replacement")).toBeDefined();
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(t.calls).toHaveLength(0);
+});
+
+test("an edge jump returns to the same room, draft, member and focus with Escape", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("member:claude:1a2b9f00")!);
+  t.type("Unsent note");
+  const edge = t.byKey("edge:room-b")!;
+  expect(edge.hidden).toBe(false);
+  expect(edge.attributes.get("data-direction")).toBeTruthy();
+  await t.click(edge);
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("beta");
+  expect(t.body.value).toBe("");
+  for (const fn of t.dom.documentListeners.keydown ?? []) fn({ key: "Escape", preventDefault() {} });
+  expect(t.dom.byId.get("sheet-title")!.textContent).toBe("alpha");
+  expect(t.body.value).toBe("Unsent note");
+  expect(t.byKey("member:claude:1a2b9f00")!.attributes.get("aria-pressed")).toBe("true");
+  expect(t.dom.document.activeElement).toBe(t.byKey("edge:room-b"));
+  expect(t.calls).toHaveLength(0);
+});
+
+test("the map uses open goals and public phases and keeps member positions on roster reorder", async () => {
+  const t = await themeWithActions();
+  const room = t.roomFrame();
+  const map = t.byKey("room:room-a")!;
+  expect(findAll([map], hasClass("orb-work"))[0]!.textContent).toBe("Ship the sample");
+  expect(map.attributes.get("aria-label")).toContain("Blocked · Ship the sample");
+  expect(map.textContent).not.toContain("The sample runs");
+  await t.click(map);
+  const id = "member:claude:1a2b9f00";
+  const before = t.byKey(id)!.styles;
+  const mark = (key: string) => findAll([t.byKey(key)!], hasClass("harness-mark"))[0]!.children[0]!.attributes.get("d");
+  expect(mark(id)).not.toBe(mark("member:codex:5e6f7a8b"));
+  await t.pushFrame("room", { ...room, agents: room.agents.slice().reverse().map(agent =>
+    agent.state === "working" ? { ...agent, doing: "Using a tool" } : agent) });
+  expect(t.byKey(id)!.styles).toEqual(before);
+  expect(t.byKey(id)!.textContent).toContain("Using a tool");
+});
+
+test("narrow screens switch between an anchored marker and its edge equivalent", async () => {
+  const t = await themeWithActions({ width: 390 });
+  let top = -120;
+  const marker = t.byKey("attention:room-a")!;
+  Object.assign(marker, { getBoundingClientRect: () => ({ top, bottom: top + 44, left: 10, right: 54 }) });
+  t.fire(t.dom.byId.get("stage")!, "transitionend");
+  expect(t.byKey("edge:room-a")!.attributes.get("data-direction")).toBe("↑");
+  expect(marker.className).toContain("off-map");
+  top = 100;
+  t.fire(t.dom.byId.get("stage")!, "transitionend");
+  expect(t.byKey("edge:room-a")!.hidden).toBe(true);
+  expect(marker.className).not.toContain("off-map");
+  await t.click(marker);
+  expect(t.dom.byId.get("needs")!.className).toContain("is-visit");
+  await t.click(t.byKey("attention-back")!);
+  expect(t.dom.document.activeElement).toBe(t.byKey("attention:room-a"));
+  expect(t.calls).toHaveLength(0);
+});
+
+test("the compact count reveals all actions and the room link expands it", async () => {
+  const t = await themeWithActions();
+  const toggle = t.byKey("needs-toggle")!;
+  const rows = t.dom.byId.get("needs-list")!;
+  expect(rows.hidden).toBe(true);
+  expect(toggle.attributes.get("aria-expanded")).toBe("false");
+  await t.click(toggle);
+  expect(rows.hidden).toBe(false);
+  expect(rows.children).toHaveLength(t.snapshot.needs.length);
+  expect(toggle.attributes.get("aria-expanded")).toBe("true");
+  await t.click(toggle);
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("room-needs")!);
+  expect(rows.hidden).toBe(false);
+  expect(t.dom.document.activeElement).toBe(t.byKey("need-open:blocker:room-a:b-1"));
+  expect(t.calls).toHaveLength(0);
+});
+
+test("opening the keeper from a decision leaves the room filter behind", async () => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("attention:room-a")!);
+  await t.click(t.byKey("keeper-link")!);
+  expect(t.dom.byId.get("sheet-title")!._text).toBe("keeper-one");
+  expect(t.dom.byId.get("attention-back")!.hidden).toBe(true);
+  expect(t.byKey("need-row:held_worker:w-grok")).toBeDefined();
+  expect(t.calls).toHaveLength(0);
+});
