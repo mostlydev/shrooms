@@ -4,7 +4,10 @@ const trace = value => fs.appendFileSync(process.env.FIXTURE_TRACE, JSON.stringi
 const send = body => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...body }) + "\n");
 // Only the scratch portal-e2e wrapper opts into orchestration and room messages.
 const portalFixture = process.env.PORTAL_E2E_WORKER ? require("../../scripts/try/portal-e2e-worker.cjs") : null;
-let sessionId = portalFixture?.previousSession() ?? "fixture-conversation";
+let sessionId = portalFixture?.previousSession() ?? process.env.FIXTURE_SESSION_ID ?? "fixture-conversation";
+const fixtureModels = process.env.FIXTURE_MODELS ? JSON.parse(process.env.FIXTURE_MODELS) : null;
+const fixtureConfigOptions = process.env.FIXTURE_CONFIG_OPTIONS ? JSON.parse(process.env.FIXTURE_CONFIG_OPTIONS) : null;
+const fixtureDefaultModel = process.env.FIXTURE_DEFAULT_MODEL ?? fixtureModels?.[0]?.modelId ?? null;
 let pending;
 trace({ argv: process.argv.slice(2) });
 
@@ -16,13 +19,136 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
     case "initialize":
       reply({ protocolVersion: 1 });
       break;
-    case "session/new":
+    case "session/new": {
       if (portalFixture) sessionId = portalFixture.startSession();
-      reply({ sessionId });
+      const extra = fixtureModels
+        ? {
+            models: {
+              ...(process.env.FIXTURE_OMIT_CURRENT_MODEL === "1" ? {} : { currentModelId: fixtureDefaultModel }),
+              availableModels: fixtureModels
+            },
+            ...(fixtureConfigOptions ? { configOptions: fixtureConfigOptions } : {})
+          }
+        : {};
+      reply({ sessionId, ...extra });
+      if (process.env.FIXTURE_STALE_UPDATE === "1") {
+        // Pre-write stale config_option_update emitted before any session/set_model request!
+        send({
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: [
+                { id: "model", category: "model", currentValue: "gemini-4-carbon" },
+                { id: "thought_level", category: "thought_level", currentValue: "medium" }
+              ]
+            }
+          }
+        });
+      }
       break;
-    case "session/resume":
-      reply({ sessionId: message.params.sessionId === sessionId ? sessionId : "wrong-conversation" });
+    }
+    case "session/resume": {
+      const matched = message.params.sessionId === sessionId;
+      const extra = matched && fixtureModels
+        ? {
+            models: {
+              currentModelId: process.env.FIXTURE_RESUME_MODEL ?? fixtureDefaultModel,
+              availableModels: fixtureModels
+            },
+            ...(fixtureConfigOptions ? { configOptions: fixtureConfigOptions } : {})
+          }
+        : {};
+      reply({ sessionId: matched ? sessionId : "wrong-conversation", ...extra });
       break;
+    }
+    case "session/set_model": {
+      const target = message.params?.modelId;
+      const finishAgySet = () => {
+        if (process.env.FIXTURE_SET_MODEL_HANG === "1") return;
+        if (process.env.FIXTURE_SET_MODEL_REJECT === "1" || (fixtureModels && !fixtureModels.some((m) => m.modelId === target))) {
+          send({ id: message.id, error: { code: -32602, message: `Unknown model ID: ${target}` } });
+          return;
+        }
+        if (process.env.FIXTURE_SET_MODEL_FOREIGN_UPDATE === "1") {
+          send({
+            method: "session/update",
+            params: {
+              sessionId: "foreign-session",
+              update: {
+                sessionUpdate: "config_option_update",
+                configOptions: [
+                  { id: "model", category: "model", currentValue: "gemini-4-carbon" },
+                  { id: "thought_level", category: "thought_level", currentValue: "medium" }
+                ]
+              }
+            }
+          });
+        }
+        if (process.env.FIXTURE_SET_MODEL_NO_UPDATE !== "1") {
+          const batch = process.env.FIXTURE_SET_MODEL_UPDATES
+            ? JSON.parse(process.env.FIXTURE_SET_MODEL_UPDATES)
+            : null;
+          if (Array.isArray(batch)) {
+            for (const entry of batch) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId: entry.sessionId ?? message.params.sessionId,
+                  update: {
+                    sessionUpdate: "config_option_update",
+                    configOptions: [
+                      { id: "model", category: "model", currentValue: entry.model },
+                      { id: "thought_level", category: "thought_level", currentValue: entry.thought_level }
+                    ]
+                  }
+                }
+              });
+            }
+          } else {
+            const override = process.env.FIXTURE_SET_MODEL_UPDATE_OVERRIDE
+              ? JSON.parse(process.env.FIXTURE_SET_MODEL_UPDATE_OVERRIDE)
+              : null;
+            let base = target;
+            let thought = "high";
+            for (const lvl of ["xhigh", "high", "medium", "low"]) {
+              if (typeof target === "string" && target.endsWith(`-${lvl}`)) {
+                base = target.slice(0, -(lvl.length + 1));
+                thought = lvl;
+                break;
+              }
+            }
+            send({
+              method: "session/update",
+              params: {
+                sessionId: message.params.sessionId,
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [
+                    { id: "model", category: "model", currentValue: override?.model ?? base },
+                    { id: "thought_level", category: "thought_level", currentValue: override?.thought_level ?? thought }
+                  ]
+                }
+              }
+            });
+          }
+        }
+        reply({});
+      };
+      const gate = process.env.FIXTURE_SET_MODEL_GATE;
+      if (gate && !fs.existsSync(gate)) {
+        const poll = setInterval(() => {
+          if (fs.existsSync(gate)) {
+            clearInterval(poll);
+            finishAgySet();
+          }
+        }, 15);
+        break;
+      }
+      finishAgySet();
+      break;
+    }
     case "session/list":
       reply({ sessions: [{ sessionId }] });
       break;

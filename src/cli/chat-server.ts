@@ -66,6 +66,7 @@ export interface HeadlessWorker {
   down_room_id?: string;
   can_bring_room_up?: true;
   start_error?: string;
+  pin_unavailable?: true;
   unrestricted?: boolean;
   busy_since: string | null;
   turn?: WorkerTurnStatus;
@@ -235,12 +236,15 @@ export function unopenedHeadlessRooms(openPaths: ReadonlySet<string>, view: Head
 
 export function workerState(worker: ServerWorkerStatus, daemon: ServerDaemonStatus):
   Pick<HeadlessWorker, "state" | "held" | "blocked" | "remedy"> {
-  // A stale worker offers its hold's fix and removal as the alternative.
-  const stale = worker.stale_reason
+  // A stale worker offers its hold's fix and removal as the alternative, except marked
+  // ACP pin-unavailable holds which preserve safe resume + separate-worker guidance.
+  const stale = worker.stale_reason && !worker.pin_unavailable
     ? staleRemedy(worker.worker_id, worker.stale_reason, worker.hold_reason, worker.desired, worker.start_remedy, worker.harness) : null;
   if (worker.hold_reason) {
     return { state: `held: ${worker.hold_reason}`, held: worker.hold_reason, blocked: true,
-      remedy: stale ?? holdRemedy(worker.worker_id, worker.hold_reason, worker.harness) };
+      remedy: worker.pin_unavailable && worker.start_remedy
+        ? worker.start_remedy
+        : stale ?? holdRemedy(worker.worker_id, worker.hold_reason, worker.harness) };
   }
   if (worker.folder_missing && worker.desired !== "stopped") {
     return { state: worker.desired === "paused" ? "paused" : "folder missing", held: null, blocked: worker.desired === "running", remedy: stale };
@@ -401,11 +405,12 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       stale_reason: worker.stale_reason,
       hold_boot_count: worker.hold_boot_count,
       start_error: worker.start_error,
+      ...(worker.pin_unavailable ? { pin_unavailable: true as const } : {}),
       ...(worker.down_room_id && worker.down_room_id === room.room_id ? { down_room_id: worker.down_room_id,
         can_bring_room_up: worker.can_bring_room_up,
         remedy: worker.can_bring_room_up ? `${DOWN_ROOM_WORKER_REASON} Bring room up: ${downRoomRecoveryCommand(worker.worker_id)}` :
           DOWN_ROOM_WORKER_REASON } :
-        worker.start_remedy && !worker.stale_reason ? { remedy: worker.start_remedy } : {}),
+        worker.start_remedy && (!worker.stale_reason || worker.pin_unavailable) ? { remedy: worker.start_remedy } : {}),
       unrestricted: worker.unrestricted,
       busy_since: busy && worker.generation?.ended_at === null
         ? worker.generation.turn?.started_at ?? worker.generation.last_model_activity_at : null,

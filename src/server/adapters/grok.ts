@@ -40,7 +40,14 @@ export class GrokAdapter implements HarnessAdapter {
   constructor(private readonly options: GrokAdapterOptions = {}) {}
   capabilities(): Capabilities {
     const supported = process.platform !== "win32";
-    return { prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: false };
+    return {
+      prompt: supported,
+      steer: false,
+      resume: supported,
+      interrupt: supported,
+      approvals: false,
+      ...(supported ? { model_switch: "next_turn" as const } : {})
+    };
   }
 
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void, signal?: AbortSignal): Promise<WorkerHandle> {
@@ -60,7 +67,8 @@ export class GrokAdapter implements HarnessAdapter {
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const handle = new AcpWorkerHandle(generation, {
       name: "Grok", resumeEchoesSession: false, journalPermissions: false,
-      requestTimeoutMs: this.options.requestTimeoutMs
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      modelProtocol: "grok"
     });
     try {
       const child = await spawnManagedProcess({
@@ -78,7 +86,13 @@ export class GrokAdapter implements HarnessAdapter {
         },
         onOverflow: () => handle.fail({ type: "overflow" }) });
       handle.attach(child);
-      await handle.initialize(spec.cwd, spec.resume_session_id, this.options.startTimeoutMs ?? 15_000);
+      await handle.initialize(spec.cwd, spec.resume_session_id, this.options.startTimeoutMs ?? 15_000, {
+        workerId: spec.worker_id,
+        configuredModel: spec.model,
+        overrideModel: spec.model_override,
+        overrideReset: spec.model_override_reset,
+        expectedResolved: spec.expected_resolved_model
+      });
       if (signal?.aborted) throw new Error("Grok start aborted.");
       return handle;
     } catch (error) {

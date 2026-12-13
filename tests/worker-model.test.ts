@@ -8,6 +8,8 @@ import { PortalActions } from "../src/portal/actions.js";
 import { CodexAdapter } from "../src/server/adapters/codex.js";
 import { ClaudeAdapter } from "../src/server/adapters/claude.js";
 import { OpencodeAdapter } from "../src/server/adapters/opencode.js";
+import { GrokAdapter } from "../src/server/adapters/grok.js";
+import { AntigravityAdapter } from "../src/server/adapters/antigravity.js";
 import type { WorkerEvent, WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock, SERVER_CONTROL_CAPABILITIES, Server } from "../src/server/daemon.js";
 import { prepareServerRoot } from "../src/server/root.js";
@@ -15,13 +17,45 @@ import { serverPaths, systemProcessLiveness } from "../src/server/run.js";
 import { readServerSnapshot, readServerWorkers } from "../src/server/snapshot.js";
 import { ServerStore } from "../src/server/state.js";
 import { buildWorkerModelSnapshot, requestWorkerModelChange } from "../src/server/worker-model.js";
-import { formatWorkerModelChangeResult } from "../src/cli/server-commands.js";
+import { formatWorkerModelChangeResult, formatWorkerModelLines } from "../src/cli/server-commands.js";
+import { headlessWhoLines, routeHeadlessWorkers } from "../src/cli/chat-server.js";
 import { TalkingStickService } from "../src/service.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 
 const FIXTURE = path.resolve("tests/fixtures/codex-app-server.cjs");
 const CLAUDE_FIXTURE = path.resolve("tests/fixtures/claude-stream.cjs");
 const OPENCODE_FIXTURE = path.resolve("tests/fixtures/fake-opencode-serve.mjs");
+const GROK_FIXTURE = path.resolve("tests/fixtures/grok-stdio.cjs");
+const AGY_FIXTURE = path.resolve("tests/fixtures/antigravity-acp.cjs");
+const GROK_MODELS = [
+  { modelId: "grok-4.7", name: "Grok 4.7", description: "Default Grok model" },
+  { modelId: "grok-4.6", name: "Grok 4.6", description: "Fast Grok model" },
+  { modelId: "grok-4.5", name: "Grok 4.5", description: "Legacy Grok model" }
+];
+const AGY_MODELS = [
+  { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+  { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+  { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }
+];
+const AGY_CONFIG_OPTIONS = [
+  {
+    id: "model", category: "model", type: "select", currentValue: "gemini-4-neon",
+    options: [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" }
+    ]
+  },
+  {
+    id: "thought_level", category: "thought_level", type: "select", currentValue: "high",
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "xhigh", name: "Extra" }
+    ]
+  }
+];
 const OPENCODE_MODELS = [
   { providerID: "anthropic", id: "claude-sonnet", package: "@opencode/ai/providers/anthropic", settings: { baseURL: "https://api.anthropic.com/v1" } },
   { providerID: "anthropic", id: "claude-haiku", package: "@opencode/ai/providers/anthropic", settings: { baseURL: "https://api.anthropic.com/v1" } },
@@ -345,14 +379,23 @@ test("fencing catches worker incarnation recreation, busy workers, unproved defa
   })).toThrow(/Worker is busy/);
   store.updateGeneration("w-codex", 1, { state: "idle" });
 
-  // Grok worker is honestly unsupported.
-  const grokSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-grok")!;
-  expect(grokSnap.model.supported).toBe(false);
-  expect(grokSnap.model.unsupported_reason).toContain("Grok");
+  // Grok worker refuses while starting, and once idle without a live catalog fails closed until discovered.
+  store.recordGeneration({
+    worker_id: "w-grok", generation: 1, pid: 1003, process_started_at: at, pgid: 1003,
+    session_id: "grok-1", state: "starting", started_at: at
+  });
+  let grokSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-grok")!;
+  expect(grokSnap.model.supported).toBe(true);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-grok", model: "grok-4", mode: "next_turn",
+    fence: grokSnap.model.fence!, request_id: "r-grok-starting", actor: OPERATOR, at
+  })).toThrow(/still starting/);
+  store.updateGeneration("w-grok", 1, { state: "idle" });
+  grokSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-grok")!;
   expect(() => requestWorkerModelChange(store, {
     worker_id: "w-grok", model: "grok-4", mode: "next_turn",
     fence: grokSnap.model.fence!, request_id: "r-grok", actor: OPERATOR, at
-  })).toThrow(/not supported yet/);
+  })).toThrow(/live Grok model list is discovered/);
 
   // PortalActions: non-operator forbidden, restart modes require confirmation, older daemon rejected.
   const agentActions = new PortalActions(dataDir, new Set(["worker.set_model"]), Date.now, 1000, undefined, { agent_id: "claude:peer", process_metadata: {} });
@@ -1778,4 +1821,799 @@ test("OpenCode capability gate refuses old daemon lacking worker_model_opencode,
   expect(afterRetry.model.configured).toBeNull();
   expect(fs.readFileSync(defLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
     .filter(e => e.method === "POST" && String(e.path).endsWith("/model"))).toHaveLength(2);
+});
+
+function grokSpec(workerId: string, cwd: string, extra: Partial<WorkerSpec> = {}): WorkerSpec {
+  return {
+    worker_id: workerId,
+    harness: "grok",
+    cwd,
+    permissions: { harness: "grok", mode: "default" },
+    env: [],
+    ...extra
+  };
+}
+
+function antigravitySpec(workerId: string, cwd: string, extra: Partial<WorkerSpec> = {}): WorkerSpec {
+  return {
+    worker_id: workerId,
+    harness: "antigravity",
+    cwd,
+    permissions: { harness: "antigravity", mode: "default" },
+    env: [],
+    ...extra
+  };
+}
+
+function readTraceJsonl(file: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+test("managed Grok ACP discovers pinned default, switches live with _meta.model.Ok proof, serializes submits, quarantines on {} or timeout, enforces resume/reset, and gates capability", async () => {
+  const { dataDir, roomDir, serverRoot, paths, store } = makeRoot();
+  const at = new Date().toISOString();
+  const service = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => service.close());
+  const room = service.joinPath({ context_path: roomDir, agent_id: "codex:wk" });
+
+  const traceMain = path.join(roomDir, "grok-main.jsonl");
+  const persistMain = path.join(roomDir, "grok-main.model");
+  const gateMain = path.join(roomDir, "grok-main.gate");
+  const grokHome = path.join(roomDir, "grok-home");
+  fs.mkdirSync(grokHome, { recursive: true });
+
+  const adapter = new GrokAdapter({
+    command: process.execPath,
+    argsPrefix: [GROK_FIXTURE],
+    home: grokHome,
+    startTimeoutMs: 5_000,
+    requestTimeoutMs: 400
+  });
+  const daemon = new Server({
+    store,
+    adapters: { grok: adapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  // 1. Boot catalog discovery with pinned default and immediate timing.
+  store.addWorker(grokSpec("w-grok-main", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceMain },
+      { name: "FIXTURE_MODEL_PERSIST", from: "literal", value: persistMain },
+      { name: "FIXTURE_SET_MODEL_GATE", from: "literal", value: gateMain },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(GROK_MODELS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-sess-1" }
+    ]
+  }), OPERATOR, at);
+
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")?.model?.choices.length === 3);
+  let snap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")!;
+  expect(snap.model.supported).toBe(true);
+  expect(snap.model.default_model).toBe("grok-4.7");
+  expect(snap.model.default_pinned).toBe(true);
+  expect(snap.model.thread).toBe("grok-4.7");
+  expect(snap.model.thread_source).toBe("observed");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.modes.find(m => m.mode === "next_turn")?.applies).toBe("now");
+  expect(formatWorkerModelLines("w-grok-main", snap.model).join("\n")).toContain("harness default (grok-4.7 · pinned)");
+
+  // 2. Old daemon lock lacking worker_model_grok fails closed in PortalActions & CLI.
+  const startedAt = getCurrentProcessStartedAt() ?? at;
+  const actions = new PortalActions(dataDir, new Set(["worker.set_model"]), Date.now, 1000, undefined, { agent_id: OPERATOR, process_metadata: {} });
+  cleanups.push(() => actions.close());
+  const releaseOld = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: ["worker_model", "worker_model_claude", "worker_model_opencode"]
+  }, systemProcessLiveness());
+  expect(await actions.run("worker.set_model", {
+    request_id: "grok-old-cap",
+    args: { worker_id: "w-grok-main", model: "grok-4.6", mode: "next_turn", fence: snap.model.fence!, room_id: room.room_id }
+  })).toMatchObject({ status: 409, body: { code: "daemon_upgrade_required" } });
+  await expect(runCli(["server", "model", "w-grok-main", "grok-4.6", "--json"])).rejects.toThrow(/Restart the rooms server to enable live Grok model switching/);
+  releaseOld();
+
+  // 3. Live switch serialized with queued prompt behind pendingControlWrite, confirmed via _meta.model.Ok.
+  const releaseLive = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES]
+  }, systemProcessLiveness());
+  cleanups.push(() => releaseLive());
+  const liveReq = await actions.run("worker.set_model", {
+    request_id: "grok-live-1",
+    args: { worker_id: "w-grok-main", model: "grok-4.6", mode: "next_turn", fence: snap.model.fence!, room_id: room.room_id }
+  });
+  expect(liveReq.status).toBe(200);
+  expect(formatWorkerModelChangeResult((liveReq.body as { ok: true; result: Parameters<typeof formatWorkerModelChangeResult>[0] }).result))
+    .toContain("switching thread to grok-4.6 now");
+
+  // Trigger tick so set_model starts and pauses at gateMain, then submit a prompt while set_model is in flight.
+  const tickPromise = daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")?.model?.change?.applying_phase === "control");
+  await waitFor(() => readTraceJsonl(traceMain).some(m => m.method === "session/set_model"));
+  const submitPromise = daemon.submit("w-grok-main", "hello after switch", "start_turn", "operator");
+  await new Promise(r => setTimeout(r, 60));
+  // Prompt MUST wait until set_model finishes (never sent concurrently!).
+  const midTrace = readTraceJsonl(traceMain).map(m => m.method).filter(Boolean);
+  expect(midTrace.filter(m => m === "session/prompt")).toHaveLength(0);
+  // Release gate so set_model settles and the queued prompt drains sequentially.
+  fs.writeFileSync(gateMain, "go");
+  await tickPromise;
+  await submitPromise;
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")?.model?.change?.status === "applied");
+  await waitFor(() => readTraceJsonl(traceMain).some(m => m.method === "session/prompt"));
+  const methods = readTraceJsonl(traceMain).map(m => m.method).filter(Boolean);
+  expect(methods.indexOf("session/set_model")).toBeLessThan(methods.indexOf("session/prompt"));
+  snap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")!;
+  expect(snap.model.thread).toBe("grok-4.6");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.change?.applied_evidence).toBe("thread_settings");
+  expect(snap.generation?.session_id).toBe("grok-sess-1");
+  expect(fs.readFileSync(persistMain, "utf8").trim()).toBe("grok-4.6");
+
+  // 4. restart_same_session explicit (grok-4.5) preserves session ID and persists grok-4.5;
+  //    then restart_same_session reset (null) overrides persisted grok-4.5 back to verified default grok-4.7.
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")?.generation?.state === "idle");
+  snap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-grok-main", model: "grok-4.5", mode: "restart_same_session",
+    fence: snap.model.fence!, request_id: "grok-restart-exp", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main");
+    return w?.generation?.generation === 2 && w.generation.state === "idle" && w.model.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")!;
+  expect(snap.generation?.session_id).toBe("grok-sess-1");
+  expect(snap.model.thread).toBe("grok-4.5");
+  expect(snap.model.configured).toBe("grok-4.5");
+  expect(snap.model.change?.applied_evidence).toBe("startup");
+  expect(fs.readFileSync(persistMain, "utf8").trim()).toBe("grok-4.5");
+
+  requestWorkerModelChange(store, {
+    worker_id: "w-grok-main", model: null, mode: "restart_same_session",
+    fence: snap.model.fence!, request_id: "grok-restart-reset", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main");
+    return w?.generation?.generation === 3 && w.generation.state === "idle" && w.model.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-main")!;
+  expect(snap.generation?.session_id).toBe("grok-sess-1");
+  expect(snap.model.thread).toBe("grok-4.7");
+  expect(snap.model.configured).toBeNull();
+  expect(snap.model.change?.applied_evidence).toBe("startup");
+  expect(fs.readFileSync(persistMain, "utf8").trim()).toBe("grok-4.7");
+
+  // 5. Empty `{}` ack from session/set_model fails, reverts spec, clears stale thread, quarantines, and rejects queued prompts.
+  const traceEmpty = path.join(roomDir, "grok-empty.jsonl");
+  store.addWorker(grokSpec("w-grok-empty", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceEmpty },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(GROK_MODELS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SET_MODEL_EMPTY_ACK", from: "literal", value: "1" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-sess-empty" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-empty")?.model?.choices.length === 3);
+  const emptySnap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-empty")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-grok-empty", model: "grok-4.6", mode: "next_turn",
+    fence: emptySnap.model.fence!, request_id: "grok-empty-fail", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-empty")?.hold_reason === "protocol_error");
+  const afterEmpty = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-empty")!;
+  expect(afterEmpty.model.change?.status).toBe("failed");
+  expect(afterEmpty.model.configured).toBeNull();
+  expect(afterEmpty.model.thread).toBeNull();
+  expect(afterEmpty.model.thread_source).toBe("unknown");
+  await expect(daemon.submit("w-grok-empty", "must not run", "start_turn", "operator")).rejects.toThrow();
+  expect(readTraceJsonl(traceEmpty).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 6. Timeout on session/set_model fails, reverts spec, clears stale thread, quarantines with zero replay.
+  const traceHang = path.join(roomDir, "grok-hang.jsonl");
+  store.addWorker(grokSpec("w-grok-hang", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceHang },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(GROK_MODELS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SET_MODEL_HANG", from: "literal", value: "1" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-sess-hang" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-hang")?.model?.choices.length === 3);
+  const hangSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-hang")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-grok-hang", model: "grok-4.6", mode: "next_turn",
+    fence: hangSnap.model.fence!, request_id: "grok-hang-fail", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-grok-hang")?.hold_reason === "protocol_error");
+  const afterHang = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-hang")!;
+  expect(afterHang.model.change?.status).toBe("failed");
+  expect(afterHang.model.configured).toBeNull();
+  expect(afterHang.model.thread).toBeNull();
+  expect(afterHang.model.thread_source).toBe("unknown");
+  expect(readTraceJsonl(traceHang).filter(m => m.method === "session/set_model")).toHaveLength(1);
+
+  // 7. Resumed Grok without init default never derives default from resumed currentModelId, sends ZERO set_model on resume,
+  //    refuses unproved live/same-session reset, and allows restart_fresh reset with zero wire write & no fabricated thread.
+  const traceUnproved = path.join(roomDir, "grok-unproved.jsonl");
+  const persistUnproved = path.join(roomDir, "grok-unproved.model");
+  fs.writeFileSync(persistUnproved, "grok-4.6");
+  store.addWorker(grokSpec("w-grok-resumed", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceUnproved },
+      { name: "FIXTURE_MODEL_PERSIST", from: "literal", value: persistUnproved },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(GROK_MODELS) },
+      { name: "FIXTURE_OMIT_INIT_DEFAULT", from: "literal", value: "1" },
+      { name: "FIXTURE_OMIT_CURRENT_MODEL", from: "literal", value: "1" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-sess-resumed" }
+    ]
+  }), OPERATOR, at);
+  store.recordGeneration({
+    worker_id: "w-grok-resumed", generation: 1, pid: null, process_started_at: null, pgid: null,
+    session_id: "grok-sess-resumed", state: "idle", started_at: at
+  });
+  store.endGeneration("w-grok-resumed", 1, at, { reason: "stopped" });
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-resumed");
+    return w?.generation?.generation === 2 && w.generation.state === "idle" && w.model.choices.length === 3;
+  });
+  const resumedSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-resumed")!;
+  expect(resumedSnap.model.thread).toBe("grok-4.6");
+  expect(resumedSnap.model.default_model).toBeNull();
+  expect(readTraceJsonl(traceUnproved).filter(m => m.method === "session/set_model")).toHaveLength(0);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-grok-resumed", model: null, mode: "next_turn",
+    fence: resumedSnap.model.fence!, request_id: "grok-unproved-live", actor: OPERATOR, at
+  })).toThrow(/default model is verified/);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-grok-resumed", model: null, mode: "restart_same_session",
+    fence: resumedSnap.model.fence!, request_id: "grok-unproved-same", actor: OPERATOR, at
+  })).toThrow(/default model is verified/);
+
+  // restart_fresh reset succeeds with zero set_model write and does not fabricate thread when session/new omits currentModelId.
+  requestWorkerModelChange(store, {
+    worker_id: "w-grok-resumed", model: null, mode: "restart_fresh",
+    fence: resumedSnap.model.fence!, request_id: "grok-unproved-fresh", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-resumed");
+    return w?.generation?.generation === 3 && w.generation.state === "idle" && w.model.change?.status === "applied";
+  });
+  const afterFresh = readServerWorkers(store.db).find(x => x.worker_id === "w-grok-resumed")!;
+  expect(afterFresh.model.configured).toBeNull();
+  expect(afterFresh.model.thread).toBeNull();
+  expect(afterFresh.model.thread_source).toBe("unknown");
+  expect(afterFresh.model.change?.applied_evidence).toBe("config_cleared");
+  expect(formatWorkerModelLines("w-grok-resumed", afterFresh.model).join("\n")).toContain("configuration cleared; thread model unknown");
+  expect(readTraceJsonl(traceUnproved).filter(m => m.method === "session/set_model")).toHaveLength(0);
+});
+
+test("managed Antigravity ACP proves compound model+thinking via fresh post-write config_option_update, rejects stale/foreign/mismatched updates with quarantine, never derives default from resume, and preserves auth & capability gates", async () => {
+  const { dataDir, homeDir, roomDir, serverRoot, paths, store } = makeRoot();
+  const at = new Date().toISOString();
+  const service = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => service.close());
+  const room = service.joinPath({ context_path: roomDir, agent_id: "codex:wk" });
+
+  const adapter = new AntigravityAdapter({
+    command: process.execPath,
+    argsPrefix: [AGY_FIXTURE],
+    startTimeoutMs: 5_000,
+    requestTimeoutMs: 300
+  });
+  const daemon = new Server({
+    store,
+    adapters: { antigravity: adapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  // 1. Fresh boot proves default_model from session/new and switches compound + non-compound models live.
+  const traceMain = path.join(roomDir, "agy-main.jsonl");
+  store.addWorker(antigravitySpec("w-agy-main", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceMain },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+      { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "agy-sess-1" }
+    ]
+  }), OPERATOR, at);
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")?.model?.choices.length === 3);
+  let snap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")!;
+  expect(snap.model.supported).toBe(true);
+  expect(snap.model.default_model).toBe("gemini-4-neon-high");
+  expect(snap.model.default_pinned).toBe(true);
+  expect(snap.model.thread).toBe("gemini-4-neon-high");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.modes.find(m => m.mode === "next_turn")?.applies).toBe("now");
+
+  // Capability gate: old daemon lacking worker_model_antigravity fails closed.
+  const startedAt = getCurrentProcessStartedAt() ?? at;
+  const actions = new PortalActions(dataDir, new Set(["worker.set_model"]), Date.now, 1000, undefined, { agent_id: OPERATOR, process_metadata: {} });
+  cleanups.push(() => actions.close());
+  const releaseOld = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: ["worker_model", "worker_model_claude", "worker_model_opencode", "worker_model_grok"]
+  }, systemProcessLiveness());
+  expect(await actions.run("worker.set_model", {
+    request_id: "agy-old-cap",
+    args: { worker_id: "w-agy-main", model: "gemini-4-carbon-medium", mode: "next_turn", fence: snap.model.fence!, room_id: room.room_id }
+  })).toMatchObject({ status: 409, body: { code: "daemon_upgrade_required" } });
+  releaseOld();
+
+  const releaseLive = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES]
+  }, systemProcessLiveness());
+  cleanups.push(() => releaseLive());
+
+  // Live compound switch (model + thought_level) confirmed by fresh post-write config_option_update.
+  expect((await actions.run("worker.set_model", {
+    request_id: "agy-live-compound",
+    args: { worker_id: "w-agy-main", model: "gemini-4-carbon-medium", mode: "next_turn", fence: snap.model.fence!, room_id: room.room_id }
+  })).status).toBe(200);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")?.model?.change?.status === "applied");
+  snap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")!;
+  expect(snap.model.thread).toBe("gemini-4-carbon-medium");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.change?.applied_evidence).toBe("thread_settings");
+  expect(snap.generation?.session_id).toBe("agy-sess-1");
+
+  // Live non-compound orchestrator model switch.
+  requestWorkerModelChange(store, {
+    worker_id: "w-agy-main", model: "gemini-pro-orchestrator-neon", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "agy-live-orch", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")?.model?.change?.request_id === "agy-live-orch" &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")?.model?.change?.status === "applied");
+  snap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-main")!;
+  expect(snap.model.thread).toBe("gemini-pro-orchestrator-neon");
+
+  // 2. Stale pre-write update + foreign-session update + `{}` alone MUST FAIL and quarantine.
+  const traceStale = path.join(roomDir, "agy-stale.jsonl");
+  store.addWorker(antigravitySpec("w-agy-stale", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceStale },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+      { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_STALE_UPDATE", from: "literal", value: "1" },
+      { name: "FIXTURE_SET_MODEL_FOREIGN_UPDATE", from: "literal", value: "1" },
+      { name: "FIXTURE_SET_MODEL_NO_UPDATE", from: "literal", value: "1" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "agy-sess-stale" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-stale")?.model?.choices.length === 3);
+  const staleSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-stale")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-agy-stale", model: "gemini-4-carbon-medium", mode: "next_turn",
+    fence: staleSnap.model.fence!, request_id: "agy-stale-fail", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-stale")?.hold_reason === "protocol_error");
+  const afterStale = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-stale")!;
+  expect(afterStale.model.change?.status).toBe("failed");
+  expect(afterStale.model.configured).toBeNull();
+  expect(afterStale.model.thread).toBeNull();
+  expect(afterStale.model.thread_source).toBe("unknown");
+
+  // 3. Matching model but WRONG thought_level in config_option_update MUST FAIL and quarantine.
+  const traceWrongThought = path.join(roomDir, "agy-wrong-thought.jsonl");
+  store.addWorker(antigravitySpec("w-agy-thought", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceWrongThought },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+      { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_SET_MODEL_UPDATE_OVERRIDE", from: "literal", value: JSON.stringify({ model: "gemini-4-carbon", thought_level: "high" }) },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "agy-sess-thought" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-thought")?.model?.choices.length === 3);
+  const thoughtSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-thought")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-agy-thought", model: "gemini-4-carbon-medium", mode: "next_turn",
+    fence: thoughtSnap.model.fence!, request_id: "agy-thought-fail", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-thought")?.hold_reason === "protocol_error");
+  const afterThought = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-thought")!;
+  expect(afterThought.model.change?.status).toBe("failed");
+  expect(afterThought.model.change?.error).toContain("thought_level=high");
+  expect(afterThought.model.configured).toBeNull();
+  expect(afterThought.model.thread).toBeNull();
+
+  // 4. Resumed Antigravity session NEVER derives default_model from resumed currentModelId,
+  //    sends ZERO set_model on ordinary unpinned resume, enforces explicit restart_same_session,
+  //    refuses unproved live/same-session reset, and allows restart_fresh reset with zero wire write.
+  const traceResumed = path.join(roomDir, "agy-resumed.jsonl");
+  store.addWorker(antigravitySpec("w-agy-resumed", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceResumed },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+      { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_RESUME_MODEL", from: "literal", value: "gemini-4-carbon-medium" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "agy-sess-resumed" }
+    ]
+  }), OPERATOR, at);
+  store.recordGeneration({
+    worker_id: "w-agy-resumed", generation: 1, pid: null, process_started_at: null, pgid: null,
+    session_id: "agy-sess-resumed", state: "idle", started_at: at
+  });
+  store.endGeneration("w-agy-resumed", 1, at, { reason: "stopped" });
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-resumed");
+    return w?.generation?.generation === 2 && w.generation.state === "idle" && w.model.choices.length === 3;
+  });
+  let resSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-resumed")!;
+  expect(resSnap.model.thread).toBe("gemini-4-carbon-medium");
+  expect(resSnap.model.default_model).toBeNull();
+  expect(readTraceJsonl(traceResumed).filter(m => m.method === "session/set_model")).toHaveLength(0);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-agy-resumed", model: null, mode: "next_turn",
+    fence: resSnap.model.fence!, request_id: "agy-unproved-live", actor: OPERATOR, at
+  })).toThrow(/default model is verified/);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-agy-resumed", model: null, mode: "restart_same_session",
+    fence: resSnap.model.fence!, request_id: "agy-unproved-same", actor: OPERATOR, at
+  })).toThrow(/default model is verified/);
+
+  // Explicit restart_same_session enforces session/set_model before ready while preserving session ID.
+  requestWorkerModelChange(store, {
+    worker_id: "w-agy-resumed", model: "gemini-pro-orchestrator-neon", mode: "restart_same_session",
+    fence: resSnap.model.fence!, request_id: "agy-same-exp", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-resumed");
+    return w?.generation?.generation === 3 && w.generation.state === "idle" && w.model.change?.status === "applied";
+  });
+  resSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-resumed")!;
+  expect(resSnap.generation?.session_id).toBe("agy-sess-resumed");
+  expect(resSnap.model.thread).toBe("gemini-pro-orchestrator-neon");
+  expect(resSnap.model.default_model).toBeNull();
+  expect(readTraceJsonl(traceResumed).filter(m => m.method === "session/set_model")).toHaveLength(1);
+
+  // Fresh reset clears spec.model with zero extra set_model write and discovers default from session/new.
+  requestWorkerModelChange(store, {
+    worker_id: "w-agy-resumed", model: null, mode: "restart_fresh",
+    fence: resSnap.model.fence!, request_id: "agy-fresh-reset", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-resumed");
+    return w?.generation?.generation === 4 && w.generation.state === "idle" && w.model.change?.status === "applied";
+  });
+  resSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-resumed")!;
+  expect(resSnap.model.configured).toBeNull();
+  expect(resSnap.model.thread).toBe("gemini-4-neon-high");
+  expect(resSnap.model.default_model).toBe("gemini-4-neon-high");
+  expect(readTraceJsonl(traceResumed).filter(m => m.method === "session/set_model")).toHaveLength(1);
+
+  // 5. Auth gate preserved: invalid Antigravity settings still hold wrong_auth_mode without spawning.
+  const agySettingsDir = path.join(homeDir, ".gemini", "antigravity-cli");
+  fs.mkdirSync(agySettingsDir, { recursive: true });
+  fs.writeFileSync(path.join(agySettingsDir, "settings.json"), JSON.stringify({ modelProvider: "vertex" }));
+  const traceAuth = path.join(roomDir, "agy-auth.jsonl");
+  store.addWorker(antigravitySpec("w-agy-auth", roomDir, {
+    model: "gemini-4-carbon-medium",
+    env: [{ name: "FIXTURE_TRACE", from: "literal", value: traceAuth }]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-auth")?.hold_reason === "wrong_auth_mode");
+  expect(fs.existsSync(traceAuth)).toBe(false);
+});
+
+test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog, skips no-op set_model when session currentModelId matches pin, and vetoes contradictory config_option_updates in both orders on live and startup", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const grokHome = path.join(roomDir, "grok-home");
+  fs.mkdirSync(grokHome, { recursive: true });
+
+  const grokAdapter = new GrokAdapter({
+    command: process.execPath, argsPrefix: [GROK_FIXTURE], home: grokHome,
+    startTimeoutMs: 5_000, requestTimeoutMs: 350
+  });
+  const agyAdapter = new AntigravityAdapter({
+    command: process.execPath, argsPrefix: [AGY_FIXTURE],
+    startTimeoutMs: 5_000, requestTimeoutMs: 350
+  });
+  const daemon = new Server({
+    store,
+    adapters: { grok: grokAdapter, antigravity: agyAdapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+  daemon.reconcileStartup();
+
+  // 1a. Empty catalog with differing currentModelId MUST fail closed before ready (hold protocol_error, names configured ID + recovery, zero prompts).
+  const traceEmptyCat = path.join(roomDir, "grok-empty-cat.jsonl");
+  store.addWorker(grokSpec("w-pin-empty", roomDir, {
+    model: "grok-4.6",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceEmptyCat },
+      { name: "FIXTURE_MODELS", from: "literal", value: "[]" },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-pin-empty" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-pin-empty")?.hold_reason === "protocol_error");
+  const heldEmpty = readServerWorkers(store.db).find(x => x.worker_id === "w-pin-empty")!;
+  const heldEmptyExit = JSON.parse(store.latestGeneration("w-pin-empty")?.exit_json ?? "{}") as { error?: string };
+  expect(heldEmpty.generation?.ended_at).not.toBeNull();
+  expect(heldEmptyExit.error).toContain("grok-4.6");
+  expect(heldEmptyExit.error).toContain("tt server resume w-pin-empty");
+  expect(heldEmptyExit.error).toContain("separate worker");
+  expect(heldEmptyExit.error).not.toMatch(/\bremove\b/i);
+  await expect(daemon.submit("w-pin-empty", "must not run", "start_turn", "operator")).rejects.toThrow();
+  expect(readTraceJsonl(traceEmptyCat).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 1b. Omitted catalog with absent currentModelId MUST fail closed before ready.
+  const traceOmittedCat = path.join(roomDir, "grok-omitted-cat.jsonl");
+  store.addWorker(grokSpec("w-pin-omitted", roomDir, {
+    model: "grok-4.6",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceOmittedCat },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-pin-omitted" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-pin-omitted")?.hold_reason === "protocol_error");
+  const heldOmittedExit = JSON.parse(store.latestGeneration("w-pin-omitted")?.exit_json ?? "{}") as { error?: string };
+  expect(heldOmittedExit.error).toContain("grok-4.6");
+  expect(readTraceJsonl(traceOmittedCat).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 1c. Configured pin missing from non-empty catalog MUST fail closed before ready with clear hold naming pin + recovery.
+  const traceMissingPin = path.join(roomDir, "grok-missing-pin.jsonl");
+  store.addWorker(grokSpec("w-pin-missing", roomDir, {
+    model: "grok-retired",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceMissingPin },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(GROK_MODELS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-pin-missing" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-pin-missing")?.hold_reason === "protocol_error");
+  const heldMissingExit = JSON.parse(store.latestGeneration("w-pin-missing")?.exit_json ?? "{}") as { error?: string };
+  expect(heldMissingExit.error).toContain("grok-retired");
+  expect(heldMissingExit.error).toContain("tt server resume w-pin-missing");
+  expect(readTraceJsonl(traceMissingPin).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 1d. Unpinned worker with empty catalog still starts cleanly with zero set_model writes.
+  const traceUnpinned = path.join(roomDir, "grok-unpinned-empty.jsonl");
+  store.addWorker(grokSpec("w-unpinned-empty", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceUnpinned },
+      { name: "FIXTURE_MODELS", from: "literal", value: "[]" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-unpinned-empty" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-unpinned-empty")?.generation?.state === "idle");
+  expect(readTraceJsonl(traceUnpinned).filter(m => m.method === "session/set_model")).toHaveLength(0);
+
+  // 2. No-op startup skip (F2): exact session-scoped currentModelId matching spec.model skips session/set_model on BOTH fresh and resumed sessions,
+  //    proving Thread directly with zero writes and no Last turn claim.
+  const traceFreshNoop = path.join(roomDir, "agy-fresh-noop.jsonl");
+  store.addWorker(antigravitySpec("w-agy-noop", roomDir, {
+    model: "gemini-4-neon-high",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceFreshNoop },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+      { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_RESUME_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_SET_MODEL_REJECT", from: "literal", value: "1" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "agy-noop-sess" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")?.generation?.state === "idle");
+  let noopSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")!;
+  expect(noopSnap.model.thread).toBe("gemini-4-neon-high");
+  expect(noopSnap.model.thread_source).toBe("observed");
+  expect(noopSnap.model.last_turn).toBeNull();
+  expect(readTraceJsonl(traceFreshNoop).filter(m => m.method === "session/set_model")).toHaveLength(0);
+
+  // Resume with matching currentModelId also skips session/set_model (zero writes).
+  store.requestRestart("w-agy-noop", false, OPERATOR, at);
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")?.generation?.generation === 2 &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")?.generation?.state === "idle");
+  noopSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")!;
+  expect(noopSnap.model.thread).toBe("gemini-4-neon-high");
+  expect(noopSnap.model.last_turn).toBeNull();
+  expect(readTraceJsonl(traceFreshNoop).filter(m => m.method === "session/set_model")).toHaveLength(0);
+
+  // 3a. Contradictory complete updates BEFORE `{}` on LIVE switch: [match, mismatch] AND [mismatch, match] both veto success,
+  //     quarantine, fail/revert, clear Thread to unknown, and reject queued prompts.
+  for (const [label, updates] of [
+    ["match-then-mismatch", [{ model: "gemini-4-carbon", thought_level: "medium" }, { model: "gemini-4-carbon", thought_level: "low" }]],
+    ["mismatch-then-match", [{ model: "gemini-4-carbon", thought_level: "low" }, { model: "gemini-4-carbon", thought_level: "medium" }]]
+  ] as const) {
+    const wid = `w-agy-live-${label}`;
+    const traceFile = path.join(roomDir, `${wid}.jsonl`);
+    store.addWorker(antigravitySpec(wid, roomDir, {
+      env: [
+        { name: "FIXTURE_TRACE", from: "literal", value: traceFile },
+        { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+        { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+        { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+        { name: "FIXTURE_SET_MODEL_UPDATES", from: "literal", value: JSON.stringify(updates) },
+        { name: "FIXTURE_SESSION_ID", from: "literal", value: `${wid}-sess` }
+      ]
+    }), OPERATOR, at);
+    await daemon.tick();
+    await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === wid)?.model?.choices.length === 3);
+    const snap = readServerWorkers(store.db).find(x => x.worker_id === wid)!;
+    requestWorkerModelChange(store, {
+      worker_id: wid, model: "gemini-4-carbon-medium", mode: "next_turn",
+      fence: snap.model.fence!, request_id: `req-${wid}`, actor: OPERATOR, at
+    });
+    await daemon.tick();
+    await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === wid)?.hold_reason === "protocol_error");
+    const after = readServerWorkers(store.db).find(x => x.worker_id === wid)!;
+    expect(after.model.change?.status).toBe("failed");
+    expect(after.model.change?.error).toContain("thought_level=low");
+    expect(after.model.configured).toBeNull();
+    expect(after.model.thread).toBeNull();
+    expect(after.model.thread_source).toBe("unknown");
+    await expect(daemon.submit(wid, "must not run", "start_turn", "operator")).rejects.toThrow();
+    expect(readTraceJsonl(traceFile).filter(m => m.method === "session/set_model")).toHaveLength(1);
+    expect(readTraceJsonl(traceFile).filter(m => m.method === "session/prompt")).toHaveLength(0);
+  }
+
+  // 3b. Contradictory complete updates BEFORE `{}` on STARTUP enforcement: both orders fail closed before ready!
+  for (const [label, updates] of [
+    ["match-then-mismatch", [{ model: "gemini-4-carbon", thought_level: "medium" }, { model: "gemini-4-carbon", thought_level: "low" }]],
+    ["mismatch-then-match", [{ model: "gemini-4-carbon", thought_level: "low" }, { model: "gemini-4-carbon", thought_level: "medium" }]]
+  ] as const) {
+    const wid = `w-agy-boot-${label}`;
+    const traceFile = path.join(roomDir, `${wid}.jsonl`);
+    store.addWorker(antigravitySpec(wid, roomDir, {
+      model: "gemini-4-carbon-medium",
+      env: [
+        { name: "FIXTURE_TRACE", from: "literal", value: traceFile },
+        { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+        { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+        { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+        { name: "FIXTURE_SET_MODEL_UPDATES", from: "literal", value: JSON.stringify(updates) },
+        { name: "FIXTURE_SESSION_ID", from: "literal", value: `${wid}-sess` }
+      ]
+    }), OPERATOR, at);
+    await daemon.tick();
+    await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === wid)?.hold_reason === "protocol_error");
+    const after = readServerWorkers(store.db).find(x => x.worker_id === wid)!;
+    const afterExit = JSON.parse(store.latestGeneration(wid)?.exit_json ?? "{}") as { error?: string };
+    expect(after.generation?.ended_at).not.toBeNull();
+    expect(afterExit.error).toContain("thought_level=low");
+    expect(store.latestGeneration(wid)?.thread_model).toBeNull();
+    expect(after.model.thread_source).toBe("configured");
+    expect(readTraceJsonl(traceFile).filter(m => m.method === "session/prompt")).toHaveLength(0);
+  }
+
+  // 4. Operator-visible hold surfaces (F3 / #49825): rendered tt server status, tt chat summary, and portal snapshot
+  //    MUST derive start_error + remedy from the typed pin_unavailable marker (naming configured model + resume + separate worker, NO remove),
+  //    while generic protocol_error holds (e.g. contradictory startup update) stay generic!
+  const statusService = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => statusService.close());
+  statusService.joinPath({ context_path: roomDir, agent_id: "codex:observer" });
+
+  // 4a. Rendered `tt server status` CLI output.
+  const statusChunks: string[] = [];
+  vi.spyOn(process.stdout, "write").mockImplementation(chunk => { statusChunks.push(String(chunk)); return true; });
+  await runCli(["server", "status"]);
+  const statusOut = statusChunks.join("");
+  const pinLineBlock = statusOut.slice(statusOut.indexOf("w-pin-empty"), statusOut.indexOf("w-pin-omitted"));
+  expect(pinLineBlock).toContain('Configured model "grok-4.6" is unavailable in Grok\'s live model list.');
+  expect(pinLineBlock).toContain('Restore "grok-4.6" and run tt server resume w-pin-empty');
+  expect(pinLineBlock).toContain("separate worker");
+  expect(pinLineBlock).not.toMatch(/\bremove\b/i);
+
+  // 4b. Rendered `tt chat` headless summary (`routeHeadlessWorkers` + `formatHeadlessSummary`).
+  const serverSnap = readServerSnapshot(dataDir);
+  const routed = routeHeadlessWorkers(serverSnap, {
+    membersForSession: () => [],
+    memberAlive: () => false,
+    roomForPath: () => ({ room_path: roomDir, room_id: statusService.peekRoomForPath({ context_path: roomDir }).room?.room_id ?? null })
+  });
+  const chatLines = headlessWhoLines(routed.workers, id => id);
+  const pinChatLine = chatLines.find(line => line.startsWith("w-pin-empty "))!;
+  expect(pinChatLine).toContain('Configured model "grok-4.6" is unavailable');
+  expect(pinChatLine).toContain("tt server resume w-pin-empty");
+  expect(pinChatLine).not.toMatch(/\bremove\b/i);
+
+  // 4c. Rendered Portal snapshot (`buildPortalSnapshot`: held_worker need summary + pin_unavailable marker + worker remedy).
+  const portalSnap = buildPortalSnapshot(statusService, serverSnap, OPERATOR, new Date());
+  const pinNeed = portalSnap.needs.find(n => n.id === "held_worker:w-pin-empty")!;
+  expect(pinNeed.pin_unavailable).toBe(true);
+  expect(pinNeed.summary).toContain('Configured model "grok-4.6" is unavailable');
+  expect(pinNeed.summary).toContain("tt server resume w-pin-empty");
+  expect(pinNeed.summary).toContain("separate worker");
+  expect(pinNeed.summary).not.toMatch(/\bremove\b/i);
+  const pinWorker = portalSnap.workers.find(w => w.id === "w-pin-empty")!;
+  expect(pinWorker.remedy).toContain('"grok-4.6"');
+  expect(pinWorker.remedy).toContain("tt server resume w-pin-empty");
+  expect(pinWorker.remedy).not.toMatch(/\bremove\b/i);
+
+  // 4d. Generic protocol_error (contradictory startup update without pin_unavailable) stays generic on all surfaces!
+  const genericNeed = portalSnap.needs.find(n => n.id === "held_worker:w-agy-boot-match-then-mismatch")!;
+  expect(genericNeed.pin_unavailable).toBeUndefined();
+  expect(genericNeed.summary).toBe("w-agy-boot-match-then-mismatch is held: protocol_error");
+  const genericChatLine = chatLines.find(line => line.startsWith("w-agy-boot-match-then-mismatch "))!;
+  expect(genericChatLine).toContain("Startup protocol request rejected (session/set_model)");
+  expect(genericChatLine).toContain("Check tt server status and logs");
+
+  // 4e. Repeated server boots (hold_boot_count >= 2) MUST NOT append `remove` via staleRemedy on marked pin_unavailable holds
+  //     across rendered `tt server status`, chat, set-status, and portal, while unrelated stale holds keep their existing staleRemedy!
+  store.db.prepare("UPDATE workers SET hold_boot_count = 3 WHERE worker_id IN ('w-pin-empty', 'w-agy-boot-match-then-mismatch')").run();
+  statusChunks.length = 0;
+  await runCli(["server", "status"]);
+  const staleStatusOut = statusChunks.join("");
+  const stalePinBlock = staleStatusOut.slice(staleStatusOut.indexOf("w-pin-empty"), staleStatusOut.indexOf("w-pin-omitted"));
+  expect(stalePinBlock).toContain('Configured model "grok-4.6" is unavailable');
+  expect(stalePinBlock).toContain("tt server resume w-pin-empty");
+  expect(stalePinBlock).not.toMatch(/\bremove\b/i);
+  const staleGenericBlock = staleStatusOut.slice(staleStatusOut.indexOf("w-agy-boot-match-then-mismatch"), staleStatusOut.indexOf("w-agy-boot-mismatch-then-match"));
+  expect(staleGenericBlock).toContain("next:");
+  expect(staleGenericBlock).toContain("remove");
+
+  const staleServerSnap = readServerSnapshot(dataDir);
+  const staleRouted = routeHeadlessWorkers(staleServerSnap, {
+    membersForSession: () => [],
+    memberAlive: () => false,
+    roomForPath: () => ({ room_path: roomDir, room_id: statusService.peekRoomForPath({ context_path: roomDir }).room?.room_id ?? null })
+  });
+  const stalePinChat = headlessWhoLines(staleRouted.workers, id => id).find(line => line.startsWith("w-pin-empty "))!;
+  expect(stalePinChat).toContain("tt server resume w-pin-empty");
+  expect(stalePinChat).not.toMatch(/\bremove\b/i);
+  const stalePortal = buildPortalSnapshot(statusService, staleServerSnap, OPERATOR, new Date());
+  const stalePinNeed = stalePortal.needs.find(n => n.id === "held_worker:w-pin-empty")!;
+  expect(stalePinNeed.summary).toContain("tt server resume w-pin-empty");
+  expect(stalePinNeed.summary).not.toMatch(/\bremove\b/i);
+  const stalePinWorker = stalePortal.workers.find(w => w.id === "w-pin-empty")!;
+  expect(stalePinWorker.remedy).toContain("tt server resume w-pin-empty");
+  expect(stalePinWorker.remedy).not.toMatch(/\bremove\b/i);
+  // Unrelated generic hold still gets staleRemedy (unchanged).
+  const staleGenericWorker = stalePortal.workers.find(w => w.id === "w-agy-boot-match-then-mismatch")!;
+  expect(staleGenericWorker.remedy).toContain("remove");
 });

@@ -23,7 +23,7 @@ import { ServerStore, serverDatabasePath } from "../server/state.js";
 import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
 import { readServerOwnerLock } from "../server/daemon.js";
 import { systemProcessLiveness } from "../server/run.js";
-import { requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
+import { modelUpgradeMessage, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
 import { TalkingStickService } from "../service.js";
 import { createSystemWakeTransport } from "../wake.js";
 import { openKeeperSession, planKeeperOpen } from "../keeper-open.js";
@@ -685,11 +685,7 @@ export class PortalActions {
             !(owner.capabilities ?? []).includes(requiredCap)) {
           throw new ProtocolError(
             "daemon_upgrade_required",
-            targetSpec?.harness === "claude"
-              ? "Restart the rooms server to enable live Claude model switching."
-              : targetSpec?.harness === "opencode"
-                ? "Restart the rooms server to enable live OpenCode model switching."
-                : "Restart the rooms server to enable live worker model switching."
+            modelUpgradeMessage(targetSpec?.harness)
           );
         }
         return requestWorkerModelChange(store, {

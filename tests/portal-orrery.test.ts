@@ -6070,3 +6070,240 @@ test("Orrery respects explicit applies timing field, enforces per-choice applies
   expect(t.byKey("member-model:opencode:1a2b9f00:confirm")).toBeUndefined();
   expect(t.calls).toHaveLength(0);
 });
+
+test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders compound thinking labels, and hides unproved resumed defaults", async () => {
+  const grokModel = {
+    worker_id: "w-grok",
+    configured: null,
+    thread: "grok-4.7",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "grok-4.7",
+    default_pinned: true,
+    choices: [
+      { id: "grok-4.7", label: "Grok 4.7", resolved_model: "grok-4.7", is_default: true },
+      { id: "grok-4.6", label: "Grok 4.6", resolved_model: "grok-4.6" }
+    ],
+    catalog_fetched_at: "2026-12-13T07:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "now", label: "Now", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", applies: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: {
+      request_id: "req-grok-reset",
+      revision: 1,
+      mode: "next_turn",
+      requested_model: null,
+      target_model: "grok-4.7",
+      expected_resolved_model: "grok-4.7",
+      previous_model: "grok-4.6",
+      status: "applying",
+      applying_phase: "control",
+      applied_evidence: null,
+      error: null,
+      requested_at: "2026-12-13T07:01:00.000Z",
+      updated_at: "2026-12-13T07:01:00.000Z"
+    },
+    fence: "fence-grok-1",
+    revision: 1
+  };
+  const agyModel = {
+    worker_id: "w-agy",
+    configured: "gemini-4-neon-high",
+    thread: "gemini-4-neon-high",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: null,
+    choices: [
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", resolved_model: "gemini-4-neon-high" },
+      { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)", resolved_model: "gemini-4-carbon-medium" }
+    ],
+    catalog_fetched_at: "2026-12-13T07:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "now", label: "Now", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", applies: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: null,
+    fence: "fence-agy-1",
+    revision: 1
+  };
+
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  snapshot.rooms[0] = {
+    ...baseRoom,
+    agents: [
+      ...baseRoom.agents.filter((a: Record<string, unknown>) => a.id !== "claude:1a2b9f00"),
+      { ...baseRoom.agents[0]!, id: "grok:1111aaaa", harness: "grok", display_name: "grok", worker_id: "w-grok", model: grokModel },
+      { ...baseRoom.agents[0]!, id: "agy:2222bbbb", harness: "antigravity", display_name: "agy", worker_id: "w-agy", model: agyModel }
+    ]
+  } as typeof baseRoom;
+
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
+  await t.click(t.byKey("room:room-a")!);
+  t.type("Keep ACP draft");
+
+  // 1. Grok card: pinned default disclosed in both dropdown and applying banner, immediate "Apply now" timing, honest Last turn.
+  await t.click(t.byKey("member:grok:1111aaaa")!);
+  const detailTextGrok = t.dom.byId.get("sheet-body")!.textContent;
+  expect(detailTextGrok).toContain("Applying: default (grok-4.7 · pinned) (applying now)");
+  expect(detailTextGrok).toContain("Changes the thread now · same session · no restart");
+  expect(detailTextGrok).toContain("none observed yet");
+  const grokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
+  expect(grokSelect.children.map((o: any) => o._text)).toContain("Harness default (grok-4.7 · pinned)");
+  expect(t.byKey("member-model:grok:1111aaaa:apply")!._text).toBe("Apply now");
+  expect(t.body.value).toBe("Keep ACP draft");
+
+  // 1b. Switching timing to New session (restart_fresh) for Harness default drops "· pinned" and explains new-session default without pinning grok-4.7.
+  grokSelect.value = "__shrooms_default__";
+  t.fire(grokSelect, "change", {});
+  await sleep(10);
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Pins this session to grok-4.7");
+  const grokModeSel = t.byKey("member-model:grok:1111aaaa:mode")!;
+  grokModeSel.value = "restart_fresh";
+  t.fire(grokModeSel, "change", {});
+  await sleep(10);
+  const freshGrokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
+  expect(freshGrokSelect.children.map((o: any) => o._text)).toContain("Harness default (new session default)");
+  expect(freshGrokSelect.children.map((o: any) => o._text)).not.toContain("Harness default (grok-4.7 · pinned)");
+  const freshText = t.dom.byId.get("sheet-body")!.textContent;
+  expect(freshText).toContain("Uses the new session's harness default without pinning grok-4.7");
+  // Open confirmation and verify fresh reset disclosure persists at confirm step without pinning X.
+  await t.click(t.byKey("member-model:grok:1111aaaa:apply")!);
+  expect(t.byKey("member-model:grok:1111aaaa:confirm")!._text).toBe("Confirm new session");
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Uses the new session's harness default without pinning grok-4.7");
+  await t.click(t.byKey("member-model:grok:1111aaaa:cancel-confirm")!);
+
+  // 1c. When session/new omits currentModelId on fresh reset (applied_evidence: "config_cleared"), Orrery distinguishes "Configuration cleared; thread model unknown." from "Applied to thread".
+  await t.pushFrame("room", {
+    ...snapshot.rooms[0],
+    agents: snapshot.rooms[0]!.agents.map((a: any) => a.id !== "grok:1111aaaa" ? a : {
+      ...a,
+      model: {
+        ...grokModel,
+        thread: null,
+        thread_source: "unknown",
+        change: {
+          ...grokModel.change,
+          mode: "restart_fresh",
+          requested_model: null,
+          target_model: null,
+          expected_resolved_model: null,
+          status: "applied",
+          applying_phase: null,
+          applied_evidence: "config_cleared"
+        }
+      }
+    })
+  });
+  const clearedText = t.dom.byId.get("sheet-body")!.textContent;
+  expect(clearedText).toContain("Configuration cleared; thread model unknown.");
+  expect(clearedText).not.toContain("Applied to thread:");
+
+  // 2. Resumed Antigravity card (default_model: null): hides default option, shows compound model+thinking label, dispatches exact id.
+  await t.click(t.byKey("member:agy:2222bbbb")!);
+  const agySelect = t.byKey("member-model:agy:2222bbbb:model")!;
+  const agyLabels = agySelect.children.map((o: any) => o._text);
+  expect(agyLabels.some((l: string) => l.includes("Harness default"))).toBe(false);
+  expect(agyLabels).toContain("Gemini 4 Carbon (Medium)");
+  agySelect.value = "gemini-4-carbon-medium";
+  t.fire(agySelect, "change", {});
+  await sleep(10);
+  expect(t.byKey("member-model:agy:2222bbbb:apply")!._text).toBe("Apply now");
+  await t.click(t.byKey("member-model:agy:2222bbbb:apply")!);
+  expect(t.calls).toEqual([{
+    name: "worker.set_model",
+    args: {
+      worker_id: "w-agy",
+      room_id: "room-a",
+      fence: "fence-agy-1",
+      model: "gemini-4-carbon-medium",
+      mode: "next_turn"
+    },
+    options: { confirmed: false }
+  }]);
+  expect(t.body.value).toBe("Keep ACP draft");
+});
+
+test("RoomsPortal.needText and Orrery dock preserve marked pin_unavailable hold text for linked and worker-only needs without altering generic/auth/down holds", async () => {
+  const pinSummary = 'w-pin-empty is held: Configured model "grok-4.6" is unavailable in Grok\'s live model list. Restore "grok-4.6" and run tt server resume w-pin-empty; if permanently unavailable, leave w-pin-empty held to preserve records and start a separate worker.';
+  const pinRemedy = 'Restore "grok-4.6" and run tt server resume w-pin-empty; if permanently unavailable, leave w-pin-empty held to preserve records and start a separate worker.';
+
+  // 1. Linked room member (`grok:12345678`, worker_id: "w-pin-empty") + worker-only (`w-pin-solo`) + generic + auth + down.
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  snapshot.rooms[0] = {
+    ...baseRoom,
+    agents: [
+      ...baseRoom.agents,
+      { id: "grok:12345678", harness: "grok", state: "held", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, worker_id: "w-pin-empty", doing: null, since: null },
+      { id: "codex:99990000", harness: "codex", state: "held", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, worker_id: "w-generic", doing: null, since: null },
+      { id: "claude:88880000", harness: "claude", state: "held", hold: { reason: "auth_required", folder_missing: false, stale: null, boots_held: 0 }, worker_id: "w-auth", doing: null, since: null }
+    ]
+  } as typeof baseRoom;
+  snapshot.workers = [
+    { id: "w-pin-empty", harness: "grok", room_id: "room-a", agent_id: "grok:12345678", desired: "running", hold_reason: "protocol_error", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, remedy: pinRemedy, generation_state: null, queued_inputs: 0 },
+    { id: "w-pin-solo", harness: "grok", room_id: "room-a", agent_id: null, desired: "running", hold_reason: "protocol_error", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, remedy: pinRemedy.replaceAll("w-pin-empty", "w-pin-solo"), generation_state: null, queued_inputs: 0 },
+    { id: "w-generic", harness: "codex", room_id: "room-a", agent_id: "codex:99990000", desired: "running", hold_reason: "protocol_error", hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }, remedy: "Check tt server status and logs", generation_state: null, queued_inputs: 0 },
+    { id: "w-auth", harness: "claude", room_id: "room-a", agent_id: "claude:88880000", desired: "running", hold_reason: "auth_required", hold: { reason: "auth_required", folder_missing: false, stale: null, boots_held: 0 }, remedy: "Sign in to Claude", generation_state: null, queued_inputs: 0 }
+  ] as unknown as typeof snapshot.workers;
+  snapshot.needs = [
+    {
+      id: "held_worker:w-pin-empty", kind: "held_worker", room_id: "room-a", subject_id: "w-pin-empty",
+      pin_unavailable: true, summary: pinSummary, actions: ["worker.resume"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-pin-solo", kind: "held_worker", room_id: "room-a", subject_id: "w-pin-solo",
+      pin_unavailable: true, summary: pinSummary.replaceAll("w-pin-empty", "w-pin-solo"), actions: ["worker.resume"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-generic", kind: "held_worker", room_id: "room-a", subject_id: "w-generic",
+      summary: "w-generic is held: protocol_error", actions: ["worker.resume"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-auth", kind: "held_worker", room_id: "room-a", subject_id: "w-auth",
+      summary: "w-auth is held: auth_required", actions: ["worker.resume"], informational: false,
+      hold: { reason: "auth_required", folder_missing: false, stale: null, boots_held: 0 }
+    },
+    {
+      id: "held_worker:w-down", kind: "held_worker", room_id: "room-a", subject_id: "w-down",
+      room_down: true, summary: "alpha is down, so w-down cannot start.", actions: ["room.up"], informational: false,
+      hold: { reason: "protocol_error", folder_missing: false, stale: null, boots_held: 0 }
+    }
+  ] as unknown as typeof snapshot.needs;
+
+  const t = await themeWithActions({ snapshot });
+  const needsList = t.dom.byId.get("needs-list")!;
+  const toggleBtn = t.dom.byId.get("needs-toggle");
+  if (toggleBtn && !toggleBtn.hidden) await t.click(toggleBtn);
+  const rowText = (id: string) => t.byKey(`need-row:${id}`)!.textContent;
+
+  // Linked member pin_unavailable: renamed leading subject to `grok · alpha` while preserving model ID + safe resume remedy!
+  const linked = rowText("held_worker:w-pin-empty");
+  expect(linked).toContain('grok · alpha is held: Configured model "grok-4.6" is unavailable');
+  expect(linked).toContain("tt server resume w-pin-empty");
+  expect(linked).not.toContain("grok · alpha is held: protocol_error");
+  expect(linked).not.toMatch(/\bremove\b/i);
+
+  // Worker-only pin_unavailable (no linked member): preserves full pin summary!
+  const solo = rowText("held_worker:w-pin-solo");
+  expect(solo).toContain('w-pin-solo is held: Configured model "grok-4.6" is unavailable');
+  expect(solo).toContain("tt server resume w-pin-solo");
+  expect(solo).not.toMatch(/\bremove\b/i);
+
+  // Generic, auth, and down holds remain completely unchanged!
+  expect(rowText("held_worker:w-generic")).toContain("codex 9999 · alpha is held: protocol_error");
+  expect(rowText("held_worker:w-auth")).toContain("claude 8888 · alpha is held: auth_required · Sign in to Claude");
+  expect(rowText("held_worker:w-down")).toContain("alpha is down, so w-down cannot start.");
+});

@@ -145,6 +145,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       ? [exitRpc.method, exitRpc.code !== undefined ? `code ${exitRpc.code}` : null].filter(Boolean).join(", ")
       : "";
     const holdDetails: { start_error?: string; start_remedy?: string } = {};
+    const pinUnavailable = effectiveHold === "protocol_error" && exitRpc?.pin_unavailable === true && Boolean(spec.model);
     if (executableEnv) {
       holdDetails.start_error = `Cannot resolve the ${spec.harness} executable (${executableEnv}).`;
       holdDetails.start_remedy = pinnedPath
@@ -161,6 +162,10 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
     } else if (effectiveHold === "resume_failed" && rpcSummary) {
       holdDetails.start_error = `Resume rejected (${rpcSummary}).`;
       holdDetails.start_remedy = `Run tt server restart ${row.worker_id} --fresh (starts a new conversation and drops saved session context).`;
+    } else if (pinUnavailable && spec.model) {
+      const label = spec.harness === "antigravity" ? "Antigravity" : spec.harness === "grok" ? "Grok" : spec.harness;
+      holdDetails.start_error = `Configured model "${spec.model}" is unavailable in ${label}'s live model list.`;
+      holdDetails.start_remedy = `Restore "${spec.model}" and run tt server resume ${row.worker_id}; if permanently unavailable, leave ${row.worker_id} held to preserve records and start a separate worker.`;
     } else if (effectiveHold === "protocol_error" && rpcSummary) {
       holdDetails.start_error = `Startup protocol request rejected (${rpcSummary}).`;
       holdDetails.start_remedy = `Check tt server status and logs; saved conversation is preserved.`;
@@ -189,6 +194,7 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       desired_version: row.desired_version,
       hold_reason: effectiveHold,
       ...(effectiveHold ? { hold_kind: holdKind(effectiveHold) } : {}),
+      ...(pinUnavailable ? { pin_unavailable: true as const } : {}),
       /** The folder is gone, whatever hold the worker had before; that hold is kept and shown too. */
       folder_missing: missing,
       /** Server startups it has stayed held across. */

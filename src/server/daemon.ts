@@ -1829,6 +1829,9 @@ export class Server {
       this.store.updateGeneration(worker.worker_id, generation, { state: this.reportedState.get(worker.worker_id) ?? "idle" });
     }
     if (spec.keeper) await this.enableKeeperRemote(worker.worker_id, spec.keeper, handle);
+    // An ACP fresh-session reset clears spec.model with no wire write and must not
+    // fabricate a thread model if the harness did not report one during session/new.
+    this.settleFreshResetWithoutThreadModel(worker.worker_id, generation, this.at());
     this.bootstrapWorker(handle, worker.worker_id);
   }
 
@@ -2606,6 +2609,8 @@ export class Server {
     let driftError: string | null = null;
     if (claimed.requested_model === null) {
       const freshDefault = liveCatalog?.default_model ?? null;
+      const specHarness = (JSON.parse(claimedWorker?.spec_json ?? "{}") as Partial<WorkerSpec>).harness;
+      const isAcp = specHarness === "grok" || specHarness === "antigravity";
       if (!freshDefault) {
         driftError = "Cannot reset to default: the worker's live model catalog no longer verifies a default model.";
       } else if (expectedConcrete && freshDefault !== expectedConcrete) {
@@ -2613,7 +2618,9 @@ export class Server {
       } else {
         const defEntry = liveCatalog?.models.find((entry) => entry.id === freshDefault) ?? null;
         const badDefVariant = unsupportedModelVariant(liveCatalog?.default_variant) ?? unsupportedModelVariant(defEntry?.variant);
-        if (badDefVariant !== null) {
+        if (isAcp && !defEntry) {
+          driftError = `Harness default model "${freshDefault}" is no longer in the worker's live model list.`;
+        } else if (badDefVariant !== null) {
           driftError = `Resetting to default (${freshDefault}) specifies unsupported variant "${badDefVariant}"; only the default variant is supported.`;
         } else if (defEntry?.applies_live === false) {
           driftError = `Resetting to default (${freshDefault}) requires a restart under this worker's current provider policy.`;
@@ -2868,6 +2875,32 @@ export class Server {
     return spec;
   }
 
+  private settleFreshResetWithoutThreadModel(workerId: string, generation: number, at: string): void {
+    const worker = this.store.worker(workerId);
+    const change = parseWorkerModelChange(worker?.model_change_json);
+    if (
+      !worker || !change ||
+      change.status !== "applying" ||
+      change.applying_phase === "turn" ||
+      change.applying_phase === "control" ||
+      change.mode !== "restart_fresh" ||
+      change.requested_model !== null ||
+      change.target_model !== null ||
+      change.expected_resolved_model !== null
+    ) {
+      return;
+    }
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    if (spec.harness !== "grok" && spec.harness !== "antigravity") return;
+    this.store.updateWorkerModelChange(workerId, {
+      ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
+      applying_phase: null, applied_evidence: "config_cleared"
+    });
+    this.store.audit(at, "server", "worker_model_applied", workerId, {
+      request_id: change.request_id, generation, model: null, mode: change.mode, evidence: "config_cleared"
+    });
+  }
+
   private settleModelChangeOnStartupThread(workerId: string, generation: number, observed: string | null, at: string): void {
     const worker = this.store.worker(workerId);
     const change = parseWorkerModelChange(worker?.model_change_json);
@@ -3009,7 +3042,14 @@ export class Server {
   }
 }
 
-export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder", "worker_model", "worker_model_claude", "worker_model_opencode"] as const;
+export const SERVER_CONTROL_CAPABILITIES = [
+  "ack_reminder",
+  "worker_model",
+  "worker_model_claude",
+  "worker_model_opencode",
+  "worker_model_grok",
+  "worker_model_antigravity"
+] as const;
 export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];
 
 function isSteerRequest(request: Pick<ControlRequestRow, "kind">): boolean {

@@ -159,7 +159,7 @@
       return need.remedy === "room.delete" ? text(need.summary) : memberLabelAcrossRooms(need.subject_id, room) + " is lost";
     }
     if (need.room_down) return text(need.summary);
-    if (need.kind === "held_worker") {
+    if (need.kind === "held_worker" && !need.pin_unavailable) {
       // A worker that is a member of its room is named as that member, which
       // needs only the room. Otherwise the workers section names it, when the
       // theme asked for that section.

@@ -35,7 +35,7 @@ export interface WorkerModelChangeState {
   /** Native turn id once bound for an in-flight next-turn override. */
   applying_turn_id?: string | null;
   /** Which harness observation confirmed an applied change. */
-  applied_evidence?: "turn" | "thread_settings" | "startup" | null;
+  applied_evidence?: "turn" | "thread_settings" | "startup" | "config_cleared" | null;
 }
 
 export function parseWorkerModelChange(raw: string | null | undefined): WorkerModelChangeState | null {
@@ -59,6 +59,7 @@ export function parseWorkerModelCatalog(raw: string | null | undefined): WorkerM
     return {
       models: parsed.models,
       default_model: typeof parsed.default_model === "string" ? parsed.default_model : null,
+      ...(parsed.default_pinned === true ? { default_pinned: true } : {}),
       ...(typeof parsed.default_variant === "string" ? { default_variant: parsed.default_variant } : {}),
       ...(Array.isArray(parsed.allowed_providers)
         ? { allowed_providers: parsed.allowed_providers.filter((v): v is string => typeof v === "string") }

@@ -169,7 +169,7 @@ function validateModelForInvite(harness: LaunchAgent, mode: InviteMode, model: s
     parseOpenCodeModelRef(trimmed);
   }
   if (mode === "headless" && harness === "antigravity") {
-    throw new Error("Set the model in Antigravity settings.");
+    throw new Error("Antigravity does not accept --model at add time. Start the worker first, then switch its model with tt server model or Orrery.");
   }
   if (mode === "headless" && harness === "grok") {
     throw new Error("Grok headless workers do not support --model; set the default model in Grok settings.");

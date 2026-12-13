@@ -27,6 +27,8 @@ export interface WorkerModelCatalog {
    * Never sent directly as a Claude specifier (Claude resets use literal "default").
    */
   default_model: string | null;
+  /** True when resetting to default pins the thread to the concrete default model id (no native "default" reset control). */
+  default_pinned?: boolean;
   /** Normalized default variant when the harness scopes model identity by variant. */
   default_variant?: string | null;
   /** Providers allowed by the current running generation's policy (e.g. OpenCode OAuth provider policy). */
@@ -134,6 +136,8 @@ export interface SanitizedRpcFailure {
   method?: string;
   code?: number;
   phase?: "unsent" | "uncertain" | "rejected";
+  /** True when ordinary ACP startup held because a configured model pin could not be verified in the live catalog. */
+  pin_unavailable?: true;
 }
 
 /** Keeps only safe method characters before recording RPC context in SQLite or UI. */
@@ -151,6 +155,7 @@ export function sanitizeRpcFailure(rpc?: SanitizedRpcFailure | null): SanitizedR
   if (method) out.method = method;
   if (typeof rpc.code === "number" && Number.isFinite(rpc.code) && Number.isInteger(rpc.code)) out.code = rpc.code;
   if (rpc.phase === "unsent" || rpc.phase === "uncertain" || rpc.phase === "rejected") out.phase = rpc.phase;
+  if (rpc.pin_unavailable === true) out.pin_unavailable = true;
   return Object.keys(out).length ? out : undefined;
 }
 

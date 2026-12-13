@@ -37,7 +37,7 @@ import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTE
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
-import { buildWorkerModelSnapshot, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
+import { buildWorkerModelSnapshot, modelUpgradeMessage, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
@@ -1154,7 +1154,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           `${w.denied_requests ? `  ${w.denied_requests} denied` : ""}`,
           // A stale worker's choices, removal included.
           ...(w.down_room_id ? [`  ${DOWN_ROOM_WORKER_REASON}${w.can_bring_room_up ? ` Bring room up: ${downRoomRecoveryCommand(w.worker_id)}` : ""}`] :
-            w.stale_reason ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired, undefined, w.harness)}`] :
+            w.stale_reason && !w.pin_unavailable ? [`  next: ${staleRemedy(w.worker_id, w.stale_reason, w.hold_reason, w.desired, undefined, w.harness)}`] :
             isAuthHold(w.hold_reason) ? [`  next: ${holdRemedy(w.worker_id, w.hold_reason, w.harness)}`] : []),
           ...(w.held_delivery ? [`  next: ${heldDeliveryRemedy(w.worker_id, w.held_delivery.token)}`] : [])]);
         const lines = [
@@ -1174,7 +1174,9 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const name = getStringOption(parsed, "harness");
       const harness = name === "agy" ? "antigravity" : name;
       if (harness !== "claude" && harness !== "codex" && harness !== "grok" && harness !== "antigravity" && harness !== "opencode") fail("--harness must be claude, codex, grok, agy or opencode.");
-      if (harness === "antigravity" && getStringOption(parsed, "model")) fail("Set the model in Antigravity settings.");
+      if (harness === "antigravity" && getStringOption(parsed, "model")) {
+        fail("Antigravity does not accept --model at add time. Start the worker first, then switch its model with tt server model or Orrery.");
+      }
       const model = getStringOption(parsed, "model");
       if (harness === "opencode" && hasOption(parsed, "model")) {
         if (!model) fail("--model needs a value.");
@@ -1281,11 +1283,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const requiredCap = requiredModelCapability(spec.harness);
       if (typeof owner === "object" && (options.liveness ?? systemProcessLiveness())(owner.pid, owner.process_started_at) === "alive" &&
           !(owner.capabilities ?? []).includes(requiredCap)) {
-        fail(spec.harness === "claude"
-          ? "Restart the rooms server to enable live Claude model switching."
-          : spec.harness === "opencode"
-            ? "Restart the rooms server to enable live OpenCode model switching."
-            : "Restart the rooms server to enable live worker model switching.");
+        fail(modelUpgradeMessage(spec.harness));
       }
       const fence = getStringOption(parsed, "fence") ?? modelSnap.fence!;
       const result = requestWorkerModelChange(store, {
@@ -1324,11 +1322,17 @@ export function formatWorkerModelLines(workerId: string, model: WorkerModelSnaps
     : "none observed yet";
   lines.push(`${workerId} · Thread: ${threadText} · Last turn: ${lastTurnText}`);
   if (model.configured) lines.push(`  configured: ${model.configured}`);
-  else if (model.default_model) lines.push(`  configured: harness default (${model.default_model})`);
+  else if (model.default_model) {
+    lines.push(`  configured: harness default (${model.default_model}${model.default_pinned ? " · pinned" : ""})`);
+  }
   if (model.change) {
-    const resolved = model.change.expected_resolved_model ?? model.change.target_model ?? "pending";
-    const label = model.change.requested_model ?? `default (${resolved})`;
-    lines.push(`  change: ${model.change.status} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
+    const resolved = model.change.expected_resolved_model ?? model.change.target_model ?? null;
+    const pinnedSuffix = model.default_pinned && model.change.mode !== "restart_fresh" ? " · pinned" : "";
+    const label = model.change.requested_model ?? (resolved ? `default (${resolved}${pinnedSuffix})` : "default");
+    const statusText = model.change.status === "applied" && model.change.applied_evidence === "config_cleared"
+      ? "applied (configuration cleared; thread model unknown)"
+      : model.change.status;
+    lines.push(`  change: ${statusText} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
   }
   if (!model.supported) {
     lines.push(`  switching: unsupported — ${model.unsupported_reason ?? "not supported"}`);
@@ -1357,6 +1361,9 @@ export function formatWorkerModelChangeResult(result: ReturnType<typeof requestW
   }
   if (result.mode === "restart_same_session") {
     return `${result.worker_id}: graceful restart queued to apply ${target} in the same conversation.`;
+  }
+  if (result.mode === "restart_fresh" && result.change?.requested_model === null && !result.change?.target_model) {
+    return `${result.worker_id}: fresh restart queued to clear the model pin and use the new session's harness default.`;
   }
   return `${result.worker_id}: fresh restart queued to apply ${target} in a new conversation.`;
 }
