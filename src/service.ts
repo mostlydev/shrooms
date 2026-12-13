@@ -12,8 +12,14 @@ import type {
   InviteMode,
   KeeperInboxSummary,
   KeeperConversationMessage,
+  ListPortalTrafficInput,
+  ListPortalTrafficResult,
   PendingKeeperApproval,
   PendingSetKeeperApproval,
+  PortalTrafficDeliveryState,
+  PortalTrafficEndpoint,
+  PortalTrafficItem,
+  PortalTrafficRouteKind,
   RoomBlocker,
   RoomBlockerEvent,
   RoomGoal,
@@ -287,6 +293,10 @@ interface VisitorRequestRow {
   return_host_id: string | null;
   return_pid: number | null;
   return_process_started_at: string | null;
+  source_keeper_inbox?: string | null;
+  source_keeper_alias?: string | null;
+  return_keeper_inbox?: string | null;
+  return_keeper_alias?: string | null;
 }
 
 type AutomaticKeeperRequestStatus = "requested" | "declined" | "needs_operator" | "approved";
@@ -378,6 +388,8 @@ interface KeeperDeliveryRow {
   acknowledged_at: string | null;
   /** A post-boot digest's text; it replaces the event's own body in the envelope. */
   digest_body?: string | null;
+  keeper_inbox?: string | null;
+  keeper_alias?: string | null;
 }
 
 interface VisitorReplyDeliveryRow {
@@ -396,6 +408,104 @@ interface VisitorReplyDeliveryRow {
   created_at: string;
   attempted_at: string | null;
   acknowledged_at: string | null;
+  keeper_inbox?: string | null;
+  keeper_alias?: string | null;
+}
+
+const TRAFFIC_ROUTE_RANK: Readonly<Record<PortalTrafficRouteKind, number>> = {
+  keeper_ask: 1,
+  keeper_delivery: 2,
+  visitor_reply: 3
+};
+
+export interface ParsedPortalTrafficCursor {
+  event_seq: number;
+  route_kind: PortalTrafficRouteKind;
+  route_rank: number;
+  id: string;
+}
+
+export function parsePortalTrafficCursor(raw: string): ParsedPortalTrafficCursor | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 200) return null;
+  const firstColon = raw.indexOf(":");
+  if (firstColon <= 0) return null;
+  const seqStr = raw.slice(0, firstColon);
+  if (!/^[1-9][0-9]*$/.test(seqStr)) return null;
+  const eventSeq = Number(seqStr);
+  if (!Number.isSafeInteger(eventSeq) || eventSeq < 1) return null;
+  const rest = raw.slice(firstColon + 1);
+  const secondColon = rest.indexOf(":");
+  if (secondColon <= 0) return null;
+  const routeKind = rest.slice(0, secondColon);
+  const id = rest.slice(secondColon + 1);
+  if (routeKind !== "keeper_ask" && routeKind !== "keeper_delivery" && routeKind !== "visitor_reply") {
+    return null;
+  }
+  if (routeKind === "keeper_ask" && id !== `ka:${eventSeq}`) return null;
+  if (routeKind === "keeper_delivery" && id !== `kd:${eventSeq}`) return null;
+  if (routeKind === "visitor_reply") {
+    const match = /^vr:([A-Za-z0-9_-]{1,64}):([1-9][0-9]*)$/.exec(id);
+    if (!match || Number(match[2]) !== eventSeq) return null;
+  }
+  return {
+    event_seq: eventSeq,
+    route_kind: routeKind,
+    route_rank: TRAFFIC_ROUTE_RANK[routeKind],
+    id
+  };
+}
+
+function formatPortalTrafficCursor(eventSeq: number, routeKind: PortalTrafficRouteKind, id: string): string {
+  return `${eventSeq}:${routeKind}:${id}`;
+}
+
+function compactTrafficSummary(text: string, maxChars = 200): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function boundTrafficBody(text: string, maxChars = 2000): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
+function extractTrafficText(eventType: string, payloadJson: string | null): { summary: string; body: string } {
+  let parsed: Record<string, unknown> = {};
+  if (payloadJson) {
+    try {
+      const value = JSON.parse(payloadJson);
+      if (value && typeof value === "object") parsed = value as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+  }
+  let raw = "";
+  if (eventType === "blocker_added") {
+    const id = typeof parsed.blocker_id === "string" ? parsed.blocker_id : "";
+    const text = typeof parsed.body === "string" ? parsed.body : "";
+    raw = id ? (text ? `${id}: ${text}` : id) : text || "Blocker raised";
+  } else if (eventType === "blocker_withdrawn") {
+    const id = typeof parsed.blocker_id === "string" ? parsed.blocker_id : "";
+    const reason = typeof parsed.reason === "string" ? parsed.reason : "";
+    raw = id ? `${id} withdrawn${reason ? `: ${reason}` : ""}` : (reason || "Blocker withdrawn");
+  } else if (eventType === "goal_closed") {
+    const id = typeof parsed.goal_id === "string" ? parsed.goal_id : "";
+    const status = typeof parsed.status === "string" ? parsed.status : "closed";
+    const evidence = typeof parsed.evidence === "string" ? parsed.evidence : "";
+    raw = id ? `${id} ${status}${evidence ? `: ${evidence}` : ""}` : (evidence || `Goal ${status}`);
+  } else if (eventType === "worker_held") {
+    raw = typeof parsed.body === "string" && parsed.body.trim() ? parsed.body : "Worker held";
+  } else if (eventType === "room_reopened" || eventType === "room_resumed") {
+    raw = typeof parsed.body === "string" && parsed.body.trim()
+      ? parsed.body
+      : (eventType === "room_reopened" ? "Room reopened for blocker review" : "Room resumed for blocker review");
+  } else {
+    raw = typeof parsed.body === "string" ? parsed.body : "";
+  }
+  const body = boundTrafficBody(raw);
+  return { summary: compactTrafficSummary(body), body };
 }
 
 interface RoomReceiverRow {
@@ -3184,7 +3294,8 @@ export class TalkingStickService {
   private sendMessageLocked(input: SendMessageInput, body: string, deliveryHint: DeliveryHint, timestamp: string,
     // "known" lets a non-member send (role notices); "visitor" also leaves a
     // member's presence untouched, since asking is not taking part.
-    sender: "member" | "known" | "visitor" = "member", link: { request_id?: string; in_reply_to?: string; keeper_alias?: string } = {}): {
+    sender: "member" | "known" | "visitor" = "member",
+    link: { request_id?: string; in_reply_to?: string; keeper_alias?: string; traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean } } = {}): {
     event_seq: number; event_id: string; created_at: string; wake_target_ids: AgentId[]; held?: HeldRecipient[];
   } {
     // Validated by sendMessage before the transaction: checking a stored
@@ -3273,6 +3384,7 @@ export class TalkingStickService {
         ...(scoped ? { recipients: scoped } : {}),
         ...(link.request_id ? { request_id: link.request_id } : {}),
         ...(link.keeper_alias ? { keeper_alias: link.keeper_alias } : {}),
+        ...(link.traffic_source_keeper ? { traffic_source_keeper: link.traffic_source_keeper } : {}),
         ...(link.in_reply_to ? { in_reply_to: link.in_reply_to } : {}),
         // Who a room message went to, for display only. Unlike recipients it
         // never narrows visibility: everyone in the room can still read it.
@@ -3969,8 +4081,16 @@ export class TalkingStickService {
         return { event_seq: original.event_seq, event_id: original.event_id, created_at: original.created_at,
           resolves: blocker.blocker_id, deduplicated: true, wake_target_ids: [] };
       }
+      const sourceKeeper = this.verifiedRegisteredKeeper(input);
+      const designatedAtResolve = this.designatedKeeper(input.room_id);
+      const resolveCrossGroup = sourceKeeper
+        ? Boolean(designatedAtResolve && this.keeperConversationInbox(designatedAtResolve) !== sourceKeeper.inbox)
+        : false;
       const sent = this.sendMessageLocked({ ...input, attachments, resolves: blocker.blocker_id },
-        body, deliveryHint, timestamp, "visitor", { keeper_alias: keeperAlias });
+        body, deliveryHint, timestamp, "visitor", {
+          keeper_alias: keeperAlias,
+          ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias, cross_group: resolveCrossGroup } } : {})
+        });
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, resolution_event_seq = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
       this.queueKeeperEvent(input.room_id, sent.event_seq, input.agent_id);
@@ -5315,11 +5435,22 @@ export class TalkingStickService {
       const taken = this.db.prepare<[string], { found: number }>("SELECT 1 AS found FROM visitor_requests WHERE request_id = ?");
       let requestId = newDeliveryToken();
       while (taken.get(requestId)) requestId = newDeliveryToken();
+      const designatedAlias = this.verifiedKeeperAlias(room.room_id, input);
+      const sourceKeeper = this.verifiedRegisteredKeeper(input);
+      const designatedAtAsk = this.designatedKeeper(room.room_id);
+      const askCrossGroup = sourceKeeper
+        ? Boolean(designatedAtAsk && this.keeperConversationInbox(designatedAtAsk) !== sourceKeeper.inbox)
+        : false;
       const sent = this.sendMessageLocked({
         agent_id: input.agent_id, room_id: room.room_id, body,
         ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : { to_agent_ids: recipients })
-      }, body, "normal", timestamp, "visitor", { request_id: requestId, keeper_alias: this.verifiedKeeperAlias(room.room_id, input) });
+      }, body, "normal", timestamp, "visitor", {
+        request_id: requestId,
+        keeper_alias: designatedAlias,
+        ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias, cross_group: askCrossGroup } } : {})
+      });
       const returnAddr = this.normalizeVisitorReturnAddress(input.agent_id, input.return_address);
+      const returnKeeper = sourceKeeper && this.matchesKeeperReturnEndpoint(sourceKeeper.row, returnAddr) ? sourceKeeper : null;
       const request: VisitorRequestRow = {
         request_id: requestId, room_id: room.room_id, requester_agent_id: input.agent_id,
         request_key: input.request_key ?? null, payload_digest: digest, event_seq: sent.event_seq,
@@ -5330,16 +5461,23 @@ export class TalkingStickService {
         return_harness_session_id: returnAddr?.harness_session_id ?? null,
         return_host_id: returnAddr?.host_id ?? null,
         return_pid: returnAddr?.pid ?? null,
-        return_process_started_at: returnAddr?.process_started_at ?? null
+        return_process_started_at: returnAddr?.process_started_at ?? null,
+        source_keeper_inbox: sourceKeeper?.inbox ?? null,
+        source_keeper_alias: sourceKeeper?.alias ?? null,
+        return_keeper_inbox: returnKeeper?.inbox ?? null,
+        return_keeper_alias: returnKeeper?.alias ?? null
       };
       this.db.prepare(`INSERT INTO visitor_requests (request_id, room_id, requester_agent_id, request_key,
         payload_digest, event_seq, recipients_json, created_at, scope, return_transport, return_address, return_secret,
-        return_harness_session_id, return_host_id, return_pid, return_process_started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        return_harness_session_id, return_host_id, return_pid, return_process_started_at,
+        source_keeper_inbox, source_keeper_alias, return_keeper_inbox, return_keeper_alias)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(request.request_id, request.room_id, request.requester_agent_id, request.request_key,
           request.payload_digest, request.event_seq, request.recipients_json, request.created_at, scope,
           request.return_transport, request.return_address, request.return_secret,
-          request.return_harness_session_id, request.return_host_id, request.return_pid, request.return_process_started_at);
+          request.return_harness_session_id, request.return_host_id, request.return_pid, request.return_process_started_at,
+          request.source_keeper_inbox ?? null, request.source_keeper_alias ?? null,
+          request.return_keeper_inbox ?? null, request.return_keeper_alias ?? null);
       return { request, sent };
     });
 
@@ -5397,12 +5535,22 @@ export class TalkingStickService {
         const token = this.newDeliveryToken();
         const sessionId = request.return_harness_session_id ?? `member:${request.requester_agent_id}`;
         const hostId = request.return_host_id ?? this.hostId;
+        const boundReturnKeeper = request.return_keeper_inbox &&
+          request.return_harness_session_id === sessionId &&
+          request.return_host_id === hostId
+          ? { inbox: request.return_keeper_inbox, alias: request.return_keeper_alias ?? null }
+          : null;
+        const designatedAtReply = boundReturnKeeper ? this.designatedKeeper(request.room_id) : undefined;
+        const replyCrossGroup = boundReturnKeeper
+          ? (designatedAtReply && this.keeperConversationInbox(designatedAtReply) !== boundReturnKeeper.inbox ? 1 : 0)
+          : null;
         this.db.prepare(`INSERT OR IGNORE INTO visitor_reply_deliveries (
           request_id, event_seq, room_id, requester_agent_id, transport, token,
-          harness_session_id, host_id, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`).run(
+          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias, cross_group
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`).run(
           request.request_id, sent.event_seq, request.room_id, request.requester_agent_id,
-          request.return_transport, token, sessionId, hostId, timestamp
+          request.return_transport, token, sessionId, hostId, timestamp,
+          boundReturnKeeper?.inbox ?? null, boundReturnKeeper?.alias ?? null, replyCrossGroup
         );
         this.wakeRooms.add(request.room_id);
         const queued = this.getVisitorReplyDeliveryRow(request.request_id, sent.event_seq);
@@ -5628,6 +5776,307 @@ export class TalkingStickService {
     }));
   }
 
+  private hasTrafficAttributionSchema(): boolean {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'traffic_revisions'"
+    ).get());
+  }
+
+  private static readonly PORTAL_TRAFFIC_KA_SELECT = `
+      SELECT
+        'ka:' || e.event_seq AS id,
+        e.event_seq AS event_seq,
+        'keeper_ask' AS route_kind,
+        1 AS route_rank,
+        e.room_id AS room_id,
+        r.canonical_path AS room_path,
+        e.event_type AS event_type,
+        e.from_agent_id AS actor,
+        e.created_at AS created_at,
+        e.payload_json AS payload_json,
+        json_extract(e.payload_json, '$.traffic_source_keeper.inbox') AS keeper_inbox,
+        COALESCE(
+          json_extract(e.payload_json, '$.traffic_source_keeper.alias'),
+          json_extract(e.payload_json, '$.keeper_alias')
+        ) AS keeper_alias,
+        NULL AS inbox_id,
+        NULL AS delivery_agent_id,
+        NULL AS delivery_session_id,
+        NULL AS delivery_host_id,
+        'posted' AS delivery_status,
+        NULL AS attempted_at,
+        NULL AS acknowledged_at,
+        json_extract(e.payload_json, '$.request_id') AS request_id,
+        CASE
+          WHEN json_type(e.payload_json, '$.traffic_source_keeper.cross_group') = 'true' THEN 1
+          WHEN json_type(e.payload_json, '$.traffic_source_keeper.cross_group') = 'false' THEN 0
+          ELSE NULL
+        END AS cross_group
+      FROM room_events e
+      JOIN path_rooms r ON r.room_id = e.room_id AND r.archived_at IS NULL
+      WHERE e.event_seq > 0
+        AND e.event_type = 'message_sent'
+        AND (
+          json_extract(e.payload_json, '$.traffic_source_keeper.inbox') IS NOT NULL
+          OR json_extract(e.payload_json, '$.keeper_alias') IS NOT NULL
+        )
+  `;
+
+  private static readonly PORTAL_TRAFFIC_KD_SELECT = `
+      SELECT
+        'kd:' || d.event_seq AS id,
+        d.event_seq AS event_seq,
+        'keeper_delivery' AS route_kind,
+        2 AS route_rank,
+        d.room_id AS room_id,
+        r.canonical_path AS room_path,
+        e.event_type AS event_type,
+        e.from_agent_id AS actor,
+        e.created_at AS created_at,
+        e.payload_json AS payload_json,
+        d.keeper_inbox AS keeper_inbox,
+        d.keeper_alias AS keeper_alias,
+        d.inbox_id AS inbox_id,
+        d.agent_id AS delivery_agent_id,
+        d.harness_session_id AS delivery_session_id,
+        d.host_id AS delivery_host_id,
+        CASE WHEN d.acknowledged_at IS NOT NULL THEN 'acknowledged' ELSE 'woken' END AS delivery_status,
+        d.attempted_at AS attempted_at,
+        d.acknowledged_at AS acknowledged_at,
+        json_extract(e.payload_json, '$.request_id') AS request_id,
+        0 AS cross_group
+      FROM keeper_deliveries d
+      JOIN room_events e ON e.event_seq = d.event_seq AND e.room_id = d.room_id
+      JOIN path_rooms r ON r.room_id = d.room_id AND r.archived_at IS NULL
+      WHERE d.event_seq > 0
+        AND d.digest_body IS NULL
+        AND d.digest_boot IS NULL
+        AND e.event_type IN ('message_sent', 'blocker_added', 'blocker_withdrawn', 'goal_closed', 'worker_held', 'room_reopened', 'room_resumed')
+        AND (d.status = 'woken' OR (d.acknowledged_at IS NOT NULL AND d.status != 'failed'))
+  `;
+
+  private static readonly PORTAL_TRAFFIC_VR_SELECT = `
+      SELECT
+        'vr:' || vrd.request_id || ':' || vrd.event_seq AS id,
+        vrd.event_seq AS event_seq,
+        'visitor_reply' AS route_kind,
+        3 AS route_rank,
+        vrd.room_id AS room_id,
+        r.canonical_path AS room_path,
+        e.event_type AS event_type,
+        e.from_agent_id AS actor,
+        e.created_at AS created_at,
+        e.payload_json AS payload_json,
+        vrd.keeper_inbox AS keeper_inbox,
+        vrd.keeper_alias AS keeper_alias,
+        NULL AS inbox_id,
+        NULL AS delivery_agent_id,
+        NULL AS delivery_session_id,
+        NULL AS delivery_host_id,
+        CASE WHEN vrd.acknowledged_at IS NOT NULL THEN 'acknowledged' ELSE 'woken' END AS delivery_status,
+        vrd.attempted_at AS attempted_at,
+        vrd.acknowledged_at AS acknowledged_at,
+        vrd.request_id AS request_id,
+        vrd.cross_group AS cross_group
+      FROM visitor_reply_deliveries vrd
+      JOIN visitor_requests vr ON vr.request_id = vrd.request_id AND vr.room_id = vrd.room_id
+      JOIN room_events e ON e.event_seq = vrd.event_seq AND e.room_id = vrd.room_id
+      JOIN path_rooms r ON r.room_id = vrd.room_id AND r.archived_at IS NULL
+      WHERE vrd.event_seq > 0
+        AND vrd.keeper_inbox IS NOT NULL
+        AND e.event_type = 'message_sent'
+        AND (vrd.status = 'woken' OR (vrd.acknowledged_at IS NOT NULL AND vrd.status != 'failed'))
+  `;
+
+  private static readonly PORTAL_TRAFFIC_CTE = `
+    WITH traffic_rows AS (
+      ${TalkingStickService.PORTAL_TRAFFIC_KA_SELECT}
+      UNION ALL
+      ${TalkingStickService.PORTAL_TRAFFIC_KD_SELECT}
+      UNION ALL
+      ${TalkingStickService.PORTAL_TRAFFIC_VR_SELECT}
+    )
+  `;
+
+  private mapPortalTrafficRow(
+    row: {
+      id: string;
+      event_seq: number;
+      route_kind: PortalTrafficRouteKind;
+      route_rank: number;
+      room_id: string;
+      room_path: string;
+      event_type: string;
+      actor: string | null;
+      created_at: string;
+      payload_json: string | null;
+      keeper_inbox: string | null;
+      keeper_alias: string | null;
+      inbox_id: string | null;
+      delivery_agent_id: string | null;
+      delivery_session_id: string | null;
+      delivery_host_id: string | null;
+      delivery_status: PortalTrafficDeliveryState;
+      attempted_at: string | null;
+      acknowledged_at: string | null;
+      request_id: string | null;
+      cross_group: number | null;
+    },
+    roomNameCache: Map<string, string>
+  ): PortalTrafficItem {
+    let roomLabel = roomNameCache.get(row.room_path);
+    if (roomLabel === undefined) {
+      roomLabel = readDeclaration(path.join(row.room_path, ROOM_DECLARATION_FILE)).name ??
+        (path.basename(row.room_path) || row.room_path);
+      roomNameCache.set(row.room_path, roomLabel);
+    }
+    const resolvedInbox = row.keeper_inbox ?? (
+      row.inbox_id && row.delivery_agent_id && row.delivery_session_id && row.delivery_host_id
+        ? this.keeperConversationInbox({
+            inbox_id: row.inbox_id,
+            agent_id: row.delivery_agent_id,
+            harness_session_id: row.delivery_session_id,
+            host_id: row.delivery_host_id
+          })
+        : null
+    );
+    const roomEndpoint: PortalTrafficEndpoint = {
+      kind: "room",
+      room_id: row.room_id,
+      label: roomLabel
+    };
+    const keeperEndpoint: PortalTrafficEndpoint = {
+      kind: "keeper",
+      inbox: resolvedInbox,
+      alias: row.keeper_alias,
+      label: row.keeper_alias ?? "Keeper"
+    };
+    const isFromKeeper = row.route_kind === "keeper_ask";
+    const { summary, body } = extractTrafficText(row.event_type, row.payload_json);
+    const updatedAt = row.acknowledged_at ?? row.attempted_at ?? row.created_at;
+    return {
+      id: row.id,
+      event_seq: row.event_seq,
+      route_kind: row.route_kind,
+      cursor: formatPortalTrafficCursor(row.event_seq, row.route_kind, row.id),
+      at: row.created_at,
+      updated_at: updatedAt,
+      room_id: row.room_id,
+      event_type: row.event_type,
+      from: isFromKeeper ? keeperEndpoint : roomEndpoint,
+      to: isFromKeeper ? roomEndpoint : keeperEndpoint,
+      actor: row.actor,
+      summary,
+      body,
+      delivery_state: row.delivery_status,
+      attempted_at: row.attempted_at,
+      acknowledged_at: row.acknowledged_at,
+      request_id: typeof row.request_id === "string" ? row.request_id : null,
+      routable: Boolean(resolvedInbox),
+      cross_group: row.cross_group === 1 ? true : row.cross_group === 0 ? false : null
+    };
+  }
+
+  /**
+   * Read-only paged projection of authorized confirmed keeper<->room exchanges.
+   * Applies visibility, archival, digest exclusion, and optional filters in SQL before LIMIT.
+   * Strictly excludes private operator keeper conversations, tokens, raw delivery rows, and digest bodies.
+   */
+  listPortalTraffic(input: ListPortalTrafficInput = {}): ListPortalTrafficResult {
+    if (!this.hasTrafficAttributionSchema()) {
+      return { items: [], has_more: false, next_before: null };
+    }
+    const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (input.room_id !== undefined) {
+      clauses.push("room_id = ?");
+      params.push(input.room_id);
+    }
+    if (input.keeper_inbox !== undefined) {
+      clauses.push("keeper_inbox = ?");
+      params.push(input.keeper_inbox);
+    }
+    if (input.before !== undefined) {
+      const parsed = parsePortalTrafficCursor(input.before);
+      if (!parsed) {
+        throw new ProtocolError("invalid_input", "Malformed traffic pagination cursor.");
+      }
+      clauses.push("(event_seq < ? OR (event_seq = ? AND route_rank < ?) OR (event_seq = ? AND route_rank = ? AND id < ?))");
+      params.push(parsed.event_seq, parsed.event_seq, parsed.route_rank, parsed.event_seq, parsed.route_rank, parsed.id);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    type RawTrafficRow = Parameters<TalkingStickService["mapPortalTrafficRow"]>[0];
+    const rows = this.db.prepare<Array<string | number>, RawTrafficRow>(`
+      ${TalkingStickService.PORTAL_TRAFFIC_CTE}
+      SELECT * FROM traffic_rows
+      ${whereSql}
+      ORDER BY event_seq DESC, route_rank DESC, id DESC
+      LIMIT ?
+    `).all(...params, limit + 1);
+    const hasMore = rows.length > limit;
+    const sliced = hasMore ? rows.slice(0, limit) : rows;
+    const cache = new Map<string, string>();
+    const items = sliced.map((row) => this.mapPortalTrafficRow(row, cache));
+    return {
+      items,
+      has_more: hasMore,
+      next_before: hasMore ? (items[items.length - 1]?.cursor ?? null) : null
+    };
+  }
+
+  getPortalTrafficCursor(): number {
+    if (!this.hasTrafficAttributionSchema()) return 0;
+    const seqRow = this.db.prepare<[], { seq: number }>(
+      "SELECT seq FROM sqlite_sequence WHERE name = 'traffic_revisions'"
+    ).get();
+    if (seqRow) return seqRow.seq;
+    return this.db.prepare<[], { rev: number }>(
+      "SELECT COALESCE(MAX(rev), 0) AS rev FROM traffic_revisions"
+    ).get()?.rev ?? 0;
+  }
+
+  listPortalTrafficChangesSince(afterRev: number, limit: number): Array<{
+    rev: number; item_id: string; op: "upsert" | "remove"; first_confirm_rev: number | null;
+  }> {
+    if (!this.hasTrafficAttributionSchema()) return [];
+    const bounded = Math.min(Math.max(limit, 1), 1001);
+    return this.db.prepare<[number, number], {
+      rev: number; item_id: string; op: "upsert" | "remove"; first_confirm_rev: number | null;
+    }>(
+      "SELECT rev, item_id, op, first_confirm_rev FROM traffic_revisions WHERE rev > ? ORDER BY rev ASC LIMIT ?"
+    ).all(afterRev, bounded);
+  }
+
+  /** Indexed primary-key lookup for a single traffic item ID (avoids scanning the full UNION ALL CTE). */
+  getPortalTrafficItem(itemId: string): PortalTrafficItem | null {
+    if (!this.hasTrafficAttributionSchema()) return null;
+    type RawTrafficRow = Parameters<TalkingStickService["mapPortalTrafficRow"]>[0];
+    let row: RawTrafficRow | undefined;
+    const ka = /^ka:([1-9][0-9]*)$/.exec(itemId);
+    if (ka) {
+      row = this.db.prepare<[number], RawTrafficRow>(
+        `${TalkingStickService.PORTAL_TRAFFIC_KA_SELECT} AND e.event_seq = ? LIMIT 1`
+      ).get(Number(ka[1]));
+    } else {
+      const kd = /^kd:([1-9][0-9]*)$/.exec(itemId);
+      if (kd) {
+        row = this.db.prepare<[number], RawTrafficRow>(
+          `${TalkingStickService.PORTAL_TRAFFIC_KD_SELECT} AND d.event_seq = ? LIMIT 1`
+        ).get(Number(kd[1]));
+      } else {
+        const vr = /^vr:([A-Za-z0-9_-]{1,64}):([1-9][0-9]*)$/.exec(itemId);
+        if (vr) {
+          row = this.db.prepare<[string, number], RawTrafficRow>(
+            `${TalkingStickService.PORTAL_TRAFFIC_VR_SELECT} AND vrd.request_id = ? AND vrd.event_seq = ? LIMIT 1`
+          ).get(vr[1]!, Number(vr[2]));
+        }
+      }
+    }
+    if (!row) return null;
+    return this.mapPortalTrafficRow(row, new Map());
+  }
+
   private designatedKeeper(roomId: string): KeeperInboxRow | undefined {
     return this.db.prepare<[string], KeeperInboxRow>(`SELECT i.* FROM room_keepers r
       JOIN keeper_inboxes i USING (inbox_id) WHERE r.room_id = ?`).get(roomId);
@@ -5653,6 +6102,79 @@ export class TalkingStickService {
   private verifiedKeeperAlias(roomId: string, caller: { agent_id: string; process_metadata?: ProcessMetadata }): string | undefined {
     const inbox = this.designatedKeeper(roomId);
     return inbox && this.isVerifiedKeeper(inbox, caller) ? inbox.alias : undefined;
+  }
+
+  /**
+   * Resolves a unique verified registered keeper matching the caller's live process/session/host,
+   * independent of room designation or authority. Returns null on zero or ambiguous matches and
+   * never mutates registration state or promotes a visitor.
+   */
+  private verifiedRegisteredKeeper(caller: { agent_id: string; process_metadata?: ProcessMetadata }): {
+    inbox: string; alias: string; row: KeeperInboxRow;
+  } | null {
+    const metadata = caller.process_metadata;
+    const hostId = metadata?.harness_host_id ?? metadata?.host_id;
+    const sessionId = metadata?.harness_session_id;
+    const pid = metadata?.harness_pid ?? metadata?.pid;
+    const startedAt = (metadata?.harness_process_started_at ?? metadata?.process_started_at)?.trim();
+    if (!metadata || !hostId || !sessionId || !pid || !startedAt) return null;
+    const candidates = this.db.prepare<[string, string, string], KeeperInboxRow>(
+      "SELECT * FROM keeper_inboxes WHERE agent_id = ? AND host_id = ? AND harness_session_id = ?"
+    ).all(caller.agent_id, hostId, sessionId);
+    const matched = candidates.filter((inbox) => {
+      if (inbox.pid === pid && inbox.process_started_at.trim() === startedAt) {
+        return this.keeperAlive(inbox);
+      }
+      return this.isAncestorKeeperAnchor(inbox, {
+        agent_id: inbox.agent_id,
+        harness_session_id: inbox.harness_session_id,
+        host_id: inbox.host_id,
+        transport: inbox.transport,
+        pid,
+        process_started_at: startedAt,
+        address: inbox.address
+      });
+    });
+    if (matched.length !== 1) return null;
+    const row = matched[0]!;
+    return { inbox: this.keeperConversationInbox(row), alias: row.alias, row };
+  }
+
+  /** Proves that a visitor request's captured return endpoint matches the verified keeper's actual inbox. */
+  private matchesKeeperReturnEndpoint(
+    keeper: KeeperInboxRow,
+    returnAddr: {
+      transport: VisitorReturnTransportName;
+      address: string;
+      harness_session_id: string;
+      host_id: string;
+      pid: number | null;
+      process_started_at: string | null;
+    } | null
+  ): boolean {
+    if (!returnAddr) return false;
+    if (
+      returnAddr.transport !== keeper.transport ||
+      returnAddr.address !== keeper.address ||
+      returnAddr.harness_session_id !== keeper.harness_session_id ||
+      returnAddr.host_id !== keeper.host_id
+    ) {
+      return false;
+    }
+    if (returnAddr.pid !== null && returnAddr.process_started_at) {
+      const startedAt = returnAddr.process_started_at.trim();
+      if (returnAddr.pid === keeper.pid && startedAt === keeper.process_started_at.trim()) return true;
+      return this.isAncestorKeeperAnchor(keeper, {
+        agent_id: keeper.agent_id,
+        harness_session_id: keeper.harness_session_id,
+        host_id: keeper.host_id,
+        transport: returnAddr.transport,
+        pid: returnAddr.pid,
+        process_started_at: startedAt,
+        address: returnAddr.address
+      });
+    }
+    return true;
   }
 
   private isVerifiedKeeper(inbox: KeeperInboxRow, caller: { agent_id: string; process_metadata?: ProcessMetadata }): boolean {
@@ -6557,9 +7079,10 @@ export class TalkingStickService {
     const inbox = this.designatedKeeper(roomId);
     if (!inbox || inbox.agent_id === actor || this.getRoomRow(roomId)?.archived_at) return;
     this.db.prepare(`INSERT OR IGNORE INTO keeper_deliveries
-      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
-        inbox.harness_session_id, inbox.host_id, inbox.transport, digestBody, digestBoot);
+      (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, digest_body, digest_boot, keeper_inbox, keeper_alias)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`).run(seq, this.newDeliveryToken(), roomId, inbox.inbox_id, inbox.agent_id,
+        inbox.harness_session_id, inbox.host_id, inbox.transport, digestBody, digestBoot,
+        this.keeperConversationInbox(inbox), inbox.alias);
     this.wakeRooms.add(roomId);
   }
 

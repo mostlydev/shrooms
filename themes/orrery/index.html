@@ -24,6 +24,7 @@
       </span>
       <h1 class="brand-title">shrooms</h1>
       <select id="room-find" class="room-find" aria-label="Find room" hidden></select>
+      <button class="glass-btn traffic-btn" id="traffic-btn" type="button" aria-expanded="false" aria-controls="traffic-panel" hidden>Messages</button>
       <button class="glass-btn back-pill" id="back-btn" type="button" hidden>← All rooms</button>
     </div>
     <div class="top-right">
@@ -54,6 +55,23 @@
 
   <nav id="map-edges" aria-label="Rooms needing attention outside the view"></nav>
   <main class="stage" id="stage" aria-label="Keepers and their rooms"></main>
+  <div class="traffic-layer" id="traffic-layer" aria-label="Live room and keeper exchanges"></div>
+  <section class="traffic-preview" id="traffic-preview" role="region" aria-label="Exchange preview" aria-live="polite" hidden></section>
+  <aside class="traffic-panel" id="traffic-panel" aria-labelledby="traffic-heading" hidden>
+    <div class="traffic-panel-head">
+      <div>
+        <h2 class="traffic-heading" id="traffic-heading" tabindex="-1">Messages</h2>
+        <p class="traffic-sub" id="traffic-sub">Confirmed keeper–room exchanges</p>
+      </div>
+      <button class="icon-btn traffic-close" id="traffic-close" type="button" aria-label="Close messages"><svg class="icon-glyph" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M3.5 3.5L10.5 10.5M10.5 3.5L3.5 10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+    </div>
+    <section class="traffic-detail" id="traffic-detail" aria-label="Selected exchange" hidden></section>
+    <ol class="traffic-list" id="traffic-list"></ol>
+    <div class="traffic-foot">
+      <button class="pill-btn" id="traffic-older" type="button" hidden>Older messages</button>
+      <p class="reason" id="traffic-status"></p>
+    </div>
+  </aside>
   <div class="stage-empty" id="stage-empty" hidden>
     <p class="stage-empty-title" id="stage-empty-title"></p>
     <p class="stage-empty-detail" id="stage-empty-detail"></p>

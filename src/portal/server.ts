@@ -9,6 +9,7 @@ import { isPlainCheckout } from "../checkout-update.js";
 import { PortalUpdater } from "./update.js";
 import { listPortalFolders } from "./folders.js";
 import { PORTAL_API, readPortalProfile } from "../portal-model.js";
+import { parsePortalTrafficCursor } from "../service.js";
 import {
   eventToPortalMessage,
   PortalStream,
@@ -16,6 +17,7 @@ import {
   type PortalStreamOptions
 } from "./stream.js";
 import {
+  hasPortalTrafficAccess,
   PORTAL_DATA_SECTIONS,
   resolvePackageRoot,
   resolveBuiltinThemesDir,
@@ -322,7 +324,8 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
     dataDir: options.dataDir,
     readPortal: portalView,
     ...options.streamOptions,
-    keeperMessages: allLoadedThemes.some(theme => theme.allowedData.has("keeper_messages"))
+    keeperMessages: allLoadedThemes.some(theme => theme.allowedData.has("keeper_messages")),
+    traffic: allLoadedThemes.some(theme => hasPortalTrafficAccess(theme.allowedData))
   });
 
   const actions = new PortalActions(options.dataDir, allowedActionsFor(activeTheme), undefined, undefined, undefined, undefined, runtime);
@@ -776,6 +779,81 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           }
           throw error;
         }
+        return;
+      }
+
+      if (rawPathname === "/api/v1/traffic") {
+        if (!hasPortalTrafficAccess(currentTheme.allowedData)) {
+          sendJson(res, 403, {
+            ok: false,
+            code: "undeclared_data",
+            message: "Theme does not declare access to traffic, rooms, keepers, and messages."
+          }, { "X-Portal-Theme": currentTheme.manifest.name });
+          return;
+        }
+        const limitRaw = parsedUrl.searchParams.get("limit");
+        let limit = DEFAULT_MESSAGE_LIMIT;
+        if (limitRaw !== null) {
+          const parsedLimit = parseStrictNonNegativeInt(limitRaw);
+          if (parsedLimit === null || parsedLimit < 1 || parsedLimit > MAX_MESSAGE_LIMIT) {
+            sendJson(res, 400, {
+              ok: false,
+              code: "invalid_input",
+              message: `limit must be between 1 and ${MAX_MESSAGE_LIMIT}.`
+            }, { "X-Portal-Theme": currentTheme.manifest.name });
+            return;
+          }
+          limit = parsedLimit;
+        }
+        const beforeRaw = parsedUrl.searchParams.get("before");
+        let before: string | undefined;
+        if (beforeRaw !== null) {
+          if (!parsePortalTrafficCursor(beforeRaw)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: "invalid_input",
+              message: "Malformed traffic cursor."
+            }, { "X-Portal-Theme": currentTheme.manifest.name });
+            return;
+          }
+          before = beforeRaw;
+        }
+        const roomIdRaw = parsedUrl.searchParams.get("room_id");
+        let roomId: string | undefined;
+        if (roomIdRaw !== null) {
+          if (roomIdRaw.length === 0 || roomIdRaw.length > 128 || roomIdRaw.includes("\0")) {
+            sendJson(res, 400, {
+              ok: false,
+              code: "invalid_input",
+              message: "Invalid room_id filter."
+            }, { "X-Portal-Theme": currentTheme.manifest.name });
+            return;
+          }
+          roomId = roomIdRaw;
+        }
+        const keeperInboxRaw = parsedUrl.searchParams.get("keeper_inbox");
+        let keeperInbox: string | undefined;
+        if (keeperInboxRaw !== null) {
+          if (!/^[0-9a-f]{64}$/.test(keeperInboxRaw)) {
+            sendJson(res, 400, {
+              ok: false,
+              code: "invalid_input",
+              message: "Invalid keeper_inbox filter."
+            }, { "X-Portal-Theme": currentTheme.manifest.name });
+            return;
+          }
+          keeperInbox = keeperInboxRaw;
+        }
+        const page = readPortalProfile(options.dataDir, service =>
+          service?.listPortalTraffic({ limit, before, room_id: roomId, keeper_inbox: keeperInbox }) ??
+          { items: [], has_more: false, next_before: null }
+        );
+        sendJson(res, 200, {
+          api: PORTAL_API,
+          items: page.items,
+          has_more: page.has_more,
+          next_before: page.next_before
+        }, { "X-Portal-Theme": currentTheme.manifest.name });
         return;
       }
 

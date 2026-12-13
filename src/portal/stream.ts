@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
-import type { KeeperConversationMessage, RoomEvent } from "../types.js";
-import type { PortalDataSection } from "./theme.js";
+import type { KeeperConversationMessage, PortalTrafficItem, RoomEvent } from "../types.js";
+import { hasPortalTrafficAccess, type PortalDataSection } from "./theme.js";
 
 export type PortalSnapshot = ReturnType<typeof readPortalSnapshot>;
 
@@ -31,6 +31,8 @@ export type PortalStreamEventKind =
   | "portal"
   | "message"
   | "keeper_message"
+  | "traffic"
+  | "traffic_removed"
   | "removed"
   | "reset";
 
@@ -45,6 +47,7 @@ export interface PortalStreamEnvelope {
 export interface PortalStreamOptions {
   dataDir: string;
   keeperMessages?: boolean;
+  traffic?: boolean;
   eventPollMs?: number;
   modelPollMs?: number;
   maxBuffer?: number;
@@ -148,6 +151,8 @@ export function eventMatchesAllowedData(
     case "needs": return allowedData.has("needs");
     case "message": return allowedData.has("messages");
     case "keeper_message": return allowedData.has("keeper_messages");
+    case "traffic":
+    case "traffic_removed": return hasPortalTrafficAccess(allowedData);
     case "removed": {
       const payload = event.payload as { kind?: PortalRemovedKind } | null;
       return payload?.kind ? allowedData.has(sectionForRemovedKind(payload.kind)) : false;
@@ -171,6 +176,7 @@ export class PortalStream {
   private lastPortal: unknown;
   private lastEventCursor: number | null = null;
   private keeperMessageCursor: number | null = null;
+  private trafficCursor: number | null = null;
   private readonly subscribers = new Set<Subscriber>();
   private eventTimer: NodeJS.Timeout | null = null;
   private modelTimer: NodeJS.Timeout | null = null;
@@ -240,7 +246,7 @@ export class PortalStream {
       } else {
         for (const buffered of this.ring) {
           if (buffered.rev > options.after) {
-            this.deliverToSubscriber(subscriber, buffered);
+            this.deliverToSubscriber(subscriber, buffered, true);
           }
         }
       }
@@ -284,6 +290,7 @@ export class PortalStream {
     this.diffPortal(false);
     this.lastEventCursor = snapshot.rev;
     this.refreshKeeperMessageCursor();
+    this.refreshTrafficCursor();
   }
 
   private startPolling(): void {
@@ -331,7 +338,7 @@ export class PortalStream {
       return;
     }
     const { sawEvents, overflowed } = this.drainRoomEvents();
-    if (overflowed || this.drainKeeperMessages()) {
+    if (overflowed || this.drainKeeperMessages() || this.drainTraffic()) {
       this.handleOverflow();
       return;
     }
@@ -342,7 +349,7 @@ export class PortalStream {
 
   private syncModelAndEvents(): void {
     const { overflowed } = this.drainRoomEvents();
-    if (overflowed || this.drainKeeperMessages()) {
+    if (overflowed || this.drainKeeperMessages() || this.drainTraffic()) {
       this.handleOverflow();
       return;
     }
@@ -409,12 +416,58 @@ export class PortalStream {
     return false;
   }
 
+  private refreshTrafficCursor(): void {
+    if (!this.options.traffic) return;
+    this.trafficCursor = readPortalProfile(this.options.dataDir, service => service?.getPortalTrafficCursor() ?? 0);
+  }
+
+  private drainTraffic(): boolean {
+    if (this.trafficCursor === null) return false;
+    const cursor = this.trafficCursor;
+    type TrafficEmit =
+      | { kind: "traffic"; item: PortalTrafficItem; animate: boolean }
+      | { kind: "traffic_removed"; id: string };
+    const result = readPortalProfile(this.options.dataDir, service => {
+      if (!service) return { overflow: false, cursor, events: [] as TrafficEmit[] };
+      const changes = service.listPortalTrafficChangesSince(cursor, this.maxBuffer + 1);
+      if (changes.length > this.maxBuffer) {
+        return { overflow: true, cursor, events: [] as TrafficEmit[] };
+      }
+      let nextCursor = cursor;
+      const events: TrafficEmit[] = [];
+      for (const change of changes) {
+        nextCursor = change.rev;
+        if (change.op === "remove") {
+          events.push({ kind: "traffic_removed", id: change.item_id });
+          continue;
+        }
+        const item = service.getPortalTrafficItem(change.item_id);
+        if (item) {
+          const animate = change.first_confirm_rev !== null && change.first_confirm_rev > cursor;
+          events.push({ kind: "traffic", item, animate });
+        }
+      }
+      return { overflow: false, cursor: nextCursor, events };
+    });
+    if (result.overflow) return true;
+    this.trafficCursor = result.cursor;
+    for (const entry of result.events) {
+      if (entry.kind === "traffic_removed") {
+        this.pushEvent("traffic_removed", { id: entry.id });
+      } else {
+        this.pushEvent("traffic", { item: entry.item, animate: entry.animate });
+      }
+    }
+    return false;
+  }
+
   private handleOverflow(): void {
     const snapshot = this.readSnapshotFn();
     this.lastSnapshot = snapshot;
     this.diffPortal(false);
     this.lastEventCursor = snapshot.rev;
     this.refreshKeeperMessageCursor();
+    this.refreshTrafficCursor();
     this.rev += 1;
     this.evictedUpToRev = this.rev;
     this.ring.length = 0;
@@ -516,10 +569,13 @@ export class PortalStream {
     };
   }
 
-  private deliverToSubscriber(subscriber: Subscriber, event: PortalStreamEnvelope): void {
+  private deliverToSubscriber(subscriber: Subscriber, event: PortalStreamEnvelope, isReplay = false): void {
     if (!eventMatchesAllowedData(event, subscriber.allowedData)) return;
+    const delivered = isReplay && event.kind === "traffic" && event.payload && typeof event.payload === "object"
+      ? { ...event, payload: { ...(event.payload as Record<string, unknown>), replay: true, animate: false } }
+      : event;
     try {
-      subscriber.onEvent(event);
+      subscriber.onEvent(delivered);
     } catch {
       // A broken consumer callback must not disrupt other subscribers or polling.
     }

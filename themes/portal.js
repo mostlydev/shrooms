@@ -210,12 +210,51 @@
     return Array.from(bySeq.values()).sort(function (left, right) { return left.seq - right.seq; });
   }
 
+  var TRAFFIC_ROUTE_RANK = { keeper_ask: 1, keeper_delivery: 2, visitor_reply: 3 };
+  var TRAFFIC_DELIVERY_RANK = { posted: 1, woken: 2, acknowledged: 3 };
+
+  function compareTrafficNewestFirst(left, right) {
+    if (left.event_seq !== right.event_seq) return right.event_seq - left.event_seq;
+    var leftRank = TRAFFIC_ROUTE_RANK[left.route_kind] || 0;
+    var rightRank = TRAFFIC_ROUTE_RANK[right.route_kind] || 0;
+    if (leftRank !== rightRank) return rightRank - leftRank;
+    if (left.id === right.id) return 0;
+    return left.id < right.id ? 1 : -1;
+  }
+
+  function pickMoreProgressedTraffic(existing, incoming) {
+    if (!existing) return incoming;
+    if (!incoming) return existing;
+    var prevRank = TRAFFIC_DELIVERY_RANK[existing.delivery_state] || 0;
+    var nextRank = TRAFFIC_DELIVERY_RANK[incoming.delivery_state] || 0;
+    if (prevRank > nextRank) return existing;
+    if (prevRank === nextRank && existing.acknowledged_at && !incoming.acknowledged_at) return existing;
+    return incoming;
+  }
+
+  function mergeTraffic(existing, incoming) {
+    var byId = new Map();
+    var lists = [existing || [], incoming || []];
+    for (var list = 0; list < lists.length; list++) {
+      for (var index = 0; index < lists[list].length; index++) {
+        var item = lists[list][index];
+        if (item && typeof item.id === "string" && item.id) {
+          byId.set(item.id, pickMoreProgressedTraffic(byId.get(item.id), item));
+        }
+      }
+    }
+    return Array.from(byId.values()).sort(compareTrafficNewestFirst);
+  }
+
   function emptyState() {
     return {
       launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
       sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       starting_keepers: [], message_body_limit: null,
-      keeper_arrivals: new Map(), keeper_dropped: new Set()
+      keeper_arrivals: new Map(), keeper_dropped: new Set(),
+      traffic: [], traffic_loaded: false, traffic_has_more: false, traffic_next_before: null,
+      traffic_seen: new Set(), traffic_motion_queue: [], traffic_error: null,
+      traffic_fetch_trackers: new Set()
     };
   }
 
@@ -265,6 +304,16 @@
     state.sets = snapshot.sets || [];
     state.shared_goals = snapshot.shared_goals || [];
     state.workers_problem = snapshot.workers_problem || null;
+    if (Array.isArray(state.traffic) && state.traffic.length) {
+      state.traffic = state.traffic.filter(function (item) {
+        return item && (!item.room_id || state.rooms.has(item.room_id));
+      });
+    }
+    if (Array.isArray(state.traffic_motion_queue) && state.traffic_motion_queue.length) {
+      state.traffic_motion_queue = state.traffic_motion_queue.filter(function (item) {
+        return item && (!item.room_id || state.rooms.has(item.room_id));
+      });
+    }
   }
 
   /** Replaces the entry with the same key in a list, or adds it, keeping the list's order. */
@@ -344,8 +393,51 @@
           if (state.keeper_arrivals.has(payload.alias)) state.keeper_arrivals.get(payload.alias).push(payload.message);
         }
         break;
+      case "traffic":
+        if (payload && payload.item && typeof payload.item.id === "string" && payload.item.id) {
+          var item = payload.item;
+          var firstSeen = !state.traffic_seen.has(item.id);
+          state.traffic_seen.add(item.id);
+          state.traffic = mergeTraffic(state.traffic, [item]);
+          if (state.traffic_fetch_trackers) {
+            state.traffic_fetch_trackers.forEach(function (tracker) {
+              tracker.removedIds.delete(item.id);
+              tracker.arrivals.set(item.id, pickMoreProgressedTraffic(tracker.arrivals.get(item.id), item));
+            });
+          }
+          var allowMotion = payload.replay !== true && payload.animate !== false;
+          if (firstSeen && allowMotion && item.routable === true) {
+            state.traffic_motion_queue.push(item);
+            if (state.traffic_motion_queue.length > 32) state.traffic_motion_queue.shift();
+          }
+        }
+        break;
+      case "traffic_removed":
+        if (payload && typeof payload.id === "string" && payload.id) {
+          state.traffic = (state.traffic || []).filter(function (entry) { return entry && entry.id !== payload.id; });
+          state.traffic_motion_queue = (state.traffic_motion_queue || []).filter(function (entry) { return entry && entry.id !== payload.id; });
+          if (state.traffic_fetch_trackers) {
+            state.traffic_fetch_trackers.forEach(function (tracker) {
+              tracker.removedIds.add(payload.id);
+              tracker.arrivals.delete(payload.id);
+            });
+          }
+        }
+        break;
       case "removed":
-        if (payload && payload.kind === "room") state.rooms.delete(payload.id);
+        if (payload && payload.kind === "room") {
+          state.rooms.delete(payload.id);
+          state.traffic = (state.traffic || []).filter(function (entry) { return entry && entry.room_id !== payload.id; });
+          state.traffic_motion_queue = (state.traffic_motion_queue || []).filter(function (entry) { return entry && entry.room_id !== payload.id; });
+          if (state.traffic_fetch_trackers) {
+            state.traffic_fetch_trackers.forEach(function (tracker) {
+              tracker.removedRooms.add(payload.id);
+              Array.from(tracker.arrivals.entries()).forEach(function (pair) {
+                if (pair[1] && pair[1].room_id === payload.id) tracker.arrivals.delete(pair[0]);
+              });
+            });
+          }
+        }
         if (payload && payload.kind === "keeper") {
           state.keepers.delete(payload.id);
           dropKeeperConversation(state, payload.id);
@@ -805,6 +897,7 @@
 
     // History is opt-in. Retain the legacy load and merge behaviour for other themes.
     var paging = Boolean(handlers && handlers.pagedHistory);
+    var trafficEnabled = Boolean(handlers && handlers.traffic);
     var historyEnds = new Map();
     var historyErrors = new Set();
     var recovery = new Map();
@@ -872,6 +965,78 @@
       if (typeof query === "string" && query.length) params.set("q", query);
       var suffix = params.toString();
       return get("/api/v1/folders" + (suffix ? "?" + suffix : ""));
+    }
+
+    var trafficEpoch = 0;
+
+    async function loadTraffic(options) {
+      var opts = options || {};
+      var params = new URLSearchParams();
+      if (opts.limit) params.set("limit", String(opts.limit));
+      if (opts.before) params.set("before", String(opts.before));
+      if (opts.room_id) params.set("room_id", String(opts.room_id));
+      if (opts.keeper_inbox) params.set("keeper_inbox", String(opts.keeper_inbox));
+      var suffix = params.toString();
+      var filtered = Boolean(opts.room_id || opts.keeper_inbox);
+      var tracker = null;
+      if (!filtered) {
+        if (!opts.append) {
+          trafficEpoch += 1;
+          state.traffic_fetch_trackers.clear();
+        }
+        tracker = {
+          epoch: trafficEpoch,
+          launch: state.launch,
+          arrivals: new Map(),
+          removedIds: new Set(),
+          removedRooms: new Set()
+        };
+        state.traffic_fetch_trackers.add(tracker);
+      }
+      var data;
+      try {
+        data = await get("/api/v1/traffic" + (suffix ? "?" + suffix : ""));
+      } catch (error) {
+        if (tracker) state.traffic_fetch_trackers.delete(tracker);
+        if (!filtered && tracker && !stopped && tracker.epoch === trafficEpoch && state.launch === tracker.launch) {
+          state.traffic_error = (error && error.message) || "Could not load message history.";
+          onChange(state);
+        }
+        throw error;
+      }
+      if (tracker) state.traffic_fetch_trackers.delete(tracker);
+      var items = Array.isArray(data && data.items) ? data.items : [];
+      if (!filtered && tracker) {
+        if (stopped || tracker.epoch !== trafficEpoch || state.launch !== tracker.launch) {
+          return { items: [], has_more: Boolean(state.traffic_has_more), next_before: state.traffic_next_before };
+        }
+        var kept = items.filter(function (entry) {
+          if (!entry || typeof entry.id !== "string") return false;
+          if (tracker.removedIds.has(entry.id)) return false;
+          if (entry.room_id && tracker.removedRooms.has(entry.room_id)) return false;
+          if (entry.room_id && state.rooms.size > 0 && !state.rooms.has(entry.room_id)) return false;
+          return true;
+        });
+        for (var index = 0; index < kept.length; index++) {
+          state.traffic_seen.add(kept[index].id);
+        }
+        var arrivalsList = Array.from(tracker.arrivals.values());
+        if (opts.append) {
+          state.traffic = mergeTraffic(state.traffic, mergeTraffic(kept, arrivalsList));
+        } else {
+          state.traffic = mergeTraffic(kept, arrivalsList);
+        }
+        state.traffic_loaded = true;
+        state.traffic_has_more = Boolean(data && data.has_more);
+        state.traffic_next_before = (data && typeof data.next_before === "string") ? data.next_before : null;
+        state.traffic_error = null;
+        onChange(state);
+      }
+      return {
+        items: items,
+        has_more: Boolean(data && data.has_more),
+        next_before: (data && typeof data.next_before === "string") ? data.next_before : null
+      };
     }
 
     var keeperLoads = new Map();
@@ -1001,7 +1166,16 @@
         var key = historyKey(kind, id);
         if (rows.length && !recovery.has(key)) recovery.set(key, rows[rows.length - 1].seq);
       }
+      if (trafficEnabled) {
+        trafficEpoch += 1;
+        state.traffic_fetch_trackers.clear();
+      }
       await loadSnapshot();
+      if (trafficEnabled) {
+        try { await loadTraffic({ limit: 50 }); } catch (error) {
+          // loadTraffic already recorded state.traffic_error and notified onChange.
+        }
+      }
       var opened = Array.from(state.messages.keys());
       for (var index = 0; index < opened.length; index++) {
         if (state.rooms.has(opened[index])) {
@@ -1091,6 +1265,11 @@
         return Boolean(seq && historyEnds.get(historyKey(kind, id)) !== seq);
       },
       loadFolders: loadFolders,
+      loadTraffic: loadTraffic,
+      traffic: function () { return state.traffic || []; },
+      trafficHasMore: function () { return Boolean(state.traffic_has_more); },
+      trafficNextBefore: function () { return state.traffic_next_before || null; },
+      takeTrafficMotion: function () { return (state.traffic_motion_queue || []).splice(0); },
       messages: function (roomId) { return state.messages.get(roomId) || []; },
       loadKeeperMessages: loadKeeperMessages,
       closeKeeperMessages: closeKeeperMessages,
@@ -1105,7 +1284,12 @@
     status("connecting");
     loadOffer().then(function (matched) {
       if (!matched || stopped) return;
-      return loadSnapshot().then(follow);
+      return loadSnapshot().then(function () {
+        if (trafficEnabled && !stopped) {
+          loadTraffic({ limit: 50 }).catch(function () { /* error recorded on state.traffic_error */ });
+        }
+        return follow();
+      });
     }).catch(function (error) {
       if (error && error.code === "theme_changed") return;
       if (!stopped) status("failed", error && error.message);
@@ -2633,6 +2817,7 @@
     workerLabelAcrossRooms: workerLabelAcrossRooms,
     needText: needText,
     mergeMessages: mergeMessages,
+    mergeTraffic: mergeTraffic,
     applySnapshot: applySnapshot,
     applyEvent: applyEvent,
     emptyState: emptyState,

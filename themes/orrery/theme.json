@@ -8,7 +8,7 @@
     "actions": []
   },
   "optional": {
-    "data": ["keeper_messages", "folders"],
+    "data": ["keeper_messages", "folders", "traffic"],
     "actions": [
       "blocker.answer",
       "blocker.confirm",
