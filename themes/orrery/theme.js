@@ -1398,6 +1398,7 @@
   }
 
   function selectMember(memberId) {
+    ui.reading = null;
     var selecting = ui.memberId !== memberId;
     ui.memberId = selecting ? memberId : null;
     render();
@@ -1543,11 +1544,13 @@
 
   /** The sheet's width now: what the operator chose, held within what this window allows. */
   function sheetWidth() {
+    if (ui.reading && ui.reading === composeView()) return sheetLimits().max;
     if (sheetWide === null) sheetWide = savedSheetWidth();
     return clampSheetWidth(sheetWide);
   }
 
   function setSheetWidth(value, save) {
+    ui.reading = null;
     sheetWide = clampSheetWidth(value);
     if (save) Portal.setPreference(SHEET_WIDTH_PREF, String(sheetWide));
     applySheetWidth();
@@ -4957,6 +4960,7 @@
     keep(button, key);
     button.addEventListener("click", function () {
       var opening = ui.inviteRoom !== room.id;
+      ui.reading = null;
       ui.inviteRoom = opening ? room.id : null;
       render();
       focusKey(opening ? "invite:mode" : key);
@@ -5142,14 +5146,161 @@
     });
   }
 
+  function readerButton(label, key, run) {
+    var button = el("button", "reader-button", label);
+    button.type = "button";
+    if (key) keep(button, key);
+    button.addEventListener("click", run);
+    return button;
+  }
+
+  function copyButton(value, key, label) {
+    var button = readerButton("Copy", key, async function () {
+      try {
+        await navigator.clipboard.writeText(value);
+        button.textContent = "Copied";
+      } catch (error) {
+        button.textContent = "Copy failed";
+      }
+    });
+    button.setAttribute("aria-label", label);
+    return button;
+  }
+
+  var openSnippet = null;
+
+  function codeLine(value, diff) {
+    var tone = diff && value.startsWith("+") ? " plus" : diff && value.startsWith("-") ? " minus" : "";
+    return el("span", "code-line" + tone, value);
+  }
+
+  // A native modal keeps keyboard navigation inside the reader. Only materialize
+  // one page of the block, even when searching the entire original snippet.
+  function inspectCode(lines, language, diff, key) {
+    var dialog = el("dialog", "snippet");
+    dialog.setAttribute("aria-label", language + " · " + lines.length + " lines");
+    var bar = el("div", "reader-bar");
+    var find = el("input", "snippet-find");
+    find.type = "search";
+    find.placeholder = "Find in block";
+    find.setAttribute("aria-label", find.placeholder);
+    var count = el("span", "snippet-count");
+    count.setAttribute("role", "status");
+    var pre = el("pre", "snippet-lines");
+    pre.setAttribute("tabindex", "0");
+    var page = 0, size = 200, hits = [], hit = -1;
+    var range = el("span", "snippet-count");
+    var back = readerButton("Previous", null, function () { page--; draw(); });
+    var next = readerButton("Next", null, function () { page++; draw(); });
+    var prevHit = readerButton("↑", null, function () { visit(-1); });
+    var nextHit = readerButton("↓", null, function () { visit(1); });
+    prevHit.setAttribute("aria-label", "Previous matching line");
+    nextHit.setAttribute("aria-label", "Next matching line");
+    function draw() {
+      var start = page * size;
+      var end = Math.min(start + size, lines.length);
+      back.disabled = !page;
+      next.disabled = end === lines.length;
+      range.textContent = (start + 1) + "–" + end + " of " + lines.length;
+      pre.textContent = "";
+      for (var i = start; i < end; i++) {
+        var line = codeLine(lines[i], diff);
+        line.setAttribute("data-line", String(i + 1));
+        if (hits[hit] === i) line.classList.add("match");
+        pre.appendChild(line);
+      }
+      pre.scrollTop = 0;
+      pre.querySelector(".match")?.scrollIntoView({ block: "center" });
+    }
+    function visit(delta) {
+      prevHit.disabled = nextHit.disabled = !hits.length;
+      if (hits.length) {
+        hit = (hit + delta + hits.length) % hits.length;
+        page = Math.floor(hits[hit] / size);
+      }
+      count.textContent = !find.value ? "" : hits.length ? (hit + 1) + "/" + hits.length : "No matches";
+      draw();
+    }
+    find.addEventListener("input", function () {
+      var needle = find.value.toLowerCase();
+      hits = [];
+      hit = -1;
+      if (needle) lines.forEach(function (row, i) { if (row.toLowerCase().includes(needle)) hits.push(i); });
+      visit(1);
+    });
+    find.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") { event.preventDefault(); visit(event.shiftKey ? -1 : 1); }
+    });
+    var wrap = readerButton("Wrap", null, function () {
+      wrap.setAttribute("aria-pressed", String(pre.classList.toggle("wrap")));
+    });
+    wrap.setAttribute("aria-pressed", "false");
+    var close = readerButton("Close", null, function () { dialog.close(); });
+    bar.append(el("strong", null, language), wrap, copyButton(lines.join("\n"), null, "Copy block"), close);
+    var search = el("div", "reader-bar");
+    search.append(find, count, prevHit, nextHit);
+    var footer = el("div", "reader-bar");
+    footer.append(back, range, next);
+    dialog.append(bar, search, pre, footer);
+    openSnippet = { dialog: dialog, view: composeView() };
+    dialog.addEventListener("keydown", function (event) { event.stopPropagation(); });
+    dialog.addEventListener("close", function () {
+      dialog.remove();
+      if (openSnippet?.dialog === dialog) { openSnippet = null; focusKey(key); }
+    });
+    doc.body.appendChild(dialog);
+    dialog.showModal();
+    visit(1);
+    find.focus();
+  }
+
+  function codePreview(block, key) {
+    var lines = block.text.split("\n");
+    var language = block.lang || "Code";
+    var diff = /^(diff|patch)$/i.test(language);
+    var box = el("div", "code-preview");
+    var bar = el("div", "reader-bar");
+    bar.appendChild(el("span", "code-language", language));
+    bar.appendChild(copyButton(block.text, key + ":copy", "Copy block"));
+    bar.appendChild(readerButton(lines.length > 5 ? "View all " + lines.length + " lines" : "Expand", key,
+      function () { inspectCode(lines, language, diff, key); }));
+    box.appendChild(bar);
+    var pre = keep(el("pre", "md-pre"), key + ":preview");
+    var code = el("code");
+    lines.slice(0, 5).forEach(function (line, i) {
+      if (i) code.appendChild(textNode("\n"));
+      code.appendChild(codeLine(line, diff));
+    });
+    pre.appendChild(code);
+    box.appendChild(pre);
+    return box;
+  }
+
+  function messageTable(rows, room, links) {
+    var scroller = el("div", "reader-table");
+    scroller.setAttribute("tabindex", "0");
+    var table = el("table");
+    rows.forEach(function (cells, index) {
+      var row = el("tr");
+      cells.forEach(function (parts) {
+        var cell = el(index ? "td" : "th");
+        inlineInto(cell, parts, room, links);
+        row.appendChild(cell);
+      });
+      table.appendChild(row);
+    });
+    scroller.appendChild(table);
+    return scroller;
+  }
+
   function messageBody(text, room, linkKey) {
     var body = el("div", "msg-body");
     var links = { key: linkKey || "", count: 0 };
-    Portal.markdown(text).forEach(function (block) {
+    Portal.markdown(text, { tables: true }).forEach(function (block, index) {
       if (block.type === "code") {
-        var pre = el("pre", "md-pre");
-        pre.appendChild(el("code", null, str(block.text)));
-        body.appendChild(pre);
+        body.appendChild(codePreview(block, linkKey + ":block:" + index));
+      } else if (block.type === "table") {
+        body.appendChild(keep(messageTable(block.rows, room, links), linkKey + ":table:" + index));
       } else if (block.type === "ul" || block.type === "ol") {
         var listEl = el(block.type, "md-list");
         if (block.start) listEl.setAttribute("start", String(block.start));
@@ -5177,9 +5328,7 @@
     return el("div", "msg" + (extra ? " " + extra : "") + (mine ? " is-human" : "") + (tone ? " tone-" + tone : ""));
   }
 
-  function messagesBlock(room) {
-    var messages = portal.messages(room.id);
-    var recent = messages.slice(-30);
+  function messagesBlock(room, recent) {
     var section = el("div", "room-messages");
     section.setAttribute("role", "region");
     section.setAttribute("aria-label", "Conversation");
@@ -5202,6 +5351,7 @@
         [from, to].filter(Boolean).join(" → "));
       meta.appendChild(who);
       meta.appendChild(el("span", "msg-time", clock(message.at)));
+      meta.appendChild(copyButton(str(message.body), "copy:" + room.id + ":" + message.seq, "Copy message"));
       bubble.appendChild(meta);
       bubble.appendChild(messageBody(str(message.body), room,
         typeof message.seq === "number" ? "msg-link:room:" + room.id + ":" + message.seq : ""));
@@ -5227,40 +5377,158 @@
       offset: anchor ? anchor.getBoundingClientRect().top - top : 0 };
   }
 
-  function renderRoomThread(room, position) {
-    var thread = ui.roomThread;
-    if (thread?.roomId !== room.id) {
-      thread = ui.roomThread = { roomId: room.id, seen: 0, jump: false, node: null };
+  // Keep offsets only for public rooms. A private thread is discarded on exit.
+  var readingPositions = new Map();
+
+  function saveReadingPosition(thread) {
+    if (!thread?.roomId || !thread.node) return;
+    var position = threadPosition(thread);
+    readingPositions.delete(thread.roomId);
+    if (thread.paused || thread.end || !position.pinned) {
+      readingPositions.set(thread.roomId, {
+        position: position, end: thread.end || thread.last, seen: thread.seen
+      });
+      if (readingPositions.size > 32) readingPositions.delete(readingPositions.keys().next().value);
     }
-    var wrapper = el("div", "room-thread");
-    var node = messagesBlock(room);
+  }
+
+  // A paused page owns its last sequence. New arrivals never evict the row
+  // being read. Only an explicit jump or a scroll to the live end follows.
+  function renderThread(room, alias, harness, position) {
+    var kind = room ? "rooms" : "keepers";
+    var id = room ? room.id : alias;
+    var view = composeView();
+    var thread = ui.roomThread;
+    if (thread?.view !== view) {
+      thread = ui.roomThread = { view: view, roomId: room?.id, seen: 0, node: null };
+      var saved = room && readingPositions.get(id);
+      if (saved && portal.messages(id).some(function (m) { return m.seq === saved.end; })) {
+        position = saved.position;
+        thread.paused = true;
+        thread.end = saved.end;
+        thread.seen = saved.seen;
+      }
+      if (room) readingPositions.delete(id);
+    }
+    function rows() { return room ? portal.messages(id) : portal.keeperMessages(id); }
+    var all = rows();
+    if (thread.paused && !thread.end && all.length) thread.end = all[all.length - 1].seq;
+    var newest = all[all.length - 1]?.seq || 0;
+    if (thread.jump) {
+      thread.paused = false;
+      thread.end = null;
+    } else if (!position.pinned && !thread.end) thread.end = thread.last;
+    if (thread.pageTop) position = { pinned: false, top: 0 };
+    var stop = thread.end ? all.findIndex(function (row) { return row.seq === thread.end; }) + 1 : all.length;
+    if (!stop) stop = all.length;
+    var start = Math.max(0, stop - 50);
+    var page = all.slice(start, stop);
+    thread.last = page[page.length - 1]?.seq || 0;
+    var wrapper = el("div", "room-thread" + (room ? "" : " keeper-thread"));
+    var bar = el("div", "reader-bar");
+    var node = room ? messagesBlock(room, page) : keeperTalkBlock(alias, harness, page);
+    var offsets = new Map();
+    if (thread.node && !thread.pageTop && !thread.jump) {
+      thread.node.querySelectorAll?.(".md-pre, .reader-table").forEach(function (item) {
+        if (item.scrollLeft) offsets.set(item.getAttribute("data-key"), item.scrollLeft);
+      });
+    }
     thread.node = node;
+    var pill = readerButton("", "new-messages", jump);
+    pill.setAttribute("title", "Jump to latest and resume following");
+    pill.className = "reader-button new-messages";
+    var follow = readerButton("", "reader-follow", function () {
+      if (thread.end || thread.paused || !atThreadEnd(node)) jump();
+      else { thread.paused = true; thread.end = thread.last; update(); }
+    });
+    function showPage(seq) {
+      if (thread !== ui.roomThread) return;
+      thread.end = seq;
+      thread.paused = true;
+      thread.pageTop = true;
+      render();
+      focusKey("room-messages");
+    }
+    var older = readerButton(thread.loading ? "Loading…" : thread.error ? "Retry older" : "Older", "reader-older", async function () {
+      var first = page[0]?.seq;
+      if (!first || thread.loading) return;
+      thread.paused = true;
+      thread.end = thread.last;
+      thread.loading = true;
+      thread.error = false;
+      older.disabled = true;
+      older.textContent = "Loading…";
+      try {
+        if (!start) await portal.loadOlder(kind, id);
+        if (ui.roomThread !== thread || thread.end !== page[page.length - 1].seq) return;
+        var history = rows();
+        var index = history.findIndex(function (row) { return row.seq === first; });
+        if (index > 0) { thread.loading = false; showPage(history[index - 1].seq); }
+      } catch (error) { thread.error = true; }
+      finally { thread.loading = false; scheduleRender(); }
+    });
+    older.disabled = Boolean(thread.loading || (!start && !portal.hasOlder?.(kind, id)));
+    var newer = readerButton("Newer", "reader-newer", function () {
+      showPage(all[Math.min(all.length, stop + 50) - 1].seq);
+    });
+    newer.disabled = stop >= all.length;
+    bar.appendChild(pill);
+    bar.appendChild(follow);
+    bar.appendChild(older);
+    bar.appendChild(newer);
+    bar.appendChild(readerButton(ui.reading === view ? "Restore" : "Expand", "reader-expand", function () {
+      ui.reading = ui.reading === view ? null : view;
+      render();
+      focusKey("reader-expand");
+    }));
+    wrapper.appendChild(bar);
+    if (portal.historyFailed?.(kind, id) || (room ? ui.messageErrors.has(id) : ui.keeperThreadState === "failed")) {
+      wrapper.appendChild(readerButton("History incomplete · Retry", "reader-retry", async function () {
+        try {
+          if (room) { await portal.loadMessages(id); ui.messageErrors.delete(id); ui.messagesLoaded.add(id); }
+          else { await portal.loadKeeperMessages(id); if (thread === ui.roomThread) ui.keeperThreadState = "loaded"; }
+        } catch (error) { /* Keep retry available. */ }
+        scheduleRender();
+      }));
+    }
     wrapper.appendChild(node);
-    var newest = Number(node.children[node.children.length - 1]?.getAttribute("data-message-seq") || 0);
-    var pill = el("button", "pill-btn new-messages", "New messages ↓");
-    pill.type = "button";
-    keep(pill, "new-messages");
-    wrapper.appendChild(pill);
     sheetBody.appendChild(wrapper);
 
-    function markRead() {
-      thread.seen = Math.max(thread.seen, newest);
-      pill.hidden = true;
+    function update() {
+      var paused = Boolean(thread.paused || thread.end);
+      follow.textContent = paused ? "Paused" : "Following";
+      follow.setAttribute("aria-label", paused ? "Resume at latest message" : "Pause live following");
+      follow.classList.toggle("paused", paused);
+      if (!paused) thread.seen = newest;
+      pill.hidden = newest <= thread.seen;
+      follow.hidden = !pill.hidden;
+      if (!pill.hidden) pill.textContent = all.filter(function (row) { return row.seq > thread.seen; }).length + " new ↓";
     }
     function jump() {
-      node.scrollTop = node.scrollHeight || 0;
-      markRead();
+      thread.jump = true;
+      render();
+      focusKey("room-messages");
     }
-    pill.addEventListener("click", function () { jump(); focusKey("room-messages"); });
-    node.addEventListener("scroll", function () { if (thread.node === node && atThreadEnd(node)) markRead(); });
-    if (position.pinned) jump();
+    node.addEventListener("scroll", function () {
+      if (thread.node !== node || thread.paused || thread !== ui.roomThread) return;
+      if (!atThreadEnd(node)) thread.end = thread.last;
+      else if (thread.last === newest) thread.end = null;
+      else if (node.scrollTop > thread.scroll && thread.scroll !== undefined) return jump();
+      thread.scroll = node.scrollTop;
+      update();
+    });
+    if (offsets.size) node.querySelectorAll?.(".md-pre, .reader-table").forEach(function (item) {
+      item.scrollLeft = offsets.get(item.getAttribute("data-key")) || 0;
+    });
+    if (position.pinned) node.scrollTop = node.scrollHeight || 0;
     else {
       var anchor = position.seq ? node.querySelector?.('[data-message-seq="' + position.seq + '"]') : null;
       node.scrollTop = anchor ? anchor.getBoundingClientRect().top - node.getBoundingClientRect().top - position.offset
         : position.seq ? 0 : position.top;
-      pill.hidden = newest <= thread.seen;
     }
-    thread.jump = false;
+    thread.scroll = node.scrollTop;
+    thread.jump = thread.pageTop = false;
+    update();
   }
 
   // Keeper conversation. An older shared client has no keeper threads; the view then keeps a quiet placeholder.
@@ -5297,21 +5565,16 @@
     reading.then(function () { settle("loaded"); }, function () { settle("failed"); });
   }
 
-  function bySeq(left, right) {
-    var a = typeof left.seq === "number" ? left.seq : 0;
-    var b = typeof right.seq === "number" ? right.seq : 0;
-    return a - b;
-  }
-
   /** The keeper's private conversation with the operator, oldest first. */
-  function keeperTalkBlock(alias, keeperHarness) {
-    var section = block("Conversation");
+  function keeperTalkBlock(alias, keeperHarness, messages) {
+    var section = keep(block("Conversation"), "room-messages");
+    section.classList.add("room-messages");
+    section.setAttribute("tabindex", "0");
     if (!keeperThreadsReady()) {
       section.appendChild(emptyNote(KEEPER_TALK_LATER));
       return section;
     }
     section.appendChild(el("p", "keeper-talk-scope", KEEPER_TALK_SCOPE));
-    var messages = list(portal.keeperMessages(alias)).filter(Boolean).slice().sort(bySeq);
     var failed = ui.keeperThread === alias && ui.keeperThreadState === "failed";
     if (failed) section.appendChild(el("p", "reason keeper-talk-error", KEEPER_TALK_FAILED));
     if (!messages.length) {
@@ -5331,6 +5594,8 @@
       var delivery = mine ? str(message.delivery) : "";
       if (delivery) when.appendChild(el("span", "msg-delivery" + (DELIVERY_WORDS[delivery] ? " is-" + delivery : ""), delivery));
       meta.appendChild(when);
+      meta.appendChild(copyButton(str(message.body), "copy:keeper:" + alias + ":" + message.seq, "Copy message"));
+      bubble.setAttribute("data-message-seq", String(message.seq));
       bubble.appendChild(meta);
       bubble.appendChild(messageBody(str(message.body), null,
         typeof message.seq === "number" ? "msg-link:keeper:" + alias + ":" + message.seq : ""));
@@ -5673,9 +5938,8 @@
     }
     if (name === "bottom") {
       clear();
-      if (ui.roomThread && ui.roomThread.list) {
+      if (ui.roomThread?.node) {
         ui.roomThread.jump = true;
-        ui.roomThread.follow = true;
         render();
       }
       return;
@@ -5700,6 +5964,7 @@
       var wanted = str(args).trim().toLowerCase();
       if (!wanted) {
         clear();
+        ui.reading = null;
         ui.inviteRoom = room.id;
         render();
         focusKey("invite:mode");
@@ -6028,7 +6293,13 @@
   function renderSheet() {
     var room = roomById(ui.roomId);
     var alias = room ? null : ui.keeperAlias;
-    var currentThread = room && ui.roomThread?.roomId === room.id ? ui.roomThread : null;
+    var view = composeView();
+    if (openSnippet && (openSnippet.view !== view || (!room && !data.keepers.has(alias)))) { openSnippet.dialog.close(); openSnippet = null; }
+    if (ui.reading !== view) ui.reading = null;
+    readingPositions.forEach(function (_, id) { if (!data.rooms.has(id)) readingPositions.delete(id); });
+    sheetEl.classList.toggle("reading", Boolean(ui.reading));
+    var currentThread = ui.roomThread?.view === view ? ui.roomThread : null;
+    if (!currentThread) saveReadingPosition(ui.roomThread);
     var position = threadPosition(currentThread);
     var toolsScroll = currentThread?.tools?.scrollTop || 0;
     var sheetScroll = currentThread ? sheetBody.scrollTop : 0;
@@ -6063,13 +6334,13 @@
       // Wide tools and narrow sheet reading positions are separate from the conversation.
       if (tools.children.length) sheetBody.appendChild(tools);
       tools.scrollTop = toolsScroll;
-      renderRoomThread(room, position);
+      renderThread(room, null, null, position);
       ui.roomThread.tools = tools;
       renderCompose(room, null);
       sheetBody.scrollTop = sheetScroll;
       return;
     }
-    ui.roomThread = null;
+    if (!alias) ui.roomThread = null;
     if (alias) {
       var keeper = data.keepers.get(alias) || null;
       sheetEl.setAttribute("aria-label", "Keeper " + alias);
@@ -6091,7 +6362,8 @@
         renameNote.setAttribute("role", "alert");
         sheetSub.appendChild(renameNote);
       }
-      sheetBody.appendChild(keeperTalkBlock(alias, keeper ? str(keeper.harness) : ""));
+      if (keeperThreadsReady()) renderThread(null, alias, keeper ? str(keeper.harness) : "", position);
+      else sheetBody.appendChild(keeperTalkBlock(alias, "", []));
       if (keeper && keeper.model) {
         var keeperModelSection = block("Model");
         keeperModelSection.appendChild(modelControlBlock(
@@ -6374,6 +6646,7 @@
   };
 
   var portal = Portal.connect({
+    pagedHistory: true,
     theme: "orrery",
     handoff: function () { return captureThemeHandoff(); },
     onChange: function (next) {

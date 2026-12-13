@@ -24,3 +24,9 @@ Orrery's chat surface mirrors `tt chat` (`src/cli/chat-format.ts`, `src/cli/chat
    - `/keeper message <alias> <text>` remains supported identically to `tt chat`, including for keeper aliases shadowed by a room member or broadcast word.
 2. **Clicking a member orb.** Selecting a member in the focus orbit (or narrow member list) inserts or appends `@<short-name> ` to the composer's leading mentions (deduped) so mouse and keyboard navigation stay one step from addressing multiple members.
 3. **Keeper sheet composer.** When a keeper sheet is open directly, plain text sends privately to that keeper via `keeper.message` without requiring an `@` prefix; `/go`, `/rooms`, and `/help` remain available.
+
+## Reading conversations
+
+Choose **Following** to pause, or scroll up to keep your place. **Older** and **Newer** page through the conversation. The unread count jumps to the latest message and resumes following. If a reconnect leaves a gap, use **History incomplete · Retry**. Private history belongs to the current keeper inbox and closes when you leave.
+
+**Expand** gives the conversation more space. **Restore** returns to the previous layout. Open a code block to wrap long lines, page through the source, or find matching lines with Enter and Shift+Enter. Escape closes the block. Copy on a message copies its original Markdown. Copy on a block copies just its contents.

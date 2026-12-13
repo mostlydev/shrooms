@@ -686,8 +686,18 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           sendJson(res, 400, { ok: false, code: "invalid_input", message: `limit must be between 1 and ${MAX_MESSAGE_LIMIT}.` });
           return;
         }
-        const conversation = readPortalProfile(options.dataDir, service => service?.readKeeperConversation(alias, limit) ?? { inbox: null, messages: [] });
-        sendJson(res, 200, { api: PORTAL_API, alias, ...conversation }, { "X-Portal-Theme": currentTheme.manifest.name });
+        const cursor = parsedUrl.searchParams.get("before");
+        const before = cursor === null ? undefined : parseStrictNonNegativeInt(cursor);
+        if (before === null || (before !== undefined && before < 1)) {
+          sendJson(res, 400, { ok: false, code: "invalid_input", message: "before must be a positive integer." });
+          return;
+        }
+        const conversation = readPortalProfile(options.dataDir, service =>
+          service?.readKeeperConversation(alias, limit + 1, before) ?? { inbox: null, messages: [] });
+        const hasMore = conversation.messages.length > limit;
+        const messages = conversation.messages.slice(-limit);
+        sendJson(res, 200, { api: PORTAL_API, alias, inbox: conversation.inbox, messages,
+          has_more: hasMore, next_before: hasMore ? messages[0]?.seq : null }, { "X-Portal-Theme": currentTheme.manifest.name });
         return;
       }
 

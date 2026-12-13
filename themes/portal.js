@@ -791,13 +791,78 @@
       var dropped = Array.from(state.keeper_dropped);
       state.keeper_dropped.clear();
       dropped.forEach(function (alias) {
-        if (openKeepers.has(alias) && state.keepers.has(alias)) loadKeeperMessages(alias).catch(function () {});
+        if (openKeepers.has(alias) && state.keepers.has(alias)) {
+          var key = historyKey("keepers", alias);
+          loadKeeperMessages(alias).catch(function () {
+            if (paging && openKeepers.has(alias) && historyKey("keepers", alias) === key) {
+              historyErrors.add(key);
+              onChange(state);
+            }
+          });
+        }
       });
+    }
+
+    // History is opt-in. Retain the legacy load and merge behaviour for other themes.
+    var paging = Boolean(handlers && handlers.pagedHistory);
+    var historyEnds = new Map();
+    var historyErrors = new Set();
+    var recovery = new Map();
+    function historyKey(kind, id) {
+      return JSON.stringify([kind, id, kind === "keepers" ? inboxOf(state.keepers.get(id)) : null]);
+    }
+
+    async function olderPage(kind, id, before) {
+      var path = "/api/v1/" + kind + "/" + encodeURIComponent(id) + "/messages?limit=200&before=" + before;
+      var page = await get(path);
+      if (kind === "keepers" && (!page.inbox || page.inbox !== inboxOf(state.keepers.get(id)) || page.alias !== id)) {
+        throw new Error("Keeper changed. Reopen the conversation.");
+      }
+      if (kind === "rooms" && page.room_id !== id) throw new Error("Room changed.");
+      if (!Array.isArray(page.messages) || page.messages.some(function (m) {
+        return !Number.isSafeInteger(m.seq) || m.seq >= before ||
+          (kind === "keepers" ? m.inbox !== page.inbox : m.room_id !== id);
+      }) || (page.has_more && !page.messages.length)) throw new Error("Invalid history page.");
+      return page;
+    }
+
+    async function loadOlder(kind, id) {
+      if (kind !== "rooms" && kind !== "keepers") throw new Error("Unknown conversation");
+      var key = historyKey(kind, id);
+      var threads = kind === "rooms" ? state.messages : state.keeper_messages;
+      var before = threads.get(id)?.[0]?.seq;
+      if (!before || historyEnds.get(key) === before) return;
+      var page = await olderPage(kind, id, before);
+      if (stopped || key !== historyKey(kind, id) || !threads.has(id) ||
+          (kind === "keepers" ? !openKeepers.has(id) : !state.rooms.has(id))) return;
+      var rows = mergeMessages(page.messages, threads.get(id));
+      if (!page.has_more) historyEnds.set(key, rows[0]?.seq);
+      threads.set(id, rows);
+      onChange(state);
+    }
+
+    // On a reset, follow decreasing cursors back to the previous high-water
+    // mark. Room event sequences include non-message events and can be sparse.
+    async function catchUp(kind, id, page, previous) {
+      var key = historyKey(kind, id);
+      var high = recovery.get(key) || previous?.[previous.length - 1]?.seq;
+      var chunks = [page.messages || []];
+      while (!stopped && high && page.has_more && page.messages[0]?.seq > high) {
+        page = await olderPage(kind, id, page.messages[0].seq);
+        if (key !== historyKey(kind, id) || (kind === "keepers" && !openKeepers.has(id))) return [];
+        chunks.push(page.messages);
+      }
+      if (!page.has_more && page.messages?.length) historyEnds.set(key, page.messages[0].seq);
+      recovery.delete(key);
+      historyErrors.delete(key);
+      return chunks.reverse().flat();
     }
 
     async function loadMessages(roomId, limit) {
       var data = await get("/api/v1/rooms/" + encodeURIComponent(roomId) + "/messages?limit=" + (limit || 50));
-      state.messages.set(roomId, mergeMessages(state.messages.get(roomId), data.messages || []));
+      var rows = paging ? await catchUp("rooms", roomId, data, state.messages.get(roomId)) : data.messages || [];
+      if (paging && !state.rooms.has(roomId)) return [];
+      state.messages.set(roomId, mergeMessages(state.messages.get(roomId), rows));
       onChange(state);
       return state.messages.get(roomId);
     }
@@ -831,8 +896,9 @@
       var arrivals = [];
       state.keeper_arrivals.set(alias, arrivals);
       var entry = { arrivals: arrivals, promise: null };
+      var previous = state.keeper_messages.get(alias);
       entry.promise = get("/api/v1/keepers/" + encodeURIComponent(alias) + "/messages?limit=" + (limit || 50))
-        .then(function (data) {
+        .then(async function (data) {
           if (state.keeper_arrivals.get(alias) !== arrivals || !openKeepers.has(alias)) return state.keeper_messages.get(alias) || [];
           var current = inboxOf(state.keepers.get(alias));
           var answered = inboxOf(data);
@@ -847,6 +913,12 @@
           }
           var mine = function (message) { return message && inboxOf(message) === answered; };
           var history = Array.isArray(data.messages) ? data.messages : [];
+          if (paging && answered) {
+            history = await catchUp("keepers", alias, data, previous);
+            if (state.keeper_arrivals.get(alias) !== arrivals || !openKeepers.has(alias) ||
+                inboxOf(state.keepers.get(alias)) !== answered) return [];
+            if (history.length) history = mergeMessages(state.keeper_messages.get(alias), history);
+          }
           state.keeper_messages.set(alias, mergeMessages(history.filter(mine), arrivals.filter(mine)));
           onChange(state);
           return state.keeper_messages.get(alias);
@@ -862,6 +934,10 @@
     /** Closes a keeper thread: it is no longer followed or read again, and its messages are let go. */
     function closeKeeperMessages(alias) {
       openKeepers.delete(alias);
+      var key = historyKey("keepers", alias);
+      historyEnds.delete(key);
+      historyErrors.delete(key);
+      recovery.delete(key);
       state.keeper_messages.delete(alias);
       state.keeper_arrivals.delete(alias);
     }
@@ -917,10 +993,25 @@
     /** After a reset the stream may have skipped messages, so conversations already opened are read again. */
     async function reload() {
       if (await checkThemeChanged()) return;
+      if (paging) {
+        state.messages.forEach(function (rows, id) { remember("rooms", id, rows); });
+        state.keeper_messages.forEach(function (rows, id) { remember("keepers", id, rows); });
+      }
+      function remember(kind, id, rows) {
+        var key = historyKey(kind, id);
+        if (rows.length && !recovery.has(key)) recovery.set(key, rows[rows.length - 1].seq);
+      }
       await loadSnapshot();
       var opened = Array.from(state.messages.keys());
       for (var index = 0; index < opened.length; index++) {
-        if (state.rooms.has(opened[index])) await loadMessages(opened[index]);
+        if (state.rooms.has(opened[index])) {
+          try { await loadMessages(opened[index]); }
+          catch (error) {
+            if (!paging) throw error;
+            historyErrors.add(historyKey("rooms", opened[index]));
+            onChange(state);
+          }
+        }
         else state.messages.delete(opened[index]);
       }
       // Every open thread is read again, whether or not anything was held for it.
@@ -928,7 +1019,11 @@
       var keepers = Array.from(openKeepers);
       for (var keeper = 0; keeper < keepers.length; keeper++) {
         if (!state.keepers.has(keepers[keeper])) { state.keeper_messages.delete(keepers[keeper]); continue; }
-        try { await loadKeeperMessages(keepers[keeper]); } catch (error) { state.keeper_messages.delete(keepers[keeper]); }
+        try { await loadKeeperMessages(keepers[keeper]); } catch (error) {
+          if (paging) historyErrors.add(historyKey("keepers", keepers[keeper]));
+          else state.keeper_messages.delete(keepers[keeper]);
+          onChange(state);
+        }
       }
       state.keeper_dropped.clear();
     }
@@ -989,6 +1084,12 @@
     var portal = {
       state: state,
       loadMessages: loadMessages,
+      loadOlder: loadOlder,
+      historyFailed: function (kind, id) { return historyErrors.has(historyKey(kind, id)); },
+      hasOlder: function (kind, id) {
+        var seq = (kind === "rooms" ? state.messages : state.keeper_messages).get(id)?.[0]?.seq;
+        return Boolean(seq && historyEnds.get(historyKey(kind, id)) !== seq);
+      },
       loadFolders: loadFolders,
       messages: function (roomId) { return state.messages.get(roomId) || []; },
       loadKeeperMessages: loadKeeperMessages,
@@ -2359,7 +2460,7 @@
    * A message as blocks: paragraphs, headings, lists, quotes and code. Single line breaks inside a
    * paragraph are kept, because chat messages are written that way.
    */
-  function markdown(source) {
+  function markdown(source, options) {
     var lines = text(source).replace(/\r\n?/g, "\n").split("\n");
     var blocks = [];
     var paragraph = [];
@@ -2384,6 +2485,26 @@
         continue;
       }
       if (!line.trim()) { flush(); continue; }
+      if (options?.tables && line.includes("|") && lines[index + 1]?.includes("|")) {
+        var cells = function (row) { return row.trim().replace(/^\||\|$/g, "").split("|").map(function (v) { return v.trim(); }); };
+        var header = cells(line);
+        var separators = cells(lines[index + 1]);
+        if (header.length === separators.length && separators.every(function (v) { return /^:?-{3,}:?$/.test(v); })) {
+          flush();
+          var rows = [header];
+          index++;
+          while (lines[index + 1]?.includes("|") && !MD_FENCE_RE.test(lines[index + 1])) {
+            var row = cells(lines[index + 1]);
+            if (row.length !== header.length) break;
+            rows.push(row);
+            index++;
+          }
+          blocks.push({ type: "table", rows: rows.map(function (r) {
+            return r.map(function (v) { return markdownInline(v); });
+          }) });
+          continue;
+        }
+      }
       var heading = MD_HEADING_RE.exec(line);
       if (heading) {
         flush();
