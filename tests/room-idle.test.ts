@@ -494,7 +494,8 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     const clock = new FakeClock();
     const { root, dataDir, roomDir, service, joinAgent, registerKeeper } = makeEnv(clock, { useSystemTransport: true });
     const serverDir = path.join(root, "sv");
-    fs.mkdirSync(serverDir, { recursive: true });
+    fs.mkdirSync(serverDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(serverDir, 0o700);
     const store = new ServerStore(path.join(serverDir, "server.sqlite"));
     cleanup.push(() => store.close());
 
@@ -666,7 +667,8 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
 
     // Wire up Server for transport outcome checks.
     const serverDir = path.join(root, "sv-fail");
-    fs.mkdirSync(serverDir, { recursive: true });
+    fs.mkdirSync(serverDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(serverDir, 0o700);
     const store = new ServerStore(path.join(serverDir, "server.sqlite"));
     cleanup.push(() => store.close());
     const adapter = new FakeAdapter("claude");
@@ -815,7 +817,8 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     const clock = new FakeClock();
     const { root, dataDir, roomDir, service, joinAgent, registerKeeper } = makeEnv(clock, { useSystemTransport: true });
     const serverDir = path.join(root, "sv-fence");
-    fs.mkdirSync(serverDir, { recursive: true });
+    fs.mkdirSync(serverDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(serverDir, 0o700);
     const store = new ServerStore(path.join(serverDir, "server.sqlite"));
     cleanup.push(() => store.close());
 
