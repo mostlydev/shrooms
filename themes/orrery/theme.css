@@ -783,7 +783,7 @@ button.orbit-label .orbit-title {
 .map-alert.is-blocker { --signal: var(--blocker); }
 .map-alert:not(.at-edge) {
   position: absolute;
-  z-index: 6;
+  z-index: 7;
   width: 34px;
   height: 34px;
   transform: translate(calc(var(--orb-d) * .38 - 17px + var(--glide-x, 0px)), calc(var(--orb-d) * -.38 - 17px + var(--glide-y, 0px)));
@@ -2030,7 +2030,10 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   z-index: var(--popover-z);
   pointer-events: none;
 }
-.fleet-overlays[hidden], body.is-focused .fleet-overlays { display: none; }
+.fleet-overlays.has-start-panel {
+  z-index: calc(var(--sheet-z) + 2);
+}
+.fleet-overlays[hidden], body.is-focused:not(.map-open) .fleet-overlays:not(.has-start-panel) { display: none; }
 .fleet-overlays > .keeper-open-panel,
 .fleet-overlays > .archive-panel {
   position: absolute;
@@ -2928,9 +2931,19 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .room-tabs .reader-button:first-child { margin-right: 0; }
 .room-tabs .reader-button:last-child { margin-left: auto; }
 .room-sheet-tools:has(> :only-child[hidden]) { display: none; }
-@media (min-width: 900px) {
-  body.map-open .stage { opacity: 1; transform: none; filter: none; pointer-events: auto; }
-  body.map-open .focus-layer { display: none; }
+body.is-focused.map-open .stage,
+body.map-open .stage { display: block; opacity: 1; transform: none; filter: none; pointer-events: auto; }
+body.map-open .focus-layer { display: none; }
+@keyframes focus-zoom-in {
+  from { opacity: 0; transform: scale(0.32); }
+  to { opacity: 1; transform: scale(1); }
+}
+.focus-layer.is-entering {
+  transform-origin: var(--focus-origin-x, 50%) var(--focus-origin-y, 50%);
+  animation: focus-zoom-in 210ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .focus-layer.is-entering { animation: none; }
 }
 .room-find {
   font-size: 12px;
@@ -2958,29 +2971,136 @@ body.has-world .orbit-group {
 body.has-world .orbit-group > .orbit-ring {
   display: none;
 }
-body.has-world .orbit-group .orbit-label.is-centered {
-  pointer-events: auto;
+/* Anchor wrapper keeps the 20px keeper diamond centered at (cx, cy) so spokes meet it directly,
+   while placing the visually joined [name | +] control group centered cleanly beneath the diamond. */
+body.has-world .orbit-anchor-stack {
+  position: absolute;
+  top: var(--center-y, 50%);
+  left: 50%;
+  z-index: 4;
+  pointer-events: none;
+}
+body.has-world .orbit-anchor-stack.is-keeper-anchor {
+  transform: translate(-50%, -10px);
+  display: inline-flex;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-start;
-  gap: 5px;
+  gap: 3px;
+}
+body.has-world .orbit-anchor-stack.is-unassigned-anchor {
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+}
+body.has-world .orbit-anchor-stack.is-unassigned-anchor.has-actionable-caption {
+  z-index: 6;
+}
+body.has-world .orbit-diamond-pin {
+  pointer-events: auto;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+body.has-world .orbit-control-pill {
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+}
+body.has-world .orbit-control-pill.has-inline-start {
+  background: rgba(8, 15, 25, 0.88);
+  border: 1px solid color-mix(in srgb, var(--patch-tone, #8ab3d6) 36%, rgba(148, 179, 210, 0.28));
+  box-shadow: 0 2px 10px rgba(3, 8, 16, 0.42);
+  overflow: hidden;
+}
+body.has-world .orbit-group .orbit-label.is-centered {
+  position: static;
+  top: auto;
+  left: auto;
+  transform: none;
+  pointer-events: auto;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
   height: auto;
-  min-width: 48px;
-  min-height: 48px;
-  padding: 0 8px 6px;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 8px;
   background: transparent;
   border: 0;
-  border-radius: 10px;
+  border-radius: 999px;
   color: var(--patch-tone, var(--accent));
 }
-/* Align the exact center of the 20px keeper diamond (top: 10px) onto (cx, cy) so spokes meet the diamond directly. */
-body.has-world .orbit-group.is-keeper .orbit-label.is-centered {
-  transform: translate(-50%, -10px);
+body.has-world .orbit-group div.orbit-label.is-centered {
+  pointer-events: none;
+}
+body.has-world .orbit-control-pill.has-inline-start .orbit-label.is-centered {
+  border-radius: 999px 0 0 999px;
+  padding: 2px 7px 2px 9px;
 }
 body.has-world .orbit-group.is-unassigned .orbit-label.is-centered {
-  padding: 4px 8px;
+  padding: 2px 8px;
+  min-height: 26px;
+}
+body.has-world .orbit-group.is-unassigned button.orbit-label.is-unassigned-action {
+  cursor: pointer;
   min-height: 32px;
-  transform: translate(-50%, -50%);
+  padding: 4px 10px;
+  border: 1px solid rgba(138, 179, 214, 0.34);
+  background: rgba(8, 15, 25, 0.88);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+body.has-world .orbit-group.is-unassigned button.orbit-label.is-unassigned-action:is(:hover, :focus-visible, .is-open) {
+  border-color: var(--accent);
+  background: rgba(20, 38, 60, 0.96);
+  color: #eef7ff;
+  outline: none;
+}
+body.has-world .orbit-group.is-unassigned button.orbit-label.is-unassigned-action:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+body.has-world .orbit-control-pill.has-inline-start .orbit-label.is-centered .orbit-title {
+  background: transparent;
+  padding: 0;
+}
+body.has-world .room-start-inline {
+  position: static;
+  pointer-events: auto;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 26px;
+  min-width: 24px;
+  min-height: 26px;
+  padding: 0 2px 0 0;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--patch-tone, #8ab3d6) 30%, rgba(148, 179, 210, 0.22));
+  border-radius: 0 999px 999px 0;
+  background: transparent;
+  color: var(--patch-tone, #cfe6fa);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease;
+}
+body.has-world .room-start-inline svg {
+  width: 11px;
+  height: 11px;
+}
+body.has-world .room-start-inline:is(:hover, :focus-visible, .is-open) {
+  background: rgba(24, 46, 72, 0.96);
+  color: #eef7ff;
+  outline: none;
+}
+body.has-world .room-start-inline:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+body.has-world .orbit-control-pill.has-inline-start .orbit-label.is-centered:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.keeper-sheet-start {
+  margin-left: 4px;
 }
 body.has-world .orbit-group .orbit-label.is-centered:is(:hover, :focus-visible) {
   background: rgba(14, 28, 46, 0.56);
@@ -3098,12 +3218,66 @@ body.has-world .room-orb.is-region-cap .orb-label {
 body.has-world.is-zoom-overview .region-cap-count { font-size: 11px; }
 body.has-world.is-zoom-overview .region-diamond-wrap { width: 16px; height: 16px; }
 body.has-world.is-zoom-overview .region-diamond { width: 9px; height: 9px; }
-body.has-world.is-zoom-overview .orbit-group.is-keeper .orbit-label.is-centered { transform: translate(-50%, -8px); }
+body.has-world.is-zoom-overview .orbit-anchor-stack.is-keeper-anchor { transform: translate(-50%, -8px); }
+body.has-world.is-zoom-overview .orbit-group .orbit-label.is-centered { min-height: 22px; }
+body.has-world.is-zoom-overview .room-start-inline { width: 22px; height: 22px; min-width: 22px; min-height: 22px; }
+body.has-world.is-zoom-overview .room-start-inline svg { width: 10px; height: 10px; }
 body.has-world.is-zoom-overview .orbit-group .orbit-label.is-centered .orbit-title { font-size: 11px; max-width: 96px; padding: 1px 4px; }
 body.has-world.is-zoom-overview .room-orb.is-region-cap .orb-label { font-size: 10px; max-width: 68px; padding: 0 4px; }
 body.has-world.is-zoom-overview .map-alert.is-region-alert:not(.at-edge) { width: 15px; height: 15px; min-width: 15px; min-height: 15px; }
 body.has-world.is-zoom-overview .map-alert.is-region-alert:not(.at-edge)::before { font-size: 9.5px; }
 body.has-world.is-zoom-far .room-orb.is-region-cap .orb-label { display: none; }
+body.has-world.is-zoom-far .room-start-inline { display: none; }
+@media (max-width: 899px) {
+  /* G50 narrow breakpoint: keep real Focus member targets or Map visible above the bottom sheet,
+     with an explicit Expand toggle for full-screen reading space. */
+  body.has-world.is-focused:not(.map-open):not(.sheet-expanded) .focus-layer {
+    display: block;
+    position: fixed;
+    top: var(--top-bar-h, 56px);
+    left: 0;
+    right: 0;
+    height: var(--focus-band-h, 38dvh);
+    z-index: var(--focus-z);
+  }
+  body.has-world.is-focused:not(.map-open):not(.sheet-expanded) .sheet {
+    top: calc(var(--top-bar-h, 56px) + var(--focus-band-h, 38dvh));
+    left: 0;
+    right: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 16px 16px 0 0;
+  }
+  body.has-world.map-open:not(.sheet-expanded) .sheet,
+  body.has-world.keeper-open:not(.sheet-expanded) .sheet {
+    top: 44dvh;
+    left: 0;
+    right: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 16px 16px 0 0;
+  }
+  body.has-world.sheet-expanded .sheet {
+    inset: 0;
+    border-radius: 0;
+  }
+  body.has-world .fleet-overlays.has-start-panel:not([hidden]) {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--sheet-z) + 2);
+    pointer-events: none;
+  }
+  body.has-world .room-start-panel {
+    position: fixed !important;
+    pointer-events: auto;
+    left: 12px !important;
+    right: 12px !important;
+    top: calc(var(--top-bar-h, 56px) + 12px) !important;
+    width: auto;
+    max-height: calc(100dvh - var(--top-bar-h, 56px) - 24px);
+    overflow-y: auto;
+    z-index: calc(var(--sheet-z) + 2);
+  }
+}
 body.has-world .room-orb.is-region-cap:is(:hover, :focus-visible) .region-cap-ring {
   background: #0e1c2e;
 }
