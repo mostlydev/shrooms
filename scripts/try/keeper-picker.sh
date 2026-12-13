@@ -88,7 +88,9 @@ What to look for:
   - ↓ then u: the last two rows read "Unregister try-stale?" and "y unregisters · any other key keeps it".
     Any key but y leaves "Kept try-stale." in the footer; y shows "Unregistered try-stale." and the row disappears.
   - u on try-live says "try-live is live; only an unreachable inbox can be removed here."
-  - Enter designates the selected inbox; /keeper then shows it. Esc closes without changing anything.
+  - Enter opens the impact preview (source -> destination, unreachable note, and any pending/in-flight keeper deliveries).
+    Only pressing y while the complete preview is visible designates the selected inbox; /keeper then shows it.
+    Esc cancels without changing anything. On a clipped/short panel (e.g. 40x10), the picker asks to resize and refuses y until resized tall enough to show the full preview.
   - Below 60 columns the title is "Keepers · 2", rows drop the harness, the footer reads
     "↑↓ · Enter set · u remove · Esc", and the blank row above the picker stays.
 Fail if:
