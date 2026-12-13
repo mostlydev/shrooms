@@ -212,7 +212,7 @@ export interface MessagePayload {
   resolves?: string;
   keeper_alias?: string;
   /** Event-time verified registered keeper attribution for authorized traffic views; never grants room designation. */
-  traffic_source_keeper?: { inbox: string; alias: string };
+  traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean };
 }
 
 export type InviteMode = "headless" | "pane";
@@ -1283,6 +1283,8 @@ export interface PortalTrafficItem {
   acknowledged_at: string | null;
   request_id: string | null;
   routable: boolean;
+  /** Event-time cross-group ownership: true if room was kept by a different keeper at event time, false if same/unassigned, null if unknown/legacy. */
+  cross_group: boolean | null;
 }
 
 export interface ListPortalTrafficInput {

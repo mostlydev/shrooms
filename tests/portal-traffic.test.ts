@@ -255,9 +255,9 @@ test("cross-group keeper ask and reply attribute event-time source/return withou
   const roomBEvents = service.getRecentRoomEvents({ room_id: roomB.room_id, limit: 10 });
   const askEvent = roomBEvents.find((e) => e.event_seq === asked.event_seq)!;
   expect(askEvent.payload?.keeper_alias).toBeUndefined();
-  expect(askEvent.payload?.traffic_source_keeper).toEqual({ inbox: inboxA, alias: "keeper-a" });
+  expect(askEvent.payload?.traffic_source_keeper).toEqual({ inbox: inboxA, alias: "keeper-a", cross_group: true });
 
-  // Traffic projects keeper A -> room B (NEVER keeper A -> keeper B).
+  // Traffic projects keeper A -> room B (NEVER keeper A -> keeper B) with event-time cross_group: true.
   const afterAsk = service.listPortalTraffic();
   expect(afterAsk.items).toHaveLength(1);
   expect(afterAsk.items[0]).toMatchObject({
@@ -267,7 +267,8 @@ test("cross-group keeper ask and reply attribute event-time source/return withou
     from: { kind: "keeper", inbox: inboxA, alias: "keeper-a" },
     to: { kind: "room", room_id: roomB.room_id, label: "beta" },
     delivery_state: "posted",
-    routable: true
+    routable: true,
+    cross_group: true
   });
   expect(JSON.stringify(afterAsk)).not.toContain(inboxB);
   expect(JSON.stringify(afterAsk)).not.toContain("secret-a-never-leak");
@@ -304,7 +305,8 @@ test("cross-group keeper ask and reply attribute event-time source/return withou
     to: { kind: "keeper", inbox: inboxA, alias: "keeper-a" },
     delivery_state: "woken",
     acknowledged_at: null,
-    routable: true
+    routable: true,
+    cross_group: true
   });
 
   // Late ACK upgrades the woken reply to acknowledged (and promotes the earlier queued reply too).
@@ -692,7 +694,7 @@ test("portal.js traffic state deduplicates live exchanges, updates late ACKs wit
     to: { kind: "keeper", inbox: "a".repeat(64), alias: "k1", label: "k1" },
     actor: "codex:1", summary: "B1: need review", body: "B1: need review",
     delivery_state: "woken", attempted_at: "2026-12-13T10:00:01Z", acknowledged_at: null,
-    request_id: null, routable: true
+    request_id: null, routable: true, cross_group: false
   };
 
   expect(Portal.applyEvent(state, { launch: "L1", rev: 2, kind: "traffic", payload: { item: wokenItem } })).toBe("applied");
@@ -857,16 +859,294 @@ test("preserves legacy alias-only room messages as non-routable history without 
     .run("ev-legacy-1", roomA.room_id, 1, "claude:old-k", "2026-12-13T09:00:00Z",
       JSON.stringify({ body: "Historical legacy keeper note", delivery_hint: "normal", keeper_alias: "legacy-k" }));
 
-  // Unfiltered history includes the authorized legacy row, marked routable: false with inbox: null.
+  // Unfiltered history includes the authorized legacy row, marked routable: false with inbox: null and unknown cross_group: null.
   const all = service.listPortalTraffic();
   expect(all.items).toHaveLength(1);
   expect(all.items[0]).toMatchObject({
     route_kind: "keeper_ask",
     from: { kind: "keeper", inbox: null, alias: "legacy-k", label: "legacy-k" },
     to: { kind: "room", room_id: roomA.room_id, label: "alpha" },
-    routable: false
+    routable: false,
+    cross_group: null
   });
 
   // Filtering by the current holder's opaque inbox MUST NOT match the legacy alias-only row!
   expect(service.listPortalTraffic({ keeper_inbox: currentInbox }).items).toEqual([]);
+
+  // Legacy keeper_deliveries row with NULL event-time keeper_alias keeps alias: null and label: "Keeper"
+  // even when keeper_inboxes holds the exact same session under a current alias.
+  const inboxRow = (service as unknown as {
+    db: { prepare: (sql: string) => { get: (...args: unknown[]) => { inbox_id: string } } };
+  }).db.prepare("SELECT inbox_id FROM keeper_inboxes WHERE alias = ?").get("legacy-k");
+  db.prepare(`INSERT INTO room_events (event_id, room_id, turn_id, event_type, from_agent_id, to_agent_id, created_at, payload_json)
+    VALUES (?, ?, ?, 'blocker_added', ?, NULL, ?, ?)`)
+    .run("ev-legacy-kd", roomA.room_id, 1, "codex:worker-a", "2026-12-13T09:05:00Z",
+      JSON.stringify({ blocker_id: "B99", body: "Legacy delivery notice" }));
+  const legacySeq = (service as unknown as {
+    db: { prepare: (sql: string) => { get: (...args: unknown[]) => { event_seq: number } } };
+  }).db.prepare("SELECT event_seq FROM room_events WHERE event_id = ?").get("ev-legacy-kd").event_seq;
+  db.prepare(`INSERT INTO keeper_deliveries (event_seq, token, room_id, inbox_id, agent_id, harness_session_id, host_id, transport, status, attempted_at, keeper_inbox, keeper_alias)
+    VALUES (?, 'tok-legacy-kd', ?, ?, 'claude:current-k', 'harness:current-k', ?, 'claude_inbox', 'woken', '2026-12-13T09:05:01Z', ?, NULL)`)
+    .run(legacySeq, roomA.room_id, inboxRow.inbox_id, HOST, currentInbox);
+  const legacyKd = service.getPortalTrafficItem(`kd:${legacySeq}`);
+  expect(legacyKd).toMatchObject({
+    id: `kd:${legacySeq}`,
+    to: { kind: "keeper", inbox: currentInbox, alias: null, label: "Keeper" },
+    routable: true,
+    cross_group: false
+  });
+});
+
+test("preserves event-time cross_group across room reassignment and emits SSE replay vs first-confirm vs woken->ACK vs removal accurately", async () => {
+  const { root, dataDir, service, makeRoomDir, wakes, advanceClock, setWakeOutcome } = makeFixture();
+  const dirA = makeRoomDir("alpha");
+  const dirB = makeRoomDir("beta");
+  const roomA = service.joinPath({ context_path: dirA, agent_id: "codex:worker-a" });
+  const roomB = service.joinPath({ context_path: dirB, agent_id: "codex:worker-b" });
+
+  const metaA = {
+    host_id: HOST, pid: 5801, process_started_at: "2026-12-13T10:00:00Z",
+    harness_session_id: "harness:keeper-a", harness_host_id: HOST, harness_pid: 5801,
+    harness_process_started_at: "2026-12-13T10:00:00Z"
+  };
+  const addrA = path.join(root, "keeper-a.sock");
+  service.registerKeeper({
+    alias: "keeper-a", agent_id: "claude:keeper-a",
+    endpoint: { ...metaA, transport: "claude_inbox", address: addrA, secret: "sa" }
+  });
+  service.setRoomKeeper({ room_id: roomA.room_id, agent_id: "human:wojtek", alias: "keeper-a" });
+
+  const metaB = {
+    host_id: HOST, pid: 5802, process_started_at: "2026-12-13T10:00:00Z",
+    harness_session_id: "harness:keeper-b", harness_host_id: HOST, harness_pid: 5802,
+    harness_process_started_at: "2026-12-13T10:00:00Z"
+  };
+  service.registerKeeper({
+    alias: "keeper-b", agent_id: "claude:keeper-b",
+    endpoint: { ...metaB, transport: "claude_inbox", address: path.join(root, "keeper-b.sock"), secret: "sb" }
+  });
+  service.setRoomKeeper({ room_id: roomB.room_id, agent_id: "human:wojtek", alias: "keeper-b" });
+
+  // 1. Cross-group ask while roomB is tended by keeper-b -> cross_group: true.
+  const crossAsk = await service.askRoom({
+    room_id: roomB.room_id, agent_id: "claude:keeper-a", process_metadata: metaA,
+    to: "room", body: "Cross-group before reassignment"
+  });
+  expect(service.getPortalTrafficItem(`ka:${crossAsk.event_seq}`)?.cross_group).toBe(true);
+
+  // Reassign roomB from keeper-b to keeper-a: historical item MUST remain cross_group: true!
+  service.setRoomKeeper({ room_id: roomB.room_id, agent_id: "human:wojtek", alias: "keeper-a" });
+  expect(service.getPortalTrafficItem(`ka:${crossAsk.event_seq}`)?.cross_group).toBe(true);
+
+  // New ask from keeper-a to roomB (now kept by keeper-a) -> cross_group: false!
+  advanceClock();
+  const sameGroupAsk = await service.askRoom({
+    room_id: roomB.room_id, agent_id: "claude:keeper-a", process_metadata: metaA,
+    to: "room", body: "Same-group after reassignment"
+  });
+  expect(service.getPortalTrafficItem(`ka:${sameGroupAsk.event_seq}`)?.cross_group).toBe(false);
+
+  // Unassigned room asked by keeper-a -> cross_group: false (no badge for unassigned).
+  const dirC = makeRoomDir("gamma");
+  const roomC = service.joinPath({ context_path: dirC, agent_id: "codex:worker-c" });
+  advanceClock();
+  const unassignedAsk = await service.askRoom({
+    room_id: roomC.room_id, agent_id: "claude:keeper-a", process_metadata: metaA,
+    to: "room", body: "Ask into unassigned room"
+  });
+  expect(service.getPortalTrafficItem(`ka:${unassignedAsk.event_seq}`)?.cross_group).toBe(false);
+
+  // 2. Pre-baseline woken delivery + pre-baseline queued delivery, then start portal stream.
+  setWakeOutcome(() => "steered");
+  service.addBlocker({ room_id: roomA.room_id, agent_id: "codex:worker-a", body: "Already woken blocker" });
+  await service.flushWakes(roomA.room_id);
+  const wokenToken = extractAckToken(wakes[wakes.length - 1]!.text);
+
+  setWakeOutcome(() => "queued");
+  service.addBlocker({ room_id: roomA.room_id, agent_id: "codex:worker-a", body: "Queued blocker awaiting first ACK" });
+  await service.flushWakes(roomA.room_id);
+  const queuedToken = extractAckToken(wakes[wakes.length - 1]!.text);
+
+  const { portal, port, host, token } = await startPortal(dataDir);
+  const sse = await connectSse(port, host, token);
+  cleanups.push(() => sse.close());
+  const revBefore = portal.stream.currentRev;
+
+  // Late ACK on already-woken blocker -> SSE traffic with animate: false (status update only, no motion!).
+  advanceClock();
+  service.acknowledgeNativeDelivery({
+    token: wokenToken, agent_id: "claude:keeper-a",
+    harness_session_id: metaA.harness_session_id, host_id: HOST
+  });
+  portal.stream.syncNow();
+  const wokenAckEnv = await sse.waitFor((env) =>
+    env.kind === "traffic" && (env.payload as { item: PortalTrafficItem }).item.summary.includes("Already woken blocker")
+  );
+  expect((wokenAckEnv.payload as { animate: boolean; item: PortalTrafficItem })).toMatchObject({
+    animate: false,
+    item: { delivery_state: "acknowledged" }
+  });
+
+  // First ACK on queued blocker -> SSE traffic with animate: true (first confirmation!).
+  advanceClock();
+  service.acknowledgeNativeDelivery({
+    token: queuedToken, agent_id: "claude:keeper-a",
+    harness_session_id: metaA.harness_session_id, host_id: HOST
+  });
+  portal.stream.syncNow();
+  const queuedAckEnv = await sse.waitFor((env) =>
+    env.kind === "traffic" && (env.payload as { item: PortalTrafficItem }).item.summary.includes("Queued blocker awaiting first ACK")
+  );
+  expect((queuedAckEnv.payload as { animate: boolean; item: PortalTrafficItem })).toMatchObject({
+    animate: true,
+    item: { delivery_state: "acknowledged" }
+  });
+
+  // Reconnect with after=revBefore receives buffered traffic marked replay: true, animate: false!
+  const replayEvents: PortalStreamEnvelope[] = [];
+  const unsubReplay = portal.stream.subscribe({
+    after: revBefore,
+    launch: portal.stream.launch,
+    allowedData: resolveBuiltinThemeByName("orrery").allowedData,
+    onEvent: (env) => replayEvents.push(env)
+  });
+  unsubReplay();
+  const replayedQueued = replayEvents.find((env) =>
+    env.kind === "traffic" && (env.payload as { item: PortalTrafficItem }).item.summary.includes("Queued blocker awaiting first ACK")
+  );
+  expect(replayedQueued).toBeTruthy();
+  expect(replayedQueued!.payload).toMatchObject({ replay: true, animate: false });
+
+  // Unregister keeper-a -> emits traffic_removed for deleted keeper_deliveries so connected clients drop them.
+  const deletedId = (queuedAckEnv.payload as { item: PortalTrafficItem }).item.id;
+  service.unregisterKeeper({
+    alias: "keeper-a", agent_id: "claude:keeper-a",
+    host_id: HOST, harness_session_id: metaA.harness_session_id
+  });
+  portal.stream.syncNow();
+  const removedEnv = await sse.waitFor((env) =>
+    env.kind === "traffic_removed" && (env.payload as { id: string }).id === deletedId
+  );
+  expect(removedEnv.payload).toEqual({ id: deletedId });
+});
+
+test("connected portal.js drops deleted rows on empty GET, merges monotonically during in-flight GET, preserves lower-seq arrivals, suppresses replay/status-update motion, and reports initial GET failure", async () => {
+  const scriptPath = path.resolve(process.cwd(), "themes/portal.js");
+  const code = fs.readFileSync(scriptPath, "utf8");
+  const storage = new Map<string, string>([["rooms.portal.token", "tok-1"]]);
+
+  const deferredTraffic: Array<{
+    resolve: (res: { status: number; ok: boolean; headers: { get: (k: string) => string | null }; json: () => Promise<unknown> }) => void;
+    reject: (err: Error) => void;
+  }> = [];
+  let failNextTraffic = false;
+
+  const fetchMock = (url: string) => {
+    if (url === "/api/v1/meta") {
+      return Promise.resolve({
+        status: 200, ok: true, headers: { get: () => "orrery" },
+        json: async () => ({ theme: { name: "orrery", uses: { actions: [] }, optional: { actions: [] } }, catalogue: { actions: [] }, themes: [] })
+      });
+    }
+    if (url === "/api/v1/snapshot") {
+      return Promise.resolve({
+        status: 200, ok: true, headers: { get: () => "orrery" },
+        json: async () => ({ launch: "L1", rev: 1, rooms: [{ id: "r1", name: "alpha" }], keepers: [{ alias: "k1", inbox: "a".repeat(64) }] })
+      });
+    }
+    if (url.startsWith("/api/v1/traffic")) {
+      if (failNextTraffic) {
+        failNextTraffic = false;
+        return Promise.resolve({
+          status: 500, ok: false, headers: { get: () => "orrery" },
+          json: async () => ({ ok: false })
+        });
+      }
+      return new Promise((resolve, reject) => { deferredTraffic.push({ resolve, reject }); });
+    }
+    if (url.startsWith("/api/v1/events")) {
+      return new Promise(() => { /* hold SSE open cleanly */ });
+    }
+    return Promise.reject(new Error(`Unexpected fetch ${url}`));
+  };
+
+  const sandbox: Record<string, unknown> = {
+    globalThis: {},
+    Map, Set, Array, Object, Number, String, Boolean, Date, Math, JSON, Error, RegExp, URLSearchParams, Promise,
+    crypto: { getRandomValues: (arr: Uint8Array) => arr.fill(3) },
+    sessionStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v); },
+      removeItem: (k: string) => { storage.delete(k); }
+    },
+    fetch: fetchMock,
+    setTimeout, clearTimeout
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(code, sandbox);
+  const Portal = sandbox.RoomsPortal as {
+    connect: (handlers: Record<string, unknown>) => {
+      state: Record<string, unknown>;
+      loadTraffic: (opts?: Record<string, unknown>) => Promise<unknown>;
+      takeTrafficMotion: () => PortalTrafficItem[];
+      stop: () => void;
+    };
+    applyEvent: (s: Record<string, unknown>, env: Record<string, unknown>) => string;
+  };
+
+  // First test failed initial GET -> sets traffic_error and leaves traffic_loaded false.
+  failNextTraffic = true;
+  const conn = Portal.connect({ traffic: true, theme: "orrery", onChange: () => {}, onStatus: () => {} });
+  cleanups.push(() => conn.stop());
+  await new Promise((r) => setTimeout(r, 25));
+  expect(conn.state.traffic_loaded).toBe(false);
+  expect(conn.state.traffic_error).toBe("HTTP 500");
+
+  const mkItem = (seq: number, state: "woken" | "acknowledged"): PortalTrafficItem => ({
+    id: `kd:${seq}`, event_seq: seq, route_kind: "keeper_delivery", cursor: `${seq}:keeper_delivery:kd:${seq}`,
+    at: "2026-12-13T10:00:00Z", updated_at: "2026-12-13T10:00:01Z",
+    room_id: "r1", event_type: "blocker_added",
+    from: { kind: "room", room_id: "r1", label: "alpha" },
+    to: { kind: "keeper", inbox: "a".repeat(64), alias: "k1", label: "k1" },
+    actor: "codex:1", summary: `Item ${seq}`, body: `Item ${seq}`,
+    delivery_state: state, attempted_at: "2026-12-13T10:00:01Z",
+    acknowledged_at: state === "acknowledged" ? "2026-12-13T10:01:00Z" : null,
+    request_id: null, routable: true, cross_group: false
+  });
+
+  // Start an in-flight GET /api/v1/traffic.
+  const load1 = conn.loadTraffic({ limit: 50 });
+  expect(deferredTraffic).toHaveLength(1);
+
+  // While GET is in flight: SSE delivers ACK for kd:90 (animate: false), a lower-seq live confirmation kd:10 (animate: true),
+  // a replayed backlog item kd:50 (replay: true, animate: false), and deletes kd:70 via traffic_removed.
+  Portal.applyEvent(conn.state, { launch: "L1", rev: 2, kind: "traffic", payload: { item: mkItem(90, "acknowledged"), animate: false } });
+  Portal.applyEvent(conn.state, { launch: "L1", rev: 3, kind: "traffic", payload: { item: mkItem(10, "woken"), animate: true } });
+  Portal.applyEvent(conn.state, { launch: "L1", rev: 4, kind: "traffic", payload: { item: mkItem(50, "woken"), replay: true, animate: false } });
+  Portal.applyEvent(conn.state, { launch: "L1", rev: 5, kind: "traffic_removed", payload: { id: "kd:70" } });
+
+  // Only kd:10 (first live confirmation) should have queued motion; neither status-update kd:90 nor replay kd:50 animates!
+  expect(conn.takeTrafficMotion().map((i) => i.id)).toEqual(["kd:10"]);
+
+  // Delayed GET now resolves with stale woken kd:90 and already-removed kd:70.
+  deferredTraffic.shift()!.resolve({
+    status: 200, ok: true, headers: { get: () => "orrery" },
+    json: async () => ({ items: [mkItem(90, "woken"), mkItem(70, "woken")], has_more: false, next_before: null })
+  });
+  await load1;
+
+  const afterMerge = conn.state.traffic as PortalTrafficItem[];
+  // kd:90 must stay acknowledged (no rollback to woken), kd:10 lower-seq arrival preserved, kd:70 NOT resurrected!
+  expect(afterMerge.map((i) => `${i.id}:${i.delivery_state}`)).toEqual(["kd:90:acknowledged", "kd:50:woken", "kd:10:woken"]);
+  expect(conn.state.traffic_loaded).toBe(true);
+  expect(conn.state.traffic_error).toBeNull();
+
+  // Subsequent empty GET drops all deleted rows (even when maxLoadedSeq === 0).
+  const load2 = conn.loadTraffic({ limit: 50 });
+  deferredTraffic.shift()!.resolve({
+    status: 200, ok: true, headers: { get: () => "orrery" },
+    json: async () => ({ items: [], has_more: false, next_before: null })
+  });
+  await load2;
+  expect(conn.state.traffic).toEqual([]);
 });

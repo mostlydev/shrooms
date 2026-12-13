@@ -702,6 +702,7 @@
   var composeScopeNote = byId("compose-scope-note");
   var trafficBtn = byId("traffic-btn");
   var trafficLayerEl = byId("traffic-layer");
+  var trafficPreviewEl = byId("traffic-preview");
   var trafficPanelEl = byId("traffic-panel");
   var trafficHeadingEl = byId("traffic-heading");
   var trafficSubEl = byId("traffic-sub");
@@ -807,8 +808,10 @@
     trafficOpen: false,
     trafficInspectId: null,
     trafficInspectOpener: null,
+    trafficHoverId: null,
     trafficUnread: 0,
     trafficLoadingOlder: false,
+    trafficRetrying: false,
     trafficLoadError: "",
     trafficPackets: [],
     trafficRaf: null
@@ -7488,6 +7491,19 @@
       returnFromNeeds();
       return;
     }
+    if (ui.trafficHoverId && !ui.trafficOpen) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      var dismissedHover = ui.trafficHoverId;
+      ui.trafficHoverId = null;
+      ui.trafficPackets.forEach(function (pkt) {
+        if (pkt.item && pkt.item.id === dismissedHover) {
+          pkt.paused = false;
+          if (pkt.el) pkt.el.classList.remove("is-paused");
+        }
+      });
+      renderTrafficPreview();
+      return;
+    }
     if (ui.trafficOpen) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       if (ui.trafficInspectId) {
@@ -7575,13 +7591,7 @@
   }
 
   function isCrossGroupExchange(item) {
-    if (!item || !item.room_id) return false;
-    var room = roomById(item.room_id);
-    var kEnd = trafficKeeperEndpoint(item);
-    if (!room || !room.keeper || !kEnd || !kEnd.inbox) return false;
-    var roomKeeper = data.keepers.get(room.keeper.alias);
-    if (!roomKeeper || !roomKeeper.inbox) return false;
-    return roomKeeper.inbox !== kEnd.inbox;
+    return Boolean(item && item.cross_group === true);
   }
 
   function resolveTrafficAnchors(item) {
@@ -7605,6 +7615,43 @@
       : { from: roomPt, to: keeperPt };
   }
 
+  function renderTrafficPreview() {
+    if (!trafficPreviewEl) return;
+    if (!ui.trafficHoverId || ui.trafficOpen) {
+      trafficPreviewEl.hidden = true;
+      trafficPreviewEl.textContent = "";
+      return;
+    }
+    var pkt = ui.trafficPackets.find(function (entry) { return entry && entry.item && entry.item.id === ui.trafficHoverId; });
+    var item = pkt ? pkt.item : null;
+    if (!item) {
+      ui.trafficHoverId = null;
+      trafficPreviewEl.hidden = true;
+      trafficPreviewEl.textContent = "";
+      return;
+    }
+    trafficPreviewEl.hidden = false;
+    trafficPreviewEl.textContent = "";
+    var route = trafficEndpointText(item.from) + " → " + trafficEndpointText(item.to);
+    trafficPreviewEl.appendChild(el("p", "traffic-preview-route", route));
+    var metaParts = [
+      "#" + item.event_seq,
+      trafficEventLabel(item),
+      trafficDeliveryLabel(item)
+    ];
+    if (isCrossGroupExchange(item)) metaParts.push("cross-group");
+    trafficPreviewEl.appendChild(el("p", "traffic-preview-meta", metaParts.join(" · ")));
+    trafficPreviewEl.appendChild(el("p", "traffic-preview-body", item.summary || item.body || "(no text)"));
+    trafficPreviewEl.appendChild(el("p", "traffic-preview-hint", "Click or press Enter to pin full detail"));
+    var vp = viewport();
+    var pxX = parseFloat(pkt.el && pkt.el.style && pkt.el.style.left) || (vp.w / 2);
+    var pxY = parseFloat(pkt.el && pkt.el.style && pkt.el.style.top) || (vp.h / 2);
+    var left = Math.max(12, Math.min(vp.w - 300, pxX + 18));
+    var top = Math.max(64, Math.min(vp.h - 150, pxY - 12));
+    trafficPreviewEl.style.left = px(left);
+    trafficPreviewEl.style.top = px(top);
+  }
+
   function clearTrafficPackets() {
     if (ui.trafficRaf !== null && typeof root.cancelAnimationFrame === "function") {
       root.cancelAnimationFrame(ui.trafficRaf);
@@ -7614,6 +7661,8 @@
       if (pkt.el && pkt.el.parentNode) pkt.el.parentNode.removeChild(pkt.el);
     });
     ui.trafficPackets = [];
+    ui.trafficHoverId = null;
+    renderTrafficPreview();
   }
 
   function removeTrafficPacket(pkt) {
@@ -7695,13 +7744,30 @@
     btn.title = routeDesc;
     btn.appendChild(el("span", "traffic-packet-dot"));
     var pkt = { item: item, el: btn, elapsed: 0, lastTick: 0, paused: false };
-    btn.addEventListener("mouseenter", function () { pkt.paused = true; btn.classList.add("is-paused"); });
-    btn.addEventListener("mouseleave", function () { pkt.paused = false; });
-    btn.addEventListener("focus", function () { pkt.paused = true; btn.classList.add("is-paused"); });
-    btn.addEventListener("blur", function () { pkt.paused = false; });
+    var showPreview = function () {
+      pkt.paused = true;
+      btn.classList.add("is-paused");
+      btn.setAttribute("aria-describedby", "traffic-preview");
+      ui.trafficHoverId = pkt.item.id;
+      renderTrafficPreview();
+    };
+    var hidePreview = function () {
+      pkt.paused = false;
+      btn.removeAttribute("aria-describedby");
+      if (ui.trafficHoverId === pkt.item.id) {
+        ui.trafficHoverId = null;
+        renderTrafficPreview();
+      }
+    };
+    btn.addEventListener("mouseenter", showPreview);
+    btn.addEventListener("mouseleave", hidePreview);
+    btn.addEventListener("focus", showPreview);
+    btn.addEventListener("blur", hidePreview);
     btn.addEventListener("click", function (event) {
       if (event && typeof event.stopPropagation === "function") event.stopPropagation();
-      inspectTraffic(item.id, "traffic-btn");
+      ui.trafficHoverId = null;
+      renderTrafficPreview();
+      inspectTraffic(pkt.item.id, "traffic-btn");
     });
     trafficLayerEl.appendChild(btn);
     positionTrafficPacket(pkt, 0);
@@ -7718,13 +7784,24 @@
       var latest = trafficItems();
       var byIdMap = new Map();
       latest.forEach(function (entry) { if (entry && entry.id) byIdMap.set(entry.id, entry); });
+      var keptPackets = [];
       ui.trafficPackets.forEach(function (pkt) {
         var updated = byIdMap.get(pkt.item.id);
-        if (updated) {
-          pkt.item = updated;
-          if (pkt.el) pkt.el.classList.toggle("is-acknowledged", updated.delivery_state === "acknowledged");
+        if (!updated) {
+          if (pkt.el && pkt.el.parentNode) pkt.el.parentNode.removeChild(pkt.el);
+          if (ui.trafficHoverId === pkt.item.id) ui.trafficHoverId = null;
+          return;
         }
+        pkt.item = updated;
+        if (pkt.el) pkt.el.classList.toggle("is-acknowledged", updated.delivery_state === "acknowledged");
+        keptPackets.push(pkt);
       });
+      ui.trafficPackets = keptPackets;
+      if (ui.trafficPackets.length === 0 && ui.trafficRaf !== null && typeof root.cancelAnimationFrame === "function") {
+        root.cancelAnimationFrame(ui.trafficRaf);
+        ui.trafficRaf = null;
+      }
+      renderTrafficPreview();
     }
     var fresh = portal.takeTrafficMotion();
     if (!fresh.length) {
@@ -7746,6 +7823,8 @@
   function openTrafficPanel(inspectId, openerKey) {
     ui.trafficOpen = true;
     ui.trafficUnread = 0;
+    ui.trafficHoverId = null;
+    renderTrafficPreview();
     if (inspectId !== undefined) {
       ui.trafficInspectId = inspectId;
       ui.trafficInspectOpener = openerKey || null;
@@ -7886,10 +7965,39 @@
 
     if (trafficListEl) {
       trafficListEl.textContent = "";
+      var initialError = ui.trafficLoadError || data.traffic_error;
       if (items.length === 0) {
-        var empty = el("li", "traffic-empty",
-          "No confirmed keeper–room exchanges yet. Private operator conversations stay in the keeper sheet.");
-        trafficListEl.appendChild(empty);
+        if (initialError) {
+          var errItem = el("li", "traffic-empty traffic-empty-error");
+          errItem.appendChild(el("p", "traffic-error-msg", "Could not load message history (" + initialError + ")."));
+          var retryBtn = el("button", "pill-btn", ui.trafficRetrying ? "Retrying…" : "Retry");
+          retryBtn.type = "button";
+          retryBtn.disabled = ui.trafficRetrying;
+          keep(retryBtn, "traffic-retry");
+          retryBtn.addEventListener("click", function (event) {
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            if (ui.trafficRetrying || !portal || typeof portal.loadTraffic !== "function") return;
+            ui.trafficRetrying = true;
+            ui.trafficLoadError = "";
+            renderTrafficUi();
+            portal.loadTraffic({ limit: 50 }).then(function () {
+              ui.trafficRetrying = false;
+              renderTrafficUi();
+            }).catch(function (error) {
+              ui.trafficRetrying = false;
+              ui.trafficLoadError = error && error.message ? error.message : "Could not load message history.";
+              renderTrafficUi();
+            });
+          });
+          errItem.appendChild(retryBtn);
+          trafficListEl.appendChild(errItem);
+        } else if (data.traffic_loaded === false) {
+          trafficListEl.appendChild(el("li", "traffic-empty", "Loading confirmed keeper–room exchanges…"));
+        } else {
+          var empty = el("li", "traffic-empty",
+            "No confirmed keeper–room exchanges yet. Private operator conversations stay in the keeper sheet.");
+          trafficListEl.appendChild(empty);
+        }
       } else {
         items.forEach(function (item) {
           var li = el("li", "traffic-item");

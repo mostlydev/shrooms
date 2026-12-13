@@ -3295,7 +3295,7 @@ export class TalkingStickService {
     // "known" lets a non-member send (role notices); "visitor" also leaves a
     // member's presence untouched, since asking is not taking part.
     sender: "member" | "known" | "visitor" = "member",
-    link: { request_id?: string; in_reply_to?: string; keeper_alias?: string; traffic_source_keeper?: { inbox: string; alias: string } } = {}): {
+    link: { request_id?: string; in_reply_to?: string; keeper_alias?: string; traffic_source_keeper?: { inbox: string; alias: string; cross_group?: boolean } } = {}): {
     event_seq: number; event_id: string; created_at: string; wake_target_ids: AgentId[]; held?: HeldRecipient[];
   } {
     // Validated by sendMessage before the transaction: checking a stored
@@ -4082,10 +4082,14 @@ export class TalkingStickService {
           resolves: blocker.blocker_id, deduplicated: true, wake_target_ids: [] };
       }
       const sourceKeeper = this.verifiedRegisteredKeeper(input);
+      const designatedAtResolve = this.designatedKeeper(input.room_id);
+      const resolveCrossGroup = sourceKeeper
+        ? Boolean(designatedAtResolve && this.keeperConversationInbox(designatedAtResolve) !== sourceKeeper.inbox)
+        : false;
       const sent = this.sendMessageLocked({ ...input, attachments, resolves: blocker.blocker_id },
         body, deliveryHint, timestamp, "visitor", {
           keeper_alias: keeperAlias,
-          ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias } } : {})
+          ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias, cross_group: resolveCrossGroup } } : {})
         });
       this.db.prepare(`UPDATE room_blockers SET closed_at = ?, closed_by_agent_id = ?, resolution_event_seq = ? WHERE id = ?`)
         .run(timestamp, input.agent_id, sent.event_seq, blocker.blocker_id.slice(1));
@@ -5433,13 +5437,17 @@ export class TalkingStickService {
       while (taken.get(requestId)) requestId = newDeliveryToken();
       const designatedAlias = this.verifiedKeeperAlias(room.room_id, input);
       const sourceKeeper = this.verifiedRegisteredKeeper(input);
+      const designatedAtAsk = this.designatedKeeper(room.room_id);
+      const askCrossGroup = sourceKeeper
+        ? Boolean(designatedAtAsk && this.keeperConversationInbox(designatedAtAsk) !== sourceKeeper.inbox)
+        : false;
       const sent = this.sendMessageLocked({
         agent_id: input.agent_id, room_id: room.room_id, body,
         ...(recipients.length === 1 ? { to_agent_id: recipients[0] } : { to_agent_ids: recipients })
       }, body, "normal", timestamp, "visitor", {
         request_id: requestId,
         keeper_alias: designatedAlias,
-        ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias } } : {})
+        ...(sourceKeeper ? { traffic_source_keeper: { inbox: sourceKeeper.inbox, alias: sourceKeeper.alias, cross_group: askCrossGroup } } : {})
       });
       const returnAddr = this.normalizeVisitorReturnAddress(input.agent_id, input.return_address);
       const returnKeeper = sourceKeeper && this.matchesKeeperReturnEndpoint(sourceKeeper.row, returnAddr) ? sourceKeeper : null;
@@ -5532,13 +5540,17 @@ export class TalkingStickService {
           request.return_host_id === hostId
           ? { inbox: request.return_keeper_inbox, alias: request.return_keeper_alias ?? null }
           : null;
+        const designatedAtReply = boundReturnKeeper ? this.designatedKeeper(request.room_id) : undefined;
+        const replyCrossGroup = boundReturnKeeper
+          ? (designatedAtReply && this.keeperConversationInbox(designatedAtReply) !== boundReturnKeeper.inbox ? 1 : 0)
+          : null;
         this.db.prepare(`INSERT OR IGNORE INTO visitor_reply_deliveries (
           request_id, event_seq, room_id, requester_agent_id, transport, token,
-          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`).run(
+          harness_session_id, host_id, status, created_at, keeper_inbox, keeper_alias, cross_group
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`).run(
           request.request_id, sent.event_seq, request.room_id, request.requester_agent_id,
           request.return_transport, token, sessionId, hostId, timestamp,
-          boundReturnKeeper?.inbox ?? null, boundReturnKeeper?.alias ?? null
+          boundReturnKeeper?.inbox ?? null, boundReturnKeeper?.alias ?? null, replyCrossGroup
         );
         this.wakeRooms.add(request.room_id);
         const queued = this.getVisitorReplyDeliveryRow(request.request_id, sent.event_seq);
@@ -5770,8 +5782,7 @@ export class TalkingStickService {
     ).get());
   }
 
-  private static readonly PORTAL_TRAFFIC_CTE = `
-    WITH traffic_rows AS (
+  private static readonly PORTAL_TRAFFIC_KA_SELECT = `
       SELECT
         'ka:' || e.event_seq AS id,
         e.event_seq AS event_seq,
@@ -5795,7 +5806,12 @@ export class TalkingStickService {
         'posted' AS delivery_status,
         NULL AS attempted_at,
         NULL AS acknowledged_at,
-        json_extract(e.payload_json, '$.request_id') AS request_id
+        json_extract(e.payload_json, '$.request_id') AS request_id,
+        CASE
+          WHEN json_type(e.payload_json, '$.traffic_source_keeper.cross_group') = 'true' THEN 1
+          WHEN json_type(e.payload_json, '$.traffic_source_keeper.cross_group') = 'false' THEN 0
+          ELSE NULL
+        END AS cross_group
       FROM room_events e
       JOIN path_rooms r ON r.room_id = e.room_id AND r.archived_at IS NULL
       WHERE e.event_seq > 0
@@ -5804,7 +5820,9 @@ export class TalkingStickService {
           json_extract(e.payload_json, '$.traffic_source_keeper.inbox') IS NOT NULL
           OR json_extract(e.payload_json, '$.keeper_alias') IS NOT NULL
         )
-      UNION ALL
+  `;
+
+  private static readonly PORTAL_TRAFFIC_KD_SELECT = `
       SELECT
         'kd:' || d.event_seq AS id,
         d.event_seq AS event_seq,
@@ -5817,13 +5835,7 @@ export class TalkingStickService {
         e.created_at AS created_at,
         e.payload_json AS payload_json,
         d.keeper_inbox AS keeper_inbox,
-        COALESCE(
-          d.keeper_alias,
-          (SELECT ki.alias FROM keeper_inboxes ki
-            WHERE ki.inbox_id = d.inbox_id AND ki.agent_id = d.agent_id
-              AND ki.harness_session_id = d.harness_session_id AND ki.host_id = d.host_id
-            LIMIT 1)
-        ) AS keeper_alias,
+        d.keeper_alias AS keeper_alias,
         d.inbox_id AS inbox_id,
         d.agent_id AS delivery_agent_id,
         d.harness_session_id AS delivery_session_id,
@@ -5831,7 +5843,8 @@ export class TalkingStickService {
         CASE WHEN d.acknowledged_at IS NOT NULL THEN 'acknowledged' ELSE 'woken' END AS delivery_status,
         d.attempted_at AS attempted_at,
         d.acknowledged_at AS acknowledged_at,
-        json_extract(e.payload_json, '$.request_id') AS request_id
+        json_extract(e.payload_json, '$.request_id') AS request_id,
+        0 AS cross_group
       FROM keeper_deliveries d
       JOIN room_events e ON e.event_seq = d.event_seq AND e.room_id = d.room_id
       JOIN path_rooms r ON r.room_id = d.room_id AND r.archived_at IS NULL
@@ -5840,7 +5853,9 @@ export class TalkingStickService {
         AND d.digest_boot IS NULL
         AND e.event_type IN ('message_sent', 'blocker_added', 'blocker_withdrawn', 'goal_closed', 'worker_held', 'room_reopened', 'room_resumed')
         AND (d.status = 'woken' OR (d.acknowledged_at IS NOT NULL AND d.status != 'failed'))
-      UNION ALL
+  `;
+
+  private static readonly PORTAL_TRAFFIC_VR_SELECT = `
       SELECT
         'vr:' || vrd.request_id || ':' || vrd.event_seq AS id,
         vrd.event_seq AS event_seq,
@@ -5861,7 +5876,8 @@ export class TalkingStickService {
         CASE WHEN vrd.acknowledged_at IS NOT NULL THEN 'acknowledged' ELSE 'woken' END AS delivery_status,
         vrd.attempted_at AS attempted_at,
         vrd.acknowledged_at AS acknowledged_at,
-        vrd.request_id AS request_id
+        vrd.request_id AS request_id,
+        vrd.cross_group AS cross_group
       FROM visitor_reply_deliveries vrd
       JOIN visitor_requests vr ON vr.request_id = vrd.request_id AND vr.room_id = vrd.room_id
       JOIN room_events e ON e.event_seq = vrd.event_seq AND e.room_id = vrd.room_id
@@ -5870,6 +5886,15 @@ export class TalkingStickService {
         AND vrd.keeper_inbox IS NOT NULL
         AND e.event_type = 'message_sent'
         AND (vrd.status = 'woken' OR (vrd.acknowledged_at IS NOT NULL AND vrd.status != 'failed'))
+  `;
+
+  private static readonly PORTAL_TRAFFIC_CTE = `
+    WITH traffic_rows AS (
+      ${TalkingStickService.PORTAL_TRAFFIC_KA_SELECT}
+      UNION ALL
+      ${TalkingStickService.PORTAL_TRAFFIC_KD_SELECT}
+      UNION ALL
+      ${TalkingStickService.PORTAL_TRAFFIC_VR_SELECT}
     )
   `;
 
@@ -5895,6 +5920,7 @@ export class TalkingStickService {
       attempted_at: string | null;
       acknowledged_at: string | null;
       request_id: string | null;
+      cross_group: number | null;
     },
     roomNameCache: Map<string, string>
   ): PortalTrafficItem {
@@ -5946,7 +5972,8 @@ export class TalkingStickService {
       attempted_at: row.attempted_at,
       acknowledged_at: row.acknowledged_at,
       request_id: typeof row.request_id === "string" ? row.request_id : null,
-      routable: Boolean(resolvedInbox)
+      routable: Boolean(resolvedInbox),
+      cross_group: row.cross_group === 1 ? true : row.cross_group === 0 ? false : null
     };
   }
 
@@ -6009,23 +6036,43 @@ export class TalkingStickService {
     ).get()?.rev ?? 0;
   }
 
-  listPortalTrafficChangesSince(afterRev: number, limit: number): Array<{ rev: number; item_id: string }> {
+  listPortalTrafficChangesSince(afterRev: number, limit: number): Array<{
+    rev: number; item_id: string; op: "upsert" | "remove"; first_confirm_rev: number | null;
+  }> {
     if (!this.hasTrafficAttributionSchema()) return [];
     const bounded = Math.min(Math.max(limit, 1), 1001);
-    return this.db.prepare<[number, number], { rev: number; item_id: string }>(
-      "SELECT rev, item_id FROM traffic_revisions WHERE rev > ? ORDER BY rev ASC LIMIT ?"
+    return this.db.prepare<[number, number], {
+      rev: number; item_id: string; op: "upsert" | "remove"; first_confirm_rev: number | null;
+    }>(
+      "SELECT rev, item_id, op, first_confirm_rev FROM traffic_revisions WHERE rev > ? ORDER BY rev ASC LIMIT ?"
     ).all(afterRev, bounded);
   }
 
+  /** Indexed primary-key lookup for a single traffic item ID (avoids scanning the full UNION ALL CTE). */
   getPortalTrafficItem(itemId: string): PortalTrafficItem | null {
     if (!this.hasTrafficAttributionSchema()) return null;
     type RawTrafficRow = Parameters<TalkingStickService["mapPortalTrafficRow"]>[0];
-    const row = this.db.prepare<[string], RawTrafficRow>(`
-      ${TalkingStickService.PORTAL_TRAFFIC_CTE}
-      SELECT * FROM traffic_rows
-      WHERE id = ?
-      LIMIT 1
-    `).get(itemId);
+    let row: RawTrafficRow | undefined;
+    const ka = /^ka:([1-9][0-9]*)$/.exec(itemId);
+    if (ka) {
+      row = this.db.prepare<[number], RawTrafficRow>(
+        `${TalkingStickService.PORTAL_TRAFFIC_KA_SELECT} AND e.event_seq = ? LIMIT 1`
+      ).get(Number(ka[1]));
+    } else {
+      const kd = /^kd:([1-9][0-9]*)$/.exec(itemId);
+      if (kd) {
+        row = this.db.prepare<[number], RawTrafficRow>(
+          `${TalkingStickService.PORTAL_TRAFFIC_KD_SELECT} AND d.event_seq = ? LIMIT 1`
+        ).get(Number(kd[1]));
+      } else {
+        const vr = /^vr:([A-Za-z0-9_-]{1,64}):([1-9][0-9]*)$/.exec(itemId);
+        if (vr) {
+          row = this.db.prepare<[string, number], RawTrafficRow>(
+            `${TalkingStickService.PORTAL_TRAFFIC_VR_SELECT} AND vrd.request_id = ? AND vrd.event_seq = ? LIMIT 1`
+          ).get(vr[1]!, Number(vr[2]));
+        }
+      }
+    }
     if (!row) return null;
     return this.mapPortalTrafficRow(row, new Map());
   }
