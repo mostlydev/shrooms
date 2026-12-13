@@ -30,3 +30,13 @@ Orrery's chat surface mirrors `tt chat` (`src/cli/chat-format.ts`, `src/cli/chat
 Choose **Following** to pause, or scroll up to keep your place. **Older** and **Newer** page through the conversation. The unread count jumps to the latest message and resumes following. If a reconnect leaves a gap, use **History incomplete · Retry**. Private history belongs to the current keeper inbox and closes when you leave.
 
 **Expand** gives the conversation more space. **Restore** returns to the previous layout. Open a code block to wrap long lines, page through the source, or find matching lines with Enter and Shift+Enter. Escape closes the block. Copy on a message copies its original Markdown. Copy on a block copies just its contents.
+
+## Reading the clearing
+
+Each round cap represents one room. The marks identify harnesses and the arcs show status. **Find room** lists rooms with their keepers. Standalone rooms appear under **No keeper**. On dense maps focus a cap to read the task.
+
+Select a room name to read the conversation or a harness mark to inspect that member. **Mention** edits the draft. Use **Members** to see the full roster, activity and controls. On desktop, **Focus** brings the named members around one room and **Map** returns to the clearing. On phones the same targets are grouped under each keeper.
+
+Numbered alerts and edge buttons open the corresponding pending decisions. Back restores the previous room, draft and selection. Escape dismisses any confirmation or editor first. Show all includes informational items and alerts without a room. On a phone the edge list scrolls horizontally.
+
+After a room resumes, **Keep** acknowledges one blocker for review and leaves its question open. **Answer** resolves it. Withdrawal stays separate and requires a joined member and a reason.
