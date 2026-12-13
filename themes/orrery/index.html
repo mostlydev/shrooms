@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
+  <meta name="color-scheme" content="dark">
   <title>shrooms · Orrery</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/themes/orrery/theme.css">
@@ -55,6 +55,13 @@
 
   <nav id="map-edges" aria-label="Rooms needing attention outside the view"></nav>
   <main class="stage" id="stage" aria-label="Keepers and their rooms"></main>
+  <div class="camera-controls" id="camera-controls" role="group" aria-label="Map camera" hidden>
+    <button class="camera-btn" id="camera-zoom-out" type="button" aria-label="Zoom out" title="Zoom out (-)">−</button>
+    <span class="camera-zoom-readout" id="camera-zoom-readout" aria-live="polite">100%</span>
+    <button class="camera-btn" id="camera-zoom-in" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+    <button class="camera-btn camera-fit-btn" id="camera-fit" type="button" aria-label="Fit map to view" title="Fit map (0)">Fit</button>
+  </div>
+  <div class="overlap-chooser" id="overlap-chooser" role="menu" aria-label="Choose room" hidden></div>
   <div class="traffic-layer" id="traffic-layer" aria-label="Live room and keeper exchanges"></div>
   <section class="traffic-preview" id="traffic-preview" role="region" aria-label="Exchange preview" aria-live="polite" hidden></section>
   <aside class="traffic-panel" id="traffic-panel" aria-labelledby="traffic-heading" hidden>

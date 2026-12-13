@@ -249,7 +249,7 @@
   function emptyState() {
     return {
       launch: null, rev: 0, operator: null, portal: null, needs: [], rooms: new Map(), archived_rooms: [], keepers: new Map(), workers: new Map(),
-      sets: [], shared_goals: [], workers_problem: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
+      sets: [], shared_goals: [], workers_problem: null, world: null, messages: new Map(), keeper_messages: new Map(), keeper_menu: [],
       starting_keepers: [], message_body_limit: null,
       keeper_arrivals: new Map(), keeper_dropped: new Set(),
       traffic: [], traffic_loaded: false, traffic_has_more: false, traffic_next_before: null,
@@ -304,6 +304,7 @@
     state.sets = snapshot.sets || [];
     state.shared_goals = snapshot.shared_goals || [];
     state.workers_problem = snapshot.workers_problem || null;
+    state.world = snapshot.world && typeof snapshot.world === "object" ? snapshot.world : null;
     if (Array.isArray(state.traffic) && state.traffic.length) {
       state.traffic = state.traffic.filter(function (item) {
         return item && (!item.room_id || state.rooms.has(item.room_id));
@@ -378,6 +379,9 @@
         break;
       case "portal":
         state.portal = payload || null;
+        break;
+      case "world":
+        state.world = payload && typeof payload === "object" ? payload : null;
         break;
       case "message":
         if (payload && payload.room_id && payload.message) {

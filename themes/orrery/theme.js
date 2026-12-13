@@ -567,10 +567,572 @@
     return orbits;
   }
 
+  // ── Regions geometry & free invertible world camera (pure, exported) ──
+  var WORLD_MIN_ZOOM = 0.25;
+  var WORLD_MAX_ZOOM = 2.6;
+  var WORLD_DEFAULT_MAX_ZOOM = 1.15;
+  var WORLD_FIT_PAD = 72;
+  var REGION_CAP_D = 37;
+  var REGION_PALETTE = [
+    "#7acdf2", "#f0b37e", "#bca6f7", "#7de0bc", "#f29cb6",
+    "#92b6fb", "#a9dc8e", "#f2cf7e", "#79d8de", "#e6a0e6"
+  ];
+  var REGION_UNASSIGNED_COLOR = "#849ab2";
+  var REGION_NEIGHBOR_MARGIN = 148;
+  var REGION_FOREIGN_ARM_CLEARANCE = 54;
+  var REGION_TERRAIN_TILE = 600;
+
+  function regionColorForKey(key, isKeeper) {
+    if (!isKeeper || !key || key === UNASSIGNED) return REGION_UNASSIGNED_COLOR;
+    var hash = 2166136261 >>> 0;
+    for (var i = 0; i < key.length; i++) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 16777619) >>> 0;
+    }
+    hash ^= hash >>> 16;
+    hash = Math.imul(hash, 0x85ebca6b) >>> 0;
+    hash ^= hash >>> 13;
+    hash = Math.imul(hash, 0xc2b2ae35) >>> 0;
+    hash = (hash ^ (hash >>> 16)) >>> 0;
+    return REGION_PALETTE[hash % REGION_PALETTE.length];
+  }
+
+  function clampCameraScale(scale) {
+    var n = Number(scale);
+    if (!Number.isFinite(n) || n <= 0) return 1;
+    return Math.max(WORLD_MIN_ZOOM, Math.min(WORLD_MAX_ZOOM, n));
+  }
+
+  function worldCameraStorageKey(worldId) {
+    var safe = String(worldId || "").toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 24) || "default";
+    return "orrery.cam." + safe;
+  }
+
+  function worldToScreen(wx, wy, cam, vw, vh) {
+    var scale = clampCameraScale(cam && cam.scale);
+    var cx = cam && Number.isFinite(cam.x) ? cam.x : 0;
+    var cy = cam && Number.isFinite(cam.y) ? cam.y : 0;
+    return {
+      x: (wx - cx) * scale + vw / 2,
+      y: (wy - cy) * scale + vh / 2
+    };
+  }
+
+  function screenToWorld(sx, sy, cam, vw, vh) {
+    var scale = clampCameraScale(cam && cam.scale);
+    var cx = cam && Number.isFinite(cam.x) ? cam.x : 0;
+    var cy = cam && Number.isFinite(cam.y) ? cam.y : 0;
+    return {
+      x: (sx - vw / 2) / scale + cx,
+      y: (sy - vh / 2) / scale + cy
+    };
+  }
+
+  function zoomCameraAt(cam, nextScale, sx, sy, vw, vh) {
+    var clamped = clampCameraScale(nextScale);
+    var anchor = screenToWorld(sx, sy, cam, vw, vh);
+    return {
+      x: anchor.x - (sx - vw / 2) / clamped,
+      y: anchor.y - (sy - vh / 2) / clamped,
+      scale: clamped
+    };
+  }
+
+  function smin(a, b, k) {
+    var h = Math.max(k - Math.abs(a - b), 0);
+    return Math.min(a, b) - (h * h) / (4 * k);
+  }
+
+  function pointToSegDist(px, py, ax, ay, bx, by) {
+    var dx = bx - ax, dy = by - ay;
+    var lenSq = dx * dx + dy * dy;
+    if (lenSq <= 1e-6) return Math.hypot(px - ax, py - ay);
+    var t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  }
+
+  function sortRoomCoords(rooms) {
+    return (rooms || []).slice().sort(function (a, b) {
+      return (a.x - b.x) || (a.y - b.y);
+    });
+  }
+
+  function groupGeometryKey(group) {
+    var r = function (v) { return Math.round(v * 10) / 10; };
+    var sorted = sortRoomCoords(group.rooms);
+    var anchor = group.isKeeper ? (r(group.x) + "," + r(group.y)) : "none";
+    return (group.isKeeper ? "k:" : "u:") + anchor + "|" + sorted.map(function (pt) {
+      return r(pt.x) + "," + r(pt.y);
+    }).join(";");
+  }
+
+  function buildRegionField(group, foreignNodes) {
+    var sorted = sortRoomCoords(group.rooms);
+    var foreign = foreignNodes || [];
+    if (!group.isKeeper) {
+      if (sorted.length === 0) return null;
+      return function (x, y) {
+        var d = Infinity;
+        for (var i = 0; i < sorted.length; i++) {
+          var rm = sorted[i];
+          var c = Math.hypot(x - rm.x, y - (rm.y + 6)) - 58;
+          d = i === 0 ? c : smin(d, c, 72);
+        }
+        return d;
+      };
+    }
+    var u = group.x, v = group.y;
+    var arms = [];
+    var lobes = [];
+    for (var i = 0; i < sorted.length; i++) {
+      var rx = sorted[i].x, ry = sorted[i].y;
+      var blocked = false;
+      for (var f = 0; f < foreign.length; f++) {
+        if (pointToSegDist(foreign[f].x, foreign[f].y, u, v, rx, ry) < REGION_FOREIGN_ARM_CLEARANCE) {
+          blocked = true;
+          break;
+        }
+      }
+      var ax = rx - u, ay = ry + 6 - v;
+      var lenSq = ax * ax + ay * ay;
+      if (blocked || lenSq < 1e-4) {
+        lobes.push([rx, ry + 6]);
+      } else {
+        arms.push([ax, ay, 1 / lenSq]);
+      }
+    }
+    return function (x, y) {
+      var dx = x - u, dy = y - v;
+      var d = Math.hypot(dx, dy) - 61;
+      for (var i = 0; i < arms.length; i++) {
+        var arm = arms[i];
+        var t = Math.max(0, Math.min(1, (arm[0] * dx + arm[1] * dy) * arm[2]));
+        var rad = 43 + 21 * t;
+        var dist = Math.hypot(dx - t * arm[0], dy - t * arm[1]) - rad;
+        d = smin(d, dist, 101);
+      }
+      for (var j = 0; j < lobes.length; j++) {
+        var lobe = Math.hypot(x - lobes[j][0], y - lobes[j][1]) - 58;
+        d = Math.min(d, lobe);
+      }
+      return d;
+    };
+  }
+
+  // World-aligned lattice isoline tracer (strictly independent of camera pan/zoom).
+  function traceRegionIsoline(fn, step, minX, minY, maxX, maxY, levels) {
+    var s = Math.max(1, step || 4);
+    var lvls = levels || [0];
+    var x0 = Math.floor(minX / s) * s;
+    var y0 = Math.floor(minY / s) * s;
+    var x1 = Math.ceil(maxX / s) * s;
+    var y1 = Math.ceil(maxY / s) * s;
+    var cols = Math.max(2, Math.round((x1 - x0) / s) + 1);
+    var rows = Math.max(2, Math.round((y1 - y0) / s) + 1);
+    var segments = [];
+    var row = new Float64Array(cols);
+    var last = new Float64Array(cols);
+    function cross(ax, ay, a, bx, by, b, h) {
+      var denom = b - a;
+      var f = Math.abs(denom) < 1e-12 ? 0.5 : (h - a) / denom;
+      return [ax + (bx - ax) * f, ay + (by - ay) * f];
+    }
+    function tri(x, y, a, u, v, b, r, sv, c, h) {
+      var al = a < h, bl = b < h, cl = c < h;
+      if (al === bl && bl === cl) return;
+      var pts = [];
+      if (al !== bl) { var p1 = cross(x, y, a, u, v, b, h); pts.push(p1[0], p1[1]); }
+      if (bl !== cl) { var p2 = cross(u, v, b, r, sv, c, h); pts.push(p2[0], p2[1]); }
+      if (cl !== al) { var p3 = cross(r, sv, c, x, y, a, h); pts.push(p3[0], p3[1]); }
+      if (pts.length === 4) segments.push(pts);
+    }
+    for (var rIdx = 0; rIdx < rows; rIdx++) {
+      var y = y0 + rIdx * s;
+      for (var cIdx = 0; cIdx < cols; cIdx++) {
+        var x = x0 + cIdx * s;
+        var a = row[cIdx] = fn(x, y);
+        if (cIdx === 0 || rIdx === 0) continue;
+        var b = row[cIdx - 1], c = last[cIdx - 1], d = last[cIdx];
+        var lo = Math.min(a, b, c, d), hi = Math.max(a, b, c, d);
+        for (var l = 0; l < lvls.length; l++) {
+          var h = lvls[l];
+          if (lo < h && h <= hi) {
+            tri(x, y, a, x - s, y, b, x - s, y - s, c, h);
+            tri(x, y, a, x, y - s, d, x - s, y - s, c, h);
+          }
+        }
+      }
+      var tmp = last; last = row; row = tmp;
+    }
+    return segments;
+  }
+
+  function groupWorldBounds(group) {
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    if (group.isKeeper) {
+      minX = maxX = group.x;
+      minY = maxY = group.y;
+    }
+    var rooms = group.rooms || [];
+    for (var i = 0; i < rooms.length; i++) {
+      if (rooms[i].x < minX) minX = rooms[i].x;
+      if (rooms[i].x > maxX) maxX = rooms[i].x;
+      if (rooms[i].y < minY) minY = rooms[i].y;
+      if (rooms[i].y > maxY) maxY = rooms[i].y;
+    }
+    if (!Number.isFinite(minX)) return null;
+    var pad = 96;
+    return { minX: minX - pad, maxX: maxX + pad, minY: minY - pad, maxY: maxY + pad };
+  }
+
+  function boxesOverlapWithMargin(a, b, margin) {
+    return !(a.maxX + margin < b.minX || b.maxX + margin < a.minX ||
+             a.maxY + margin < b.minY || b.maxY + margin < a.minY);
+  }
+
+  // Chain unordered marching-squares segments into continuous polylines so
+  // dashed strokes (e.g. No keeper) and rounded joins render smoothly.
+  function chainSegments(segments) {
+    if (!segments || segments.length === 0) return [];
+    var adj = new Map();
+    var ptKey = function (x, y) { return Math.round(x * 20) + "," + Math.round(y * 20); };
+    var addEdge = function (k, idx, end) {
+      var list = adj.get(k);
+      if (!list) { list = []; adj.set(k, list); }
+      list.push({ idx: idx, end: end });
+    };
+    for (var i = 0; i < segments.length; i++) {
+      var s = segments[i];
+      addEdge(ptKey(s[0], s[1]), i, 0);
+      addEdge(ptKey(s[2], s[3]), i, 1);
+    }
+    var used = new Uint8Array(segments.length);
+    var chains = [];
+    for (var start = 0; start < segments.length; start++) {
+      if (used[start]) continue;
+      used[start] = 1;
+      var seg = segments[start];
+      var pts = [[seg[0], seg[1]], [seg[2], seg[3]]];
+      var extend = function (atFront) {
+        for (;;) {
+          var tip = atFront ? pts[0] : pts[pts.length - 1];
+          var edges = adj.get(ptKey(tip[0], tip[1]));
+          if (!edges) break;
+          var found = false;
+          for (var e = 0; e < edges.length; e++) {
+            var edge = edges[e];
+            if (used[edge.idx]) continue;
+            used[edge.idx] = 1;
+            var next = segments[edge.idx];
+            var np = edge.end === 0 ? [next[2], next[3]] : [next[0], next[1]];
+            if (atFront) pts.unshift(np);
+            else pts.push(np);
+            found = true;
+            break;
+          }
+          if (!found) break;
+        }
+      };
+      extend(false);
+      extend(true);
+      chains.push(pts);
+    }
+    return chains;
+  }
+
+  function buildPath2DFromChains(chains) {
+    if (typeof root.Path2D !== "function") return null;
+    var p2d = new root.Path2D();
+    for (var c = 0; c < chains.length; c++) {
+      var pts = chains[c];
+      if (!pts || pts.length < 2) continue;
+      p2d.moveTo(pts[0][0], pts[0][1]);
+      for (var p = 1; p < pts.length; p++) {
+        p2d.lineTo(pts[p][0], pts[p][1]);
+      }
+    }
+    return p2d;
+  }
+
+  function computeRegionsGeometry(groups, cache) {
+    var memo = cache || new Map();
+    var prepared = groups.map(function (group) {
+      return {
+        group: group,
+        selfKey: groupGeometryKey(group),
+        bounds: groupWorldBounds(group),
+        nodes: (group.isKeeper ? [{ x: group.x, y: group.y }] : []).concat(sortRoomCoords(group.rooms))
+      };
+    });
+    return prepared.map(function (entry, idx) {
+      if (!entry.bounds) {
+        return { key: entry.group.key, cacheKey: entry.selfKey, segments: [], spokes: [], cacheHit: true };
+      }
+      var neighbors = [];
+      var foreignNodes = [];
+      for (var k = 0; k < prepared.length; k++) {
+        if (k === idx || !prepared[k].bounds) continue;
+        if (boxesOverlapWithMargin(entry.bounds, prepared[k].bounds, REGION_NEIGHBOR_MARGIN)) {
+          neighbors.push(prepared[k]);
+          for (var n = 0; n < prepared[k].nodes.length; n++) foreignNodes.push(prepared[k].nodes[n]);
+        }
+      }
+      var neighborKeys = neighbors.map(function (nb) { return nb.selfKey; }).sort();
+      var compositeKey = entry.selfKey + "||" + neighborKeys.join("::");
+      var cached = memo.get(compositeKey);
+      if (cached) {
+        return { key: entry.group.key, cacheKey: compositeKey, segments: cached.segments, chains: cached.chains, spokes: cached.spokes, path2d: cached.path2d, cacheHit: true };
+      }
+      var ownFn = buildRegionField(entry.group, foreignNodes);
+      var segments = [];
+      if (ownFn) {
+        var otherFns = [];
+        for (var j = 0; j < neighbors.length; j++) {
+          var nbFn = buildRegionField(neighbors[j].group, []);
+          if (nbFn) otherFns.push(nbFn);
+        }
+        var constrained = function (x, y) {
+          var own = ownFn(x, y);
+          if (own > 4) return own;
+          var d = own;
+          for (var m = 0; m < otherFns.length; m++) {
+            d = Math.max(d, (own - otherFns[m](x, y)) / 2 + 5);
+          }
+          return d;
+        };
+        segments = traceRegionIsoline(constrained, 4, entry.bounds.minX, entry.bounds.minY, entry.bounds.maxX, entry.bounds.maxY, [0]);
+      }
+      var spokes = [];
+      if (entry.group.isKeeper) {
+        var sortedRooms = sortRoomCoords(entry.group.rooms);
+        for (var rIdx = 0; rIdx < sortedRooms.length; rIdx++) {
+          var rm = sortedRooms[rIdx];
+          var blocked = false;
+          for (var fIdx = 0; fIdx < foreignNodes.length; fIdx++) {
+            if (pointToSegDist(foreignNodes[fIdx].x, foreignNodes[fIdx].y, entry.group.x, entry.group.y, rm.x, rm.y) < REGION_FOREIGN_ARM_CLEARANCE) {
+              blocked = true;
+              break;
+            }
+          }
+          if (!blocked) spokes.push([entry.group.x, entry.group.y, rm.x, rm.y]);
+        }
+      }
+      var chains = chainSegments(segments);
+      var path2d = buildPath2DFromChains(chains);
+      if (memo.size > 256) memo.clear();
+      memo.set(compositeKey, { segments: segments, chains: chains, spokes: spokes, path2d: path2d });
+      return { key: entry.group.key, cacheKey: compositeKey, segments: segments, chains: chains, spokes: spokes, path2d: path2d, cacheHit: false };
+    });
+  }
+
+  function hashSeedNumber(seed) {
+    var s = String(seed || "shrooms-terrain");
+    var h = 2166136261;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return (h % 10000) / 1000;
+  }
+
+  // Smooth continuous world-space elevation field (camera-independent, seamless across tiles).
+  function worldTerrainHeight(wx, wy, seedPhase) {
+    var p = seedPhase || 0;
+    var a = wx + 18 * Math.sin(wy / 72 + wx / 120 + p) + 8 * Math.cos(wy / 36 - p);
+    var b = wy + 22 * Math.sin(wx / 96 - p) + 8 * Math.cos(wx / 41 + wy / 68 + p);
+    var v1 = 0.5 + 0.5 * Math.sin(a / 155 + p) * Math.cos(b / 135 - p * 0.7);
+    var v2 = 0.5 + 0.5 * Math.sin((a * 0.65 - b * 0.75) / 118 + p * 1.3);
+    var v3 = 0.5 + 0.5 * Math.cos((a * 0.8 + b * 0.55) / 210 - p * 0.5);
+    return 0.48 * v1 + 0.30 * v2 + 0.22 * v3;
+  }
+
+  function traceTerrainTile(tileX, tileY, terrainSeed) {
+    var phase = hashSeedNumber(terrainSeed);
+    var minX = tileX * REGION_TERRAIN_TILE;
+    var minY = tileY * REGION_TERRAIN_TILE;
+    return traceRegionIsoline(
+      function (x, y) { return worldTerrainHeight(x, y, phase); },
+      12,
+      minX, minY,
+      minX + REGION_TERRAIN_TILE, minY + REGION_TERRAIN_TILE,
+      [0.24, 0.34, 0.44, 0.54, 0.64, 0.74, 0.84]
+    );
+  }
+
+  function worldPatchMap(world) {
+    var byKey = new Map();
+    var byAlias = new Map();
+    var unassigned = null;
+    if (!world || !Array.isArray(world.patches)) return { byKey: byKey, byAlias: byAlias, unassigned: unassigned };
+    world.patches.forEach(function (patch) {
+      if (!patch || !Number.isFinite(patch.x) || !Number.isFinite(patch.y)) return;
+      if (patch.kind === "unassigned") {
+        unassigned = patch;
+        byKey.set("unassigned", patch);
+      } else if (typeof patch.key === "string" && patch.key) {
+        byKey.set(patch.key, patch);
+        if (typeof patch.alias === "string" && patch.alias) byAlias.set(patch.alias, patch);
+      }
+    });
+    return { byKey: byKey, byAlias: byAlias, unassigned: unassigned };
+  }
+
+  function fitWorldCamera(world, area, viewW, viewH) {
+    var vw = Math.max(320, Number(viewW) || (area ? area.w : 1280));
+    var vh = Math.max(240, Number(viewH) || (area ? area.h : 800));
+    var ax = area && Number.isFinite(area.x) ? area.x : 0;
+    var ay = area && Number.isFinite(area.y) ? area.y : 0;
+    var aw = area && Number.isFinite(area.w) ? area.w : vw;
+    var ah = area && Number.isFinite(area.h) ? area.h : vh;
+    var patches = world && Array.isArray(world.patches) ? world.patches : [];
+    var roomsObj = world && world.rooms && typeof world.rooms === "object" ? world.rooms : {};
+    var roomEntries = Object.keys(roomsObj).map(function (id) { return roomsObj[id]; });
+    if (patches.length === 0 && roomEntries.length === 0) return { x: 0, y: 0, scale: 1 };
+    var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    patches.forEach(function (patch) {
+      if (!patch || !Number.isFinite(patch.x) || !Number.isFinite(patch.y)) return;
+      if (patch.kind === "unassigned" && !roomEntries.some(function (s) { return s && s.patch_key === "unassigned"; })) return;
+      var r = 84;
+      minX = Math.min(minX, patch.x - r);
+      maxX = Math.max(maxX, patch.x + r);
+      minY = Math.min(minY, patch.y - r);
+      maxY = Math.max(maxY, patch.y + r);
+    });
+    roomEntries.forEach(function (slot) {
+      if (!slot || !Number.isFinite(slot.x) || !Number.isFinite(slot.y)) return;
+      minX = Math.min(minX, slot.x - 76);
+      maxX = Math.max(maxX, slot.x + 76);
+      minY = Math.min(minY, slot.y - 76);
+      maxY = Math.max(maxY, slot.y + 84);
+    });
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return { x: 0, y: 0, scale: 1 };
+    var spanW = Math.max(240, maxX - minX);
+    var spanH = Math.max(200, maxY - minY);
+    var availW = Math.max(200, aw - WORLD_FIT_PAD * 2);
+    var availH = Math.max(160, ah - WORLD_FIT_PAD * 2);
+    var scale = Math.max(WORLD_MIN_ZOOM, Math.min(WORLD_DEFAULT_MAX_ZOOM, Math.min(availW / spanW, availH / spanH)));
+    var worldCx = (minX + maxX) / 2;
+    var worldCy = (minY + maxY) / 2;
+    var targetScreenX = ax + aw / 2;
+    var targetScreenY = ay + ah / 2;
+    return {
+      x: worldCx - (targetScreenX - vw / 2) / scale,
+      y: worldCy - (targetScreenY - vh / 2) / scale,
+      scale: scale
+    };
+  }
+
+  function worldSlotWorldOffset(slotIndex, ringRadius) {
+    var ring = Math.floor(slotIndex / 6);
+    var pos = slotIndex % 6;
+    var count = 6 * (ring + 1);
+    var angle = -Math.PI / 2 + (pos / count) * Math.PI * 2 + (ring % 2 ? Math.PI / count : 0);
+    var dist = Math.max(120, ringRadius) + ring * 112;
+    return {
+      dx: Math.round(Math.cos(angle) * dist * 100) / 100,
+      dy: Math.round(Math.sin(angle) * dist * 100) / 100
+    };
+  }
+
+  function computeWorldFleetLayout(orbits, orderedByOrbit, world, cam, area, viewW, viewH, startable) {
+    var scale = clampCameraScale(cam && cam.scale);
+    var orbD = Math.max(32, Math.min(48, Math.round(REGION_CAP_D * Math.max(0.85, Math.min(1.25, scale)))));
+    var spacing = orbD + 22;
+    var byPatch = worldPatchMap(world);
+    var roomsObj = world && world.rooms && typeof world.rooms === "object" ? world.rooms : {};
+    var result = { scale: scale, orbD: orbD, spacing: spacing, orbits: [], regionGroups: [] };
+    orbits.forEach(function (orbit, index) {
+      var items = orderedByOrbit[index] || [];
+      var inbox = orbit.keeper && orbit.keeper.inbox ? orbit.keeper.inbox : null;
+      var patch = orbit.alias
+        ? ((inbox && byPatch.byKey.get(inbox)) || byPatch.byAlias.get(orbit.alias) || null)
+        : byPatch.unassigned;
+      if (!patch) {
+        patch = { x: (index - (orbits.length - 1) / 2) * 420, y: 0, radius: 136 };
+      }
+      var color = regionColorForKey(inbox || orbit.alias || UNASSIGNED, Boolean(orbit.alias));
+      var worldR = Math.max(96, Number(patch.radius) || 136);
+      var r = Math.max(60, worldR * scale);
+      var usedSlots = new Set();
+      var rooms = [];
+      var worldRoomPts = [];
+      items.forEach(function (entry, itemIndex) {
+        var slot = entry.kind === "room" ? roomsObj[entry.id] : null;
+        var wx, wy, dx, dy;
+        if (slot && Number.isFinite(slot.x) && Number.isFinite(slot.y)) {
+          wx = slot.x;
+          wy = slot.y;
+          dx = Number.isFinite(slot.dx) ? slot.dx : wx - patch.x;
+          dy = Number.isFinite(slot.dy) ? slot.dy : wy - patch.y;
+          if (Number.isInteger(slot.slot_index) && slot.slot_index >= 0) usedSlots.add(slot.slot_index);
+        } else {
+          var fallbackSlot = itemIndex;
+          while (usedSlots.has(fallbackSlot)) fallbackSlot += 1;
+          usedSlots.add(fallbackSlot);
+          var off = worldSlotWorldOffset(fallbackSlot, worldR);
+          dx = off.dx;
+          dy = off.dy;
+          wx = patch.x + dx;
+          wy = patch.y + dy;
+        }
+        if (entry.kind === "room") worldRoomPts.push({ id: entry.id, x: wx, y: wy });
+        var pt = worldToScreen(wx, wy, cam, viewW, viewH);
+        rooms.push({ x: pt.x - area.x, y: pt.y - area.y, angle: Math.atan2(dy, dx), wx: wx, wy: wy });
+      });
+      var anchorWx = patch.x, anchorWy = patch.y;
+      if (!orbit.alias && worldRoomPts.length > 0) {
+        // Place the muted "No keeper" caption cleanly below its rooms' centroid.
+        var sumX = 0, maxY = -Infinity;
+        worldRoomPts.forEach(function (pt) { sumX += pt.x; if (pt.y > maxY) maxY = pt.y; });
+        anchorWx = sumX / worldRoomPts.length;
+        anchorWy = maxY + 62;
+      }
+      var center = worldToScreen(anchorWx, anchorWy, cam, viewW, viewH);
+      var cx = center.x - area.x;
+      var cy = center.y - area.y;
+      var startSlot = null;
+      if (startable) {
+        var nextSlot = 0;
+        while (usedSlots.has(nextSlot)) nextSlot += 1;
+        var sOff = worldSlotWorldOffset(nextSlot, worldR);
+        var sPt = worldToScreen(patch.x + sOff.dx, patch.y + sOff.dy, cam, viewW, viewH);
+        startSlot = { x: sPt.x - area.x, y: sPt.y - area.y, angle: Math.atan2(sOff.dy, sOff.dx), detached: false };
+      }
+      result.regionGroups.push({
+        key: inbox || orbit.id,
+        isKeeper: Boolean(orbit.alias),
+        color: color,
+        x: patch.x,
+        y: patch.y,
+        rooms: worldRoomPts
+      });
+      result.orbits.push({
+        id: orbit.id, x: cx, y: cy, r: r, color: color, rooms: rooms, restRooms: rooms, startSlot: startSlot,
+        isCentered: true, centerCompact: false, centerWidth: 160,
+        centerY: 0, captionTop: 0, captionWidth: 160
+      });
+    });
+    return result;
+  }
+
   root.RoomsOrrery = {
     computeFleetLayout: computeFleetLayout,
     computeFocusLayout: computeFocusLayout,
-    fleetOrbits: fleetOrbits
+    fleetOrbits: fleetOrbits,
+    clampCameraScale: clampCameraScale,
+    worldCameraStorageKey: worldCameraStorageKey,
+    worldToScreen: worldToScreen,
+    screenToWorld: screenToWorld,
+    zoomCameraAt: zoomCameraAt,
+    fitWorldCamera: fitWorldCamera,
+    computeWorldFleetLayout: computeWorldFleetLayout,
+    regionColorForKey: regionColorForKey,
+    smin: smin,
+    buildRegionField: buildRegionField,
+    traceRegionIsoline: traceRegionIsoline,
+    computeRegionsGeometry: computeRegionsGeometry,
+    worldTerrainHeight: worldTerrainHeight,
+    traceTerrainTile: traceTerrainTile
   };
 
   var doc = root.document;
@@ -590,93 +1152,195 @@
   var portalBuildEl = byId("portal-build");
   var portalVersionEl = byId("portal-version");
   var backBtn = byId("back-btn");
-  // One fixed, decorative surface. The DOM owns every hit target and label.
-  // A bounded backing buffer avoids redrawing terrain for stream frames.
-  function paintClearing(canvas) {
-    var ctx = canvas?.getContext?.("2d");
-    if (!ctx) return;
-    var w = canvas.width, h = canvas.height;
-    var seed = 737;
-    function random() {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      return seed / 4294967296;
-    }
-    ctx.fillStyle = "#12322d";
-    ctx.fillRect(0, 0, w, h);
-    // The large patches establish the moss banks. Finer ones break up the edges.
-    [255, 88, 25, 11].forEach(function (size) {
-      var count = Math.floor(w * h / (size * size) * 1.1);
-      for (var i = 0; i < count; i++) {
-        var x = random() * w, y = random() * h;
-        var field = ctx.createRadialGradient(x, y, 0, x, y, size);
-        field.addColorStop(0, random() < .52 ? "rgba(89,137,62,.14)" : "rgba(0,12,30,.30)");
-        field.addColorStop(1, "rgba(8,28,30,0)");
-        ctx.fillStyle = field;
-        ctx.fillRect(x - size, y - size, size * 2, size * 2);
-      }
-    });
-    function stroke(path, width, color, blur, offset) {
-      ctx.lineWidth = width;
-      ctx.strokeStyle = color;
-      ctx.shadowBlur = blur || 0;
-      ctx.shadowColor = "#020c14";
-      ctx.shadowOffsetY = offset || 0;
-      ctx.stroke(path);
-    }
-    ctx.lineCap = ctx.lineJoin = "round";
-    var streams = [
-      [new Path2D("M663 -60 C616 185 762 194 710 398 S474 544 524 958"), 63],
-      [new Path2D("M708 399 C911 544 798 605 1022 670 S1194 896 1282 960"), 32],
-      [new Path2D("M699 285 Q868 239 808 105"), 17]
-    ];
-    streams.forEach(function (pair) {
-      stroke(pair[0], pair[1] + 24, "#395238", 36, 6);
-      stroke(pair[0], pair[1] + 19, "#223425");
-      stroke(pair[0], pair[1] + 10, "#121e1f");
-    });
-    ["#22506a", "#14364e", "#0d2a41", "#0c263c"].forEach(function (tone, index) {
-      streams.forEach(function (pair) { stroke(pair[0], pair[1] * [1, .91, .76, .57][index], tone); });
-    });
-    function rootBranch(points, radius) {
-      var path = new Path2D(points);
-      stroke(path, radius, "#191b18", radius * .6, radius * .4);
-      ctx.save();
-      ["#34291f", "#403429", "#564330", "#3c3327", "#483827"].forEach(function (tone, index) {
-        ctx.translate(0, -radius * .043);
-        stroke(path, radius * (.9 - index * .17), tone);
-      });
-      ctx.restore();
-    }
-    function roots() {
-      rootBranch("M-70 123 C102 21 150 263 308 144 Q360 109 405 130", 12);
-      rootBranch("M-50 110 C47 115 187 92 199 199 Q222 292 279 263", 18);
-      rootBranch("M-54 83 C44 107 132 21 219 116 Q242 144 302 158", 33);
-      rootBranch("M-35 93 Q65 135 82 259 T35 375", 43);
-      rootBranch("M-45 121 C73 122 28 241 155 256 Q196 253 207 291", 13);
-      rootBranch("M-131 65 Q34 45 70 188", 92);
-    }
-    roots();
-    ctx.save();
-    ctx.translate(w, h);
-    ctx.rotate(Math.PI);
-    ctx.scale(.92, .88);
-    roots();
-    ctx.restore();
-    rootBranch("M1490 55 C1330 18 1364 249 1184 153 Q1115 96 1047 123", 25);
-    rootBranch("M1509 72 Q1323 46 1312 207 Q1300 248 1244 274", 18);
-    rootBranch("M-20 863 Q171 743 262 799 Q342 822 398 707", 22);
-    // Dappled texture and a restrained vignette, baked once.
-    var pixels = ctx.getImageData(0, 0, w, h);
-    for (var n = 0; n < pixels.data.length; n += 4) {
-      var dx = (n / 4 % w) / w - .5, dy = n / pixels.data.length - .5;
-      var shade = 1 - .99 * (dx * dx + dy * dy) + (random() - .5) * .38;
-      for (var channel = 0; channel < 3; channel++) pixels.data[n + channel] *= shade;
-    }
-    ctx.putImageData(pixels, 0, 0);
+  var clearingCanvas = byId("clearing");
+  var cameraControlsEl = byId("camera-controls");
+  var cameraZoomInBtn = byId("camera-zoom-in");
+  var cameraZoomOutBtn = byId("camera-zoom-out");
+  var cameraZoomReadout = byId("camera-zoom-readout");
+  var cameraFitBtn = byId("camera-fit");
+  var overlapChooserEl = byId("overlap-chooser");
+
+  var regionContourCache = new Map();
+  var terrainTileCache = new Map();
+
+  function getTerrainTilePath(tileX, tileY, terrainSeed) {
+    var key = terrainSeed + ":" + tileX + ":" + tileY;
+    var cached = terrainTileCache.get(key);
+    if (cached) return cached;
+    var segs = traceTerrainTile(tileX, tileY, terrainSeed);
+    var chains = chainSegments(segs);
+    var p2d = buildPath2DFromChains(chains);
+    var entry = { segments: segs, chains: chains, path2d: p2d };
+    if (terrainTileCache.size > 64) terrainTileCache.clear();
+    terrainTileCache.set(key, entry);
+    return entry;
   }
 
-  try { paintClearing(byId("clearing")); }
-  catch (error) { /* The CSS clearing and all DOM controls still work. */ }
+  function strokeSegments(ctx, entry) {
+    if (entry.path2d) { ctx.stroke(entry.path2d); return; }
+    ctx.beginPath();
+    var segs = entry.segments || [];
+    for (var i = 0; i < segs.length; i++) {
+      ctx.moveTo(segs[i][0], segs[i][1]);
+      ctx.lineTo(segs[i][2], segs[i][3]);
+    }
+    ctx.stroke();
+  }
+
+  function drawRegionsCanvas(canvas) {
+    if (!canvas) return;
+    var ctx = canvas?.getContext?.("2d");
+    if (!ctx) return;
+    var view = typeof viewport === "function" ? viewport() : { w: 1360, h: 850 };
+    var vw = Math.max(320, Math.round(view.w || 1360));
+    var vh = Math.max(240, Math.round(view.h || 850));
+    var dpr = Math.min(2, Math.max(1, Number(root.devicePixelRatio) || 1));
+    var targetW = Math.round(vw * dpr);
+    var targetH = Math.round(vh * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#080f19";
+    ctx.fillRect(0, 0, vw, vh);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    if (!ui || !ui.camera || !ui.camera.initialized || !isWorldMode()) {
+      ctx.restore();
+      return;
+    }
+
+    var cam = ui.camera;
+    var invScale = 1 / Math.max(0.25, cam.scale);
+    var topLeft = screenToWorld(0, 0, cam, vw, vh);
+    var botRight = screenToWorld(vw, vh, cam, vw, vh);
+
+    ctx.save();
+    ctx.translate(vw / 2, vh / 2);
+    ctx.scale(cam.scale, cam.scale);
+    ctx.translate(-cam.x, -cam.y);
+
+    // 1. Fine stable world-space topographic contours (cached per tile, camera-independent).
+    var terrainSeed = (data && data.world && data.world.terrain_seed) || "shrooms-terrain";
+    var phase = hashSeedNumber(terrainSeed);
+    var txMin = Math.floor(topLeft.x / REGION_TERRAIN_TILE);
+    var txMax = Math.floor(botRight.x / REGION_TERRAIN_TILE);
+    var tyMin = Math.floor(topLeft.y / REGION_TERRAIN_TILE);
+    var tyMax = Math.floor(botRight.y / REGION_TERRAIN_TILE);
+    ctx.strokeStyle = "#769aba";
+    ctx.globalAlpha = 0.285;
+    ctx.lineWidth = Math.max(0.65, 0.84 * invScale);
+    for (var tx = txMin; tx <= txMax; tx++) {
+      for (var ty = tyMin; ty <= tyMax; ty++) {
+        strokeSegments(ctx, getTerrainTilePath(tx, ty, terrainSeed));
+      }
+    }
+
+    // 2. Narrow parallel world-space channel threads (river contour lines).
+    ctx.strokeStyle = "#75a5c1";
+    ctx.globalAlpha = 0.33;
+    ctx.lineWidth = Math.max(0.7, 0.9 * invScale);
+    var ryStart = Math.floor((topLeft.y - 60) / 8) * 8;
+    var ryEnd = Math.ceil((botRight.y + 60) / 8) * 8;
+    var riverCenterX = Math.round(((phase * 47) % 180) - 90);
+    var riverOffsets = [-14, -6, 0, 5, 13];
+    for (var oi = 0; oi < riverOffsets.length; oi++) {
+      var off = riverOffsets[oi];
+      ctx.beginPath();
+      var started = false;
+      for (var wy = ryStart; wy <= ryEnd; wy += 8) {
+        var wx = riverCenterX +
+          62 * Math.exp(-Math.pow((wy - 120) / 140, 2)) +
+          78 * Math.sin((wy - 31) / 138 + phase) +
+          18 * Math.sin((wy + 13) / 47) +
+          off * (1 + 0.42 * Math.sin(wy / 42));
+        if (!started) { ctx.moveTo(wx, wy); started = true; }
+        else ctx.lineTo(wx, wy);
+      }
+      ctx.stroke();
+    }
+
+    // 3. Cached world-space unfilled colored region contours + thin solid ownership spokes.
+    var regionGroups = (ui.regionGroups && ui.regionGroups.length) ? ui.regionGroups : [];
+    if (regionGroups.length > 0 && !ui.roomId) {
+      var geoms = computeRegionsGeometry(regionGroups, regionContourCache);
+      for (var gi = 0; gi < regionGroups.length; gi++) {
+        var grp = regionGroups[gi];
+        var geom = geoms[gi];
+        if (!geom) continue;
+        // Unfilled region border
+        ctx.strokeStyle = grp.color;
+        ctx.globalAlpha = grp.isKeeper ? 0.76 : 0.52;
+        ctx.lineWidth = Math.max(1.0, 1.28 * invScale);
+        ctx.setLineDash(grp.isKeeper ? [] : [5 * invScale, 5 * invScale]);
+        strokeSegments(ctx, geom);
+        ctx.setLineDash([]);
+        // Thin solid ownership spokes (keepers only, omitted when crossing a foreign node)
+        if (grp.isKeeper && geom.spokes && geom.spokes.length > 0) {
+          ctx.strokeStyle = grp.color;
+          ctx.globalAlpha = 0.49;
+          ctx.lineWidth = Math.max(0.85, 1.12 * invScale);
+          ctx.beginPath();
+          for (var si = 0; si < geom.spokes.length; si++) {
+            var sp = geom.spokes[si];
+            ctx.moveTo(sp[0], sp[1]);
+            ctx.lineTo(sp[2], sp[3]);
+          }
+          ctx.stroke();
+        }
+      }
+    }
+    ctx.restore();
+
+    // 4. Dashed curved routes ONLY for real authorized traffic exchanges (never ambient).
+    if (!ui.roomId) {
+      var activeTraffic = [];
+      if (!prefersReducedMotion()) {
+        for (var ti = 0; ti < ui.trafficPackets.length; ti++) {
+          activeTraffic.push(ui.trafficPackets[ti].item);
+        }
+      }
+      if (ui.trafficInspectId && ui.trafficOpen) {
+        var inspected = trafficItems().find(function (it) { return it && it.id === ui.trafficInspectId; });
+        if (inspected && !activeTraffic.some(function (it) { return it.id === inspected.id; })) {
+          activeTraffic.push(inspected);
+        }
+      }
+      if (activeTraffic.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = "#dcf2ff";
+        ctx.globalAlpha = 0.84;
+        ctx.lineWidth = 1.28;
+        ctx.setLineDash([4, 5]);
+        for (var ai = 0; ai < activeTraffic.length; ai++) {
+          var anchors = resolveTrafficAnchors(activeTraffic[ai]);
+          if (!anchors) continue;
+          var fx = anchors.from.x, fy = anchors.from.y;
+          var tx = anchors.to.x, ty = anchors.to.y;
+          var mx = (fx + tx) / 2, my = (fy + ty) / 2;
+          var ddx = tx - fx, ddy = ty - fy;
+          var dist = Math.hypot(ddx, ddy) || 1;
+          var lift = Math.min(72, Math.max(24, dist * 0.24));
+          var cx = mx - (ddy / dist) * lift;
+          var cy = my + (ddx / dist) * lift;
+          ctx.beginPath();
+          ctx.moveTo(fx, fy);
+          ctx.quadraticCurveTo(cx, cy, tx, ty);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  try { drawRegionsCanvas(clearingCanvas); }
+  catch (error) { /* Night ink CSS background and DOM controls still work. */ }
 
   var dockEl = byId("needs");
   var beaconEl = byId("needs-beacon");
@@ -804,6 +1468,10 @@
     startHoverCloseTimer: null,
     cancelGlide: null,
     dragging: false,
+    camera: { worldId: null, x: 0, y: 0, scale: 1, initialized: false, userMoved: false },
+    cameraSaveTimer: null,
+    cameraPanning: false,
+    regionGroups: [],
     layout: null,
     area: null,
     trafficOpen: false,
@@ -2878,6 +3546,7 @@
     renderEdges();
     syncTrafficMotion();
     renderTrafficUi();
+    try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
     syncKeeperThread();
     renderSheet();
     renderManagement();
@@ -3462,11 +4131,45 @@
     return parts.join(", ");
   }
 
-  function roomOrb(room, layout, attentionRooms) {
+  function regionCapGraphic(total, busy, color) {
+    var wrap = el("span", "region-cap-ring");
+    var svg = svgEl("svg", { "class": "region-cap-svg", viewBox: "-22 -22 44 44", "aria-hidden": "true" });
+    svg.appendChild(svgEl("circle", { cx: 0, cy: 0, r: 19.5, fill: "#080f19" }));
+    svg.appendChild(svgEl("circle", {
+      cx: 0, cy: 0, r: 18.5, fill: "none",
+      stroke: color, "stroke-width": 1.25, "stroke-opacity": busy > 0 && total > 0 ? 0.49 : 0.86
+    }));
+    // Active fraction arc: strictly omitted when count === 0 or busy === 0.
+    if (total > 0 && busy > 0) {
+      var frac = Math.min(1, busy / total);
+      if (frac >= 0.999) {
+        svg.appendChild(svgEl("circle", {
+          cx: 0, cy: 0, r: 18.5, fill: "none", stroke: color, "stroke-width": 3, "stroke-opacity": 1
+        }));
+      } else {
+        var r = 18.5;
+        var a0 = -Math.PI / 2;
+        var a1 = a0 + Math.PI * 2 * frac;
+        var x0 = r * Math.cos(a0), y0 = r * Math.sin(a0);
+        var x1 = r * Math.cos(a1), y1 = r * Math.sin(a1);
+        var large = frac > 0.5 ? 1 : 0;
+        svg.appendChild(svgEl("path", {
+          d: "M " + x0.toFixed(2) + " " + y0.toFixed(2) + " A " + r + " " + r + " 0 " + large + " 1 " + x1.toFixed(2) + " " + y1.toFixed(2),
+          fill: "none", stroke: color, "stroke-width": 3, "stroke-linecap": "round", "stroke-opacity": 1
+        }));
+      }
+    }
+    wrap.appendChild(svg);
+    wrap.appendChild(el("span", "region-cap-count", String(total)));
+    return wrap;
+  }
+
+  function roomOrb(room, layout, attentionRooms, regionColor) {
     var counts = roomCounts(room);
     var state = roomState(room);
-    var orb = el("button", "room-orb" + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
-      (state === "down" ? " is-down" : "") + (layout.scale < 0.75 ? " is-small" : ""));
+    var isRegion = Boolean(regionColor);
+    var orb = el("button", "room-orb" + (isRegion ? " is-region-cap" : "") + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
+      (state === "down" ? " is-down" : "") + (!isRegion && layout.scale < 0.75 ? " is-small" : ""));
     orb.type = "button";
     orb.style.setProperty("--orb-d", px(layout.orbD));
     orb.style.setProperty("--label-w", px(Math.max(36, layout.spacing - 10)));
@@ -3476,6 +4179,15 @@
     orb.title = summary;
     keep(orb, "room:" + room.id);
     orb.setAttribute("data-room-id", room.id);
+    if (isRegion) {
+      var totalMembers = list(room.agents).length;
+      var busyMembers = counts.working || 0;
+      orb.appendChild(regionCapGraphic(totalMembers, busyMembers, regionColor));
+      var nameLabel = el("span", "orb-label", str(room.name) || "room");
+      nameLabel.title = str(room.name) || "room";
+      orb.appendChild(nameLabel);
+      return orb;
+    }
     var dial = el("span", "orb-dial");
     dial.style.setProperty("--cap-tone", capTone(room.id));
     dial.appendChild(roomDial(room, state === "open" && !counts.held && !attentionRooms.has(room.id)));
@@ -3530,7 +4242,180 @@
     return mark;
   }
 
+  function isWorldMode() {
+    return Boolean(data && data.world && typeof data.world.world_id === "string");
+  }
+
+  function cameraKey(cam) {
+    if (!cam || !cam.initialized) return "";
+    return cam.worldId + ":" + cam.x.toFixed(1) + ":" + cam.y.toFixed(1) + ":" + cam.scale.toFixed(4);
+  }
+
+  function loadSavedCamera(worldId) {
+    if (!worldId) return null;
+    try {
+      if (!root.Portal || typeof root.Portal.preference !== "function") return null;
+      var raw = root.Portal.preference(worldCameraStorageKey(worldId));
+      if (!raw) return null;
+      var parts = String(raw).split(",");
+      if (parts.length !== 3) return null;
+      var x = Number(parts[0]), y = Number(parts[1]), scale = Number(parts[2]);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(scale)) return null;
+      return { x: x, y: y, scale: clampCameraScale(scale) };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function persistWorldCamera(immediate) {
+    if (!ui.camera.initialized || !ui.camera.worldId) return;
+    var write = function () {
+      ui.cameraSaveTimer = null;
+      try {
+        if (!root.Portal || typeof root.Portal.setPreference !== "function") return;
+        var val = (Math.round(ui.camera.x * 100) / 100) + "," +
+          (Math.round(ui.camera.y * 100) / 100) + "," +
+          (Math.round(ui.camera.scale * 10000) / 10000);
+        root.Portal.setPreference(worldCameraStorageKey(ui.camera.worldId), val);
+      } catch (error) { /* ignore storage errors */ }
+    };
+    if (ui.cameraSaveTimer && typeof root.clearTimeout === "function") {
+      root.clearTimeout(ui.cameraSaveTimer);
+      ui.cameraSaveTimer = null;
+    }
+    if (immediate || typeof root.setTimeout !== "function") write();
+    else ui.cameraSaveTimer = root.setTimeout(write, 120);
+  }
+
+  function ensureWorldCamera(area) {
+    if (!isWorldMode()) return;
+    var world = data.world;
+    if (ui.camera.initialized && ui.camera.worldId === world.world_id) return;
+    var view = viewport();
+    var saved = loadSavedCamera(world.world_id);
+    if (saved) {
+      ui.camera.worldId = world.world_id;
+      ui.camera.x = saved.x;
+      ui.camera.y = saved.y;
+      ui.camera.scale = saved.scale;
+      ui.camera.initialized = true;
+      ui.camera.userMoved = true;
+    } else {
+      var fitted = fitWorldCamera(world, area, view.w, view.h);
+      if (view.w < 640 && world.patches && world.patches.length > 0 && fitted.scale < 0.72) {
+        var primary = world.patches.find(function (p) { return p && p.kind === "keeper"; }) || world.patches[0];
+        var phoneScale = 0.88;
+        fitted = {
+          x: primary.x - ((area.x + area.w / 2) - view.w / 2) / phoneScale,
+          y: primary.y - ((area.y + area.h / 2) - view.h / 2) / phoneScale,
+          scale: phoneScale
+        };
+      }
+      ui.camera.worldId = world.world_id;
+      ui.camera.x = fitted.x;
+      ui.camera.y = fitted.y;
+      ui.camera.scale = fitted.scale;
+      ui.camera.initialized = true;
+      ui.camera.userMoved = false;
+    }
+  }
+
+  function syncCameraControls(hasEmptyState) {
+    if (!cameraControlsEl) return;
+    var show = isWorldMode() && ui.loaded && !hasEmptyState && !ui.roomId;
+    cameraControlsEl.hidden = !show;
+    if (show && cameraZoomReadout && ui.camera.initialized) {
+      cameraZoomReadout.textContent = Math.round(ui.camera.scale * 100) + "%";
+    }
+  }
+
+  function closeOverlapChooser() {
+    ui.overlapOpen = false;
+    if (!overlapChooserEl) return;
+    overlapChooserEl.hidden = true;
+    overlapChooserEl.textContent = "";
+  }
+
+  function openOverlapChooser(rooms, clientX, clientY) {
+    if (!overlapChooserEl) return;
+    overlapChooserEl.textContent = "";
+    overlapChooserEl.appendChild(el("div", "overlap-chooser-title", "Choose room"));
+    rooms.forEach(function (room) {
+      var btn = el("button", "overlap-chooser-btn");
+      btn.type = "button";
+      btn.setAttribute("role", "menuitem");
+      btn.appendChild(el("span", "", str(room.name) || "room"));
+      btn.appendChild(el("span", "overlap-chooser-owner", room.keeper ? room.keeper : "No keeper"));
+      btn.addEventListener("click", function (ev) {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        closeOverlapChooser();
+        openRoom(room.id);
+      });
+      overlapChooserEl.appendChild(btn);
+    });
+    var zoomBtn = el("button", "overlap-chooser-btn");
+    zoomBtn.type = "button";
+    zoomBtn.setAttribute("role", "menuitem");
+    zoomBtn.appendChild(el("span", "", "Zoom in here"));
+    zoomBtn.addEventListener("click", function (ev) {
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      closeOverlapChooser();
+      zoomCameraByFactor(1.45, clientX, clientY, true);
+    });
+    overlapChooserEl.appendChild(zoomBtn);
+    var view = viewport();
+    var left = Math.max(12, Math.min(view.w - 220, Math.round(clientX) + 10));
+    var top = Math.max(56, Math.min(view.h - 180, Math.round(clientY) + 10));
+    overlapChooserEl.style.left = px(left);
+    overlapChooserEl.style.top = px(top);
+    overlapChooserEl.hidden = false;
+    ui.overlapOpen = true;
+    var first = overlapChooserEl.querySelector("button");
+    if (first && typeof first.focus === "function") first.focus();
+  }
+
+  function applyCameraChange(immediatePersist) {
+    if (!isWorldMode() || !ui.camera.initialized) return;
+    closeOverlapChooser();
+    ui.camera.userMoved = true;
+    persistWorldCamera(Boolean(immediatePersist));
+    if (ui.fleetArea) {
+      renderStage(ui.fleetArea);
+      renderEdges();
+      syncTrafficMotion();
+      try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+    } else {
+      render();
+    }
+  }
+
+  function fitCameraNow() {
+    if (!isWorldMode()) return;
+    var view = viewport();
+    var area = ui.fleetArea || fleetArea();
+    var fitted = fitWorldCamera(data.world, area, view.w, view.h);
+    ui.camera.x = fitted.x;
+    ui.camera.y = fitted.y;
+    ui.camera.scale = fitted.scale;
+    ui.camera.initialized = true;
+    applyCameraChange(true);
+  }
+
+  function zoomCameraByFactor(factor, clientX, clientY, immediatePersist) {
+    if (!isWorldMode() || !ui.camera.initialized) return;
+    var view = viewport();
+    var area = ui.fleetArea || fleetArea();
+    var ax = typeof clientX === "number" && Number.isFinite(clientX) ? clientX : area.x + area.w / 2;
+    var ay = typeof clientY === "number" && Number.isFinite(clientY) ? clientY : area.y + area.h / 2;
+    var next = zoomCameraAt(ui.camera, ui.camera.scale * factor, ax, ay, view.w, view.h);
+    ui.camera.x = next.x;
+    ui.camera.y = next.y;
+    ui.camera.scale = next.scale;
+    applyCameraChange(immediatePersist);
+  }
+
   function computeFleetPan() {
+    if (isWorldMode()) return 0;
     var view = viewport();
     if (ui.roomId && ui.showMap && view.w >= 900) {
       var point = ui.fleetPositions?.rooms.get(ui.roomId);
@@ -3640,8 +4525,18 @@
 
   function stageSignature(area, orbits, attentionRooms) {
     if (ui.archiveOpen || ui.keeperOpen || ui.startRoom) return null;
+    var worldMode = isWorldMode();
     return JSON.stringify([
-      ui.phase, ui.detail, ui.loaded, area.w, area.h, list(data.needs).map(function (n) {
+      ui.phase, ui.detail, ui.loaded, area.w, area.h,
+      worldMode ? [
+        data.world.world_id,
+        data.world.layout_version,
+        data.world.topology_revision,
+        cameraKey(ui.camera),
+        ui.trafficPackets.length,
+        ui.trafficOpen ? ui.trafficInspectId : null
+      ] : null,
+      list(data.needs).map(function (n) {
         return n && [n.room_id, n.kind, n.informational];
       }),
       actionAvailable("keeper.assign"),
@@ -3784,6 +4679,10 @@
     stageEmpty.hidden = !emptyTitle;
     stageEmptyTitle.textContent = emptyTitle;
     stageEmptyDetail.textContent = emptyDetail;
+    var worldMode = isWorldMode();
+    body.classList.toggle("has-world", worldMode);
+    if (worldMode) ensureWorldCamera(area);
+    syncCameraControls(Boolean(emptyTitle));
     stageEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open"));
     fleetOverlaysEl.inert = Boolean(ui.roomId);
     if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) {
@@ -3861,15 +4760,19 @@
     });
     ui.orbitRoomOrder = nextOrbitRoomOrder;
 
-    var layout = computeFleetLayout(orbits.map(function (orbit, index) {
-      return {
-        id: orbit.id, count: orderedByOrbit[index].length, hasStartSlot: startable,
-        isKeeper: Boolean(orbit.alias), label: orbit.alias || "No keeper"
-      };
-    }), area.w, area.h);
-    // Stagger groups only into unused vertical space. All projections share
-    // the translation, including alert targets and the invitation slot.
-    if (layout.orbits.length > 1 && viewport().w >= 900) {
+    var view = viewport();
+    var activeCamKey = worldMode ? cameraKey(ui.camera) : "";
+    var layout = worldMode
+      ? computeWorldFleetLayout(orbits, orderedByOrbit, data.world, ui.camera, area, view.w, view.h, startable)
+      : computeFleetLayout(orbits.map(function (orbit, index) {
+          return {
+            id: orbit.id, count: orderedByOrbit[index].length, hasStartSlot: startable,
+            isKeeper: Boolean(orbit.alias), label: orbit.alias || "No keeper"
+          };
+        }), area.w, area.h);
+    ui.regionGroups = worldMode ? (layout.regionGroups || []) : [];
+    // Stagger groups only in legacy auto-layout mode (world mode uses persistent coordinates).
+    if (!worldMode && layout.orbits.length > 1 && view.w >= 900) {
       layout.orbits.forEach(function (orbit, index) {
         var margin = orbit.r + layout.orbD / 2 + 50;
         var slack = Math.min(orbit.y, area.h - orbit.y) - margin;
@@ -3887,10 +4790,11 @@
       prevPositions &&
       Math.abs(prevPositions.w - area.w) < 1 &&
       Math.abs(prevPositions.h - area.h) < 1 &&
-      viewport().w >= 900 &&
+      (!worldMode || prevPositions.camKey === activeCamKey) &&
+      view.w >= 900 &&
       !prefersReducedMotion()
     );
-    var nextPositions = { w: area.w, h: area.h, rooms: new Map(), startSlots: new Map(), orbitOpen: new Map() };
+    var nextPositions = { w: area.w, h: area.h, camKey: activeCamKey, rooms: new Map(), startSlots: new Map(), orbitOpen: new Map() };
     var gliding = [];
     var prepGlide = function (node, from, toX, toY) {
       if (!allowGlide || !from) return;
@@ -3937,6 +4841,7 @@
         (collapsible ? " is-start-collapsible" : "") +
         (collapsible && startOpen ? " is-start-open" : ""));
       group.setAttribute("data-orbit", orbitKey);
+      if (worldMode && pos.color) group.style.setProperty("--patch-tone", pos.color);
       if (orbit.keeper && orbit.keeper.inbox) group.setAttribute("data-keeper-inbox", orbit.keeper.inbox);
       group.setAttribute("aria-label", orbit.alias ? "Keeper " + orbit.alias : "Rooms with no keeper");
       if (collapsible) {
@@ -3990,8 +4895,8 @@
       group.appendChild(ring);
 
       var labelText = orbit.alias || "No keeper";
-      var isCentered = Boolean(pos.isCentered);
-      var isCompact = isCentered && Boolean(pos.centerCompact);
+      var isCentered = worldMode ? true : Boolean(pos.isCentered);
+      var isCompact = isCentered && !worldMode && Boolean(pos.centerCompact);
       var label;
       if (orbit.alias) {
         label = el("button", "orbit-label" + (isCentered ? " is-centered" : "") + (isCompact ? " is-compact" : ""));
@@ -4002,7 +4907,14 @@
         keep(label, "orbit:" + orbit.alias);
         if (orbit.keeper?.inbox) label.setAttribute("data-keeper-inbox", orbit.keeper.inbox);
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
-        label.appendChild(orbitMark(orbit));
+        if (worldMode) {
+          var dWrap = el("span", "region-diamond-wrap");
+          dWrap.setAttribute("aria-hidden", "true");
+          dWrap.appendChild(el("span", "region-diamond"));
+          label.appendChild(dWrap);
+        } else {
+          label.appendChild(orbitMark(orbit));
+        }
       } else {
         label = el("div", "orbit-label" + (isCentered ? " is-centered" : "") + (isCompact ? " is-compact" : ""));
         label.title = "No keeper · " + orbitMeta(orbit);
@@ -4046,9 +4958,9 @@
           : (prevPositions ? prevPositions.startSlots.get(orbitKey) || null : null);
         var item = el("li", "orbit-room");
         if (entry.kind === "room") {
-          var orb = roomOrb(entry.room, layout, attentionRooms);
+          var orb = roomOrb(entry.room, layout, attentionRooms, worldMode ? (pos.color || REGION_UNASSIGNED_COLOR) : null);
           // Use the same caption density around the entire ring.
-          if (orderedItems.length > 8) orb.classList.add("is-tight");
+          if (!worldMode && orderedItems.length > 8) orb.classList.add("is-tight");
           place(orb, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
           if (collapsible) {
             orb.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
@@ -4057,7 +4969,8 @@
           prepGlide(orb, from, toX, toY);
           wireOrb(orb, entry.room, draggable);
           item.appendChild(orb);
-          var seats = capSeats(entry.room, layout.orbD);
+          // In Regions world mode, room caps open Focus without surprise member clicks on the map.
+          var seats = worldMode ? null : capSeats(entry.room, layout.orbD);
           if (seats) {
             place(seats, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
             seats.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
@@ -4068,7 +4981,8 @@
           var alerts = ui.alerts.get(entry.id);
           if (alerts) {
             var marker = attentionButton(entry.room, alerts, false);
-            if (orderedItems.length > 8 && restSpot.x < pos.x) marker.classList.add("left-side");
+            if (worldMode) marker.classList.add("is-region-alert");
+            if (!worldMode && orderedItems.length > 8 && restSpot.x < pos.x) marker.classList.add("left-side");
             place(marker, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
             marker.style.setProperty("--orb-d", px(layout.orbD));
             marker.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
@@ -4809,8 +5723,26 @@
     wireManagement(orb, { kind: "room", room: room.id, id: room.id, label: room.name });
     var drag = null;
     var swallowClick = false;
-    orb.addEventListener("click", function () {
+    orb.addEventListener("click", function (event) {
       if (swallowClick) { swallowClick = false; return; }
+      if (isWorldMode() && ui.layout && ui.layout.rooms && event && event.detail > 0) {
+        var selfPt = ui.layout.rooms.get(room.id);
+        if (selfPt) {
+          var nearby = [];
+          ui.layout.rooms.forEach(function (pt, id) {
+            if (Math.hypot(pt.x - selfPt.x, pt.y - selfPt.y) <= 40) {
+              var candidate = roomById(id);
+              if (candidate) nearby.push(candidate);
+            }
+          });
+          if (nearby.length > 1) {
+            if (typeof event.stopPropagation === "function") event.stopPropagation();
+            openOverlapChooser(nearby, event.clientX || selfPt.x, event.clientY || selfPt.y);
+            return;
+          }
+        }
+      }
+      closeOverlapChooser();
       openRoom(room.id);
     });
     if (!draggable) return;
@@ -7526,6 +8458,11 @@
       openSnippet.dialog.close();
       return;
     }
+    if (ui.overlapOpen && overlapChooserEl && !overlapChooserEl.hidden) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      closeOverlapChooser();
+      return;
+    }
     if (completionOpen()) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       ui.completionDismissed = true;
@@ -7710,7 +8647,7 @@
 
   function resolveTrafficAnchors(item) {
     if (!item || item.routable !== true || !ui.layout || !ui.layout.rooms || !Array.isArray(ui.layout.orbits)) return null;
-    if (viewport().w < 900 || ui.roomId) return null;
+    if ((!isWorldMode() && viewport().w < 900) || ui.roomId) return null;
     if (!data.rooms.has(item.room_id)) return null;
     var roomSpot = ui.layout.rooms.get(item.room_id);
     var kEnd = trafficKeeperEndpoint(item);
@@ -7810,7 +8747,7 @@
 
   function tickTrafficPackets(now) {
     ui.trafficRaf = null;
-    if (prefersReducedMotion() || viewport().w < 900 || ui.roomId) {
+    if (prefersReducedMotion() || (!isWorldMode() && viewport().w < 900) || ui.roomId) {
       clearTrafficPackets();
       return;
     }
@@ -7834,6 +8771,8 @@
     ui.trafficPackets = remaining;
     if (ui.trafficPackets.length > 0 && typeof root.requestAnimationFrame === "function") {
       ui.trafficRaf = root.requestAnimationFrame(tickTrafficPackets);
+    } else if (isWorldMode()) {
+      try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
     }
   }
 
@@ -8199,6 +9138,165 @@
       });
     });
   }
+
+  // ── Free world camera interactions ──────────────────────────────────────────
+  if (cameraZoomInBtn) {
+    cameraZoomInBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      zoomCameraByFactor(1.2, null, null, true);
+    });
+  }
+  if (cameraZoomOutBtn) {
+    cameraZoomOutBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      zoomCameraByFactor(1 / 1.2, null, null, true);
+    });
+  }
+  if (cameraFitBtn) {
+    cameraFitBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      fitCameraNow();
+    });
+  }
+
+  var cameraPointers = new Map();
+  var cameraPinch = null;
+  var cameraPanAnchor = null;
+  function isCameraGroundTarget(target) {
+    if (!target || typeof target.closest !== "function") return true;
+    return !target.closest(
+      "button, a, input, select, textarea, .orbit-ring, .orbit-label, .room-orb, .cap-seat, " +
+      ".map-alert, .room-start-orb, .keeper-plus, .archive-box, .keeper-open-panel, .archive-panel, .room-start-panel, .overlap-chooser"
+    );
+  }
+  if (stageEl && typeof stageEl.addEventListener === "function") {
+    stageEl.addEventListener("pointerdown", function (event) {
+      if (ui.overlapOpen && overlapChooserEl && !overlapChooserEl.hidden && (!event.target || !event.target.closest || !event.target.closest(".overlap-chooser"))) {
+        closeOverlapChooser();
+      }
+      if (!isWorldMode() || ui.roomId || ui.dragging) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      if (!isCameraGroundTarget(event.target)) return;
+      cameraPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (typeof stageEl.setPointerCapture === "function") {
+        try { stageEl.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+      }
+      if (cameraPointers.size === 1) {
+        cameraPanAnchor = {
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          lastX: event.clientX,
+          lastY: event.clientY,
+          moved: false
+        };
+        cameraPinch = null;
+      } else if (cameraPointers.size === 2) {
+        var pts = Array.from(cameraPointers.values());
+        cameraPinch = {
+          dist: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+          midX: (pts[0].x + pts[1].x) / 2,
+          midY: (pts[0].y + pts[1].y) / 2
+        };
+        cameraPanAnchor = null;
+        ui.cameraPanning = true;
+        body.classList.add("is-camera-panning");
+      }
+    });
+    stageEl.addEventListener("pointermove", function (event) {
+      if (!cameraPointers.has(event.pointerId)) return;
+      cameraPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (!isWorldMode() || !ui.camera.initialized) return;
+      if (cameraPointers.size === 2 && cameraPinch) {
+        var pts = Array.from(cameraPointers.values());
+        var dist = Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+        var midX = (pts[0].x + pts[1].x) / 2;
+        var midY = (pts[0].y + pts[1].y) / 2;
+        var view = viewport();
+        ui.camera.x -= (midX - cameraPinch.midX) / ui.camera.scale;
+        ui.camera.y -= (midY - cameraPinch.midY) / ui.camera.scale;
+        var ratio = dist / cameraPinch.dist;
+        var next = zoomCameraAt(ui.camera, ui.camera.scale * ratio, midX, midY, view.w, view.h);
+        ui.camera.x = next.x;
+        ui.camera.y = next.y;
+        ui.camera.scale = next.scale;
+        cameraPinch = { dist: dist, midX: midX, midY: midY };
+        applyCameraChange(false);
+        return;
+      }
+      if (cameraPanAnchor && cameraPanAnchor.pointerId === event.pointerId) {
+        var dx = event.clientX - cameraPanAnchor.lastX;
+        var dy = event.clientY - cameraPanAnchor.lastY;
+        if (!cameraPanAnchor.moved && Math.hypot(event.clientX - cameraPanAnchor.startX, event.clientY - cameraPanAnchor.startY) >= 4) {
+          cameraPanAnchor.moved = true;
+          ui.cameraPanning = true;
+          body.classList.add("is-camera-panning");
+        }
+        if (cameraPanAnchor.moved && (dx !== 0 || dy !== 0)) {
+          cameraPanAnchor.lastX = event.clientX;
+          cameraPanAnchor.lastY = event.clientY;
+          ui.camera.x -= dx / ui.camera.scale;
+          ui.camera.y -= dy / ui.camera.scale;
+          applyCameraChange(false);
+        }
+      }
+    });
+    var endCameraPointer = function (event) {
+      if (!cameraPointers.has(event.pointerId)) return;
+      cameraPointers.delete(event.pointerId);
+      if (cameraPanAnchor && cameraPanAnchor.pointerId === event.pointerId) {
+        if (cameraPanAnchor.moved) persistWorldCamera(true);
+        cameraPanAnchor = null;
+      }
+      if (cameraPointers.size < 2) cameraPinch = null;
+      if (cameraPointers.size === 0) {
+        ui.cameraPanning = false;
+        body.classList.remove("is-camera-panning");
+      }
+    };
+    stageEl.addEventListener("pointerup", endCameraPointer);
+    stageEl.addEventListener("pointercancel", endCameraPointer);
+    stageEl.addEventListener("wheel", function (event) {
+      if (!isWorldMode() || ui.roomId || !ui.camera.initialized) return;
+      if (event.target && typeof event.target.closest === "function" &&
+          event.target.closest(".archive-panel, .keeper-open-panel, .room-start-panel")) return;
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      var deltaY = Number(event.deltaY) || 0;
+      if (!deltaY) return;
+      var factor = Math.exp(-deltaY * (event.ctrlKey ? 0.008 : 0.0018));
+      zoomCameraByFactor(factor, event.clientX, event.clientY, false);
+    }, { passive: false });
+  }
+
+  doc.addEventListener("keydown", function (event) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (!isWorldMode() || !ui.camera.initialized || ui.roomId || ui.manage || ui.movePreview || ui.trafficOpen) return;
+    var active = doc.activeElement;
+    if (active && typeof active.closest === "function" &&
+        active.closest("input, textarea, select, [contenteditable], dialog, .sheet, .dock, .traffic-panel, .manage-menu, .move-preview, .overlap-chooser")) return;
+    var key = event.key;
+    if (key === "+" || key === "=") {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      zoomCameraByFactor(1.2, null, null, true);
+    } else if (key === "-" || key === "_") {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      zoomCameraByFactor(1 / 1.2, null, null, true);
+    } else if (key === "0") {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      fitCameraNow();
+    } else if (
+      (key === "ArrowLeft" || key === "ArrowRight" || key === "ArrowUp" || key === "ArrowDown") &&
+      (!active || active === body || active === stageEl || active === doc.documentElement)
+    ) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      var step = 80 / ui.camera.scale;
+      if (key === "ArrowLeft") ui.camera.x -= step;
+      else if (key === "ArrowRight") ui.camera.x += step;
+      else if (key === "ArrowUp") ui.camera.y -= step;
+      else if (key === "ArrowDown") ui.camera.y += step;
+      applyCameraChange(true);
+    }
+  });
 
   var portal = Portal.connect({
     pagedHistory: true,

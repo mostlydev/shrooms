@@ -579,6 +579,30 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
   const archived = new Set(archivedRooms.map(room => room.id));
   const routedById = new Map(routed.map(worker => [worker.worker_id, worker]));
   const ackReminderSupported = serverUp && Boolean(server.kind === "ready" && server.capabilities?.includes("ack_reminder"));
+  const keepers = (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => {
+    const run = serverRun.get(keeper.alias);
+    const keeperWorker = run && server.kind === "ready"
+      ? server.workers.find(entry => entry.worker_id === run.worker_id) : undefined;
+    return {
+      alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
+      rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
+      ...(run ? { server: serverKeeperView(run) } : {}),
+      model: keeperWorker?.model ?? externalModelSnapshot("External keeper — shrooms cannot inspect or switch its model."),
+      menu: [
+        ...keeper.rooms.flatMap(room => {
+          const visible = rooms.find(entry => entry.id === room.room_id);
+          return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
+            `Unassign ${visible.name}`)] : [];
+        }),
+        renameKeeperMenu(keeper, run?.desired === "stopped" ? "Stopping" : null),
+        ...(run ? serverKeeperMenu(run, keeper.rooms.map(room => room.name)) : [ownKeeperMenu(keeper, keeper.rooms.map(room => room.name))])
+      ]
+    };
+  });
+  const world = service?.readMapWorld(
+    new Set(rooms.map(room => room.id)),
+    new Set(keepers.map(keeper => keeper.alias))
+  );
   return {
     api: PORTAL_API,
     launch: null,
@@ -590,26 +614,7 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
       const record = server.kind === "ready" ? server.workers.find(entry => entry.worker_id === workerId) : undefined;
       return record ? service?.peekRoomForPath({ context_path: record.cwd }).room?.room_id ?? null : null;
     }),
-    keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => {
-      const run = serverRun.get(keeper.alias);
-      const keeperWorker = run && server.kind === "ready"
-        ? server.workers.find(entry => entry.worker_id === run.worker_id) : undefined;
-      return {
-        alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
-        rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
-        ...(run ? { server: serverKeeperView(run) } : {}),
-        model: keeperWorker?.model ?? externalModelSnapshot("External keeper — shrooms cannot inspect or switch its model."),
-        menu: [
-          ...keeper.rooms.flatMap(room => {
-            const visible = rooms.find(entry => entry.id === room.room_id);
-            return visible ? [menuItem("keeper.unassign", { room_id: room.room_id, alias: keeper.alias },
-              `Unassign ${visible.name}`)] : [];
-          }),
-          renameKeeperMenu(keeper, run?.desired === "stopped" ? "Stopping" : null),
-          ...(run ? serverKeeperMenu(run, keeper.rooms.map(room => room.name)) : [ownKeeperMenu(keeper, keeper.rooms.map(room => room.name))])
-        ]
-      };
-    }),
+    keepers,
     // Keepers the server has started whose sessions have not registered yet: no inbox, so not among `keepers`.
     starting_keepers: serverKeepers.filter(keeper => !service?.listKeepers().some(entry => entry.alias === keeper.alias))
       .map(keeper => ({ alias: keeper.alias, harness: keeper.harness, server: serverKeeperView(keeper), menu: serverKeeperMenu(keeper) })),
@@ -657,7 +662,8 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
         ...(worker.model ? { model: worker.model } : {})
       };
     }),
-    workers_problem: snapshotProblem(server)
+    workers_problem: snapshotProblem(server),
+    ...(world ? { world } : {})
   };
 }
 

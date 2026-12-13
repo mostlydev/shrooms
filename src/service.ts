@@ -64,6 +64,14 @@ import {
 } from "./db.js";
 import { ProtocolError } from "./errors.js";
 import { describeLossCause } from "./lost-member.js";
+import {
+  bumpTopologyRevision,
+  ensureKeeperMapPatch,
+  ensureRoomMapSlot,
+  readMapWorldSnapshot,
+  relocateKeeperRoomsAndFreePatch,
+  type PortalWorldSnapshot
+} from "./map-world.js";
 import { pruneRoomHistory, type RoomHistoryPruneResult } from "./room-history.js";
 import { pruneOrphanedManagedRecords, recordManagedDeparture, recordManagedMembership } from "./server/membership-gc.js";
 import {
@@ -5403,6 +5411,7 @@ export class TalkingStickService {
       const inbox = this.designatedKeeper(source.room_id);
       if (inbox) {
         this.db.prepare("INSERT INTO room_keepers (room_id, inbox_id) VALUES (?, ?)").run(destination.room_id, inbox.inbox_id);
+        ensureRoomMapSlot(this.db, destination.room_id, inbox.inbox_id, this.now().toISOString());
       }
       this.roomMoves.open(roomId, destination.room_id, snapshot);
       return this.roomMoves.source(roomId)!;
@@ -6393,6 +6402,7 @@ export class TalkingStickService {
       inbox.pid = pid;
       inbox.process_started_at = startedAt;
       this.rearmUnsentKeeperDeliveries(inbox.inbox_id);
+      bumpTopologyRevision(this.db, this.now().toISOString());
       return true;
     };
     return this.db.inTransaction ? move() : this.writeTransaction(move);
@@ -6492,6 +6502,7 @@ export class TalkingStickService {
       existing.inbox_id
     );
     this.rearmUnsentKeeperDeliveries(existing.inbox_id);
+    bumpTopologyRevision(this.db, this.now().toISOString());
     const updated: KeeperInboxRow = {
       ...existing,
       pid: candidate.pid,
@@ -6543,6 +6554,7 @@ export class TalkingStickService {
       (inbox_id, alias, agent_id, harness_session_id, host_id, pid, process_started_at, transport, address, secret, proof_root)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(inbox.inbox_id, inbox.alias, inbox.agent_id, inbox.harness_session_id,
         inbox.host_id, inbox.pid, inbox.process_started_at, inbox.transport, inbox.address, inbox.secret, proofRoot);
+    ensureKeeperMapPatch(this.db, inbox.inbox_id, this.now().toISOString());
   }
 
   unregisterKeeper(input: {
@@ -6585,6 +6597,7 @@ export class TalkingStickService {
       if (next === inbox.alias) throw new ProtocolError("invalid_input", `The keeper is already called ${next}.`);
       if (this.keeperInbox(next)) throw new ProtocolError("keeper_alias_in_use", `Another keeper is already called ${next}.`);
       this.db.prepare("UPDATE keeper_inboxes SET alias = ? WHERE inbox_id = ?").run(next, inbox.inbox_id);
+      bumpTopologyRevision(this.db, this.now().toISOString());
       const rooms = this.db.prepare<[string], PathRoomRow>(`SELECT p.* FROM room_keepers r
         JOIN path_rooms p USING (room_id) WHERE r.inbox_id = ?`).all(inbox.inbox_id);
       for (const room of rooms) {
@@ -6666,6 +6679,7 @@ export class TalkingStickService {
     for (const room of rooms) {
       this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null, "Keeper cleared");
     }
+    relocateKeeperRoomsAndFreePatch(this.db, inbox.inbox_id, this.now().toISOString());
     this.db.prepare("DELETE FROM keeper_inboxes WHERE inbox_id = ?").run(inbox.inbox_id);
   }
 
@@ -6774,6 +6788,7 @@ export class TalkingStickService {
     } else {
       this.db.prepare("DELETE FROM room_keepers WHERE room_id = ?").run(room.room_id);
     }
+    ensureRoomMapSlot(this.db, room.room_id, inbox?.inbox_id ?? null, this.now().toISOString());
     this.roomLifecycleEvent(room, actor, "keeper_changed", this.now(), null,
       inbox ? `Keeper set to ${inbox.alias}` : "Keeper cleared");
   }
@@ -6920,6 +6935,7 @@ export class TalkingStickService {
           process_started_at = ?, transport = ?, address = ?, secret = ?, proof_root = ? WHERE inbox_id = ?`)
           .run(caller.agent_id, caller.harness_session_id, caller.host_id, caller.pid, caller.process_started_at,
             caller.transport, caller.address, caller.secret, proofRoot, inbox.inbox_id);
+        bumpTopologyRevision(this.db, this.now().toISOString());
         const now = this.now();
         for (const room of rooms) this.roomLifecycleEvent(room, caller.agent_id, "keeper_changed", now, null,
           `Keeper ${caller.alias} moved to ${caller.agent_id}`);
@@ -10331,7 +10347,22 @@ export class TalkingStickService {
       )
       .run(roomId, canonicalPath, timestamp);
 
+    ensureRoomMapSlot(this.db, roomId, null, timestamp);
     return this.requireRoom(roomId);
+  }
+
+  /** Read-only projection of persisted map world coordinates for visible rooms and keepers. */
+  readMapWorld(visibleRoomIds: ReadonlySet<string>, visibleKeeperAliases: ReadonlySet<string>): PortalWorldSnapshot | undefined {
+    const visibleKeepers = new Map<string, { conversation_inbox: string; alias: string }>();
+    const rows = this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes ORDER BY inbox_id ASC").all();
+    for (const row of rows) {
+      if (!visibleKeeperAliases.has(row.alias)) continue;
+      visibleKeepers.set(row.inbox_id, {
+        conversation_inbox: this.keeperConversationInbox(row),
+        alias: row.alias
+      });
+    }
+    return readMapWorldSnapshot(this.db, visibleRoomIds, visibleKeepers);
   }
 
   private upsertMember(
@@ -11982,6 +12013,7 @@ export class TalkingStickService {
     this.db.prepare("UPDATE room_set_members SET room_id = NULL WHERE room_id = ?").run(roomId);
     this.pruneCompletedMoves(roomId);
     this.db.prepare("DELETE FROM path_rooms WHERE room_id = ?").run(roomId);
+    bumpTopologyRevision(this.db, this.now().toISOString());
     new RoomHandoffStore(this.db).pruneRetiredForRoom(roomId);
     this.pruneOrphanedRemovedSetGoals();
   }

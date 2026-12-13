@@ -14,7 +14,8 @@ export const PORTAL_DATA_SECTIONS = [
   "messages",
   "keeper_messages",
   "folders",
-  "traffic"
+  "traffic",
+  "world"
 ] as const;
 
 export type PortalDataSection = (typeof PORTAL_DATA_SECTIONS)[number];
@@ -26,6 +27,15 @@ export function hasPortalTrafficAccess(allowedData: ReadonlySet<PortalDataSectio
     allowedData.has("rooms") &&
     allowedData.has("keepers") &&
     allowedData.has("messages")
+  );
+}
+
+/** World geometry projects room and keeper positions, so all three sections are required. */
+export function hasPortalWorldAccess(allowedData: ReadonlySet<PortalDataSection>): boolean {
+  return (
+    allowedData.has("world") &&
+    allowedData.has("rooms") &&
+    allowedData.has("keepers")
   );
 }
 
