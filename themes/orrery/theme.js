@@ -620,6 +620,41 @@
     return "orrery.cam.h" + h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
   }
 
+  function lerpNum(a, b, t) {
+    return a + (b - a) * t;
+  }
+
+  function effectivePoseScale(cam) {
+    var raw = Number(cam && cam.scale);
+    if (!Number.isFinite(raw) || raw <= 0) return 1;
+    return Math.max(0.25, Math.min(6, raw));
+  }
+
+  function projectWorldPoint(wx, wy, cam, vw, vh) {
+    var scale = effectivePoseScale(cam);
+    var cx = cam && Number.isFinite(cam.x) ? cam.x : 0;
+    var cy = cam && Number.isFinite(cam.y) ? cam.y : 0;
+    return {
+      x: (wx - cx) * scale + vw / 2,
+      y: (wy - cy) * scale + vh / 2
+    };
+  }
+
+  function unprojectScreenPoint(sx, sy, cam, vw, vh) {
+    var scale = effectivePoseScale(cam);
+    var cx = cam && Number.isFinite(cam.x) ? cam.x : 0;
+    var cy = cam && Number.isFinite(cam.y) ? cam.y : 0;
+    return {
+      x: (sx - vw / 2) / scale + cx,
+      y: (sy - vh / 2) / scale + cy
+    };
+  }
+
+  function capDiameterForScale(scale) {
+    var clamped = clampCameraScale(scale);
+    return Math.max(22, Math.min(48, Math.round(REGION_CAP_D * Math.max(0.60, Math.min(1.25, clamped)))));
+  }
+
   function worldToScreen(wx, wy, cam, vw, vh) {
     var scale = clampCameraScale(cam && cam.scale);
     var cx = cam && Number.isFinite(cam.x) ? cam.x : 0;
@@ -1081,7 +1116,7 @@
 
   function computeWorldFleetLayout(orbits, orderedByOrbit, world, cam, area, viewW, viewH, startable) {
     var scale = clampCameraScale(cam && cam.scale);
-    var orbD = Math.max(22, Math.min(48, Math.round(REGION_CAP_D * Math.max(0.60, Math.min(1.25, scale)))));
+    var orbD = capDiameterForScale(scale);
     var spacing = orbD + 22;
     var byPatch = worldPatchMap(world);
     var roomsObj = world && world.rooms && typeof world.rooms === "object" ? world.rooms : {};
@@ -1164,6 +1199,10 @@
     worldCameraStorageKey: worldCameraStorageKey,
     worldToScreen: worldToScreen,
     screenToWorld: screenToWorld,
+    effectivePoseScale: effectivePoseScale,
+    projectWorldPoint: projectWorldPoint,
+    unprojectScreenPoint: unprojectScreenPoint,
+    capDiameterForScale: capDiameterForScale,
     zoomCameraAt: zoomCameraAt,
     fitWorldCamera: fitWorldCamera,
     computeWorldFleetLayout: computeWorldFleetLayout,
@@ -1254,14 +1293,17 @@
       return;
     }
 
-    var cam = ui.camera;
-    var invScale = 1 / Math.max(0.25, cam.scale);
-    var topLeft = screenToWorld(0, 0, cam, vw, vh);
-    var botRight = screenToWorld(vw, vh, cam, vw, vh);
+    var cam = typeof activeRenderCamera === "function" ? activeRenderCamera() : ui.camera;
+    var scale = effectivePoseScale(cam);
+    var focusDim = typeof activeFocusDim === "function" ? activeFocusDim() : 0;
+    var focusRoomId = typeof activeFocusRoomId === "function" ? activeFocusRoomId() : null;
+    var invScale = 1 / Math.max(0.25, scale);
+    var topLeft = unprojectScreenPoint(0, 0, cam, vw, vh);
+    var botRight = unprojectScreenPoint(vw, vh, cam, vw, vh);
 
     ctx.save();
     ctx.translate(vw / 2, vh / 2);
-    ctx.scale(cam.scale, cam.scale);
+    ctx.scale(scale, scale);
     ctx.translate(-cam.x, -cam.y);
 
     // 1. Fine stable world-space topographic contours (cached per tile, camera-independent).
@@ -1272,7 +1314,7 @@
     var tyMin = Math.floor(topLeft.y / REGION_TERRAIN_TILE);
     var tyMax = Math.floor(botRight.y / REGION_TERRAIN_TILE);
     ctx.strokeStyle = "#769aba";
-    ctx.globalAlpha = 0.285;
+    ctx.globalAlpha = lerpNum(0.285, 0.24, focusDim);
     ctx.lineWidth = Math.max(0.65, 0.84 * invScale);
     for (var tx = txMin; tx <= txMax; tx++) {
       for (var ty = tyMin; ty <= tyMax; ty++) {
@@ -1282,7 +1324,7 @@
 
     // 2. Narrow parallel world-space channel threads (river contour lines).
     ctx.strokeStyle = "#75a5c1";
-    ctx.globalAlpha = 0.33;
+    ctx.globalAlpha = lerpNum(0.33, 0.26, focusDim);
     ctx.lineWidth = Math.max(0.7, 0.9 * invScale);
     var ryStart = Math.floor((topLeft.y - 60) / 8) * 8;
     var ryEnd = Math.ceil((botRight.y + 60) / 8) * 8;
@@ -1305,26 +1347,30 @@
     }
 
     // 3. Cached world-space unfilled colored region contours + thin solid ownership spokes.
-    // Retain full region outlines and spokes when viewing the Map with a room open.
+    // Projected from the exact same camera pose in Map, bidirectional transition, and settled Focus.
     var regionGroups = (ui.regionGroups && ui.regionGroups.length) ? ui.regionGroups : [];
-    if (regionGroups.length > 0 && (!ui.roomId || ui.showMap)) {
+    if (regionGroups.length > 0) {
       var geoms = computeRegionsGeometry(regionGroups, regionContourCache);
       for (var gi = 0; gi < regionGroups.length; gi++) {
         var grp = regionGroups[gi];
         var geom = geoms[gi];
         if (!geom) continue;
+        var isSelectedGroup = Boolean(focusRoomId && grp.rooms && grp.rooms.some(function (r) { return r && r.id === focusRoomId; }));
+        var baseContourAlpha = grp.isKeeper ? 0.76 : 0.52;
+        var focusContourAlpha = isSelectedGroup ? (grp.isKeeper ? 0.44 : 0.34) : (grp.isKeeper ? 0.16 : 0.12);
         // Unfilled region border
         ctx.strokeStyle = grp.color;
-        ctx.globalAlpha = grp.isKeeper ? 0.76 : 0.52;
-        ctx.lineWidth = Math.max(1.0, 1.28 * invScale);
+        ctx.globalAlpha = lerpNum(baseContourAlpha, focusContourAlpha, focusDim);
+        ctx.lineWidth = Math.max(0.85, 1.28 * invScale);
         ctx.setLineDash(grp.isKeeper ? [] : [5 * invScale, 5 * invScale]);
         strokeSegments(ctx, geom);
         ctx.setLineDash([]);
-        // Thin solid ownership spokes (keepers only, omitted when crossing a foreign node)
+        // Thin solid ownership spokes (keepers only, omitted when crossing a foreign node; never fabricated)
         if (grp.isKeeper && geom.spokes && geom.spokes.length > 0) {
+          var focusSpokeAlpha = isSelectedGroup ? 0.38 : 0.10;
           ctx.strokeStyle = grp.color;
-          ctx.globalAlpha = 0.49;
-          ctx.lineWidth = Math.max(0.85, 1.12 * invScale);
+          ctx.globalAlpha = lerpNum(0.49, focusSpokeAlpha, focusDim);
+          ctx.lineWidth = Math.max(0.75, 1.12 * invScale);
           ctx.beginPath();
           for (var si = 0; si < geom.spokes.length; si++) {
             var sp = geom.spokes[si];
@@ -1333,12 +1379,32 @@
           }
           ctx.stroke();
         }
+        // Subtle keeper anchor diamond on canvas during Focus/transition so the ownership spoke terminates visibly.
+        if (focusDim > 0.02 && isSelectedGroup && grp.isKeeper && Number.isFinite(grp.x) && Number.isFinite(grp.y)) {
+          var dr = 5.5 * invScale;
+          ctx.save();
+          ctx.fillStyle = "#080f19";
+          ctx.globalAlpha = focusDim * 0.72;
+          ctx.beginPath();
+          ctx.arc(grp.x, grp.y, 9.5 * invScale, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = grp.color;
+          ctx.globalAlpha = focusDim * 0.56;
+          ctx.beginPath();
+          ctx.moveTo(grp.x, grp.y - dr);
+          ctx.lineTo(grp.x + dr, grp.y);
+          ctx.lineTo(grp.x, grp.y + dr);
+          ctx.lineTo(grp.x - dr, grp.y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
       }
     }
     ctx.restore();
 
-    // 4. Dashed curved routes ONLY for real authorized traffic exchanges (never ambient).
-    if (!ui.roomId || ui.showMap) {
+    // 4. Dashed curved routes ONLY for real authorized traffic exchanges (never ambient, never fabricated in Focus).
+    if ((!ui.roomId || ui.showMap) && !ui.focusTransition) {
       var activeTraffic = [];
       if (!prefersReducedMotion()) {
         for (var ti = 0; ti < ui.trafficPackets.length; ti++) {
@@ -1512,6 +1578,12 @@
     dragging: false,
     camera: { worldId: null, x: 0, y: 0, scale: 1, initialized: false, userMoved: false },
     savedUserCamera: null,
+    focusCamera: null,
+    focusTransition: null,
+    motionToken: 0,
+    motionClock: null,
+    renderCount: 0,
+    stageRenderCount: 0,
     framingOverride: false,
     suppressFocusPan: false,
     sheetExpanded: false,
@@ -2042,26 +2114,702 @@
     focusKey("field:" + key);
   }
 
-  // ── Navigation ────────────────────────────────────────────────────────
-  function captureRoomCapOrigin(roomId) {
+  // ── Spatial Focus transition controller (G50 continuity) ──────────────
+  var flightDiskEl = el("div", "focus-flight-disk");
+  flightDiskEl.id = "focus-flight-disk";
+  flightDiskEl.hidden = true;
+  flightDiskEl.setAttribute("aria-hidden", "true");
+  flightDiskEl.inert = true;
+  if (body && typeof body.appendChild === "function") body.appendChild(flightDiskEl);
+
+  function motionNow() {
+    if (ui.motionClock && typeof ui.motionClock.now === "function") return ui.motionClock.now();
+    if (root.performance && typeof root.performance.now === "function") return root.performance.now();
+    return Date.now();
+  }
+
+  function motionRaf(cb) {
+    if (ui.motionClock && typeof ui.motionClock.raf === "function") return ui.motionClock.raf(cb);
+    if (typeof root.requestAnimationFrame === "function") return root.requestAnimationFrame(cb);
+    return null;
+  }
+
+  function motionCaf(id) {
+    if (id === null || id === undefined) return;
+    if (ui.motionClock && typeof ui.motionClock.caf === "function") { ui.motionClock.caf(id); return; }
+    if (typeof root.cancelAnimationFrame === "function") root.cancelAnimationFrame(id);
+  }
+
+  function motionSetTimeout(cb, ms) {
+    if (ui.motionClock && typeof ui.motionClock.setTimeout === "function") return ui.motionClock.setTimeout(cb, ms);
+    if (typeof root.setTimeout === "function") return root.setTimeout(cb, ms);
+    return null;
+  }
+
+  function motionClearTimeout(id) {
+    if (id === null || id === undefined) return;
+    if (ui.motionClock && typeof ui.motionClock.clearTimeout === "function") { ui.motionClock.clearTimeout(id); return; }
+    if (typeof root.clearTimeout === "function") root.clearTimeout(id);
+  }
+
+  function shouldAnimateFocusTransition() {
+    if (!isWorldMode() || !ui.camera.initialized) return false;
+    if (prefersReducedMotion()) return false;
+    if (doc && doc.visibilityState === "hidden") return false;
+    if (ui.motionClock) return typeof ui.motionClock.raf === "function";
+    return typeof root.requestAnimationFrame === "function";
+  }
+
+  function cloneCam(cam) {
+    if (!cam) return { x: 0, y: 0, scale: 1 };
+    return {
+      x: Number.isFinite(cam.x) ? cam.x : 0,
+      y: Number.isFinite(cam.y) ? cam.y : 0,
+      scale: effectivePoseScale(cam)
+    };
+  }
+
+  function isWorldFocusSettled() {
+    return Boolean(isWorldMode() && ui.camera.initialized && ui.roomId && !ui.showMap && !(viewport().w < 900 && ui.sheetExpanded));
+  }
+
+  function activeRenderCamera() {
+    if (ui.focusTransition && ui.focusTransition.cam) return ui.focusTransition.cam;
+    if (isWorldFocusSettled() && ui.focusCamera) return ui.focusCamera;
+    return ui.camera;
+  }
+
+  function activeFocusDim() {
+    if (ui.focusTransition && Number.isFinite(ui.focusTransition.focusDim)) return ui.focusTransition.focusDim;
+    if (isWorldFocusSettled()) return 1;
+    return 0;
+  }
+
+  function activeFocusRoomId() {
+    if (ui.focusTransition && ui.focusTransition.roomId) return ui.focusTransition.roomId;
+    if (isWorldFocusSettled()) return ui.roomId;
+    return null;
+  }
+
+  function worldRoomSlot(roomId) {
+    if (!roomId || !data || !data.world || !data.world.rooms) return null;
+    var slot = data.world.rooms[roomId];
+    if (!slot || !Number.isFinite(slot.x) || !Number.isFinite(slot.y)) return null;
+    return slot;
+  }
+
+  function roomRegionColor(room) {
+    if (!room) return REGION_UNASSIGNED_COLOR;
+    if (!room.keeper) return REGION_UNASSIGNED_COLOR;
+    var inbox = keeperInbox(room.keeper);
+    return regionColorForKey(inbox || room.keeper, true);
+  }
+
+  function settledSheetRect(forMapMode) {
+    var view = viewport();
+    if (view.w >= 900) {
+      var sw = Math.min(sheetWidth(), Math.max(0, view.w - 32));
+      var left = Math.max(16, view.w - 20 - sw);
+      return { left: left, top: 20, right: left + sw, bottom: Math.max(20, view.h - 20), width: sw, height: Math.max(0, view.h - 40) };
+    }
+    var topBarH = measureTopBarBottom();
+    if (ui.sheetExpanded) {
+      return { left: 0, top: 0, right: view.w, bottom: view.h, width: view.w, height: view.h };
+    }
+    var top = forMapMode ? Math.round(view.h * 0.44) : (topBarH + computeNarrowFocusBandH(view.h, topBarH));
+    return { left: 0, top: top, right: view.w, bottom: view.h, width: view.w, height: Math.max(0, view.h - top) };
+  }
+
+  function freeAreaForFocus(roomId) {
+    var view = viewport();
+    var topBarH = measureTopBarBottom();
+    if (view.w < 900 && isWorldMode() && !ui.sheetExpanded) {
+      return { x: 0, y: 0, w: view.w, h: computeNarrowFocusBandH(view.h, topBarH), topOffset: topBarH };
+    }
+    var otherAlerts = ui.alerts.size - (ui.alerts.has(roomId) ? 1 : 0);
+    var top = !ui.visit && otherAlerts > 0 ? Math.max(108, topBarH + 44) : Math.max(70, topBarH + 14);
+    var settled = settledSheetRect(false);
+    var sheetW = view.w >= 900 ? Math.max(0, view.w - settled.left + 12) : 0;
+    var dockH = measureDockH();
+    return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH), topOffset: 0 };
+  }
+
+  function computeFocusCoreTarget(roomId, explicitArea) {
+    var room = roomById(roomId);
+    if (!room) return null;
+    var view = viewport();
+    var area = explicitArea || freeAreaForFocus(roomId);
+    var topOffset = explicitArea
+      ? (view.w < 900 && isWorldMode() ? measureTopBarBottom() : 0)
+      : (area.topOffset || 0);
+    var agents = orderedSeats(room);
+    var add = roomInviteMenu(room);
+    var layout = computeFocusLayout(agents.length + (add ? 1 : 0), area.w, area.h);
+    return {
+      x: area.x + layout.cx,
+      y: topOffset + area.y + layout.cy,
+      d: layout.coreD,
+      layout: layout,
+      area: area,
+      topOffset: topOffset
+    };
+  }
+
+  function computeFocusTargetCamera(roomId, fromCam, targetCore, startD) {
+    var slot = worldRoomSlot(roomId);
+    if (!slot || !targetCore) return null;
+    var view = viewport();
+    var s0 = effectivePoseScale(fromCam || ui.camera);
+    var capD = Math.max(22, Number(startD) || capDiameterForScale(s0));
+    // Target genuine zoom >= max(1.35 * s0, 1.35) subject to keeper-boundary context fit,
+    // while always keeping a clear zoom-in above s0 even when Map started at CAMERA_MAX_SCALE.
+    var floorZoom = Math.min(4.2, Math.max(s0 * 1.25, 1.25));
+    var targetMinZoom = Math.min(4.2, Math.max(s0 * 1.35, 1.35));
+    var ratioScale = s0 * Math.min(2.6, Math.max(1.45, (targetCore.d / capD) * 0.56));
+    var desired = Math.max(targetMinZoom, Math.min(4.2, ratioScale));
+    var contextCap = Infinity;
+    var byPatch = worldPatchMap(data.world);
+    var ownerPatch = slot.patch_key ? byPatch.byKey.get(slot.patch_key) : null;
+    if (ownerPatch && ownerPatch.kind === "keeper" && Number.isFinite(ownerPatch.x) && Number.isFinite(ownerPatch.y)) {
+      var distToKeeper = Math.hypot(slot.x - ownerPatch.x, slot.y - ownerPatch.y);
+      if (distToKeeper > 10) {
+        var minSpan = Math.min(targetCore.area.w, targetCore.area.h) * 0.48;
+        contextCap = minSpan / (distToKeeper * 0.85);
+      }
+    }
+    var s1 = Math.max(floorZoom, Math.min(4.2, Math.min(desired, Math.max(floorZoom, contextCap))));
+    return {
+      x: slot.x - (targetCore.x - view.w / 2) / s1,
+      y: slot.y - (targetCore.y - view.h / 2) / s1,
+      scale: s1
+    };
+  }
+
+  function computeMapSelectionCamera(roomId) {
+    var base = cloneCam(ui.savedUserCamera || ui.camera);
+    if (!isWorldMode() || !ui.camera.initialized || !data.world) return base;
+    if (ui.framingOverride) return cloneCam(ui.camera);
+    var world = data.world;
+    var slot = worldRoomSlot(roomId);
+    if (!slot) return base;
+    var byPatch = worldPatchMap(world);
+    var minX = slot.x - 82, maxX = slot.x + 82, minY = slot.y - 58, maxY = slot.y + 68;
+    var ownerPatch = slot.patch_key ? byPatch.byKey.get(slot.patch_key) : null;
+    if (ownerPatch && ownerPatch.kind === "keeper" && Number.isFinite(ownerPatch.x) && Number.isFinite(ownerPatch.y)) {
+      minX = Math.min(minX, ownerPatch.x - 112);
+      maxX = Math.max(maxX, ownerPatch.x + 112);
+      minY = Math.min(minY, ownerPatch.y - 42);
+      maxY = Math.max(maxY, ownerPatch.y + 56);
+    }
+    var avail = unobscuredMapRectFor(true);
+    var view = viewport();
+    var boxW = Math.max(1, maxX - minX);
+    var boxH = Math.max(1, maxY - minY);
+    var scale = clampCameraScale(base.scale);
+    if (boxW * scale > avail.w || boxH * scale > avail.h) {
+      scale = clampCameraScale(Math.min(scale, avail.w / boxW, avail.h / boxH));
+    }
+    var tl = worldToScreen(minX, minY, { x: base.x, y: base.y, scale: scale }, view.w, view.h);
+    var br = worldToScreen(maxX, maxY, { x: base.x, y: base.y, scale: scale }, view.w, view.h);
+    var dx = 0, dy = 0;
+    if (br.x - tl.x > avail.w) dx = (avail.left + avail.w / 2) - (tl.x + br.x) / 2;
+    else if (tl.x < avail.left) dx = avail.left - tl.x;
+    else if (br.x > avail.right) dx = avail.right - br.x;
+    if (br.y - tl.y > avail.h) dy = (avail.top + avail.h / 2) - (tl.y + br.y) / 2;
+    else if (tl.y < avail.top) dy = avail.top - tl.y;
+    else if (br.y > avail.bottom) dy = avail.bottom - br.y;
+    return { x: base.x - dx / scale, y: base.y - dy / scale, scale: scale };
+  }
+
+  function syncFocusContextCamera() {
+    if (!isWorldFocusSettled()) {
+      if (!ui.focusTransition) ui.focusCamera = null;
+      return;
+    }
+    var targetCore = computeFocusCoreTarget(ui.roomId, ui.area || null);
+    if (!targetCore) return;
+    var baseCam = ui.savedUserCamera || ui.camera;
+    ui.focusCamera = computeFocusTargetCamera(ui.roomId, baseCam, targetCore, capDiameterForScale(baseCam.scale));
+  }
+
+  function capturePaintedRoomDisk(roomId) {
     if (!roomId) return null;
+    if (ui.focusTransition && ui.focusTransition.roomId === roomId && ui.focusTransition.disk) {
+      return {
+        x: ui.focusTransition.disk.x,
+        y: ui.focusTransition.disk.y,
+        d: ui.focusTransition.disk.d,
+        cam: cloneCam(ui.focusTransition.cam),
+        focusDim: ui.focusTransition.focusDim
+      };
+    }
+    var view = viewport();
+    var cam = cloneCam(activeRenderCamera());
     try {
-      var capEl = keyed.get("room:" + roomId) ||
+      var capBtn = keyed.get("room:" + roomId) ||
         (typeof stageEl.querySelector === "function" ? stageEl.querySelector('.room-orb[data-room-id="' + roomId + '"]') : null);
-      if (capEl && typeof capEl.getBoundingClientRect === "function") {
-        var r = capEl.getBoundingClientRect();
-        if (r && (r.width > 0 || r.height > 0)) {
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      var ringEl = capBtn && typeof capBtn.querySelector === "function" ? capBtn.querySelector(".region-cap-ring") : null;
+      var measureEl = ringEl || capBtn;
+      if (measureEl && typeof measureEl.getBoundingClientRect === "function") {
+        var r = measureEl.getBoundingClientRect();
+        if (r && r.width > 0 && r.height > 0) {
+          var d = ringEl ? r.width : capDiameterForScale(cam.scale);
+          var cy = ringEl ? (r.top + r.height / 2) : (r.top + d / 2);
+          return { x: r.left + r.width / 2, y: cy, d: d, cam: cam, focusDim: 0 };
         }
       }
     } catch (error) { /* ignore */ }
+    var slot = worldRoomSlot(roomId);
+    if (slot) {
+      var pt = projectWorldPoint(slot.x, slot.y, cam, view.w, view.h);
+      return { x: pt.x, y: pt.y, d: capDiameterForScale(cam.scale), cam: cam, focusDim: 0 };
+    }
     var pos = ui.fleetPositions && ui.fleetPositions.rooms ? ui.fleetPositions.rooms.get(roomId) : null;
-    return pos ? { x: pos.x, y: pos.y } : null;
+    return pos ? { x: pos.x, y: pos.y, d: capDiameterForScale(cam.scale), cam: cam, focusDim: 0 } : null;
   }
 
+  function capturePaintedFocusCore(roomId) {
+    if (ui.focusTransition && ui.focusTransition.disk) {
+      return {
+        x: ui.focusTransition.disk.x,
+        y: ui.focusTransition.disk.y,
+        d: ui.focusTransition.disk.d,
+        cam: cloneCam(ui.focusTransition.cam),
+        focusDim: ui.focusTransition.focusDim
+      };
+    }
+    var cam = cloneCam(ui.focusCamera || ui.camera);
+    try {
+      var coreEl = typeof focusLayer.querySelector === "function" ? focusLayer.querySelector(".focus-core") : null;
+      if (coreEl && typeof coreEl.getBoundingClientRect === "function") {
+        var r = coreEl.getBoundingClientRect();
+        if (r && r.width > 0 && r.height > 0) {
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2, d: r.width, cam: cam, focusDim: 1 };
+        }
+      }
+    } catch (error) { /* ignore */ }
+    var target = computeFocusCoreTarget(roomId, ui.area || null);
+    if (target) return { x: target.x, y: target.y, d: target.d, cam: cam, focusDim: 1 };
+    return null;
+  }
+
+  function populateFlightDisk(room) {
+    if (!flightDiskEl || !room) return;
+    flightDiskEl.textContent = "";
+    var color = roomRegionColor(room);
+    var counts = roomCounts(room);
+    var agents = orderedSeats(room);
+    var totalMembers = list(room.agents).length;
+    var busyMembers = counts.working || 0;
+    flightDiskEl.style.setProperty("--flight-tone", color);
+    var capFace = el("div", "flight-cap-face");
+    capFace.appendChild(regionCapGraphic(totalMembers, busyMembers, color));
+    flightDiskEl.appendChild(capFace);
+    var coreFace = el("div", "flight-core-face");
+    coreFace.appendChild(el("span", "core-name", str(room.name) || "room"));
+    coreFace.appendChild(el("span", "core-keeper", room.keeper ? room.keeper : "no keeper"));
+    var statusText = counts.blockers
+      ? plural(counts.blockers, "open blocker", "open blockers")
+      : counts.held
+        ? (counts.held + " held")
+        : plural(agents.length, "member", "members");
+    coreFace.appendChild(el("span", "core-status", statusText));
+    flightDiskEl.appendChild(coreFace);
+  }
+
+  function cancelFocusTransitionTimers(tr) {
+    if (!tr) return;
+    if (tr.rafId !== null && tr.rafId !== undefined) {
+      motionCaf(tr.rafId);
+      tr.rafId = null;
+    }
+    if (tr.deadlineId !== null && tr.deadlineId !== undefined) {
+      motionClearTimeout(tr.deadlineId);
+      tr.deadlineId = null;
+    }
+  }
+
+  function syncInFlightOrbClass(roomId) {
+    if (!stageEl || typeof stageEl.querySelectorAll !== "function") return;
+    var existing = stageEl.querySelectorAll(".room-orb.is-in-flight");
+    for (var i = 0; i < existing.length; i += 1) {
+      if (!roomId || existing[i].getAttribute("data-room-id") !== roomId) {
+        existing[i].classList.remove("is-in-flight");
+      }
+    }
+    if (roomId && typeof stageEl.querySelector === "function") {
+      var target = stageEl.querySelector('.room-orb[data-room-id="' + roomId + '"]');
+      if (target) target.classList.add("is-in-flight");
+    }
+  }
+
+  function clearTransitionInlineStyles() {
+    syncInFlightOrbClass(null);
+    if (body && body.classList) {
+      body.classList.remove("is-focus-transitioning", "is-focus-exiting");
+    }
+    if (sheetEl) {
+      sheetEl.style.transform = "";
+      sheetEl.inert = false;
+    }
+    if (stageEl) {
+      stageEl.style.opacity = "";
+    }
+    if (focusLayer) {
+      focusLayer.style.removeProperty("--focus-reveal");
+      focusLayer.style.removeProperty("--focus-reveal-scale");
+      focusLayer.style.removeProperty("--focus-backdrop-alpha");
+    }
+    if (flightDiskEl) {
+      flightDiskEl.hidden = true;
+      flightDiskEl.style.transform = "";
+      flightDiskEl.style.opacity = "";
+    }
+  }
+
+  function cancelFocusTransitionHard() {
+    var tr = ui.focusTransition;
+    if (!tr) return;
+    ui.motionToken += 1;
+    cancelFocusTransitionTimers(tr);
+    ui.focusTransition = null;
+    clearTransitionInlineStyles();
+  }
+
+  function applyFocusTransitionFrame(tr, rawT) {
+    var t = Math.max(0, Math.min(1, Number(rawT) || 0));
+    var e = 1 - Math.pow(1 - t, 3);
+    var view = viewport();
+    var vw = Math.max(320, view.w || 1360);
+    var vh = Math.max(240, view.h || 850);
+    var x = lerpNum(tr.from.x, tr.to.x, e);
+    var y = lerpNum(tr.from.y, tr.to.y, e);
+    var d = lerpNum(tr.from.d, tr.to.d, e);
+    var s0 = Math.max(0.25, tr.from.scale);
+    var s1 = Math.max(0.25, tr.to.scale);
+    var s = Math.exp(lerpNum(Math.log(s0), Math.log(s1), e));
+    var cam = {
+      x: tr.worldPt.x - (x - vw / 2) / s,
+      y: tr.worldPt.y - (y - vh / 2) / s,
+      scale: s
+    };
+    var focusDim = lerpNum(tr.from.focusDim, tr.to.focusDim, e);
+    tr.progress = t;
+    tr.cam = cam;
+    tr.disk = { x: x, y: y, d: d };
+    tr.focusDim = focusDim;
+
+    if (flightDiskEl) {
+      flightDiskEl.hidden = false;
+      flightDiskEl.style.opacity = "1";
+      flightDiskEl.style.width = px(d);
+      flightDiskEl.style.height = px(d);
+      flightDiskEl.style.setProperty("--orb-d", px(d));
+      flightDiskEl.style.setProperty("--core-d", px(d));
+      flightDiskEl.style.transform = "translate3d(" + (x - d / 2).toFixed(2) + "px, " + (y - d / 2).toFixed(2) + "px, 0)";
+      var capOp = 0, coreOp = 1;
+      if (tr.mode === "enter") {
+        capOp = Math.max(0, Math.min(1, 1 - e * 1.85));
+        coreOp = Math.max(0, Math.min(1, (e - 0.22) / 0.55));
+      } else if (tr.mode === "exit-back" || tr.mode === "to-map") {
+        coreOp = Math.max(0, Math.min(1, 1 - e * 1.85));
+        capOp = Math.max(0, Math.min(1, (e - 0.22) / 0.55));
+      } else if (tr.mode === "switch") {
+        capOp = Math.max(0, Math.min(1, (1 - e) * 0.45));
+        coreOp = Math.max(0.55, Math.min(1, 0.55 + e * 0.45));
+      }
+      flightDiskEl.style.setProperty("--flight-cap-op", capOp.toFixed(3));
+      flightDiskEl.style.setProperty("--flight-core-op", coreOp.toFixed(3));
+      flightDiskEl.style.setProperty("--flight-core-mix", focusDim.toFixed(3));
+    }
+
+    if (focusLayer) {
+      var reveal = 0;
+      if (tr.mode === "enter" || tr.mode === "switch") {
+        reveal = Math.max(0, Math.min(1, (e - 0.34) / 0.66));
+      } else {
+        reveal = Math.max(0, Math.min(1, 1 - e * 2.4));
+      }
+      focusLayer.style.setProperty("--focus-reveal", reveal.toFixed(3));
+      focusLayer.style.setProperty("--focus-reveal-scale", lerpNum(0.88, 1, reveal).toFixed(3));
+      focusLayer.style.setProperty("--focus-backdrop-alpha", (focusDim * 0.26).toFixed(3));
+    }
+
+    if (stageEl) {
+      var stageOp = 0;
+      if (tr.mode === "enter") {
+        stageOp = Math.max(0, Math.min(1, 1 - e * 2.1));
+      } else {
+        // Keep stage DOM hidden during reverse/switch motion so no stale-coordinate caps ghost;
+        // canvas projects contours/spokes/terrain continuously until exact handoff at t=1.
+        stageOp = 0;
+      }
+      stageEl.style.opacity = stageOp.toFixed(3);
+    }
+
+    if (sheetEl && tr.animateSheet && tr.sheetSettled) {
+      var settled = tr.sheetSettled;
+      if (vw >= 900) {
+        var travelX = Math.max(0, vw - settled.left + 24);
+        var naturalTx = tr.mode === "exit-back" ? (e * travelX) : ((1 - e) * travelX);
+        var minClearTx = Math.max(0, (x + d / 2 + 12) - settled.left);
+        var tx = Math.max(naturalTx, minClearTx);
+        sheetEl.style.transform = tx > 0.1 ? ("translate3d(" + tx.toFixed(2) + "px, 0, 0)") : "";
+      } else {
+        var travelY = Math.max(0, vh - settled.top + 24);
+        var naturalTy = tr.mode === "exit-back" ? (e * travelY) : ((1 - e) * travelY);
+        var minClearTy = Math.max(0, (y + d / 2 + 12) - settled.top);
+        var ty = Math.max(naturalTy, minClearTy);
+        sheetEl.style.transform = ty > 0.1 ? ("translate3d(0, " + ty.toFixed(2) + "px, 0)") : "";
+      }
+    } else if (sheetEl) {
+      sheetEl.style.transform = "";
+    }
+
+    try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+  }
+
+  function settleFocusTransition(tr) {
+    if (!tr || ui.focusTransition !== tr || tr.token !== ui.motionToken) return;
+    cancelFocusTransitionTimers(tr);
+    // Paint exact t=1 pose first so the final handoff frame matches endpoint <= 1 CSS px.
+    applyFocusTransitionFrame(tr, 1);
+    ui.focusTransition = null;
+    if (tr.mode === "enter" || tr.mode === "switch") {
+      ui.focusCamera = cloneCam(tr.targetCam);
+      syncInFlightOrbClass(null);
+      if (body && body.classList) body.classList.remove("is-focus-transitioning", "is-focus-exiting");
+      if (sheetEl) { sheetEl.style.transform = ""; sheetEl.inert = false; }
+      if (stageEl) stageEl.style.opacity = "";
+      if (focusLayer) {
+        focusLayer.style.removeProperty("--focus-reveal");
+        focusLayer.style.removeProperty("--focus-reveal-scale");
+        focusLayer.style.removeProperty("--focus-backdrop-alpha");
+      }
+      if (flightDiskEl) {
+        flightDiskEl.hidden = true;
+        flightDiskEl.style.transform = "";
+      }
+      try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+      if (tr.returnFocusKey) {
+        var active = activeKey();
+        if (!active || active === "room:" + tr.roomId || active === tr.returnFocusKey) {
+          focusKey(tr.returnFocusKey);
+        }
+      }
+      if (ui.renderAfterTransition) {
+        ui.renderAfterTransition = false;
+        scheduleRender();
+      }
+      return;
+    }
+    if (tr.mode === "to-map") {
+      ui.showMap = true;
+      ui.focusCamera = null;
+      syncInFlightOrbClass(null);
+      if (tr.targetCam) {
+        ui.camera.x = tr.targetCam.x;
+        ui.camera.y = tr.targetCam.y;
+        ui.camera.scale = clampCameraScale(tr.targetCam.scale);
+      }
+      if (body && body.classList) body.classList.remove("is-focus-transitioning", "is-focus-exiting");
+      if (sheetEl) { sheetEl.style.transform = ""; sheetEl.inert = false; }
+      if (stageEl) stageEl.style.opacity = "";
+      if (focusLayer) {
+        focusLayer.style.removeProperty("--focus-reveal");
+        focusLayer.style.removeProperty("--focus-reveal-scale");
+        focusLayer.style.removeProperty("--focus-backdrop-alpha");
+      }
+      ui.renderAfterTransition = false;
+      render();
+      if (flightDiskEl) {
+        flightDiskEl.hidden = true;
+        flightDiskEl.style.transform = "";
+      }
+      focusKey("tab-map");
+      return;
+    }
+    if (tr.mode === "exit-back") {
+      syncInFlightOrbClass(null);
+      if (body && body.classList) body.classList.remove("is-focus-transitioning", "is-focus-exiting");
+      if (sheetEl) { sheetEl.style.transform = ""; sheetEl.inert = false; }
+      if (stageEl) stageEl.style.opacity = "";
+      if (focusLayer) {
+        focusLayer.style.removeProperty("--focus-reveal");
+        focusLayer.style.removeProperty("--focus-reveal-scale");
+        focusLayer.style.removeProperty("--focus-backdrop-alpha");
+      }
+      ui.renderAfterTransition = false;
+      commitCloseAll(tr.exitState || null);
+      if (flightDiskEl) {
+        flightDiskEl.hidden = true;
+        flightDiskEl.style.transform = "";
+      }
+    }
+  }
+
+  function startFocusTransition(spec) {
+    cancelFocusTransitionTimers(ui.focusTransition);
+    var token = ++ui.motionToken;
+    var startTime = motionNow();
+    var viewNow = viewport();
+    var tr = {
+      token: token,
+      mode: spec.mode,
+      roomId: spec.roomId,
+      worldPt: { x: spec.worldPt.x, y: spec.worldPt.y },
+      viewW: viewNow.w,
+      viewH: viewNow.h,
+      dockH: measureDockH(),
+      startTime: startTime,
+      duration: Math.max(120, Number(spec.duration) || 300),
+      from: spec.from,
+      to: spec.to,
+      targetCam: cloneCam(spec.targetCam),
+      cam: cloneCam(spec.fromCam),
+      disk: { x: spec.from.x, y: spec.from.y, d: spec.from.d },
+      focusDim: spec.from.focusDim,
+      progress: 0,
+      animateSheet: Boolean(spec.animateSheet),
+      sheetSettled: spec.sheetSettled || settledSheetRect(spec.mode === "to-map"),
+      returnFocusKey: spec.returnFocusKey || null,
+      exitState: spec.exitState || null,
+      rafId: null,
+      deadlineId: null
+    };
+    ui.focusTransition = tr;
+    ui.renderAfterTransition = false;
+    if (body && body.classList) {
+      body.classList.add("is-focus-transitioning");
+      body.classList.toggle("is-focus-exiting", tr.mode === "exit-back");
+    }
+    if (sheetEl) sheetEl.inert = tr.mode === "exit-back";
+    syncInFlightOrbClass(tr.roomId);
+    populateFlightDisk(roomById(tr.roomId));
+    if (spec.preRender) {
+      ui.inPreRender = true;
+      try { render(); } finally { ui.inPreRender = false; }
+      syncInFlightOrbClass(tr.roomId);
+    }
+    // Apply frame t=0 synchronously BEFORE first paint so there is zero 1-frame hole or sheet jump.
+    applyFocusTransitionFrame(tr, 0);
+
+    var step = function () {
+      if (ui.focusTransition !== tr || tr.token !== ui.motionToken) return;
+      tr.rafId = null;
+      var elapsed = motionNow() - tr.startTime;
+      var t = tr.duration > 0 ? Math.max(0, Math.min(1, elapsed / tr.duration)) : 1;
+      if (t >= 1) {
+        settleFocusTransition(tr);
+        return;
+      }
+      applyFocusTransitionFrame(tr, t);
+      tr.rafId = motionRaf(step);
+    };
+    tr.rafId = motionRaf(step);
+    tr.deadlineId = motionSetTimeout(function () {
+      if (ui.focusTransition === tr && tr.token === ui.motionToken) {
+        settleFocusTransition(tr);
+      }
+    }, tr.duration + 180);
+  }
+
+  function retargetActiveTransition() {
+    var tr = ui.focusTransition;
+    if (!tr || tr.token !== ui.motionToken) return;
+    var slot = worldRoomSlot(tr.roomId);
+    if (!slot || !roomById(tr.roomId)) {
+      settleFocusTransition(tr);
+      return;
+    }
+    var view = viewport();
+    tr.worldPt = { x: slot.x, y: slot.y };
+    tr.viewW = view.w;
+    tr.viewH = view.h;
+    tr.dockH = measureDockH();
+    tr.from = {
+      x: tr.disk.x,
+      y: tr.disk.y,
+      d: tr.disk.d,
+      scale: effectivePoseScale(tr.cam),
+      focusDim: tr.focusDim
+    };
+    tr.startTime = motionNow();
+    tr.duration = Math.max(140, Math.round(tr.duration * Math.max(0.35, 1 - tr.progress)));
+    if (tr.mode === "enter" || tr.mode === "switch") {
+      var targetCore = computeFocusCoreTarget(tr.roomId, null);
+      if (!targetCore) { settleFocusTransition(tr); return; }
+      var baseCam = ui.savedUserCamera || ui.camera;
+      var nextCam = computeFocusTargetCamera(tr.roomId, baseCam, targetCore, capDiameterForScale(baseCam.scale));
+      if (!nextCam) { settleFocusTransition(tr); return; }
+      tr.to = { x: targetCore.x, y: targetCore.y, d: targetCore.d, scale: nextCam.scale, focusDim: 1 };
+      tr.targetCam = nextCam;
+      tr.sheetSettled = settledSheetRect(false);
+    } else if (tr.mode === "to-map") {
+      var mapCam = computeMapSelectionCamera(tr.roomId);
+      var mapPt = projectWorldPoint(slot.x, slot.y, mapCam, view.w, view.h);
+      tr.to = { x: mapPt.x, y: mapPt.y, d: capDiameterForScale(mapCam.scale), scale: mapCam.scale, focusDim: 0 };
+      tr.targetCam = mapCam;
+      tr.sheetSettled = settledSheetRect(true);
+    } else if (tr.mode === "exit-back") {
+      var destCam = tr.exitState && tr.exitState.preserveExplicitCamera
+        ? cloneCam(ui.camera)
+        : cloneCam(ui.savedUserCamera || ui.camera);
+      var destPt = projectWorldPoint(slot.x, slot.y, destCam, view.w, view.h);
+      tr.to = { x: destPt.x, y: destPt.y, d: capDiameterForScale(destCam.scale), scale: destCam.scale, focusDim: 0 };
+      tr.targetCam = destCam;
+      tr.sheetSettled = settledSheetRect(false);
+    }
+    applyFocusTransitionFrame(tr, 0);
+  }
+
+  if (doc && typeof doc.addEventListener === "function") {
+    doc.addEventListener("visibilitychange", function () {
+      if (doc.visibilityState === "hidden" && ui.focusTransition) {
+        settleFocusTransition(ui.focusTransition);
+      }
+    });
+  }
+
+  root.RoomsOrrery.setMotionClock = function (clock) {
+    ui.motionClock = clock || null;
+  };
+  root.RoomsOrrery.getMotionState = function () {
+    var tr = ui.focusTransition;
+    return {
+      active: Boolean(tr),
+      mode: tr ? tr.mode : null,
+      roomId: activeFocusRoomId(),
+      progress: tr ? tr.progress : (isWorldFocusSettled() ? 1 : 0),
+      cam: cloneCam(activeRenderCamera()),
+      disk: tr && tr.disk ? { x: tr.disk.x, y: tr.disk.y, d: tr.disk.d } : null,
+      focusDim: activeFocusDim(),
+      renderCount: ui.renderCount,
+      stageRenderCount: ui.stageRenderCount
+    };
+  };
+
+  // ── Navigation ────────────────────────────────────────────────────────
   function openRoom(roomId) {
+    var wasExit = Boolean(ui.focusTransition && ui.focusTransition.mode === "exit-back");
+    var wasWorldFocus = Boolean(isWorldMode() && ui.camera.initialized && ui.roomId && !ui.showMap && !wasExit);
+    var wasSameRoom = ui.roomId === roomId;
+    var wasSheetOpen = sheetOpen() && !wasExit;
+    var startDisk = null;
+    if (isWorldMode() && ui.camera.initialized && worldRoomSlot(roomId)) {
+      if (wasWorldFocus && !wasSameRoom) {
+        // Explicit Focus A -> Focus B identity handoff: start B's disk from B's projected position in current pose.
+        var curCam = cloneCam(activeRenderCamera());
+        var bSlot = worldRoomSlot(roomId);
+        var viewNow = viewport();
+        var bPt = projectWorldPoint(bSlot.x, bSlot.y, curCam, viewNow.w, viewNow.h);
+        startDisk = { x: bPt.x, y: bPt.y, d: capDiameterForScale(curCam.scale), cam: curCam, focusDim: 1 };
+      } else {
+        startDisk = capturePaintedRoomDisk(roomId);
+      }
+    }
+    if (ui.focusTransition) cancelFocusTransitionHard();
     captureSavedUserCamera();
-    var capOrigin = captureRoomCapOrigin(roomId);
     closeManagement();
     ui.inviteRoom = null;
     ui.inviteOpener = null;
@@ -2073,15 +2821,56 @@
     ui.showMap = false;
     ui.framingOverride = false;
     ui.sheetExpanded = false;
-    ui.focusOrigin = capOrigin;
-    ui.focusEnterRoomId = roomId;
+    ui.focusOrigin = null;
+    ui.focusEnterRoomId = null;
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.keeperChoice = null;
     ui.field = null;
     ui.composeNote = "";
     ui.completionDismissed = false;
-    render();
+
+    var slot = worldRoomSlot(roomId);
+    var targetCore = slot ? computeFocusCoreTarget(roomId, null) : null;
+    var baseCam = ui.savedUserCamera || ui.camera;
+    var targetCam = slot && targetCore
+      ? computeFocusTargetCamera(roomId, startDisk ? startDisk.cam : baseCam, targetCore, startDisk ? startDisk.d : capDiameterForScale(baseCam.scale))
+      : null;
+    ui.focusCamera = targetCam;
+
+    if (shouldAnimateFocusTransition() && slot && startDisk && targetCore && targetCam) {
+      var mode = (wasWorldFocus && !wasSameRoom) ? "switch" : "enter";
+      startFocusTransition({
+        mode: mode,
+        roomId: roomId,
+        worldPt: { x: slot.x, y: slot.y },
+        duration: mode === "switch" ? 280 : 320,
+        from: {
+          x: startDisk.x,
+          y: startDisk.y,
+          d: startDisk.d,
+          scale: effectivePoseScale(startDisk.cam),
+          focusDim: mode === "switch" ? 1 : (startDisk.focusDim || 0)
+        },
+        to: {
+          x: targetCore.x,
+          y: targetCore.y,
+          d: targetCore.d,
+          scale: targetCam.scale,
+          focusDim: 1
+        },
+        fromCam: startDisk.cam,
+        targetCam: targetCam,
+        animateSheet: !wasSheetOpen,
+        sheetSettled: settledSheetRect(false),
+        returnFocusKey: "back",
+        preRender: true
+      });
+    } else {
+      render();
+      focusKey("back");
+    }
+
     if (!ui.messagesLoaded.has(roomId)) {
       portal.loadMessages(roomId).then(function () {
         ui.messagesLoaded.add(roomId);
@@ -2092,10 +2881,108 @@
         scheduleRender();
       });
     }
-    focusKey("back");
+  }
+
+  function toggleRoomMapMode() {
+    if (!ui.roomId) return;
+    var roomId = ui.roomId;
+    var goingToMap = !ui.showMap;
+    if (ui.focusTransition && ui.focusTransition.mode === "to-map") goingToMap = false;
+    else if (ui.focusTransition && ui.focusTransition.mode === "enter") goingToMap = true;
+    var slot = worldRoomSlot(roomId);
+
+    if (goingToMap) {
+      ui.sheetExpanded = false;
+      ui.framingOverride = false;
+      captureSavedUserCamera();
+      var startCore = slot ? capturePaintedFocusCore(roomId) : null;
+      if (ui.focusTransition) cancelFocusTransitionHard();
+      var mapCam = slot ? computeMapSelectionCamera(roomId) : null;
+      if (shouldAnimateFocusTransition() && slot && startCore && mapCam) {
+        var view = viewport();
+        var mapPt = projectWorldPoint(slot.x, slot.y, mapCam, view.w, view.h);
+        startFocusTransition({
+          mode: "to-map",
+          roomId: roomId,
+          worldPt: { x: slot.x, y: slot.y },
+          duration: 300,
+          from: {
+            x: startCore.x,
+            y: startCore.y,
+            d: startCore.d,
+            scale: effectivePoseScale(startCore.cam),
+            focusDim: startCore.focusDim
+          },
+          to: {
+            x: mapPt.x,
+            y: mapPt.y,
+            d: capDiameterForScale(mapCam.scale),
+            scale: mapCam.scale,
+            focusDim: 0
+          },
+          fromCam: startCore.cam,
+          targetCam: mapCam,
+          animateSheet: false,
+          sheetSettled: settledSheetRect(true),
+          returnFocusKey: "tab-map",
+          preRender: false
+        });
+        return;
+      }
+      ui.showMap = true;
+      ui.focusCamera = null;
+      render();
+      focusKey("tab-map");
+      return;
+    }
+
+    // Returning from Map -> Focus with sheet already open & settled.
+    var startCap = slot ? capturePaintedRoomDisk(roomId) : null;
+    if (ui.focusTransition) cancelFocusTransitionHard();
+    ui.showMap = false;
+    ui.sheetExpanded = false;
+    ui.framingOverride = false;
+    var targetCore = slot ? computeFocusCoreTarget(roomId, null) : null;
+    var targetCam = slot && targetCore
+      ? computeFocusTargetCamera(roomId, startCap ? startCap.cam : ui.camera, targetCore, startCap ? startCap.d : capDiameterForScale(ui.camera.scale))
+      : null;
+    ui.focusCamera = targetCam;
+    if (shouldAnimateFocusTransition() && slot && startCap && targetCore && targetCam) {
+      startFocusTransition({
+        mode: "enter",
+        roomId: roomId,
+        worldPt: { x: slot.x, y: slot.y },
+        duration: 300,
+        from: {
+          x: startCap.x,
+          y: startCap.y,
+          d: startCap.d,
+          scale: effectivePoseScale(startCap.cam),
+          focusDim: startCap.focusDim || 0
+        },
+        to: {
+          x: targetCore.x,
+          y: targetCore.y,
+          d: targetCore.d,
+          scale: targetCam.scale,
+          focusDim: 1
+        },
+        fromCam: startCap.cam,
+        targetCam: targetCam,
+        animateSheet: false,
+        sheetSettled: settledSheetRect(false),
+        returnFocusKey: "tab-map",
+        preRender: true
+      });
+      return;
+    }
+    render();
+    focusKey("tab-map");
   }
 
   function openKeeper(alias) {
+    if (ui.focusTransition) cancelFocusTransitionHard();
+    ui.focusCamera = null;
     captureSavedUserCamera();
     closeManagement();
     ui.inviteRoom = null;
@@ -2271,7 +3158,7 @@
     return false;
   }
 
-  function closeAll() {
+  function commitCloseAll(exitState) {
     if (ui.visit) {
       ui.visit = null;
       ui.dockAnswer = null;
@@ -2281,14 +3168,19 @@
     ui.rename = null;
     ui.inviteRoom = null;
     ui.inviteOpener = null;
-    var returnKey = ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "orbit:" + ui.keeperAlias : null;
-    var preserveExplicitCamera = Boolean(ui.framingOverride);
+    var returnKey = exitState && exitState.returnKey
+      ? exitState.returnKey
+      : (ui.roomId ? "room:" + ui.roomId : ui.keeperAlias ? "orbit:" + ui.keeperAlias : null);
+    var preserveExplicitCamera = exitState
+      ? Boolean(exitState.preserveExplicitCamera)
+      : Boolean(ui.framingOverride);
     ui.roomId = null;
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.showMap = false;
     ui.framingOverride = false;
     ui.sheetExpanded = false;
+    ui.focusCamera = null;
     ui.focusOrigin = null;
     ui.focusEnterRoomId = null;
     ui.field = null;
@@ -2309,6 +3201,61 @@
         }
       }
     }
+  }
+
+  function closeAll() {
+    var activeRoomId = ui.focusTransition && ui.focusTransition.roomId
+      ? ui.focusTransition.roomId
+      : ui.roomId;
+    var inWorldFocusOrTransition = Boolean(
+      isWorldMode() &&
+      ui.camera.initialized &&
+      activeRoomId &&
+      (!ui.showMap || (ui.focusTransition && ui.focusTransition.mode !== "exit-back")) &&
+      !(viewport().w < 900 && ui.sheetExpanded)
+    );
+    var slot = activeRoomId ? worldRoomSlot(activeRoomId) : null;
+    if (inWorldFocusOrTransition && slot && shouldAnimateFocusTransition()) {
+      if (ui.focusTransition && ui.focusTransition.mode === "exit-back") return;
+      var startCore = capturePaintedFocusCore(activeRoomId);
+      var preserveExplicit = Boolean(ui.framingOverride);
+      var destCam = preserveExplicit ? cloneCam(ui.camera) : cloneCam(ui.savedUserCamera || ui.camera);
+      var view = viewport();
+      var destPt = projectWorldPoint(slot.x, slot.y, destCam, view.w, view.h);
+      var returnKey = "room:" + activeRoomId;
+      if (ui.focusTransition) cancelFocusTransitionHard();
+      if (startCore) {
+        startFocusTransition({
+          mode: "exit-back",
+          roomId: activeRoomId,
+          worldPt: { x: slot.x, y: slot.y },
+          duration: 280,
+          from: {
+            x: startCore.x,
+            y: startCore.y,
+            d: startCore.d,
+            scale: effectivePoseScale(startCore.cam),
+            focusDim: startCore.focusDim
+          },
+          to: {
+            x: destPt.x,
+            y: destPt.y,
+            d: capDiameterForScale(destCam.scale),
+            scale: destCam.scale,
+            focusDim: 0
+          },
+          fromCam: startCore.cam,
+          targetCam: destCam,
+          animateSheet: true,
+          sheetSettled: settledSheetRect(false),
+          exitState: { returnKey: returnKey, preserveExplicitCamera: preserveExplicit },
+          preRender: false
+        });
+        return;
+      }
+    }
+    if (ui.focusTransition) cancelFocusTransitionHard();
+    commitCloseAll(null);
   }
 
   function memberMentionName(agent, room) {
@@ -2433,6 +3380,22 @@
     if (ui.dragging || ui.pointersDown.size > 0) {
       ui.renderDeferred = true;
       return;
+    }
+    if (ui.focusTransition) {
+      var tr = ui.focusTransition;
+      var viewNow = viewport();
+      var slotNow = worldRoomSlot(tr.roomId);
+      var dockNow = measureDockH();
+      var structuralChange = !slotNow ||
+        viewNow.w !== tr.viewW ||
+        viewNow.h !== tr.viewH ||
+        Math.abs(dockNow - (tr.dockH || 0)) > 1 ||
+        Math.abs(slotNow.x - tr.worldPt.x) > 0.5 ||
+        Math.abs(slotNow.y - tr.worldPt.y) > 0.5;
+      if (!structuralChange) {
+        ui.renderAfterTransition = true;
+        return;
+      }
     }
     if (typeof root.requestAnimationFrame !== "function") { render(); return; }
     if (renderQueued) return;
@@ -2613,12 +3576,12 @@
     var top = ui.roomId && !ui.visit && otherAlerts > 0 ? Math.max(108, topBarH + 44) : Math.max(70, topBarH + 14);
     var sheetW = 0;
     if (sheetOpen() && view.w >= 900) {
-      var sRect = sheetEl && !sheetEl.hidden && typeof sheetEl.getBoundingClientRect === "function"
+      var sRect = !ui.focusTransition && sheetEl && !sheetEl.hidden && !sheetEl.style.transform && typeof sheetEl.getBoundingClientRect === "function"
         ? sheetEl.getBoundingClientRect()
         : null;
       sheetW = sRect && sRect.width > 0 && sRect.left > 0
         ? Math.max(0, view.w - sRect.left + 12)
-        : sheetWidth() + 40;
+        : Math.max(0, view.w - settledSheetRect(false).left + 12);
     }
     var dockH = measureDockH();
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
@@ -3678,6 +4641,7 @@
       return;
     }
     ui.renderDeferred = false;
+    ui.renderCount += 1;
     applyThemeHandoff();
     // Explicit navigation away from a decision ends its room filter.
     if (ui.visit && (ui.keeperAlias || (ui.roomId && ui.roomId !== ui.visit.target))) ui.visit = null;
@@ -3685,7 +4649,10 @@
     var caret = activeCaret();
     keyed = new Map();
     var hadSelection = Boolean(ui.roomId || ui.keeperAlias);
-    if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; ui.showMap = false; ui.sheetExpanded = false; }
+    if (ui.roomId && !data.rooms.has(ui.roomId)) {
+      if (ui.focusTransition) cancelFocusTransitionHard();
+      ui.roomId = null; ui.memberId = null; ui.showMap = false; ui.sheetExpanded = false; ui.focusCamera = null;
+    }
     // Re-validate any pinned private keeper draft against live room roster and keeper inboxes.
     ui.roomKeeperBindings.forEach(function (binding, roomId) {
       validateRoomKeeperBinding(roomById(roomId), binding);
@@ -3734,12 +4701,18 @@
     ui.area = freeArea();
     // Apply temporary non-destructive framing against measured sheet/dock/toolbar before painting stage & canvas.
     syncSelectionFraming();
+    syncFocusContextCamera();
     renderStage(ui.fleetArea);
     renderFocus(ui.area);
     renderEdges();
     syncTrafficMotion();
     renderTrafficUi();
-    try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+    if (ui.focusTransition && !ui.inPreRender) {
+      // External data, slot move, dock change, or resize arrived mid-flight: retarget smoothly from current pose.
+      retargetActiveTransition();
+    } else if (!ui.focusTransition) {
+      try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+    }
     renderManagement();
     renderMovePreview();
     // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
@@ -4503,7 +5476,7 @@
     ui.savedUserCamera = null;
   }
 
-  function unobscuredMapRect() {
+  function unobscuredMapRectFor(forMapMode) {
     var view = viewport();
     var top = measureTopBarBottom() + 10;
     var left = 12;
@@ -4515,12 +5488,11 @@
         bottom = Math.min(bottom, dRect.top - 12);
       }
     }
-    if (sheetOpen()) {
-      var sRect = sheetEl && !sheetEl.hidden && typeof sheetEl.getBoundingClientRect === "function"
-        ? sheetEl.getBoundingClientRect()
-        : null;
+    if (sheetOpen() || forMapMode) {
+      var useMeasured = !ui.focusTransition && sheetEl && !sheetEl.hidden && !sheetEl.style.transform && typeof sheetEl.getBoundingClientRect === "function";
+      var sRect = useMeasured ? sheetEl.getBoundingClientRect() : null;
       if (view.w >= 900) {
-        var settledLeft = view.w - sheetWidth() - 16;
+        var settledLeft = settledSheetRect(true).left;
         var sheetLeft = sRect && sRect.width > 0 && sRect.left > 0
           ? Math.min(sRect.left, settledLeft)
           : settledLeft;
@@ -4536,6 +5508,10 @@
     var w = Math.max(80, right - left);
     var h = Math.max(80, bottom - top);
     return { left: left, top: top, right: left + w, bottom: top + h, w: w, h: h };
+  }
+
+  function unobscuredMapRect() {
+    return unobscuredMapRectFor(false);
   }
 
   function selectedWorldBounds() {
@@ -5060,6 +6036,7 @@
   }
 
   function renderStage(area) {
+    ui.stageRenderCount += 1;
     var rooms = roomsList();
     var keepers = keepersList();
     var startable = canStartRooms();
@@ -5563,6 +6540,7 @@
         var item = el("li", "orbit-room");
         if (entry.kind === "room") {
           var orb = roomOrb(entry.room, layout, attentionRooms, worldMode ? (pos.color || REGION_UNASSIGNED_COLOR) : null);
+          if (ui.focusTransition && ui.focusTransition.roomId === entry.id) orb.classList.add("is-in-flight");
           // Use the same caption density around the entire ring.
           if (!worldMode && orderedItems.length > 8) orb.classList.add("is-tight");
           place(orb, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
@@ -5570,7 +6548,7 @@
             orb.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
             orb.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
           }
-          prepGlide(orb, from, toX, toY);
+          if (!ui.focusTransition) prepGlide(orb, from, toX, toY);
           wireOrb(orb, entry.room, draggable);
           if (worldMode && Number.isFinite(restSpot.wx) && Number.isFinite(restSpot.wy)) {
             (function (wx, wy, node) {
@@ -6469,22 +7447,8 @@
       if (!room) ui.lastFocusSig = "";
       return;
     }
-    if (ui.focusEnterRoomId === room.id) {
-      ui.focusEnterRoomId = null;
-      if (ui.focusOrigin && !prefersReducedMotion()) {
-        var view = viewport();
-        var topOffset = view.w < 900 && isWorldMode() ? measureTopBarBottom() : 0;
-        var ox = Math.max(0, Math.min(view.w, ui.focusOrigin.x));
-        var oy = Math.max(0, Math.min(view.h, ui.focusOrigin.y - topOffset));
-        focusLayer.style.setProperty("--focus-origin-x", px(ox));
-        focusLayer.style.setProperty("--focus-origin-y", px(oy));
-        focusLayer.classList.remove("is-entering");
-        if (typeof focusLayer.offsetWidth === "number") void focusLayer.offsetWidth;
-        focusLayer.classList.add("is-entering");
-      } else {
-        focusLayer.classList.remove("is-entering");
-      }
-    }
+    ui.focusEnterRoomId = null;
+    focusLayer.classList.remove("is-entering");
     var agents = orderedSeats(room);
     var add = roomInviteMenu(room);
     var counts = roomCounts(room);
@@ -6500,6 +7464,8 @@
     var layout = computeFocusLayout(agents.length + (add ? 1 : 0), area.w, area.h);
     var cx = area.x + layout.cx;
     var cy = area.y + layout.cy;
+    focusLayer.style.setProperty("--focus-cx", px(cx));
+    focusLayer.style.setProperty("--focus-cy", px(cy));
 
     var backdrop = el("button", "focus-backdrop");
     backdrop.type = "button";
@@ -6532,6 +7498,7 @@
     core.style.setProperty("--core-d", px(layout.coreD));
     place(core, cx, cy);
     core.style.setProperty("--cap-tone", capTone(room.id));
+    core.style.setProperty("--region-tone", roomRegionColor(room));
     core.appendChild(el("span", "core-name", str(room.name) || "room"));
     if (room.keeper) {
       var kState = keeperStateInfo(keeper);
@@ -8819,6 +9786,7 @@
         expandRoomBtn.setAttribute("aria-pressed", ui.sheetExpanded ? "true" : "false");
         keep(expandRoomBtn, "sheet-expand");
         expandRoomBtn.addEventListener("click", function () {
+          if (ui.focusTransition) settleFocusTransition(ui.focusTransition);
           ui.sheetExpanded = !ui.sheetExpanded;
           render();
           focusKey("sheet-expand");
@@ -8835,12 +9803,12 @@
       tab("Members · " + list(room.agents).length, "tab-members", Boolean(ui.showRoster), function () {
         ui.showRoster = true;
       });
-      tab(ui.showMap ? "Focus" : "Map", "tab-map", Boolean(ui.showMap), function () {
-        ui.showMap = !ui.showMap;
-        ui.sheetExpanded = false;
-        ui.framingOverride = false;
-        if (ui.showMap) captureSavedUserCamera();
+      var mapTabBtn = readerButton(ui.showMap ? "Focus" : "Map", "tab-map", function () {
+        ui.reading = null;
+        toggleRoomMapMode();
       });
+      mapTabBtn.setAttribute("aria-pressed", String(Boolean(ui.showMap)));
+      tabs.appendChild(mapTabBtn);
       sheetBody.appendChild(tabs);
       if (narrow || ui.showRoster) {
         var roster = membersBlock(room, picker);
@@ -9258,7 +10226,7 @@
   if (typeof root.ResizeObserver === "function") {
     var dockClearObserver = new root.ResizeObserver(function () {
       syncDockClearance();
-      if (isWorldMode() && (ui.keeperAlias || (ui.roomId && ui.showMap)) && !ui.sheetExpanded) {
+      if (isWorldMode() && (ui.keeperAlias || ui.roomId || ui.focusTransition) && !ui.sheetExpanded) {
         scheduleRender();
       }
     });

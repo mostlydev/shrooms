@@ -7523,3 +7523,259 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   expect(noAuthStacks).toHaveLength(1);
   expect(noAuthStacks[0]!.classList.contains("has-actionable-caption")).toBe(false);
 });
+
+test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-rerender flight, sheet clearance, reversal, Focus A->B, hidden tab, and reduced motion", async () => {
+  const base = fixtureSnapshot();
+  const snap = {
+    ...base,
+    keepers: [
+      { alias: "west-keeper", inbox: "k-west", online: true, server: { state: "online" }, menu: [] },
+      { alias: "east-keeper", inbox: "k-east", online: true, server: { state: "online" }, menu: [] }
+    ],
+    rooms: [
+      { ...base.rooms[0]!, id: "room-west", name: "west-room", keeper: "west-keeper" },
+      { ...base.rooms[1]!, id: "room-east", name: "east-room", keeper: "east-keeper" }
+    ],
+    world: {
+      world_id: "g50motion1",
+      layout_version: 1,
+      terrain_seed: "seed-motion-1",
+      topology_revision: 1,
+      patches: [
+        { key: "k-west", kind: "keeper", alias: "west-keeper", x: -240, y: 0, radius: 136, version: 1 },
+        { key: "k-east", kind: "keeper", alias: "east-keeper", x: 300, y: -40, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-west": { patch_key: "k-west", slot_index: 0, x: -300, y: 20, dx: -60, dy: 20 },
+        "room-east": { patch_key: "k-east", slot_index: 0, x: 420, y: -80, dx: 120, dy: -40 }
+      }
+    }
+  };
+
+  let nowMs = 1000;
+  let rafSeq = 0;
+  let timerSeq = 0;
+  const rafQueue = new Map<number, () => void>();
+  const timerQueue = new Map<number, { fn: () => void; at: number }>();
+  const clock = {
+    now: () => nowMs,
+    raf: (fn: () => void) => { const id = ++rafSeq; rafQueue.set(id, fn); return id; },
+    caf: (id: number) => { rafQueue.delete(id); },
+    setTimeout: (fn: () => void, ms: number) => { const id = ++timerSeq; timerQueue.set(id, { fn, at: nowMs + ms }); return id; },
+    clearTimeout: (id: number) => { timerQueue.delete(id); }
+  };
+  const stepTo = (targetMs: number) => {
+    nowMs = targetMs;
+    const batch = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, fn] of batch) fn();
+  };
+
+  const t = await themeWithActions({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1105,
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  const orrery = (t.context as unknown as {
+    RoomsOrrery: {
+      setMotionClock: (c: typeof clock | null) => void;
+      getMotionState: () => {
+        active: boolean;
+        mode: string | null;
+        roomId: string | null;
+        progress: number;
+        cam: { x: number; y: number; scale: number };
+        disk: { x: number; y: number; d: number } | null;
+        focusDim: number;
+        renderCount: number;
+        stageRenderCount: number;
+      };
+      projectWorldPoint: (wx: number, wy: number, cam: { x: number; y: number; scale: number }, vw: number, vh: number) => { x: number; y: number };
+      capDiameterForScale: (scale: number) => number;
+    };
+  }).RoomsOrrery;
+  orrery.setMotionClock(clock);
+
+  const flightDisk = findAll([t.dom.document.body], hasClass("focus-flight-disk"))[0]!;
+  const sheet = t.dom.byId.get("sheet")!;
+  const styleOf = (node: MockNode) => node.style as unknown as Record<string, string>;
+  expect(flightDisk).toBeDefined();
+  expect(flightDisk.getAttribute("aria-hidden")).toBe("true");
+  expect((flightDisk as unknown as { inert?: boolean }).inert).toBe(true);
+  expect(flightDisk.hidden).toBe(true);
+
+  const parseSheetTx = () => {
+    const tf = String(styleOf(sheet).transform || "");
+    const m = /translate3d\(([-\d.]+)px/.exec(tf);
+    return m ? Number(m[1]) : 0;
+  };
+  const settledSheetLeft = 1105 - 20 - 444; // 641 CSS px
+
+  // Baseline map camera before opening room-east.
+  const baseState = orrery.getMotionState();
+  const baseCap = orrery.projectWorldPoint(420, -80, baseState.cam, 1105, 800);
+  const baseCapD = orrery.capDiameterForScale(baseState.cam.scale);
+
+  // 1. Enter Focus (Map -> Focus): frame 0, mid, and handoff; zero rerenders during flight; sheet never passes disk.
+  await t.click(t.byKey("room:room-east")!);
+  const enterStart = orrery.getMotionState();
+  expect(enterStart.active).toBe(true);
+  expect(enterStart.mode).toBe("enter");
+  expect(flightDisk.hidden).toBe(false);
+  expect(styleOf(flightDisk).opacity).toBe("1");
+  expect(t.dom.document.body.classList.contains("is-focus-transitioning")).toBe(true);
+  expect(Math.abs(enterStart.disk!.x - baseCap.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(enterStart.disk!.y - baseCap.y)).toBeLessThanOrEqual(1);
+  expect(Math.abs(enterStart.disk!.d - baseCapD)).toBeLessThanOrEqual(1);
+  expect(settledSheetLeft + parseSheetTx()).toBeGreaterThanOrEqual(enterStart.disk!.x + enterStart.disk!.d / 2 + 11.5);
+
+  const rendersAfterEnterStart = enterStart.renderCount;
+  const stageRendersAfterEnterStart = enterStart.stageRenderCount;
+
+  // Step through mid-flight frames: zero full DOM rerenders, camera projects slot to disk center, sheet stays clear.
+  stepTo(1160);
+  const enterMid = orrery.getMotionState();
+  expect(enterMid.active).toBe(true);
+  expect(enterMid.renderCount).toBe(rendersAfterEnterStart);
+  expect(enterMid.stageRenderCount).toBe(stageRendersAfterEnterStart);
+  expect(enterMid.cam.scale).toBeGreaterThan(baseState.cam.scale);
+  expect(enterMid.focusDim).toBeGreaterThan(0);
+  expect(enterMid.focusDim).toBeLessThan(1);
+  const projMid = orrery.projectWorldPoint(420, -80, enterMid.cam, 1105, 800);
+  expect(Math.abs(projMid.x - enterMid.disk!.x)).toBeLessThan(0.1);
+  expect(Math.abs(projMid.y - enterMid.disk!.y)).toBeLessThan(0.1);
+  expect(settledSheetLeft + parseSheetTx()).toBeGreaterThanOrEqual(enterMid.disk!.x + enterMid.disk!.d / 2 + 11.5);
+
+  // Settle enter transition -> exact Focus core handoff (0 renders during flight, at most 1 deferred handoff flush).
+  stepTo(1400);
+  const enterEnd = orrery.getMotionState();
+  expect(enterEnd.active).toBe(false);
+  expect(enterEnd.focusDim).toBe(1);
+  expect(enterEnd.cam.scale).toBeGreaterThan(baseState.cam.scale * 1.2);
+  expect(enterEnd.renderCount).toBeLessThanOrEqual(rendersAfterEnterStart + 1);
+  expect(flightDisk.hidden).toBe(true);
+  expect(t.dom.document.body.classList.contains("is-focus-transitioning")).toBe(false);
+  expect(styleOf(sheet).transform).toBe("");
+  expect(t.dom.document.activeElement).toBe(t.byKey("back"));
+  expect(t.storage.get("rooms.portal.pref.orrery.cam.g50motion1")).toBeUndefined();
+
+  // 2. Focus -> Map: visible disk on frame 0 (no 1-frame close hole), sheet stays steady, lands on sheet-safe cap.
+  const rendersBeforeToMap = enterEnd.renderCount;
+  await t.click(t.byKey("tab-map")!);
+  const toMapStart = orrery.getMotionState();
+  expect(toMapStart.active).toBe(true);
+  expect(toMapStart.mode).toBe("to-map");
+  expect(flightDisk.hidden).toBe(false);
+  expect(styleOf(flightDisk).opacity).toBe("1");
+  expect(styleOf(sheet).transform).toBe("");
+  expect(toMapStart.renderCount).toBe(rendersBeforeToMap);
+
+  stepTo(1550);
+  const toMapMid = orrery.getMotionState();
+  expect(toMapMid.active).toBe(true);
+  expect(toMapMid.renderCount).toBe(rendersBeforeToMap);
+  expect(toMapMid.focusDim).toBeLessThan(1);
+
+  stepTo(1750);
+  const toMapEnd = orrery.getMotionState();
+  expect(toMapEnd.active).toBe(false);
+  expect(toMapEnd.focusDim).toBe(0);
+  expect(t.dom.document.body.classList.contains("map-open")).toBe(true);
+  expect(flightDisk.hidden).toBe(true);
+  const mapCapEnd = orrery.projectWorldPoint(420, -80, toMapEnd.cam, 1105, 800);
+  expect(mapCapEnd.x).toBeLessThan(settledSheetLeft);
+
+  // 3. Map -> Focus via tab-map -> early mid-flight reversal via Back (#51020/#51027).
+  await t.click(t.byKey("tab-map")!);
+  expect(orrery.getMotionState().mode).toBe("enter");
+  stepTo(1860);
+  const revMid = orrery.getMotionState();
+  expect(revMid.active).toBe(true);
+  await t.click(t.byKey("back")!);
+  const exitStart = orrery.getMotionState();
+  expect(exitStart.active).toBe(true);
+  expect(exitStart.mode).toBe("exit-back");
+  expect(flightDisk.hidden).toBe(false);
+  expect(styleOf(flightDisk).opacity).toBe("1");
+  expect((sheet as unknown as { inert?: boolean }).inert).toBe(true);
+  // Seamless retarget from exact mid-flight painted pose (<= 0.5px).
+  expect(Math.abs(exitStart.disk!.x - revMid.disk!.x)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(exitStart.disk!.y - revMid.disk!.y)).toBeLessThanOrEqual(0.5);
+  expect(settledSheetLeft + parseSheetTx()).toBeGreaterThanOrEqual(exitStart.disk!.x + exitStart.disk!.d / 2 + 11.5);
+
+  stepTo(2200);
+  const exitEnd = orrery.getMotionState();
+  expect(exitEnd.active).toBe(false);
+  expect(exitEnd.focusDim).toBe(0);
+  expect(flightDisk.hidden).toBe(true);
+  expect(sheet.hidden).toBe(true);
+  expect((sheet as unknown as { inert?: boolean }).inert).toBe(false);
+  expect(Math.abs(exitEnd.cam.x - baseState.cam.x)).toBeLessThan(0.01);
+  expect(Math.abs(exitEnd.cam.y - baseState.cam.y)).toBeLessThan(0.01);
+  expect(Math.abs(exitEnd.cam.scale - baseState.cam.scale)).toBeLessThan(0.0001);
+  expect(t.dom.document.activeElement).toBe(t.byKey("room:room-east"));
+
+  // 4. Focus A -> Focus B switch keeps sheet steady, single disk carries B's identity, settles on B's Focus pose.
+  await t.click(t.byKey("room:room-west")!);
+  stepTo(2600);
+  expect(orrery.getMotionState().active).toBe(false);
+  expect(orrery.getMotionState().roomId).toBe("room-west");
+  const finder = t.dom.byId.get("room-find")!;
+  finder.value = "room-east";
+  for (const fn of finder.listeners.change ?? []) fn({ target: finder });
+  const switchStart = orrery.getMotionState();
+  expect(switchStart.active).toBe(true);
+  expect(switchStart.mode).toBe("switch");
+  expect(switchStart.roomId).toBe("room-east");
+  expect(styleOf(sheet).transform).toBe("");
+  expect(flightDisk.hidden).toBe(false);
+  // Explicit identity handoff: disk shows room-east, never room-west.
+  const coreNameEl = findAll([flightDisk], hasClass("core-name"))[0]!;
+  expect(coreNameEl.textContent).toBe("east-room");
+  // Hidden tab immediately settles active transition (Claude R1).
+  (t.dom.document as unknown as { visibilityState: string }).visibilityState = "hidden";
+  for (const fn of t.dom.documentListeners.visibilitychange ?? []) fn({});
+  expect(orrery.getMotionState().active).toBe(false);
+  expect(orrery.getMotionState().roomId).toBe("room-east");
+  expect(flightDisk.hidden).toBe(true);
+  (t.dom.document as unknown as { visibilityState: string }).visibilityState = "visible";
+
+  // 5. Genuine zoom above Map max scale (2.4) uses shared unclamped projection for both slot and terrain landmark.
+  await t.click(t.byKey("back")!);
+  stepTo(3000);
+  const maxCamTest = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1105,
+    storage: { "rooms.portal.pref.orrery.cam.g50motion1": "0,0,2.4" }
+  });
+  const maxOrrery = (maxCamTest.context as unknown as { RoomsOrrery: typeof orrery }).RoomsOrrery;
+  maxOrrery.setMotionClock(clock);
+  await maxCamTest.click(maxCamTest.byKey("room:room-east")!);
+  stepTo(3500);
+  const maxEnd = maxOrrery.getMotionState();
+  expect(maxEnd.active).toBe(false);
+  expect(maxEnd.cam.scale).toBeGreaterThan(2.4);
+  // Saved Map preference remains untouched at 2.4 (never stores transient Focus scale).
+  expect(maxCamTest.storage.get("rooms.portal.pref.orrery.cam.g50motion1")).toBe("0,0,2.4");
+  const landmarkPt = maxOrrery.projectWorldPoint(100, 50, maxEnd.cam, 1105, 800);
+  expect(landmarkPt.x).toBeCloseTo((100 - maxEnd.cam.x) * maxEnd.cam.scale + 1105 / 2, 5);
+  expect(landmarkPt.y).toBeCloseTo((50 - maxEnd.cam.y) * maxEnd.cam.scale + 800 / 2, 5);
+
+  // 6. Reduced motion lands synchronously on the identical zoomed contextual Focus view (focusDim === 1, cam.scale > s0).
+  const rmTest = await loadTheme({
+    snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 1105,
+    globals: {
+      matchMedia: (q: string) => ({ matches: q.includes("prefers-reduced-motion: reduce") })
+    }
+  });
+  const rmOrrery = (rmTest.context as unknown as { RoomsOrrery: typeof orrery }).RoomsOrrery;
+  rmOrrery.setMotionClock(clock);
+  const rmBaseScale = rmOrrery.getMotionState().cam.scale;
+  await rmTest.click(rmTest.byKey("room:room-east")!);
+  const rmAfter = rmOrrery.getMotionState();
+  expect(rmAfter.active).toBe(false);
+  expect(rmAfter.focusDim).toBe(1);
+  expect(rmAfter.cam.scale).toBeGreaterThan(rmBaseScale);
+  expect(findAll([rmTest.dom.document.body], hasClass("focus-flight-disk"))[0]!.hidden).toBe(true);
+});
