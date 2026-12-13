@@ -55,7 +55,15 @@ export interface KeeperPicker {
   /** The exact registration waiting for the unregister confirmation key. */
   confirm: { alias: string; incarnation: string } | null;
   /** The bound destination and snapshotted impact waiting for move confirmation. */
-  confirmDesignate: { alias: string; inbox: string | null; reachable: boolean; moveState: RoomKeeperMoveState } | null;
+  confirmDesignate: {
+    alias: string | null;
+    inbox: string | null;
+    reachable: boolean;
+    moveState: RoomKeeperMoveState;
+    roomId?: string;
+    expectedAlias?: string | null;
+    closeOnCancel?: boolean;
+  } | null;
   /** True only after the full confirmation prompt has been rendered without clipping at the current size. */
   confirmDesignateVisible: boolean;
   notice: string | null;
@@ -69,7 +77,15 @@ export interface KeeperPickerViewport {
 export type KeeperPickerAction =
   | { kind: "none" }
   | { kind: "close" }
-  | { kind: "designate"; alias: string; inbox?: string | null; moveState?: RoomKeeperMoveState | null }
+  | {
+      kind: "designate";
+      alias: string | null;
+      inbox?: string | null;
+      moveState?: RoomKeeperMoveState | null;
+      roomId?: string;
+      expectedAlias?: string | null;
+      standalone?: boolean;
+    }
   | { kind: "unregister"; alias: string; incarnation: string };
 
 export function createKeeperPicker(keepers: KeeperListEntry[], current: string | null, moveState: RoomKeeperMoveState | null = null): KeeperPicker {
@@ -83,6 +99,29 @@ export function createKeeperPicker(keepers: KeeperListEntry[], current: string |
     confirmDesignateVisible: false,
     notice: null
   };
+}
+
+/** Opens the picker directly in its visible confirmation step for typed /keeper set|clear and /keeper actions Unassign. */
+export function createKeeperMoveConfirm(input: {
+  keepers: KeeperListEntry[];
+  moveState: RoomKeeperMoveState;
+  alias: string | null;
+  inbox: string | null;
+  reachable: boolean;
+  roomId?: string;
+  expectedAlias?: string | null;
+}): KeeperPicker {
+  const picker = createKeeperPicker(input.keepers, input.moveState.keeper_alias, input.moveState);
+  picker.confirmDesignate = {
+    alias: input.alias,
+    inbox: input.inbox,
+    reachable: input.reachable,
+    moveState: input.moveState,
+    ...(input.roomId ? { roomId: input.roomId } : {}),
+    ...(input.expectedAlias !== undefined ? { expectedAlias: input.expectedAlias } : {}),
+    closeOnCancel: true
+  };
+  return picker;
 }
 
 /** Swap in a fresh list, keeping the selection on the same alias when it is still there. */
@@ -104,17 +143,18 @@ function confirmDesignatePlainLines(
   const safeWidth = Math.max(1, width);
   const narrow = safeWidth < NARROW_COLUMNS;
   const from = target.moveState.keeper_alias ?? "No keeper";
+  const to = target.alias ?? "No keeper";
   const pending = target.moveState.pending_deliveries;
   const dispatching = target.moveState.dispatching_deliveries;
   const parts = [
-    `Move keeper: ${from} -> ${target.alias}?`,
+    `Move keeper: ${from} -> ${to}?`,
     pending > 0
       ? `${pending} pending keeper ${pending === 1 ? "delivery" : "deliveries"} will fail.`
       : "No pending keeper deliveries will fail.",
     ...(dispatching > 0
       ? [`${dispatching} in-flight ${dispatching === 1 ? "delivery continues" : "deliveries continue"} on ${from}.`]
       : []),
-    ...(!target.reachable ? [`${target.alias} is currently unreachable.`] : []),
+    ...(target.alias && !target.reachable ? [`${target.alias} is currently unreachable.`] : []),
     narrow ? "y confirms · other key cancels" : "y confirms move · any other key cancels"
   ];
   return parts.flatMap((part) => wrapPlain(part, safeWidth));
@@ -140,11 +180,23 @@ export function keeperPickerKey(picker: KeeperPicker, key: ChatModalKey, viewpor
       }
       picker.confirmDesignate = null;
       picker.confirmDesignateVisible = false;
-      return { kind: "designate", alias: target.alias, inbox: target.inbox, moveState: target.moveState };
+      return {
+        kind: "designate",
+        alias: target.alias,
+        inbox: target.inbox,
+        moveState: target.moveState,
+        ...(target.roomId ? { roomId: target.roomId } : {}),
+        ...(target.expectedAlias !== undefined ? { expectedAlias: target.expectedAlias } : {}),
+        ...(target.closeOnCancel ? { standalone: true } : {})
+      };
     }
     picker.confirmDesignate = null;
     picker.confirmDesignateVisible = false;
-    picker.notice = `Cancelled move to ${target.alias}.`;
+    if (target.closeOnCancel) {
+      picker.notice = `Cancelled move to ${target.alias ?? "No keeper"}.`;
+      return { kind: "close" };
+    }
+    picker.notice = `Cancelled move to ${target.alias ?? "No keeper"}.`;
     return { kind: "none" };
   }
   if (picker.confirm) {
