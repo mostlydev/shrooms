@@ -5,8 +5,9 @@ import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test } from "vitest";
 import { TalkingStickCommands, TalkingStickService } from "../src/index.js";
 import { createChatIdentity, parseChatInviteArgs, runChatSession } from "../src/cli/chat.js";
-import { CHAT_COMMANDS } from "../src/cli/chat-view.js";
+import { CHAT_COMMANDS, truncateStyled } from "../src/cli/chat-view.js";
 import { createMemberMenu, renderMemberMenu } from "../src/cli/member-menu.js";
+import { inviteToRoom } from "../src/cli/room-invite.js";
 import { ClaudeAdapter } from "../src/server/adapters/claude.js";
 import { GrokAdapter } from "../src/server/adapters/grok.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
@@ -70,14 +71,140 @@ describe("G36: chat /invite --model discoverability, validation, and first-start
     expect(() => parseChatInviteArgs("claude codex")).toThrow(/Usage: \/invite <harness>/);
   });
 
-  test("terminal help and bare /invite member picker advertise --model usage", () => {
+  test("terminal help and bare /invite member picker advertise a complete working --model example at 80 and 60 columns", () => {
     const inviteCmd = CHAT_COMMANDS.find((c) => c.name === "invite");
     expect(inviteCmd?.usage).toContain("--model <model>");
     expect(inviteCmd?.description).toMatch(/configured model/i);
 
     const picker = { ...createMemberMenu([]), phase: "invite" as const };
-    const lines = renderMemberMenu(picker, 10, (id) => id);
-    expect(lines.at(-1)).toContain("/invite <harness> --headless --model <model>");
+    const lines = renderMemberMenu(picker, 10, (id) => id, { color: true });
+    const footer = lines.at(-1)!;
+    const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, "");
+    const at80 = stripAnsi(truncateStyled(footer, 79));
+    const at60 = stripAnsi(truncateStyled(footer, 59));
+    expect(at80).toContain("/invite claude --headless --model <m>");
+    expect(at60).toContain("/invite claude --headless --model <m>");
+    expect(at60).toContain("Esc");
+    expect(lines[1]).toContain("48;5;237");
+  });
+
+  test("mixed-version live owner guard (#50729): refuses Grok headless --model with zero worker/invite writes when owner lacks worker_model_grok, allows unpinned default and supported owner", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-g36-mixed-"));
+    cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const dataDir = path.join(root, "data");
+    const roomDir = path.join(root, "room");
+    const binDir = path.join(root, "bin");
+    const homeDir = path.join(root, "home");
+    fs.mkdirSync(roomDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+    for (const bin of ["tt", "grok"]) {
+      fs.writeFileSync(path.join(binDir, bin), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    const skill = path.join(homeDir, ".agents", "skills", "rooms");
+    fs.mkdirSync(skill, { recursive: true });
+    fs.writeFileSync(path.join(skill, "SKILL.md"), "# skill\n");
+
+    const inviteEnv: NodeJS.ProcessEnv = {
+      PATH: binDir,
+      HOME: homeDir,
+      TALKING_STICK_DATA_DIR: dataDir,
+      TT_SERVER_STATE_DIR: path.join(root, "sv-state")
+    };
+    const serverRoot = prepareServerRoot(dataDir, inviteEnv);
+    const paths = serverPaths(serverRoot.dir);
+
+    // 1. Older live server owner WITHOUT worker_model_grok capability.
+    fs.writeFileSync(paths.lock, JSON.stringify({
+      pid: 123,
+      process_started_at: "fake",
+      capabilities: ["worker_model"]
+    }));
+
+    const service = new TalkingStickService({ dataDir, hostId: "host-g36-mixed" });
+    cleanups.push(() => service.close());
+    const identity = createChatIdentity("op");
+    const commands = new TalkingStickCommands(service);
+    const room = commands.openRoom({ context_path: roomDir });
+    const inviteOpts = {
+      env: inviteEnv,
+      homeDir,
+      platform: "darwin" as const,
+      liveness: () => "alive" as const,
+      launchctl: () => {}
+    };
+
+    // Shared CLI/service path refuses explicit Grok --model with restart guidance and ZERO DB writes!
+    await expect(
+      inviteToRoom({ commands, close: () => {} } as never, room.room_id, "grok", identity, {
+        ...inviteOpts,
+        mode: "headless",
+        model: "grok-4.6"
+      })
+    ).rejects.toThrow(/Restart the rooms server.*tt server restart/i);
+
+    // Same check through runChatSession!
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let transcript = "";
+    output.on("data", (chunk) => { transcript += String(chunk); });
+    const session = runChatSession({
+      runtime: { commands, close: () => {} },
+      identity,
+      context_path: roomDir,
+      input,
+      output,
+      terminal: false,
+      color: false,
+      history: 10,
+      show_turn_events: false,
+      poll_ms: 5,
+      inviteOptions: inviteOpts
+    });
+    try {
+      await until(() => transcript.includes("In the room") || transcript.includes("room"));
+      input.write("/invite grok --headless --model grok-4.6\n");
+      await until(() => transcript.includes("tt server restart"), 4_000, () => transcript);
+
+      // Verify ZERO worker rows and ZERO room_invites rows were written!
+      const storeBefore = new ServerStore(paths.database);
+      expect(storeBefore.workers()).toHaveLength(0);
+      storeBefore.close();
+      expect(service.db.prepare<[string], { cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM room_invites WHERE room_id = ?"
+      ).get(room.room_id)!.cnt).toBe(0);
+
+      // 2. Unpinned default Grok invite STILL succeeds against the older live owner!
+      input.write("/invite grok --headless\n");
+      await until(() => transcript.includes("added headless worker room-grok"), 4_000, () => transcript);
+    } finally {
+      input.write("/quit\n");
+      await session;
+    }
+
+    // Remove the unpinned worker so we can verify supported-owner success cleanly.
+    const storeMid = new ServerStore(paths.database);
+    const prevWorker = storeMid.workers()[0]!;
+    expect((JSON.parse(prevWorker.spec_json) as WorkerSpec).model).toBeUndefined();
+    storeMid.db.prepare("DELETE FROM workers WHERE worker_id = ?").run(prevWorker.worker_id);
+    storeMid.close();
+
+    // 3. Updated live server owner WITH worker_model_grok succeeds!
+    fs.writeFileSync(paths.lock, JSON.stringify({
+      pid: 123,
+      process_started_at: "fake",
+      capabilities: ["worker_model", "worker_model_grok"]
+    }));
+    const supported = await inviteToRoom({ commands, close: () => {} } as never, room.room_id, "grok", identity, {
+      ...inviteOpts,
+      mode: "headless",
+      model: "grok-4.6"
+    });
+    expect(supported.mode).toBe("headless");
+    expect(supported.model).toBe("grok-4.6");
+    const storeAfter = new ServerStore(paths.database);
+    cleanups.push(() => storeAfter.close());
+    expect((JSON.parse(storeAfter.workers()[0]!.spec_json) as WorkerSpec).model).toBe("grok-4.6");
   });
 
   test("runChatSession /invite writes chosen model to ServerStore, preserves defaults/guards, and delivers chosen model on first worker start for Claude and Grok", async () => {

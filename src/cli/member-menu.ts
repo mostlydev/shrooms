@@ -80,7 +80,7 @@ export function renderMemberMenu(state: MemberMenu, maxLines: number, nameOf: (i
   }), paint(
     themeStyle("muted", options.color_mode),
     state.phase === "invite"
-      ? "↑↓ choose · Enter select · Esc cancel · model: /invite <harness> --headless --model <model>"
+      ? "/invite claude --headless --model <m> · ↑↓ Enter Esc"
       : "↑↓ choose · Enter select · Esc cancel"
   )];
 }
