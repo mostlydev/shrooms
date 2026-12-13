@@ -1150,9 +1150,14 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     const ordered = [pinIdx, protoIdx, crashIdx].sort((x, y) => x - y);
     const nextAfterPin = ordered.find((idx) => idx > pinIdx) ?? digest.length;
     const pinBlock = digest.slice(pinIdx, nextAfterPin);
+    const expectedPinRemedy = "check tt server status for the configured model; restore its availability before tt server resume w-pin; " +
+      "if permanently unavailable, leave w-pin held and start a separate worker";
     expect(pinBlock).toContain(`- w-pin in ${a} · held: configured model unavailable · stale: held across 4 restarts`);
-    expect(pinBlock).toContain("    tt server status (inspect configured model hold and safe recovery options)");
+    expect(pinBlock).toContain(`    ${expectedPinRemedy}`);
+    expect(pinBlock.indexOf("tt server status")).toBeLessThan(pinBlock.indexOf("tt server resume w-pin"));
+    expect(pinBlock.indexOf("tt server resume w-pin")).toBeLessThan(pinBlock.indexOf("leave w-pin held and start a separate worker"));
     expect(pinBlock).not.toContain("grok-4.6");
+    expect(pinBlock).not.toContain("session/set_model");
     expect(pinBlock).not.toMatch(/or remove it|tt server stop|tt server remove/i);
 
     // Unrelated generic protocol_error and crash_loop holds preserve their exact remedies including remove.
@@ -1161,22 +1166,49 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     expect(digest).toContain(`- w-crash in ${a} · held: crash_loop`);
     expect(digest).toContain("    or remove it: tt server stop w-crash, then tt server remove w-crash");
 
-    // Room-wide worker_held event for w-pin omits the model ID and stop/remove too.
+    // Room-wide worker_held event for w-pin shares the exact remedy order and omits the model ID and stop/remove too.
     const bodies = r.events(roomA).map((event) => JSON.parse(event.payload_json).body as string);
     const pinRoomNotice = bodies.find((body) => body.includes("w-pin"))!;
-    expect(pinRoomNotice).toBe(`Server worker w-pin is held (configured model unavailable, generation 1) in ${a}. Next: run tt server status for safe recovery options.`);
+    expect(pinRoomNotice).toBe(`Server worker w-pin is held (configured model unavailable, generation 1) in ${a}. Next: ${expectedPinRemedy}.`);
     expect(pinRoomNotice).not.toContain("grok-4.6");
+    expect(pinRoomNotice).not.toContain("session/set_model");
 
-    // Direct helper coverage: pin_unavailable with folder_missing still omits removal; non-protocol_error ignores marker.
-    expect(heldWorkerChoices({
+    // Direct helper coverage: pin_unavailable with folder_missing keeps restore-folder first and omits removal; non-protocol_error ignores marker.
+    const folderMissingChoices = heldWorkerChoices({
       worker_id: "w-pin", hold_reason: "protocol_error", folder_missing: true, desired: "running", harness: "grok",
       rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true }
-    })).toEqual(["restore the folder, then tt server status (inspect configured model hold and safe recovery options)"]);
+    });
+    expect(folderMissingChoices).toEqual([`restore the folder, then ${expectedPinRemedy}`]);
+    expect(folderMissingChoices[0].indexOf("restore the folder")).toBeLessThan(folderMissingChoices[0].indexOf("tt server status"));
+
     expect(heldWorkerDigestText([{
       worker_id: "w-other", generation: 1, hold_reason: "crash_loop", cwd: a, harness: "grok",
       rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
       folder_missing: false, hold_boot_count: 2, desired: "running", room_path: a, room_open: true
     }])).toContain("or remove it: tt server stop w-other, then tt server remove w-other");
+
+    // Byte-cap truncation preserves whole pin_unavailable entries under maxBytes and omits remove.
+    const capped = heldWorkerDigestText([
+      {
+        worker_id: "w-pin-1", generation: 1, hold_reason: "protocol_error", cwd: a, harness: "grok",
+        rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
+        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: a, room_open: true
+      },
+      {
+        worker_id: "w-pin-2", generation: 1, hold_reason: "protocol_error", cwd: a, harness: "grok",
+        rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
+        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: a, room_open: true
+      },
+      {
+        worker_id: "w-other-3", generation: 1, hold_reason: "crash_loop", cwd: a, harness: "grok",
+        folder_missing: false, hold_boot_count: 0, desired: "running", room_path: a, room_open: true
+      }
+    ], 520);
+    expect(Buffer.byteLength(capped, "utf8")).toBeLessThanOrEqual(520);
+    expect(capped).toContain("- w-pin-1 in ");
+    expect(capped).toContain("tt server resume w-pin-1");
+    expect(capped).toContain("... and 2 more held workers. Run tt server status for the full list.");
+    expect(capped).not.toMatch(/or remove it|tt server stop|tt server remove/i);
   });
 });
 

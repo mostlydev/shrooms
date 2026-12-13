@@ -390,8 +390,13 @@ describe("held-worker keeper notices", () => {
 
     expect(await f.make().noticeHolds()).toBe(2);
     const pinBody = f.events().map((e) => JSON.parse(e.payload_json).body as string).find((b) => b.includes("w-pin"))!;
-    expect(pinBody).toBe(`Server worker w-pin is held (configured model unavailable, generation 1) in ${f.workspace}. Next: run tt server status for safe recovery options.`);
+    const expectedRemedy = "check tt server status for the configured model; restore its availability before tt server resume w-pin; " +
+      "if permanently unavailable, leave w-pin held and start a separate worker";
+    expect(pinBody).toBe(`Server worker w-pin is held (configured model unavailable, generation 1) in ${f.workspace}. Next: ${expectedRemedy}.`);
+    expect(pinBody.indexOf("tt server status")).toBeLessThan(pinBody.indexOf("tt server resume w-pin"));
+    expect(pinBody.indexOf("tt server resume w-pin")).toBeLessThan(pinBody.indexOf("leave w-pin held and start a separate worker"));
     expect(pinBody).not.toContain("grok-4.6");
+    expect(pinBody).not.toContain("session/set_model");
     expect(pinBody).not.toMatch(/\b(stop|remove)\b/i);
 
     const protoBody = f.events().map((e) => JSON.parse(e.payload_json).body as string).find((b) => b.includes("w-proto"))!;

@@ -153,12 +153,17 @@ function isPinUnavailableHold(input: { hold_reason: HoldReason; rpc?: SanitizedR
   return input.hold_reason === "protocol_error" && sanitizeRpcFailure(input.rpc)?.pin_unavailable === true;
 }
 
+function pinUnavailableRemedy(workerId: string): string {
+  return `check tt server status for the configured model; restore its availability before tt server resume ${workerId}; ` +
+    `if permanently unavailable, leave ${workerId} held and start a separate worker`;
+}
+
 /** One line naming the worker, its folder, the hold and the command that clears it. */
 export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
   const when = input.generation > 0 ? `generation ${input.generation}` : "never started";
   if (isPinUnavailableHold(input)) {
     return `Server worker ${input.worker_id} is held (configured model unavailable, ${when}) in ${input.cwd}. ` +
-      "Next: run tt server status for safe recovery options.";
+      `Next: ${pinUnavailableRemedy(input.worker_id)}.`;
   }
   const rpc = sanitizeRpcFailure(input.rpc);
   const rpcParts = rpc
@@ -176,7 +181,7 @@ export function heldWorkerNoticeText(input: HeldWorkerNotice): string {
 /** The operator's choices for one held worker, each a command or step, removal last when applicable. */
 export function heldWorkerChoices(entry: Pick<HeldWorkerDigestEntry, "worker_id" | "hold_reason" | "folder_missing" | "desired" | "harness" | "rpc">): string[] {
   if (isPinUnavailableHold(entry)) {
-    const next = "tt server status (inspect configured model hold and safe recovery options)";
+    const next = pinUnavailableRemedy(entry.worker_id);
     return [entry.folder_missing ? `restore the folder, then ${next}` : next];
   }
   const choices: string[] = [];
