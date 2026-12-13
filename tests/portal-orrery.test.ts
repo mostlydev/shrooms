@@ -7471,6 +7471,39 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   expect(unassignedActionBtn).toBeDefined();
   expect(unassignedActionBtn.tag).toBe("button");
   expect(unassignedActionBtn.classList.contains("is-unassigned-action")).toBe(true);
+  const authStacks = findAll([manyStage], hasClass("is-unassigned-anchor"));
+  expect(authStacks).toHaveLength(1);
+  expect(authStacks[0]!.classList.contains("has-actionable-caption")).toBe(true);
+
+  // At extreme 25% zoom, No keeper caption clears the lowest room's >=48px cap hit circle (48px below max room Y),
+  // while normal 100% zoom preserves the exact +86 world offset (#50940).
+  const manyOrrery = (manyAuth.context as unknown as {
+    RoomsOrrery: {
+      computeWorldFleetLayout: (
+        orbits: unknown[],
+        orderedByOrbit: unknown[][],
+        world: unknown,
+        cam: { x: number; y: number; scale: number },
+        area: { x: number; y: number; w: number; h: number },
+        viewW: number,
+        viewH: number,
+        startable: boolean
+      ) => { orbits: Array<{ y: number; wy: number; rooms: Array<{ y: number; wy: number }> }> };
+    };
+  }).RoomsOrrery;
+  const manyOrbit = [{ id: "unassigned", alias: null, keeper: null, rooms: manyRooms }];
+  const manyOrdered = [manyRooms.map((r) => ({ kind: "room", id: String(r.id), room: r }))];
+  const layout25 = manyOrrery.computeWorldFleetLayout(
+    manyOrbit, manyOrdered, manySnap.world, { x: 0, y: 0, scale: 0.25 }, { x: 0, y: 0, w: 390, h: 844 }, 390, 844, true
+  );
+  const maxRoomY25 = Math.max(...layout25.orbits[0]!.rooms.map((r) => r.y));
+  expect(layout25.orbits[0]!.y - maxRoomY25).toBeGreaterThanOrEqual(48);
+  const layout100 = manyOrrery.computeWorldFleetLayout(
+    manyOrbit, manyOrdered, manySnap.world, { x: 0, y: 0, scale: 1 }, { x: 0, y: 0, w: 390, h: 844 }, 390, 844, true
+  );
+  const maxRoomWy100 = Math.max(...layout100.orbits[0]!.rooms.map((r) => r.wy));
+  expect(layout100.orbits[0]!.wy - maxRoomWy100).toBe(86);
+
   await manyAuth.click(unassignedActionBtn);
   const manyOverlays = findAll([manyAuth.dom.document.body], hasClass("fleet-overlays"))[0]!;
   expect(manyOverlays.hidden).toBe(false);
@@ -7486,4 +7519,7 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   });
   expect(manyNoAuth.byKey("room-start:unassigned")).toBeUndefined();
   expect(findAll([manyNoAuth.dom.byId.get("stage")!], hasClass("is-unassigned-action"))).toHaveLength(0);
+  const noAuthStacks = findAll([manyNoAuth.dom.byId.get("stage")!], hasClass("is-unassigned-anchor"));
+  expect(noAuthStacks).toHaveLength(1);
+  expect(noAuthStacks[0]!.classList.contains("has-actionable-caption")).toBe(false);
 });

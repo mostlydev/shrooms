@@ -1126,11 +1126,14 @@
       });
       var anchorWx = patch.x, anchorWy = patch.y;
       if (!orbit.alias && worldRoomPts.length > 0) {
-        // Place the muted "No keeper" caption cleanly below its dashed contour (never straddling).
+        // Place the "No keeper" caption cleanly below its dashed contour and the
+        // lowest room's >=48px touch hit area (plus caption half-height) at any zoom.
         var sumX = 0, maxY = -Infinity;
         worldRoomPts.forEach(function (pt) { sumX += pt.x; if (pt.y > maxY) maxY = pt.y; });
+        var capHitR = Math.max(24, (orbD + 12) / 2);
+        var minCaptionClearPx = capHitR + 24;
         anchorWx = sumX / worldRoomPts.length;
-        anchorWy = maxY + 86;
+        anchorWy = maxY + Math.max(86, minCaptionClearPx / scale);
       }
       var center = worldToScreen(anchorWx, anchorWy, cam, viewW, viewH);
       var cx = center.x - area.x;
@@ -5418,7 +5421,8 @@
           return true;
         }
         var showJoinedStart = joinedControlFits();
-        if (!orbit.alias && startable && !showJoinedStart) {
+        var isUnassignedAction = !orbit.alias && startable && !showJoinedStart;
+        if (isUnassignedAction) {
           // Far zoom or tight cap clearance omitted the joined +: keep No keeper discoverable and
           // directly actionable via its own caption button (zero detached +; no action when unauthorized).
           var isFallbackOpen = Boolean(ui.startRoom && ui.startRoom.orbitKey === UNASSIGNED);
@@ -5462,7 +5466,7 @@
             });
           })(orbit, x, y, label);
         }
-        var anchorStack = el("div", "orbit-anchor-stack" + (orbit.alias ? " is-keeper-anchor" : " is-unassigned-anchor") + (showJoinedStart ? " has-inline-start" : ""));
+        var anchorStack = el("div", "orbit-anchor-stack" + (orbit.alias ? " is-keeper-anchor" : " is-unassigned-anchor") + (showJoinedStart ? " has-inline-start" : "") + (isUnassignedAction ? " has-actionable-caption" : ""));
         anchorStack.style.setProperty("--center-y", px(pos.r + (pos.centerY || 0)));
         if (orbit.alias) {
           var dPin = el("span", "orbit-diamond-pin");

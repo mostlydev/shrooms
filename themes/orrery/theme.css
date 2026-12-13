@@ -783,7 +783,7 @@ button.orbit-label .orbit-title {
 .map-alert.is-blocker { --signal: var(--blocker); }
 .map-alert:not(.at-edge) {
   position: absolute;
-  z-index: 6;
+  z-index: 7;
   width: 34px;
   height: 34px;
   transform: translate(calc(var(--orb-d) * .38 - 17px + var(--glide-x, 0px)), calc(var(--orb-d) * -.38 - 17px + var(--glide-y, 0px)));
@@ -2992,6 +2992,9 @@ body.has-world .orbit-anchor-stack.is-unassigned-anchor {
   display: inline-flex;
   align-items: center;
 }
+body.has-world .orbit-anchor-stack.is-unassigned-anchor.has-actionable-caption {
+  z-index: 6;
+}
 body.has-world .orbit-diamond-pin {
   pointer-events: auto;
   display: inline-grid;
@@ -2999,7 +3002,7 @@ body.has-world .orbit-diamond-pin {
   cursor: pointer;
 }
 body.has-world .orbit-control-pill {
-  pointer-events: auto;
+  pointer-events: none;
   display: inline-flex;
   align-items: center;
   border-radius: 999px;
@@ -3028,6 +3031,9 @@ body.has-world .orbit-group .orbit-label.is-centered {
   border: 0;
   border-radius: 999px;
   color: var(--patch-tone, var(--accent));
+}
+body.has-world .orbit-group div.orbit-label.is-centered {
+  pointer-events: none;
 }
 body.has-world .orbit-control-pill.has-inline-start .orbit-label.is-centered {
   border-radius: 999px 0 0 999px;
