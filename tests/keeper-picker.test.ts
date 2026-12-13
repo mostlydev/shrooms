@@ -158,6 +158,66 @@ describe("keeper picker", () => {
     expect(colored[5]).toContain("38;5;244");
     expect(colored[5]).not.toContain("38;5;78");
   });
+
+  test("short panels and shrink resizes block blind move confirmation until the full prompt is visible", () => {
+    const moveState = {
+      keeper_alias: "alpha",
+      keeper_inbox: "inbox-alpha",
+      revision: 4,
+      pending_deliveries: 2,
+      dispatching_deliveries: 1,
+      pending_digest: "digest-2"
+    };
+    const list = [
+      keeper("alpha", { conversation_inbox: "inbox-alpha" }),
+      keeper("gamma", { conversation_inbox: "inbox-gamma" }),
+      keeper("beta", { reachable: false, conversation_inbox: "inbox-beta" })
+    ];
+
+    // 1. 39x3 with alpha -> unreachable beta (2 pending, 1 dispatching): shows resize hint, hides y confirms, refuses y.
+    const pShort = createKeeperPicker(list, "alpha", moveState);
+    keeperPickerKey(pShort, "up");
+    expect(keeperPickerKey(pShort, "enter")).toEqual({ kind: "none" });
+    const short39 = renderKeeperPicker(pShort, 3, 39, plain);
+    expect(short39.length).toBeLessThanOrEqual(3);
+    expect(short39.join(" ")).toContain("taller panel");
+    expect(short39.join(" ")).not.toContain("y confirms");
+    expect(keeperPickerKey(pShort, "yes", { height: 3, width: 39 })).toEqual({ kind: "none" });
+    expect(pShort.confirmDesignate).not.toBeNull();
+
+    // Even before redrawing at 100x12, y is still refused until the complete confirmation has actually rendered.
+    expect(keeperPickerKey(pShort, "yes", { height: 12, width: 100 })).toEqual({ kind: "none" });
+
+    // Once rendered at 100x12, all lines (route, pending, dispatching, unreachable, prompt) are visible and y succeeds.
+    const normal = renderKeeperPicker(pShort, 12, 100, plain);
+    expect(normal).toContain("Move keeper: alpha -> beta?");
+    expect(normal).toContain("2 pending keeper deliveries will fail.");
+    expect(normal).toContain("1 in-flight delivery continues on alpha.");
+    expect(normal).toContain("beta is currently unreachable.");
+    expect(normal).toContain("y confirms move · any other key cancels");
+    // Shrinking back to 39x3 after render immediately blocks y even before the next redraw.
+    expect(keeperPickerKey(pShort, "yes", { height: 3, width: 39 })).toEqual({ kind: "none" });
+    // Re-rendering at 100x12 restores visibility and confirms cleanly.
+    renderKeeperPicker(pShort, 12, 100, plain);
+    expect(keeperPickerKey(pShort, "yes", { height: 12, width: 100 })).toEqual({
+      kind: "designate",
+      alias: "beta",
+      inbox: "inbox-beta",
+      moveState
+    });
+
+    // 2. 79x3 with reachable gamma (2 pending, 1 dispatching -> needs 4 rows): also refuses blind confirmation.
+    const p79 = createKeeperPicker(list, "alpha", moveState);
+    keeperPickerKey(p79, "down");
+    keeperPickerKey(p79, "enter");
+    const short79 = renderKeeperPicker(p79, 3, 79, plain);
+    expect(short79.join(" ")).toContain("taller panel");
+    expect(short79.join(" ")).not.toContain("y confirms");
+    expect(keeperPickerKey(p79, "yes", { height: 3, width: 79 })).toEqual({ kind: "none" });
+    expect(keeperPickerKey(p79, "escape", { height: 3, width: 79 })).toEqual({ kind: "none" });
+    expect(p79.confirmDesignate).toBeNull();
+    expect(p79.notice).toBe("Cancelled move to gamma.");
+  });
 });
 
 describe("keeper list lines", () => {

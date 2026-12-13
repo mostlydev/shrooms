@@ -214,6 +214,10 @@ export class TalkingStickCommands {
     return this.service.setRoomKeeper({ ...input, agent_id: identity.agent_id });
   }
 
+  getRoomKeeperMoveState(roomId: string) {
+    return this.service.getRoomKeeperMoveState(roomId);
+  }
+
   prepareSetKeeperDesignation(input: Parameters<TalkingStickService["prepareSetKeeperDesignation"]>[0]) {
     return this.service.prepareSetKeeperDesignation(input);
   }
@@ -234,8 +238,8 @@ export class TalkingStickCommands {
     return this.service.getRoomKeeper(roomId);
   }
 
-  listKeepers() {
-    return this.service.listKeepers();
+  listKeepers(options?: { conversationTokens?: boolean }) {
+    return this.service.listKeepers(options);
   }
 
   getRoomReconfirmation(roomId: string) {

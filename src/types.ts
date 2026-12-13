@@ -869,6 +869,24 @@ export interface RoomKeeperSummary extends KeeperInboxSummary {
   failed: number;
 }
 
+/** Versioned fence pinning a room's keeper, revision, and pending delivery set before a move. */
+export interface RoomKeeperMoveFence {
+  v: 1;
+  current_inbox: string | null;
+  revision: number | null;
+  pending_digest: string;
+}
+
+/** Snapshot of a room's current keeper move fence and delivery impact (pending vs dispatching). */
+export interface RoomKeeperMoveState {
+  keeper_alias: string | null;
+  keeper_inbox: string | null;
+  revision: number | null;
+  pending_deliveries: number;
+  dispatching_deliveries: number;
+  pending_digest: string;
+}
+
 /** One registered keeper inbox, with everything it keeps. */
 export interface KeeperListEntry extends KeeperInboxSummary {
   /**

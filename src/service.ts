@@ -20,6 +20,8 @@ import type {
   RoomGoalEvent,
   RoomInvite,
   RoomInviteEvent,
+  RoomKeeperMoveFence,
+  RoomKeeperMoveState,
   RoomKeeperSummary,
   KeeperListEntry,
   SetGoalChild,
@@ -6015,7 +6017,7 @@ export class TalkingStickService {
   setRoomKeeper(input: {
     room_id: string; agent_id: string; alias: string | null;
     expected_alias?: string;
-    expected?: { unassigned?: boolean; inbox?: string };
+    expected?: { unassigned?: boolean; inbox?: string; move_fence?: RoomKeeperMoveFence };
   }): RoomKeeperSummary | null {
     if (!input.agent_id.startsWith("human:")) throw new ProtocolError("operator_only", "Only the operator designates a room's keeper.");
     return this.writeTransaction(() => {
@@ -6024,6 +6026,25 @@ export class TalkingStickService {
       const previous = this.designatedKeeper(input.room_id);
       if (input.expected_alias !== undefined && previous?.alias !== input.expected_alias) {
         throw new ProtocolError("invalid_input", "The room's keeper changed. Open its menu again.");
+      }
+      if (input.expected?.move_fence) {
+        const fence = input.expected.move_fence;
+        if (fence.v !== 1) {
+          throw new ProtocolError("invalid_input", "Unsupported room move preview fence version.");
+        }
+        const currentInbox = previous ? this.keeperConversationInbox(previous) : null;
+        const currentRevision = this.roomKeeperRevision(room.room_id);
+        const currentDeliveries = this.roomKeeperDeliveryState(room.room_id);
+        if (
+          currentInbox !== fence.current_inbox ||
+          currentRevision !== fence.revision ||
+          currentDeliveries.pending_digest !== fence.pending_digest
+        ) {
+          throw new ProtocolError(
+            "keeper_changed",
+            "The room's keeper or pending deliveries changed since the preview. Review and confirm again."
+          );
+        }
       }
       const inbox = input.alias === null ? null : this.keeperInbox(input.alias.trim().toLowerCase());
       if (input.alias !== null && !inbox) throw new ProtocolError("keeper_not_found", "No registered keeper matches that alias.");
@@ -6038,6 +6059,37 @@ export class TalkingStickService {
       this.setRoomKeeperLocked(room, input.agent_id, inbox ?? null);
       return this.getRoomKeeper(input.room_id);
     });
+  }
+
+  /** Read-only snapshot of a room's keeper move fence and pending vs dispatching delivery counts. */
+  getRoomKeeperMoveState(roomId: string): RoomKeeperMoveState {
+    const previous = this.designatedKeeper(roomId);
+    const deliveries = this.roomKeeperDeliveryState(roomId);
+    return {
+      keeper_alias: previous?.alias ?? null,
+      keeper_inbox: previous ? this.keeperConversationInbox(previous) : null,
+      revision: this.roomKeeperRevision(roomId),
+      pending_deliveries: deliveries.pending,
+      dispatching_deliveries: deliveries.dispatching,
+      pending_digest: deliveries.pending_digest
+    };
+  }
+
+  private roomKeeperDeliveryState(roomId: string): { pending: number; dispatching: number; pending_digest: string } {
+    const pendingRows = this.db.prepare<[string], { event_seq: number; token: string }>(
+      `SELECT event_seq, token FROM keeper_deliveries WHERE room_id = ? AND status = 'pending' ORDER BY event_seq ASC`
+    ).all(roomId);
+    const dispatchingRow = this.db.prepare<[string], { count: number }>(
+      `SELECT COUNT(*) AS count FROM keeper_deliveries WHERE room_id = ? AND status = 'dispatching'`
+    ).get(roomId)!;
+    const digest = createHash("sha256")
+      .update(JSON.stringify(pendingRows.map(row => [row.event_seq, row.token])))
+      .digest("hex");
+    return {
+      pending: pendingRows.length,
+      dispatching: dispatchingRow.count,
+      pending_digest: digest
+    };
   }
 
   private keeperMember(roomId: string, inbox: KeeperInboxRow): boolean {

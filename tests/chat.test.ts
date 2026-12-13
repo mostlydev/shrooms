@@ -4311,6 +4311,8 @@ describe("/keeper list and the /keeper set picker", () => {
       input.write("/keeper set\r");
       await until(() => state.out.includes("Keeper inboxes · 2 registered"));
       input.write("\u001b[B\r");
+      await until(() => state.out.includes("Move keeper: No keeper -> beta?") && state.out.includes("No pending keeper deliveries will fail."));
+      input.write("y");
       await until(() => service.getRoomKeeper(roomId)?.alias === "beta");
       state.out = "";
       input.write("/keeper set\r");
@@ -4378,6 +4380,314 @@ describe("/keeper list and the /keeper set picker", () => {
     } finally {
       input.write("/quit\r");
       await session;
+    }
+  });
+
+  test("/keeper set picker previews pending and in-flight impact before confirmation and rejects alias replacement or pending drift", async () => {
+    const { root, service, roomId } = keeperRoom();
+    service.joinPath({ agent_id: "codex:member", context_path: root });
+    service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "alpha" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 1" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "in flight" });
+    service.db.prepare(
+      "UPDATE keeper_deliveries SET status = 'dispatching' WHERE room_id = ? AND event_seq = (SELECT MAX(event_seq) FROM keeper_deliveries WHERE room_id = ?)"
+    ).run(roomId, roomId);
+
+    // Keep pending deliveries undrained during the interactive test so the picker observes live pending rows.
+    const commands = new TalkingStickCommands(service);
+    commands.flushWakes = async () => {};
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 120, rows: 24 });
+    const state = { out: "" };
+    output.on("data", chunk => { state.out += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands, close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    try {
+      await until(() => state.out.includes("Room"));
+      // 1. Enter shows pending/in-flight impact before moving; Esc cancels without changing keeper.
+      state.out = "";
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keeper inboxes · 2 registered"));
+      state.out = "";
+      input.write("\u001b[B\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?") &&
+        state.out.includes("1 pending keeper delivery will fail.") &&
+        state.out.includes("1 in-flight delivery continues on alpha."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+      state.out = "";
+      input.write("\u001b");
+      await until(() => state.out.includes("Cancelled move to beta."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 2. Pending delivery drift while confirmation is open rejects the move with keeper_changed and refreshes.
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?"));
+      service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 2 while open" });
+      state.out = "";
+      input.write("y");
+      await until(() => state.out.includes("pending deliveries changed since the preview"));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 3. Alias replacement while picker is open rejects moving to the unseen replacement session.
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("2 pending keeper deliveries will fail."));
+      service.unregisterKeeper({ alias: "beta", agent_id: "human:op" });
+      service.registerKeeper({
+        alias: "beta",
+        agent_id: "codex:beta-replacement",
+        endpoint: {
+          transport: "codex_queue",
+          address: "beta-replacement",
+          secret: null,
+          harness_session_id: "harness:beta-replacement",
+          host_id: KEEPER_HOST,
+          pid: 4399,
+          process_started_at: "exact start"
+        }
+      });
+      state.out = "";
+      input.write("y");
+      await until(() => state.out.includes("now belongs to a different session"));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 4. After refresh inside the picker, selecting the new beta and confirming succeeds.
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?") && state.out.includes("2 pending keeper deliveries will fail."));
+      input.write("y");
+      await until(() => service.getRoomKeeper(roomId)?.agent_id === "codex:beta-replacement");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test("/keeper set picker blocks blind y on a short terminal and succeeds after resizing taller", async () => {
+    const { root, service, roomId } = keeperRoom();
+    service.joinPath({ agent_id: "codex:member", context_path: root });
+    service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "alpha" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 1" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "in flight" });
+    service.db.prepare(
+      "UPDATE keeper_deliveries SET status = 'dispatching' WHERE room_id = ? AND event_seq = (SELECT MAX(event_seq) FROM keeper_deliveries WHERE room_id = ?)"
+    ).run(roomId, roomId);
+
+    const commands = new TalkingStickCommands(service);
+    commands.flushWakes = async () => {};
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 40, rows: 10 });
+    const state = { out: "" };
+    output.on("data", chunk => { state.out += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands, close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    try {
+      await until(() => state.out.includes("Room"));
+      state.out = "";
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keepers · 2"));
+      state.out = "";
+      input.write("\u001b[B\r");
+      await until(() => state.out.includes("taller panel"));
+      expect(state.out).not.toContain("y confirms");
+      // Pressing y while the confirmation cannot fit does nothing.
+      input.write("y");
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // Enlarging the terminal renders the complete confirmation and then y succeeds.
+      state.out = "";
+      output.columns = 100;
+      output.rows = 24;
+      output.emit("resize");
+      await until(() =>
+        state.out.includes("Move keeper: alpha -> beta?") &&
+        state.out.includes("1 pending keeper delivery will fail.") &&
+        state.out.includes("1 in-flight delivery continues on alpha.") &&
+        state.out.includes("beta is currently unreachable.") &&
+        state.out.includes("y confirms move")
+      );
+      input.write("y");
+      await until(() => service.getRoomKeeper(roomId)?.alias === "beta");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test("interactive /keeper actions Unassign, typed /keeper set <alias>, and typed /keeper clear use visible fenced confirmation while scripted chat stays direct", async () => {
+    const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "tt-chat-keeper-actions-")));
+    const dataDir = path.join(root, ".data");
+    vi.stubEnv("TALKING_STICK_DATA_DIR", dataDir);
+    const gone = new Set<string>();
+    const service = new TalkingStickService({
+      dataDir,
+      hostId: KEEPER_HOST,
+      policy: { waitForEventsPollMs: 1 },
+      processLivenessChecker: (proc) => gone.has(proc.harness_session_id ?? "") ? "gone" : "alive"
+    });
+    try {
+    const joined = service.joinPath({ agent_id: "codex:aa", context_path: root });
+    const roomId = joined.room_id;
+    for (const alias of ["alpha", "beta"]) {
+      service.registerKeeper({
+        alias,
+        agent_id: `codex:${alias}`,
+        endpoint: {
+          transport: "codex_queue",
+          address: alias,
+          secret: null,
+          harness_session_id: `harness:${alias}`,
+          host_id: KEEPER_HOST,
+          pid: 4242,
+          process_started_at: "exact start"
+        }
+      });
+    }
+    gone.add("harness:beta");
+    service.joinPath({ agent_id: "codex:member", context_path: root });
+    service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "alpha" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 1" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "in flight" });
+    service.db.prepare(
+      "UPDATE keeper_deliveries SET status = 'dispatching' WHERE room_id = ? AND event_seq = (SELECT MAX(event_seq) FROM keeper_deliveries WHERE room_id = ?)"
+    ).run(roomId, roomId);
+
+    const commands = new TalkingStickCommands(service);
+    commands.flushWakes = async () => {};
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 100, rows: 24 });
+    const state = { out: "" };
+    output.on("data", chunk => { state.out += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands, close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5,
+      room_management: true
+    });
+    try {
+      await until(() => state.out.includes("Room"));
+
+      // 1. /keeper actions -> Unassign opens visible confirmation preview; Esc cancels with keeper & deliveries intact.
+      state.out = "";
+      input.write("/keeper actions\r");
+      await until(() => state.out.includes("Keeper actions") && state.out.includes("Unassign "));
+      state.out = "";
+      input.write("\r");
+      await until(() =>
+        state.out.includes("Move keeper: alpha -> No keeper?") &&
+        state.out.includes("1 pending keeper delivery will fail.") &&
+        state.out.includes("1 in-flight delivery continues on alpha.") &&
+        state.out.includes("y confirms move")
+      );
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+      state.out = "";
+      input.write("\u001b");
+      await until(() => state.out.includes("Cancelled move to No keeper."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 2. Stale /keeper actions menu rejects instead of clearing a replacement keeper.
+      state.out = "";
+      input.write("/keeper actions\r");
+      await until(() => state.out.includes("Keeper actions") && state.out.includes("Unassign "));
+      service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "beta" });
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("The room's keeper changed. Open its menu again."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("beta");
+      input.write("\u001b");
+      await new Promise(resolve => setTimeout(resolve, 120));
+
+      // Restore alpha and re-seed 1 pending delivery for typed /keeper set & /keeper clear tests.
+      service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "alpha" });
+      service.db.prepare("UPDATE keeper_deliveries SET status = 'pending', error = NULL WHERE room_id = ? AND status = 'failed'").run(roomId);
+
+      // 3. Typed /keeper set beta on a short terminal refuses blind y; after resize, alias replacement rejects with keeper_changed.
+      output.columns = 40;
+      output.rows = 10;
+      output.emit("resize");
+      state.out = "";
+      input.write("/keeper set beta\r");
+      await until(() => state.out.includes("taller panel"));
+      expect(state.out).not.toContain("y confirms");
+      input.write("y");
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      output.columns = 100;
+      output.rows = 24;
+      output.emit("resize");
+      await until(() =>
+        state.out.includes("Move keeper: alpha -> beta?") &&
+        state.out.includes("y confirms move")
+      );
+      // Rebind beta to a replacement session while confirmation is open -> y must reject, not move to unseen replacement.
+      service.unregisterKeeper({ alias: "beta", agent_id: "human:op" });
+      service.registerKeeper({
+        alias: "beta",
+        agent_id: "codex:beta-replacement",
+        endpoint: {
+          transport: "codex_queue",
+          address: "beta-replacement",
+          secret: null,
+          harness_session_id: "harness:beta-replacement",
+          host_id: KEEPER_HOST,
+          pid: 4399,
+          process_started_at: "exact start"
+        }
+      });
+      state.out = "";
+      input.write("y");
+      await until(() => state.out.includes("now belongs to a different session"));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // Re-run typed /keeper set beta -> y now succeeds and binds the replacement inbox.
+      state.out = "";
+      input.write("/keeper set beta\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?") && state.out.includes("y confirms move"));
+      input.write("y");
+      await until(() => service.getRoomKeeper(roomId)?.agent_id === "codex:beta-replacement");
+      await new Promise(resolve => setTimeout(resolve, 40));
+
+      // 4. Typed /keeper clear opens visible confirmation preview; Esc cancels, then y clears cleanly.
+      state.out = "";
+      input.write("/keeper clear\r");
+      await until(() => state.out.includes("Move keeper: beta -> No keeper?") && state.out.includes("y confirms move"));
+      state.out = "";
+      input.write("\u001b");
+      await until(() => state.out.includes("Cancelled move to No keeper."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("beta");
+      state.out = "";
+      input.write("/keeper clear\r");
+      await until(() => state.out.includes("Move keeper: beta -> No keeper?") && state.out.includes("y confirms move"));
+      input.write("y");
+      await until(() => service.getRoomKeeper(roomId) === null);
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+
+    // 5. Scripted chat without an interactive editor stays direct and compatible.
+    const scriptedIn = new PassThrough();
+    const scriptedOut = new PassThrough();
+    const scriptedSession = runChatSession({
+      runtime: { commands, close() {} },
+      identity: observerIdentity(), context_path: root, input: scriptedIn, output: scriptedOut,
+      terminal: false, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    scriptedIn.end("/keeper set alpha\n/keeper clear\n/quit\n");
+    await scriptedSession;
+    expect(service.getRoomKeeper(roomId)).toBeNull();
+    } finally {
+      service.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 

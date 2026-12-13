@@ -369,7 +369,9 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
     const state = read.move === "moving" ? "moving" : room.state === "closed" || room.lifecycle === "down" ? "down" : "open";
     return {
       id: room.room_id, name, path: room.canonical_path, state, room_state: room.state,
-      keeper: read.keeper?.alias ?? null, stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
+      keeper: read.keeper?.alias ?? null,
+      keeper_move: service.getRoomKeeperMoveState(room.room_id),
+      stick_holder: room.owner, agents: agentsWithMenus, goals, blockers,
       menu: inviteMenu(read, read.move, server, availability, resolve),
       // A room that was shut down is opened again from here. It starts nobody.
       management_menu: [...(room.lifecycle === "down" && !read.move && downAttempt ? [menuItem("room.reopen",
