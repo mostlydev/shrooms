@@ -13,6 +13,10 @@ export interface WorkerModelOption {
   is_default?: boolean;
   /** Concrete resolved model id when `id` is an alias or variant specifier. */
   resolved_model?: string | null;
+  /** Normalized model variant when the harness scopes model identity by variant (e.g. OpenCode "default"). */
+  variant?: string | null;
+  /** Whether this choice can be applied live without restarting the current generation. Defaults to true when omitted. */
+  applies_live?: boolean;
 }
 
 /** Live model catalog and effective default observed from a harness without prompting. */
@@ -23,6 +27,10 @@ export interface WorkerModelCatalog {
    * Never sent directly as a Claude specifier (Claude resets use literal "default").
    */
   default_model: string | null;
+  /** Normalized default variant when the harness scopes model identity by variant. */
+  default_variant?: string | null;
+  /** Providers allowed by the current running generation's policy (e.g. OpenCode OAuth provider policy). */
+  allowed_providers?: string[];
   fetched_at: string;
 }
 
@@ -290,13 +298,13 @@ export interface WorkerHandle {
   setNextTurnModel?(model: string | null): void;
   /**
    * Applies a model change immediately on an idle running generation via a native
-   * control request (e.g. Claude Code `set_model`) without restarting.
+   * control request (e.g. Claude Code `set_model`, OpenCode `POST /api/session/:id/model`) without restarting.
    */
-  setModel?(input: { model: string | null }): Promise<
+  setModel?(input: { model: string | null; expectedResolved?: string | null }): Promise<
     | { status: "applied"; model: string }
     | { status: "busy"; error?: string }
-    | { status: "rejected"; error: string }
-    | { status: "uncertain"; error: string }
+    | { status: "rejected"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
+    | { status: "uncertain"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
   >;
   /** Reads the harness's live model catalog and effective default without prompting or restarting. */
   refreshModelCatalog?(): Promise<WorkerModelCatalog>;

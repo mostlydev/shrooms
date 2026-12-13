@@ -5010,7 +5010,9 @@
     wrap.appendChild(turnRow);
 
     var nextTurnModeObj = list(model.modes).find(function (m) { return m.mode === "next_turn"; }) || null;
-    var nextTurnTimingKind = nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
+    var nextTurnTimingKind = (nextTurnModeObj && typeof nextTurnModeObj.applies === "string" && nextTurnModeObj.applies)
+      ? nextTurnModeObj.applies
+      : nextTurnModeObj && nextTurnModeObj.label === "Now" ? "now"
       : nextTurnModeObj && nextTurnModeObj.label === "Next start" ? "next_start" : "next_turn";
 
     var state = modelViewState(keyPrefix, model, workerId);
@@ -5076,10 +5078,36 @@
     }
 
     var choices = list(model.choices);
-    var modes = list(model.modes);
+    var rawModes = list(model.modes);
     var currentFence = str(model.fence);
     var currentDefault = model.default_model ? str(model.default_model) : null;
     var currentResolved = resolvedModelForChoice(model, state.selectedModel);
+    function choiceAppliesLive(selectedVal) {
+      if (selectedVal === MODEL_DEFAULT_VALUE) {
+        if (!currentDefault) return true;
+        var defEntry = choices.find(function (c) { return c.id === currentDefault; }) || null;
+        return defEntry ? defEntry.applies_live !== false : true;
+      }
+      var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
+      return picked ? picked.applies_live !== false : true;
+    }
+    function choiceVariant(selectedVal) {
+      if (selectedVal === MODEL_DEFAULT_VALUE) return null;
+      var picked = choices.find(function (c) { return c.id === selectedVal; }) || null;
+      return picked && typeof picked.variant === "string" ? picked.variant : null;
+    }
+    function effectiveModesFor(selectedVal) {
+      var liveAllowed = choiceAppliesLive(selectedVal);
+      if (liveAllowed || nextTurnTimingKind === "next_start") return rawModes;
+      return rawModes.map(function (m) {
+        if (m.mode !== "next_turn") return m;
+        return Object.assign({}, m, {
+          enabled: false,
+          reason: "Requires restart under this worker's current provider policy."
+        });
+      });
+    }
+    var modes = effectiveModesFor(state.selectedModel);
 
     var selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
       choices.some(function (c) { return c.id === state.selectedModel; });
@@ -5102,6 +5130,7 @@
       currentResolved = resolvedModelForChoice(model, state.selectedModel);
       selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
         choices.some(function (c) { return c.id === state.selectedModel; });
+      modes = effectiveModesFor(state.selectedModel);
       selectedModeObj = modes.find(function (m) { return m.mode === state.mode; }) || null;
     } else {
       state.targetWorkerId = workerId;
@@ -5115,6 +5144,8 @@
         conf.selectedModel === state.selectedModel &&
         conf.mode === state.mode &&
         conf.resolvedModel === currentResolved &&
+        conf.appliesLive === choiceAppliesLive(state.selectedModel) &&
+        conf.variant === choiceVariant(state.selectedModel) &&
         selectedStillValid &&
         Boolean(selectedModeObj && selectedModeObj.enabled && selectedModeObj.requires_confirmation) &&
         (conf.selectedModel !== MODEL_DEFAULT_VALUE || conf.defaultModel === currentDefault);
@@ -5141,9 +5172,15 @@
       state.selectedModel = modelDefaultSelection(model);
       selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
         choices.some(function (c) { return c.id === state.selectedModel; });
+      modes = effectiveModesFor(state.selectedModel);
+      selectedModeObj = modes.find(function (m) { return m.mode === state.mode; }) || null;
     }
 
     var activeMode = selectedModeObj || (!state.userTouchedMode && modes.length ? modes[0] : null);
+    if (!state.userTouchedMode && activeMode && !activeMode.enabled) {
+      var fallbackEnabled = modes.find(function (m) { return m.enabled; }) || null;
+      if (fallbackEnabled) activeMode = fallbackEnabled;
+    }
     if (!state.userTouchedMode && activeMode) state.mode = activeMode.mode;
 
     var form = el("div", "model-form");
@@ -5170,7 +5207,8 @@
         modelSelect.appendChild(defOpt);
       }
       choices.forEach(function (choice) {
-        var opt = el("option", null, str(choice.label || choice.id) + (choice.is_default ? " · default" : ""));
+        var suffix = (choice.is_default ? " · default" : "") + (choice.applies_live === false && nextTurnTimingKind !== "next_start" ? " · restart" : "");
+        var opt = el("option", null, str(choice.label || choice.id) + suffix);
         opt.value = str(choice.id);
         modelSelect.appendChild(opt);
       });
@@ -5183,6 +5221,10 @@
       state.selectedFence = currentFence;
       state.selectedDefaultModel = currentDefault;
       state.selectedResolvedModel = resolvedModelForChoice(model, modelSelect.value);
+      if (!state.userTouchedMode && !choiceAppliesLive(modelSelect.value) && state.mode === "next_turn") {
+        var nextEnabled = effectiveModesFor(modelSelect.value).find(function (m) { return m.enabled; }) || null;
+        if (nextEnabled) state.mode = nextEnabled.mode;
+      }
       state.confirmation = null;
       state.error = "";
       render();
@@ -5251,6 +5293,8 @@
           pinned.selectedModel !== state.selectedModel ||
           pinned.mode !== state.mode ||
           pinned.resolvedModel !== resolvedNow ||
+          pinned.appliesLive !== choiceAppliesLive(state.selectedModel) ||
+          pinned.variant !== choiceVariant(state.selectedModel) ||
           (pinned.selectedModel === MODEL_DEFAULT_VALUE && pinned.defaultModel !== currentDefault) ||
           !canCommit
         ) {
@@ -5297,6 +5341,8 @@
             commitValue: commitValue,
             defaultModel: currentDefault,
             resolvedModel: resolvedAtConfirm,
+            appliesLive: choiceAppliesLive(state.selectedModel),
+            variant: choiceVariant(state.selectedModel),
             mode: activeMode.mode
           };
           state.selectedWorkerId = workerId;

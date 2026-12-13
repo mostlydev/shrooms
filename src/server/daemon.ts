@@ -7,6 +7,7 @@ import { AuthModeError, RemoteControlRefused, parseExitRpc, sanitizeRpcFailure, 
   type ApprovalRefusal, type Harness, type HarnessAdapter, type InputMode, type InputOutcome, type InterruptOutcome, type RemoteControlEntry, type SpawnedProcess, type TransientStartKind,
   type WorkerEvent, type WorkerHandle, type WorkerSpec } from "./adapter.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, type ControlRequestRow, type GenerationRow, type GenerationState, type HoldReason, type SharedHostCensus, type ServerStore, type SteerMode, type SteerOutcome, type WorkerModelChangeState, type WorkerRow } from "./state.js";
+import { modelProviderPrefix, unsupportedModelVariant } from "./worker-model.js";
 import type { IntakeAnswer, IntakeMessage } from "./intake.js";
 import { ageMs, DEFAULT_QUEUE_NOTICE_MS, DEFAULT_TOOL_NOTICE_MS, longToolOverdue, queuedInputOverdue, type WorkerAttentionNotice } from "./worker-attention.js";
 import { TurnLog, removeWorkerTurnLog, workerTurnLogPath, type TurnLogEvent } from "./turn-log.js";
@@ -2609,11 +2610,39 @@ export class Server {
         driftError = "Cannot reset to default: the worker's live model catalog no longer verifies a default model.";
       } else if (expectedConcrete && freshDefault !== expectedConcrete) {
         driftError = `Harness default model changed from ${expectedConcrete} to ${freshDefault} before applying; retry to confirm.`;
+      } else {
+        const defEntry = liveCatalog?.models.find((entry) => entry.id === freshDefault) ?? null;
+        const badDefVariant = unsupportedModelVariant(liveCatalog?.default_variant) ?? unsupportedModelVariant(defEntry?.variant);
+        if (badDefVariant !== null) {
+          driftError = `Resetting to default (${freshDefault}) specifies unsupported variant "${badDefVariant}"; only the default variant is supported.`;
+        } else if (defEntry?.applies_live === false) {
+          driftError = `Resetting to default (${freshDefault}) requires a restart under this worker's current provider policy.`;
+        } else if (liveCatalog?.allowed_providers) {
+          const provider = modelProviderPrefix(freshDefault);
+          if (!provider || !liveCatalog.allowed_providers.includes(provider)) {
+            driftError = `Resetting to default (${freshDefault}) requires a restart under this worker's current provider policy.`;
+          }
+        }
       }
     } else {
       const liveEntry = liveCatalog?.models.find((entry) => entry.id === claimed.requested_model) ?? null;
+      const badVariant = liveEntry ? unsupportedModelVariant(liveEntry.variant) : null;
       if (!liveEntry) {
         driftError = `Model "${claimed.requested_model}" is no longer in the worker's live model list.`;
+      } else if (badVariant !== null) {
+        driftError = `Model "${claimed.requested_model}" specifies unsupported variant "${badVariant}"; only the default variant is supported.`;
+      } else if (liveEntry.applies_live === false) {
+        driftError = `Model "${claimed.requested_model}" requires a restart under this worker's current provider policy.`;
+      } else if (liveCatalog?.allowed_providers) {
+        const provider = modelProviderPrefix(liveEntry.id);
+        if (!provider || !liveCatalog.allowed_providers.includes(provider)) {
+          driftError = `Model "${claimed.requested_model}" requires a restart under this worker's current provider policy.`;
+        } else {
+          const freshResolved = liveEntry.resolved_model ?? liveEntry.id;
+          if (expectedConcrete && freshResolved !== expectedConcrete) {
+            driftError = `Model "${claimed.requested_model}" now resolves to ${freshResolved} instead of expected ${expectedConcrete}; retry to confirm.`;
+          }
+        }
       } else {
         const freshResolved = liveEntry.resolved_model ?? liveEntry.id;
         if (expectedConcrete && freshResolved !== expectedConcrete) {
@@ -2639,10 +2668,10 @@ export class Server {
     let result:
       | { status: "applied"; model: string }
       | { status: "busy"; error?: string }
-      | { status: "rejected"; error: string }
-      | { status: "uncertain"; error: string };
+      | { status: "rejected"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
+      | { status: "uncertain"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" };
     try {
-      result = await handle.setModel({ model: claimed.requested_model });
+      result = await handle.setModel({ model: claimed.requested_model, expectedResolved: expectedConcrete });
     } catch (error) {
       result = { status: "uncertain", error: error instanceof Error ? error.message : "Model control failed." };
     } finally {
@@ -2700,11 +2729,21 @@ export class Server {
     } else if (result.status === "busy") {
       fail(result.error || "Worker became busy before the model change could be applied.", false);
     } else if (result.status === "rejected") {
-      fail(result.error || "Harness rejected the requested model change.", false);
+      fail(result.error || "Harness rejected the requested model change.", Boolean(result.quarantine));
+      if (result.quarantine) {
+        this.store.hold(workerId, result.quarantine, at);
+        void this.stopHandle(workerId, handle).catch(() => {});
+        return;
+      }
     } else {
-      // Unconfirmed timeout/error: restore desired spec AND invalidate stale observed
+      // Unconfirmed timeout/error/mismatch: restore desired spec AND invalidate stale observed
       // thread model until fresh observed evidence arrives, with no replay.
       fail(result.error || "Model change timed out unconfirmed.", true);
+      if (result.quarantine) {
+        this.store.hold(workerId, result.quarantine, at);
+        void this.stopHandle(workerId, handle).catch(() => {});
+        return;
+      }
     }
 
     if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
@@ -2970,7 +3009,7 @@ export class Server {
   }
 }
 
-export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder", "worker_model", "worker_model_claude"] as const;
+export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder", "worker_model", "worker_model_claude", "worker_model_opencode"] as const;
 export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];
 
 function isSteerRequest(request: Pick<ControlRequestRow, "kind">): boolean {

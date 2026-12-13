@@ -1283,7 +1283,9 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
           !(owner.capabilities ?? []).includes(requiredCap)) {
         fail(spec.harness === "claude"
           ? "Restart the rooms server to enable live Claude model switching."
-          : "Restart the rooms server to enable live worker model switching.");
+          : spec.harness === "opencode"
+            ? "Restart the rooms server to enable live OpenCode model switching."
+            : "Restart the rooms server to enable live worker model switching.");
       }
       const fence = getStringOption(parsed, "fence") ?? modelSnap.fence!;
       const result = requestWorkerModelChange(store, {

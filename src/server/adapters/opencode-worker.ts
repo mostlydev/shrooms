@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { createSystemProcessInspector } from "../../process-utils.js";
-import { AuthModeError, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type WorkerEvent, type WorkerHandle } from "../adapter.js";
+import { AuthModeError, StartProtocolError, type InputOutcome, type InterruptOutcome, type SpawnedProcess, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { spawnManagedProcess, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
@@ -41,9 +41,21 @@ export interface OpencodeStartOptions {
    * a model it returns is pinned on a new conversation and must match a
    * resumed one, before every prompt.
    */
-  beforeSession?: (server: OpencodeServerAccess) => Promise<{ model?: OpencodeModelRef } | void>;
+  beforeSession?: (server: OpencodeServerAccess) => Promise<{
+    model?: OpencodeModelRef;
+    catalog?: WorkerModelCatalog;
+    applyModelOnResume?: boolean;
+  } | void>;
   /** Confirm that the same native guard is still active immediately before admitting input. */
   beforePrompt?: (server: OpencodeServerAccess) => Promise<void>;
+  /**
+   * Re-runs the full OAuth subscription gate and request-guard check before a live
+   * `POST /api/session/:id/model` write, returning the verified route and fresh catalog.
+   */
+  verifyModelSwitch?: (server: OpencodeServerAccess, requestedModel: string | null) => Promise<{
+    model: OpencodeModelRef;
+    catalog: WorkerModelCatalog;
+  }>;
   /** The model to require when no beforeSession supplies one. */
   model?: OpencodeModelRef;
   onSpawn(process: SpawnedProcess): void;
@@ -135,10 +147,15 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   /** This conversation's events that arrived while a prompt's admission was in flight. */
   private held: Json[] = [];
   private expected?: { cwd: string; model?: OpencodeModelRef };
+  /** Tracks an in-flight live model control request so submit() and drain serialize against it. */
+  private pendingControl: Promise<void> | null = null;
+  /** Set on uncertain model writes or route/guard violations so no queued prompt can run unverified. */
+  private quarantined = false;
 
   constructor(generation: number, readonly password: string, private readonly requestTimeoutMs = 10_000,
     private readonly ackTimeoutMs = 30_000,
-    private readonly beforePrompt?: OpencodeStartOptions["beforePrompt"]) {
+    private readonly beforePrompt?: OpencodeStartOptions["beforePrompt"],
+    private readonly verifyModelSwitch?: OpencodeStartOptions["verifyModelSwitch"]) {
     this.generation = generation;
     this.authorization = "Basic " + Buffer.from(`opencode:${password}`).toString("base64");
   }
@@ -149,6 +166,7 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   get url(): string | undefined { return this.baseUrl; }
   get authorizationHeader(): string { return this.authorization; }
   sessionId(): string | null { return this.session; }
+  pendingControlWrite(): Promise<void> | null { return this.pendingControl; }
   attach(child: ManagedProcess): void { this.child = child; }
 
   onEvent(listener: (event: WorkerEvent) => void): void {
@@ -257,10 +275,40 @@ export class OpencodeWorkerHandle implements WorkerHandle {
     })();
   }
 
-  async openSession(cwd: string, resume: string | undefined, model: OpencodeModelRef | undefined): Promise<void> {
+  async openSession(
+    cwd: string,
+    resume: string | undefined,
+    model: OpencodeModelRef | undefined,
+    catalog?: WorkerModelCatalog,
+    applyModelOnResume = false
+  ): Promise<void> {
     let id: string;
     if (resume) {
       id = resume;
+      if (applyModelOnResume && model) {
+        // Verify session existence and folder BEFORE posting any startup model override.
+        const pre = await this.request("GET", `/api/session/${encodeURIComponent(id)}`);
+        const preInfo = object(pre.json.data);
+        if (pre.status !== 200 || preInfo.id !== id) {
+          throw new Error("OpenCode could not find the conversation to resume.");
+        }
+        if (object(preInfo.location).directory !== cwd) {
+          throw new Error("The OpenCode conversation belongs to another folder.");
+        }
+        const post = await this.request("POST", `/api/session/${encodeURIComponent(id)}/model`, {
+          model: {
+            providerID: model.providerID,
+            id: model.id,
+            ...(model.variant ? { variant: model.variant } : {})
+          }
+        });
+        if (post.status !== 200 && post.status !== 204) {
+          throw new StartProtocolError(
+            `OpenCode rejected the requested model after restart (${post.status}).`,
+            { method: "session/model", code: post.status, phase: "rejected" }
+          );
+        }
+      }
     } else {
       const created = await this.request("POST", "/api/session", { location: { directory: cwd }, ...(model ? { model } : {}) });
       const createdId = object(created.json.data).id;
@@ -268,33 +316,228 @@ export class OpencodeWorkerHandle implements WorkerHandle {
       id = createdId;
     }
     this.expected = { cwd, ...(model ? { model } : {}) };
-    const problem = await this.checkSession(id);
-    if (problem === "missing") {
+    const checked = await this.checkSessionDetailed(id);
+    if (checked.status === "missing") {
       throw new Error(resume ? "OpenCode could not find the conversation to resume." : "OpenCode lost the conversation it created.");
     }
-    if (problem === "folder") throw new Error("The OpenCode conversation belongs to another folder.");
-    if (problem === "model") throw new AuthModeError("wrong_auth_mode", "The OpenCode conversation is not on the verified subscription model.");
+    if (checked.status === "folder") throw new Error("The OpenCode conversation belongs to another folder.");
+    if (checked.status === "model") {
+      if (applyModelOnResume) {
+        throw new StartProtocolError(
+          "OpenCode did not confirm the requested model after restart.",
+          { method: "session/model", phase: "rejected" }
+        );
+      }
+      throw new AuthModeError("wrong_auth_mode", "The OpenCode conversation is not on the verified subscription model.");
+    }
     this.session = id;
     this.emit({ type: "session", session_id: id });
+    if (catalog) {
+      this.emit({ type: "model", catalog });
+    }
+    if (checked.status === "ok" && checked.observedModel) {
+      this.emit({ type: "model", thread_model: checked.observedModel, thread_model_source: "observed" });
+    }
+  }
+
+  private modelMatches(info: Json, required: OpencodeModelRef): boolean {
+    const model = object(info.model);
+    // OpenCode stores a model without a variant as its "default" variant.
+    return model.providerID === required.providerID && model.id === required.id &&
+      (model.variant ?? "default") === (required.variant ?? "default");
+  }
+
+  private formatObservedModel(info: Json): string | null {
+    const model = object(info.model);
+    if (typeof model.providerID !== "string" || !model.providerID || typeof model.id !== "string" || !model.id) {
+      return null;
+    }
+    return `${model.providerID}/${model.id}`;
   }
 
   /**
    * Reads the conversation back: exactly this one, in this worker's folder,
    * and on the verified provider, model and variant when one is required.
    */
-  private async checkSession(id: string): Promise<"ok" | "missing" | "folder" | "model"> {
+  private async checkSessionDetailed(id: string): Promise<
+    | { status: "ok"; observedModel: string | null }
+    | { status: "missing" | "folder" | "model" }
+  > {
     const found = await this.request("GET", `/api/session/${encodeURIComponent(id)}`);
     const info = object(found.json.data);
-    if (found.status !== 200 || info.id !== id) return "missing";
-    if (object(info.location).directory !== this.expected?.cwd) return "folder";
+    if (found.status !== 200 || info.id !== id) return { status: "missing" };
+    if (object(info.location).directory !== this.expected?.cwd) return { status: "folder" };
     const required = this.expected?.model;
-    if (required) {
-      const model = object(info.model);
-      // OpenCode stores a model without a variant as its "default" variant.
-      if (model.providerID !== required.providerID || model.id !== required.id ||
-          (model.variant ?? "default") !== (required.variant ?? "default")) return "model";
+    if (required && !this.modelMatches(info, required)) return { status: "model" };
+    return { status: "ok", observedModel: this.formatObservedModel(info) };
+  }
+
+  private async checkSession(id: string): Promise<"ok" | "missing" | "folder" | "model"> {
+    return (await this.checkSessionDetailed(id)).status;
+  }
+
+  async setModel(input: { model: string | null; expectedResolved?: string | null }): Promise<
+    | { status: "applied"; model: string }
+    | { status: "busy"; error?: string }
+    | { status: "rejected"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
+    | { status: "uncertain"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
+  > {
+    if (
+      this.turn || this.terminal || this.quarantined ||
+      !this.session || !this.baseUrl || !this.expected || this.pendingControl !== null
+    ) {
+      return { status: "busy", error: "OpenCode worker is not idle for a live model switch." };
     }
-    return "ok";
+    if (!this.verifyModelSwitch) {
+      return { status: "rejected", error: "OpenCode model switch verification gate is unavailable." };
+    }
+    const sessionId = this.session;
+    const baseUrl = this.baseUrl;
+    const cwd = this.expected.cwd;
+    let releaseControl!: () => void;
+    const controlPromise = new Promise<void>((resolve) => { releaseControl = resolve; });
+    this.pendingControl = controlPromise;
+    try {
+      // 1. Verify exact session ID, folder, and prior expected model BEFORE any POST.
+      let preCheck: Awaited<ReturnType<OpencodeWorkerHandle["checkSessionDetailed"]>>;
+      try {
+        preCheck = await this.checkSessionDetailed(sessionId);
+      } catch {
+        return { status: "rejected", error: "Could not verify OpenCode session state before switching models." };
+      }
+      if (preCheck.status !== "ok") {
+        this.quarantined = true;
+        if (preCheck.status === "model") {
+          return {
+            status: "uncertain",
+            error: "The OpenCode conversation drifted from its verified subscription model; worker held for reconciliation.",
+            quarantine: "wrong_auth_mode"
+          };
+        }
+        return {
+          status: "rejected",
+          error: preCheck.status === "folder"
+            ? "The OpenCode conversation belongs to another folder; worker held for reconciliation."
+            : "OpenCode could not find the active conversation; worker held for reconciliation.",
+          quarantine: "protocol_error"
+        };
+      }
+
+      // 2. Re-run the full OAuth subscription gate and active request-guard check BEFORE POST.
+      let verified: { model: OpencodeModelRef; catalog: WorkerModelCatalog };
+      try {
+        verified = await this.verifyModelSwitch({
+          url: baseUrl,
+          authorization: this.authorization,
+          cwd,
+          signal: AbortSignal.any([this.events.signal, AbortSignal.timeout(this.requestTimeoutMs)])
+        }, input.model);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "OpenCode subscription gate refused the model switch.";
+        if (error instanceof AuthModeError) {
+          this.quarantined = true;
+          return {
+            status: "rejected",
+            error: message,
+            quarantine: error.reason === "wrong_auth_mode" ? "wrong_auth_mode" : "protocol_error"
+          };
+        }
+        return { status: "rejected", error: message };
+      }
+
+      const verifiedKey = `${verified.model.providerID}/${verified.model.id}`;
+      const expectedVariant = verified.model.variant ?? "default";
+      if (input.expectedResolved && verifiedKey !== input.expectedResolved) {
+        // Publish the freshly verified catalog WITHOUT changing Thread so a retry can
+        // confirm the newly verified default/route instead of repeating a stale selection.
+        this.emit({ type: "model", catalog: verified.catalog });
+        return {
+          status: "rejected",
+          error: `OpenCode model route changed from ${input.expectedResolved} to ${verifiedKey} before applying; retry to confirm.`
+        };
+      }
+      if (this.turn || this.terminal || this.quarantined) {
+        return { status: "busy", error: "OpenCode worker became busy before sending the model switch." };
+      }
+
+      // 3. Submit POST /api/session/:id/model; never treat 204 alone as proof.
+      let post: { status: number; json: Json };
+      try {
+        post = await this.request("POST", `/api/session/${encodeURIComponent(sessionId)}/model`, {
+          model: {
+            providerID: verified.model.providerID,
+            id: verified.model.id,
+            ...(verified.model.variant ? { variant: verified.model.variant } : {})
+          }
+        });
+      } catch (error) {
+        if ((error as { cause?: { code?: string } })?.cause?.code === "ECONNREFUSED") {
+          return { status: "rejected", error: "OpenCode refused the model switch connection." };
+        }
+        this.quarantined = true;
+        return {
+          status: "uncertain",
+          error: "OpenCode model switch timed out unconfirmed; worker held for reconciliation.",
+          quarantine: "protocol_error"
+        };
+      }
+      if (post.status === 401) {
+        this.quarantined = true;
+        return { status: "rejected", error: "OpenCode refused this generation's credentials.", quarantine: "protocol_error" };
+      }
+      if (post.status >= 400 && post.status < 500) {
+        return { status: "rejected", error: `OpenCode rejected the model switch (${post.status}).` };
+      }
+      if (post.status !== 200 && post.status !== 204) {
+        this.quarantined = true;
+        return {
+          status: "uncertain",
+          error: `OpenCode model switch returned unexpected status ${post.status}; worker held for reconciliation.`,
+          quarantine: "protocol_error"
+        };
+      }
+
+      // 4. Mandatory exact GET /api/session/:id read-back including normalized variant.
+      let verifyResp: { status: number; json: Json };
+      try {
+        verifyResp = await this.request("GET", `/api/session/${encodeURIComponent(sessionId)}`);
+      } catch {
+        this.quarantined = true;
+        return {
+          status: "uncertain",
+          error: "Could not verify OpenCode session model after switch; worker held for reconciliation.",
+          quarantine: "protocol_error"
+        };
+      }
+      const info = object(verifyResp.json.data);
+      if (verifyResp.status !== 200 || info.id !== sessionId || object(info.location).directory !== cwd) {
+        this.quarantined = true;
+        return {
+          status: "uncertain",
+          error: "OpenCode session verification failed after model switch; worker held for reconciliation.",
+          quarantine: "protocol_error"
+        };
+      }
+      if (!this.modelMatches(info, verified.model)) {
+        const rawModel = object(info.model);
+        const obsModel = this.formatObservedModel(info) ?? "unknown";
+        const obsVariant = typeof rawModel.variant === "string" ? rawModel.variant : "default";
+        this.quarantined = true;
+        return {
+          status: "uncertain",
+          error: `OpenCode reported ${obsModel} (variant ${obsVariant}) instead of ${verifiedKey} (variant ${expectedVariant}); worker held for reconciliation.`,
+          quarantine: "protocol_error"
+        };
+      }
+
+      // 5. Verified exact match: update expected model and publish catalog + Thread (observed).
+      this.expected = { cwd, model: verified.model };
+      this.emit({ type: "model", catalog: verified.catalog, thread_model: verifiedKey, thread_model_source: "observed" });
+      return { status: "applied", model: verifiedKey };
+    } finally {
+      if (this.pendingControl === controlPromise) this.pendingControl = null;
+      releaseControl();
+    }
   }
 
   private handle(event: Json): void {
@@ -504,7 +747,7 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   }
 
   async submit(input: { input_id: string; text: string; mode: "start_turn" | "steer" }): Promise<InputOutcome> {
-    if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal || !this.baseUrl) return "rejected";
+    if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal || this.quarantined || !this.baseUrl || this.pendingControl !== null) return "rejected";
     const turn: Turn = { inputId: input.input_id, inboxId: null, running: false, waiters: [] };
     this.turn = turn;
     const refused = (): InputOutcome => {
@@ -627,6 +870,8 @@ export class OpencodeWorkerHandle implements WorkerHandle {
   }
 
   async stop(graceMs: number): Promise<void> {
+    this.terminal = true;
+    clearTimeout(this.ackTimer);
     this.events.abort();
     await this.child?.stop(graceMs);
   }
@@ -640,7 +885,7 @@ export class OpencodeWorkerHandle implements WorkerHandle {
 export async function startOpencodeWorker(options: OpencodeStartOptions): Promise<OpencodeWorkerHandle> {
   const password = randomBytes(24).toString("hex");
   const handle = new OpencodeWorkerHandle(options.generation, password, options.requestTimeoutMs,
-    options.ackTimeoutMs, options.beforePrompt);
+    options.ackTimeoutMs, options.beforePrompt, options.verifyModelSwitch);
   const timeout = options.startTimeoutMs ?? 15_000;
   const announced = handle.waitForUrl(timeout);
   announced.catch(() => {});
@@ -667,7 +912,13 @@ export async function startOpencodeWorker(options: OpencodeStartOptions): Promis
         signal: options.signal ?? new AbortController().signal })
       : undefined;
     if (options.signal?.aborted) throw new Error("OpenCode start aborted.");
-    await handle.openSession(options.cwd, options.resumeSessionId, decided?.model ?? options.model);
+    await handle.openSession(
+      options.cwd,
+      options.resumeSessionId,
+      decided?.model ?? options.model,
+      decided?.catalog,
+      Boolean(decided?.applyModelOnResume)
+    );
     if (options.signal?.aborted) throw new Error("OpenCode start aborted.");
     return handle;
   } catch (error) {

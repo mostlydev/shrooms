@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createProcessEvidence } from "../../server-process-evidence.js";
-import { AuthModeError, type Capabilities, type HarnessAdapter, type SpawnedProcess, type WorkerHandle, type WorkerSpec } from "../adapter.js";
+import { AuthModeError, StartProtocolError, type Capabilities, type HarnessAdapter, type SpawnedProcess, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, type WorkerSpec } from "../adapter.js";
 import { OPENCODE_STOCK_OAUTH_PROVIDERS, openCodePermissionEnv, parseOpenCodeModelRef,
   readOpenCodeServerGateSurface, resolveOpenCodeV2Executable, verifyOpenCodeSubscriptionRoute,
   type OpenCodeGateSurface, type VerifiedOpenCodeRoute } from "./opencode-gate.js";
@@ -26,19 +26,81 @@ export function decideOpenCodeRoute(surface: OpenCodeGateSurface, allowedProvide
   return route;
 }
 
+/**
+ * Builds the live model catalog from a surface that has ALREADY passed the whole-surface
+ * `decideOpenCodeRoute` check. Never filters an invalid surface to make it pass.
+ */
+export function buildOpencodeCatalog(
+  surface: OpenCodeGateSurface,
+  allowedProviders: readonly string[],
+  fetchedAt: string
+): WorkerModelCatalog {
+  let defaultModel: string | null = null;
+  if (surface.defaultModel) {
+    try {
+      const defRoute = decideOpenCodeRoute(surface, allowedProviders, undefined);
+      if (defRoute) defaultModel = `${defRoute.providerID}/${defRoute.id}`;
+    } catch {
+      defaultModel = null;
+    }
+  }
+  const seen = new Set<string>();
+  const models: WorkerModelOption[] = [];
+  for (const row of surface.models) {
+    const id = `${row.providerID}/${row.id}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      label: id,
+      resolved_model: id,
+      variant: "default",
+      applies_live: allowedProviders.includes(row.providerID),
+      ...(defaultModel === id ? { is_default: true } : {})
+    });
+  }
+  return {
+    models,
+    default_model: defaultModel,
+    default_variant: defaultModel ? "default" : null,
+    allowed_providers: [...allowedProviders].sort(),
+    fetched_at: fetchedAt
+  };
+}
+
+export interface OpencodeAdapterOptions {
+  /** Injectable executable and prefix for deterministic protocol fixtures. */
+  command?: string;
+  argsPrefix?: string[];
+  startTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  ackTimeoutMs?: number;
+}
+
 export class OpencodeAdapter implements HarnessAdapter {
   readonly harness = "opencode" as const;
+  constructor(private readonly options: OpencodeAdapterOptions = {}) {}
 
   capabilities(): Capabilities {
     const supported = process.platform === "darwin" || process.platform === "linux";
-    return { prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: supported };
+    return {
+      prompt: supported,
+      steer: false,
+      resume: supported,
+      interrupt: supported,
+      approvals: supported,
+      ...(supported ? { model_switch: "next_turn" as const } : {})
+    };
   }
 
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void, signal?: AbortSignal): Promise<WorkerHandle> {
     if (spec.harness !== "opencode" || spec.permissions.harness !== "opencode") {
       throw new Error("OpenCode needs explicit OpenCode permissions.");
     }
-    const candidateProvider = spec.model === undefined ? null : parseOpenCodeModelRef(spec.model).providerID;
+    const startupRequestedModel = spec.model_override_reset
+      ? undefined
+      : (spec.model_override ?? spec.model);
+    const candidateProvider = startupRequestedModel === undefined ? null : parseOpenCodeModelRef(startupRequestedModel).providerID;
     const allowedProviders = Object.keys(OPENCODE_STOCK_OAUTH_PROVIDERS)
       .filter((provider) => candidateProvider === null || candidateProvider === provider);
     if (allowedProviders.length === 0) {
@@ -47,7 +109,7 @@ export class OpencodeAdapter implements HarnessAdapter {
     signal?.throwIfAborted();
     if (!spec.state_dir) throw new Error("A managed OpenCode worker needs the server's state directory.");
     const env = workerEnvironment(spec);
-    const command = resolveOpenCodeV2Executable(env);
+    const command = this.options.command ?? resolveOpenCodeV2Executable(env);
     const cwd = fs.realpathSync(spec.cwd);
     // The native PTY daemon is scoped by XDG_STATE_HOME. Each worker must
     // own its PTY lifecycle separately from interactive OpenCode and peers.
@@ -80,8 +142,14 @@ export class OpencodeAdapter implements HarnessAdapter {
         { action: "plugin.use", resource: pluginDir, effect: "allow" }
       ], plugins: [pluginDir] }), { flag: "wx", mode: 0o600 });
       env.OPENCODE_CONFIG = policy;
+      const hasExplicitStartupChange = Boolean(spec.model_override_reset || spec.model_override !== undefined);
       return await startOpencodeWorker({
-        command, cwd, generation, env: { ...env, ...openCodePermissionEnv(spec.permissions) },
+        command,
+        argsPrefix: this.options.argsPrefix,
+        startTimeoutMs: this.options.startTimeoutMs,
+        requestTimeoutMs: this.options.requestTimeoutMs,
+        ackTimeoutMs: this.options.ackTimeoutMs,
+        cwd, generation, env: { ...env, ...openCodePermissionEnv(spec.permissions) },
         resumeSessionId: spec.resume_session_id, signal,
         onSpawn: (spawned) => {
           evidence?.record(spawned);
@@ -93,6 +161,26 @@ export class OpencodeAdapter implements HarnessAdapter {
             throw new AuthModeError("wrong_auth_mode", "The OpenCode worker's model request guard is no longer active.");
           }
         },
+        verifyModelSwitch: async ({ url, authorization, cwd, signal }, requestedModel) => {
+          const surface = await readOpenCodeServerGateSurface({
+            baseUrl: url, authHeader: authorization, directory: cwd, signal,
+            timeoutMs: this.options.requestTimeoutMs ?? 10_000
+          });
+          const route = decideOpenCodeRoute(surface, allowedProviders, requestedModel ?? undefined);
+          if (!route) {
+            throw new AuthModeError("wrong_auth_mode", "OpenCode did not publish a verified subscription model catalog.");
+          }
+          if (!allowedProviders.includes(route.providerID)) {
+            throw new AuthModeError("wrong_auth_mode", `Provider "${route.providerID}" requires a restart under this worker's OAuth policy.`);
+          }
+          if (!await openCodeRequestGuardActive({ url, authorization, cwd, pluginDir, signal })) {
+            throw new AuthModeError("wrong_auth_mode", "The OpenCode worker's model request guard is no longer active.");
+          }
+          return {
+            model: { providerID: route.providerID, id: route.id },
+            catalog: buildOpencodeCatalog(surface, allowedProviders, new Date().toISOString())
+          };
+        },
         beforeSession: async ({ url, authorization, cwd, signal }) => {
           const deadline = Date.now() + 8_000;
           for (;;) {
@@ -101,11 +189,24 @@ export class OpencodeAdapter implements HarnessAdapter {
               timeoutMs: Math.max(1, deadline - Date.now())
             });
             // Native startup serves HTTP before directory integrations and policy are ready.
-            const route = decideOpenCodeRoute(surface, allowedProviders, spec.model);
+            const route = decideOpenCodeRoute(surface, allowedProviders, startupRequestedModel);
             if (route && await openCodeRequestGuardActive({
               url, authorization, cwd, pluginDir,
               signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, deadline - Date.now()))])
-            })) return { model: { providerID: route.providerID, id: route.id } };
+            })) {
+              const resolvedKey = `${route.providerID}/${route.id}`;
+              if (hasExplicitStartupChange && spec.expected_resolved_model && resolvedKey !== spec.expected_resolved_model) {
+                throw new StartProtocolError(
+                  `OpenCode model route changed from ${spec.expected_resolved_model} to ${resolvedKey}; retry to confirm.`,
+                  { method: "session/model", phase: "rejected" }
+                );
+              }
+              return {
+                model: { providerID: route.providerID, id: route.id },
+                catalog: buildOpencodeCatalog(surface, allowedProviders, new Date().toISOString()),
+                applyModelOnResume: Boolean(spec.resume_session_id && hasExplicitStartupChange)
+              };
+            }
             if (Date.now() >= deadline) {
               throw new AuthModeError("wrong_auth_mode", "OpenCode did not activate the worker's subscription policy and request guard.");
             }
