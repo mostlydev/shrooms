@@ -1351,7 +1351,11 @@
   }
 
   function closeAll() {
-    if (ui.visit) { returnFromNeeds(); return; }
+    if (ui.visit) {
+      ui.visit = null;
+      ui.dockAnswer = null;
+      ui.dockConfirm = null;
+    }
     closeManagement();
     ui.rename = null;
     ui.inviteRoom = null;
@@ -6127,7 +6131,7 @@
       return;
     }
     if (ui.visit) {
-      event.preventDefault();
+      if (typeof event.preventDefault === "function") event.preventDefault();
       returnFromNeeds();
       return;
     }

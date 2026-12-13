@@ -5473,3 +5473,21 @@ test("opening the keeper from a decision leaves the room filter behind", async (
   expect(t.byKey("need-row:held_worker:w-grok")).toBeDefined();
   expect(t.calls).toHaveLength(0);
 });
+
+test.each(["/rooms", "close", "backdrop"])("%s leaves a decision for the fleet", async (exit) => {
+  const t = await themeWithActions();
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("edge:room-b")!);
+  if (exit === "/rooms") {
+    t.type("/rooms");
+    await t.submit();
+  } else if (exit === "close") {
+    await t.click(t.dom.byId.get("sheet-close")!);
+  } else {
+    await t.click(findAll([t.dom.byId.get("focus-layer")!], hasClass("focus-backdrop"))[0]!);
+  }
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(t.dom.byId.get("attention-back")!.hidden).toBe(true);
+  expect(t.byKey("need-row:blocker:room-a:b-1")).toBeDefined();
+  expect(t.calls).toHaveLength(0);
+});
