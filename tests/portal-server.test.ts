@@ -559,6 +559,34 @@ test("checks declared actions, origin, confirmation and request identity before 
   expect(rows.filter((event) => event.payload?.body === args.body)).toHaveLength(1);
 });
 
+test("Orrery Keep confirms only one stale blocker as the operator and leaves the question open", async () => {
+  const { service, dataDir, makeRoomDir } = makeFixture();
+  const context_path = makeRoomDir("resume");
+  const agent_id = "claude:fixture";
+  const { room_id } = service.joinPath({ context_path, agent_id });
+  const resume = () => {
+    service.leaveRoom({ room_id, agent_id });
+    service.joinPath({ context_path, agent_id, resume_if_idle: true });
+  };
+  const first = service.addBlocker({ room_id, agent_id, body: "First question" });
+  resume();
+  const portal = await startServer(dataDir, { theme: resolveBuiltinThemeByName("orrery") });
+  const keep = (blocker_id: string, request_id: string) => rawRequest(portal.port, {
+    method: "POST", path: "/api/v1/actions/blocker.confirm",
+    headers: { Host: portal.host, Origin: portal.url, "X-Portal-Token": portal.token, "Content-Type": "application/json" },
+    body: JSON.stringify({ request_id, args: { room_id, blocker_id } })
+  });
+  expect((await keep("ALL", "bulk")).status).toBe(400);
+  expect((await keep(first.blocker_id, "keep")).status).toBe(200);
+  expect(JSON.parse((await keep(first.blocker_id, "stale")).body)).toMatchObject({ ok: false });
+  const events = service.getRecentRoomEvents({ room_id, event_types: ["blocker_confirmed"], limit: 5 });
+  expect(events).toMatchObject([{ from_agent_id: expect.stringMatching(/^human:/) }]);
+  const second = service.addBlocker({ room_id, agent_id, body: "Second question" });
+  resume();
+  expect(service.getRoomReconfirmation(room_id).blockers).toEqual([second.blocker_id]);
+  expect(service.listBlockers({ room_id })).toHaveLength(2);
+});
+
 test("portal commands write blocker, keeper, goal and worker changes through normal state paths", async () => {
   const { service, dataDir, makeRoomDir } = makeFixture();
   const cwd = makeRoomDir("alpha");
