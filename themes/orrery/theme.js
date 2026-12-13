@@ -669,6 +669,7 @@
     pointersDown: new Set(),
     pointerFlushTimer: null,
     pointerSafetyTimer: null,
+    memberOrders: new Map(),
     fleetPanX: 0,
     fleetDockH: null,
     fleetDockViewportW: 0,
@@ -1350,6 +1351,11 @@
   }
 
   function closeAll() {
+    if (ui.visit) {
+      ui.visit = null;
+      ui.dockAnswer = null;
+      ui.dockConfirm = null;
+    }
     closeManagement();
     ui.rename = null;
     ui.inviteRoom = null;
@@ -1637,7 +1643,8 @@
 
   function freeArea() {
     var view = viewport();
-    var top = 70;
+    var otherAlerts = ui.alerts.size - (ui.alerts.has(ui.roomId) ? 1 : 0);
+    var top = ui.roomId && !ui.visit && otherAlerts > 0 ? 108 : 70;
     var sheetW = sheetOpen() && view.w >= 900 ? sheetWidth() + 40 : 0;
     var dockH = measureDockH();
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
@@ -2324,6 +2331,8 @@
     }
     ui.renderDeferred = false;
     applyThemeHandoff();
+    // Explicit navigation away from a decision ends its room filter.
+    if (ui.visit && (ui.keeperAlias || (ui.roomId && ui.roomId !== ui.visit.target))) ui.visit = null;
     var previous = activeKey();
     var caret = activeCaret();
     keyed = new Map();
@@ -2348,17 +2357,23 @@
     body.classList.toggle("is-focused", Boolean(ui.roomId));
     body.classList.toggle("has-sheet", sheetOpen());
     applySheetWidth();
-    backBtn.hidden = !sheetOpen();
+    backBtn.hidden = !sheetOpen() || Boolean(ui.visit);
     keep(backBtn, "back");
     keep(sheetClose, "sheet-close");
     renderThemeSwitch();
     renderPortalBuild();
 
+    ui.memberOrders.forEach(function (_, id) { if (!roomById(id)) ui.memberOrders.delete(id); });
+    ui.alerts = attentionByRoom();
     renderNeeds();
+    if (ui.visit && viewport().w < 900) {
+      body.style.setProperty("--decision-height", px(dockEl.getBoundingClientRect?.().height || 0));
+    }
     ui.fleetArea = fleetArea();
     ui.area = freeArea();
     renderStage(ui.fleetArea);
     renderFocus(ui.area);
+    renderEdges();
     syncKeeperThread();
     renderSheet();
     renderManagement();
@@ -2369,16 +2384,153 @@
     }
   }
 
+  // One entry per room. The dock owns all action arguments, drafts and confirmations.
+  function attentionByRoom() {
+    var groups = new Map();
+    list(data.needs).forEach(function (need) {
+      if (!need || need.informational || !roomById(need.room_id)) return;
+      if (!groups.has(need.room_id)) groups.set(need.room_id, []);
+      groups.get(need.room_id).push(need);
+    });
+    return groups;
+  }
+
+  function visitNeeds(roomId, key) {
+    var targets = attentionByRoom().get(roomId);
+    if (!targets || ui.visit) return;
+    ui.visit = {
+      target: roomId, ids: new Set(targets.map(function (n) { return n.id; })),
+      room: ui.roomId, keeper: ui.keeperAlias, member: ui.memberId,
+      key: key, y: root.scrollY || 0, page: body.scrollTop, edge: edges.scrollLeft,
+      dock: needsList.scrollTop, sheet: sheetBody.scrollTop,
+      tools: ui.roomThread?.tools?.scrollTop, position: threadPosition(ui.roomThread)
+    };
+    ui.dockConfirm = null;
+    ui.dockAnswer = null;
+    if (ui.roomId !== roomId) openRoom(roomId);
+    else render();
+    needsList.scrollTop = 0;
+    focusKey("needs-heading");
+  }
+
+  function returnFromNeeds() {
+    var saved = ui.visit;
+    if (!saved) return;
+    ui.visit = null;
+    ui.dockConfirm = null;
+    ui.dockAnswer = null;
+    closeManagement();
+    ui.inviteRoom = null;
+    ui.roomId = roomById(saved.room) ? saved.room : null;
+    ui.keeperAlias = data.keepers.has(saved.keeper) ? saved.keeper : null;
+    ui.memberId = saved.member;
+    ui.field = null;
+    ui.returnPosition = saved.position;
+    render();
+    ui.returnPosition = null;
+    needsList.scrollTop = saved.dock;
+    sheetBody.scrollTop = saved.sheet;
+    if (ui.roomThread?.tools) ui.roomThread.tools.scrollTop = saved.tools || 0;
+    root.scrollTo?.(0, saved.y);
+    body.scrollTop = saved.page;
+    syncEdges();
+    edges.scrollLeft = saved.edge;
+    var opener = keyed.get(saved.key);
+    if (opener && !opener.hidden && !opener.classList.contains("off-map")) opener.focus({ preventScroll: true });
+    else focusKey(sheetOpen() ? "back" : roomById(saved.target) ? "room:" + saved.target : "needs-heading");
+  }
+
+  function attentionButton(room, needs, edge) {
+    var key = (edge ? "edge:" : "attention:") + room.id;
+    var urgent = needs.some(function (need) { return need.kind === "blocker"; });
+    var button = el("button", "map-alert" + (urgent ? " is-blocker" : "") + (edge ? " at-edge" : ""));
+    button.type = "button";
+    button.title = room.name + " · " + plural(needs.length, "decision", "decisions");
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-controls", "needs");
+    keep(button, key);
+    if (edge) button.appendChild(el("span", "edge-name", room.name));
+    button.appendChild(el("span", "alert-count", needs.length));
+    button.addEventListener("click", function () { visitNeeds(room.id, key); });
+    return button;
+  }
+
+  // The wide fleet fits its viewport. Focus or a keeper sheet can conceal
+  // other rooms. On narrow screens the fleet is a scrolling list.
+  var edges = byId("map-edges");
+  function renderEdges() {
+    var offset = edges.scrollLeft;
+    edges.textContent = "";
+    if (ui.visit || (sheetOpen() && viewport().w < 900)) return;
+    ui.alerts.forEach(function (needs, id) {
+      if (id !== ui.roomId) edges.appendChild(attentionButton(roomById(id), needs, true));
+    });
+    syncEdges();
+    edges.scrollLeft = offset;
+  }
+
+  function syncEdges() {
+    var narrow = viewport().w < 900;
+    var view = ui.area;
+    if (!view) return;
+    var origin = ui.fleetPositions?.rooms.get(ui.roomId);
+    ui.alerts.forEach(function (_, id) {
+      var edge = keyed.get("edge:" + id);
+      if (!edge) return;
+      var marker = keyed.get("attention:" + id);
+      var rect = marker?.getBoundingClientRect?.();
+      var point = ui.fleetPositions?.rooms.get(id);
+      var arrow = "";
+      if (origin && point) {
+        var dx = point.x - origin.x;
+        var dy = point.y - origin.y;
+        arrow = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "←" : "→") : (dy < 0 ? "↑" : "↓");
+      } else if (rect) {
+        if (rect.top < (narrow ? 0 : view.y)) arrow = "↑";
+        else if (rect.bottom > (narrow ? viewport().h - 56 : view.y + view.h)) arrow = "↓";
+        else if (rect.left < 0) arrow = "←";
+        else if (rect.right > view.w) arrow = "→";
+      }
+      edge.hidden = !arrow;
+      edge.setAttribute("data-direction", arrow);
+      if (marker) marker.classList.toggle("off-map", Boolean(arrow) && !ui.roomId);
+    });
+  }
+
+  byId("attention-back").addEventListener("click", returnFromNeeds);
+  root.addEventListener?.("scroll", syncEdges, { passive: true });
+  body.addEventListener("scroll", syncEdges, { passive: true });
+  stageEl.addEventListener("transitionend", syncEdges);
+
+  var needsToggle = byId("needs-toggle");
+  needsToggle.addEventListener("click", function () {
+    ui.showNeeds = !ui.showNeeds;
+    render();
+    focusKey("needs-toggle");
+  });
+
   // Needs dock
   function renderNeeds() {
-    var needs = list(data.needs);
+    var visit = ui.visit;
+    var needs = visit ? list(ui.alerts.get(visit.target)).filter(function (need) {
+      return visit.ids.has(need.id);
+    }) : list(data.needs);
     var pressing = needs.filter(function (need) { return need && !need.informational; });
     var informational = needs.length - pressing.length;
     var hasBlocker = pressing.some(function (need) { return need.kind === "blocker"; });
     var hasHeld = pressing.some(function (need) { return need.kind === "held_worker"; });
-    var heading = pressing.length === 0 ? "Nothing needs you" :
-      pressing.length === 1 ? "1 thing needs you" : pressing.length + " things need you";
-    if (informational > 0) heading += " · " + informational + " for information";
+    var back = byId("attention-back");
+    back.hidden = !visit;
+    var heading;
+    if (visit) {
+      keep(back, "attention-back");
+      heading = (roomById(visit.target)?.name || "Room") + " · " +
+        (needs.length ? plural(needs.length, "decision", "decisions") : "No longer pending");
+    } else {
+      heading = pressing.length === 0 ? "Nothing needs you" :
+        pressing.length === 1 ? "1 thing needs you" : pressing.length + " things need you";
+      if (informational > 0) heading += " · " + informational + " for information";
+    }
     needsHeading.textContent = heading;
     beaconEl.className = "beacon" + (hasBlocker ? " is-blocker" : hasHeld ? " is-held" : "");
     dockEl.className = "dock" + (hasBlocker ? " has-blocker" : "") + (hasHeld ? " has-held" : "");
@@ -2405,10 +2557,19 @@
     });
     if (pendingConfirm && !validConfirm) ui.dockConfirm = null;
 
+    if (!visit && (ui.dockAnswer || ui.dockConfirm)) ui.showNeeds = true;
+    var canFold = !visit && needs.length > 0 && !ui.dockAnswer && !ui.dockConfirm;
+    needsToggle.hidden = !canFold;
+    needsList.hidden = canFold && !ui.showNeeds;
+    needsToggle.textContent = ui.showNeeds ? "Collapse" : "Show all";
+    needsToggle.setAttribute("aria-expanded", String(!needsList.hidden));
+    keep(needsToggle, "needs-toggle");
+    dockEl.classList.toggle("is-folded", needsList.hidden);
     dockEl.classList.toggle("is-answering", Boolean(ui.dockAnswer));
+    dockEl.classList.toggle("is-visit", Boolean(visit));
     keep(needsHeading, "needs-heading");
     needsList.textContent = "";
-    if (needs.length === 0) {
+    if (!visit && needs.length === 0) {
       var empty = el("li", "need need-empty");
       empty.appendChild(el("span", "need-text", ui.loaded
         ? "No open blockers, held workers or items to reconfirm across " + plural(data.rooms.size, "room", "rooms") + "."
@@ -2460,6 +2621,7 @@
       var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
       var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
+      var destructive = [];
       list(need.actions).forEach(function (name, actionIndex) {
         if (typeof name !== "string" || (name === "blocker.answer" && answering)) return;
         if (confirming && confirming.action === name) return;
@@ -2490,10 +2652,13 @@
         } else {
           var holdReason = need.hold && need.hold.reason;
           var afterSignIn = name === "worker.resume" && (holdReason === "auth_required" || holdReason === "wrong_auth_mode");
-          button = actionButton(name, args, actionIndex === 0, field, afterSignIn ? "Resume after signing in" : null);
+          button = actionButton(name, args, actionIndex === 0 && !DESTRUCTIVE_MENU_ACTIONS[name], field, afterSignIn ? "Resume after signing in" : null);
         }
         keep(button, name === "blocker.answer" && fieldKey ? "open-" + fieldKey : "need-action:" + need.id + ":" + name);
-        actions.appendChild(button);
+        if (DESTRUCTIVE_MENU_ACTIONS[name]) {
+          button.classList.add("is-destructive");
+          destructive.push(button);
+        } else actions.appendChild(button);
       });
       if (heldWorker) {
         var heldAgent = room ? list(room.agents).find(function (agent) {
@@ -2505,6 +2670,7 @@
         var heldMenu = managementRemedy(heldTarget) ? managementTrigger(heldTarget, "dock-manage:") : null;
         if (heldMenu) actions.appendChild(heldMenu);
       }
+      destructive.forEach(function (button) { actions.appendChild(button); });
       if (actions.children.length) item.appendChild(actions);
       if (confirming) item.appendChild(dockConfirmBox(need, confirming));
       if (blocker) {
@@ -2620,7 +2786,11 @@
     button.setAttribute("aria-controls", "needs");
     keep(button, "room-needs");
     button.addEventListener("click", function () {
-      if (viewport().w < 900) closeAll();
+      if (!ui.visit) {
+        ui.showNeeds = true;
+        if (viewport().w < 900) closeAll();
+        else render();
+      }
       var need = needs.find(function (item) { return !item.informational; }) || needs[0];
       var target = "need-open:" + need.id;
       var row = keyed.get(target);
@@ -2638,23 +2808,34 @@
     return "M " + a.x.toFixed(2) + " " + a.y.toFixed(2) + " A " + r + " " + r + " 0 " + large + " 1 " + b.x.toFixed(2) + " " + b.y.toFixed(2);
   }
 
-  /** The thin band of gills just under a cap's rim. */
-  function gillBand(cx, cy, innerR, outerR, ringR, count) {
-    var group = svgEl("g", { "class": "gill-band" });
-    var d = "";
-    for (var i = 0; i < count; i++) {
-      var a = polar(cx, cy, innerR, i * 360 / count);
-      var b = polar(cx, cy, outerR, i * 360 / count);
-      d += "M " + a.x.toFixed(1) + " " + a.y.toFixed(1) + " L " + b.x.toFixed(1) + " " + b.y.toFixed(1) + " ";
+  // Keep a room's roof recognisable when its membership or state changes.
+  function roomHouse(id) {
+    var seed = 0;
+    for (var i = 0; i < id.length; i++) seed = (seed * 31 + id.charCodeAt(i)) >>> 0;
+    var house = svgEl("g", { "class": "room-house" });
+    function face(d, fill) {
+      house.appendChild(svgEl("path", { d: d, fill: fill }));
     }
-    group.appendChild(svgEl("path", { "class": "gills", d: d }));
-    group.appendChild(svgEl("circle", { "class": "gill-ring", cx: cx, cy: cy, r: ringR }));
-    return group;
+    face("M35 44H60L63 71 52 76H39L30 70Z", "#886053");
+    face("M35 44 44 48 39 76 30 70Z", "#554251");
+    face("M60 45 63 71 52 76 51 47Z", "#3c3241");
+    face("M31 58 36 60V66L31 64ZM55 61 60 59V66L55 68ZM42 74V63L46 60 50 63V74Z", "#ffde8a");
+    face("M18 48 70 43 76 50 62 60 43 59 30 55Z", "#362e40");
+    var roof = svgEl("g", { transform: ["rotate(-6 47 48)", "rotate(5 47 48)", "translate(0 4) scale(1 .92)"][seed % 3] });
+    roof.appendChild(svgEl("path", { d: "M13 45 21 30 37 17 54 15 73 27 81 43 77 51 54 56 29 54 14 50Z",
+      fill: ["#ec9970", "#eeb968", "#73bbaa", "#d18d79"][(seed >>> 3) % 4] }));
+    roof.appendChild(svgEl("path", { d: "M13 45 21 30 37 17 32 32 29 54 14 50Z", fill: "#552d55", opacity: .32 }));
+    roof.appendChild(svgEl("path", { d: "M37 17 54 15 73 27 56 31 32 32Z", fill: "#fff1c2", opacity: .7 }));
+    roof.appendChild(svgEl("path", { d: "M54 15 73 27 81 43 77 51 56 31ZM32 32 37 17 54 15 56 31Z", fill: "#fff2bd", opacity: .4 }));
+    roof.appendChild(svgEl("path", { d: "M56 31 77 51 54 56Z", fill: "#663353", opacity: .2 }));
+    roof.appendChild(svgEl("path", { d: "M21 30 37 17 32 32ZM32 32 54 15 56 31ZM56 31 73 27 81 43Z", fill: "#fffbd7", opacity: .36 }));
+    house.appendChild(roof);
+    return house;
   }
 
   function roomDial(room, canPulse) {
     var svg = svgEl("svg", { "class": "orb-svg", viewBox: "0 0 94 94", "aria-hidden": "true" });
-    svg.appendChild(gillBand(47, 47, 30.5, 37.5, 28.5, 40));
+    svg.appendChild(roomHouse(room.id));
     var agents = list(room.agents);
     if (agents.length === 0) {
       svg.appendChild(svgEl("circle", { "class": "arc arc-empty", cx: 47, cy: 47, r: 43 }));
@@ -2677,6 +2858,33 @@
     });
     if (workingArcs) svg.appendChild(workingArcs);
     return svg;
+  }
+
+  // An open goal is room context, not proof of what a particular worker is doing.
+  function roomWork(room, counts) {
+    var goals = list(room.goals).filter(function (goal) { return goal.status === "open" && goal.title; });
+    var phase = roomState(room) !== "open" ? roomState(room) : counts.blockers ? "Blocked" :
+      counts.held ? "Held" : counts.working ? "Working" : "Idle";
+    if (!counts.agents && !goals.length && phase === "Idle") return "";
+    var task = goals.length === 1 ? str(goals[0].title).slice(0, 160) :
+      goals.length ? plural(goals.length, "open goal", "open goals") : "";
+    return task ? phase + " · " + task : phase;
+  }
+
+  function harnessMark(agent) {
+    var shapes = {
+      codex: "M8 6 2 12 8 18M16 6 22 12 16 18M14 3 10 21",
+      claude: "M12 2V22M2 12H22M7 3.34 17 20.66M3.34 7 20.66 17M3.34 17 20.66 7M7 20.66 17 3.34",
+      grok: "M18 12A6 6 0 1 1 12 6 6 6 0 0 1 18 12ZM2 22 22 2 15 13",
+      agy: "M2 18C8 18 7 5 12 5S16 18 22 18M8 18 12 11 16 18",
+      opencode: "M3 5H21V19H3ZM7 9 10 12 7 15M13 15H17"
+    };
+    var name = agent.harness === "antigravity" ? "agy" : agent.harness;
+    var known = Object.hasOwn(shapes, name);
+    var mark = svgEl("svg", { "class": "harness-mark", viewBox: "0 0 24 24", "aria-hidden": "true" });
+    if (known) mark.style.setProperty("color", "var(--who-" + name + ")");
+    mark.appendChild(svgEl("path", { d: known ? shapes[name] : "M12 3 21 12 12 21 3 12Z" }));
+    return mark;
   }
 
   function roomSummary(room, counts) {
@@ -2703,7 +2911,8 @@
     orb.type = "button";
     orb.style.setProperty("--orb-d", px(layout.orbD));
     orb.style.setProperty("--label-w", px(Math.max(36, layout.spacing - 10)));
-    var summary = roomSummary(room, counts);
+    var work = roomWork(room, counts);
+    var summary = roomSummary(room, counts) + (work ? ", " + work : "");
     orb.setAttribute("aria-label", summary);
     orb.title = summary;
     keep(orb, "room:" + room.id);
@@ -2715,10 +2924,17 @@
       if (cue) center.appendChild(el("span", "orb-cue", cue));
       dial.appendChild(center);
     }
-    if (counts.blockers) dial.appendChild(el("span", "orb-badge is-blocker", counts.blockers));
-    if (counts.held) dial.appendChild(el("span", "orb-badge is-held", counts.held));
     orb.appendChild(dial);
     orb.appendChild(el("span", "orb-label", str(room.name) || "room"));
+    if (work) {
+      var caption = el("span", "orb-work", work);
+      if (work.includes(" · ")) {
+        var task = work.slice(work.indexOf(" · ") + 3);
+        caption.textContent = task;
+        caption.title = work;
+      }
+      orb.appendChild(caption);
+    }
     return orb;
   }
 
@@ -2862,7 +3078,9 @@
   function stageSignature(area, orbits, attentionRooms) {
     if (ui.archiveOpen || ui.keeperOpen || ui.startRoom) return null;
     return JSON.stringify([
-      ui.phase, ui.detail, ui.loaded, area.w, area.h,
+      ui.phase, ui.detail, ui.loaded, area.w, area.h, list(data.needs).map(function (n) {
+        return n && [n.room_id, n.kind, n.informational];
+      }),
       actionAvailable("keeper.assign"),
       canStartRooms(),
       supportsFineHover(),
@@ -3239,6 +3457,8 @@
         var item = el("li", "orbit-room");
         if (entry.kind === "room") {
           var orb = roomOrb(entry.room, layout, attentionRooms);
+          // Use the same caption density around the entire ring.
+          if (orderedItems.length > 8) orb.classList.add("is-tight");
           place(orb, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
           if (collapsible) {
             orb.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
@@ -3247,6 +3467,16 @@
           prepGlide(orb, from, toX, toY);
           wireOrb(orb, entry.room, draggable);
           item.appendChild(orb);
+          var alerts = ui.alerts.get(entry.id);
+          if (alerts) {
+            var marker = attentionButton(entry.room, alerts, false);
+            if (orderedItems.length > 8 && restSpot.x < pos.x) marker.classList.add("left-side");
+            place(marker, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
+            marker.style.setProperty("--orb-d", px(layout.orbD));
+            marker.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
+            marker.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+            item.appendChild(marker);
+          }
         } else {
           var badge = el("div", "room-start-pending", "Starting " + entry.slot.name + "…");
           badge.setAttribute("role", "status");
@@ -4039,7 +4269,6 @@
     var state = agentState(agent);
     var hold = agent.hold || null;
     var svg = svgEl("svg", { "class": "member-svg", viewBox: "0 0 82 82", "aria-hidden": "true" });
-    svg.appendChild(gillBand(41, 41, 26.5, 32.5, 24.8, 36));
     var ring = { "class": "ring ring-" + state, cx: 41, cy: 41, r: 37.5 };
     if (state === "working") {
       svg.appendChild(svgEl("circle", { "class": "ring ring-working-track", cx: 41, cy: 41, r: 37.5 }));
@@ -4088,7 +4317,11 @@
       ui.lastFocusSig = "";
       return;
     }
-    var agents = list(room.agents);
+    var agents = list(room.agents).slice();
+    var order = ui.memberOrders.get(room.id) || [];
+    var ranks = new Map(order.map(function (id, index) { return [id, index]; }));
+    agents.sort(function (a, b) { return (ranks.get(a.id) ?? order.length) - (ranks.get(b.id) ?? order.length); });
+    ui.memberOrders.set(room.id, agents.map(function (agent) { return agent.id; }));
     var add = roomInviteMenu(room);
     var counts = roomCounts(room);
     var keeper = room.keeper ? data.keepers.get(room.keeper) : null;
@@ -4134,8 +4367,15 @@
     var core = el("div", "focus-core" + (layout.coreD < 126 ? " is-compact" : ""));
     core.style.setProperty("--core-d", px(layout.coreD));
     place(core, cx, cy);
-    var coreSvg = svgEl("svg", { "class": "core-svg", viewBox: "0 0 136 136", "aria-hidden": "true" });
-    coreSvg.appendChild(gillBand(68, 68, 53.5, 62.5, 51, 56));
+    var coreSvg = svgEl("svg", { "class": "core-svg", viewBox: "0 0 136 80", "aria-hidden": "true" });
+    var main = roomHouse(room.id);
+    main.setAttribute("transform", "translate(21 -8)");
+    coreSvg.appendChild(main);
+    ["translate(0 39) scale(.52)", "translate(86 35) scale(.56)"].forEach(function (transform, index) {
+      var small = roomHouse(room.id + index);
+      small.setAttribute("transform", transform);
+      coreSvg.appendChild(small);
+    });
     core.appendChild(coreSvg);
     core.appendChild(el("span", "core-name", str(room.name) || "room"));
     if (room.keeper) {
@@ -4170,6 +4410,9 @@
     }
     if (roomState(room) !== "open") status.textContent += " · room " + roomState(room);
     core.appendChild(status);
+    var work = roomWork(room, counts);
+    core.title = work;
+    if (work.includes(" · ")) core.appendChild(el("span", "core-work", work.slice(work.indexOf(" · ") + 3)));
     // Keep "← All rooms", Escape, and the backdrop for leaving the room; the core does not navigate.
     core.addEventListener("click", function (event) {
       if (event && typeof event.stopPropagation === "function") event.stopPropagation();
@@ -4201,6 +4444,7 @@
       wireManagement(orb, { kind: "member", room: room.id, id: agent.id, label: label });
       var disc = el("span", "member-disc");
       disc.appendChild(memberRing(agent));
+      disc.appendChild(harnessMark(agent));
       disc.appendChild(el("span", "member-label", label));
       // For a held member, the amber ring carries the state on the orbit; the reason lives in the sheet.
       if (!isHeld) disc.appendChild(el("span", "member-state", stateText));
@@ -4536,8 +4780,11 @@
       keep(row, "row:" + agent.id);
       var left = el("span", "row-left");
       left.appendChild(el("span", "dot dot-" + state + (hold && hold.folder_missing ? " is-folder-missing" : "")));
+      left.appendChild(harnessMark(agent));
       left.appendChild(el("span", "row-name", Portal.memberLabel(agent, room)));
-      left.appendChild(el("span", "row-state is-" + state, memberOrbStateText(agent, state)));
+      var activity = !hold && memberLine(agent);
+      left.appendChild(el("span", "row-state is-" + state, memberOrbStateText(agent, state) +
+        (activity ? " · " + activity : "")));
       var queued = queuedOf(agent);
       if (queued) left.appendChild(el("span", "row-state", "· " + queued.count + " waiting"));
       row.appendChild(left);
@@ -5570,7 +5817,7 @@
     var room = roomById(ui.roomId);
     var alias = room ? null : ui.keeperAlias;
     var currentThread = room && ui.roomThread?.roomId === room.id ? ui.roomThread : null;
-    var position = threadPosition(currentThread);
+    var position = ui.returnPosition || threadPosition(currentThread);
     var toolsScroll = currentThread?.tools?.scrollTop || 0;
     var sheetScroll = currentThread ? sheetBody.scrollTop : 0;
     var goalScroll = currentThread ? sheetGoals.querySelector?.(".room-goal-cards")?.scrollTop || 0 : 0;
@@ -5815,7 +6062,7 @@
   function dockAnswerOwnsEscape(event) {
     var ans = ui.dockAnswer;
     if (!ans) return false;
-    if (sheetOpen() && viewport().w < 900) return false;
+    if (!ui.visit && sheetOpen() && viewport().w < 900) return false;
     var row = keyed.get("need-row:" + ans.needId);
     if (!row) return false;
     var source = (event && event.target && event.target !== doc && event.target !== body)
@@ -5881,6 +6128,11 @@
     if (dockAnswerOwnsEscape(event)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissDockAnswer();
+      return;
+    }
+    if (ui.visit) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      returnFromNeeds();
       return;
     }
     if ((ui.archiveOpen || ui.keeperOpen || ui.startRoom) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {

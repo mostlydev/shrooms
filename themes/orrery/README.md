@@ -24,3 +24,11 @@ Orrery's chat surface mirrors `tt chat` (`src/cli/chat-format.ts`, `src/cli/chat
    - `/keeper message <alias> <text>` remains supported identically to `tt chat`, including for keeper aliases shadowed by a room member or broadcast word.
 2. **Clicking a member orb.** Selecting a member in the focus orbit (or narrow member list) inserts or appends `@<short-name> ` to the composer's leading mentions (deduped) so mouse and keyboard navigation stay one step from addressing multiple members.
 3. **Keeper sheet composer.** When a keeper sheet is open directly, plain text sends privately to that keeper via `keeper.message` without requiring an `@` prefix; `/go`, `/rooms`, and `/help` remain available.
+
+## Reading the clearing
+
+Each house represents one room. The number on the roof counts members. The arcs show member states. The caption uses the room's open goal, or a count when several goals are open. Focus or hover over a crowded house to read the caption. A goal describes the room, so it is never presented as an individual member's assignment.
+
+Open a room to see the named harnesses. A member keeps its place when the same roster arrives in a different order. When the server reports a turn phase, a short label describes it without displaying tool input or messages.
+
+Select a numbered alert on a house or a directional alert at the edge to see that room's pending items. This opens the existing actions without running one. Back returns to the original selection and draft. Escape dismisses an open editor or confirmation first. Show all expands the full list, including notices and items without a room. On a phone the edge list scrolls horizontally.

@@ -140,6 +140,8 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
     if (state === "future-state") store.db.prepare("UPDATE generations SET state = ? WHERE worker_id = ?").run(state, id);
   }
   store.hold("held", "crash_loop", AT);
+  store.db.prepare("UPDATE generations SET turn_phase = 'tool', turn_started_at = ?, last_model_activity_at = ? WHERE worker_id = 'busy'")
+    .run(AT, AT);
   const snapshot = buildPortalSnapshot(service, { kind: "ready", daemon: "running", workers: readServerWorkers(store.db) }, OPERATOR, new Date(AT));
 
   expect(snapshot).toMatchObject({
@@ -176,6 +178,7 @@ test("projects room, worker and keeper facts and ranks each kind of attention", 
   expect(Object.fromEntries(modelRoom.agents.map(agent => [agent.id, agent.state]))).toEqual({
     "claude:owner": "stick", "claude:idle": "idle", "claude:busy": "working", "claude:held": "held", "claude:lost": "lost"
   });
+  expect(modelRoom.agents.find(agent => agent.id === "claude:busy")?.doing).toBe("Using a tool");
   expect(modelRoom.agents.find(agent => agent.id === "claude:idle")?.menu).toMatchObject([{
     action: "member.remove",
     effect: "Remove claude from room",
