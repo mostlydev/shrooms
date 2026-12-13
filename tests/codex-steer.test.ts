@@ -12,7 +12,7 @@ const turnId = "turn-one";
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
-async function fixture(mode: "accept" | "idle" | "wrong-thread" | "changed-turn" | "disconnect" | "unknown-error" | "ended") {
+async function fixture(mode: "accept" | "notLoaded" | "idle" | "wrong-thread" | "changed-turn" | "disconnect" | "unknown-error" | "ended") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-steer-"));
   const socketPath = path.join(dir, "s.sock");
   const server = http.createServer();
@@ -23,7 +23,7 @@ async function fixture(mode: "accept" | "idle" | "wrong-thread" | "changed-turn"
     requests.push(request);
     if (!request.id) return;
     let result = {};
-    if (request.method === "thread/read") result = { thread: { id: mode === "wrong-thread" ? "other" : threadId, status: { type: mode === "idle" ? "idle" : "active" } } };
+    if (request.method === "thread/read") result = { thread: { id: mode === "wrong-thread" ? "other" : threadId, status: { type: mode === "notLoaded" ? "notLoaded" : mode === "idle" ? "idle" : "active" } } };
     if (request.method === "thread/turns/list") result = { data: [{ id: turnId, status: mode === "ended" ? "completed" : "inProgress" }] };
     if (request.method === "turn/steer") {
       if (mode === "disconnect") { client.close(); return; }
@@ -59,7 +59,7 @@ test("steering appends input to the exact live turn without starting or queueing
   expect(f.requests.some(request => request.method === "thread/resume" || request.method === "turn/start")).toBe(false);
 });
 
-test.each(["idle", "wrong-thread", "changed-turn"] as const)("a definite rejection permits one queue fallback: %s", async mode => {
+test.each(["idle", "notLoaded", "wrong-thread", "changed-turn"] as const)("a definite rejection permits one queue fallback: %s", async mode => {
   const f = await fixture(mode);
   expect(await deliverCodexQueue(f.request, f.options)).toEqual({ outcome: "queued", error: "codex_turn_start_unconfirmed" });
   expect(fs.readFileSync(f.queueMarker, "utf8")).toBe("queued");

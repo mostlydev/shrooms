@@ -1026,7 +1026,10 @@ show that an existing terminal session whose native conversation was unloaded ge
 hands-free. That gap, from the membership recovery work, stays open, and neither the overnight
 incident nor existing sessions are claimed solved by headless-worker tests.
 
-For unsupervised Codex, Talking Stick queues the envelope once, then starts that stored queue
+For an external Codex keeper, notices and replies to its bound requests first try
+the exact active turn with `turn/steer`. See [keeper catch-up](reference.md) for Desktop
+sessions that the daemon cannot reach. On a definite non-send, the standard queue path
+applies. Talking Stick queues the envelope once, then starts that stored queue
 item only when a read of the exact thread says it is loaded and no turn is running. Both steps
 use the same configured daemon socket. An unavailable or `notLoaded` thread remains `queued`,
 not `woken`; neither process liveness nor queue acceptance proves model awareness.

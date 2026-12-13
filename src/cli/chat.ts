@@ -2727,6 +2727,10 @@ export async function runChatSession(
         if (!verb) {
           refreshMembers();
           print([describeKeeper(), "Chat privately with /keeper message <alias> <text> or read /keeper messages <alias>."].join("\n"));
+        } else if (verb === "inbox" && !alias) {
+          // Human chat can inspect routing and ACK state, never another session's private return channel.
+          print([describeKeeper(), ...keeperListLines(runtime.commands.listKeepers()),
+            "Only the registered keeper can read its notices and visitor replies. In that session run tt keeper inbox --json or add --timeout 30 to wait. A queued delivery still needs acknowledgement."].join("\n"));
         } else if (verb === "list" && !alias) {
           const serverRun = listServerKeepers(resolveDataDir());
           const registered = runtime.commands.listKeepers();
@@ -2859,7 +2863,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|inbox|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|message <alias> <text>|messages <alias>]");
         }
         return;
       }

@@ -1181,6 +1181,11 @@ const migrations: Migration[] = [
         update.run(inbox, row.event_seq);
       }
     }
+  }, {
+    id: 63,
+    name: "keeper_tool_hints",
+    up: `ALTER TABLE keeper_deliveries ADD COLUMN keeper_hint_sent INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE visitor_reply_deliveries ADD COLUMN keeper_hint_sent INTEGER NOT NULL DEFAULT 0;`
   }
 ];
 

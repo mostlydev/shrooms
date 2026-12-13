@@ -36,6 +36,7 @@ export interface NativeWakeRequest extends NativeWakeRegistration {
   interrupt?: boolean;
   steer?: boolean;
   start_queued?: boolean;
+  keeper_hint?: { queue: KeeperHintQueue; incarnation: string };
   /** Persist and revalidate the exact target before any steering input is sent. */
   on_steer_target?(turnId: string): boolean;
   can_queue?(): boolean;
@@ -402,6 +403,49 @@ export function deliverClaudeInbox(request: NativeWakeRequest, options: NativeWa
 
 const CODEX_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Only simultaneous, definitely-unsent keeper fallbacks share a hint. Close
+// admission before spawning: a reader may consume the hint before queue()
+// returns. Never suppress a later wake based on an unacknowledged receipt.
+const KEEPER_HINT = "Shrooms keeper inbox changed. Run tt keeper inbox --json. If empty, take no action. " +
+  "Read and acknowledge each new item once. On older versions check room briefs and request replies.";
+
+type HintWaiter = { request: NativeWakeRequest; resolve: (result: NativeWakeResult) => void };
+
+export class KeeperHintQueue {
+  private readonly windows = new Map<string, HintWaiter[]>();
+
+  enqueue(key: string, request: NativeWakeRequest, options: NativeWakeOptions): Promise<NativeWakeResult> {
+    return new Promise(resolve => {
+      const batch = this.windows.get(key);
+      if (batch) { batch.push({ request, resolve }); return; }
+      const entries = [{ request, resolve }];
+      this.windows.set(key, entries);
+      setTimeout(() => {
+        this.windows.delete(key);
+        const ready = entries.filter(entry => {
+          try {
+            if (admitQueue(entry.request)) return true;
+          } catch { /* fail this item closed before any queue write */ }
+          entry.resolve({ outcome: "failed", error: "native_wake_unavailable", local: true });
+          return false;
+        });
+        if (!ready.length) return;
+        const finish = (result: NativeWakeResult) => {
+          // Starting the hint says nothing about delivery of any individual item.
+          for (const entry of ready) entry.resolve(result.outcome === "woken" ? { outcome: "queued" } : result);
+        };
+        void spawnCodexQueue({ ...ready[0].request, text: KEEPER_HINT }, options)
+          .then(finish, () => finish({ outcome: "ambiguous", error: "codex_queue_unconfirmed" }));
+      }, 50);
+    });
+  }
+}
+
+function admitQueue(request: NativeWakeRequest): boolean {
+  return (!request.can_send || request.can_send()) && (!request.can_queue || request.can_queue()) &&
+    (!request.on_queue || request.on_queue());
+}
+
 export async function deliverCodexQueue(request: NativeWakeRequest, options: NativeWakeOptions = {}): Promise<NativeWakeResult> {
   if (!CODEX_ID.test(request.address)) {
     return Promise.resolve({ outcome: "failed", error: "invalid_codex_thread" });
@@ -417,10 +461,16 @@ export async function deliverCodexQueue(request: NativeWakeRequest, options: Nat
     // The thread is idle, the method unsupported, or no steer bytes were sent.
     // Queuing is safe only in these definitely-unsent cases.
   }
-  if ((request.can_send && !request.can_send()) || (request.can_queue && !request.can_queue()) ||
-      (request.on_queue && !request.on_queue())) {
-    return { outcome: "failed", error: "native_wake_unavailable", local: true };
+  if (request.keeper_hint) {
+    const key = JSON.stringify([request.keeper_hint.incarnation, request.address,
+      options.codex_socket ?? codexControlSocket(options.env)]);
+    return request.keeper_hint.queue.enqueue(key, request, options);
   }
+  if (!admitQueue(request)) return { outcome: "failed", error: "native_wake_unavailable", local: true };
+  return spawnCodexQueue(request, options);
+}
+
+function spawnCodexQueue(request: NativeWakeRequest, options: NativeWakeOptions): Promise<NativeWakeResult> {
   return new Promise((resolve) => {
     // Keep queue insertion and the loaded-thread start on the same daemon.
     const child = execFile("codex", ["queue", ...(options.codex_socket ? ["--remote", `unix://${options.codex_socket}`] : []), "--thread", request.address, "--message", request.text], {

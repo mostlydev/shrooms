@@ -108,7 +108,7 @@ export const COMMAND_REGISTRY: CommandEntry[] = [
   },
   {
     name: "codex-inbox-hook", needsRuntime: false, startupMaintenance: false, internal: true,
-    usage: "tt codex-inbox-hook", description: "Deliver unread room events at Codex turn end.",
+    usage: "tt codex-inbox-hook", description: "Deliver unread room events at Codex turn end or hint about a keeper inbox after a tool.",
     handler: () => runCodexInboxHookCommand()
   },
   {
