@@ -364,7 +364,7 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
 
   test("validates --model per harness and rejects unknown flags", async () => {
     const t = createTestEnv({ installed: ["claude", "codex", "grok", "agy", "opencode"] });
-    await expect(t.runInvite(["agy", "--model", "gemini-2.5-pro"])).rejects.toThrow(/Antigravity settings/);
+    await expect(t.runInvite(["agy", "--model", "gemini-2.5-pro"])).rejects.toThrow(/Antigravity does not accept --model at add time.*tt server model or Orrery/);
     await expect(t.runInvite(["grok", "--model", "grok-4"])).rejects.toThrow(/Grok headless workers do not support --model/);
     await expect(t.runInvite(["opencode", "--model", "bad-ref"])).rejects.toThrow(/<provider>\/<model>/i);
     await expect(t.runInvite(["claude", "--bogus"])).rejects.toThrow(/Unknown option --bogus/);
