@@ -32,6 +32,7 @@ import { listServerKeepers, restartServerKeeper, startServerKeeper, stopServerKe
 
 const actionInfo = {
   "blocker.answer": false,
+  "blocker.confirm": false,
   "room.message": false,
   "room.up": true,
   "room.reopen": true,
@@ -94,6 +95,7 @@ export function actionFailure(status: number, code: string, message: string): Po
 type Args = Record<string, unknown>;
 type Request = { requestId: string; confirmed: boolean; input: ActionInput };
 type ActionInput =
+  | { name: "blocker.confirm"; args: { room_id: string; blocker_id: string } }
   | { name: "blocker.answer"; args: { room_id: string; blocker_id: string; body: string } }
   | { name: "room.message"; args: { room_id: string; body: string; to_agent_id?: string; to_agent_ids?: string[]; delivery_hint?: "normal" | "interrupt" } }
   | { name: "room.invite"; args: { room_id: string; harness: LaunchAgent; restricted: boolean } }
@@ -168,6 +170,14 @@ function parseRequest(name: ActionName, value: unknown): Request {
   const scope = (args: Args) => string(args, "room_id");
   let input: ActionInput;
   switch (name) {
+    case "blocker.confirm": {
+      const args = object(root.args, ["room_id", "blocker_id"]);
+      const blocker_id = string(args, "blocker_id");
+      // The service also accepts ALL. A portal decision always targets one blocker.
+      if (!/^B[1-9][0-9]*$/.test(blocker_id)) throw new ProtocolError("invalid_input", "Choose one blocker.");
+      input = { name, args: { room_id: scope(args), blocker_id } };
+      break;
+    }
     case "blocker.answer": {
       const args = object(root.args, ["room_id", "blocker_id", "body"]);
       input = { name, args: { room_id: scope(args), blocker_id: string(args, "blocker_id"), body: string(args, "body", 4096) } };
@@ -779,6 +789,15 @@ export class PortalActions {
           states.includes("queued") || outcomes.some(delivery => delivery.status === "pending") ? "queued" :
           outcomes.length > 0 && outcomes.every(delivery => delivery.status === "unreachable" || delivery.state === "failed") ? "refused" : "delivered";
         return { event_seq: sent.event_seq, event_id: sent.event_id, delivery_status };
+      }
+      case "blocker.confirm": {
+        if (!this.operator.agent_id.startsWith("human:")) {
+          throw new ProtocolError("operator_only", "Only the operator can keep a blocker from the portal.");
+        }
+        const { room_id, blocker_id } = input.args;
+        const confirmed = commands.confirmBlockers(this.operator, { room_id, blocker_ids: [blocker_id] });
+        if (!confirmed.length) throw new ProtocolError("target_active", "This blocker no longer needs review.");
+        return { confirmed };
       }
       case "blocker.answer": {
         const { room_id, blocker_id, body } = input.args;

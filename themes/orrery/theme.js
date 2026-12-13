@@ -590,6 +590,94 @@
   var portalBuildEl = byId("portal-build");
   var portalVersionEl = byId("portal-version");
   var backBtn = byId("back-btn");
+  // One fixed, decorative surface. The DOM owns every hit target and label.
+  // A bounded backing buffer avoids redrawing terrain for stream frames.
+  function paintClearing(canvas) {
+    var ctx = canvas?.getContext?.("2d");
+    if (!ctx) return;
+    var w = canvas.width, h = canvas.height;
+    var seed = 737;
+    function random() {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    }
+    ctx.fillStyle = "#12322d";
+    ctx.fillRect(0, 0, w, h);
+    // The large patches establish the moss banks. Finer ones break up the edges.
+    [255, 88, 25, 11].forEach(function (size) {
+      var count = Math.floor(w * h / (size * size) * 1.1);
+      for (var i = 0; i < count; i++) {
+        var x = random() * w, y = random() * h;
+        var field = ctx.createRadialGradient(x, y, 0, x, y, size);
+        field.addColorStop(0, random() < .52 ? "rgba(89,137,62,.14)" : "rgba(0,12,30,.30)");
+        field.addColorStop(1, "rgba(8,28,30,0)");
+        ctx.fillStyle = field;
+        ctx.fillRect(x - size, y - size, size * 2, size * 2);
+      }
+    });
+    function stroke(path, width, color, blur, offset) {
+      ctx.lineWidth = width;
+      ctx.strokeStyle = color;
+      ctx.shadowBlur = blur || 0;
+      ctx.shadowColor = "#020c14";
+      ctx.shadowOffsetY = offset || 0;
+      ctx.stroke(path);
+    }
+    ctx.lineCap = ctx.lineJoin = "round";
+    var streams = [
+      [new Path2D("M663 -60 C616 185 762 194 710 398 S474 544 524 958"), 63],
+      [new Path2D("M708 399 C911 544 798 605 1022 670 S1194 896 1282 960"), 32],
+      [new Path2D("M699 285 Q868 239 808 105"), 17]
+    ];
+    streams.forEach(function (pair) {
+      stroke(pair[0], pair[1] + 24, "#395238", 36, 6);
+      stroke(pair[0], pair[1] + 19, "#223425");
+      stroke(pair[0], pair[1] + 10, "#121e1f");
+    });
+    ["#22506a", "#14364e", "#0d2a41", "#0c263c"].forEach(function (tone, index) {
+      streams.forEach(function (pair) { stroke(pair[0], pair[1] * [1, .91, .76, .57][index], tone); });
+    });
+    function rootBranch(points, radius) {
+      var path = new Path2D(points);
+      stroke(path, radius, "#191b18", radius * .6, radius * .4);
+      ctx.save();
+      ["#34291f", "#403429", "#564330", "#3c3327", "#483827"].forEach(function (tone, index) {
+        ctx.translate(0, -radius * .043);
+        stroke(path, radius * (.9 - index * .17), tone);
+      });
+      ctx.restore();
+    }
+    function roots() {
+      rootBranch("M-70 123 C102 21 150 263 308 144 Q360 109 405 130", 12);
+      rootBranch("M-50 110 C47 115 187 92 199 199 Q222 292 279 263", 18);
+      rootBranch("M-54 83 C44 107 132 21 219 116 Q242 144 302 158", 33);
+      rootBranch("M-35 93 Q65 135 82 259 T35 375", 43);
+      rootBranch("M-45 121 C73 122 28 241 155 256 Q196 253 207 291", 13);
+      rootBranch("M-131 65 Q34 45 70 188", 92);
+    }
+    roots();
+    ctx.save();
+    ctx.translate(w, h);
+    ctx.rotate(Math.PI);
+    ctx.scale(.92, .88);
+    roots();
+    ctx.restore();
+    rootBranch("M1490 55 C1330 18 1364 249 1184 153 Q1115 96 1047 123", 25);
+    rootBranch("M1509 72 Q1323 46 1312 207 Q1300 248 1244 274", 18);
+    rootBranch("M-20 863 Q171 743 262 799 Q342 822 398 707", 22);
+    // Dappled texture and a restrained vignette, baked once.
+    var pixels = ctx.getImageData(0, 0, w, h);
+    for (var n = 0; n < pixels.data.length; n += 4) {
+      var dx = (n / 4 % w) / w - .5, dy = n / pixels.data.length - .5;
+      var shade = 1 - .99 * (dx * dx + dy * dy) + (random() - .5) * .38;
+      for (var channel = 0; channel < 3; channel++) pixels.data[n + channel] *= shade;
+    }
+    ctx.putImageData(pixels, 0, 0);
+  }
+
+  try { paintClearing(byId("clearing")); }
+  catch (error) { /* The CSS clearing and all DOM controls still work. */ }
+
   var dockEl = byId("needs");
   var beaconEl = byId("needs-beacon");
   var needsHeading = byId("needs-heading");
@@ -670,6 +758,7 @@
     pointersDown: new Set(),
     pointerFlushTimer: null,
     pointerSafetyTimer: null,
+    memberOrders: new Map(),
     fleetPanX: 0,
     fleetDockH: null,
     fleetDockViewportW: 0,
@@ -1219,6 +1308,8 @@
     ui.startRoom = null;
     ui.startRoomPanelEl = null;
     ui.roomId = roomId;
+    ui.showRoster = false;
+    ui.showMap = viewport().w >= 900;
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.keeperChoice = null;
@@ -1351,6 +1442,11 @@
   }
 
   function closeAll() {
+    if (ui.visit) {
+      ui.visit = null;
+      ui.dockAnswer = null;
+      ui.dockConfirm = null;
+    }
     closeManagement();
     ui.rename = null;
     ui.inviteRoom = null;
@@ -1642,7 +1738,8 @@
 
   function freeArea() {
     var view = viewport();
-    var top = 70;
+    var otherAlerts = ui.alerts.size - (ui.alerts.has(ui.roomId) ? 1 : 0);
+    var top = ui.roomId && !ui.visit && otherAlerts > 0 ? 108 : 70;
     var sheetW = sheetOpen() && view.w >= 900 ? sheetWidth() + 40 : 0;
     var dockH = measureDockH();
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
@@ -1800,7 +1897,12 @@
     })) {
       var members = el("button", "pill-btn", "Manage members");
       members.type = "button";
-      members.addEventListener("click", function () { openRoom(target.room); });
+      members.addEventListener("click", function () {
+        openRoom(target.room);
+        ui.showRoster = true;
+        render();
+        focusKey("tab-members");
+      });
       managementBox.appendChild(members);
     }
     if (room) {
@@ -2281,6 +2383,36 @@
     return dialog;
   }
 
+  var finder = byId("room-find");
+  var finderItems = "";
+  finder.addEventListener("change", function () {
+    var id = finder.value;
+    finder.value = "";
+    if (roomById(id)) openRoom(id);
+  });
+
+  function renderRoomFinder() {
+    var rooms = roomsList();
+    finder.hidden = !rooms.length || Boolean(ui.visit);
+    keep(finder, "room-find");
+    var items = rooms.map(function (room) {
+      return [room.id, room.name + " · " + (room.keeper || "No keeper")];
+    }).sort(function (a, b) { return a[1].localeCompare(b[1]); });
+    var signature = JSON.stringify(items);
+    if (signature === finderItems) return;
+    finderItems = signature;
+    finder.textContent = "";
+    var label = el("option", null, "Find room");
+    label.value = "";
+    finder.appendChild(label);
+    items.forEach(function (pair, index) {
+      var same = items[index - 1]?.[1] === pair[1] || items[index + 1]?.[1] === pair[1];
+      var option = el("option", null, pair[1] + (same ? " · " + pair[0].slice(-8) : ""));
+      option.value = pair[0];
+      finder.appendChild(option);
+    });
+  }
+
   function renderThemeSwitch() {
     if (!themeSwitchEl || typeof Portal.themes !== "function") return;
     var available = list(Portal.themes());
@@ -2329,6 +2461,8 @@
     }
     ui.renderDeferred = false;
     applyThemeHandoff();
+    // Explicit navigation away from a decision ends its room filter.
+    if (ui.visit && (ui.keeperAlias || (ui.roomId && ui.roomId !== ui.visit.target))) ui.visit = null;
     var previous = activeKey();
     var caret = activeCaret();
     keyed = new Map();
@@ -2351,19 +2485,27 @@
       if (!openRoomNow || !list(openRoomNow.agents).some(function (a) { return a.id === ui.memberId; })) ui.memberId = null;
     }
     body.classList.toggle("is-focused", Boolean(ui.roomId));
+    body.classList.toggle("map-open", Boolean(ui.roomId && ui.showMap && viewport().w >= 900));
     body.classList.toggle("has-sheet", sheetOpen());
     applySheetWidth();
-    backBtn.hidden = !sheetOpen();
+    backBtn.hidden = !sheetOpen() || Boolean(ui.visit);
     keep(backBtn, "back");
     keep(sheetClose, "sheet-close");
+    renderRoomFinder();
     renderThemeSwitch();
     renderPortalBuild();
 
+    ui.memberOrders.forEach(function (_, id) { if (!roomById(id)) ui.memberOrders.delete(id); });
+    ui.alerts = attentionByRoom();
     renderNeeds();
+    if (ui.visit && viewport().w < 900) {
+      body.style.setProperty("--decision-height", px(dockEl.getBoundingClientRect?.().height || 0));
+    }
     ui.fleetArea = fleetArea();
     ui.area = freeArea();
     renderStage(ui.fleetArea);
     renderFocus(ui.area);
+    renderEdges();
     syncKeeperThread();
     renderSheet();
     renderManagement();
@@ -2374,16 +2516,156 @@
     }
   }
 
+  // One entry per room. The dock owns all action arguments, drafts and confirmations.
+  function attentionByRoom() {
+    var groups = new Map();
+    list(data.needs).forEach(function (need) {
+      if (!need || need.informational || !roomById(need.room_id)) return;
+      if (!groups.has(need.room_id)) groups.set(need.room_id, []);
+      groups.get(need.room_id).push(need);
+    });
+    return groups;
+  }
+
+  function visitNeeds(roomId, key) {
+    var targets = attentionByRoom().get(roomId);
+    if (!targets || ui.visit) return;
+    ui.visit = {
+      target: roomId, ids: new Set(targets.map(function (n) { return n.id; })),
+      room: ui.roomId, keeper: ui.keeperAlias, member: ui.memberId, map: ui.showMap, roster: ui.showRoster,
+      inbox: ui.keeperAlias ? keeperInbox(ui.keeperAlias) : null, key: key, y: root.scrollY || 0, page: body.scrollTop, edge: edges.scrollLeft,
+      dock: needsList.scrollTop, sheet: sheetBody.scrollTop,
+      reading: ui.reading, tools: ui.roomThread?.tools?.scrollTop, position: threadPosition(ui.roomThread)
+    };
+    ui.dockConfirm = null;
+    ui.dockAnswer = null;
+    if (ui.roomId !== roomId) openRoom(roomId);
+    else render();
+    needsList.scrollTop = 0;
+    focusKey("needs-heading");
+  }
+
+  function returnFromNeeds() {
+    var saved = ui.visit;
+    if (!saved) return;
+    ui.visit = null;
+    ui.dockConfirm = null;
+    ui.dockAnswer = null;
+    closeManagement();
+    ui.inviteRoom = null;
+    ui.roomId = roomById(saved.room) ? saved.room : null;
+    ui.keeperAlias = data.keepers.has(saved.keeper) && keeperInbox(saved.keeper) === saved.inbox ? saved.keeper : null;
+    ui.memberId = saved.member;
+    ui.showMap = saved.map;
+    ui.showRoster = saved.roster;
+    ui.field = null;
+    ui.reading = saved.reading;
+    ui.returnPosition = saved.position;
+    render();
+    ui.returnPosition = null;
+    needsList.scrollTop = saved.dock;
+    sheetBody.scrollTop = saved.sheet;
+    if (ui.roomThread?.tools) ui.roomThread.tools.scrollTop = saved.tools || 0;
+    root.scrollTo?.(0, saved.y);
+    body.scrollTop = saved.page;
+    syncEdges();
+    edges.scrollLeft = saved.edge;
+    var opener = keyed.get(saved.key);
+    if (opener && !opener.hidden && !opener.classList.contains("off-map")) opener.focus({ preventScroll: true });
+    else focusKey(sheetOpen() ? "back" : roomById(saved.target) ? "room:" + saved.target : "needs-heading");
+  }
+
+  function attentionButton(room, needs, edge) {
+    var key = (edge ? "edge:" : "attention:") + room.id;
+    var urgent = needs.some(function (need) { return need.kind === "blocker"; });
+    var button = el("button", "map-alert" + (urgent ? " is-blocker" : "") + (edge ? " at-edge" : ""));
+    button.type = "button";
+    button.title = room.name + " · " + plural(needs.length, "decision", "decisions");
+    button.setAttribute("aria-label", button.title);
+    button.setAttribute("aria-controls", "needs");
+    keep(button, key);
+    if (edge) button.appendChild(el("span", "edge-name", room.name));
+    button.appendChild(el("span", "alert-count", needs.length));
+    button.addEventListener("click", function () { visitNeeds(room.id, key); });
+    return button;
+  }
+
+  // The wide fleet fits its viewport. Focus or a keeper sheet can conceal
+  // other rooms. On narrow screens the fleet is a scrolling list.
+  var edges = byId("map-edges");
+  function renderEdges() {
+    var offset = edges.scrollLeft;
+    edges.textContent = "";
+    if (ui.visit || (sheetOpen() && viewport().w < 900)) return;
+    ui.alerts.forEach(function (needs, id) {
+      if (id !== ui.roomId) edges.appendChild(attentionButton(roomById(id), needs, true));
+    });
+    syncEdges();
+    edges.scrollLeft = offset;
+  }
+
+  function syncEdges() {
+    var narrow = viewport().w < 900;
+    var view = ui.area;
+    if (!view) return;
+    var origin = ui.fleetPositions?.rooms.get(ui.roomId);
+    ui.alerts.forEach(function (_, id) {
+      var edge = keyed.get("edge:" + id);
+      if (!edge) return;
+      var marker = keyed.get("attention:" + id);
+      var rect = marker?.getBoundingClientRect?.();
+      var point = ui.fleetPositions?.rooms.get(id);
+      var arrow = "";
+      if (origin && point && (!ui.showMap || !rect)) {
+        var dx = point.x - origin.x;
+        var dy = point.y - origin.y;
+        arrow = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? "←" : "→") : (dy < 0 ? "↑" : "↓");
+      } else if (rect) {
+        if (rect.top < (narrow ? 0 : view.y)) arrow = "↑";
+        else if (rect.bottom > (narrow ? viewport().h - 56 : view.y + view.h)) arrow = "↓";
+        else if (rect.left < 0) arrow = "←";
+        else if (rect.right > view.w) arrow = "→";
+      }
+      edge.hidden = !arrow;
+      edge.setAttribute("data-direction", arrow);
+      if (marker) marker.classList.toggle("off-map", Boolean(arrow) && !ui.roomId);
+    });
+  }
+
+  byId("attention-back").addEventListener("click", returnFromNeeds);
+  root.addEventListener?.("scroll", syncEdges, { passive: true });
+  body.addEventListener("scroll", syncEdges, { passive: true });
+  stageEl.addEventListener("transitionend", syncEdges);
+
+  var needsToggle = byId("needs-toggle");
+  needsToggle.addEventListener("click", function () {
+    ui.showNeeds = !ui.showNeeds;
+    render();
+    focusKey("needs-toggle");
+  });
+
   // Needs dock
   function renderNeeds() {
-    var needs = list(data.needs);
+    var visit = ui.visit;
+    var needs = visit ? list(ui.alerts.get(visit.target)).filter(function (need) {
+      return visit.ids.has(need.id);
+    }) : list(data.needs);
     var pressing = needs.filter(function (need) { return need && !need.informational; });
     var informational = needs.length - pressing.length;
     var hasBlocker = pressing.some(function (need) { return need.kind === "blocker"; });
     var hasHeld = pressing.some(function (need) { return need.kind === "held_worker"; });
-    var heading = pressing.length === 0 ? "Nothing needs you" :
-      pressing.length === 1 ? "1 thing needs you" : pressing.length + " things need you";
-    if (informational > 0) heading += " · " + informational + " for information";
+    var back = byId("attention-back");
+    back.hidden = !visit;
+    var heading;
+    if (visit) {
+      keep(back, "attention-back");
+      heading = (roomById(visit.target)?.name || "Room") + " · " +
+        (needs.length ? plural(needs.length, "decision", "decisions") : "No longer pending");
+    } else {
+      heading = pressing.length === 0 ? "Nothing needs you" :
+        pressing.length === 1 ? "1 thing needs you" : pressing.length + " things need you";
+      if (informational > 0) heading += " · " + informational + " for information";
+    }
     needsHeading.textContent = heading;
     beaconEl.className = "beacon" + (hasBlocker ? " is-blocker" : hasHeld ? " is-held" : "");
     dockEl.className = "dock" + (hasBlocker ? " has-blocker" : "") + (hasHeld ? " has-held" : "");
@@ -2410,10 +2692,19 @@
     });
     if (pendingConfirm && !validConfirm) ui.dockConfirm = null;
 
+    if (!visit && (ui.dockAnswer || ui.dockConfirm)) ui.showNeeds = true;
+    var canFold = !visit && needs.length > 0 && !ui.dockAnswer && !ui.dockConfirm;
+    needsToggle.hidden = !canFold;
+    needsList.hidden = canFold && !ui.showNeeds;
+    needsToggle.textContent = ui.showNeeds ? "Collapse" : "Show all";
+    needsToggle.setAttribute("aria-expanded", String(!needsList.hidden));
+    keep(needsToggle, "needs-toggle");
+    dockEl.classList.toggle("is-folded", needsList.hidden);
     dockEl.classList.toggle("is-answering", Boolean(ui.dockAnswer));
+    dockEl.classList.toggle("is-visit", Boolean(visit));
     keep(needsHeading, "needs-heading");
     needsList.textContent = "";
-    if (needs.length === 0) {
+    if (!visit && needs.length === 0) {
       var empty = el("li", "need need-empty");
       empty.appendChild(el("span", "need-text", ui.loaded
         ? "No open blockers, held workers or items to reconfirm across " + plural(data.rooms.size, "room", "rooms") + "."
@@ -2465,6 +2756,7 @@
       var answering = blocker && ui.dockAnswer?.key === fieldKey && actionAvailable("blocker.answer");
       var confirming = ui.dockConfirm && ui.dockConfirm.needId === need.id ? ui.dockConfirm : null;
       var actions = el("span", "need-actions");
+      var destructive = [];
       list(need.actions).forEach(function (name, actionIndex) {
         if (typeof name !== "string" || (name === "blocker.answer" && answering)) return;
         if (confirming && confirming.action === name) return;
@@ -2495,10 +2787,13 @@
         } else {
           var holdReason = need.hold && need.hold.reason;
           var afterSignIn = name === "worker.resume" && (holdReason === "auth_required" || holdReason === "wrong_auth_mode");
-          button = actionButton(name, args, actionIndex === 0, field, afterSignIn ? "Resume after signing in" : null);
+          button = actionButton(name, args, actionIndex === 0 && !DESTRUCTIVE_MENU_ACTIONS[name], field, afterSignIn ? "Resume after signing in" : null);
         }
         keep(button, name === "blocker.answer" && fieldKey ? "open-" + fieldKey : "need-action:" + need.id + ":" + name);
-        actions.appendChild(button);
+        if (DESTRUCTIVE_MENU_ACTIONS[name]) {
+          button.classList.add("is-destructive");
+          destructive.push(button);
+        } else actions.appendChild(button);
       });
       if (heldWorker) {
         var heldAgent = room ? list(room.agents).find(function (agent) {
@@ -2510,6 +2805,7 @@
         var heldMenu = managementRemedy(heldTarget) ? managementTrigger(heldTarget, "dock-manage:") : null;
         if (heldMenu) actions.appendChild(heldMenu);
       }
+      destructive.forEach(function (button) { actions.appendChild(button); });
       if (actions.children.length) item.appendChild(actions);
       if (confirming) item.appendChild(dockConfirmBox(need, confirming));
       if (blocker) {
@@ -2625,7 +2921,11 @@
     button.setAttribute("aria-controls", "needs");
     keep(button, "room-needs");
     button.addEventListener("click", function () {
-      if (viewport().w < 900) closeAll();
+      if (!ui.visit) {
+        ui.showNeeds = true;
+        if (viewport().w < 900) closeAll();
+        else render();
+      }
       var need = needs.find(function (item) { return !item.informational; }) || needs[0];
       var target = "need-open:" + need.id;
       var row = keyed.get(target);
@@ -2643,24 +2943,63 @@
     return "M " + a.x.toFixed(2) + " " + a.y.toFixed(2) + " A " + r + " " + r + " 0 " + large + " 1 " + b.x.toFixed(2) + " " + b.y.toFixed(2);
   }
 
-  /** The thin band of gills just under a cap's rim. */
-  function gillBand(cx, cy, innerR, outerR, ringR, count) {
-    var group = svgEl("g", { "class": "gill-band" });
-    var d = "";
-    for (var i = 0; i < count; i++) {
-      var a = polar(cx, cy, innerR, i * 360 / count);
-      var b = polar(cx, cy, outerR, i * 360 / count);
-      d += "M " + a.x.toFixed(1) + " " + a.y.toFixed(1) + " L " + b.x.toFixed(1) + " " + b.y.toFixed(1) + " ";
-    }
-    group.appendChild(svgEl("path", { "class": "gills", d: d }));
-    group.appendChild(svgEl("circle", { "class": "gill-ring", cx: cx, cy: cy, r: ringR }));
-    return group;
+  function capTone(id) {
+    var seed = 0;
+    for (var i = 0; i < id.length; i++) seed = (seed * 31 + id.charCodeAt(i)) >>> 0;
+    return ["#9d5234", "#8260a1", "#416ea5", "#277c72", "#a48140", "#ae5268"][((seed ^ (seed >>> 5)) >>> 0) % 6];
   }
 
-  function roomDial(room, canPulse) {
+  function orderedSeats(room) {
+    var agents = list(room.agents).slice();
+    var order = ui.memberOrders.get(room.id) || [];
+    var ranks = new Map(order.map(function (id, index) { return [id, index]; }));
+    agents.sort(function (a, b) { return (ranks.get(a.id) ?? order.length) - (ranks.get(b.id) ?? order.length); });
+    ui.memberOrders.set(room.id, agents.map(function (agent) { return agent.id; }));
+    return agents;
+  }
+
+  // Siblings of the room button so each member has its own keyboard target.
+  function capSeats(room, diameter) {
+    var agents = orderedSeats(room);
+    if (!agents.length) return null;
+    var seats = el("div", "cap-seats");
+    seats.style.setProperty("--orb-d", px(diameter));
+    var visible = agents.length > 4 ? 3 : agents.length;
+    var n = Math.min(4, agents.length);
+    var points = n === 1 ? [[50, 50]] : n === 2 ? [[33, 50], [67, 50]] :
+      n === 3 ? [[33, 36], [67, 36], [50, 67]] : [[33, 33], [67, 33], [33, 67], [67, 67]];
+    points.forEach(function (point, i) {
+      var more = i >= visible;
+      var agent = agents[i];
+      var name = more ? "Show all " + agents.length + " members" :
+        Portal.memberLabel(agent, room) + " · " + agentState(agent) + (agent.doing ? " · " + agent.doing : "");
+      var seat = el("button", "cap-seat" + (more ? "" : " is-" + agentState(agent)));
+      seat.type = "button";
+      seat.title = name;
+      seat.setAttribute("aria-label", room.name + " · " + name);
+      keep(seat, "seat:" + room.id + ":" + (more ? "more" : agent.id));
+      seat.style.setProperty("left", point[0] + "%");
+      seat.style.setProperty("top", point[1] + "%");
+      if (more) seat.textContent = "+" + (agents.length - visible);
+      else seat.appendChild(harnessMark(agent));
+      seat.addEventListener("click", function (event) {
+        event.stopPropagation?.();
+        var current = roomById(room.id);
+        if (!current || (!more && !list(current.agents).some(function (a) { return a.id === agent.id; }))) return;
+        openRoom(room.id);
+        if (!more) {
+          selectMember(agent.id);
+          focusKey("member-mention:" + agent.id);
+        } else { ui.showRoster = true; render(); focusKey("tab-members"); }
+      });
+      seats.appendChild(seat);
+    });
+    return seats;
+  }
+
+  function roomDial(room, healthy) {
     var svg = svgEl("svg", { "class": "orb-svg", viewBox: "0 0 94 94", "aria-hidden": "true" });
-    svg.appendChild(gillBand(47, 47, 30.5, 37.5, 28.5, 40));
-    var agents = list(room.agents);
+    var agents = orderedSeats(room);
     if (agents.length === 0) {
       svg.appendChild(svgEl("circle", { "class": "arc arc-empty", cx: 47, cy: 47, r: 43 }));
       return svg;
@@ -2674,14 +3013,41 @@
       var start = i * (span + gap) + gap / 2;
       var cls = "arc arc-" + state + (agent.hold && agent.hold.folder_missing ? " is-folder-missing" : "");
       var arc = svgEl("path", { "class": cls, d: arcPath(47, 47, 43, start, start + span) });
-      if (state === "working" && canPulse) {
-        // One opacity animation per room, even when several members are working.
+      if (state === "working" && healthy) {
+        // Group healthy working arcs separately from rooms with a pending alert.
         if (!workingArcs) workingArcs = svgEl("g", { "class": "orb-working-arcs" });
         workingArcs.appendChild(arc);
       } else svg.appendChild(arc);
     });
     if (workingArcs) svg.appendChild(workingArcs);
     return svg;
+  }
+
+  // An open goal is room context, not proof of what a particular worker is doing.
+  function roomWork(room, counts) {
+    var goals = list(room.goals).filter(function (goal) { return goal.status === "open" && goal.title; });
+    var phase = roomState(room) !== "open" ? roomState(room) : counts.blockers ? "Blocked" :
+      counts.held ? "Held" : counts.working ? "Working" : "Idle";
+    if (!counts.agents && !goals.length && phase === "Idle") return "";
+    var task = goals.length === 1 ? str(goals[0].title).slice(0, 160) :
+      goals.length ? plural(goals.length, "open goal", "open goals") : "";
+    return task ? phase + " · " + task : phase;
+  }
+
+  function harnessMark(agent) {
+    var shapes = {
+      codex: "M8 6 2 12 8 18M16 6 22 12 16 18M14 3 10 21",
+      claude: "M12 2V22M2 12H22M7 3.34 17 20.66M3.34 7 20.66 17M3.34 17 20.66 7M7 20.66 17 3.34",
+      grok: "M18 12A6 6 0 1 1 12 6 6 6 0 0 1 18 12ZM2 22 22 2 15 13",
+      agy: "M2 18C8 18 7 5 12 5S16 18 22 18M8 18 12 11 16 18",
+      opencode: "M3 5H21V19H3ZM7 9 10 12 7 15M13 15H17"
+    };
+    var name = agent.harness === "antigravity" ? "agy" : agent.harness;
+    var known = Object.hasOwn(shapes, name);
+    var mark = svgEl("svg", { "class": "harness-mark", viewBox: "0 0 24 24", "aria-hidden": "true" });
+    if (known) mark.style.setProperty("color", "var(--who-" + name + ")");
+    mark.appendChild(svgEl("path", { d: known ? shapes[name] : "M12 3 21 12 12 21 3 12Z" }));
+    return mark;
   }
 
   function roomSummary(room, counts) {
@@ -2699,31 +3065,30 @@
   function roomOrb(room, layout, attentionRooms) {
     var counts = roomCounts(room);
     var state = roomState(room);
-    var cue = counts.blockers ? plural(counts.blockers, "blocker", "blockers") :
-      counts.held ? counts.held + " held" :
-      state !== "open" ? state :
-      counts.lost ? counts.lost + " lost" : "";
     var orb = el("button", "room-orb" + (counts.blockers ? " has-blocker" : "") + (counts.held ? " has-held" : "") +
       (state === "down" ? " is-down" : "") + (layout.scale < 0.75 ? " is-small" : ""));
     orb.type = "button";
     orb.style.setProperty("--orb-d", px(layout.orbD));
     orb.style.setProperty("--label-w", px(Math.max(36, layout.spacing - 10)));
-    var summary = roomSummary(room, counts);
+    var work = roomWork(room, counts);
+    var summary = roomSummary(room, counts) + (work ? ", " + work : "");
     orb.setAttribute("aria-label", summary);
     orb.title = summary;
     keep(orb, "room:" + room.id);
     var dial = el("span", "orb-dial");
+    dial.style.setProperty("--cap-tone", capTone(room.id));
     dial.appendChild(roomDial(room, state === "open" && !counts.held && !attentionRooms.has(room.id)));
-    if (counts.agents || cue) {
-      var center = el("span", "orb-center");
-      if (counts.agents) center.appendChild(el("span", "orb-count", counts.agents));
-      if (cue) center.appendChild(el("span", "orb-cue", cue));
-      dial.appendChild(center);
-    }
-    if (counts.blockers) dial.appendChild(el("span", "orb-badge is-blocker", counts.blockers));
-    if (counts.held) dial.appendChild(el("span", "orb-badge is-held", counts.held));
     orb.appendChild(dial);
     orb.appendChild(el("span", "orb-label", str(room.name) || "room"));
+    if (work) {
+      var caption = el("span", "orb-work", work);
+      if (work.includes(" · ")) {
+        var task = work.slice(work.indexOf(" · ") + 3);
+        caption.textContent = task;
+        caption.title = work;
+      }
+      orb.appendChild(caption);
+    }
     return orb;
   }
 
@@ -2766,6 +3131,10 @@
 
   function computeFleetPan() {
     var view = viewport();
+    if (ui.roomId && ui.showMap && view.w >= 900) {
+      var point = ui.fleetPositions?.rooms.get(ui.roomId);
+      return point ? Math.min(0, Math.round(view.w - sheetWidth() - 136 - point.x)) : 0;
+    }
     if (!ui.keeperAlias || ui.roomId || view.w < 900 || !ui.layout) return 0;
     var selected = null;
     for (var i = 0; i < ui.layout.orbits.length; i++) {
@@ -2850,6 +3219,10 @@
         child.inert = wide && ui.fleetPanX < 0 && left + width + ui.fleetPanX <= 0;
       }
     }
+    ui.fleetPositions?.rooms.forEach(function (_, id) {
+      var button = keyed.get("room:" + id);
+      if (button) button.setAttribute("aria-current", String(ui.roomId === id));
+    });
     syncStartOpenClasses();
   }
 
@@ -2867,7 +3240,9 @@
   function stageSignature(area, orbits, attentionRooms) {
     if (ui.archiveOpen || ui.keeperOpen || ui.startRoom) return null;
     return JSON.stringify([
-      ui.phase, ui.detail, ui.loaded, area.w, area.h,
+      ui.phase, ui.detail, ui.loaded, area.w, area.h, list(data.needs).map(function (n) {
+        return n && [n.room_id, n.kind, n.informational];
+      }),
       actionAvailable("keeper.assign"),
       canStartRooms(),
       supportsFineHover(),
@@ -3008,7 +3383,7 @@
     stageEmpty.hidden = !emptyTitle;
     stageEmptyTitle.textContent = emptyTitle;
     stageEmptyDetail.textContent = emptyDetail;
-    stageEl.inert = Boolean(ui.roomId);
+    stageEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open"));
     fleetOverlaysEl.inert = Boolean(ui.roomId);
     if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) {
       stageEl.textContent = "";
@@ -3025,6 +3400,9 @@
     }
 
     var orbits = fleetOrbits(rooms, keepers);
+    var prior = Array.from(ui.orbitRoomOrder.keys());
+    var ranks = new Map(prior.map(function (id, index) { return [id, index]; }));
+    orbits.sort(function (a, b) { return (ranks.get(a.id) ?? prior.length) - (ranks.get(b.id) ?? prior.length); });
     if (orbits.length === 0 && startable) {
       orbits.push({ id: UNASSIGNED, alias: null, keeper: null, rooms: [] });
     }
@@ -3088,6 +3466,21 @@
         isKeeper: Boolean(orbit.alias), label: orbit.alias || "No keeper"
       };
     }), area.w, area.h);
+    // Stagger groups only into unused vertical space. All projections share
+    // the translation, including alert targets and the invitation slot.
+    if (layout.orbits.length > 1 && viewport().w >= 900) {
+      layout.orbits.forEach(function (orbit, index) {
+        var margin = orbit.r + layout.orbD / 2 + 50;
+        var slack = Math.min(orbit.y, area.h - orbit.y) - margin;
+        if (slack <= 0 || layout.orbits.some(function (other) {
+          return other !== orbit && Math.abs(orbit.x - other.x) < orbit.r + other.r + layout.orbD;
+        })) return;
+        var dy = Math.min(65, slack * .66) * (index % 2 ? 1 : -.85);
+        orbit.y += dy;
+        var points = new Set(orbit.rooms.concat(orbit.restRooms || [], orbit.startSlot || []));
+        points.forEach(function (point) { point.y += dy; });
+      });
+    }
     var prevPositions = ui.fleetPositions;
     var allowGlide = Boolean(
       prevPositions &&
@@ -3244,6 +3637,8 @@
         var item = el("li", "orbit-room");
         if (entry.kind === "room") {
           var orb = roomOrb(entry.room, layout, attentionRooms);
+          // Use the same caption density around the entire ring.
+          if (orderedItems.length > 8) orb.classList.add("is-tight");
           place(orb, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
           if (collapsible) {
             orb.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
@@ -3252,6 +3647,23 @@
           prepGlide(orb, from, toX, toY);
           wireOrb(orb, entry.room, draggable);
           item.appendChild(orb);
+          var seats = capSeats(entry.room, layout.orbD);
+          if (seats) {
+            place(seats, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
+            seats.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
+            seats.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+            item.appendChild(seats);
+          }
+          var alerts = ui.alerts.get(entry.id);
+          if (alerts) {
+            var marker = attentionButton(entry.room, alerts, false);
+            if (orderedItems.length > 8 && restSpot.x < pos.x) marker.classList.add("left-side");
+            place(marker, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
+            marker.style.setProperty("--orb-d", px(layout.orbD));
+            marker.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
+            marker.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+            item.appendChild(marker);
+          }
         } else {
           var badge = el("div", "room-start-pending", "Starting " + entry.slot.name + "…");
           badge.setAttribute("role", "status");
@@ -4044,7 +4456,6 @@
     var state = agentState(agent);
     var hold = agent.hold || null;
     var svg = svgEl("svg", { "class": "member-svg", viewBox: "0 0 82 82", "aria-hidden": "true" });
-    svg.appendChild(gillBand(41, 41, 26.5, 32.5, 24.8, 36));
     var ring = { "class": "ring ring-" + state, cx: 41, cy: 41, r: 37.5 };
     if (state === "working") {
       svg.appendChild(svgEl("circle", { "class": "ring ring-working-track", cx: 41, cy: 41, r: 37.5 }));
@@ -4093,7 +4504,7 @@
       ui.lastFocusSig = "";
       return;
     }
-    var agents = list(room.agents);
+    var agents = orderedSeats(room);
     var add = roomInviteMenu(room);
     var counts = roomCounts(room);
     var keeper = room.keeper ? data.keepers.get(room.keeper) : null;
@@ -4139,9 +4550,7 @@
     var core = el("div", "focus-core" + (layout.coreD < 126 ? " is-compact" : ""));
     core.style.setProperty("--core-d", px(layout.coreD));
     place(core, cx, cy);
-    var coreSvg = svgEl("svg", { "class": "core-svg", viewBox: "0 0 136 136", "aria-hidden": "true" });
-    coreSvg.appendChild(gillBand(68, 68, 53.5, 62.5, 51, 56));
-    core.appendChild(coreSvg);
+    core.style.setProperty("--cap-tone", capTone(room.id));
     core.appendChild(el("span", "core-name", str(room.name) || "room"));
     if (room.keeper) {
       var kState = keeperStateInfo(keeper);
@@ -4175,6 +4584,9 @@
     }
     if (roomState(room) !== "open") status.textContent += " · room " + roomState(room);
     core.appendChild(status);
+    var work = roomWork(room, counts);
+    core.title = work;
+    if (work.includes(" · ")) core.appendChild(el("span", "core-work", work.slice(work.indexOf(" · ") + 3)));
     // Keep "← All rooms", Escape, and the backdrop for leaving the room; the core does not navigate.
     core.addEventListener("click", function (event) {
       if (event && typeof event.stopPropagation === "function") event.stopPropagation();
@@ -4206,6 +4618,7 @@
       wireManagement(orb, { kind: "member", room: room.id, id: agent.id, label: label });
       var disc = el("span", "member-disc");
       disc.appendChild(memberRing(agent));
+      disc.appendChild(harnessMark(agent));
       disc.appendChild(el("span", "member-label", label));
       // For a held member, the amber ring carries the state on the orbit; the reason lives in the sheet.
       if (!isHeld) disc.appendChild(el("span", "member-state", stateText));
@@ -4892,7 +5305,8 @@
     closeBtn.addEventListener("click", function () {
       ui.memberId = null;
       render();
-      focusKey("member:" + agent.id);
+      var origin = ui.showRoster ? "row:" + agent.id : ui.showMap ? "seat:" + room.id + ":" + agent.id : "member:" + agent.id;
+      focusKey(viewport().w < 900 && !ui.showRoster ? "tab-members" : origin);
     });
     actions.appendChild(closeBtn);
     head.appendChild(actions);
@@ -4942,8 +5356,8 @@
   }
 
   function membersBlock(room, picker) {
-    var agents = list(room.agents);
-    var section = block("Members", agents.length ? "select one to message it" : null);
+    var agents = orderedSeats(room);
+    var section = block("Members", agents.length ? "select to inspect" : null);
     if (roomInviteMenu(room)) {
       section.appendChild(inviteToggle(room, "pill-btn invite-sheet-toggle", "+ Add member", "invite-sheet"));
     }
@@ -4962,8 +5376,11 @@
       keep(row, "row:" + agent.id);
       var left = el("span", "row-left");
       left.appendChild(el("span", "dot dot-" + state + (hold && hold.folder_missing ? " is-folder-missing" : "")));
+      left.appendChild(harnessMark(agent));
       left.appendChild(el("span", "row-name", Portal.memberLabel(agent, room)));
-      left.appendChild(el("span", "row-state is-" + state, memberOrbStateText(agent, state)));
+      var activity = !hold && memberLine(agent);
+      left.appendChild(el("span", "row-state is-" + state, memberOrbStateText(agent, state) +
+        (activity ? " · " + activity : "")));
       var queued = queuedOf(agent);
       if (queued) left.appendChild(el("span", "row-state", "· " + queued.count + " waiting"));
       row.appendChild(left);
@@ -6263,7 +6680,7 @@
     sheetEl.classList.toggle("reading", Boolean(ui.reading));
     var currentThread = ui.roomThread?.view === view ? ui.roomThread : null;
     if (!currentThread) saveReadingPosition(ui.roomThread);
-    var position = threadPosition(currentThread);
+    var position = ui.returnPosition || threadPosition(currentThread);
     var toolsScroll = currentThread?.tools?.scrollTop || 0;
     var sheetScroll = currentThread ? sheetBody.scrollTop : 0;
     var goalScroll = currentThread ? sheetGoals.querySelector?.(".room-goal-cards")?.scrollTop || 0 : 0;
@@ -6289,11 +6706,40 @@
       var needs = roomNeedsLink(room);
       if (needs) tools.appendChild(needs);
       var selected = list(room.agents).find(function (agent) { return agent.id === ui.memberId; });
-      if (narrow) {
-        tools.appendChild(membersBlock(room, picker));
+      var tabs = el("div", "reader-bar room-tabs");
+      function tab(label, key, active, run) {
+        var button = readerButton(label, key, function () {
+          ui.reading = null;
+          run();
+          render();
+          focusKey(key);
+        });
+        button.setAttribute("aria-pressed", String(active));
+        tabs.appendChild(button);
       }
-      if (selected) tools.appendChild(memberDetailBlock(room, selected));
-      if (!narrow && picker) tools.appendChild(picker);
+      tab("Conversation", "tab-conversation", !ui.showRoster, function () {
+        ui.showRoster = false;
+        ui.memberId = null;
+        ui.inviteRoom = null;
+      });
+      tab("Members · " + list(room.agents).length, "tab-members", Boolean(ui.showRoster), function () {
+        ui.showRoster = true;
+      });
+      if (!narrow) tab(ui.showMap ? "Focus" : "Map", "tab-map", !ui.showMap, function () {
+        ui.showMap = !ui.showMap;
+      });
+      sheetBody.appendChild(tabs);
+      if (narrow || ui.showRoster) {
+        var roster = membersBlock(room, picker);
+        roster.hidden = !ui.showRoster && !picker;
+        tools.appendChild(roster);
+      }
+      if (selected) {
+        var detail = memberDetailBlock(room, selected);
+        if (typeof tools.prepend === "function") tools.prepend(detail);
+        else tools.appendChild(detail);
+      }
+      if (!narrow && !ui.showRoster && picker) tools.appendChild(picker);
       // Wide tools and narrow sheet reading positions are separate from the conversation.
       if (tools.children.length) sheetBody.appendChild(tools);
       tools.scrollTop = toolsScroll;
@@ -6519,7 +6965,7 @@
   function dockAnswerOwnsEscape(event) {
     var ans = ui.dockAnswer;
     if (!ans) return false;
-    if (sheetOpen() && viewport().w < 900) return false;
+    if (!ui.visit && sheetOpen() && viewport().w < 900) return false;
     var row = keyed.get("need-row:" + ans.needId);
     if (!row) return false;
     var source = (event && event.target && event.target !== doc && event.target !== body)
@@ -6585,6 +7031,11 @@
     if (dockAnswerOwnsEscape(event)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissDockAnswer();
+      return;
+    }
+    if (ui.visit) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      returnFromNeeds();
       return;
     }
     if ((ui.archiveOpen || ui.keeperOpen || ui.startRoom) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {

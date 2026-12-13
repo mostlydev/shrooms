@@ -181,6 +181,9 @@ function cannotRun(worker: RoutedWorker | undefined): boolean {
 }
 
 function agentView(member: RoomMember, owner: string | null, worker: RoutedWorker | undefined): PortalAgent {
+  const phase = worker?.turn?.phase;
+  const activity = phase === "tool" ? "Using a tool" : phase === "model" ? "Generating" :
+    phase === "permission" ? "Checking permission" : null;
   const work = worker?.state === "working" || worker?.state === "denying a prompt";
   const state: PortalAgentState = !live(member) ? "lost" : cannotRun(worker) ? "held" :
     owner === member.agent_id ? "stick" : work ? "working" : "idle";
@@ -191,7 +194,8 @@ function agentView(member: RoomMember, owner: string | null, worker: RoutedWorke
     state,
     hold: holdView(worker),
     worker_id: worker?.worker_id ?? null,
-    doing: state === "held" || state === "working" ? worker?.state ?? null : null,
+    doing: state === "held" ? worker?.state ?? null :
+      state === "working" || state === "stick" ? activity ?? (work ? worker?.state ?? null : null) : null,
     since: state === "working" ? worker?.busy_since ?? null : null,
     ...(worker ? { queued: { count: worker.queued_inputs, oldest_at: worker.oldest_queued_at ?? null } } : {})
   };

@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/themes/orrery/theme.css">
 </head>
 <body>
+  <canvas id="clearing" class="clearing" width="1440" height="900" aria-hidden="true"></canvas>
   <header class="top-bar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">
@@ -22,6 +23,7 @@
         </svg>
       </span>
       <h1 class="brand-title">shrooms</h1>
+      <select id="room-find" class="room-find" aria-label="Find room" hidden></select>
       <button class="glass-btn back-pill" id="back-btn" type="button" hidden>← All rooms</button>
     </div>
     <div class="top-right">
@@ -41,13 +43,16 @@
 
   <section class="dock" id="needs" aria-labelledby="needs-heading">
     <div class="dock-head">
+      <button class="pill-btn" id="attention-back" type="button" hidden>← Back</button>
       <span class="beacon" id="needs-beacon" aria-hidden="true"></span>
       <h2 class="dock-title" id="needs-heading" tabindex="-1">Nothing needs you</h2>
+      <button class="pill-btn" type="button" id="needs-toggle" aria-controls="needs-list" hidden>Show all</button>
       <p class="reason" id="needs-reason"></p>
     </div>
     <ol class="needs-list" id="needs-list"></ol>
   </section>
 
+  <nav id="map-edges" aria-label="Rooms needing attention outside the view"></nav>
   <main class="stage" id="stage" aria-label="Keepers and their rooms"></main>
   <div class="stage-empty" id="stage-empty" hidden>
     <p class="stage-empty-title" id="stage-empty-title"></p>
