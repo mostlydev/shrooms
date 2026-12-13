@@ -160,6 +160,43 @@ test("auto-drain correlation confirms exact unique turn after watermark or known
     expectedText,
     baseline: { kind: "empty" }
   })).toEqual({ started: true, turnId: "turn-first", mode: "auto_drain" });
+
+  // #51130 positive side: one unique exact match alongside a complete unrelated new turn with a distinct ID confirms.
+  const alongsideComplete = await mockRpcServer((method, params) => {
+    if (method === "thread/read") return { result: { thread: { id: threadId, status: { type: "active" } } } };
+    if (method === "thread/queue/list") return { result: { data: [] } };
+    if (method === "thread/turns/list" && params.itemsView === "notLoaded") {
+      return { result: { data: [{ id: "turn-unrelated-2", status: "inProgress" }], nextCursor: null } };
+    }
+    if (method === "thread/turns/list" && params.itemsView === "full") {
+      return {
+        result: {
+          data: [
+            {
+              id: "turn-unrelated-2",
+              status: "inProgress",
+              itemsView: "full",
+              items: [{ type: "userMessage", id: "u2", content: [{ type: "text", text: "unrelated prompt" }] }]
+            },
+            {
+              id: "turn-match-1",
+              status: "completed",
+              itemsView: "full",
+              items: [{ type: "userMessage", id: "u1", content: [{ type: "text", text: expectedText }] }]
+            },
+            { id: "turn-prev", status: "completed", itemsView: "full", items: [] }
+          ],
+          nextCursor: null
+        }
+      };
+    }
+    return { result: {} };
+  });
+  expect(await startQueuedCodexThread(threadId, queuedId, alongsideComplete.socket, 1_500, {
+    token,
+    expectedText,
+    baseline: { kind: "turn", latestTurnId: "turn-prev" }
+  })).toEqual({ started: true, turnId: "turn-match-1", mode: "auto_drain" });
 });
 
 test("auto-drain correlation rejects unrelated, wrapped, multi-item, duplicate, non-contiguous, old, or queued-behind turns", async () => {
