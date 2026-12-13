@@ -406,6 +406,8 @@ async function loadTheme(options: {
   storage?: Record<string, string>;
   // Answers GET /api/v1/keepers/<alias>/messages; by default an empty conversation for the keeper's inbox.
   keeperHistory?: KeeperHistory;
+  olderKeeperHistory?: () => Promise<unknown>;
+  roomHistory?: (query: URLSearchParams) => unknown;
   // Answers GET /api/v1/folders?q=...
   folders?: (query: string) => unknown;
   // An older shared client: connect() returns no keeper-thread functions.
@@ -440,7 +442,8 @@ async function loadTheme(options: {
       }) } });
     }
     if (url.startsWith("/api/v1/rooms/room-a/messages")) {
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, room_id: "room-a", messages: fixtureMessages() }) });
+      const history = options.roomHistory?.(new URL(url, "http://localhost").searchParams);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(history ?? { api: 1, room_id: "room-a", messages: fixtureMessages() }) });
     }
     if (url.startsWith("/api/v1/rooms/")) {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ api: 1, messages: [] }) });
@@ -481,6 +484,9 @@ async function loadTheme(options: {
         error: null
       };
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+    }
+    if (url.startsWith("/api/v1/keepers/keeper-one/messages?") && url.includes("&before=") && options.olderKeeperHistory) {
+      return Promise.resolve({ ok: true, status: 200, json: options.olderKeeperHistory });
     }
     const keeperMatch = /^\/api\/v1\/keepers\/([^/?]+)\/messages\?limit=\d+$/.exec(url);
     if (keeperMatch) {
@@ -1010,6 +1016,93 @@ test("an age under a minute is shown in seconds, not as 0m", async () => {
   await click(byKey("room:room-a")!);
   const badge = findAll([dom.byId.get("focus-layer")!], hasClass("queued-badge"))[0]!;
   expect(badge.title).toMatch(/^1 waiting · oldest [2-5]\ds$/);
+});
+
+test("the paused reader recovers a missed burst and pages through ten thousand messages without displacing the draft", async () => {
+  const source = fixtureMessages()[0]!;
+  let high = 10000;
+  let fail = false;
+  const cursors: number[] = [];
+  const view = await loadTheme({ roomHistory(query) {
+    const before = Number(query.get("before")) || high + 1;
+    cursors.push(before);
+    if (fail && query.has("before")) throw new Error("offline");
+    const start = Math.max(1, before - Number(query.get("limit")));
+    return { room_id: "room-a", has_more: start > 1, messages: Array.from({ length: before - start }, (_, i) =>
+      ({ ...source, seq: start + i, body: "Row " + (start + i) })) };
+  } });
+  const visible = () => findAll([view.byKey("room-messages")!], hasClass("msg-body")).map(n => n.textContent);
+  await view.click(view.byKey("room:room-a")!);
+  const draft = view.dom.byId.get("compose-body")!;
+  draft.value = "unfinished";
+  for (const fn of draft.listeners.input ?? []) fn({});
+  expect(visible().at(-1)).toBe("Row 10000");
+  await view.click(view.byKey("reader-follow")!);
+  high += 310;
+  fail = true;
+  await view.pushFrame("reset", null);
+  expect(view.byKey("reader-retry")).toBeDefined();
+  await view.pushFrame("message", { room_id: "room-a", message: { ...source, seq: ++high, body: "Row " + high } });
+  fail = false;
+  await view.click(view.byKey("reader-retry")!);
+  expect(view.byKey("reader-retry")).toBeUndefined();
+  expect(visible()).toHaveLength(50);
+  expect(visible().at(-1)).toBe("Row 10000");
+  expect(view.byKey("new-messages")!.textContent).toBe("311 new ↓");
+  await view.click(view.byKey("reader-newer")!);
+  expect(visible()[0]).toBe("Row 10001");
+  await view.click(view.byKey("reader-older")!);
+  await view.click(view.byKey("reader-older")!);
+  expect(visible().at(-1)).toBe("Row 9950");
+  expect(cursors).toContain(10062);
+  await view.click(view.byKey("back")!);
+  await view.click(view.byKey("room:room-a")!);
+  expect(visible().at(-1)).toBe("Row 9950");
+  await view.click(view.byKey("reader-expand")!);
+  expect(view.dom.byId.get("sheet")!.classList.contains("reading")).toBe(true);
+  await view.click(view.byKey("new-messages")!);
+  expect(visible().at(-1)).toBe("Row 10311");
+  expect(draft.value).toBe("unfinished");
+});
+
+test("a delayed private page cannot follow an alias to a replacement inbox", async () => {
+  let inbox = "inbox-one";
+  let deliver!: () => void;
+  const t = await loadTheme({
+    keeperHistory: async alias => {
+      const message = { ...keeperMessage(20, "reply", "Current " + inbox, null, 0), inbox };
+      const payload = { alias, inbox, messages: [message], has_more: true };
+      return { ok: true, status: 200, json: async () => payload };
+    },
+    olderKeeperHistory: () => new Promise(resolve => {
+      deliver = () => resolve({ alias: "keeper-one", inbox: "inbox-one", has_more: false,
+        messages: [keeperMessage(19, "reply", "Old private reply", null, 1)] });
+    })
+  });
+  await t.click(t.byKey("orbit:keeper-one")!);
+  await t.click(t.byKey("reader-older")!);
+  inbox = "new-holder";
+  await t.pushFrame("keeper", { ...t.snapshot.keepers[0], inbox });
+  deliver();
+  await sleep(25);
+  const body = t.byKey("room-messages")!.textContent;
+  expect(body).toContain("Current new-holder");
+  expect(body).not.toContain("Old private reply");
+  expect(body).not.toContain("Current inbox-one");
+});
+
+test("tables use literal cells and long diffs stay folded until opened", async () => {
+  const t = await loadTheme();
+  await t.click(t.byKey("room:room-a")!);
+  const body = "| Status | Detail |\n| --- | --- |\n| **ready** | <img src=x> |\n\n```diff\n" +
+    Array.from({ length: 2000 }, (_, i) => (i % 2 ? "+" : "-") + i).join("\n") + "\n```";
+  await t.pushFrame("message", { room_id: "room-a", message: { ...fixtureMessages()[0], seq: 3, body } });
+  const thread = t.byKey("room-messages")!;
+  expect(findAll([thread], n => n.tag === "td").map(n => n.textContent)).toEqual(["ready", "<img src=x>"]);
+  expect(findAll([thread], n => n.tag === "img")).toHaveLength(0);
+  expect(findAll([thread], hasClass("code-line"))).toHaveLength(5);
+  expect(thread.textContent).toContain("View all 2000 lines");
+  expect(thread.textContent).not.toContain("+1999");
 });
 
 test("room chat opens at the latest, preserves reading position, and jumps on send", async () => {
@@ -5141,7 +5234,7 @@ test("a room message is drawn from its text alone: marks become elements, tags s
   const tags = new Set<string>();
   walk(body, node => { tags.add(node.tag); });
   // Only the elements the renderer makes. Nothing a message says adds one.
-  expect([...tags].sort()).toEqual(["#text", "a", "br", "code", "div", "li", "p", "pre", "span", "strong", "ul"]);
+  expect([...tags].sort()).toEqual(["#text", "a", "br", "button", "code", "div", "li", "p", "pre", "span", "strong", "ul"]);
   expect(body.textContent).toContain("<script>alert(1)</script> <img src=x onerror=alert(1)>");
   expect(body.textContent).toContain("[bad](javascript:alert(1))");
   expect(findAll([body], node => node.tag === "pre")[0]!.textContent).toBe("<b>raw</b>");
@@ -5155,7 +5248,11 @@ test("a room message is drawn from its text alone: marks become elements, tags s
   expect(links.map(link => [...link.attributes.entries()].sort())).toEqual([[["data-key", "msg-link:room:room-a:9:0"],
     ["href", "https://example.test/a"], ["rel", "noopener noreferrer"], ["target", "_blank"]]]);
   // No attribute anywhere in the message is one a message could use to run something. The key is the theme's own.
-  walk(body, node => { for (const name of node.attributes.keys()) expect(["data-key", "href", "rel", "target"]).toContain(name); });
+  expect(findAll([body], node => node.tag === "button").map(node => node.textContent)).toEqual(["Copy", "Expand"]);
+  walk(body, node => { for (const [name, value] of node.attributes) {
+    if (node.tag === "button" && name === "aria-label") expect(value).toBe("Copy block");
+    else expect(["data-key", "href", "rel", "target"]).toContain(name);
+  } });
   // The mention of a member here takes that member's colour. One that names nobody is plain text.
   expect(findAll([body], hasClass("msg-mention")).map(node => [node.className, node.textContent])).toEqual([["msg-mention tone-codex", "@codex"]]);
   expect(body.textContent).toContain("@nobody");

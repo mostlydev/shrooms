@@ -5596,16 +5596,16 @@ export class TalkingStickService {
     ])).digest("hex");
   }
 
-  readKeeperConversation(alias: string, limit: number): { inbox: string | null; messages: KeeperConversationMessage[] } {
+  readKeeperConversation(alias: string, limit: number, before?: number): { inbox: string | null; messages: KeeperConversationMessage[] } {
     const keeper = this.keeperInbox(alias);
     if (!keeper) return { inbox: null, messages: [] };
     // Fence the page to the same keeper identity as its header even if a
     // different CLI process changes the registration between these reads.
-    const messages = this.listKeeperConversation({ keeper, limit }).reverse();
+    const messages = this.listKeeperConversation({ keeper, limit, before }).reverse();
     return { inbox: this.keeperConversationInbox(keeper), messages };
   }
 
-  listKeeperConversation(input: { keeper?: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">; after?: number; limit: number }): KeeperConversationMessage[] {
+  listKeeperConversation(input: { keeper?: Pick<KeeperInboxRow, "inbox_id" | "agent_id" | "harness_session_id" | "host_id">; after?: number; before?: number; limit: number }): KeeperConversationMessage[] {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'keeper_conversation_messages'").get()) return [];
     const byKeeper = input.keeper;
     type MessageRow = Omit<KeeperConversationMessage, "inbox"> &
@@ -5616,8 +5616,10 @@ export class TalkingStickService {
       FROM keeper_conversation_messages m JOIN keeper_inboxes i ON i.inbox_id = m.inbox_id
         AND i.agent_id = m.keeper_agent_id AND i.harness_session_id = m.keeper_session_id AND i.host_id = m.keeper_host_id
       WHERE ${byKeeper ? "i.inbox_id = ? AND i.agent_id = ? AND i.harness_session_id = ? AND i.host_id = ?" : "m.seq > ?"}
+      ${byKeeper && input.before !== undefined ? "AND m.seq < ?" : ""}
       ORDER BY m.seq ${byKeeper ? "DESC" : "ASC"} LIMIT ?`).all(
-        ...(byKeeper ? [byKeeper.inbox_id, byKeeper.agent_id, byKeeper.harness_session_id, byKeeper.host_id] : [input.after ?? 0]), input.limit
+        ...(byKeeper ? [byKeeper.inbox_id, byKeeper.agent_id, byKeeper.harness_session_id, byKeeper.host_id] : [input.after ?? 0]),
+        ...(byKeeper && input.before !== undefined ? [input.before] : []), input.limit
       );
     return rows.map(({ inbox_id, agent_id, harness_session_id, host_id, ...message }) => ({
       ...message, inbox: this.keeperConversationInbox({ inbox_id, agent_id, harness_session_id, host_id })

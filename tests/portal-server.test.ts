@@ -658,6 +658,14 @@ test("streams private keeper questions and replies and reads them on reload, out
   expect(JSON.parse(history.body)).toMatchObject({ alias: "desk", inbox: originalInbox, messages: [
     { body: "Private question", delivery: "queued", inbox: originalInbox }, { body: "Private answer", inbox: originalInbox }
   ] });
+  const page = (cursor: string) => rawRequest(portal.port, { path: historyPath + "?limit=1" + cursor,
+    headers: { Host: portal.host, "X-Portal-Token": portal.token } });
+  const latest = JSON.parse((await page("")).body);
+  expect(latest).toMatchObject({ has_more: true, next_before: reply.seq, messages: [{ body: "Private answer" }] });
+  expect(JSON.parse((await page("&before=" + latest.next_before)).body)).toMatchObject({
+    has_more: false, next_before: null, messages: [{ body: "Private question", inbox: originalInbox }]
+  });
+  expect((await page("&before=0")).status).toBe(400);
   const undeclared = await startServer(dataDir);
   const absent = await rawRequest(undeclared.port, { path: historyPath,
     headers: { Host: undeclared.host, "X-Portal-Token": undeclared.token } });
