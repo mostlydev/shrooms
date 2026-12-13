@@ -5996,3 +5996,77 @@ test("the reconfirm bubble opens without action and Keep targets one blocker", a
   expect(t.calls).toMatchObject([{ name: "blocker.confirm", args: { room_id: "room-a", blocker_id: "B7" } }]);
   await t.answer({ ok: true, result: { confirmed: ["B7"] } });
 });
+
+test("Orrery respects explicit applies timing field, enforces per-choice applies_live on OpenCode, and invalidates confirmation on applies_live drift", async () => {
+  const makeOcModel = (overrides: Record<string, unknown> = {}) => ({
+    worker_id: "w-oc",
+    configured: null,
+    thread: "anthropic/claude-sonnet",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "anthropic/claude-sonnet",
+    choices: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "anthropic/claude-haiku", label: "anthropic/claude-haiku", resolved_model: "anthropic/claude-haiku", variant: "default", applies_live: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: false }
+    ],
+    catalog_fetched_at: "2026-12-13T07:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      // Custom label intentionally differs from "Now" to prove explicit `applies: "now"` drives timing copy!
+      { mode: "next_turn", applies: "now", label: "Immediate", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", applies: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: null,
+    fence: "fence-oc-1",
+    revision: 1,
+    ...overrides
+  });
+
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  const roomWithOc = (model: Record<string, unknown>) => ({
+    ...baseRoom,
+    agents: baseRoom.agents.map((a: Record<string, unknown>) =>
+      a.id === "claude:1a2b9f00" ? { ...a, id: "opencode:1a2b9f00", harness: "opencode", display_name: "opencode", worker_id: "w-oc", model } : a
+    )
+  });
+  snapshot.rooms[0] = roomWithOc(makeOcModel()) as typeof baseRoom;
+
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("member:opencode:1a2b9f00")!);
+
+  // 1. Explicit applies="now" drives "Apply now" even with a non-"Now" label.
+  const modelSel = t.byKey("member-model:opencode:1a2b9f00:model")!;
+  modelSel.value = "anthropic/claude-haiku";
+  t.fire(modelSel, "change", {});
+  await sleep(10);
+  expect(t.byKey("member-model:opencode:1a2b9f00:apply")!._text).toBe("Apply now");
+
+  // 2. Selecting a restart-only choice (applies_live: false) disables next_turn and switches untouched mode to restart_same_session.
+  modelSel.value = "openai/gpt-6.3-astra";
+  t.fire(modelSel, "change", {});
+  await sleep(10);
+  const modeSel = t.byKey("member-model:opencode:1a2b9f00:mode")!;
+  const nextOpt = modeSel.children.find((o: any) => o.value === "next_turn")!;
+  expect(nextOpt.disabled).toBe(true);
+  expect(modeSel.value).toBe("restart_same_session");
+  expect(t.byKey("member-model:opencode:1a2b9f00:apply")!._text).toBe("Restart for model…");
+
+  // Open confirmation, then drift choice applies_live on re-render -> confirmation invalidates with zero dispatch.
+  await t.click(t.byKey("member-model:opencode:1a2b9f00:apply")!);
+  expect(t.byKey("member-model:opencode:1a2b9f00:confirm")!._text).toBe("Confirm restart");
+  await t.pushFrame("room", roomWithOc(makeOcModel({
+    choices: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "anthropic/claude-haiku", label: "anthropic/claude-haiku", resolved_model: "anthropic/claude-haiku", variant: "default", applies_live: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: true }
+    ]
+  })));
+  expect(t.byKey("member-model:opencode:1a2b9f00:confirm")).toBeUndefined();
+  expect(t.calls).toHaveLength(0);
+});

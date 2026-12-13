@@ -687,7 +687,9 @@ export class PortalActions {
             "daemon_upgrade_required",
             targetSpec?.harness === "claude"
               ? "Restart the rooms server to enable live Claude model switching."
-              : "Restart the rooms server to enable live worker model switching."
+              : targetSpec?.harness === "opencode"
+                ? "Restart the rooms server to enable live OpenCode model switching."
+                : "Restart the rooms server to enable live worker model switching."
           );
         }
         return requestWorkerModelChange(store, {

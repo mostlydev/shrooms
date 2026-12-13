@@ -59,6 +59,10 @@ export function parseWorkerModelCatalog(raw: string | null | undefined): WorkerM
     return {
       models: parsed.models,
       default_model: typeof parsed.default_model === "string" ? parsed.default_model : null,
+      ...(typeof parsed.default_variant === "string" ? { default_variant: parsed.default_variant } : {}),
+      ...(Array.isArray(parsed.allowed_providers)
+        ? { allowed_providers: parsed.allowed_providers.filter((v): v is string => typeof v === "string") }
+        : {}),
       fetched_at: typeof parsed.fetched_at === "string" ? parsed.fetched_at : ""
     };
   } catch {

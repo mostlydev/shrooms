@@ -2819,7 +2819,9 @@ export async function runChatSession(
             !(owner.capabilities ?? []).includes(requiredCap)) {
           print(target.harness === "claude"
             ? "! Restart the rooms server to enable live Claude model switching."
-            : "! Restart the rooms server to enable live worker model switching.");
+            : target.harness === "opencode"
+              ? "! Restart the rooms server to enable live OpenCode model switching."
+              : "! Restart the rooms server to enable live worker model switching.");
           return;
         }
         const fence = target.model?.fence;

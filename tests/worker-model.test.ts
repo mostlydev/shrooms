@@ -7,6 +7,7 @@ import { buildPortalSnapshot } from "../src/portal-model.js";
 import { PortalActions } from "../src/portal/actions.js";
 import { CodexAdapter } from "../src/server/adapters/codex.js";
 import { ClaudeAdapter } from "../src/server/adapters/claude.js";
+import { OpencodeAdapter } from "../src/server/adapters/opencode.js";
 import type { WorkerEvent, WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock, SERVER_CONTROL_CAPABILITIES, Server } from "../src/server/daemon.js";
 import { prepareServerRoot } from "../src/server/root.js";
@@ -20,6 +21,12 @@ import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 
 const FIXTURE = path.resolve("tests/fixtures/codex-app-server.cjs");
 const CLAUDE_FIXTURE = path.resolve("tests/fixtures/claude-stream.cjs");
+const OPENCODE_FIXTURE = path.resolve("tests/fixtures/fake-opencode-serve.mjs");
+const OPENCODE_MODELS = [
+  { providerID: "anthropic", id: "claude-sonnet", package: "@opencode/ai/providers/anthropic", settings: { baseURL: "https://api.anthropic.com/v1" } },
+  { providerID: "anthropic", id: "claude-haiku", package: "@opencode/ai/providers/anthropic", settings: { baseURL: "https://api.anthropic.com/v1" } },
+  { providerID: "openai", id: "gpt-6.3-astra", package: "@opencode/ai/providers/openai/responses", settings: { baseURL: "https://api.openai.com/v1" } }
+];
 const CLAUDE_MODELS = [
   { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default (recommended)", description: "Use the default model" },
   { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus", description: "Opus 5.5" },
@@ -1152,4 +1159,446 @@ test("Claude invalidates stale prior catalog on empty initialize, revalidates ca
   await daemon.tick();
   await daemon.tick();
   await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-drift")?.generation?.generation === 2);
+});
+
+function opencodeSpec(workerId: string, cwd: string, extra: Partial<WorkerSpec> = {}): WorkerSpec {
+  return {
+    worker_id: workerId,
+    harness: "opencode",
+    cwd,
+    permissions: { harness: "opencode", mode: "default" },
+    env: [],
+    ...extra
+  };
+}
+
+test("ServerDaemon drives OpenCode live POST /session/:id/model with GET read-back, submit/cancel serialization, live reset, and restart_same_session", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const log = path.join(roomDir, "opencode-live.jsonl");
+  const gate = path.join(roomDir, "opencode-gate");
+  const persist = path.join(roomDir, "opencode-sessions.json");
+
+  store.addWorker(opencodeSpec("w-oc", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: log },
+      { name: "FAKE_OPENCODE_MODEL_GATE", from: "literal", value: gate },
+      { name: "FAKE_OPENCODE_PERSIST_FILE", from: "literal", value: persist },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_DEFAULT_MODEL", from: "literal", value: JSON.stringify(OPENCODE_MODELS[0]) }
+    ]
+  }), OPERATOR, at);
+
+  const adapter = new OpencodeAdapter({ command: process.execPath, argsPrefix: [OPENCODE_FIXTURE], startTimeoutMs: 6_000, requestTimeoutMs: 2_000 });
+  expect(adapter.capabilities().model_switch).toBe("next_turn");
+  const daemon = new Server({
+    store,
+    adapters: { opencode: adapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-oc");
+    return w?.generation?.state === "idle" && w.model?.choices.length === 3 && w.model.thread === "anthropic/claude-sonnet";
+  });
+
+  // 1. Live catalog, immediate "Now" mode with explicit applies="now", Last turn stays null.
+  let snap = readServerWorkers(store.db).find(w => w.worker_id === "w-oc")!;
+  expect(snap.model.supported).toBe(true);
+  expect(snap.model.default_model).toBe("anthropic/claude-sonnet");
+  expect(snap.model.thread).toBe("anthropic/claude-sonnet");
+  expect(snap.model.thread_source).toBe("observed");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.modes[0]).toMatchObject({
+    mode: "next_turn",
+    applies: "now",
+    label: "Now",
+    timing: "Changes the thread now",
+    continuity: "same session · no restart"
+  });
+  expect(snap.model.choices.map(c => ({ id: c.id, applies_live: c.applies_live, variant: c.variant }))).toEqual([
+    { id: "anthropic/claude-sonnet", applies_live: true, variant: "default" },
+    { id: "anthropic/claude-haiku", applies_live: true, variant: "default" },
+    { id: "openai/gpt-6.3-astra", applies_live: true, variant: "default" }
+  ]);
+  const initialSession = snap.generation!.session_id!;
+
+  // 2. Live switch gated: cancel refused while applying, racing submit serialized behind pendingControlWrite.
+  const qHaiku = requestWorkerModelChange(store, {
+    worker_id: "w-oc", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "oc-live-1", actor: OPERATOR, at
+  });
+  expect(qHaiku.applies_immediately).toBe(true);
+  expect(formatWorkerModelChangeResult(qHaiku)).toContain("switching thread to anthropic/claude-haiku now (same session, no restart)");
+  const tickP = daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "w-oc")?.model?.change?.status === "applying");
+  const applyingSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-oc")!;
+  expect(applyingSnap.model.change?.applying_phase).toBe("control");
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc", model: null, mode: "cancel_queued",
+    fence: applyingSnap.model.fence!, request_id: "oc-cancel-mid", actor: OPERATOR, at
+  })).toThrow(/already being applied/);
+
+  const racingSubmit = daemon.submit("w-oc", "hello after switch", "start_turn", "operator");
+  await new Promise(r => setTimeout(r, 40));
+  const midEntries = fs.readFileSync(log, "utf8").trim().split("\n").map(l => JSON.parse(l));
+  expect(midEntries.some(e => e.method === "POST" && String(e.path).endsWith("/prompt"))).toBe(false);
+
+  fs.writeFileSync(gate, "go");
+  await tickP;
+  await racingSubmit;
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-oc");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "applied" && w.model.thread === "anthropic/claude-haiku";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-oc")!;
+  expect(snap.generation?.session_id).toBe(initialSession);
+  expect(snap.generation?.generation).toBe(1);
+  expect(snap.model.thread).toBe("anthropic/claude-haiku");
+  expect(snap.model.thread_source).toBe("observed");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.change?.applied_evidence).toBe("thread_settings");
+
+  // Verify exact OpenCode v2.4.1 POST /api/session/:id/model payload shape { model: { providerID, id } }.
+  const postCalls = fs.readFileSync(log, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .filter(e => e.method === "POST" && String(e.path).endsWith("/model"));
+  expect(postCalls.map(c => c.body)).toEqual([{ model: { providerID: "anthropic", id: "claude-haiku" } }]);
+
+  // 3. Live reset (model: null) treated as verified route -> sends proved default, clears spec.model.
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc", model: null, mode: "next_turn",
+    fence: snap.model.fence!, request_id: "oc-reset-1", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-oc");
+    return w?.model?.change?.request_id === "oc-reset-1" && w.model.change.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-oc")!;
+  expect(snap.model.configured).toBeNull();
+  expect(snap.model.thread).toBe("anthropic/claude-sonnet");
+  expect(snap.generation?.session_id).toBe(initialSession);
+
+  // 4. restart_same_session to cross-provider openai/gpt-6.3-astra preserves session_id, narrows policy to openai, confirms Thread.
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc", model: "openai/gpt-6.3-astra", mode: "restart_same_session",
+    fence: snap.model.fence!, request_id: "oc-restart-same", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-oc");
+    return w?.generation?.generation === 2 && w.generation.state === "idle" && w.model?.change?.status === "applied";
+  }, 6_000);
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-oc")!;
+  expect(snap.generation?.session_id).toBe(initialSession);
+  expect(snap.model.thread).toBe("openai/gpt-6.3-astra");
+  expect(snap.model.thread_source).toBe("observed");
+  expect(snap.model.change?.applied_evidence).toBe("startup");
+  // Booted pinned to openai -> allowed_providers narrowed to ["openai"], default_model anthropic/claude-sonnet is NOT in allowed_providers so default_model is null.
+  expect(snap.model.choices.map(c => c.id)).toEqual(["openai/gpt-6.3-astra"]);
+  expect(snap.model.default_model).toBeNull();
+  // Unverified default reset MUST be refused even on restart_fresh without touching desired_version or spec.
+  const preVersion = store.worker("w-oc")!.desired_version;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc", model: null, mode: "restart_fresh",
+    fence: snap.model.fence!, request_id: "oc-fresh-no-default", actor: OPERATOR, at
+  })).toThrow(/default model is verified/);
+  expect(store.worker("w-oc")!.desired_version).toBe(preVersion);
+});
+
+test("OpenCode fails closed and quarantines on no-op 204, variant mismatch, timeout, guard loss, forbidden provider drift, and wrong folder", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const adapter = new OpencodeAdapter({ command: process.execPath, argsPrefix: [OPENCODE_FIXTURE], startTimeoutMs: 6_000, requestTimeoutMs: 400 });
+  const daemon = new Server({
+    store,
+    adapters: { opencode: adapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  // A. Silent no-op 204: POST returns 204 without updating model -> fails, restores spec, clears stale thread, holds worker (protocol_error), no prompt sent.
+  const noopLog = path.join(roomDir, "noop.jsonl");
+  store.addWorker(opencodeSpec("w-noop", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: noopLog },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_NOOP_MODEL", from: "literal", value: "1" }
+    ]
+  }), OPERATOR, at);
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-noop")?.model?.choices.length === 3);
+  let s = readServerWorkers(store.db).find(x => x.worker_id === "w-noop")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-noop", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: s.model.fence!, request_id: "oc-noop", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-noop")?.model?.change?.status === "failed");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-noop")!;
+  expect(s.model.configured).toBeNull();
+  expect(s.model.thread).toBeNull();
+  expect(s.model.thread_source).toBe("unknown");
+  expect(s.hold_reason).toBe("protocol_error");
+  expect(s.model.change?.error).toContain("reconciliation");
+  await expect(daemon.submit("w-noop", "must not run", "start_turn", "operator")).rejects.toThrow();
+
+  // B. Variant mismatch after POST (returns variant "high" instead of "default") -> fails, reverts, clears stale thread, holds worker.
+  store.addWorker(opencodeSpec("w-var", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_MISMATCH_MODEL", from: "literal", value: JSON.stringify({ providerID: "anthropic", id: "claude-haiku", variant: "high" }) }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-var")?.model?.choices.length === 3);
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-var")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-var", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: s.model.fence!, request_id: "oc-var", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-var")?.model?.change?.status === "failed");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-var")!;
+  expect(s.model.configured).toBeNull();
+  expect(s.model.thread).toBeNull();
+  expect(s.hold_reason).toBe("protocol_error");
+  expect(s.model.change?.error).toContain("variant high");
+
+  // C. POST timeout -> uncertain, restores spec, clears stale thread, holds worker, no replay.
+  store.addWorker(opencodeSpec("w-hang", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_HANG_MODEL", from: "literal", value: "1" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-hang")?.model?.choices.length === 3);
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-hang")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-hang", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: s.model.fence!, request_id: "oc-hang", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-hang")?.model?.change?.status === "failed");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-hang")!;
+  expect(s.model.configured).toBeNull();
+  expect(s.model.thread).toBeNull();
+  expect(s.hold_reason).toBe("protocol_error");
+
+  // D. Guard loss before POST -> wrong_auth_mode hold with ZERO POST /model write.
+  const guardLog = path.join(roomDir, "guard.jsonl");
+  const guardDrop = path.join(roomDir, "guard-drop");
+  store.addWorker(opencodeSpec("w-guard", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: guardLog },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_GUARD_DROPS_AFTER", from: "literal", value: guardDrop }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-guard")?.model?.choices.length === 3);
+  fs.writeFileSync(guardDrop, "drop");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-guard")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-guard", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: s.model.fence!, request_id: "oc-guard", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-guard")?.model?.change?.status === "failed");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-guard")!;
+  expect(s.hold_reason).toBe("wrong_auth_mode");
+  expect(s.model.configured).toBeNull();
+  expect(fs.readFileSync(guardLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
+
+  // E. Forbidden provider drift on whole surface before POST -> refused with ZERO POST /model write, wrong_auth_mode hold.
+  const forbLog = path.join(roomDir, "forb.jsonl");
+  const forbTrigger = path.join(roomDir, "forb-trigger");
+  store.addWorker(opencodeSpec("w-forb", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: forbLog },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_FORBIDDEN_AFTER", from: "literal", value: forbTrigger }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-forb")?.model?.choices.length === 3);
+  fs.writeFileSync(forbTrigger, "drift");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-forb")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-forb", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: s.model.fence!, request_id: "oc-forb", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-forb")?.model?.change?.status === "failed");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-forb")!;
+  expect(s.hold_reason).toBe("wrong_auth_mode");
+  expect(fs.readFileSync(forbLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
+
+  // F. Wrong folder before POST -> refused with ZERO POST /model write, protocol_error hold.
+  const folderLog = path.join(roomDir, "folder.jsonl");
+  const folderTrigger = path.join(roomDir, "folder-trigger");
+  store.addWorker(opencodeSpec("w-folder", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: folderLog },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) },
+      { name: "FAKE_OPENCODE_WRONG_FOLDER_AFTER", from: "literal", value: folderTrigger }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-folder")?.model?.choices.length === 3);
+  fs.writeFileSync(folderTrigger, "wrong-dir");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-folder")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-folder", model: "anthropic/claude-haiku", mode: "next_turn",
+    fence: s.model.fence!, request_id: "oc-folder", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-folder")?.model?.change?.status === "failed");
+  s = readServerWorkers(store.db).find(x => x.worker_id === "w-folder")!;
+  expect(s.hold_reason).toBe("protocol_error");
+  expect(fs.readFileSync(folderLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
+});
+
+test("OpenCode capability gate refuses old daemon lacking worker_model_opencode, enforces applies_live and allowed_providers at request and claim", async () => {
+  const { dataDir, roomDir, serverRoot, paths, store } = makeRoot();
+  const at = new Date().toISOString();
+  const startedAt = getCurrentProcessStartedAt() ?? at;
+  const service = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => service.close());
+  const joined = service.joinPath({ context_path: roomDir, agent_id: "opencode:wk" });
+
+  store.addWorker(opencodeSpec("w-oc-cap", roomDir), OPERATOR, at);
+  store.recordGeneration({
+    worker_id: "w-oc-cap", generation: 1, pid: process.pid, process_started_at: startedAt,
+    pgid: process.pid, session_id: "ses_cap1", state: "idle", started_at: at, delivery_token_hash: null
+  });
+  store.updateGeneration("w-oc-cap", 1, { thread_model: "anthropic/claude-sonnet", thread_model_source: "observed" });
+  store.updateWorkerModelCatalog("w-oc-cap", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "anthropic/claude-haiku", label: "anthropic/claude-haiku", resolved_model: "anthropic/claude-haiku", variant: "default", applies_live: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: false }
+    ],
+    default_model: "anthropic/claude-sonnet",
+    default_variant: "default",
+    allowed_providers: ["anthropic"],
+    fetched_at: at
+  });
+
+  // 1. Live next_turn refused for restart-only choice (applies_live: false / outside allowed_providers), while restart_same_session is allowed.
+  let snap = readServerWorkers(store.db).find(w => w.worker_id === "w-oc-cap")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-oc-cap", model: "openai/gpt-6.3-astra", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "oc-cross-live", actor: OPERATOR, at
+  })).toThrow(/requires a restart/);
+
+  // 2. Old #539 daemon advertising worker_model + worker_model_claude (without worker_model_opencode) fails closed for OpenCode.
+  const releaseOld = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: ["ack_reminder", "worker_model", "worker_model_claude"]
+  }, systemProcessLiveness());
+  const actions = new PortalActions(dataDir, new Set(["worker.set_model"]), Date.now, 1000, undefined, { agent_id: OPERATOR, process_metadata: {} });
+  cleanups.push(() => actions.close());
+  try {
+    expect(await actions.run("worker.set_model", {
+      request_id: "oc-old-daemon",
+      args: { worker_id: "w-oc-cap", model: "anthropic/claude-haiku", mode: "next_turn", fence: snap.model.fence!, room_id: joined.room_id }
+    })).toMatchObject({ status: 409, body: { code: "daemon_upgrade_required" } });
+    await expect(runCli(["server", "model", "w-oc-cap", "anthropic/claude-haiku"])).rejects.toThrow(/live OpenCode model switching/);
+  } finally {
+    releaseOld();
+  }
+
+  // 3. Upgraded daemon advertising SERVER_CONTROL_CAPABILITIES allows OpenCode, and allowed_providers drift invalidates stale fence.
+  const releaseNew = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES]
+  }, systemProcessLiveness());
+  try {
+    const staleFence = snap.model.fence!;
+    store.updateWorkerModelCatalog("w-oc-cap", {
+      models: [
+        { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+        { id: "anthropic/claude-haiku", label: "anthropic/claude-haiku", resolved_model: "anthropic/claude-haiku", variant: "default", applies_live: true },
+        { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: true }
+      ],
+      default_model: "anthropic/claude-sonnet",
+      default_variant: "default",
+      allowed_providers: ["anthropic", "openai"],
+      fetched_at: at
+    });
+    expect(await actions.run("worker.set_model", {
+      request_id: "oc-drift-fence",
+      args: { worker_id: "w-oc-cap", model: "anthropic/claude-haiku", mode: "next_turn", fence: staleFence, room_id: joined.room_id }
+    })).toMatchObject({ status: 409, body: { code: "target_active" } });
+
+    const freshFence = readServerWorkers(store.db).find(w => w.worker_id === "w-oc-cap")!.model.fence!;
+    expect(await actions.run("worker.set_model", {
+      request_id: "oc-fresh-ok",
+      args: { worker_id: "w-oc-cap", model: "anthropic/claude-haiku", mode: "next_turn", fence: freshFence, room_id: joined.room_id }
+    })).toMatchObject({ status: 200 });
+  } finally {
+    releaseNew();
+  }
+
+  // 4. Atomic claim re-check: queue a live switch while applies_live=true, then flip choice to applies_live=false before daemon.tick -> fails with ZERO POST!
+  const claimLog = path.join(roomDir, "claim-recheck.jsonl");
+  store.addWorker(opencodeSpec("w-oc-claim", roomDir, {
+    env: [
+      { name: "FAKE_OPENCODE_STOCK", from: "literal", value: "1" },
+      { name: "FAKE_OPENCODE_LOG", from: "literal", value: claimLog },
+      { name: "FAKE_OPENCODE_MODELS", from: "literal", value: JSON.stringify(OPENCODE_MODELS) }
+    ]
+  }), OPERATOR, at);
+  const adapter = new OpencodeAdapter({ command: process.execPath, argsPrefix: [OPENCODE_FIXTURE], startTimeoutMs: 6_000, requestTimeoutMs: 2_000 });
+  const daemon = new Server({
+    store, adapters: { opencode: adapter }, dataDir, stateDir: serverRoot.dir, processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")?.model?.choices.length === 3);
+  const cSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-oc-claim", model: "openai/gpt-6.3-astra", mode: "next_turn",
+    fence: cSnap.model.fence!, request_id: "oc-claim-drift", actor: OPERATOR, at
+  });
+  // Narrow stored catalog to anthropic-only with openai marked applies_live=false BEFORE daemon claims it.
+  store.updateWorkerModelCatalog("w-oc-claim", {
+    models: [
+      { id: "anthropic/claude-sonnet", label: "anthropic/claude-sonnet", resolved_model: "anthropic/claude-sonnet", variant: "default", applies_live: true, is_default: true },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", resolved_model: "openai/gpt-6.3-astra", variant: "default", applies_live: false }
+    ],
+    default_model: "anthropic/claude-sonnet",
+    default_variant: "default",
+    allowed_providers: ["anthropic"],
+    fetched_at: at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")?.model?.change?.status === "failed");
+  const afterClaim = readServerWorkers(store.db).find(x => x.worker_id === "w-oc-claim")!;
+  expect(afterClaim.model.change?.error).toContain("requires a restart");
+  expect(afterClaim.model.configured).toBeNull();
+  expect(fs.readFileSync(claimLog, "utf8").trim().split("\n").map(l => JSON.parse(l))
+    .some(e => e.method === "POST" && String(e.path).endsWith("/model"))).toBe(false);
 });

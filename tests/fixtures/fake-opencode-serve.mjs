@@ -13,7 +13,18 @@ import http from "node:http";
 
 const password = process.env.OPENCODE_SERVER_PASSWORD ?? "";
 const log = process.env.FAKE_OPENCODE_LOG;
+const persistFile = process.env.FAKE_OPENCODE_PERSIST_FILE;
 const sessions = new Map();
+if (persistFile && fs.existsSync(persistFile)) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(persistFile, "utf8"));
+    for (const [k, v] of Object.entries(saved)) sessions.set(k, v);
+  } catch {}
+}
+const saveSessions = () => {
+  if (!persistFile) return;
+  fs.writeFileSync(persistFile, JSON.stringify(Object.fromEntries(sessions.entries())));
+};
 for (const id of (process.env.FAKE_OPENCODE_EXISTING ?? "").split(",").filter(Boolean)) {
   const model = process.env.FAKE_OPENCODE_EXISTING_MODEL ? JSON.parse(process.env.FAKE_OPENCODE_EXISTING_MODEL) : undefined;
   sessions.set(id, { id, location: { directory: process.env.FAKE_OPENCODE_EXISTING_DIR ?? process.cwd() }, ...(model ? { model } : {}) });
@@ -23,10 +34,47 @@ let inbox = 0;
 let running = null;
 let catalogReads = 0;
 let guardReads = 0;
-const model = {
+const defaultAnthropicModel = {
   providerID: "anthropic", id: "claude-sonnet",
   package: "@opencode/ai/providers/anthropic", settings: { baseURL: "https://api.anthropic.com/v1" }
 };
+const PROVIDER_META = {
+  anthropic: { package: "@opencode/ai/providers/anthropic", baseURL: "https://api.anthropic.com/v1" },
+  openai: { package: "@opencode/ai/providers/openai/responses", baseURL: "https://api.openai.com/v1" },
+  openrouter: { package: "@opencode/ai/providers/openrouter", baseURL: "https://openrouter.ai/api/v1" }
+};
+function allowedPolicyProviders() {
+  if (!process.env.OPENCODE_CONFIG || !fs.existsSync(process.env.OPENCODE_CONFIG)) return null;
+  try {
+    const policy = JSON.parse(fs.readFileSync(process.env.OPENCODE_CONFIG, "utf8"));
+    const allows = (policy.policies || [])
+      .filter((r) => r.action === "provider.use" && r.effect === "allow" && r.resource && r.resource !== "*")
+      .map((r) => r.resource);
+    return allows.length ? allows : null;
+  } catch {
+    return null;
+  }
+}
+function configuredModels() {
+  const raw = process.env.FAKE_OPENCODE_MODELS;
+  let rows = raw ? JSON.parse(raw) : [defaultAnthropicModel];
+  const allowed = allowedPolicyProviders();
+  if (allowed && raw) {
+    rows = rows.filter((m) => allowed.includes(m.providerID));
+  }
+  if (process.env.FAKE_OPENCODE_FORBIDDEN_AFTER && fs.existsSync(process.env.FAKE_OPENCODE_FORBIDDEN_AFTER)) {
+    rows = [...rows, {
+      providerID: "openrouter", id: "cheap",
+      package: PROVIDER_META.openrouter.package, settings: { baseURL: PROVIDER_META.openrouter.baseURL }
+    }];
+  }
+  return rows;
+}
+function configuredDefaultModel(models) {
+  if (process.env.FAKE_OPENCODE_DEFAULT_MODEL === "null") return null;
+  if (process.env.FAKE_OPENCODE_DEFAULT_MODEL) return JSON.parse(process.env.FAKE_OPENCODE_DEFAULT_MODEL);
+  return models[0] ?? defaultAnthropicModel;
+}
 const record = (entry) => { if (log) fs.appendFileSync(log, JSON.stringify(entry) + "\n"); };
 record({ argv: process.argv.slice(2) });
 if (process.env.FAKE_OPENCODE_STOCK) {
@@ -62,21 +110,33 @@ const server = http.createServer((request, response) => {
     }
     if (process.env.FAKE_OPENCODE_STOCK && request.method === "GET") {
       const location = { directory: url.searchParams.get("location[directory]") };
+      const models = configuredModels();
+      const providers = [...new Set(models.map((m) => m.providerID))];
       if (url.pathname === "/api/integration") {
-        const data = catalogReads++ === 0 ? [] : [{ id: "anthropic", connections: [{ type: "credential", method: "oauth" }] }];
+        const data = catalogReads++ === 0 ? [] : providers.map((id) => ({ id, connections: [{ type: "credential", method: "oauth" }] }));
         return json(response, 200, { location, data });
       }
       if (url.pathname === "/api/provider") return json(response, 200, {
-        location, data: [{ ...model, id: "anthropic", integrationID: "anthropic", activation: "auto" }]
+        location, data: providers.map((id) => ({
+          id,
+          integrationID: id,
+          activation: "auto",
+          package: PROVIDER_META[id]?.package ?? `@opencode/ai/providers/${id}`,
+          settings: { baseURL: PROVIDER_META[id]?.baseURL ?? `https://api.${id}.example/v1` }
+        }))
       });
-      if (url.pathname === "/api/model/default") return json(response, 200, { location, data: model });
-      if (url.pathname === "/api/model") return json(response, 200, { location, data: [model] });
+      if (url.pathname === "/api/model/default") return json(response, 200, { location, data: configuredDefaultModel(models) });
+      if (url.pathname === "/api/model") return json(response, 200, { location, data: models });
       if (url.pathname === "/api/plugin") {
         const policy = JSON.parse(fs.readFileSync(process.env.OPENCODE_CONFIG, "utf8"));
         const laterRead = guardReads++ > 0;
+        const guardDrops = Boolean(
+          (laterRead && process.env.FAKE_OPENCODE_GUARD_DROPS) ||
+          (process.env.FAKE_OPENCODE_GUARD_DROPS_AFTER && fs.existsSync(process.env.FAKE_OPENCODE_GUARD_DROPS_AFTER))
+        );
         const data = [{
           id: "shrooms.worker-request-guard", source: { type: "local", path: policy.plugins[0] },
-          state: { status: laterRead && process.env.FAKE_OPENCODE_GUARD_DROPS ? "inactive" : "active" }
+          state: { status: guardDrops ? "inactive" : "active" }
         }, { id: "opencode.provider.openai", source: { type: "builtin" }, state: { status: "active" } }];
         if (laterRead && process.env.FAKE_OPENCODE_PLUGIN_ADDED) {
           data.push({ id: "other-auth", source: { type: "package" }, state: { status: process.env.FAKE_OPENCODE_PLUGIN_ADDED } });
@@ -91,9 +151,10 @@ const server = http.createServer((request, response) => {
       }
     }
     if (request.method === "POST" && url.pathname === "/api/session") {
-      const id = "ses_fake1";
-      const { location, model } = JSON.parse(body || "{}");
-      sessions.set(id, { id, location, ...(model && !process.env.FAKE_OPENCODE_IGNORE_MODEL ? { model } : {}) });
+      const id = `ses_fake${sessions.size + 1}`;
+      const { location, model: reqModel } = JSON.parse(body || "{}");
+      sessions.set(id, { id, location, ...(reqModel && !process.env.FAKE_OPENCODE_IGNORE_MODEL ? { model: { ...reqModel, variant: reqModel.variant ?? "default" } } : {}) });
+      saveSessions();
       return json(response, 200, { data: { id } });
     }
     const [, , sessionID, action, requestID, reply] = parts;
@@ -103,13 +164,46 @@ const server = http.createServer((request, response) => {
         response.writeHead(307, { Location: "http://127.0.0.1:1/elsewhere" });
         return response.end();
       }
-      const slow = process.env.FAKE_OPENCODE_SLOW_CHILD && sessions.get(sessionID)?.parentID;
-      if (slow) return later(() => json(response, 200, { data: sessions.get(sessionID) }), 200);
-      return json(response, 200, { data: sessions.get(sessionID) });
+      const sess = sessions.get(sessionID);
+      const data = (process.env.FAKE_OPENCODE_WRONG_FOLDER_AFTER && fs.existsSync(process.env.FAKE_OPENCODE_WRONG_FOLDER_AFTER))
+        ? { ...sess, location: { directory: "/other/folder" } }
+        : sess;
+      const slow = process.env.FAKE_OPENCODE_SLOW_CHILD && sess?.parentID;
+      if (slow) return later(() => json(response, 200, { data }), 200);
+      return json(response, 200, { data });
     }
     if (request.method === "POST" && action === "model") {
-      sessions.get(sessionID).model = JSON.parse(body);
-      return json(response, 200, { data: sessions.get(sessionID) });
+      const parsed = JSON.parse(body || "{}");
+      const finishModelPost = () => {
+        if (process.env.FAKE_OPENCODE_HANG_MODEL && (!process.env.FAKE_OPENCODE_HANG_MODEL_AFTER || fs.existsSync(process.env.FAKE_OPENCODE_HANG_MODEL_AFTER))) {
+          return; // Never answer to simulate uncertain timeout
+        }
+        if (parsed.model && typeof parsed.model === "object") {
+          if (process.env.FAKE_OPENCODE_MISMATCH_MODEL) {
+            sessions.get(sessionID).model = JSON.parse(process.env.FAKE_OPENCODE_MISMATCH_MODEL);
+            saveSessions();
+          } else if (!process.env.FAKE_OPENCODE_NOOP_MODEL) {
+            sessions.get(sessionID).model = { ...parsed.model, variant: parsed.model.variant ?? "default" };
+            saveSessions();
+          }
+          response.writeHead(204);
+          return response.end();
+        }
+        sessions.get(sessionID).model = parsed;
+        saveSessions();
+        return json(response, 200, { data: sessions.get(sessionID) });
+      };
+      const gate = process.env.FAKE_OPENCODE_MODEL_GATE;
+      if (gate && !fs.existsSync(gate)) {
+        const poll = setInterval(() => {
+          if (fs.existsSync(gate)) {
+            clearInterval(poll);
+            finishModelPost();
+          }
+        }, 15);
+        return;
+      }
+      return finishModelPost();
     }
     if (request.method === "POST" && action === "prompt") {
       const { text } = JSON.parse(body);
