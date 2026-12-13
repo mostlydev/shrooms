@@ -13,10 +13,21 @@ export const PORTAL_DATA_SECTIONS = [
   "workers",
   "messages",
   "keeper_messages",
-  "folders"
+  "folders",
+  "traffic"
 ] as const;
 
 export type PortalDataSection = (typeof PORTAL_DATA_SECTIONS)[number];
+
+/** Traffic projects room identities, keeper identities, and room message excerpts, so all four sections are required. */
+export function hasPortalTrafficAccess(allowedData: ReadonlySet<PortalDataSection>): boolean {
+  return (
+    allowedData.has("traffic") &&
+    allowedData.has("rooms") &&
+    allowedData.has("keepers") &&
+    allowedData.has("messages")
+  );
+}
 
 const DATA_SECTION_SET = new Set<string>(PORTAL_DATA_SECTIONS);
 const THEME_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;

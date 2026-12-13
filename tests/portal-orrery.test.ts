@@ -48,10 +48,11 @@ test("orrery manifest validates and declares only what it reads", () => {
   expect(theme.manifest).toMatchObject({ name: "orrery", title: "Orrery", api: 1, entry: "index.html" });
   expect(theme.manifest.uses.data).toEqual(["needs", "rooms", "keepers", "workers", "shared_goals", "messages"]);
   expect(theme.manifest.uses.actions).toEqual([]);
-  // Keeper history and folder lookup are optional: the theme reads them when the portal offers them.
-  expect(theme.manifest.optional.data).toEqual(["keeper_messages", "folders"]);
+  // Keeper history, folder lookup, and traffic are optional: the theme reads them when the portal offers them.
+  expect(theme.manifest.optional.data).toEqual(["keeper_messages", "folders", "traffic"]);
   expect(theme.allowedData.has("keeper_messages")).toBe(true);
   expect(theme.allowedData.has("folders")).toBe(true);
+  expect(theme.allowedData.has("traffic")).toBe(true);
   expect(theme.manifest.optional.actions).toEqual([
     "blocker.answer", "blocker.confirm", "room.message", "keeper.message", "keeper.assign", "keeper.open",
     "keeper.start", "keeper.restart", "keeper.stop", "keeper.remove", "keeper.rename", "goal.confirm", "goal.close",

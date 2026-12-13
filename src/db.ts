@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
@@ -1058,6 +1059,102 @@ const migrations: Migration[] = [
       event_seq INTEGER NOT NULL,
       PRIMARY KEY (room_id, agent_id, event_seq)
     );`
+  }, {
+    id: 62,
+    name: "traffic_attribution",
+    // Event-time opaque keeper inbox and alias attribution for authorized room<->keeper traffic,
+    // plus a monotonic revision log for live delivery/ACK updates on older events.
+    up: `ALTER TABLE keeper_deliveries ADD COLUMN keeper_inbox TEXT;
+    ALTER TABLE keeper_deliveries ADD COLUMN keeper_alias TEXT;
+    ALTER TABLE visitor_requests ADD COLUMN source_keeper_inbox TEXT;
+    ALTER TABLE visitor_requests ADD COLUMN source_keeper_alias TEXT;
+    ALTER TABLE visitor_requests ADD COLUMN return_keeper_inbox TEXT;
+    ALTER TABLE visitor_requests ADD COLUMN return_keeper_alias TEXT;
+    ALTER TABLE visitor_reply_deliveries ADD COLUMN keeper_inbox TEXT;
+    ALTER TABLE visitor_reply_deliveries ADD COLUMN keeper_alias TEXT;
+    CREATE INDEX IF NOT EXISTS keeper_deliveries_traffic_idx
+      ON keeper_deliveries (event_seq)
+      WHERE event_seq > 0 AND digest_body IS NULL AND digest_boot IS NULL;
+    CREATE INDEX IF NOT EXISTS visitor_reply_deliveries_traffic_idx
+      ON visitor_reply_deliveries (event_seq)
+      WHERE keeper_inbox IS NOT NULL;
+    CREATE TABLE traffic_revisions (
+      rev INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id TEXT NOT NULL UNIQUE
+    );
+    CREATE TRIGGER traffic_rev_kd_insert AFTER INSERT ON keeper_deliveries
+      WHEN NEW.event_seq > 0 AND NEW.digest_body IS NULL AND NEW.digest_boot IS NULL
+        AND (NEW.status = 'woken' OR (NEW.acknowledged_at IS NOT NULL AND NEW.status != 'failed'))
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'kd:' || NEW.event_seq;
+        INSERT INTO traffic_revisions (item_id) VALUES ('kd:' || NEW.event_seq);
+      END;
+    CREATE TRIGGER traffic_rev_kd_update AFTER UPDATE OF status, acknowledged_at ON keeper_deliveries
+      WHEN NEW.event_seq > 0 AND NEW.digest_body IS NULL AND NEW.digest_boot IS NULL
+        AND ((NEW.status = 'woken' AND OLD.status != 'woken')
+          OR (NEW.acknowledged_at IS NOT NULL AND OLD.acknowledged_at IS NULL AND NEW.status != 'failed'))
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'kd:' || NEW.event_seq;
+        INSERT INTO traffic_revisions (item_id) VALUES ('kd:' || NEW.event_seq);
+      END;
+    CREATE TRIGGER traffic_rev_kd_delete AFTER DELETE ON keeper_deliveries
+      WHEN OLD.event_seq > 0
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'kd:' || OLD.event_seq;
+      END;
+    CREATE TRIGGER traffic_rev_vr_insert AFTER INSERT ON visitor_reply_deliveries
+      WHEN NEW.event_seq > 0 AND NEW.keeper_inbox IS NOT NULL
+        AND (NEW.status = 'woken' OR (NEW.acknowledged_at IS NOT NULL AND NEW.status != 'failed'))
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'vr:' || NEW.request_id || ':' || NEW.event_seq;
+        INSERT INTO traffic_revisions (item_id) VALUES ('vr:' || NEW.request_id || ':' || NEW.event_seq);
+      END;
+    CREATE TRIGGER traffic_rev_vr_update AFTER UPDATE OF status, acknowledged_at ON visitor_reply_deliveries
+      WHEN NEW.event_seq > 0 AND NEW.keeper_inbox IS NOT NULL
+        AND ((NEW.status = 'woken' AND OLD.status != 'woken')
+          OR (NEW.acknowledged_at IS NOT NULL AND OLD.acknowledged_at IS NULL AND NEW.status != 'failed'))
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'vr:' || NEW.request_id || ':' || NEW.event_seq;
+        INSERT INTO traffic_revisions (item_id) VALUES ('vr:' || NEW.request_id || ':' || NEW.event_seq);
+      END;
+    CREATE TRIGGER traffic_rev_vr_delete AFTER DELETE ON visitor_reply_deliveries
+      WHEN OLD.event_seq > 0
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'vr:' || OLD.request_id || ':' || OLD.event_seq;
+      END;
+    CREATE TRIGGER traffic_rev_ka_insert AFTER INSERT ON room_events
+      WHEN NEW.event_seq > 0 AND NEW.event_type = 'message_sent'
+        AND json_extract(NEW.payload_json, '$.traffic_source_keeper.inbox') IS NOT NULL
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'ka:' || NEW.event_seq;
+        INSERT INTO traffic_revisions (item_id) VALUES ('ka:' || NEW.event_seq);
+      END;
+    CREATE TRIGGER traffic_rev_ka_delete AFTER DELETE ON room_events
+      WHEN OLD.event_seq > 0 AND OLD.event_type = 'message_sent'
+      BEGIN
+        DELETE FROM traffic_revisions WHERE item_id = 'ka:' || OLD.event_seq;
+      END;`,
+    after: (db) => {
+      // Backfill exact opaque keeper_inbox on retained positive non-digest keeper_deliveries rows.
+      // Only attach keeper_alias when keeper_inboxes still holds the exact same session tuple.
+      const rows = db.prepare<[], {
+        event_seq: number; inbox_id: string; agent_id: string; harness_session_id: string; host_id: string;
+        exact_alias: string | null;
+      }>(`SELECT d.event_seq, d.inbox_id, d.agent_id, d.harness_session_id, d.host_id,
+          (SELECT i.alias FROM keeper_inboxes i
+            WHERE i.inbox_id = d.inbox_id AND i.agent_id = d.agent_id
+              AND i.harness_session_id = d.harness_session_id AND i.host_id = d.host_id
+            LIMIT 1) AS exact_alias
+        FROM keeper_deliveries d
+        WHERE d.event_seq > 0 AND d.digest_body IS NULL AND d.digest_boot IS NULL AND d.keeper_inbox IS NULL`).all();
+      const update = db.prepare("UPDATE keeper_deliveries SET keeper_inbox = ?, keeper_alias = COALESCE(keeper_alias, ?) WHERE event_seq = ?");
+      for (const row of rows) {
+        const inbox = createHash("sha256").update(JSON.stringify([
+          row.inbox_id, row.agent_id, row.harness_session_id, row.host_id
+        ])).digest("hex");
+        update.run(inbox, row.exact_alias, row.event_seq);
+      }
+    }
   }
 ];
 

@@ -700,6 +700,16 @@
   var composeRoom = byId("compose-room");
   var composePrivate = byId("compose-private");
   var composeScopeNote = byId("compose-scope-note");
+  var trafficBtn = byId("traffic-btn");
+  var trafficLayerEl = byId("traffic-layer");
+  var trafficPanelEl = byId("traffic-panel");
+  var trafficHeadingEl = byId("traffic-heading");
+  var trafficSubEl = byId("traffic-sub");
+  var trafficCloseBtn = byId("traffic-close");
+  var trafficDetailEl = byId("traffic-detail");
+  var trafficListEl = byId("traffic-list");
+  var trafficOlderBtn = byId("traffic-older");
+  var trafficStatusEl = byId("traffic-status");
   // The SVG namespace, read from the inline glyph so no address appears in this file.
   var glyph = byId("brand-glyph");
   var SVG_NS = glyph && glyph.namespaceURI;
@@ -793,7 +803,15 @@
     cancelGlide: null,
     dragging: false,
     layout: null,
-    area: null
+    area: null,
+    trafficOpen: false,
+    trafficInspectId: null,
+    trafficInspectOpener: null,
+    trafficUnread: 0,
+    trafficLoadingOlder: false,
+    trafficLoadError: "",
+    trafficPackets: [],
+    trafficRaf: null
   };
 
   // ── Small helpers ─────────────────────────────────────────────────────
@@ -2848,6 +2866,8 @@
     renderStage(ui.fleetArea);
     renderFocus(ui.area);
     renderEdges();
+    syncTrafficMotion();
+    renderTrafficUi();
     syncKeeperThread();
     renderSheet();
     renderManagement();
@@ -3845,7 +3865,7 @@
       node.style.setProperty("--glide-y", px(dy));
       gliding.push(node);
     };
-    ui.layout = { orbits: [] };
+    ui.layout = { orbits: [], rooms: new Map() };
     orbits.forEach(function (orbit, index) {
       var pos = layout.orbits[index];
       var x = area.x + pos.x;
@@ -3863,7 +3883,11 @@
         leftBound = Math.min(leftBound, area.x + pos.startSlot.x - slotHalf - 8);
         rightBound = Math.max(rightBound, area.x + pos.startSlot.x + slotHalf + 8);
       }
-      ui.layout.orbits.push({ alias: orbit.alias, x: x, y: y, r: pos.r, left: leftBound, right: rightBound });
+      ui.layout.orbits.push({
+        alias: orbit.alias,
+        inbox: orbit.keeper && orbit.keeper.inbox ? orbit.keeper.inbox : null,
+        x: x, y: y, r: pos.r, left: leftBound, right: rightBound
+      });
       var orbitKey = orbit.alias || UNASSIGNED;
       var orderedItems = orderedByOrbit[index];
       var collapsible = Boolean(startable && orderedItems.length > 0 && pos.startSlot && supportsFineHover());
@@ -3876,6 +3900,7 @@
         (collapsible ? " is-start-collapsible" : "") +
         (collapsible && startOpen ? " is-start-open" : ""));
       group.setAttribute("data-orbit", orbitKey);
+      if (orbit.keeper && orbit.keeper.inbox) group.setAttribute("data-keeper-inbox", orbit.keeper.inbox);
       group.setAttribute("aria-label", orbit.alias ? "Keeper " + orbit.alias : "Rooms with no keeper");
       if (collapsible) {
         group.addEventListener("pointerenter", function (event) {
@@ -3967,6 +3992,9 @@
         var visSpot = startOpen ? openSpot : restSpot;
         var toX = area.x + visSpot.x;
         var toY = area.y + visSpot.y;
+        if (entry.kind === "room" && ui.layout && ui.layout.rooms) {
+          ui.layout.rooms.set(entry.id, { x: toX, y: toY });
+        }
         nextPositions.rooms.set(entry.id, {
           x: area.x + restSpot.x, y: area.y + restSpot.y,
           openX: area.x + openSpot.x, openY: area.y + openSpot.y,
@@ -7354,6 +7382,10 @@
     if ((ui.portalUpdate.confirm || ui.portalRestart.confirm) && !containsNode(portalBuildEl, event.target)) {
       closePortalConfirm(false);
     }
+    if (ui.trafficOpen && !containsNode(trafficPanelEl, event.target) && !containsNode(trafficBtn, event.target) &&
+        !(event.target && event.target.closest && event.target.closest(".traffic-packet"))) {
+      closeTrafficPanel(false);
+    }
     if ((!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) || ui.dragging ||
         event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
@@ -7456,6 +7488,19 @@
       returnFromNeeds();
       return;
     }
+    if (ui.trafficOpen) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (ui.trafficInspectId) {
+        var inspectOpener = ui.trafficInspectOpener;
+        ui.trafficInspectId = null;
+        ui.trafficInspectOpener = null;
+        renderTrafficUi();
+        focusKey(inspectOpener || "traffic-close");
+      } else {
+        closeTrafficPanel(true);
+      }
+      return;
+    }
     if ((ui.archiveOpen || ui.keeperOpen || ui.startRoom) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissFleetPanel(true);
@@ -7477,8 +7522,464 @@
     no_token: "No portal token"
   };
 
+  // ── Authorized room ↔ keeper traffic (history, pinned inspection, live packets) ──
+  var MAX_TRAFFIC_PACKETS = 8;
+  var TRAFFIC_FLIGHT_MS = 2600;
+
+  function trafficItems() {
+    if (portal && typeof portal.traffic === "function") return list(portal.traffic());
+    return list(data.traffic);
+  }
+
+  function findLiveKeeperByInbox(inbox) {
+    if (!inbox || !data.keepers) return null;
+    var matched = null;
+    data.keepers.forEach(function (keeper) {
+      if (!matched && keeper && keeper.inbox && keeper.inbox === inbox) matched = keeper;
+    });
+    return matched;
+  }
+
+  function trafficEventLabel(item) {
+    if (!item) return "Exchange";
+    if (item.route_kind === "keeper_ask") return item.event_type === "message_sent" && item.request_id ? "Ask" : "Resolution";
+    if (item.route_kind === "visitor_reply") return "Reply";
+    switch (item.event_type) {
+      case "blocker_added": return "Blocker";
+      case "blocker_withdrawn": return "Blocker withdrawn";
+      case "goal_closed": return "Goal closed";
+      case "worker_held": return "Worker held";
+      case "room_reopened": return "Room reopened";
+      case "room_resumed": return "Room resumed";
+      default: return "Notice";
+    }
+  }
+
+  function trafficDeliveryLabel(item) {
+    if (!item) return "";
+    if (item.delivery_state === "acknowledged") return "Acknowledged";
+    if (item.delivery_state === "woken") return "Delivered";
+    return "Posted";
+  }
+
+  function trafficEndpointText(endpoint) {
+    if (!endpoint) return "Unknown";
+    return (endpoint.kind === "keeper" ? "Keeper " : "Room ") + (endpoint.label || (endpoint.kind === "keeper" ? "Keeper" : "Room"));
+  }
+
+  function trafficKeeperEndpoint(item) {
+    if (!item) return null;
+    if (item.from && item.from.kind === "keeper") return item.from;
+    if (item.to && item.to.kind === "keeper") return item.to;
+    return null;
+  }
+
+  function isCrossGroupExchange(item) {
+    if (!item || !item.room_id) return false;
+    var room = roomById(item.room_id);
+    var kEnd = trafficKeeperEndpoint(item);
+    if (!room || !room.keeper || !kEnd || !kEnd.inbox) return false;
+    var roomKeeper = data.keepers.get(room.keeper.alias);
+    if (!roomKeeper || !roomKeeper.inbox) return false;
+    return roomKeeper.inbox !== kEnd.inbox;
+  }
+
+  function resolveTrafficAnchors(item) {
+    if (!item || item.routable !== true || !ui.layout || !ui.layout.rooms || !Array.isArray(ui.layout.orbits)) return null;
+    if (viewport().w < 900 || ui.roomId) return null;
+    if (!data.rooms.has(item.room_id)) return null;
+    var roomSpot = ui.layout.rooms.get(item.room_id);
+    var kEnd = trafficKeeperEndpoint(item);
+    if (!roomSpot || !kEnd || typeof kEnd.inbox !== "string" || !kEnd.inbox) return null;
+    if (!findLiveKeeperByInbox(kEnd.inbox)) return null;
+    var orbitSpot = null;
+    for (var i = 0; i < ui.layout.orbits.length; i += 1) {
+      if (ui.layout.orbits[i].inbox === kEnd.inbox) { orbitSpot = ui.layout.orbits[i]; break; }
+    }
+    if (!orbitSpot) return null;
+    var panX = ui.fleetPanX || 0;
+    var roomPt = { x: roomSpot.x + panX, y: roomSpot.y };
+    var keeperPt = { x: orbitSpot.x + panX, y: orbitSpot.y };
+    return item.from && item.from.kind === "keeper"
+      ? { from: keeperPt, to: roomPt }
+      : { from: roomPt, to: keeperPt };
+  }
+
+  function clearTrafficPackets() {
+    if (ui.trafficRaf !== null && typeof root.cancelAnimationFrame === "function") {
+      root.cancelAnimationFrame(ui.trafficRaf);
+      ui.trafficRaf = null;
+    }
+    ui.trafficPackets.forEach(function (pkt) {
+      if (pkt.el && pkt.el.parentNode) pkt.el.parentNode.removeChild(pkt.el);
+    });
+    ui.trafficPackets = [];
+  }
+
+  function removeTrafficPacket(pkt) {
+    if (pkt.el && pkt.el.parentNode) pkt.el.parentNode.removeChild(pkt.el);
+    ui.trafficPackets = ui.trafficPackets.filter(function (entry) { return entry !== pkt; });
+    if (ui.trafficPackets.length === 0 && ui.trafficRaf !== null && typeof root.cancelAnimationFrame === "function") {
+      root.cancelAnimationFrame(ui.trafficRaf);
+      ui.trafficRaf = null;
+    }
+  }
+
+  function positionTrafficPacket(pkt, t) {
+    var anchors = resolveTrafficAnchors(pkt.item);
+    if (!anchors) return false;
+    var fx = anchors.from.x, fy = anchors.from.y;
+    var tx = anchors.to.x, ty = anchors.to.y;
+    var mx = (fx + tx) / 2;
+    var my = (fy + ty) / 2;
+    var dx = tx - fx, dy = ty - fy;
+    var dist = Math.hypot(dx, dy) || 1;
+    var lift = Math.min(72, Math.max(24, dist * 0.24));
+    var cx = mx - (dy / dist) * lift;
+    var cy = my + (dx / dist) * lift;
+    var inv = 1 - t;
+    var x = inv * inv * fx + 2 * inv * t * cx + t * t * tx;
+    var y = inv * inv * fy + 2 * inv * t * cy + t * t * ty;
+    pkt.el.style.left = px(x);
+    pkt.el.style.top = px(y);
+    return true;
+  }
+
+  function tickTrafficPackets(now) {
+    ui.trafficRaf = null;
+    if (prefersReducedMotion() || viewport().w < 900 || ui.roomId) {
+      clearTrafficPackets();
+      return;
+    }
+    var remaining = [];
+    for (var i = 0; i < ui.trafficPackets.length; i += 1) {
+      var pkt = ui.trafficPackets[i];
+      var pinned = pkt.paused || ui.trafficInspectId === pkt.item.id;
+      if (pkt.el) pkt.el.classList.toggle("is-paused", pinned);
+      if (!pinned) {
+        var dt = pkt.lastTick ? Math.max(0, Math.min(100, now - pkt.lastTick)) : 16;
+        pkt.elapsed += dt;
+      }
+      pkt.lastTick = now;
+      var t = Math.min(1, pkt.elapsed / TRAFFIC_FLIGHT_MS);
+      if (!positionTrafficPacket(pkt, t) || (!pinned && t >= 1)) {
+        if (pkt.el && pkt.el.parentNode) pkt.el.parentNode.removeChild(pkt.el);
+        continue;
+      }
+      remaining.push(pkt);
+    }
+    ui.trafficPackets = remaining;
+    if (ui.trafficPackets.length > 0 && typeof root.requestAnimationFrame === "function") {
+      ui.trafficRaf = root.requestAnimationFrame(tickTrafficPackets);
+    }
+  }
+
+  function spawnTrafficPacket(item) {
+    if (!trafficLayerEl || prefersReducedMotion()) return false;
+    var anchors = resolveTrafficAnchors(item);
+    if (!anchors) return false;
+    if (ui.trafficPackets.some(function (pkt) { return pkt.item.id === item.id; })) return true;
+    while (ui.trafficPackets.length >= MAX_TRAFFIC_PACKETS) {
+      var victim = ui.trafficPackets.find(function (pkt) { return !pkt.paused && ui.trafficInspectId !== pkt.item.id; });
+      if (!victim) break;
+      removeTrafficPacket(victim);
+    }
+    var btn = el("button", "traffic-packet" +
+      (item.from && item.from.kind === "keeper" ? " is-from-keeper" : " is-to-keeper") +
+      (item.delivery_state === "acknowledged" ? " is-acknowledged" : ""));
+    btn.type = "button";
+    btn.setAttribute("data-traffic-id", item.id);
+    var routeDesc = trafficEndpointText(item.from) + " to " + trafficEndpointText(item.to) + " · " +
+      trafficEventLabel(item) + " · " + trafficDeliveryLabel(item);
+    btn.setAttribute("aria-label", "Inspect exchange: " + routeDesc);
+    btn.title = routeDesc;
+    btn.appendChild(el("span", "traffic-packet-dot"));
+    var pkt = { item: item, el: btn, elapsed: 0, lastTick: 0, paused: false };
+    btn.addEventListener("mouseenter", function () { pkt.paused = true; btn.classList.add("is-paused"); });
+    btn.addEventListener("mouseleave", function () { pkt.paused = false; });
+    btn.addEventListener("focus", function () { pkt.paused = true; btn.classList.add("is-paused"); });
+    btn.addEventListener("blur", function () { pkt.paused = false; });
+    btn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      inspectTraffic(item.id, "traffic-btn");
+    });
+    trafficLayerEl.appendChild(btn);
+    positionTrafficPacket(pkt, 0);
+    ui.trafficPackets.push(pkt);
+    if (ui.trafficRaf === null && typeof root.requestAnimationFrame === "function") {
+      ui.trafficRaf = root.requestAnimationFrame(tickTrafficPackets);
+    }
+    return true;
+  }
+
+  function syncTrafficMotion() {
+    if (!portal || typeof portal.takeTrafficMotion !== "function") return;
+    if (ui.trafficPackets.length > 0) {
+      var latest = trafficItems();
+      var byIdMap = new Map();
+      latest.forEach(function (entry) { if (entry && entry.id) byIdMap.set(entry.id, entry); });
+      ui.trafficPackets.forEach(function (pkt) {
+        var updated = byIdMap.get(pkt.item.id);
+        if (updated) {
+          pkt.item = updated;
+          if (pkt.el) pkt.el.classList.toggle("is-acknowledged", updated.delivery_state === "acknowledged");
+        }
+      });
+    }
+    var fresh = portal.takeTrafficMotion();
+    if (!fresh.length) {
+      if (prefersReducedMotion() || viewport().w < 900 || ui.roomId) clearTrafficPackets();
+      return;
+    }
+    if (prefersReducedMotion()) {
+      clearTrafficPackets();
+      if (!ui.trafficOpen) ui.trafficUnread += fresh.length;
+      return;
+    }
+    for (var i = 0; i < fresh.length; i += 1) {
+      var item = fresh[i];
+      var spawned = spawnTrafficPacket(item);
+      if (!spawned && !ui.trafficOpen) ui.trafficUnread += 1;
+    }
+  }
+
+  function openTrafficPanel(inspectId, openerKey) {
+    ui.trafficOpen = true;
+    ui.trafficUnread = 0;
+    if (inspectId !== undefined) {
+      ui.trafficInspectId = inspectId;
+      ui.trafficInspectOpener = openerKey || null;
+    }
+    renderTrafficUi();
+    if (inspectId && trafficDetailEl && !trafficDetailEl.hidden) {
+      focusKey("traffic-detail-close");
+    } else if (trafficHeadingEl && typeof trafficHeadingEl.focus === "function") {
+      trafficHeadingEl.focus();
+    }
+  }
+
+  function closeTrafficPanel(restoreFocus) {
+    if (!ui.trafficOpen) return;
+    ui.trafficOpen = false;
+    ui.trafficInspectId = null;
+    ui.trafficInspectOpener = null;
+    renderTrafficUi();
+    if (restoreFocus) focusKey("traffic-btn");
+  }
+
+  function inspectTraffic(itemId, openerKey) {
+    openTrafficPanel(itemId, openerKey || ("traffic-row:" + itemId));
+  }
+
+  function renderTrafficDetail(items) {
+    if (!trafficDetailEl) return;
+    var selected = ui.trafficInspectId
+      ? items.find(function (entry) { return entry && entry.id === ui.trafficInspectId; })
+      : null;
+    if (!selected) {
+      ui.trafficInspectId = null;
+      trafficDetailEl.hidden = true;
+      trafficDetailEl.textContent = "";
+      return;
+    }
+    trafficDetailEl.hidden = false;
+    trafficDetailEl.textContent = "";
+    var head = el("div", "traffic-detail-head");
+    var titleWrap = el("div", "traffic-detail-titles");
+    var routeHeading = trafficEndpointText(selected.from) + " → " + trafficEndpointText(selected.to);
+    titleWrap.appendChild(el("h3", "traffic-detail-title", routeHeading));
+    var metaParts = [
+      "#" + selected.event_seq,
+      trafficEventLabel(selected),
+      trafficDeliveryLabel(selected)
+    ];
+    if (isCrossGroupExchange(selected)) metaParts.push("cross-group");
+    if (!selected.routable) metaParts.push("historical alias");
+    titleWrap.appendChild(el("p", "traffic-detail-meta", metaParts.join(" · ")));
+    head.appendChild(titleWrap);
+    var closeDetail = el("button", "pill-btn", "Close detail");
+    closeDetail.type = "button";
+    keep(closeDetail, "traffic-detail-close");
+    closeDetail.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      var opener = ui.trafficInspectOpener;
+      ui.trafficInspectId = null;
+      ui.trafficInspectOpener = null;
+      renderTrafficUi();
+      focusKey(opener || "traffic-close");
+    });
+    head.appendChild(closeDetail);
+    trafficDetailEl.appendChild(head);
+
+    var timings = el("dl", "traffic-detail-grid");
+    var addField = function (term, value) {
+      if (!value) return;
+      timings.appendChild(el("dt", "", term));
+      timings.appendChild(el("dd", "", value));
+    };
+    addField("From", trafficEndpointText(selected.from));
+    addField("To", trafficEndpointText(selected.to));
+    if (selected.actor) addField("Actor", selected.actor);
+    addField("Recorded", selected.at);
+    if (selected.attempted_at) addField("Transport", selected.attempted_at);
+    if (selected.acknowledged_at) addField("Acknowledged", selected.acknowledged_at);
+    trafficDetailEl.appendChild(timings);
+
+    var bodyBox = el("p", "traffic-detail-body", selected.body || selected.summary || "(no text)");
+    trafficDetailEl.appendChild(bodyBox);
+
+    var actionsRow = el("div", "traffic-detail-actions");
+    var hasRoom = Boolean(selected.room_id && data.rooms.has(selected.room_id));
+    if (hasRoom) {
+      var openRoomBtn = el("button", "pill-btn", "Open room");
+      openRoomBtn.type = "button";
+      openRoomBtn.addEventListener("click", function () {
+        ui.trafficOpen = false;
+        ui.trafficInspectId = null;
+        openRoom(selected.room_id);
+      });
+      actionsRow.appendChild(openRoomBtn);
+    }
+    var kEnd = trafficKeeperEndpoint(selected);
+    var liveKeeper = kEnd && kEnd.inbox ? findLiveKeeperByInbox(kEnd.inbox) : null;
+    if (liveKeeper) {
+      var openKeeperBtn = el("button", "pill-btn", "Open keeper " + liveKeeper.alias);
+      openKeeperBtn.type = "button";
+      openKeeperBtn.addEventListener("click", function () {
+        ui.trafficOpen = false;
+        ui.trafficInspectId = null;
+        openKeeper(liveKeeper.alias);
+      });
+      actionsRow.appendChild(openKeeperBtn);
+    } else if (kEnd) {
+      actionsRow.appendChild(el("span", "traffic-detail-note",
+        selected.routable ? "Original keeper session is not currently on the map." : "Legacy alias-only record (not routed on map)."));
+    }
+    if (actionsRow.childNodes.length > 0) trafficDetailEl.appendChild(actionsRow);
+  }
+
+  function renderTrafficUi() {
+    if (!trafficBtn || !trafficPanelEl) return;
+    var supported = Boolean(portal && typeof portal.loadTraffic === "function");
+    var items = trafficItems();
+    trafficBtn.hidden = !supported;
+    if (!supported) {
+      trafficPanelEl.hidden = true;
+      return;
+    }
+    keep(trafficBtn, "traffic-btn");
+    trafficBtn.setAttribute("aria-expanded", ui.trafficOpen ? "true" : "false");
+    trafficBtn.textContent = ui.trafficUnread > 0 ? "Messages · " + ui.trafficUnread + " new" : "Messages";
+    trafficBtn.classList.toggle("is-active", ui.trafficOpen);
+    trafficBtn.classList.toggle("has-unread", ui.trafficUnread > 0);
+    if (trafficCloseBtn) keep(trafficCloseBtn, "traffic-close");
+
+    trafficPanelEl.hidden = !ui.trafficOpen;
+    if (!ui.trafficOpen) return;
+
+    if (trafficSubEl) {
+      trafficSubEl.textContent = items.length > 0
+        ? items.length + " confirmed keeper–room exchange" + (items.length === 1 ? "" : "s")
+        : "Confirmed keeper–room exchanges";
+    }
+    renderTrafficDetail(items);
+
+    if (trafficListEl) {
+      trafficListEl.textContent = "";
+      if (items.length === 0) {
+        var empty = el("li", "traffic-empty",
+          "No confirmed keeper–room exchanges yet. Private operator conversations stay in the keeper sheet.");
+        trafficListEl.appendChild(empty);
+      } else {
+        items.forEach(function (item) {
+          var li = el("li", "traffic-item");
+          var btn = el("button", "traffic-row" +
+            (ui.trafficInspectId === item.id ? " is-selected" : "") +
+            (item.delivery_state === "acknowledged" ? " is-acknowledged" : ""));
+          btn.type = "button";
+          btn.setAttribute("data-traffic-id", item.id);
+          keep(btn, "traffic-row:" + item.id);
+          var top = el("div", "traffic-row-top");
+          var routeText = trafficEndpointText(item.from) + " → " + trafficEndpointText(item.to);
+          top.appendChild(el("span", "traffic-row-route", routeText));
+          var badges = el("span", "traffic-row-badges");
+          badges.appendChild(el("span", "traffic-badge", trafficEventLabel(item)));
+          badges.appendChild(el("span", "traffic-badge is-state-" + item.delivery_state, trafficDeliveryLabel(item)));
+          if (isCrossGroupExchange(item)) badges.appendChild(el("span", "traffic-badge is-cross", "cross-group"));
+          top.appendChild(badges);
+          btn.appendChild(top);
+          if (item.summary) btn.appendChild(el("p", "traffic-row-summary", item.summary));
+          var foot = el("p", "traffic-row-meta",
+            "#" + item.event_seq + " · " + clock(item.updated_at || item.at) +
+            (!item.routable ? " · historical alias" : ""));
+          btn.appendChild(foot);
+          btn.addEventListener("click", function (event) {
+            if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            inspectTraffic(item.id, "traffic-row:" + item.id);
+          });
+          li.appendChild(btn);
+          trafficListEl.appendChild(li);
+        });
+      }
+    }
+
+    if (trafficOlderBtn) {
+      keep(trafficOlderBtn, "traffic-older");
+      var hasMore = Boolean(portal && typeof portal.trafficHasMore === "function" && portal.trafficHasMore() && portal.trafficNextBefore());
+      trafficOlderBtn.hidden = !hasMore;
+      trafficOlderBtn.disabled = ui.trafficLoadingOlder;
+      trafficOlderBtn.textContent = ui.trafficLoadingOlder ? "Loading…" : "Older messages";
+    }
+    if (trafficStatusEl) {
+      trafficStatusEl.textContent = ui.trafficLoadError || (
+        items.length > 0 && portal && typeof portal.trafficHasMore === "function" && !portal.trafficHasMore()
+          ? "Beginning of history"
+          : ""
+      );
+    }
+  }
+
+  if (trafficPanelEl) {
+    trafficPanelEl.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+  }
+  if (trafficBtn) {
+    trafficBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (ui.trafficOpen) closeTrafficPanel(true);
+      else openTrafficPanel(undefined, "traffic-btn");
+    });
+  }
+  if (trafficCloseBtn) {
+    trafficCloseBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      closeTrafficPanel(true);
+    });
+  }
+  if (trafficOlderBtn) {
+    trafficOlderBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+      if (ui.trafficLoadingOlder || !portal || typeof portal.loadTraffic !== "function") return;
+      var cursor = typeof portal.trafficNextBefore === "function" ? portal.trafficNextBefore() : null;
+      if (!cursor) return;
+      ui.trafficLoadingOlder = true;
+      ui.trafficLoadError = "";
+      renderTrafficUi();
+      portal.loadTraffic({ limit: 50, before: cursor, append: true }).then(function () {
+        ui.trafficLoadingOlder = false;
+        renderTrafficUi();
+      }).catch(function (error) {
+        ui.trafficLoadingOlder = false;
+        ui.trafficLoadError = error && error.message ? error.message : "Could not load older messages.";
+        renderTrafficUi();
+      });
+    });
+  }
+
   var portal = Portal.connect({
     pagedHistory: true,
+    traffic: true,
     theme: "orrery",
     handoff: function () { return captureThemeHandoff(); },
     onChange: function (next) {

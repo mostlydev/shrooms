@@ -211,6 +211,8 @@ export interface MessagePayload {
   in_reply_to?: string;
   resolves?: string;
   keeper_alias?: string;
+  /** Event-time verified registered keeper attribution for authorized traffic views; never grants room designation. */
+  traffic_source_keeper?: { inbox: string; alias: string };
 }
 
 export type InviteMode = "headless" | "pane";
@@ -1249,4 +1251,49 @@ export interface KeeperConversationMessage {
   body: string;
   at: string;
   delivery: "queued" | "delivered" | "held" | "refused" | null;
+}
+
+export type PortalTrafficRouteKind = "keeper_ask" | "keeper_delivery" | "visitor_reply";
+export type PortalTrafficDeliveryState = "posted" | "woken" | "acknowledged";
+
+export interface PortalTrafficEndpoint {
+  kind: "room" | "keeper";
+  room_id?: string;
+  inbox?: string | null;
+  alias?: string | null;
+  label: string;
+}
+
+export interface PortalTrafficItem {
+  id: string;
+  event_seq: number;
+  route_kind: PortalTrafficRouteKind;
+  cursor: string;
+  at: string;
+  updated_at: string;
+  room_id: string;
+  event_type: string;
+  from: PortalTrafficEndpoint;
+  to: PortalTrafficEndpoint;
+  actor: string | null;
+  summary: string;
+  body: string;
+  delivery_state: PortalTrafficDeliveryState;
+  attempted_at: string | null;
+  acknowledged_at: string | null;
+  request_id: string | null;
+  routable: boolean;
+}
+
+export interface ListPortalTrafficInput {
+  limit?: number;
+  before?: string;
+  room_id?: string;
+  keeper_inbox?: string;
+}
+
+export interface ListPortalTrafficResult {
+  items: PortalTrafficItem[];
+  has_more: boolean;
+  next_before: string | null;
 }

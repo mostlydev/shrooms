@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { PORTAL_API, readPortalProfile, readPortalSnapshot } from "../portal-model.js";
-import type { KeeperConversationMessage, RoomEvent } from "../types.js";
-import type { PortalDataSection } from "./theme.js";
+import type { KeeperConversationMessage, PortalTrafficItem, RoomEvent } from "../types.js";
+import { hasPortalTrafficAccess, type PortalDataSection } from "./theme.js";
 
 export type PortalSnapshot = ReturnType<typeof readPortalSnapshot>;
 
@@ -31,6 +31,7 @@ export type PortalStreamEventKind =
   | "portal"
   | "message"
   | "keeper_message"
+  | "traffic"
   | "removed"
   | "reset";
 
@@ -45,6 +46,7 @@ export interface PortalStreamEnvelope {
 export interface PortalStreamOptions {
   dataDir: string;
   keeperMessages?: boolean;
+  traffic?: boolean;
   eventPollMs?: number;
   modelPollMs?: number;
   maxBuffer?: number;
@@ -148,6 +150,7 @@ export function eventMatchesAllowedData(
     case "needs": return allowedData.has("needs");
     case "message": return allowedData.has("messages");
     case "keeper_message": return allowedData.has("keeper_messages");
+    case "traffic": return hasPortalTrafficAccess(allowedData);
     case "removed": {
       const payload = event.payload as { kind?: PortalRemovedKind } | null;
       return payload?.kind ? allowedData.has(sectionForRemovedKind(payload.kind)) : false;
@@ -171,6 +174,7 @@ export class PortalStream {
   private lastPortal: unknown;
   private lastEventCursor: number | null = null;
   private keeperMessageCursor: number | null = null;
+  private trafficCursor: number | null = null;
   private readonly subscribers = new Set<Subscriber>();
   private eventTimer: NodeJS.Timeout | null = null;
   private modelTimer: NodeJS.Timeout | null = null;
@@ -284,6 +288,7 @@ export class PortalStream {
     this.diffPortal(false);
     this.lastEventCursor = snapshot.rev;
     this.refreshKeeperMessageCursor();
+    this.refreshTrafficCursor();
   }
 
   private startPolling(): void {
@@ -331,7 +336,7 @@ export class PortalStream {
       return;
     }
     const { sawEvents, overflowed } = this.drainRoomEvents();
-    if (overflowed || this.drainKeeperMessages()) {
+    if (overflowed || this.drainKeeperMessages() || this.drainTraffic()) {
       this.handleOverflow();
       return;
     }
@@ -342,7 +347,7 @@ export class PortalStream {
 
   private syncModelAndEvents(): void {
     const { overflowed } = this.drainRoomEvents();
-    if (overflowed || this.drainKeeperMessages()) {
+    if (overflowed || this.drainKeeperMessages() || this.drainTraffic()) {
       this.handleOverflow();
       return;
     }
@@ -409,12 +414,44 @@ export class PortalStream {
     return false;
   }
 
+  private refreshTrafficCursor(): void {
+    if (!this.options.traffic) return;
+    this.trafficCursor = readPortalProfile(this.options.dataDir, service => service?.getPortalTrafficCursor() ?? 0);
+  }
+
+  private drainTraffic(): boolean {
+    if (this.trafficCursor === null) return false;
+    const cursor = this.trafficCursor;
+    const result = readPortalProfile(this.options.dataDir, service => {
+      if (!service) return { overflow: false, cursor, items: [] as PortalTrafficItem[] };
+      const changes = service.listPortalTrafficChangesSince(cursor, this.maxBuffer + 1);
+      if (changes.length > this.maxBuffer) {
+        return { overflow: true, cursor, items: [] as PortalTrafficItem[] };
+      }
+      let nextCursor = cursor;
+      const items: PortalTrafficItem[] = [];
+      for (const change of changes) {
+        nextCursor = change.rev;
+        const item = service.getPortalTrafficItem(change.item_id);
+        if (item) items.push(item);
+      }
+      return { overflow: false, cursor: nextCursor, items };
+    });
+    if (result.overflow) return true;
+    this.trafficCursor = result.cursor;
+    for (const item of result.items) {
+      this.pushEvent("traffic", { item });
+    }
+    return false;
+  }
+
   private handleOverflow(): void {
     const snapshot = this.readSnapshotFn();
     this.lastSnapshot = snapshot;
     this.diffPortal(false);
     this.lastEventCursor = snapshot.rev;
     this.refreshKeeperMessageCursor();
+    this.refreshTrafficCursor();
     this.rev += 1;
     this.evictedUpToRev = this.rev;
     this.ring.length = 0;
