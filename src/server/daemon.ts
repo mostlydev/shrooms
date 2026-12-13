@@ -1159,93 +1159,94 @@ export class Server {
     const candidates = bridge.listIdleWatchRooms();
     if (candidates.length === 0) return { woke: 0, escalated: 0, silent: 0 };
 
-    const busyRooms = new Set<string>();
-    const queuedRooms = new Set<string>();
-    const idleEndpointsByRoom = new Map<string, IdleRoomEndpointRef[]>();
-    const addBusyRoom = (roomId: string | null | undefined) => {
-      if (roomId) busyRooms.add(roomId);
+    const collectRoomWorkerState = (targetRoomId: string): {
+      hasBusyWorker: boolean;
+      hasQueuedInput: boolean;
+      idleEndpoints: IdleRoomEndpointRef[];
+    } => {
+      let hasBusyWorker = false;
+      let hasQueuedInput = false;
+      const idleEndpoints: IdleRoomEndpointRef[] = [];
+
+      for (const worker of this.store.workers()) {
+        const workerId = worker.worker_id;
+        let spec: WorkerSpec;
+        try {
+          spec = JSON.parse(worker.spec_json) as WorkerSpec;
+        } catch {
+          continue;
+        }
+        const handle = this.handles.get(workerId);
+        const token = this.deliveryTokens.get(workerId);
+        const enrolled = token && handle && token.generation === handle.generation && bridge.endpointMembers
+          ? bridge.endpointMembers(token.address)
+          : [];
+        const fallbackRoomId = bridge.workerRoomId ? bridge.workerRoomId(spec.cwd) : null;
+        const inTargetRoom = enrolled.some((e) => e.room_id === targetRoomId) || fallbackRoomId === targetRoomId;
+        if (!inTargetRoom) continue;
+
+        const reported = this.reportedState.get(workerId);
+        const waitingInputs = handle ? this.store.waitingWorkerInputs(workerId, handle.generation).count : 0;
+        const isBusy = Boolean(
+          this.starting.has(workerId) ||
+          this.stopping.has(workerId) ||
+          this.interrupting.has(workerId) ||
+          this.promptWriting.has(workerId) ||
+          this.probeUnknown.has(workerId) ||
+          this.activeTurn.has(workerId) ||
+          this.modelSwitching.has(workerId) ||
+          (handle && (this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.())) ||
+          reported === "busy" ||
+          reported === "starting" ||
+          reported === "awaiting_approval"
+        );
+        if (isBusy) {
+          hasBusyWorker = true;
+          continue;
+        }
+        if (waitingInputs > 0) {
+          hasQueuedInput = true;
+          continue;
+        }
+
+        // Only live, running, non-held, idle workers with a verified current-generation endpoint are eligible.
+        if (!handle || !token || token.generation !== handle.generation ||
+            worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
+            reported !== "idle") {
+          continue;
+        }
+        if (!this.adapters[spec.harness]?.capabilities().prompt) continue;
+        for (const entry of enrolled) {
+          if (entry.room_id !== targetRoomId) continue;
+          idleEndpoints.push({
+            agent_id: entry.agent_id,
+            endpoint_address: token.address,
+            delivery_secret: token.token
+          });
+        }
+      }
+
+      return { hasBusyWorker, hasQueuedInput, idleEndpoints };
     };
-    const addQueuedRoom = (roomId: string | null | undefined) => {
-      if (roomId) queuedRooms.add(roomId);
-    };
-
-    for (const worker of this.store.workers()) {
-      const workerId = worker.worker_id;
-      let spec: WorkerSpec;
-      try {
-        spec = JSON.parse(worker.spec_json) as WorkerSpec;
-      } catch {
-        continue;
-      }
-      const handle = this.handles.get(workerId);
-      const token = this.deliveryTokens.get(workerId);
-      const enrolled = token && handle && token.generation === handle.generation && bridge.endpointMembers
-        ? bridge.endpointMembers(token.address)
-        : [];
-      const fallbackRoomId = bridge.workerRoomId ? bridge.workerRoomId(spec.cwd) : null;
-      const roomIds = [...new Set([
-        ...enrolled.map((e) => e.room_id),
-        ...(fallbackRoomId ? [fallbackRoomId] : [])
-      ])];
-      if (roomIds.length === 0) continue;
-
-      const reported = this.reportedState.get(workerId);
-      const waitingInputs = handle ? this.store.waitingWorkerInputs(workerId, handle.generation).count : 0;
-      const isBusy = Boolean(
-        this.starting.has(workerId) ||
-        this.stopping.has(workerId) ||
-        this.interrupting.has(workerId) ||
-        this.promptWriting.has(workerId) ||
-        this.probeUnknown.has(workerId) ||
-        this.activeTurn.has(workerId) ||
-        this.modelSwitching.has(workerId) ||
-        (handle && (this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.())) ||
-        reported === "busy" ||
-        reported === "starting" ||
-        reported === "awaiting_approval"
-      );
-      if (isBusy) {
-        for (const rid of roomIds) addBusyRoom(rid);
-        continue;
-      }
-      if (waitingInputs > 0) {
-        for (const rid of roomIds) addQueuedRoom(rid);
-        continue;
-      }
-
-      // Only live, running, non-held, idle workers with a verified current-generation endpoint are eligible.
-      if (!handle || !token || token.generation !== handle.generation ||
-          worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
-          reported !== "idle") {
-        continue;
-      }
-      if (!this.adapters[spec.harness]?.capabilities().prompt) continue;
-      for (const entry of enrolled) {
-        const list = idleEndpointsByRoom.get(entry.room_id) ?? [];
-        list.push({
-          agent_id: entry.agent_id,
-          endpoint_address: token.address,
-          delivery_secret: token.token
-        });
-        idleEndpointsByRoom.set(entry.room_id, list);
-      }
-    }
 
     let woke = 0;
     let escalated = 0;
     let silent = 0;
     let needKeeperFlush = false;
-    const now = this.now();
 
     for (const room of candidates) {
+      if (this.shuttingDown) break;
+      // Refresh worker observations and current clock for each room after any prior awaits.
+      const now = this.now();
+      const state = collectRoomWorkerState(room.room_id);
       const outcome = bridge.evaluateIdleRoom({
         room_id: room.room_id,
         now,
         check_interval_ms: this.roomIdleCheckIntervalMs,
         grace_ms: this.roomIdleGraceMs,
-        has_busy_worker: busyRooms.has(room.room_id),
-        has_queued_input: queuedRooms.has(room.room_id),
-        idle_server_endpoints: idleEndpointsByRoom.get(room.room_id) ?? []
+        has_busy_worker: state.hasBusyWorker,
+        has_queued_input: state.hasQueuedInput,
+        idle_server_endpoints: state.idleEndpoints
       });
       if (outcome.action === "silent_recheck") {
         silent += 1;
@@ -1254,26 +1255,37 @@ export class Server {
         if (outcome.keeper_notified) needKeeperFlush = true;
       } else if (outcome.action === "woke_lead") {
         woke += 1;
-        let dispatchFailed = false;
+        let definiteFailure = false;
         try {
-          if (outcome.endpoint && bridge.flushServerEndpointWake) {
-            const flushed = await bridge.flushServerEndpointWake({
+          if (bridge.flushIdleCheckWake) {
+            const flushOutcome = await bridge.flushIdleCheckWake({
+              room_id: outcome.room_id,
+              agent_id: outcome.lead_agent_id,
+              event_seq: outcome.event_seq,
+              endpoint: outcome.endpoint
+                ? {
+                    endpoint_address: outcome.endpoint.endpoint_address,
+                    delivery_secret: outcome.endpoint.delivery_secret
+                  }
+                : null
+            });
+            if (flushOutcome === "definite_failure") definiteFailure = true;
+          } else if (outcome.endpoint && bridge.flushServerEndpointWake) {
+            await bridge.flushServerEndpointWake({
               endpoint_address: outcome.endpoint.endpoint_address,
               delivery_secret: outcome.endpoint.delivery_secret
             });
-            if (flushed === 0) dispatchFailed = true;
-          } else if (bridge.flushRoomWakes) {
-            await bridge.flushRoomWakes(outcome.room_id);
           }
         } catch {
-          dispatchFailed = true;
+          // Unknown/thrown transport error is not treated as definite failure; rely on grace.
         }
-        if (dispatchFailed && bridge.recordFailedIdleWake) {
+        if (definiteFailure && bridge.recordFailedIdleWake) {
           const esc = bridge.recordFailedIdleWake({
             room_id: outcome.room_id,
             episode_key: outcome.episode_key,
+            event_seq: outcome.event_seq,
             lead_agent_id: outcome.lead_agent_id,
-            now
+            now: this.now()
           });
           if (esc) {
             escalated += 1;

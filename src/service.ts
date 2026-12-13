@@ -81,8 +81,12 @@ import {
   formatRoomIdleEscalationBody,
   hasMapIdleWatchTable,
   hasValidRoomOwnership,
+  normalizeScopedIdList,
+  readActiveRoomIdleWait,
+  type ActiveRoomIdleWait,
   type EvaluateIdleRoomInput,
   type EvaluateIdleRoomResult,
+  type IdleCheckFlushOutcome,
   type IdleRoomEndpointRef,
   type RoomIdleWatchRow
 } from "./room-idle.js";
@@ -702,6 +706,7 @@ const KNOWN_EVENT_TYPES: readonly EventType[] = [
   "worker_steered",
   "pane_handoff",
   "room_idle_check",
+  "room_idle_wait",
   "room_idle_escalated",
   "message_sent",
   "room_closing",
@@ -4799,7 +4804,9 @@ export class TalkingStickService {
           AND w.address = ? AND w.secret = ?
           AND w.awaiting_wait = 0 AND w.wake_pending = 1 AND w.batch_id IS NULL
       `).all(this.hostId, input.endpoint_address, input.delivery_secret);
-      return rows.filter(({ room_id, agent_id }) => this.db.prepare<[string, string], RoomEventRow>(`
+      return rows.filter(({ room_id, agent_id }) => {
+        this.retireStaleIdleCheckReceipts(room_id, agent_id, this.now());
+        return this.db.prepare<[string, string], RoomEventRow>(`
         SELECT e.*
         FROM native_event_receipts n
         JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
@@ -4807,7 +4814,8 @@ export class TalkingStickService {
           AND n.consumed_at IS NULL
           AND ${WAKE_EVENT_IN_SCOPE_SQL}
           AND ${UNCOVERED_WAKE_RECEIPT}
-      `).all(room_id, agent_id).some((row) => this.isEventInWakeRecipientScope(row, agent_id)));
+      `).all(room_id, agent_id).some((row) => this.isEventInWakeRecipientScope(row, agent_id));
+      });
     });
     if (!targets.length) return 0;
     const dispatched = await Promise.all(targets.map((target) => {
@@ -7417,17 +7425,26 @@ export class TalkingStickService {
     `).all();
   }
 
+  /** Read-only active idle-wait disposition for one room (null if absent or drifted). */
+  getRoomIdleWait(roomId: string): ActiveRoomIdleWait | null {
+    return readActiveRoomIdleWait(this.db, roomId);
+  }
+
   /**
-   * Records an explicit durable lead/member wait disposition explaining why all
-   * current open goals genuinely wait on the current open human decision(s).
-   * Validated against the exact episode_key (open goals + open blockers + last
-   * substantive event); any new goal, substantive message, or resolved blocker
-   * changes the episode_key and automatically rearms idle checks.
+   * Records an explicit durable lead/operator wait disposition explaining why
+   * ALL current open goals genuinely wait on the exact current open human
+   * decision(s). Bound strictly to the observed episode_key, goal_ids, and
+   * blocker_ids; rejects any drift or missing lead. Any new goal, substantive
+   * handoff, or resolved blocker changes the episode_key and automatically
+   * rearms idle checks.
    */
   recordRoomIdleWait(input: {
     room_id: string;
     agent_id: AgentId;
     reason: string;
+    episode_key: string;
+    goal_ids: ReadonlyArray<string>;
+    blocker_ids: ReadonlyArray<string>;
     process_metadata?: ProcessMetadata;
   }): {
     room_id: string;
@@ -7436,6 +7453,7 @@ export class TalkingStickService {
     open_blocker_ids: string[];
     wait_explained_at: string;
     reason: string;
+    event_seq: number;
   } {
     assertNonEmpty(input.room_id, "room_id");
     assertNonEmpty(input.agent_id, "agent_id");
@@ -7443,15 +7461,38 @@ export class TalkingStickService {
     if (!reason || Buffer.byteLength(reason, "utf8") > 512) {
       throw new ProtocolError("invalid_body", "Provide a wait explanation in 1–512 bytes.");
     }
+    const expectedEpisodeKey = input.episode_key.trim();
+    if (!expectedEpisodeKey) {
+      throw new ProtocolError("invalid_input", "Specify --episode <key> from the current idle check or room state.");
+    }
+    let expectedGoals: string[];
+    let expectedBlockers: string[];
+    try {
+      expectedGoals = normalizeScopedIdList(input.goal_ids, "G");
+      expectedBlockers = normalizeScopedIdList(input.blocker_ids, "B");
+    } catch (error) {
+      throw new ProtocolError("invalid_input", error instanceof Error ? error.message : String(error));
+    }
+    if (expectedGoals.length === 0) {
+      throw new ProtocolError("invalid_input", "Specify --goals <G1,...> covering all open goals.");
+    }
+    if (expectedBlockers.length === 0) {
+      throw new ProtocolError("invalid_input", "Specify --blockers <B1,...> naming the open human decisions waited on.");
+    }
     return this.writeTransaction(() => {
       const room = this.requireRoom(input.room_id);
       this.assertRoomNotArchived(room);
       if (room.state === "closed") {
         throw new ProtocolError("room_closed", "Cannot record an idle wait in a closed room.");
       }
-      this.touchMember(room.room_id, input.agent_id, this.now().toISOString(), input.process_metadata);
-      const lead = this.resolveLiaison(room.room_id, this.now());
-      if (!input.agent_id.startsWith("human:") && lead && lead !== input.agent_id) {
+      const now = this.now();
+      const nowIso = now.toISOString();
+      this.touchMember(room.room_id, input.agent_id, nowIso, input.process_metadata);
+      const lead = this.resolveLiaison(room.room_id, now);
+      if (!lead) {
+        throw new ProtocolError("not_liaison", "No live room lead is currently designated; cannot record an idle-wait disposition.");
+      }
+      if (!input.agent_id.startsWith("human:") && lead !== input.agent_id) {
         throw new ProtocolError("not_liaison", `Only the room lead (${lead}) or a human operator can record an idle-wait disposition.`);
       }
       const episode = computeRoomIdleEpisode(this.db, room.room_id);
@@ -7461,7 +7502,26 @@ export class TalkingStickService {
       if (episode.open_blockers.length === 0) {
         throw new ProtocolError("invalid_input", "Cannot record an unchanged-decision wait when no open blocker exists.");
       }
-      const nowIso = this.now().toISOString();
+      const actualGoals = episode.open_goals.map((g) => g.goal_id);
+      const actualBlockers = episode.open_blockers.map((b) => b.blocker_id);
+      if (expectedGoals.join(",") !== actualGoals.join(",")) {
+        throw new ProtocolError(
+          "goal_changed",
+          `Idle-wait goals (${expectedGoals.join(", ")}) do not match current open goals (${actualGoals.join(", ")}); re-inspect the room before recording a wait.`
+        );
+      }
+      if (expectedBlockers.join(",") !== actualBlockers.join(",")) {
+        throw new ProtocolError(
+          "blocker_resolved",
+          `Idle-wait blockers (${expectedBlockers.join(", ")}) do not match current open blockers (${actualBlockers.join(", ")}); re-inspect the room before recording a wait.`
+        );
+      }
+      if (expectedEpisodeKey !== episode.episode_key) {
+        throw new ProtocolError(
+          "goal_changed",
+          `Idle-wait episode ${expectedEpisodeKey} is stale (current ${episode.episode_key}); re-inspect the room before recording a wait.`
+        );
+      }
       if (hasMapIdleWatchTable(this.db)) {
         this.db.prepare(`
           INSERT INTO room_idle_watch (room_id, episode_key, wait_episode_key, wait_explained_at, wait_reason, last_eval_at, updated_at)
@@ -7475,13 +7535,26 @@ export class TalkingStickService {
             updated_at = excluded.updated_at
         `).run(room.room_id, episode.episode_key, episode.episode_key, nowIso, reason, nowIso, nowIso);
       }
+      const body = `Idle wait recorded for ${actualGoals.join(", ")} awaiting ${actualBlockers.join(", ")}: ${reason}`;
+      const seq = this.appendEvent({
+        room_id: room.room_id,
+        turn_id: room.turn_id,
+        event_type: "room_idle_wait",
+        from_agent_id: input.agent_id,
+        to_agent_id: null,
+        handoff: null,
+        reason: "explained_wait",
+        created_at: nowIso,
+        payload: { body, delivery_hint: "normal", idle_episode_key: episode.episode_key }
+      });
       return {
         room_id: room.room_id,
         episode_key: episode.episode_key,
-        open_goal_ids: episode.open_goals.map((g) => g.goal_id),
-        open_blocker_ids: episode.open_blockers.map((b) => b.blocker_id),
+        open_goal_ids: actualGoals,
+        open_blocker_ids: actualBlockers,
         wait_explained_at: nowIso,
-        reason
+        reason,
+        event_seq: seq
       };
     });
   }
@@ -7700,7 +7773,7 @@ export class TalkingStickService {
       }
 
       // Atomic commit: durable directed room_idle_check + wake queue + episode claim in ONE transaction!
-      const body = formatRoomIdleCheckBody(episode.open_goals, episode.open_blockers);
+      const body = formatRoomIdleCheckBody(episode);
       const seq = this.appendEvent({
         room_id: room.room_id,
         turn_id: room.turn_id,
@@ -7710,7 +7783,7 @@ export class TalkingStickService {
         handoff: null,
         reason: "idle_room_check",
         created_at: nowIso,
-        payload: { body, delivery_hint: "normal" }
+        payload: { body, delivery_hint: "normal", idle_episode_key: episode.episode_key }
       });
       this.queueStandbyWake(room.room_id, lead);
       this.queueNativeWake(room.room_id, lead, "message", null, seq);
@@ -7732,26 +7805,57 @@ export class TalkingStickService {
   }
 
   /**
-   * Escalates once per episode when a committed lead idle-check wake fails
-   * definitively on dispatch, without clearing woken_at or retrying the wake.
+   * Escalates once per episode ONLY when a committed lead idle-check wake
+   * definitely failed transport delivery for the exact event_seq, while the
+   * episode and wait disposition are still unchanged and the receipt remains
+   * unconsumed and uncovered by any delivery batch. Never clears woken_at or
+   * retries the wake; retires the failed check receipt so later unrelated
+   * flushes do not resend it.
    */
   recordFailedIdleWake(input: {
     room_id: string;
     episode_key: string;
+    event_seq: number;
     lead_agent_id: AgentId | null;
     now?: Date;
   }): { event_seq: number; keeper_notified: boolean } | null {
     if (!hasMapIdleWatchTable(this.db)) return null;
-    const nowIso = (input.now ?? this.now()).toISOString();
+    const now = input.now ?? this.now();
+    const nowIso = now.toISOString();
     return this.writeTransaction(() => {
       const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(input.room_id);
       if (!room || room.state === "closed" || Boolean(room.archived_at)) return null;
+      if (this.roomDown.phase(room.room_id) || this.roomMoves.source(room.room_id) || this.roomMoves.destination(room.room_id)) {
+        return null;
+      }
       const existing = this.db.prepare<[string], RoomIdleWatchRow>(
         "SELECT * FROM room_idle_watch WHERE room_id = ?"
       ).get(room.room_id);
-      if (!existing || existing.episode_key !== input.episode_key || existing.escalated_at !== null) return null;
+      if (
+        !existing ||
+        existing.episode_key !== input.episode_key ||
+        existing.woken_event_seq !== input.event_seq ||
+        existing.escalated_at !== null
+      ) {
+        return null;
+      }
       const episode = computeRoomIdleEpisode(this.db, room.room_id);
       if (episode.episode_key !== input.episode_key || episode.open_goals.length === 0) return null;
+      if (existing.wait_episode_key === episode.episode_key && episode.open_blockers.length > 0) return null;
+      if (input.lead_agent_id) {
+        const uncovered = this.db.prepare<[string, string, number], { ok: number }>(`
+          SELECT 1 AS ok
+          FROM native_event_receipts n
+          WHERE n.room_id = ? AND n.agent_id = ? AND n.event_seq = ?
+            AND n.consumed_at IS NULL
+            AND ${UNCOVERED_WAKE_RECEIPT}
+        `).get(room.room_id, input.lead_agent_id, input.event_seq);
+        if (!uncovered) return null;
+        // Retire the definitively failed check receipt so later unrelated wakes never resend it.
+        this.db.prepare(
+          "UPDATE native_event_receipts SET consumed_at = ? WHERE room_id = ? AND agent_id = ? AND event_seq = ? AND consumed_at IS NULL"
+        ).run(nowIso, room.room_id, input.lead_agent_id, input.event_seq);
+      }
       const body = formatRoomIdleEscalationBody({
         roomPath: room.canonical_path,
         reason: "wake_failed",
@@ -7781,6 +7885,56 @@ export class TalkingStickService {
       `).run(nowIso, seq, nowIso, nowIso, room.room_id);
       return { event_seq: seq, keeper_notified: hasKeeper };
     });
+  }
+
+  /**
+   * Flushes one committed `room_idle_check` wake with event-specific outcome
+   * reporting. Returns `"definite_failure"` ONLY when a delivery batch
+   * containing `event_seq` was reserved and every eligible transport returned
+   * a definite failure. Zero reservations, concurrent delivery, in-flight
+   * batches, stale retirement, and ambiguous outcomes never return
+   * `"definite_failure"`.
+   */
+  async flushIdleCheckWake(input: {
+    room_id: string;
+    agent_id: AgentId;
+    event_seq: number;
+    endpoint?: { endpoint_address: string; delivery_secret: string } | null;
+  }): Promise<IdleCheckFlushOutcome> {
+    if (input.endpoint) {
+      type PinnedTarget = {
+        address: string;
+        secret: string | null;
+        harness_session_id: string;
+        host_id: string;
+        generation: number;
+      };
+      const pinned = this.writeTransaction(() => {
+        this.retireStaleIdleCheckReceipts(input.room_id, input.agent_id, this.now());
+        return this.db.prepare<[string, string, string, string, string], PinnedTarget>(`
+          SELECT address, secret, harness_session_id, host_id, generation
+          FROM member_wake_endpoints
+          WHERE room_id = ? AND agent_id = ? AND transport = 'server'
+            AND host_id = ? AND address = ? AND secret = ?
+            AND awaiting_wait = 0 AND wake_pending = 1 AND batch_id IS NULL
+        `).get(
+          input.room_id,
+          input.agent_id,
+          this.hostId,
+          input.endpoint!.endpoint_address,
+          input.endpoint!.delivery_secret
+        );
+      });
+      if (!pinned) return "skipped";
+      const job = this.dispatchWakeWithOutcome(input.room_id, input.agent_id, pinned, input.event_seq);
+      this.wakeJobs.set(job, { room: input.room_id, agent: input.agent_id });
+      const res = await job.finally(() => this.wakeJobs.delete(job));
+      return res.outcome === "definite_failure" && !res.includesTarget ? "skipped" : res.outcome;
+    }
+    const job = this.dispatchWakeWithOutcome(input.room_id, input.agent_id, undefined, input.event_seq);
+    this.wakeJobs.set(job, { room: input.room_id, agent: input.agent_id });
+    const res = await job.finally(() => this.wakeJobs.delete(job));
+    return res.outcome === "definite_failure" && !res.includesTarget ? "skipped" : res.outcome;
   }
 
   /**
@@ -8496,6 +8650,103 @@ export class TalkingStickService {
     finish(last, transport);
   }
 
+  /**
+   * Revalidates unread `room_idle_check` receipts for `(roomId, agentId)` down
+   * to the dispatch/write fence. If the room is no longer eligible, the lead
+   * changed, the episode advanced, an explained wait was recorded, or the
+   * episode already escalated, retires ONLY those stale `room_idle_check`
+   * receipts and never touches unrelated unread receipts.
+   */
+  private retireStaleIdleCheckReceipts(
+    roomId: string,
+    agentId: AgentId,
+    now: Date,
+    onlySeqs?: ReadonlyArray<number>
+  ): number {
+    if (!hasMapIdleWatchTable(this.db)) return 0;
+    const rows = onlySeqs && onlySeqs.length > 0
+      ? this.db.prepare<[string, string, string], { event_seq: number; payload_json: string | null }>(`
+          SELECT e.event_seq, e.payload_json
+          FROM native_event_receipts n
+          JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
+          WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+            AND e.event_type = 'room_idle_check'
+            AND n.event_seq IN (SELECT value FROM json_each(?))
+        `).all(roomId, agentId, JSON.stringify(onlySeqs))
+      : this.db.prepare<[string, string], { event_seq: number; payload_json: string | null }>(`
+          SELECT e.event_seq, e.payload_json
+          FROM native_event_receipts n
+          JOIN room_events e ON e.room_id = n.room_id AND e.event_seq = n.event_seq
+          WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+            AND e.event_type = 'room_idle_check'
+            AND ${UNCOVERED_WAKE_RECEIPT}
+        `).all(roomId, agentId);
+    if (rows.length === 0) return 0;
+
+    const room = this.db.prepare<[string], PathRoomRow>("SELECT * FROM path_rooms WHERE room_id = ?").get(roomId);
+    const roomEligible = Boolean(
+      room &&
+      room.state !== "closed" &&
+      !room.archived_at &&
+      !this.roomDown.phase(roomId) &&
+      !this.roomMoves.source(roomId) &&
+      !this.roomMoves.destination(roomId)
+    );
+    const currentLead = roomEligible ? this.resolveLiaison(roomId, now) : null;
+    const episode = roomEligible ? computeRoomIdleEpisode(this.db, roomId) : null;
+    const watch = roomEligible
+      ? this.db.prepare<[string], RoomIdleWatchRow>("SELECT * FROM room_idle_watch WHERE room_id = ?").get(roomId)
+      : undefined;
+
+    const nowIso = now.toISOString();
+    let retired = 0;
+    for (const row of rows) {
+      let checkEpisodeKey: string | null = null;
+      if (row.payload_json) {
+        try {
+          const parsed = JSON.parse(row.payload_json) as { idle_episode_key?: unknown };
+          if (typeof parsed.idle_episode_key === "string") checkEpisodeKey = parsed.idle_episode_key;
+        } catch {
+          checkEpisodeKey = null;
+        }
+      }
+      const stillValid = Boolean(
+        roomEligible &&
+        currentLead === agentId &&
+        episode &&
+        episode.open_goals.length > 0 &&
+        watch &&
+        watch.woken_event_seq === row.event_seq &&
+        watch.escalated_at === null &&
+        watch.episode_key === episode.episode_key &&
+        (checkEpisodeKey === null || checkEpisodeKey === episode.episode_key) &&
+        !(watch.wait_episode_key === episode.episode_key && episode.open_blockers.length > 0)
+      );
+      if (!stillValid) {
+        const res = this.db.prepare(
+          "UPDATE native_event_receipts SET consumed_at = ? WHERE room_id = ? AND agent_id = ? AND event_seq = ? AND consumed_at IS NULL"
+        ).run(nowIso, roomId, agentId, row.event_seq);
+        if (res.changes > 0) retired += 1;
+      }
+    }
+    if (retired > 0 && !onlySeqs) {
+      const remaining = this.db.prepare<[string, string], { ok: number }>(`
+        SELECT 1 AS ok
+        FROM native_event_receipts n
+        WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL AND ${UNCOVERED_WAKE_RECEIPT}
+        LIMIT 1
+      `).get(roomId, agentId);
+      if (!remaining) {
+        this.db.prepare(`
+          UPDATE member_wake_endpoints
+          SET wake_pending = 0
+          WHERE room_id = ? AND agent_id = ? AND awaiting_wait = 0 AND batch_id IS NULL
+        `).run(roomId, agentId);
+      }
+    }
+    return retired;
+  }
+
   private async dispatchWake(
     roomId: string,
     agentId: AgentId,
@@ -8507,7 +8758,23 @@ export class TalkingStickService {
       generation: number;
     }
   ): Promise<boolean> {
+    return (await this.dispatchWakeWithOutcome(roomId, agentId, pinnedServerEndpoint)).dispatched;
+  }
+
+  private async dispatchWakeWithOutcome(
+    roomId: string,
+    agentId: AgentId,
+    pinnedServerEndpoint?: {
+      address: string;
+      secret: string | null;
+      harness_session_id: string;
+      host_id: string;
+      generation: number;
+    },
+    targetEventSeq?: number
+  ): Promise<{ dispatched: boolean; outcome: IdleCheckFlushOutcome; includesTarget: boolean }> {
     const reservation = this.writeTransaction(() => {
+      this.retireStaleIdleCheckReceipts(roomId, agentId, this.now());
       if (pinnedServerEndpoint) {
         const pinned = this.getNativeWakeEndpoint(roomId, agentId, "server");
         if (
@@ -8616,18 +8883,69 @@ export class TalkingStickService {
         sender: reason?.wake_from_agent_id ? this.describeWakeSender(roomId, reason.wake_from_agent_id) : null,
         path: this.requireRoom(roomId).canonical_path });
       const nativeText = this.prepareNativeEnvelope(roomId, agentId, undefined, batchId, managed);
-      return { endpoints, batchId, text: nativeText ?? text, wakeReason, steer, standbyGeneration: member.standby_generation, failureKey };
+      const batchRow = this.db.prepare<[string], { event_seqs_json: string }>(
+        "SELECT event_seqs_json FROM native_delivery_batches WHERE token = ?"
+      ).get(batchId);
+      const batchSeqs: number[] = batchRow ? (JSON.parse(batchRow.event_seqs_json) as number[]) : [];
+      const includesTarget = targetEventSeq !== undefined && batchSeqs.includes(targetEventSeq);
+      const idleCheckSeqs = batchSeqs.length > 0
+        ? this.db.prepare<[string, string], { event_seq: number }>(`
+            SELECT event_seq
+            FROM room_events
+            WHERE room_id = ? AND event_type = 'room_idle_check'
+              AND event_seq IN (SELECT value FROM json_each(?))
+          `).all(roomId, JSON.stringify(batchSeqs)).map((r) => r.event_seq)
+        : [];
+      return {
+        endpoints,
+        batchId,
+        text: nativeText ?? text,
+        wakeReason,
+        steer,
+        standbyGeneration: member.standby_generation,
+        failureKey,
+        includesTarget,
+        idleCheckSeqs
+      };
     });
-    if (!reservation) return false;
-    const { endpoints, batchId, text, wakeReason, steer, standbyGeneration, failureKey } = reservation;
+    if (!reservation) return { dispatched: false, outcome: "skipped", includesTarget: false };
+    const { endpoints, batchId, text, wakeReason, steer, standbyGeneration, failureKey, includesTarget, idleCheckSeqs } = reservation;
     let anyLocal = false;
     for (const endpoint of endpoints) {
       // Another wait, leave, or session replacement may have invalidated this
       // batch while a previous transport was in flight. Never fall back then.
       const current = this.getNativeWakeEndpoint(roomId, agentId, endpoint.transport);
-      if (current?.batch_id !== batchId || current.generation !== endpoint.generation) return true;
+      if (current?.batch_id !== batchId || current.generation !== endpoint.generation) {
+        return { dispatched: true, outcome: "skipped", includesTarget };
+      }
       const member = this.getMember(roomId, agentId);
-      if (!member || !this.usableNativeWakeEndpoints(roomId, member).some((row) => row.transport === endpoint.transport)) return true;
+      if (!member || !this.usableNativeWakeEndpoints(roomId, member).some((row) => row.transport === endpoint.transport)) {
+        return { dispatched: true, outcome: "skipped", includesTarget };
+      }
+      if (idleCheckSeqs.length > 0) {
+        const retiredBeforeWrite = this.writeTransaction(() => {
+          const retired = this.retireStaleIdleCheckReceipts(roomId, agentId, this.now(), idleCheckSeqs);
+          if (retired === 0) return false;
+          const remaining = Boolean(this.db.prepare(`
+            SELECT 1 FROM native_event_receipts n
+            WHERE n.room_id = ? AND n.agent_id = ? AND n.consumed_at IS NULL
+            LIMIT 1
+          `).get(roomId, agentId));
+          const changed = this.db.prepare(`
+            UPDATE member_wake_endpoints
+            SET awaiting_wait = 0, wake_pending = ?, batch_id = NULL
+            WHERE room_id = ? AND agent_id = ? AND batch_id = ?
+          `).run(remaining ? 1 : 0, roomId, agentId, batchId);
+          if (changed.changes) {
+            this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ? AND delivery_mode IS NULL AND acknowledged_at IS NULL")
+              .run(batchId);
+          }
+          return true;
+        });
+        if (retiredBeforeWrite) {
+          return { dispatched: false, outcome: "skipped", includesTarget: false };
+        }
+      }
       if (this.codexTurnActive(member) && !(steer && endpoint.transport === "codex_queue")) {
         // A prompt started after our reservation (or during a failed transport).
         // Return only our batch to pending so the Stop hook can reserve it.
@@ -8637,10 +8955,12 @@ export class TalkingStickService {
             .run(roomId, agentId, batchId);
           if (changed.changes) this.db.prepare("DELETE FROM native_delivery_batches WHERE token = ?").run(batchId);
         });
-        return true;
+        return { dispatched: true, outcome: "skipped", includesTarget };
       }
       if (endpoint.transport === "cmux" && wakeReason !== "interrupt" &&
-          !(member.wait_intent === "parked" && member.standby_transport === "cmux")) return true;
+          !(member.wait_intent === "parked" && member.standby_transport === "cmux")) {
+        return { dispatched: true, outcome: "skipped", includesTarget };
+      }
       if (steer && endpoint.transport === "codex_queue") {
         this.db.prepare("UPDATE native_delivery_batches SET delivery_mode = 'steering' WHERE token = ?").run(batchId);
         // Legacy flushers also see a held submission. They must not retry a
@@ -8665,14 +8985,18 @@ export class TalkingStickService {
         WHERE room_id = ? AND agent_id = ? AND transport = ? AND generation = ? AND batch_id = ?`
       ).run(this.now().toISOString(), storedOutcome, safeError, detail,
         roomId, agentId, endpoint.transport, endpoint.generation, batchId);
-      if (recorded.changes !== 1) return true;
+      if (recorded.changes !== 1) return { dispatched: true, outcome: "skipped", includesTarget };
       if (result.outcome === "failed" && result.local) anyLocal = true;
       if (result.outcome !== "failed") {
         this.db.prepare(`UPDATE room_members SET standby_wake_pending = 0,
           standby_delivered_at = ?, standby_last_error = ?
           WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
         ).run(this.now().toISOString(), safeError, roomId, agentId, standbyGeneration);
-        return true;
+        return {
+          dispatched: true,
+          outcome: result.outcome === "ambiguous" ? "ambiguous" : "delivered",
+          includesTarget
+        };
       }
     }
     // Every eligible transport definitely failed, so nothing reached the
@@ -8694,7 +9018,7 @@ export class TalkingStickService {
     this.db.prepare(`UPDATE room_members SET standby_last_error = 'wake_delivery_failed'
       WHERE room_id = ? AND agent_id = ? AND standby_generation = ?`
     ).run(roomId, agentId, standbyGeneration);
-    return true;
+    return { dispatched: true, outcome: "definite_failure", includesTarget };
   }
 
   // A batch whose delivery could not be confirmed (or whose sender died before

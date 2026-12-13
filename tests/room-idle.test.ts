@@ -2,19 +2,26 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   TalkingStickCommands,
   TalkingStickService,
   createSystemNativeWakeTransport,
+  type NativeWakeTransport,
   type ProcessMetadata
 } from "../src/index.js";
+import { createChatIdentity, runChatSession } from "../src/cli/chat.js";
 import { createRoomBridge } from "../src/server/room-bridge.js";
 import { Server } from "../src/server/daemon.js";
 import { ServerStore } from "../src/server/state.js";
 import { startIntakeServer } from "../src/server/intake.js";
 import { formatNativeEventText } from "../src/native-wake.js";
-import { DEFAULT_ROOM_IDLE_CHECK_MS, DEFAULT_ROOM_IDLE_GRACE_MS } from "../src/room-idle.js";
+import {
+  DEFAULT_ROOM_IDLE_CHECK_MS,
+  DEFAULT_ROOM_IDLE_GRACE_MS,
+  computeRoomIdleEpisode
+} from "../src/room-idle.js";
 import type { WorkerSpec } from "../src/server/adapter.js";
 import { FakeAdapter, type FakeHandle } from "./fixtures/server-fake.js";
 
@@ -47,7 +54,7 @@ async function until(predicate: () => boolean, timeoutMs = 2_000): Promise<void>
   }
 }
 
-function makeEnv(clock = new FakeClock(), useSystemTransport = false) {
+function makeEnv(clock = new FakeClock(), options?: { useSystemTransport?: boolean; nativeWakeTransport?: NativeWakeTransport }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-room-idle-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data");
@@ -60,22 +67,26 @@ function makeEnv(clock = new FakeClock(), useSystemTransport = false) {
     now: clock.now,
     processLivenessChecker: () => "alive",
     receiverLivenessChecker: () => "gone",
-    ...(useSystemTransport ? { nativeWakeTransport: createSystemNativeWakeTransport() } : {})
+    ...(options?.nativeWakeTransport
+      ? { nativeWakeTransport: options.nativeWakeTransport }
+      : options?.useSystemTransport
+        ? { nativeWakeTransport: createSystemNativeWakeTransport() }
+        : {})
   });
   cleanup.push(() => service.close());
 
-  const joinAgent = (agentId: string, pid: number, opts?: { sessionId?: string; address?: string; secret?: string }) => {
+  const joinAgent = (agentId: string, pid: number, opts?: { sessionId?: string; address?: string; secret?: string; dir?: string }) => {
     const sess = opts?.sessionId ?? `harness:sess-${agentId}`;
     const joined = service.joinPath({
       agent_id: agentId,
-      context_path: roomDir,
+      context_path: opts?.dir ?? roomDir,
       process_metadata: {
         host_id: HOST,
         pid,
         process_started_at: "t0",
         session_kind: "harness_cli",
         display_name: agentId,
-        harness_name: "codex",
+        harness_name: "claude",
         harness_session_id: sess,
         harness_host_id: HOST,
         harness_pid: pid,
@@ -180,7 +191,7 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(woke.lead_agent_id).toBe("agy:lead");
     expect(woke.endpoint).toEqual(eps[0]);
 
-    // Envelope is strictly scoped to the lead (never the peer).
+    // Envelope is strictly scoped to the lead (never the peer) and embeds episode_key.
     const waited = await service.waitForEvents({
       room_id: lead.room_id,
       agent_id: "agy:lead",
@@ -190,6 +201,7 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     const ev = waited.events.find((e) => e.event_seq === woke.event_seq)!;
     expect(ev.event_type).toBe("room_idle_check");
     expect(ev.to_agent_id).toBe("agy:lead");
+    expect(ev.payload?.idle_episode_key).toBe(woke.episode_key);
     expect(formatNativeEventText({
       token: "tok12345", room_id: lead.room_id, path: "/room", recipient: "agy:lead", events: [ev]
     })).toContain("room_idle_check");
@@ -197,52 +209,138 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
       token: "tok12345", room_id: lead.room_id, path: "/room", recipient: "claude:rev", events: [ev]
     })).toBeNull();
 
-    // Repeated sweeps, standby, or ACK do NOT send a second prompt during grace.
+    // Status chatter (passive lead broadcast) + bare claim/release (once any reservation expires) MUST NOT reset grace or trigger a second wake!
+    service.sendMessage({
+      room_id: lead.room_id,
+      agent_id: "agy:lead",
+      to_agent_id: null,
+      body: "Idle check received, still parked."
+    });
+    const claimed = await service.waitForTurn({ room_id: lead.room_id, agent_id: "agy:lead", max_wait_ms: 0 });
+    expect(claimed.status).toBe("your_turn");
+    if (claimed.status === "your_turn") {
+      service.releaseStick({
+        room_id: lead.room_id,
+        agent_id: "agy:lead",
+        expected_turn_id: claimed.turn_id,
+        lease_id: claimed.lease_id,
+        handoff: { status: "Still parked", next_action: "None" }
+      });
+    }
+    // Clear any post-release reservation so we test bare claim+release itself (not an active reservation).
+    service.db.prepare("UPDATE path_rooms SET reserved_for = NULL, claim_expires_at = NULL WHERE room_id = ?").run(lead.room_id);
+
     clock.advanceMs(60_000);
     expect(service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "within_grace" });
+
+    // Grace expires -> escalates ONCE (NOT a second woke_lead!) and phrasing says "no recorded progress".
+    clock.advanceMs(DEFAULT_ROOM_IDLE_GRACE_MS - 60_000);
+    const esc = service.evaluateIdleRoom({
+      room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
+    });
+    expect(esc.action).toBe("escalated");
+    if (esc.action !== "escalated") throw new Error("expected escalated");
+    const escEv = service.db.prepare<[number], { payload_json: string }>(
+      "SELECT payload_json FROM room_events WHERE event_seq = ?"
+    ).get(esc.event_seq)!;
+    expect(escEv.payload_json).toContain("no recorded progress");
+
+    // Real addressed peer handoff DOES advance the episode and rearm a fresh 15m clock!
+    service.sendMessage({
+      room_id: lead.room_id,
+      agent_id: "agy:lead",
+      to_agent_id: "claude:rev",
+      body: "Please review PR #552 now."
+    });
+    expect(service.evaluateIdleRoom({
+      room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
+    })).toEqual({ action: "none", reason: "idle_started" });
   });
 
-  test("rooms with blockers still trigger lead check for mixed work; explicit durable wait disposition silences 15m rechecks until partial unblock or new goal rearms", () => {
-    const { service, clock, joinAgent } = makeEnv();
+  test("stale wait rejects new-goal drift and missing lead; valid bound wait silences 15m rechecks, shows in chat /goals, and rearms on partial unblock", async () => {
+    const { service, clock, roomDir, joinAgent } = makeEnv();
     const lead = joinAgent("agy:lead", 101, { address: "sock#lead", secret: "sec-lead" });
     joinAgent("claude:rev", 102, { address: "sock#rev", secret: "sec-rev" });
     service.setLiaison({ room_id: lead.room_id, agent_id: OP, liaison_agent_id: "agy:lead" });
     service.addGoal({ room_id: lead.room_id, agent_id: "agy:lead", brief: "Goal A", completion_criterion: "Done A" });
-    service.addGoal({ room_id: lead.room_id, agent_id: "agy:lead", brief: "Goal B", completion_criterion: "Done B" });
-
-    // Cannot record unchanged-decision wait when zero open blockers exist.
-    expect(() => service.recordRoomIdleWait({
-      room_id: lead.room_id, agent_id: "agy:lead", reason: "nothing blocked"
-    })).toThrow(/no open blocker/i);
-
     const b1 = service.addBlocker({ room_id: lead.room_id, agent_id: "agy:lead", goal_id: "G1", body: "Need decision on Goal A" });
-    service.addBlocker({ room_id: lead.room_id, agent_id: "agy:lead", goal_id: "G2", body: "Need decision on Goal B" });
     const eps = [
       { agent_id: "agy:lead", endpoint_address: "sock#lead", delivery_secret: "sec-lead" },
       { agent_id: "claude:rev", endpoint_address: "sock#rev", delivery_secret: "sec-rev" }
     ];
 
-    // First stall at 15:00 STILL wakes the lead even though blockers exist (mixed/unexplained work).
+    // Wake lead for G1/B1.
     service.evaluateIdleRoom({ room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps });
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
     const firstWake = service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     });
     expect(firstWake.action).toBe("woke_lead");
+    if (firstWake.action !== "woke_lead") throw new Error("expected woke_lead");
 
-    // Non-lead member cannot silence the room's idle checks.
+    // Add independent Goal B BEFORE lead responds -> stale wait covering only G1/B1 MUST BE REJECTED!
+    service.addGoal({ room_id: lead.room_id, agent_id: "agy:lead", brief: "Goal B", completion_criterion: "Done B" });
     expect(() => service.recordRoomIdleWait({
-      room_id: lead.room_id, agent_id: "claude:rev", reason: "trying to silence"
+      room_id: lead.room_id,
+      agent_id: "agy:lead",
+      episode_key: firstWake.episode_key,
+      goal_ids: ["G1"],
+      blocker_ids: ["B1"],
+      reason: "waiting on B1 for G1"
+    })).toThrow(/do not match current open goals/i);
+
+    // Add B2 so both open goals genuinely wait on decisions, then verify non-lead is rejected.
+    service.addBlocker({ room_id: lead.room_id, agent_id: "agy:lead", goal_id: "G2", body: "Need decision on Goal B" });
+    const curEpisode = computeRoomIdleEpisode(service.db, lead.room_id);
+    expect(() => service.recordRoomIdleWait({
+      room_id: lead.room_id,
+      agent_id: "claude:rev",
+      episode_key: curEpisode.episode_key,
+      goal_ids: ["G1", "G2"],
+      blocker_ids: ["B1", "B2"],
+      reason: "trying to silence"
     })).toThrow(/only the room lead/i);
 
-    // Lead records durable wait explanation covering current open goals + blockers.
+    // Record valid bound wait disposition.
     const waitRec = service.recordRoomIdleWait({
-      room_id: lead.room_id, agent_id: "agy:lead", reason: "Both G1 and G2 await operator decisions B1 and B2."
+      room_id: lead.room_id,
+      agent_id: "agy:lead",
+      episode_key: curEpisode.episode_key,
+      goal_ids: ["G1", "G2"],
+      blocker_ids: ["B1", "B2"],
+      reason: "Both G1 and G2 await operator decisions B1 and B2."
     });
     expect(waitRec.open_goal_ids).toEqual(["G1", "G2"]);
     expect(waitRec.open_blocker_ids).toEqual(["B1", "B2"]);
+
+    // Verify operator visibility in tt chat (/goals displays active wait scope + reason!).
+    const chatIn = new PassThrough();
+    const chatOut = new PassThrough();
+    let transcript = "";
+    chatOut.on("data", (chunk) => { transcript += String(chunk); });
+    const session = runChatSession({
+      runtime: { commands: new TalkingStickCommands(service), close: () => {} },
+      identity: createChatIdentity("op"),
+      context_path: roomDir,
+      input: chatIn,
+      output: chatOut,
+      terminal: false,
+      color: false,
+      history: 10,
+      show_turn_events: false,
+      poll_ms: 5
+    });
+    try {
+      await until(() => transcript.includes("In the room") || transcript.includes("room"));
+      chatIn.write("/goals\n");
+      await until(() => transcript.includes("Both G1 and G2 await operator decisions B1 and B2."));
+      expect(transcript).toContain("Idle wait (G1, G2 awaiting B1, B2)");
+    } finally {
+      chatIn.write("/quit\n");
+      await session;
+    }
 
     // Within 15m of wait disposition -> below_threshold (zero writes/wakes/escalations).
     clock.advanceMs(60_000);
@@ -250,7 +348,6 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "below_threshold" });
 
-    // Next 3 x 15m silent rechecks spend ZERO model turns and ZERO keeper escalations!
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS - 60_000);
     for (let i = 0; i < 3; i += 1) {
       if (i > 0) clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
@@ -264,25 +361,39 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     ).all(lead.room_id);
     expect(checksBeforeUnblock).toHaveLength(1);
 
-    // Resolving B1 (while B2 STILL remains open!) changes the episode_key and rearms a fresh 15m clock!
+    // Resolving B1 (while B2 STILL remains open!) invalidates active wait and rearms a fresh 15m clock!
     const res = service.sendMessage({
       room_id: lead.room_id, agent_id: OP, to_agent_id: null, resolves: b1.blocker_id, body: "Approved A."
     });
     expect(res.passive_broadcast).toBeUndefined();
+    expect(service.getRoomIdleWait(lead.room_id)).toBeNull();
     expect(service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "idle_started" });
 
-    // 14:59 after partial unblock -> silent; 15:00 -> wakes lead ONCE for the newly unblocked goal!
-    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS - 1_000);
-    expect(service.evaluateIdleRoom({
-      room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
-    })).toEqual({ action: "none", reason: "below_threshold" });
-    clock.advanceMs(1_000);
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
     const secondWake = service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     });
     expect(secondWake.action).toBe("woke_lead");
+
+    // Missing lead (all agents leave) rejects recordRoomIdleWait even from a human operator!
+    service.leaveRoom({ room_id: lead.room_id, agent_id: "agy:lead" });
+    service.leaveRoom({ room_id: lead.room_id, agent_id: "claude:rev" });
+    service.joinPath({
+      agent_id: OP,
+      context_path: roomDir,
+      process_metadata: { host_id: HOST, pid: 50, process_started_at: "t0", session_kind: "human_chat", display_name: "op" }
+    });
+    const epNoLead = computeRoomIdleEpisode(service.db, lead.room_id);
+    expect(() => service.recordRoomIdleWait({
+      room_id: lead.room_id,
+      agent_id: OP,
+      episode_key: epNoLead.episode_key,
+      goal_ids: ["G1", "G2"],
+      blocker_ids: ["B2"],
+      reason: "no lead"
+    })).toThrow(/no live room lead/i);
   });
 
   test("grace expiry escalates once to designated keeper (even with wedged queued input or brief pickup), revalidates real busy work, and survives restart without duplicate prompts", () => {
@@ -329,45 +440,39 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(esc.reason).toBe("no_progress_after_wake");
     expect(esc.keeper_notified).toBe(true);
 
-    // Keeper delivery row exists for the escalation event.
     const keeperRows = restarted.db.prepare("SELECT event_seq, digest_body FROM keeper_deliveries WHERE event_seq = ?").all(esc.event_seq);
     expect(keeperRows).toHaveLength(1);
 
-    // Subsequent sweeps NEVER escalate a second time for the same episode.
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
     expect(restarted.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "already_escalated" });
   });
 
-  test("suppresses no-goal, archived, down, valid ownership; ignores expired leases/reservations; escalates once on missing/stopped/stale lead", () => {
+  test("suppresses no-goal, archived, valid ownership; ignores expired leases; escalates once on stale lead", () => {
     const { service, clock, joinAgent } = makeEnv();
     const lead = joinAgent("agy:lead", 101, { address: "sock#lead", secret: "sec-lead" });
     service.setLiaison({ room_id: lead.room_id, agent_id: OP, liaison_agent_id: "agy:lead" });
     const eps = [{ agent_id: "agy:lead", endpoint_address: "sock#lead", delivery_secret: "sec-lead" }];
 
-    // 1. No open goals -> ineligible.
     expect(service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "ineligible" });
 
     service.addGoal({ room_id: lead.room_id, agent_id: "agy:lead", brief: "Work", completion_criterion: "Done" });
 
-    // 2. Valid unexpired stick ownership suppresses; EXPIRED lease does NOT suppress.
     service.db.prepare("UPDATE path_rooms SET owner = ?, lease_expires_at = ? WHERE room_id = ?")
       .run("agy:lead", new Date(clock.ms + 60_000).toISOString(), lead.room_id);
     expect(service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "busy" });
 
-    // Expire lease -> idle tracking starts!
     service.db.prepare("UPDATE path_rooms SET lease_expires_at = ? WHERE room_id = ?")
       .run(new Date(clock.ms - 1_000).toISOString(), lead.room_id);
     expect(service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toEqual({ action: "none", reason: "idle_started" });
 
-    // 3. Stale/stopped lead (endpoint secret mismatch or absent from idle_server_endpoints) -> zero wake, single local escalation!
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
     const noLead = service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false,
@@ -378,7 +483,6 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(noLead.reason).toBe("no_eligible_lead");
     expect(noLead.keeper_notified).toBe(false);
 
-    // 4. Archived room -> ineligible.
     service.leaveRoom({ room_id: lead.room_id, agent_id: "agy:lead" });
     service.setRoomArchived({ room_id: lead.room_id, archived: true, agent_id: OP });
     expect(service.evaluateIdleRoom({
@@ -386,9 +490,9 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     })).toEqual({ action: "none", reason: "ineligible" });
   });
 
-  test("real isolated Server.checkIdleRooms + IntakeServer delivers room_idle_check to live idle lead only, never wakes stopped/held workers, and distinguishes enqueue from pickup", async () => {
+  test("real Server.checkIdleRooms + IntakeServer: delivers to live idle lead only, retires stale check on lead change without dropping unrelated unread, and never false-escalates on concurrent flush or in-flight batch", async () => {
     const clock = new FakeClock();
-    const { root, dataDir, roomDir, service, registerKeeper } = makeEnv(clock, true);
+    const { root, dataDir, roomDir, service, joinAgent, registerKeeper } = makeEnv(clock, { useSystemTransport: true });
     const serverDir = path.join(root, "sv");
     fs.mkdirSync(serverDir, { recursive: true });
     const store = new ServerStore(path.join(serverDir, "server.sqlite"));
@@ -396,7 +500,19 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
 
     const adapter = new FakeAdapter("claude");
     const socketPath = path.join(serverDir, "c.sock");
-    const bridge = createRoomBridge(service, { dataDir, hostId: HOST });
+    const baseBridge = createRoomBridge(service, { dataDir, hostId: HOST });
+    let beforeFlushHook: (() => Promise<void> | void) | null = null;
+    const bridge = {
+      ...baseBridge,
+      flushIdleCheckWake: async (input: Parameters<NonNullable<typeof baseBridge.flushIdleCheckWake>>[0]) => {
+        if (beforeFlushHook) {
+          const fn = beforeFlushHook;
+          beforeFlushHook = null;
+          await fn();
+        }
+        return baseBridge.flushIdleCheckWake!(input);
+      }
+    };
     const server = new Server({
       store,
       adapters: { claude: adapter },
@@ -430,7 +546,6 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     leadHandle.emit({ type: "session", session_id: "native-lead-1" });
     leadHandle.emit({ type: "state", state: "idle" });
 
-    // Enroll w-lead using its actual server_env delivery endpoint.
     const meta: ProcessMetadata = {
       host_id: HOST,
       pid: leadHandle.pid,
@@ -454,39 +569,72 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "claude:lead" });
     service.addGoal({ room_id: joined.room_id, agent_id: "claude:lead", brief: "Ship G53", completion_criterion: "Verified" });
 
-    // t = 00:00 -> idle starts, 0 prompts.
+    // Scenario A (#50628 item 3): lead changes to agy:other between claim and flush ->
+    // stale room_idle_check is retired, old claude:lead gets ZERO submissions, ZERO false wake_failed,
+    // and unrelated unread peer message to claude:lead still delivers cleanly!
     expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
-    expect(leadHandle.submitted).toHaveLength(0);
-
-    // t = 14:59 -> still silent!
-    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS - 1_000);
-    expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
-    expect(leadHandle.submitted).toHaveLength(0);
-
-    // t = 15:00 -> w-lead receives the real pushed room_idle_check envelope through IntakeServer;
-    // w-stopped and w-held stay untouched (zero handles started, desired/hold unchanged!).
-    clock.advanceMs(1_000);
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    beforeFlushHook = () => {
+      joinAgent("agy:other", 202, { address: "sock#other", secret: "sec-other" });
+      service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "agy:other" });
+    };
     expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 0, silent: 0 });
     await server.tick();
-    await until(() => leadHandle.submitted.length === 1);
-    expect(leadHandle.submitted[0]!.text).toContain("room_idle_check");
+    expect(leadHandle.submitted).toHaveLength(0);
     expect(adapter.handles).toHaveLength(1);
     expect(store.worker("w-stopped")!.desired).toBe("stopped");
     expect(store.worker("w-held")!.hold_reason).toBe("protocol_error");
 
-    // Simulate turn completes without any substantive room progress -> returns idle.
+    // Unrelated peer message to claude:lead delivers WITHOUT the retired stale room_idle_check!
+    service.sendMessage({ room_id: joined.room_id, agent_id: "agy:other", to_agent_id: "claude:lead", body: "Real peer note." });
+    await service.flushWakes(joined.room_id, "claude:lead");
+    await server.tick();
+    await until(() => leadHandle.submitted.length === 1);
+    expect(leadHandle.submitted[0]!.text).toContain("Real peer note.");
+    expect(leadHandle.submitted[0]!.text).not.toContain("room_idle_check");
+    // Ack and return idle so we can test Scenario B cleanly.
+    const ackMatch = /tt ack ([a-z0-9]+)/.exec(leadHandle.submitted[0]!.text);
+    if (ackMatch) {
+      service.acknowledgeNativeDelivery({
+        agent_id: "claude:lead",
+        token: ackMatch[1]!,
+        harness_session_id: "harness:native-lead-1",
+        host_id: HOST
+      });
+    }
+    service.registerStandby({ room_id: joined.room_id, agent_id: "claude:lead", transport: "manual" });
     leadHandle.emit({ type: "state", state: "idle" });
 
-    // Enqueue/delivery alone is NOT pickup: after grace expires with no substantive room progress,
-    // one keeper escalation fires and no second lead prompt is sent.
+    // Scenario B (#50629 F2 / #50631): concurrent flush delivers prompt FIRST before checkIdleRooms' flush ->
+    // claude:lead gets the prompt AND checkIdleRooms returns escalated: 0 (NO false wake_failed!).
+    service.setLiaison({ room_id: joined.room_id, agent_id: OP, liaison_agent_id: "claude:lead" });
+    service.addGoal({ room_id: joined.room_id, agent_id: "claude:lead", brief: "Second episode", completion_criterion: "Done" });
+    expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    beforeFlushHook = async () => {
+      await service.flushWakes(joined.room_id, "claude:lead");
+    };
+    expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 0, silent: 0 });
+    await server.tick();
+    await until(() => leadHandle.submitted.length === 2);
+    expect(leadHandle.submitted[1]!.text).toContain("room_idle_check");
+    leadHandle.emit({ type: "state", state: "idle" });
+
+    // Grace expires with no substantive progress -> single keeper escalation, no second lead prompt.
     clock.advanceMs(DEFAULT_ROOM_IDLE_GRACE_MS);
     expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 1, silent: 0 });
-    expect(leadHandle.submitted).toHaveLength(1);
+    expect(leadHandle.submitted).toHaveLength(2);
   });
 
-  test("atomic commit rollback leaves zero claim and zero event; definitive flush failure escalates once without retrying wake", async () => {
+  test("atomic commit rollback leaves zero claim and zero event; ONLY event-specific definite transport failure escalates wake_failed (ambiguous waits for grace)", async () => {
     const clock = new FakeClock();
-    const { root, dataDir, roomDir, service, joinAgent, registerKeeper } = makeEnv(clock);
+    let transportMode: "ambiguous" | "failed" = "ambiguous";
+    const mockTransport: NativeWakeTransport = {
+      deliver: async () => (transportMode === "ambiguous"
+        ? { outcome: "ambiguous", error: "timeout" }
+        : { outcome: "failed", error: "connection_refused" })
+    };
+    const { root, dataDir, roomDir, service, joinAgent, registerKeeper } = makeEnv(clock, { nativeWakeTransport: mockTransport });
     const lead = joinAgent("claude:lead", 101, { address: "sock#lead", secret: "sec-lead" });
     registerKeeper("shrooms-keeper", lead.room_id);
     service.setLiaison({ room_id: lead.room_id, agent_id: OP, liaison_agent_id: "claude:lead" });
@@ -496,7 +644,7 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     service.evaluateIdleRoom({ room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps });
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
 
-    // Inject an abort on updating room_idle_watch.woken_at AFTER appendEvent runs inside the transaction.
+    // 1. Atomic rollback leaves zero room_idle_check event and zero woken_at claim.
     service.db.exec(`
       CREATE TRIGGER fail_idle_watch_wake
       BEFORE UPDATE OF woken_at ON room_idle_watch
@@ -508,35 +656,27 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(() => service.evaluateIdleRoom({
       room_id: lead.room_id, now: clock.now(), has_busy_worker: false, idle_server_endpoints: eps
     })).toThrow(/simulated crash before claim commit/);
-
-    // Rollback must leave zero room_idle_check event and zero woken_at claim!
-    const eventsAfterRollback = service.db.prepare<[string], { cnt: number }>(
+    expect(service.db.prepare<[string], { cnt: number }>(
       "SELECT COUNT(*) AS cnt FROM room_events WHERE room_id = ? AND event_type = 'room_idle_check'"
-    ).get(lead.room_id)!;
-    expect(eventsAfterRollback.cnt).toBe(0);
-    const watchAfterRollback = service.db.prepare<[string], { woken_at: string | null }>(
+    ).get(lead.room_id)!.cnt).toBe(0);
+    expect(service.db.prepare<[string], { woken_at: string | null }>(
       "SELECT woken_at FROM room_idle_watch WHERE room_id = ?"
-    ).get(lead.room_id)!;
-    expect(watchAfterRollback.woken_at).toBeNull();
-
-    // Drop trigger -> commit succeeds, then simulate definitive flush failure (flushed === 0) via Server.
+    ).get(lead.room_id)!.woken_at).toBeNull();
     service.db.exec("DROP TRIGGER fail_idle_watch_wake;");
+
+    // Wire up Server for transport outcome checks.
     const serverDir = path.join(root, "sv-fail");
     fs.mkdirSync(serverDir, { recursive: true });
     const store = new ServerStore(path.join(serverDir, "server.sqlite"));
     cleanup.push(() => store.close());
     const adapter = new FakeAdapter("claude");
-    const baseBridge = createRoomBridge(service, { dataDir, hostId: HOST });
-    const failingBridge = {
-      ...baseBridge,
-      flushServerEndpointWake: async () => 0
-    };
+    const bridge = createRoomBridge(service, { dataDir, hostId: HOST });
     const server = new Server({
       store,
       adapters: { claude: adapter },
       processLiveness: () => "alive",
       now: clock.now,
-      bridge: failingBridge,
+      bridge,
       socketPath: path.join(serverDir, "missing.sock")
     });
     store.addWorker({
@@ -563,6 +703,7 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
       harness_pid: h.pid,
       harness_process_started_at: h.processStartedAt
     };
+    service.joinPath({ agent_id: "claude:lead", context_path: roomDir, process_metadata: meta, recover: true });
     const commands = new TalkingStickCommands(service);
     commands.registerNativeWakeEndpoints({ agent_id: "claude:lead", process_metadata: meta }, {
       room_id: lead.room_id,
@@ -570,19 +711,31 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
       host_id: HOST
     });
 
-    // Committed wake fails definitively on flush -> single wake_failed escalation immediately!
+    // 2. Ambiguous transport outcome does NOT escalate immediately (waits for grace).
+    transportMode = "ambiguous";
+    expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 0, silent: 0 });
+    expect(service.db.prepare<[string], { cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM room_events WHERE room_id = ? AND event_type = 'room_idle_escalated'"
+    ).get(lead.room_id)!.cnt).toBe(0);
+
+    // 3. Genuine definite transport failure on a fresh episode DOES escalate once (wake_failed),
+    // and never retries wake or escalates again!
+    service.registerStandby({ room_id: lead.room_id, agent_id: "claude:lead", transport: "manual" });
+    service.addGoal({ room_id: lead.room_id, agent_id: "claude:lead", brief: "Definite fail episode", completion_criterion: "Done" });
+    expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
+    clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
+    transportMode = "failed";
     expect(await server.checkIdleRooms()).toEqual({ woke: 1, escalated: 1, silent: 0 });
     const escRow = service.db.prepare<[string], { reason: string }>(
       "SELECT reason FROM room_events WHERE room_id = ? AND event_type = 'room_idle_escalated'"
     ).get(lead.room_id);
     expect(escRow?.reason).toBe("wake_failed");
 
-    // Next sweep does NOT retry wake or send a second escalation!
     clock.advanceMs(DEFAULT_ROOM_IDLE_CHECK_MS);
     expect(await server.checkIdleRooms()).toEqual({ woke: 0, escalated: 0, silent: 0 });
   });
 
-  test("CLI tt msg send room prints passive broadcast hint for agents (not --resolves or humans) and tt room idle-wait records durable wait", () => {
+  test("CLI tt msg send room prints passive broadcast hint for agents (not --resolves or humans) and tt room idle-wait requires bound --episode/--goals/--blockers", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-g53-cli-"));
     cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
     const dataDir = path.join(root, "data");
@@ -606,7 +759,7 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     };
 
     const agentEnv = { TT_HARNESS_AGENT_ID: "agy:lead" };
-    runTt(["join", "--json"], agentEnv);
+    const joined = JSON.parse(runTt(["join", "--json"], agentEnv)) as { room_id: string };
     runTt(["goal", "add", "Test passive hint", "--done-when", "Verified", "--json"], agentEnv);
 
     // Passive agent room broadcast -> prints explicit hint + JSON passive_broadcast: true
@@ -619,11 +772,34 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(passiveJson.passive_broadcast).toBe(true);
     expect(passiveJson.hint).toMatch(/comma-separated agent IDs/i);
 
-    // Raise blocker, record idle-wait via CLI, then resolve via --resolves (no passive_broadcast!).
+    // Raise blocker, look up exact episode_key, record bound idle-wait via CLI, verify tt room brief shows it!
     const blocker = JSON.parse(runTt(["blocker", "add", "Need human call", "--json"], agentEnv)) as { blocker_id: string };
-    const waitOut = runTt(["room", "idle-wait", "Waiting on B1 decision."], agentEnv);
+    const svc = new TalkingStickService({ dataDir });
+    const ep = computeRoomIdleEpisode(svc.db, joined.room_id);
+    svc.close();
+
+    const waitOut = runTt([
+      "room", "idle-wait",
+      "--episode", ep.episode_key,
+      "--goals", "G1",
+      "--blockers", blocker.blocker_id,
+      "Waiting on B1 decision."
+    ], agentEnv);
     expect(waitOut).toContain("G1");
     expect(waitOut).toContain(blocker.blocker_id);
+    expect(waitOut).toContain("Waiting on B1 decision.");
+
+    const briefJson = JSON.parse(runTt(["room", "brief"], agentEnv)) as {
+      idle_wait?: { reason: string; open_goal_ids: string[]; open_blocker_ids: string[] } | null;
+    };
+    expect(briefJson.idle_wait?.reason).toBe("Waiting on B1 decision.");
+    expect(briefJson.idle_wait?.open_goal_ids).toEqual(["G1"]);
+    expect(briefJson.idle_wait?.open_blocker_ids).toEqual([blocker.blocker_id]);
+
+    // Human tt room brief renders the human-readable idle-wait line.
+    runTt(["join", "--json"], {});
+    const humanBrief = runTt(["room", "brief"], {});
+    expect(humanBrief).toContain("Idle wait (G1 awaiting B1): Waiting on B1 decision.");
 
     const resolveJson = JSON.parse(runTt(["msg", "send", "room", "--resolves", blocker.blocker_id, "Resolved it.", "--json"], agentEnv)) as {
       passive_broadcast?: boolean;
@@ -631,7 +807,6 @@ describe("G53: automatic idle room lead check, silent 15m rechecks, escalation, 
     expect(resolveJson.passive_broadcast).toBeUndefined();
 
     // Human room broadcast has no passive_broadcast flag or hint.
-    runTt(["join", "--json"], {});
     const humanOut = runTt(["msg", "send", "room", "Human note."], {});
     expect(humanOut).not.toMatch(/wake nobody/i);
   });

@@ -1,7 +1,7 @@
 import os from "node:os";
 import type { HeldDelivery } from "../held-delivery.js";
 import type { TalkingStickService } from "../service.js";
-import type { EvaluateIdleRoomInput, EvaluateIdleRoomResult } from "../room-idle.js";
+import type { EvaluateIdleRoomInput, EvaluateIdleRoomResult, IdleCheckFlushOutcome } from "../room-idle.js";
 import type { ProcessMetadata } from "../types.js";
 import { readCliSessions, resolveCliSessionPath } from "../session-store.js";
 import { withImmediateTransaction } from "../db.js";
@@ -102,10 +102,10 @@ export interface RoomBridge {
   endpointMembers?(endpointAddress: string): Array<{ room_id: string; agent_id: string }>;
   /** Atomically evaluates one room for G53 continuous room-wide inactivity. */
   evaluateIdleRoom?(input: EvaluateIdleRoomInput): EvaluateIdleRoomResult;
-  /** Escalates once per episode if a committed idle-check wake fails definitively on flush. */
-  recordFailedIdleWake?(input: { room_id: string; episode_key: string; lead_agent_id: string | null; now?: Date }): { event_seq: number; keeper_notified: boolean } | null;
-  /** Flushes non-server pending wakes for one room (e.g. a native non-server lead). */
-  flushRoomWakes?(roomId: string): Promise<void>;
+  /** Escalates once per episode ONLY when a committed idle-check wake definitely failed delivery. */
+  recordFailedIdleWake?(input: { room_id: string; episode_key: string; event_seq: number; lead_agent_id: string | null; now?: Date }): { event_seq: number; keeper_notified: boolean } | null;
+  /** Flushes one committed idle-check wake with event-specific outcome reporting. */
+  flushIdleCheckWake?(input: { room_id: string; agent_id: string; event_seq: number; endpoint?: { endpoint_address: string; delivery_secret: string } | null }): Promise<IdleCheckFlushOutcome>;
   recordWorkerSteer?(input: {
     cwd: string; room_id: string | null; actor: string; keeper_alias: string | null; worker_id: string;
     outcome: SteerOutcome; how: SteerMode | null; text: string | null; request_id: string;
@@ -265,7 +265,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
     ).all(endpointAddress),
     evaluateIdleRoom: (input) => service.evaluateIdleRoom(input),
     recordFailedIdleWake: (input) => service.recordFailedIdleWake(input),
-    flushRoomWakes: async (roomId) => { await service.flushWakes(roomId); },
+    flushIdleCheckWake: (input) => service.flushIdleCheckWake(input),
     heldDelivery: (endpointAddress) => service.heldDeliveries(endpointAddress)[0] ?? null,
     claimHeldDeliveryReminder: (endpointAddress, token) => service.claimHeldDeliveryReminder(endpointAddress, token),
     recover(input) {
