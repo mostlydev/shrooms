@@ -6,6 +6,13 @@ import { PortalActions, PORTAL_ACTIONS } from "../portal/actions.js";
 import { hasHeadlessAccessAcknowledgment, HEADLESS_ACCESS_NOTICE } from "../headless-access.js";
 import { formatPortalRoomStart, parseChatRoomStartArgs, startPortalRoom } from "../portal/room-start.js";
 import { bringWorkerRoomUp } from "../server/down-room-recovery.js";
+import { formatWorkerModelChangeResult, formatWorkerModelLines } from "./server-commands.js";
+import { ServerStore, serverDatabasePath } from "../server/state.js";
+import { readServerOwnerLock } from "../server/daemon.js";
+import { systemProcessLiveness } from "../server/run.js";
+import { inspectServerState } from "../server/root.js";
+import { ARCHIVED_ROOM_WORKER_REASON } from "../server/worker-control.js";
+import { requestWorkerModelChange, type WorkerModelActionMode } from "../server/worker-model.js";
 import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
 import { formatProfileGc } from "./gc.js";
@@ -2743,6 +2750,105 @@ export async function runChatSession(
         runtime.commands.activateRoom(roomId, selfId, identity.process_metadata);
         refreshMembers();
         redraw();
+        return;
+      }
+      case "model": {
+        const tokens = args.trim() ? args.trim().split(/\s+/) : [];
+        refreshHeadless(true);
+        const here = headlessInRoom(joined);
+        if (tokens.length === 0) {
+          if (here.length === 0) {
+            print("No managed headless workers in this room.");
+            return;
+          }
+          for (const worker of here) {
+            if (worker.model) {
+              for (const line of formatWorkerModelLines(worker.worker_id, worker.model)) print(sanitizeChatText(line));
+            } else {
+              print(`${sanitizeChatText(worker.worker_id)} · model unknown`);
+            }
+          }
+          return;
+        }
+        const workerId = tokens[0]!;
+        const target = here.find((worker) => worker.worker_id === workerId);
+        if (!target) {
+          print(`No headless worker named ${sanitizeChatText(workerId)} in this room. Check /who or /model.`);
+          return;
+        }
+        if (tokens.length === 1) {
+          if (target.model) {
+            for (const line of formatWorkerModelLines(target.worker_id, target.model)) print(sanitizeChatText(line));
+          } else {
+            print(`${sanitizeChatText(target.worker_id)} · model unknown`);
+          }
+          return;
+        }
+        const modelArg = tokens[1]!;
+        const rest = tokens.slice(2);
+        const confirmed = rest.includes("--yes");
+        const modeToken = rest.find((t) => t !== "--yes");
+        let mode: WorkerModelActionMode;
+        if (modelArg === "--cancel" || modelArg === "cancel") {
+          mode = "cancel_queued";
+        } else if (!modeToken || modeToken === "next-turn" || modeToken === "next_turn") {
+          mode = "next_turn";
+        } else if (modeToken === "restart" || modeToken === "restart_same_session") {
+          mode = "restart_same_session";
+        } else if (modeToken === "fresh" || modeToken === "restart_fresh") {
+          mode = "restart_fresh";
+        } else {
+          print("Usage: /model <worker> <model|--default|--cancel> [next-turn|restart|fresh] [--yes]");
+          return;
+        }
+        if ((mode === "restart_same_session" || mode === "restart_fresh") && !confirmed) {
+          print(mode === "restart_fresh"
+            ? `Restarting ${sanitizeChatText(workerId)} into a brand-new conversation clears prior context. Re-run with --yes to confirm.`
+            : `Restarting ${sanitizeChatText(workerId)} gracefully keeps this conversation and queued work. Re-run with --yes to confirm.`);
+          return;
+        }
+        const state = inspectServerState(resolveDataDir());
+        if (state.kind !== "ready") {
+          print("! Worker state is unavailable.");
+          return;
+        }
+        const lockPath = `${state.root.dir}/owner.lock`;
+        const owner = readServerOwnerLock(lockPath);
+        if (typeof owner === "object" && systemProcessLiveness()(owner.pid, owner.process_started_at) === "alive" &&
+            !(owner.capabilities ?? []).includes("worker_model")) {
+          print("! Restart the rooms server to enable live worker model switching.");
+          return;
+        }
+        const fence = target.model?.fence;
+        if (!fence) {
+          print("! Worker model state is not ready yet. Try again.");
+          return;
+        }
+        const store = new ServerStore(serverDatabasePath(state.root.dir));
+        try {
+          const result = requestWorkerModelChange(store, {
+            worker_id: workerId,
+            model: modelArg === "--default" || modelArg === "default" || mode === "cancel_queued" ? null : modelArg,
+            mode,
+            fence,
+            request_id: `chat-${randomUUID()}`,
+            actor: selfId,
+            at: new Date().toISOString(),
+            roomCheck: () => {
+              const currentRoom = runtime.commands.getRoomState({ room_id: joined.room_id, read_only: true }).room;
+              if (currentRoom.archived_at) throw new Error(ARCHIVED_ROOM_WORKER_REASON);
+              if (currentRoom.lifecycle === "down") throw new Error("The room is down. Reopen it first.");
+            }
+          });
+          print(sanitizeChatText(formatWorkerModelChangeResult(result)));
+          refreshHeadless(true);
+          redraw();
+        } catch (error) {
+          print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          redraw();
+        } finally {
+          store.close();
+        }
         return;
       }
       case "worker": {

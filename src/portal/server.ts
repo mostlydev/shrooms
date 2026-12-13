@@ -588,7 +588,9 @@ export async function createPortalServer(options: PortalServerOptions): Promise<
           respond(actionFailure(400, "invalid_input", "Invalid JSON action body."), currentTheme);
           return;
         }
-        respond(await actions.run(actionName, parsed, allowedActionsFor(currentTheme)), currentTheme);
+        const actionReply = await actions.run(actionName, parsed, allowedActionsFor(currentTheme));
+        if (actionReply.status === 200) stream.syncNow();
+        respond(actionReply, currentTheme);
         return;
       }
 

@@ -1,0 +1,498 @@
+import { createHash } from "node:crypto";
+import { ProtocolError } from "../errors.js";
+import type { Harness, WorkerModelCatalog, WorkerModelOption, WorkerSpec } from "./adapter.js";
+import {
+  parseWorkerModelCatalog, parseWorkerModelChange,
+  type DesiredState, type GenerationRow, type GenerationState, type HoldReason,
+  type ModelChangeMode, type ServerStore, type WorkerModelChangeState, type WorkerRow
+} from "./state.js";
+
+export type WorkerModelActionMode = ModelChangeMode | "cancel_queued";
+
+export interface WorkerModelModeOption {
+  mode: ModelChangeMode;
+  label: string;
+  timing: string;
+  continuity: string;
+  enabled: boolean;
+  reason: string | null;
+  requires_confirmation: boolean;
+  warning: string | null;
+}
+
+export interface WorkerModelSnapshot {
+  worker_id: string | null;
+  configured: string | null;
+  thread: string | null;
+  thread_source: "observed" | "configured" | "unknown";
+  last_turn: string | null;
+  last_turn_source: "observed" | "rerouted" | null;
+  default_model: string | null;
+  choices: WorkerModelOption[];
+  catalog_fetched_at: string | null;
+  supported: boolean;
+  unsupported_reason: string | null;
+  modes: WorkerModelModeOption[];
+  change: WorkerModelChangeState | null;
+  fence: string | null;
+  revision: number;
+}
+
+const HARNESS_LABELS: Record<Harness, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  grok: "Grok",
+  antigravity: "Antigravity",
+  opencode: "OpenCode"
+};
+
+/** Exact single-target fence covering worker incarnation, desired version, model revision, generation and session. */
+export function workerModelFingerprint(input: {
+  worker_id: string;
+  created_at: string;
+  desired_version: number;
+  model_revision: number;
+  generation: number | null;
+  session_id: string | null;
+}): string {
+  const payload = JSON.stringify([
+    input.worker_id,
+    input.created_at,
+    input.desired_version,
+    input.model_revision,
+    input.generation,
+    input.session_id
+  ]);
+  return createHash("sha256").update(payload).digest("hex").slice(0, 24);
+}
+
+export function externalModelSnapshot(
+  reason = "External session — shrooms cannot inspect or switch its model."
+): WorkerModelSnapshot {
+  return {
+    worker_id: null,
+    configured: null,
+    thread: null,
+    thread_source: "unknown",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: null,
+    choices: [],
+    catalog_fetched_at: null,
+    supported: false,
+    unsupported_reason: reason,
+    modes: [],
+    change: null,
+    fence: null,
+    revision: 0
+  };
+}
+
+export function codexModelSwitchingSupported(): boolean {
+  return process.platform !== "win32";
+}
+
+export interface WorkerModelSnapshotInput {
+  worker_id: string;
+  harness: Harness;
+  created_at: string;
+  configured_model: string | null;
+  desired: DesiredState;
+  desired_version: number;
+  hold_reason: HoldReason | null;
+  restart_next: number;
+  model_revision: number;
+  model_change: WorkerModelChangeState | null;
+  model_catalog: WorkerModelCatalog | null;
+  generation: {
+    generation: number;
+    state: GenerationState;
+    session_id: string | null;
+    ended_at: string | null;
+    thread_model: string | null;
+    thread_model_source: "observed" | "configured" | "unknown" | null;
+    last_turn_model: string | null;
+    last_turn_model_source: "observed" | "rerouted" | null;
+  } | null;
+}
+
+function generationBusyReason(state: GenerationState | null | undefined): string | null {
+  if (!state) return null;
+  if (state === "busy" || state === "awaiting_approval") {
+    return "Worker is busy. Wait for the current turn to finish before switching models.";
+  }
+  if (state === "starting" || state === "retrying") {
+    return "Worker is still starting. Wait until it is idle before switching models.";
+  }
+  if (state === "disconnected" || state === "unknown") {
+    return "Worker state is ambiguous. Wait for it to settle before switching models.";
+  }
+  if (state === "auth_required" || state === "wrong_auth_mode") {
+    return "Worker needs sign-in before switching models.";
+  }
+  return null;
+}
+
+export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): WorkerModelSnapshot {
+  const liveGen = input.generation && input.generation.ended_at === null ? input.generation : null;
+  const observedThread = liveGen?.thread_model ?? null;
+  const thread = observedThread ?? input.configured_model ?? null;
+  const thread_source: "observed" | "configured" | "unknown" = observedThread
+    ? (liveGen?.thread_model_source ?? "observed")
+    : input.configured_model ? "configured" : "unknown";
+  const last_turn = liveGen?.last_turn_model ?? null;
+  const last_turn_source = last_turn ? (liveGen?.last_turn_model_source ?? "observed") : null;
+  const catalog = input.model_catalog;
+  const fence = workerModelFingerprint({
+    worker_id: input.worker_id,
+    created_at: input.created_at,
+    desired_version: input.desired_version,
+    model_revision: input.model_revision,
+    generation: input.generation?.generation ?? null,
+    session_id: input.generation?.session_id ?? null
+  });
+
+  if (input.harness !== "codex" || !codexModelSwitchingSupported()) {
+    const label = HARNESS_LABELS[input.harness] ?? input.harness;
+    return {
+      worker_id: input.worker_id,
+      configured: input.configured_model,
+      thread,
+      thread_source,
+      last_turn,
+      last_turn_source,
+      default_model: catalog?.default_model ?? null,
+      choices: catalog?.models ?? [],
+      catalog_fetched_at: catalog?.fetched_at ?? null,
+      supported: false,
+      unsupported_reason: input.harness === "codex"
+        ? "Managed Codex model switching is unavailable on this platform."
+        : `Live model switching for ${label} is not supported yet.`,
+      modes: [],
+      change: input.model_change,
+      fence,
+      revision: input.model_revision
+    };
+  }
+
+  const running = input.desired === "running" && liveGen !== null;
+  const stopped = input.desired !== "running" && liveGen === null;
+  let globalBlock: string | null = null;
+  if (input.restart_next) globalBlock = "Worker is already restarting.";
+  else if (input.model_change?.status === "applying") globalBlock = "A model change is already being applied. Wait for it to settle.";
+  else if (input.hold_reason) globalBlock = "Resolve the worker hold before switching models.";
+  else if (liveGen) globalBlock = generationBusyReason(liveGen.state);
+  else if (input.desired === "running") globalBlock = "Worker is starting. Wait until it is idle before switching models.";
+
+  const nextTurnReason = globalBlock;
+  const sameSessionReason = globalBlock
+    ?? (!running ? "Worker is not running. Use next start instead." : null)
+    ?? (!liveGen?.session_id ? "No resumable session id yet." : null);
+  const freshReason = globalBlock
+    ?? (!running ? "Worker is not running. Use next start instead." : null);
+
+  const modes: WorkerModelModeOption[] = [
+    {
+      mode: "next_turn",
+      label: stopped ? "Next start" : "Next turn",
+      timing: stopped ? "Applies when the worker starts" : "Applies on the next turn",
+      continuity: stopped ? "Keeps saved conversation" : "Keeps this session · no restart",
+      enabled: nextTurnReason === null,
+      reason: nextTurnReason,
+      requires_confirmation: false,
+      warning: null
+    },
+    {
+      mode: "restart_same_session",
+      label: "Restart (same session)",
+      timing: "Graceful restart now",
+      continuity: "Keeps this conversation and queued work",
+      enabled: sameSessionReason === null,
+      reason: sameSessionReason,
+      requires_confirmation: true,
+      warning: null
+    },
+    {
+      mode: "restart_fresh",
+      label: "New session",
+      timing: "Restart into a new session now",
+      continuity: "Starts a brand-new conversation",
+      enabled: freshReason === null,
+      reason: freshReason,
+      requires_confirmation: true,
+      warning: "Starts a brand-new conversation and clears prior session context."
+    }
+  ];
+
+  return {
+    worker_id: input.worker_id,
+    configured: input.configured_model,
+    thread,
+    thread_source,
+    last_turn,
+    last_turn_source,
+    default_model: catalog?.default_model ?? null,
+    choices: catalog?.models ?? [],
+    catalog_fetched_at: catalog?.fetched_at ?? null,
+    supported: true,
+    unsupported_reason: null,
+    modes,
+    change: input.model_change,
+    fence,
+    revision: input.model_revision
+  };
+}
+
+export interface RequestWorkerModelChangeInput {
+  worker_id: string;
+  /** Target model id, or null to reset to the harness default. Ignored when mode is "cancel_queued". */
+  model: string | null;
+  mode: WorkerModelActionMode;
+  /** Exact fence token from the inspected snapshot, or null only for CLI direct invocation that builds its own fence right before calling. */
+  fence: string;
+  request_id: string;
+  actor: string;
+  at: string;
+  roomCheck?: (cwd: string) => void;
+}
+
+export interface RequestWorkerModelChangeResult {
+  worker_id: string;
+  mode: WorkerModelActionMode;
+  change: WorkerModelChangeState | null;
+  configured_model: string | null;
+  desired_version: number;
+  model_revision: number;
+  restart_pending: boolean;
+  fence: string;
+}
+
+function validateModelName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128 || /[\r\n\t\0]/.test(trimmed) || /\s/.test(trimmed)) {
+    throw new ProtocolError("invalid_input", "Model name must be a non-empty identifier without whitespace.");
+  }
+  return trimmed;
+}
+
+function liveGenerationForWorker(store: ServerStore, workerId: string): GenerationRow | null {
+  const latest = store.latestGeneration(workerId);
+  return latest && latest.ended_at === null ? latest : null;
+}
+
+export function requestWorkerModelChange(
+  store: ServerStore,
+  input: RequestWorkerModelChangeInput
+): RequestWorkerModelChangeResult {
+  return store.transaction(() => {
+    const worker: WorkerRow | null = store.worker(input.worker_id);
+    if (!worker) throw new ProtocolError("invalid_input", `No worker named ${input.worker_id}.`);
+    const latest = store.latestGeneration(input.worker_id);
+    const currentFence = workerModelFingerprint({
+      worker_id: worker.worker_id,
+      created_at: worker.created_at,
+      desired_version: worker.desired_version,
+      model_revision: worker.model_revision,
+      generation: latest?.generation ?? null,
+      session_id: latest?.session_id ?? null
+    });
+    if (input.fence !== currentFence) {
+      throw new ProtocolError("target_active", "The worker changed since you opened it. Refresh and try again.");
+    }
+
+    const spec = JSON.parse(worker.spec_json) as WorkerSpec;
+    if (spec.harness !== "codex" || !codexModelSwitchingSupported()) {
+      const label = HARNESS_LABELS[spec.harness] ?? spec.harness;
+      throw new ProtocolError("unsupported", spec.harness === "codex"
+        ? "Managed Codex model switching is unavailable on this platform."
+        : `Live model switching for ${label} is not supported yet.`);
+    }
+
+    input.roomCheck?.(spec.cwd);
+
+    const existingChange = parseWorkerModelChange(worker.model_change_json);
+    const catalog = parseWorkerModelCatalog(worker.model_catalog_json);
+    const liveGen = liveGenerationForWorker(store, input.worker_id);
+
+    if (input.mode === "cancel_queued") {
+      if (existingChange?.status === "applying") {
+        throw new ProtocolError("worker_busy", "This model change is already being applied and can no longer be cancelled.");
+      }
+      if (!existingChange || existingChange.status !== "queued" || existingChange.mode !== "next_turn") {
+        throw new ProtocolError("target_active", "There is no queued next-turn model change to cancel.");
+      }
+      if (liveGen) {
+        const busy = generationBusyReason(liveGen.state);
+        if (busy) throw new ProtocolError("worker_busy", busy);
+      }
+      const revertedSpec: WorkerSpec = { ...spec };
+      if (existingChange.previous_model) revertedSpec.model = existingChange.previous_model;
+      else delete revertedSpec.model;
+      const nextRevision = worker.model_revision + 1;
+      store.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = NULL, model_revision = ? WHERE worker_id = ?")
+        .run(JSON.stringify(revertedSpec), nextRevision, worker.worker_id);
+      store.audit(input.at, input.actor, "worker_model_cancelled", worker.worker_id, {
+        request_id: input.request_id,
+        cancelled_request_id: existingChange.request_id,
+        reverted_to: existingChange.previous_model
+      });
+      return {
+        worker_id: worker.worker_id,
+        mode: "cancel_queued",
+        change: null,
+        configured_model: revertedSpec.model ?? null,
+        desired_version: worker.desired_version,
+        model_revision: nextRevision,
+        restart_pending: Boolean(worker.restart_next),
+        fence: workerModelFingerprint({
+          worker_id: worker.worker_id,
+          created_at: worker.created_at,
+          desired_version: worker.desired_version,
+          model_revision: nextRevision,
+          generation: latest?.generation ?? null,
+          session_id: latest?.session_id ?? null
+        })
+      };
+    }
+
+    if (worker.restart_next) {
+      throw new ProtocolError("target_active", "Worker is already restarting.");
+    }
+    if (existingChange?.status === "applying") {
+      throw new ProtocolError("worker_busy", "A model change is already being applied. Wait for it to settle.");
+    }
+    if (worker.hold_reason) {
+      throw new ProtocolError("target_active", "Resolve the worker hold before switching models.");
+    }
+    if (liveGen) {
+      const busy = generationBusyReason(liveGen.state);
+      if (busy) throw new ProtocolError("worker_busy", busy);
+    } else if (worker.desired === "running") {
+      throw new ProtocolError("worker_busy", "Worker is still starting. Wait until it is idle before switching models.");
+    }
+
+    const running = worker.desired === "running" && liveGen !== null;
+    if ((input.mode === "restart_same_session" || input.mode === "restart_fresh") && !running) {
+      throw new ProtocolError("target_active", "Worker is not running. Use next-turn/next-start to set its model while stopped.");
+    }
+    if (input.mode === "restart_same_session" && !liveGen?.session_id) {
+      throw new ProtocolError("target_active", "Worker has no resumable session id yet.");
+    }
+
+    const requestedModel = input.model === null ? null : validateModelName(input.model);
+    if (requestedModel !== null) {
+      if (!catalog || catalog.models.length === 0) {
+        throw new ProtocolError(
+          "invalid_input",
+          "Cannot switch to an explicit model until the worker's live Codex model list is discovered."
+        );
+      }
+      const known = catalog.models.some((entry) => entry.id === requestedModel);
+      if (!known) {
+        throw new ProtocolError("invalid_input", `Model "${requestedModel}" is not in this worker's verified Codex model list.`);
+      }
+    }
+
+    let targetModel: string | null = requestedModel;
+    if (requestedModel === null) {
+      // Never send null blindly when resetting an existing thread: Codex preserves
+      // a thread's persisted model unless an explicit effective default is sent.
+      const effectiveDefault = catalog?.default_model ?? null;
+      if (effectiveDefault) {
+        targetModel = effectiveDefault;
+      } else if (input.mode !== "restart_fresh") {
+        throw new ProtocolError(
+          "invalid_input",
+          "Cannot reset to default until the harness default model is verified from its live catalog."
+        );
+      }
+    }
+
+    // Preserve the original baseline when replacing an unapplied queued or failed change
+    // so A -> B -> C -> cancel always restores A rather than unobserved B.
+    const previousModel = existingChange && (existingChange.status === "queued" || existingChange.status === "failed")
+      ? existingChange.previous_model
+      : (spec.model ?? null);
+    const currentObserved = liveGen?.thread_model ?? null;
+    if (
+      input.mode === "next_turn" &&
+      running &&
+      existingChange?.status !== "queued" &&
+      targetModel !== null &&
+      currentObserved === targetModel &&
+      (spec.model ?? null) === requestedModel
+    ) {
+      throw new ProtocolError("invalid_input", `Worker is already using ${targetModel}.`);
+    }
+
+    const nextSpec: WorkerSpec = { ...spec };
+    if (requestedModel) nextSpec.model = requestedModel;
+    else delete nextSpec.model;
+
+    const nextRevision = worker.model_revision + 1;
+    const needsRestart = input.mode === "restart_same_session" || input.mode === "restart_fresh";
+    const nextDesiredVersion = needsRestart ? worker.desired_version + 1 : worker.desired_version;
+    const change: WorkerModelChangeState = {
+      request_id: input.request_id,
+      revision: nextRevision,
+      mode: input.mode,
+      requested_model: requestedModel,
+      target_model: targetModel,
+      previous_model: previousModel,
+      status: needsRestart ? "applying" : "queued",
+      error: null,
+      actor: input.actor,
+      requested_at: input.at,
+      updated_at: input.at,
+      applied_generation: null,
+      applying_phase: needsRestart ? "startup" : null,
+      applying_generation: null,
+      applying_turn_id: null
+    };
+
+    if (needsRestart) {
+      store.db.prepare(`UPDATE workers
+        SET spec_json = ?, model_change_json = ?, model_revision = ?,
+            desired_version = ?, restart_next = 1, fresh_next = ?, next_start_at = NULL
+        WHERE worker_id = ?`).run(
+        JSON.stringify(nextSpec),
+        JSON.stringify(change),
+        nextRevision,
+        nextDesiredVersion,
+        input.mode === "restart_fresh" ? 1 : 0,
+        worker.worker_id
+      );
+    } else {
+      store.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = ?, model_revision = ? WHERE worker_id = ?")
+        .run(JSON.stringify(nextSpec), JSON.stringify(change), nextRevision, worker.worker_id);
+    }
+
+    store.audit(input.at, input.actor, "worker_model_change", worker.worker_id, {
+      request_id: input.request_id,
+      mode: input.mode,
+      requested_model: requestedModel,
+      target_model: targetModel,
+      previous_model: previousModel,
+      desired_version: nextDesiredVersion,
+      model_revision: nextRevision
+    });
+
+    return {
+      worker_id: worker.worker_id,
+      mode: input.mode,
+      change,
+      configured_model: nextSpec.model ?? null,
+      desired_version: nextDesiredVersion,
+      model_revision: nextRevision,
+      restart_pending: needsRestart,
+      fence: workerModelFingerprint({
+        worker_id: worker.worker_id,
+        created_at: worker.created_at,
+        desired_version: nextDesiredVersion,
+        model_revision: nextRevision,
+        generation: latest?.generation ?? null,
+        session_id: latest?.session_id ?? null
+      })
+    };
+  });
+}

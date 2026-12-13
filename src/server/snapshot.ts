@@ -14,7 +14,8 @@ import { holdsSeat, LATEST_PANE_HANDOFF_SQL, parsePaneHandoff } from "./pane-han
 import { inspectServerState } from "./root.js";
 import { serverPaths, systemProcessLiveness } from "./run.js";
 import { longToolOverdue, queuedInputOverdue } from "./worker-attention.js";
-import { MEMBERSHIP_STOP_REASON_SQL, WAITING_INPUT_FILTER, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
+import { MEMBERSHIP_STOP_REASON_SQL, parseWorkerModelCatalog, parseWorkerModelChange, WAITING_INPUT_FILTER, type DesiredState, type GenerationState, type HoldReason } from "./state.js";
+import { buildWorkerModelSnapshot } from "./worker-model.js";
 
 interface WorkerStatusRow {
   worker_id: string;
@@ -26,6 +27,9 @@ interface WorkerStatusRow {
   next_start_at: string | null;
   restart_next: number;
   hold_boot_count: number;
+  model_revision: number;
+  model_change_json: string | null;
+  model_catalog_json: string | null;
   stop_reason: string | null;
   pane_handoff_json: string | null;
   generation: number | null;
@@ -42,6 +46,10 @@ interface WorkerStatusRow {
   tool_started_at: string | null;
   tool_notice_ms: number | null;
   queue_notice_ms: number | null;
+  thread_model: string | null;
+  thread_model_source: "observed" | "configured" | "unknown" | null;
+  last_turn_model: string | null;
+  last_turn_model_source: "observed" | "rerouted" | null;
   oldest_queued_at: string | null;
   exit_json: string | null;
   queued_inputs: number;
@@ -73,8 +81,11 @@ export interface WorkerTurnStatus {
 export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   // A reader can be newer than the server that last opened this database;
   // until that server migrates it, nobody has counted held startups.
-  const bootCount = db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('workers')").all()
-    .some((column) => column.name === "hold_boot_count") ? "w.hold_boot_count" : "0";
+  const workerColumns = new Set(db.prepare<[], { name: string }>("SELECT name FROM pragma_table_info('workers')").all().map((column) => column.name));
+  const bootCount = workerColumns.has("hold_boot_count") ? "w.hold_boot_count" : "0";
+  const workerModelColumns = workerColumns.has("model_revision") && workerColumns.has("model_change_json") && workerColumns.has("model_catalog_json")
+    ? "w.model_revision, w.model_change_json, w.model_catalog_json"
+    : "0 AS model_revision, NULL AS model_change_json, NULL AS model_catalog_json";
   // Read-only callers can still open a server database that has not been migrated.
   const columns = new Set(db.prepare<[], { name: string }>("PRAGMA table_info(generations)").all().map(row => row.name));
   const turnColumns = columns.has("turn_phase") && columns.has("turn_started_at")
@@ -82,6 +93,9 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   const attentionColumns = columns.has("tool_started_at")
     ? `g.tool_started_at, g.tool_notice_ms, g.queue_notice_ms, ${columns.has("last_progress_at") ? "g.last_progress_at" : "g.last_model_activity_at AS last_progress_at"}`
     : "NULL AS tool_started_at, NULL AS tool_notice_ms, NULL AS queue_notice_ms, NULL AS last_progress_at";
+  const genModelColumns = columns.has("thread_model") && columns.has("last_turn_model")
+    ? "g.thread_model, g.thread_model_source, g.last_turn_model, g.last_turn_model_source"
+    : "NULL AS thread_model, NULL AS thread_model_source, NULL AS last_turn_model, NULL AS last_turn_model_source";
   const steerCount = db.prepare<[], { name: string }>("PRAGMA table_info(control_requests)").all()
     .some(column => column.name === "steer_text")
     ? `(SELECT COUNT(*) FROM control_requests c WHERE c.worker_id = w.worker_id AND c.kind IN ('steer', 'ack_reminder')
@@ -93,9 +107,9 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
   // committed view, even while the server is changing them.
   const rows = db.prepare<[], WorkerStatusRow>(`
     SELECT w.worker_id, w.spec_json, w.created_at, w.desired, w.desired_version, w.hold_reason, w.next_start_at, w.restart_next,
-           ${bootCount} AS hold_boot_count,
+           ${bootCount} AS hold_boot_count, ${workerModelColumns},
            g.generation, g.state AS generation_state, g.pid, g.process_started_at, g.session_id,
-           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns},
+           g.started_at, g.ended_at, g.last_model_activity_at, ${turnColumns}, ${attentionColumns}, ${genModelColumns},
            g.exit_json,
            CASE WHEN w.desired != 'running' THEN ${MEMBERSHIP_STOP_REASON_SQL} END AS stop_reason,
            CASE WHEN w.desired != 'running' THEN ${LATEST_PANE_HANDOFF_SQL} END AS pane_handoff_json,
@@ -213,14 +227,40 @@ export function readServerWorkers(db: SqliteDatabase, now = Date.now()) {
       ...(turn && queuedInputOverdue(row.oldest_queued_at, row.last_progress_at ?? row.last_model_activity_at, row.queue_notice_ms, now)
         ? { overdue_queue_at: row.oldest_queued_at! } : {}),
       uncertain_inputs: row.uncertain_inputs,
-      denied_requests: row.denied_requests
+      denied_requests: row.denied_requests,
+      model: buildWorkerModelSnapshot({
+        worker_id: row.worker_id,
+        harness: spec.harness,
+        created_at: row.created_at,
+        configured_model: spec.model ?? null,
+        desired: row.desired,
+        desired_version: row.desired_version,
+        hold_reason: effectiveHold,
+        restart_next: row.restart_next,
+        model_revision: row.model_revision ?? 0,
+        model_change: parseWorkerModelChange(row.model_change_json),
+        model_catalog: parseWorkerModelCatalog(row.model_catalog_json),
+        generation: row.generation === null ? null : {
+          generation: row.generation,
+          state: row.generation_state!,
+          session_id: row.session_id,
+          ended_at: row.ended_at,
+          thread_model: row.thread_model,
+          thread_model_source: row.thread_model_source,
+          last_turn_model: row.last_turn_model,
+          last_turn_model_source: row.last_turn_model_source
+        }
+      })
     };
   });
 }
 
-export type ServerWorkerStatus = ReturnType<typeof readServerWorkers>[number] & { down_room_id?: string; can_bring_room_up?: true;
+export type ServerWorkerStatus = Omit<ReturnType<typeof readServerWorkers>[number], "model"> & {
+  model?: ReturnType<typeof buildWorkerModelSnapshot>;
+  down_room_id?: string; can_bring_room_up?: true;
   /** An idle worker's delivery that it never acknowledged, with unread work held behind it. */
-  held_delivery?: { token: string; since: string | null; unread: number; room_id: string; agent_id: string } };
+  held_delivery?: { token: string; since: string | null; unread: number; room_id: string; agent_id: string };
+};
 
 /** Marks each idle live generation whose last delivery is unacknowledged while newer work waits. */
 export function withHeldDeliveries<T extends Pick<ServerWorkerStatus, "worker_id" | "desired" | "hold_reason" | "generation" | "queued_inputs">>(

@@ -5,7 +5,64 @@ import { openSqlite, type SqliteDatabase } from "../sqlite.js";
 import { withImmediateTransaction } from "../db.js";
 import { hasSharedGeneration, sharingGenerations } from "./membership-gc.js";
 import { censusServerHistory, emptyServerHistoryCounts, HISTORY_PRUNE_BATCH, pruneServerHistoryBatch, RECENT_APPROVALS_SHOWN, addHistoryCount, type ServerHistoryPruneResult, type ServerHistoryTable, emptyServerHistoryResult } from "./history.js";
-import type { InputMode, InputOutcome, InterruptOutcome, TurnPhase, WorkerSpec } from "./adapter.js";
+import type { InputMode, InputOutcome, InterruptOutcome, TurnPhase, WorkerModelCatalog, WorkerSpec } from "./adapter.js";
+
+export type ModelChangeMode = "next_turn" | "restart_same_session" | "restart_fresh";
+export type ModelChangeStatus = "queued" | "applying" | "applied" | "failed";
+
+export interface WorkerModelChangeState {
+  request_id: string;
+  revision: number;
+  mode: ModelChangeMode;
+  /** Requested model id, or null when resetting to the harness default. */
+  requested_model: string | null;
+  /** Concrete model id sent to the harness (including the proved effective default on reset). */
+  target_model: string | null;
+  /** Previous configured spec.model before this change, for honest rollback/audit. */
+  previous_model: string | null;
+  status: ModelChangeStatus;
+  error: string | null;
+  actor: string;
+  requested_at: string;
+  updated_at: string;
+  applied_generation: number | null;
+  /** Distinguishes startup/restart applying from a claimed live next-turn override. */
+  applying_phase?: "startup" | "turn" | null;
+  /** Generation currently applying this change. */
+  applying_generation?: number | null;
+  /** Native turn id once bound for an in-flight next-turn override. */
+  applying_turn_id?: string | null;
+  /** Which harness observation confirmed an applied change. */
+  applied_evidence?: "turn" | "thread_settings" | "startup" | null;
+}
+
+export function parseWorkerModelChange(raw: string | null | undefined): WorkerModelChangeState | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<WorkerModelChangeState>;
+    if (!parsed || typeof parsed !== "object" || typeof parsed.request_id !== "string" || typeof parsed.mode !== "string" || typeof parsed.status !== "string") {
+      return null;
+    }
+    return parsed as WorkerModelChangeState;
+  } catch {
+    return null;
+  }
+}
+
+export function parseWorkerModelCatalog(raw: string | null | undefined): WorkerModelCatalog | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<WorkerModelCatalog>;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.models)) return null;
+    return {
+      models: parsed.models,
+      default_model: typeof parsed.default_model === "string" ? parsed.default_model : null,
+      fetched_at: typeof parsed.fetched_at === "string" ? parsed.fetched_at : ""
+    };
+  } catch {
+    return null;
+  }
+}
 
 // The server's durable desired and observed state, in its own database
 // beside the room database, so room migrations never depend on it.
@@ -45,6 +102,12 @@ export interface WorkerRow {
   restart_next: number;
   /** Server startups this worker has stayed held across; 0 whenever it is not held. */
   hold_boot_count: number;
+  /** Monotonic revision incremented on each model change intent or settlement. */
+  model_revision: number;
+  /** Latest model switch intent and lifecycle state (JSON-encoded WorkerModelChangeState). */
+  model_change_json: string | null;
+  /** Latest live harness-discovered model catalog (JSON-encoded WorkerModelCatalog). */
+  model_catalog_json: string | null;
 }
 
 export interface KeeperSessionRow {
@@ -92,6 +155,12 @@ export interface GenerationRow {
   tool_notice_ms: number | null;
   queue_notice_ms: number | null;
   delivery_token_hash: string | null;
+  /** Harness-reported model on the thread/session (never inferred as executed turn telemetry). */
+  thread_model: string | null;
+  thread_model_source: "observed" | "configured" | "unknown" | null;
+  /** Harness-observed model of the last executed turn in this generation. */
+  last_turn_model: string | null;
+  last_turn_model_source: "observed" | "rerouted" | null;
 }
 
 /** A room departure retires this generation's conversation across later pause/stop requests. */
@@ -353,6 +422,16 @@ const MIGRATIONS: Array<{ id: number; up: string }> = [{
   // Fences a held-delivery ack steer to its exact unacknowledged delivery token until dispatch.
   id: 14,
   up: `ALTER TABLE control_requests ADD COLUMN held_delivery_token TEXT;`
+}, {
+  // Per-worker model observation, discovered catalog, and fenced model-change lifecycle.
+  id: 15,
+  up: `ALTER TABLE workers ADD COLUMN model_revision INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE workers ADD COLUMN model_change_json TEXT;
+  ALTER TABLE workers ADD COLUMN model_catalog_json TEXT;
+  ALTER TABLE generations ADD COLUMN thread_model TEXT;
+  ALTER TABLE generations ADD COLUMN thread_model_source TEXT;
+  ALTER TABLE generations ADD COLUMN last_turn_model TEXT;
+  ALTER TABLE generations ADD COLUMN last_turn_model_source TEXT;`
 }];
 
 export function serverDatabasePath(dataDir: string): string {
@@ -742,7 +821,7 @@ export class ServerStore {
     return (this.latestGeneration(workerId)?.generation ?? 0) + 1;
   }
 
-  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash">
+  recordGeneration(row: Omit<GenerationRow, "ended_at" | "exit_json" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "delivery_token_hash" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">
     & { delivery_token_hash?: string | null }): void {
     this.db.prepare(`INSERT INTO generations (worker_id, generation, pid, process_started_at, pgid, session_id, state, started_at,
       delivery_token_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.worker_id, row.generation, row.pid, row.process_started_at,
@@ -750,12 +829,113 @@ export class ServerStore {
   }
 
   updateGeneration(workerId: string, generation: number, fields: Partial<Pick<GenerationRow,
-    "session_id" | "state" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid">>): void {
+    "session_id" | "state" | "last_model_activity_at" | "last_progress_at" | "turn_started_at" | "turn_phase" | "tool_started_at" | "tool_notice_ms" | "queue_notice_ms" | "pid" | "process_started_at" | "pgid" | "thread_model" | "thread_model_source" | "last_turn_model" | "last_turn_model_source">>): void {
     const entries = Object.entries(fields);
     if (!entries.length) return;
     this.db.prepare(`UPDATE generations SET ${entries.map(([key]) => `${key} = ?`).join(", ")}
       WHERE worker_id = ? AND generation = ? AND ended_at IS NULL`)
       .run(...entries.map(([, value]) => value as string | number | null), workerId, generation);
+  }
+
+  updateWorkerModelCatalog(workerId: string, catalog: WorkerModelCatalog): void {
+    this.db.prepare("UPDATE workers SET model_catalog_json = ? WHERE worker_id = ?")
+      .run(JSON.stringify(catalog), workerId);
+  }
+
+  updateWorkerModelChange(workerId: string, change: WorkerModelChangeState | null, nextSpec?: WorkerSpec): void {
+    if (nextSpec) {
+      this.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
+        .run(JSON.stringify(nextSpec), change ? JSON.stringify(change) : null, workerId);
+    } else {
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
+        .run(change ? JSON.stringify(change) : null, workerId);
+    }
+  }
+
+  /**
+   * Atomically claims a queued next-turn model change right before dispatch so
+   * concurrent cancel_queued or replacement requests cannot race an in-flight
+   * override already on the wire.
+   */
+  claimQueuedNextTurnModel(
+    workerId: string,
+    generation: number,
+    phase: "startup" | "turn",
+    at: string
+  ): WorkerModelChangeState | null {
+    return this.transaction(() => {
+      const worker = this.worker(workerId);
+      const change = parseWorkerModelChange(worker?.model_change_json);
+      if (!worker || !change || change.mode !== "next_turn" || change.status !== "queued") return null;
+      const nextRevision = worker.model_revision + 1;
+      const claimed: WorkerModelChangeState = {
+        ...change,
+        revision: nextRevision,
+        status: "applying",
+        updated_at: at,
+        applying_phase: phase,
+        applying_generation: generation,
+        applying_turn_id: null
+      };
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = ? WHERE worker_id = ?")
+        .run(JSON.stringify(claimed), nextRevision, workerId);
+      return claimed;
+    });
+  }
+
+  /**
+   * Releases a claimed next-turn model change back to queued ONLY if the turn
+   * submit was provably unsent (rejected locally before writing) and no native
+   * turn id was bound.
+   */
+  unclaimQueuedNextTurnModel(workerId: string, requestId: string, at: string): boolean {
+    return this.transaction(() => {
+      const worker = this.worker(workerId);
+      const change = parseWorkerModelChange(worker?.model_change_json);
+      if (
+        !worker || !change ||
+        change.request_id !== requestId ||
+        change.mode !== "next_turn" ||
+        change.status !== "applying" ||
+        change.applying_phase !== "turn" ||
+        change.applying_turn_id
+      ) {
+        return false;
+      }
+      const nextRevision = worker.model_revision + 1;
+      const restored: WorkerModelChangeState = {
+        ...change,
+        revision: nextRevision,
+        status: "queued",
+        updated_at: at,
+        applying_phase: null,
+        applying_generation: null,
+        applying_turn_id: null
+      };
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = ? WHERE worker_id = ?")
+        .run(JSON.stringify(restored), nextRevision, workerId);
+      return true;
+    });
+  }
+
+  /** Records the exact native turn id executing a claimed next-turn model change. */
+  bindApplyingModelTurn(workerId: string, generation: number, nativeTurnId: string): void {
+    this.transaction(() => {
+      const worker = this.worker(workerId);
+      const change = parseWorkerModelChange(worker?.model_change_json);
+      if (
+        !worker || !change ||
+        change.status !== "applying" ||
+        change.applying_phase !== "turn" ||
+        change.applying_generation !== generation ||
+        change.applying_turn_id
+      ) {
+        return;
+      }
+      const bound: WorkerModelChangeState = { ...change, applying_turn_id: nativeTurnId };
+      this.db.prepare("UPDATE workers SET model_change_json = ? WHERE worker_id = ?")
+        .run(JSON.stringify(bound), workerId);
+    });
   }
 
   /**

@@ -50,6 +50,7 @@ export interface HeadlessWorker {
   room_id: string | null;
   /** The member its live process joined as, or null when it hasn't joined. */
   agent_id: string | null;
+  model?: ServerWorkerStatus["model"];
   state: string;
   held: HoldReason | null;
   desired?: DesiredState;
@@ -393,6 +394,7 @@ export function routeHeadlessWorkers(snapshot: ServerSnapshot, lookups: Headless
       ...room,
       open_path: worker.cwd,
       agent_id: member?.agent_id ?? null,
+      ...(worker.model ? { model: worker.model } : {}),
       ...stateInfo,
       desired: worker.desired,
       folder_missing: worker.folder_missing,

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createProcessEvidence } from "../../server-process-evidence.js";
 import { createSystemProcessInspector } from "../../process-utils.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
-import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type ApprovalRefusal, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, WorkerSpec } from "../adapter.js";
+import { AuthModeError, StartProtocolError, TransientStartError, WorkerExecutableError, type ApprovalRefusal, type Capabilities, type HarnessAdapter, InputMode, InputOutcome, type InterruptOutcome, SpawnedProcess, WorkerEvent, WorkerHandle, type WorkerModelCatalog, type WorkerModelOption, WorkerSpec } from "../adapter.js";
 import { spawnManagedProcess, UnsentInputError, workerEnvironment, type ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
 
@@ -189,7 +189,10 @@ export class CodexAdapter implements HarnessAdapter {
   constructor(private readonly options: CodexAdapterOptions = {}) {}
   capabilities(): Capabilities {
     const supported = process.platform !== "win32";
-    return { prompt: supported, steer: supported, resume: supported, interrupt: supported, approvals: supported };
+    return {
+      prompt: supported, steer: supported, resume: supported, interrupt: supported, approvals: supported,
+      ...(supported ? { model_switch: "next_turn" as const } : {})
+    };
   }
   async start(spec: WorkerSpec, generation: number, onSpawn: (process: SpawnedProcess) => void,
     signal?: AbortSignal): Promise<WorkerHandle> {
@@ -260,6 +263,10 @@ class CodexHandle implements WorkerHandle {
   private disconnected = false;
   private resumeFailed = false;
   private reloading: Promise<boolean> | null = null;
+  private threadModel: string | null = null;
+  private pendingNextTurnModel: string | null = null;
+  private turnModels = new Map<string, { model: string; source: "observed" | "rerouted" }>();
+  private seenTurns = new Set<string>();
   readonly generation: number;
   constructor(private readonly spec: WorkerSpec, generation: number, private readonly options: CodexAdapterOptions,
     private readonly bindSession?: (session: string) => void) {
@@ -298,6 +305,62 @@ class CodexHandle implements WorkerHandle {
     if (await this.checkAuthentication() === "wrong") {
       throw new AuthModeError("wrong_auth_mode", "Codex is not signed in with a ChatGPT subscription; headless workers never use an API key or another provider.");
     }
+    // Discover the live model catalog asynchronously so startup never blocks on model/list.
+    void this.fetchModelCatalog().then((catalog) => {
+      if (!this.closed && (catalog.models.length > 0 || catalog.default_model !== null)) {
+        this.emit({ type: "model", catalog });
+      }
+    }).catch(() => { /* Older app-server or stub without model/list leaves catalog empty. */ });
+  }
+
+  setNextTurnModel(model: string | null): void {
+    this.pendingNextTurnModel = model;
+  }
+
+  async refreshModelCatalog(): Promise<WorkerModelCatalog> {
+    const catalog = await this.fetchModelCatalog();
+    this.emit({ type: "model", catalog });
+    return catalog;
+  }
+
+  private async fetchModelCatalog(): Promise<WorkerModelCatalog> {
+    const timeout = this.options.requestTimeoutMs ?? 10_000;
+    const models: WorkerModelOption[] = [];
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+      const page = await this.rpc.request("model/list", { cursor, limit: 50, includeHidden: false }, timeout);
+      const data = Array.isArray(page.data) ? page.data : [];
+      for (const entry of data) {
+        const item = object(entry);
+        const id = typeof item.model === "string" && item.model.trim()
+          ? item.model.trim()
+          : typeof item.id === "string" && item.id.trim() ? item.id.trim() : null;
+        if (!id || item.hidden === true || seen.has(id)) continue;
+        seen.add(id);
+        models.push({
+          id,
+          label: typeof item.displayName === "string" && item.displayName.trim() ? item.displayName.trim() : id,
+          ...(typeof item.description === "string" && item.description.trim() ? { description: item.description.trim().slice(0, 160) } : {}),
+          ...(item.isDefault === true ? { is_default: true } : {})
+        });
+      }
+      const next = typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    let configDefault: string | null = null;
+    try {
+      const cfg = await this.rpc.request("config/read", { cwd: this.spec.cwd }, Math.min(timeout, 3_000));
+      const configured = object(cfg.config).model;
+      if (typeof configured === "string" && configured.trim()) configDefault = configured.trim();
+    } catch { /* Older app-server or stub without config/read falls back to model/list isDefault. */ }
+    const listedDefault = models.find((m) => m.is_default)?.id ?? null;
+    return {
+      models,
+      default_model: configDefault ?? listedDefault,
+      fetched_at: new Date().toISOString()
+    };
   }
 
   private async openThread(resume?: string): Promise<void> {
@@ -307,10 +370,11 @@ class CodexHandle implements WorkerHandle {
     const dataDir = this.spec.server_env?.TALKING_STICK_DATA_DIR;
     const config: Json = { "sandbox_workspace_write.network_access": false };
     if (permissions.sandbox === "workspace-write" && dataDir) config["sandbox_workspace_write.writable_roots"] = [path.resolve(dataDir)];
+    const requestedModel = this.spec.model_override ?? this.spec.model;
     const result = await this.rpc.request(resume ? "thread/resume" : "thread/start", {
       ...(resume ? { threadId: resume, excludeTurns: true } : {}),
       cwd: this.spec.cwd, sandbox: permissions.sandbox, approvalPolicy: permissions.approval, config,
-      ...(this.spec.model ? { model: this.spec.model } : {}),
+      ...(requestedModel ? { model: requestedModel } : {}),
       developerInstructions: "You are a managed shrooms worker. Use the rooms skill for coordination. " +
         "Never change approval or permission settings, adopt another session, or repeat unconfirmed side effects after a crash." }, timeout);
     const thread = object(result.thread);
@@ -332,6 +396,15 @@ class CodexHandle implements WorkerHandle {
     this.bindSession?.(thread.id);
     this.thread = thread.id;
     this.emit({ type: "session", session_id: this.thread });
+    const observedModel = typeof result.model === "string" && result.model.trim()
+      ? result.model.trim()
+      : typeof thread.model === "string" && thread.model.trim() ? thread.model.trim() : null;
+    this.threadModel = observedModel;
+    this.emit({
+      type: "model",
+      thread_model: observedModel,
+      thread_model_source: observedModel ? "observed" : "unknown"
+    });
   }
 
   /**
@@ -383,6 +456,14 @@ class CodexHandle implements WorkerHandle {
       detail: turnDetail(tool, text) });
   }
 
+  private recordSeenTurn(id: string): void {
+    this.seenTurns.add(id);
+    if (this.seenTurns.size > 128) this.seenTurns.delete(this.seenTurns.values().next().value!);
+  }
+  private recordTurnModel(id: string, entry: { model: string; source: "observed" | "rerouted" }): void {
+    this.turnModels.set(id, entry);
+    if (this.turnModels.size > 64) this.turnModels.delete(this.turnModels.keys().next().value!);
+  }
   private notification(message: Json): void {
     const method = message.method as string;
     const params = object(message.params);
@@ -391,22 +472,70 @@ class CodexHandle implements WorkerHandle {
     }
     if (params.threadId !== this.thread) return;
     if (method === "turn/started") {
-      const id = object(params.turn).id;
+      const turn = object(params.turn);
+      const id = turn.id;
       if (typeof id === "string") {
         this.turn = id;
+        this.recordSeenTurn(id);
+        const explicitModel = typeof turn.model === "string" && turn.model.trim() ? turn.model.trim() : null;
+        if (explicitModel && !this.turnModels.has(id)) {
+          this.recordTurnModel(id, { model: explicitModel, source: "observed" });
+        }
         this.emit({ type: "turn_started", native_turn_id: id, ...(this.inputStarting ? { input_id: this.inputStarting } : {}) });
       }
     } else if (method === "turn/completed") {
       const turn = object(params.turn);
       if (typeof turn.id !== "string") return;
+      const alreadyCompleted = this.completed.has(turn.id);
+      const isMatchingTurn = !alreadyCompleted && (
+        this.turn === turn.id ||
+        (this.turn === null && this.inputStarting !== null && !this.seenTurns.has(turn.id))
+      );
       const outcome = turn.status === "completed" ? "success" : turn.status === "interrupted" ? "interrupted" : "error";
       this.completed.set(turn.id, outcome);
       if (this.completed.size > 64) this.completed.delete(this.completed.keys().next().value!);
+      this.recordSeenTurn(turn.id);
       if (this.turn === turn.id) this.turn = null;
+      const recorded = this.turnModels.get(turn.id) ?? null;
+      this.turnModels.delete(turn.id);
       for (const resolve of this.turnEnds.get(turn.id) ?? []) resolve(outcome);
       this.turnEnds.delete(turn.id);
-      this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
+      if (isMatchingTurn && outcome === "success") {
+        const explicitModel = typeof turn.model === "string" && turn.model.trim() ? turn.model.trim() : null;
+        const evidence = recorded ?? (explicitModel ? { model: explicitModel, source: "observed" as const } : null);
+        if (evidence) {
+          this.emit({ type: "model", last_turn_model: evidence.model, last_turn_model_source: evidence.source });
+        } else {
+          // Clear stale last-turn evidence when a newer turn succeeds without
+          // correlated per-turn model evidence.
+          this.emit({ type: "model", last_turn_model: null, last_turn_model_source: null });
+        }
+      }
+      if (!alreadyCompleted) {
+        this.emit({ type: "turn_completed", native_turn_id: turn.id, outcome });
+      }
       if (authenticationError(turn.error)) { this.authRequired = true; this.emit({ type: "state", state: "auth_required" }); }
+    } else if (method === "thread/settings/updated") {
+      const updatedModel = object(params.threadSettings).model;
+      if (typeof updatedModel === "string" && updatedModel.trim()) {
+        const normalized = updatedModel.trim();
+        this.threadModel = normalized;
+        // thread/settings/updated supports Thread model only, never last-turn proof.
+        this.emit({ type: "model", thread_model: normalized, thread_model_source: "observed" });
+      }
+    } else if (method === "model/rerouted") {
+      const turnId = typeof params.turnId === "string" ? params.turnId.trim() : "";
+      const toModel = typeof params.toModel === "string" ? params.toModel.trim() : "";
+      if (turnId && toModel && !this.completed.has(turnId)) {
+        const matchesActive = this.turn !== null
+          ? turnId === this.turn
+          : (this.inputStarting !== null && !this.seenTurns.has(turnId));
+        if (matchesActive) {
+          // Defer publishing until matching turn/completed so late/non-active
+          // reroutes cannot leak or settle before completion.
+          this.recordTurnModel(turnId, { model: toModel, source: "rerouted" });
+        }
+      }
     } else if (method === "serverRequest/resolved" && (typeof params.requestId === "number" || typeof params.requestId === "string")) {
       const key = nativeKey(params.requestId);
       this.pendingApprovals.delete(key);
@@ -454,16 +583,20 @@ class CodexHandle implements WorkerHandle {
         (input.mode === "steer" && !this.turn) || (input.mode === "start_turn" && this.turn)) return "rejected";
     if (this.inputStarting) return "rejected";
     const target = this.turn;
+    const nextTurnModel = input.mode === "start_turn" ? this.pendingNextTurnModel : null;
+    if (input.mode === "start_turn") this.pendingNextTurnModel = null;
     this.inputStarting = input.input_id;
     try {
       const result = await this.rpc.request(input.mode === "steer" ? "turn/steer" : "turn/start", {
         threadId: this.thread, input: [{ type: "text", text: input.text }], clientUserMessageId: input.input_id,
-        ...(input.mode === "steer" ? { expectedTurnId: target } : {}) }, this.options.requestTimeoutMs ?? 10_000,
+        ...(input.mode === "steer" ? { expectedTurnId: target } : {}),
+        ...(nextTurnModel ? { model: nextTurnModel } : {}) }, this.options.requestTimeoutMs ?? 10_000,
       () => this.emit({ type: "input", input_id: input.input_id, outcome: "written" }));
       const id = input.mode === "steer" ? result.turnId : object(result.turn).id;
       if (typeof id !== "string" || (target && id !== target)) return "uncertain";
       if (!this.completed.has(id) && this.turn !== id) {
         this.turn = id;
+        this.recordSeenTurn(id);
         this.emit({ type: "turn_started", native_turn_id: id, input_id: input.input_id });
       }
       this.emit({ type: "input", input_id: input.input_id, outcome: "accepted", native_turn_id: id });

@@ -12,6 +12,7 @@ import { TalkingStickService } from "./service.js";
 import { openSqlite } from "./sqlite.js";
 import { holdAction, isAuthHold, type StaleReason } from "./server/hold-remedy.js";
 import { folderMissing, readServerSnapshot, snapshotProblem, type ServerSnapshot, type ServerWorkerStatus } from "./server/snapshot.js";
+import { externalModelSnapshot } from "./server/worker-model.js";
 import { routeHeadlessWorkers } from "./cli/chat-server.js";
 import { roomShortName } from "./cli/room-selector.js";
 import { HUMAN_CHAT_SESSION_KIND, type GetRoomStateResult, type RoomBlocker, type RoomGoal, type RoomMember } from "./types.js";
@@ -306,17 +307,18 @@ function buildRoomData(service: TalkingStickService, server: ServerSnapshot, ava
           `Stop and remove ${member.display_name || shortMemberLabel(member.agent_id)}`,
           "This stops the worker, interrupting any work in progress, then removes it from this room."));
         }
-        return { ...agent, menu };
+        return { ...agent, menu, model: record.model ?? externalModelSnapshot() };
       }
       const menu = member && !service.isManagedRoomMember(member)
         ? [menuItem("member.remove", { room_id: room.room_id, agent_id: member.agent_id, joined_at: member.joined_at },
           "Remove from room", null, `Remove ${member.display_name || agent.harness} from room`,
           "Removing this member does not stop the agent. To stop it, exit the agent session in the terminal or app where it was started.")] : [];
-      return { ...agent, menu };
+      return { ...agent, menu, model: externalModelSnapshot() };
     });
     const managementWorkers = records.filter(worker => !shownWorkers.has(worker.worker_id)).map(worker => ({
       id: worker.worker_id, harness: worker.harness, desired: worker.desired,
-      menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning)
+      menu: workerManagementMenu(room.room_id, worker, { lifecycle: room.lifecycle, move: read.move }, daemonRunning),
+      ...(worker.model ? { model: worker.model } : {})
     }));
     const workersUnavailable = server.kind !== "none" && server.kind !== "ready";
     const name = roomShortName(room);
@@ -578,10 +580,13 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
     }),
     keepers: (service?.listKeepers({ conversationTokens: true }) ?? []).map(keeper => {
       const run = serverRun.get(keeper.alias);
+      const keeperWorker = run && server.kind === "ready"
+        ? server.workers.find(entry => entry.worker_id === run.worker_id) : undefined;
       return {
         alias: keeper.alias, inbox: keeper.conversation_inbox ?? null, harness: keeper.harness, reachable: keeper.reachable,
         rooms: keeper.rooms.map(room => room.room_id), sets: keeper.sets,
         ...(run ? { server: serverKeeperView(run) } : {}),
+        model: keeperWorker?.model ?? externalModelSnapshot("External keeper — shrooms cannot inspect or switch its model."),
         menu: [
           ...keeper.rooms.flatMap(room => {
             const visible = rooms.find(entry => entry.id === room.room_id);
@@ -636,7 +641,8 @@ export function buildPortalSnapshot(service: TalkingStickService | null, server:
             ? `${DOWN_ROOM_WORKER_REASON} Bring room up: ${downRoomRecoveryCommand(worker.worker_id)}`
             : DOWN_ROOM_WORKER_REASON
           : routedWorker?.remedy ?? worker.start_remedy ?? null,
-        generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs
+        generation_state: worker.generation?.state ?? null, queued_inputs: worker.queued_inputs,
+        ...(worker.model ? { model: worker.model } : {})
       };
     }),
     workers_problem: snapshotProblem(server)

@@ -278,7 +278,13 @@ describe("controls", () => {
         worker_id: "w1", harness: "claude", cwd, desired: "running", desired_version: 1,
         hold_reason: null, next_start_at: null, queued_inputs: 0, waiting_steers: 0, oldest_queued_at: null, uncertain_inputs: 0, denied_requests: 0,
         folder_missing: false, hold_boot_count: 0, stale: false, stale_reason: null,
-        generation: { generation: 1, state: "idle", pid: 12, session_id: "session", started_at: "started", ended_at: null, last_model_activity_at: null }
+        generation: { generation: 1, state: "idle", pid: 12, session_id: "session", started_at: "started", ended_at: null, last_model_activity_at: null },
+        model: {
+          worker_id: "w1", configured: null, thread: null, thread_source: "unknown",
+          last_turn: null, last_turn_source: null, default_model: null, choices: [], catalog_fetched_at: null,
+          supported: false, unsupported_reason: "Live model switching for Claude is not supported yet.",
+          modes: [], change: null, fence: expect.any(String), revision: 0
+        }
       }],
       recent_requests: [],
       update: { server_build: null, installed_build: expect.any(Object), prepared: null, last: null }
