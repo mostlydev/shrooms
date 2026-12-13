@@ -6949,11 +6949,31 @@
       var kickItem = member && list(member.menu).find(function (item) { return item.action === "member.remove"; });
       if (!kickItem) { say("Use the member's menu (⋯) to stop or remove managed workers."); return; }
       if (!kickItem.enabled) { say(kickItem.reason || "That member cannot be removed."); return; }
-      // Always honor confirmation parity with the member menu (never bypass confirm: true).
-      clear();
+      // Always honor confirmation parity with the member menu (never bypass confirm: true or overwrite pending/retry state).
       var mTarget = { kind: "member", room: room.id, id: member.id, label: Portal.memberLabel(member, room) };
       var mKey = managementKey(mTarget);
       var confirmKey = kickItem.action + "|" + JSON.stringify(kickItem.args);
+      var existingView = ui.managementViews.get(mKey);
+      if (existingView && existingView.pending) {
+        ui.completions = [];
+        ui.completionDismissed = true;
+        renderCompletions();
+        ui.manage = { target: mTarget, opener: "compose", focusKey: "compose-body", x: 48, y: 120, dx: 0, dy: 0 };
+        renderManagement();
+        say("Removal is already in progress.");
+        return;
+      }
+      if (existingView && existingView.retry) {
+        clear();
+        ui.manage = { target: mTarget, opener: "compose", focusKey: "compose-body", x: 48, y: 120, dx: 0, dy: 0 };
+        renderManagement();
+        if (!focusKey("manage:" + mKey + ":cancel")) {
+          var retryBtn = managementBox.querySelector ? managementBox.querySelector("button:not(:disabled)") : null;
+          if (retryBtn && typeof retryBtn.focus === "function") retryBtn.focus();
+        }
+        return;
+      }
+      clear();
       ui.managementViews.set(mKey, {
         confirm: confirmKey,
         note: typeof kickItem.note === "string" ? kickItem.note : ""

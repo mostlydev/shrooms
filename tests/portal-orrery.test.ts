@@ -7050,6 +7050,7 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   pressEsc();
 
   // Re-open /kick claude on the rejoined member and explicitly confirm -> sends exact new joined_at + confirmed: true!
+  // 5a. While pending: Escape and re-running /kick claude reopens the disabled pending menu with ZERO duplicate dispatch.
   t.type("/kick claude");
   await t.submit();
   const newConfirmKey = `manage:${kickKey}:member.remove|${JSON.stringify({ room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew })}`;
@@ -7060,7 +7061,52 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
     args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew },
     options: { confirmed: true }
   });
-  await t.answer({ ok: true, result: { removed: true } });
+  pressEsc();
+  expect(manageBox().hidden).toBe(true);
+  t.type("/kick claude");
+  await t.submit();
+  expect(manageBox().hidden).toBe(false);
+  expect(t.byKey(newConfirmKey)!.disabled).toBe(true);
+  expect(reason.textContent).toContain("already in progress");
+  await t.click(t.byKey(newConfirmKey)!);
+  expect(t.calls).toHaveLength(4);
+
+  // 5b. Uncertain outcome (retry: true, request_id) -> Escape -> /kick claude reopens explicit Retry reusing original requestId!
+  await t.answer({ ok: false, retry: true, request_id: "orig-kick-1", code: "unreachable", message: "Lost contact" });
+  pressEsc();
+  expect(manageBox().hidden).toBe(true);
+  t.type("/kick claude");
+  await t.submit();
+  expect(manageBox().hidden).toBe(false);
+  const retryRemoveBtn = t.byKey(newConfirmKey)!;
+  expect(retryRemoveBtn.textContent).toBe("Retry Remove");
+  expect(t.dom.document.activeElement).toBe(t.byKey(`manage:${kickKey}:cancel`));
+  expect(t.calls).toHaveLength(4);
+  await t.click(retryRemoveBtn);
+  expect(t.calls).toHaveLength(5);
+  expect(t.calls[4]).toMatchObject({
+    name: "member.remove",
+    args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedNew },
+    options: { confirmed: true, requestId: "orig-kick-1" }
+  });
+
+  // 5c. Uncertain outcome again -> Escape -> joined_at drifts -> /kick claude invalidates stale retry without silently confirming replacement!
+  await t.answer({ ok: false, retry: true, request_id: "orig-kick-2", code: "unreachable", message: "Lost contact" });
+  pressEsc();
+  const joinedThird = minutesAgo(0);
+  const rejoinedThird = {
+    ...externalRemovable,
+    since: joinedThird,
+    menu: [{ action: "member.remove", args: { room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedThird }, label: "Remove", effect: "Remove claude", enabled: true }]
+  };
+  await t.pushFrame("room", { ...snap.rooms[0]!, agents: [managedAgent, rejoinedThird, disabledRemovable] });
+  t.type("/kick claude");
+  await t.submit();
+  const thirdBtnKey = `manage:${kickKey}:member.remove|${JSON.stringify({ room_id: "room-a", agent_id: "claude:22222222", joined_at: joinedThird })}`;
+  expect(t.byKey(thirdBtnKey)!.textContent).toBe("Remove");
+  expect(t.byKey(`manage:${kickKey}:cancel`)).toBeUndefined();
+  expect(t.calls).toHaveLength(5);
+  pressEsc();
 
   // ── 6. Keeper sheet boundaries: /help works locally; /bottom, /invite, /restore, /kick refuse with zero dispatch ──
   await t.click(t.byKey("orbit:keeper-one")!);
