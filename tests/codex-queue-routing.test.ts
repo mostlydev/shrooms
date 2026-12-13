@@ -113,9 +113,9 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
     expect(page.items[0].text).toContain("Sensitive blocker");
     expect(page.items[3].text).toContain("Sensitive reply");
     expect(f.argv()).toHaveLength(2);
+    const expectedHint = "[tt] Run tt keeper inbox --json. If empty, do nothing. Read and ack each new item once. [/tt]";
     for (const argv of f.argv()) {
-      expect(argv).toEqual(["queue", "--thread", thread, "--message",
-        "Shrooms keeper inbox changed. Run tt keeper inbox --json. If empty, take no action. Read and acknowledge each new item once. On older versions check room briefs and request replies."]);
+      expect(argv).toEqual(["queue", "--thread", thread, "--message", expectedHint]);
     }
     expect(f.requests.filter(r => r.method === "thread/queue/start")).toHaveLength(status === "idle" ? 2 : 0);
     for (const item of page.items) {
@@ -127,6 +127,10 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
     expect(service.keeperInboxCatchUp(keeper)).toEqual({ items: [], has_more: false });
     await service.flushWakes();
     expect(f.argv()).toHaveLength(2);
+    // A later reply after acknowledgement still emits the same compact hint (no suppressed future wake).
+    await service.replyToRequestAndWake({ agent_id: "agy:member", request_id, body: "Follow-up reply" });
+    expect(f.argv()).toHaveLength(3);
+    expect(f.argv()[2]).toEqual(["queue", "--thread", thread, "--message", expectedHint]);
     expect(f.requests.some(r => ["thread/resume", "turn/steer", "thread/queue/delete", "thread/queue/update"].includes(r.method))).toBe(false);
   });
 });
