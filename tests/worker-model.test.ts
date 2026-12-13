@@ -2583,9 +2583,20 @@ test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog,
   expect(genericChatLine).toContain("Startup protocol request rejected (session/set_model)");
   expect(genericChatLine).toContain("Check tt server status and logs");
 
-  // 4e. Repeated server boots (hold_boot_count >= 2) MUST NOT append `remove` via staleRemedy on marked pin_unavailable holds,
-  //     while unrelated stale holds keep their existing staleRemedy!
+  // 4e. Repeated server boots (hold_boot_count >= 2) MUST NOT append `remove` via staleRemedy on marked pin_unavailable holds
+  //     across rendered `tt server status`, chat, set-status, and portal, while unrelated stale holds keep their existing staleRemedy!
   store.db.prepare("UPDATE workers SET hold_boot_count = 3 WHERE worker_id IN ('w-pin-empty', 'w-agy-boot-match-then-mismatch')").run();
+  statusChunks.length = 0;
+  await runCli(["server", "status"]);
+  const staleStatusOut = statusChunks.join("");
+  const stalePinBlock = staleStatusOut.slice(staleStatusOut.indexOf("w-pin-empty"), staleStatusOut.indexOf("w-pin-omitted"));
+  expect(stalePinBlock).toContain('Configured model "grok-4.6" is unavailable');
+  expect(stalePinBlock).toContain("tt server resume w-pin-empty");
+  expect(stalePinBlock).not.toMatch(/\bremove\b/i);
+  const staleGenericBlock = staleStatusOut.slice(staleStatusOut.indexOf("w-agy-boot-match-then-mismatch"), staleStatusOut.indexOf("w-agy-boot-mismatch-then-match"));
+  expect(staleGenericBlock).toContain("next:");
+  expect(staleGenericBlock).toContain("remove");
+
   const staleServerSnap = readServerSnapshot(dataDir);
   const staleRouted = routeHeadlessWorkers(staleServerSnap, {
     membersForSession: () => [],
