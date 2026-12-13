@@ -1150,3 +1150,39 @@ test("connected portal.js drops deleted rows on empty GET, merges monotonically 
   await load2;
   expect(conn.state.traffic).toEqual([]);
 });
+
+test("Orrery polish pins non-duplicated unknown Keeper label, snippet Escape close, cap-seat glide lockstep, and keeper-picker help", () => {
+  const themeJs = fs.readFileSync(path.resolve(process.cwd(), "themes/orrery/theme.js"), "utf8");
+  const themeCss = fs.readFileSync(path.resolve(process.cwd(), "themes/orrery/theme.css"), "utf8");
+  const pickerHelp = fs.readFileSync(path.resolve(process.cwd(), "scripts/try/keeper-picker.sh"), "utf8");
+
+  // 1. trafficEndpointText must not double-prefix unknown legacy "Keeper" labels.
+  const fnMatch = /function trafficEndpointText\(endpoint\) \{[\s\S]*?\n  \}/.exec(themeJs);
+  expect(fnMatch).toBeTruthy();
+  const trafficEndpointText = vm.runInNewContext(`(${fnMatch![0]})`) as (e: unknown) => string;
+  expect(trafficEndpointText({ kind: "keeper", alias: null, label: "Keeper" })).toBe("Keeper");
+  expect(trafficEndpointText({ kind: "keeper", alias: "atlas", label: "atlas" })).toBe("Keeper atlas");
+  expect(trafficEndpointText({ kind: "room", label: "infra" })).toBe("Room infra");
+  expect(trafficEndpointText({ kind: "room", label: "Room" })).toBe("Room");
+
+  // 2. Snippet dialog closes on Escape directly (even from search input) without leaking.
+  expect(themeJs).toMatch(/dialog\.addEventListener\("keydown"[\s\S]*?event\.key === "Escape"[\s\S]*?dialog\.close\(\)/);
+
+  // 3. cap-seats and map-alert glide with room-orb and keep CSS glide vars.
+  expect(themeJs).toContain("prepGlide(seats, from, toX, toY);");
+  expect(themeJs).toContain("prepGlide(marker, from, toX, toY);");
+  expect(themeCss).toContain(".cap-seats.is-glide-prep");
+  expect(themeCss).toContain(".map-alert.is-glide-prep");
+  expect(themeCss).toContain("calc(-50% + var(--glide-x, 0px))");
+  expect(themeCss).toContain("calc(var(--orb-d) * .38 - 17px + var(--glide-x, 0px))");
+  expect(themeCss).toContain("calc(var(--orb-d) * -.38 - 17px + var(--glide-x, 0px))");
+
+  // 4. Traffic panel uses high-contrast parchment surface with dynamic dock clearance.
+  expect(themeCss).toMatch(/\.traffic-panel \{[\s\S]*?top: var\(--traffic-top, 64px\);[\s\S]*?bottom: var\(--traffic-bottom, 16px\);[\s\S]*?background: #f5f3ec;/);
+
+  // 5. scripts/try/keeper-picker.sh help documents impact preview, visible-only y confirm, Esc, and clipped resize.
+  expect(pickerHelp).toContain("Enter opens the impact preview");
+  expect(pickerHelp).toContain("Only pressing y while the complete preview is visible");
+  expect(pickerHelp).toContain("Esc cancels");
+  expect(pickerHelp).toContain("40x10");
+});

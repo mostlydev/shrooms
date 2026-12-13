@@ -2861,9 +2861,7 @@
     ui.memberOrders.forEach(function (_, id) { if (!roomById(id)) ui.memberOrders.delete(id); });
     ui.alerts = attentionByRoom();
     renderNeeds();
-    if (ui.visit && viewport().w < 900) {
-      body.style.setProperty("--decision-height", px(dockEl.getBoundingClientRect?.().height || 0));
-    }
+    syncDockClearance();
     ui.fleetArea = fleetArea();
     ui.area = freeArea();
     renderStage(ui.fleetArea);
@@ -2880,6 +2878,31 @@
       focusKey(previous);
       restoreCaret(previous, caret);
     }
+  }
+
+  function syncDockClearance() {
+    var vp = viewport();
+    var dockRect = dockEl && !dockEl.hidden && typeof dockEl.getBoundingClientRect === "function"
+      ? dockEl.getBoundingClientRect()
+      : null;
+    if (ui.visit && vp.w < 900) {
+      body.style.setProperty("--decision-height", px(dockRect ? dockRect.height || 0 : 0));
+    }
+    var topBarEl = typeof doc.querySelector === "function" ? doc.querySelector(".top-bar") : null;
+    var topBarRect = topBarEl && typeof topBarEl.getBoundingClientRect === "function"
+      ? topBarEl.getBoundingClientRect()
+      : null;
+    var topClear = vp.w >= 900 && topBarRect && topBarRect.bottom > 0
+      ? Math.max(64, Math.ceil(topBarRect.bottom + 10))
+      : 64;
+    var bottomClear = 16;
+    if (vp.w >= 900 && dockRect && dockRect.height > 0 && dockRect.bottom > 0) {
+      var aboveDock = Math.max(16, Math.ceil(vp.h - dockRect.top + 12));
+      var maxClear = Math.max(16, vp.h - topClear - 120);
+      bottomClear = Math.min(aboveDock, maxClear);
+    }
+    body.style.setProperty("--traffic-top", px(topClear));
+    body.style.setProperty("--traffic-bottom", px(bottomClear));
   }
 
   // One entry per room. The dock owns all action arguments, drafts and confirmations.
@@ -3417,7 +3440,8 @@
   }
 
   function roomSummary(room, counts) {
-    var parts = [str(room.name) || "room", plural(counts.agents, "member", "members")];
+    var owner = str(room.keeper) ? "Keeper " + str(room.keeper) : "No keeper";
+    var parts = [str(room.name) || "room", owner, plural(counts.agents, "member", "members")];
     if (counts.working) parts.push(counts.working + " working");
     if (counts.held) parts.push(counts.held + " held");
     if (counts.folderMissing) parts.push(counts.folderMissing + " missing a folder");
@@ -4028,6 +4052,7 @@
             place(seats, restSpot.x - pos.x + pos.r, restSpot.y - pos.y + pos.r);
             seats.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
             seats.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+            prepGlide(seats, from, toX, toY);
             item.appendChild(seats);
           }
           var alerts = ui.alerts.get(entry.id);
@@ -4038,6 +4063,7 @@
             marker.style.setProperty("--orb-d", px(layout.orbD));
             marker.style.setProperty("--reveal-x", px(openSpot.x - restSpot.x));
             marker.style.setProperty("--reveal-y", px(openSpot.y - restSpot.y));
+            prepGlide(marker, from, toX, toY);
             item.appendChild(marker);
           }
         } else {
@@ -4707,6 +4733,7 @@
     var plus = el("button", "invite-orb keeper-plus");
     plus.type = "button";
     plus.appendChild(svgPlusIcon());
+    plus.appendChild(el("span", "keeper-plus-label", "Keeper"));
     if (!ui.keeperOpen) plus.title = "New keeper";
     plus.setAttribute("aria-label", "New keeper");
     plus.setAttribute("aria-expanded", ui.keeperOpen ? "true" : "false");
@@ -6069,7 +6096,15 @@
     footer.append(back, range, next);
     dialog.append(bar, search, pre, footer);
     openSnippet = { dialog: dialog, view: composeView() };
-    dialog.addEventListener("keydown", function (event) { event.stopPropagation(); });
+    dialog.addEventListener("keydown", function (event) {
+      if (event && event.key === "Escape") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        if (typeof event.stopPropagation === "function") event.stopPropagation();
+        dialog.close();
+        return;
+      }
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
     dialog.addEventListener("close", function () {
       dialog.remove();
       if (openSnippet?.dialog === dialog) { openSnippet = null; focusKey(key); }
@@ -6999,10 +7034,17 @@
     if (draftIsPrivateTo(alias, raw)) {
       var slash = parseSlashKeeperMessage(raw);
       composeBody.value = slash ? slash.body : "";
+      ui.composeNote = "";
+    } else if (/^\s*\//.test(raw)) {
+      ui.composeNote = "Edit or clear the existing command before switching to Private.";
+      showComposeSend();
+      if (typeof composeBody.focus === "function") composeBody.focus();
+      return;
     } else {
-      // Words already written become the private message, unless they were a command of their own.
-      var words = /^\s*\//.test(raw) ? "" : raw.trim();
+      // Plain prose already written becomes the private message.
+      var words = raw.trim();
       composeBody.value = "/keeper message " + alias + " " + words;
+      ui.composeNote = "";
     }
     composeEdited();
     if (typeof composeBody.focus === "function") composeBody.focus();
@@ -7432,6 +7474,12 @@
 
   doc.addEventListener("keydown", function (event) {
     if (event.defaultPrevented || event.key !== "Escape" || ui.dragging) return;
+    if (openSnippet?.dialog?.open) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+      openSnippet.dialog.close();
+      return;
+    }
     if (completionOpen()) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       ui.completionDismissed = true;
@@ -7528,6 +7576,12 @@
     }
   });
   if (typeof root.addEventListener === "function") root.addEventListener("resize", scheduleRender);
+  if (typeof root.ResizeObserver === "function") {
+    var dockClearObserver = new root.ResizeObserver(function () { syncDockClearance(); });
+    if (dockEl) dockClearObserver.observe(dockEl);
+    var headerEl = typeof doc.querySelector === "function" ? doc.querySelector(".top-bar") : null;
+    if (headerEl) dockClearObserver.observe(headerEl);
+  }
   installSheetGrip();
 
   var STATUS_TEXT = {
@@ -7580,7 +7634,12 @@
 
   function trafficEndpointText(endpoint) {
     if (!endpoint) return "Unknown";
-    return (endpoint.kind === "keeper" ? "Keeper " : "Room ") + (endpoint.label || (endpoint.kind === "keeper" ? "Keeper" : "Room"));
+    if (endpoint.kind === "keeper") {
+      var alias = endpoint.alias || (endpoint.label && endpoint.label !== "Keeper" ? endpoint.label : "");
+      return alias ? "Keeper " + alias : "Keeper";
+    }
+    var roomName = endpoint.label && endpoint.label !== "Room" ? endpoint.label : "";
+    return roomName ? "Room " + roomName : "Room";
   }
 
   function trafficKeeperEndpoint(item) {
@@ -7955,6 +8014,7 @@
 
     trafficPanelEl.hidden = !ui.trafficOpen;
     if (!ui.trafficOpen) return;
+    syncDockClearance();
 
     if (trafficSubEl) {
       trafficSubEl.textContent = items.length > 0

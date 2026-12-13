@@ -233,6 +233,12 @@ interface MockNode {
   hidden: boolean;
   disabled: boolean;
   inert: boolean;
+  open?: boolean;
+  showModal?: () => void;
+  close?: () => void;
+  remove?: () => void;
+  append?: (...nodes: MockNode[]) => void;
+  querySelector?: (selector: string) => MockNode | null;
   namespaceURI: string | null;
   textContent: string;
   classList: { add(c: string): void; remove(c: string): void; toggle(c: string, on?: boolean): boolean; contains(c: string): boolean };
@@ -273,6 +279,15 @@ function makeDom() {
       },
       style: { setProperty: (k, v) => { node.styles.set(k, v); }, removeProperty: k => { node.styles.delete(k); } },
       appendChild: child => { node.children.push(child); return child; },
+      append: (...nodes: MockNode[]) => { for (const child of nodes) node.children.push(child); },
+      querySelector: (selector: string) => {
+        const cls = selector.startsWith(".") ? selector.slice(1) : null;
+        return cls ? (findAll(node.children, hasClass(cls))[0] ?? null) : null;
+      },
+      remove: () => {
+        const idx = document.body.children.indexOf(node);
+        if (idx >= 0) document.body.children.splice(idx, 1);
+      },
       setAttribute: (k, v) => { node.attributes.set(k, String(v)); if (k === "class") node.className = String(v); },
       getAttribute: k => (k === "class" ? node.className || null : node.attributes.get(k) ?? null),
       removeAttribute: k => { node.attributes.delete(k); },
@@ -280,7 +295,16 @@ function makeDom() {
       focus: () => { active = node; },
       blur: () => { if (active === node) active = null; },
       // Only text fields have a caret.
-      ...(tag === "textarea" ? { setSelectionRange: (start: number, end: number) => { node.selectionStart = start; node.selectionEnd = end; } } : {})
+      ...(tag === "textarea" ? { setSelectionRange: (start: number, end: number) => { node.selectionStart = start; node.selectionEnd = end; } } : {}),
+      ...(tag === "dialog" ? {
+        open: false,
+        showModal: () => { node.open = true; },
+        close: () => {
+          if (!node.open) return;
+          node.open = false;
+          for (const fn of node.listeners.close ?? []) fn({});
+        }
+      } : {})
     };
     return node;
   };
@@ -2017,7 +2041,13 @@ test("fleet keeps working status static and shows captions without duplicate tot
   expect(arcs("room-empty")).toHaveLength(0);
   const emptyCap = view.byKey("room:room-empty")!;
   expect(findAll([emptyCap], hasClass("orb-center"))).toHaveLength(0);
-  expect(emptyCap.attributes.get("aria-label")).toBe("empty, 0 members");
+  expect(emptyCap.attributes.get("aria-label")).toBe("empty, No keeper, 0 members");
+  expect(view.byKey("room:room-a")!.attributes.get("aria-label")).toContain("alpha, Keeper keeper-one, 2 members");
+  // Reassigning a room updates its accessible ownership label immediately.
+  await view.pushFrame("room", { ...empty, keeper: "keeper-one" });
+  expect(view.byKey("room:room-empty")!.attributes.get("aria-label")).toBe("empty, Keeper keeper-one, 0 members");
+  await view.pushFrame("room", empty);
+  expect(view.byKey("room:room-empty")!.attributes.get("aria-label")).toBe("empty, No keeper, 0 members");
   const keeper = view.byKey("orbit:keeper-one")!;
   expect(keeper.textContent).toBe("keeper-one");
   expect(keeper.attributes.get("aria-label")).toContain("1 room");
@@ -6615,4 +6645,151 @@ test("G47-C: incomplete preview data blocks confirmation with zero dispatch, and
       move_fence: { v: 1, current_inbox: "inbox-one", revision: 9, pending_digest: "digest-unassign-2" }
     }
   });
+});
+
+test("G47 polish guards slash drafts on Private toggle, closes snippet dialog on Escape, clears dynamic dock heights, and glides seats/alerts with orbs", async () => {
+  const snap = fixtureSnapshot();
+  snap.keepers[1]!.reachable = true;
+  const t = await themeWithActions({
+    snapshot: snap,
+    actions: () => [{ name: "room.message", confirm: false }, { name: "keeper.message", confirm: false }]
+  });
+  const roomBtn = t.dom.byId.get("compose-room")!;
+  const privateBtn = t.dom.byId.get("compose-private")!;
+  const reason = t.dom.byId.get("compose-reason")!;
+
+  await t.click(t.byKey("room:room-a")!);
+
+  // 1a. Refuses switching to Private when draft already addresses another keeper via /keeper message.
+  t.type("/keeper message keeper-two unsent");
+  await t.click(privateBtn);
+  expect(t.body.value).toBe("/keeper message keeper-two unsent");
+  expect(reason.textContent).toContain("Edit or clear the existing command before switching to Private.");
+  expect(t.calls).toHaveLength(0);
+
+  // 1b. Refuses switching to Private when draft is /dm without losing text or dispatching.
+  t.type("/dm codex unsent");
+  await t.click(privateBtn);
+  expect(t.body.value).toBe("/dm codex unsent");
+  expect(reason.textContent).toContain("Edit or clear the existing command before switching to Private.");
+  expect(t.calls).toHaveLength(0);
+
+  // 1c. Plain-prose Room <-> Private round trip still works cleanly.
+  t.type("Unsent note g47");
+  await t.click(privateBtn);
+  expect(t.body.value).toBe("/keeper message keeper-one Unsent note g47");
+  await t.click(roomBtn);
+  expect(t.body.value).toBe("Unsent note g47");
+
+  // 2. Snippet dialog closes on Escape even when search input has text, preserving draft and room sheet.
+  await t.pushFrame("message", {
+    room_id: "room-a",
+    message: {
+      ...fixtureMessages()[0],
+      seq: 200,
+      body: "```diff\n-old line\n+new line\n+target token\n```"
+    }
+  });
+  const expandBtn = () => findAll(findAll([t.dom.byId.get("sheet-body")!], hasClass("code-preview")), el => el.tag === "button" && el.textContent === "Expand")[0]!;
+  await t.click(expandBtn());
+  const dialog = findAll([t.dom.document.body], el => el.tag === "dialog" && hasClass("snippet")(el))[0]!;
+  expect(dialog.open).toBe(true);
+  const searchInput = findAll([dialog], el => el.tag === "input")[0]!;
+  searchInput.value = "target";
+  let prevented = false;
+  let stopped = false;
+  t.fire(dialog, "keydown", {
+    key: "Escape",
+    defaultPrevented: false,
+    preventDefault: () => { prevented = true; },
+    stopPropagation: () => { stopped = true; }
+  });
+  expect(prevented).toBe(true);
+  expect(stopped).toBe(true);
+  expect(dialog.open).toBe(false);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.body.value).toBe("Unsent note g47");
+  expect(t.dom.document.activeElement).toBe(expandBtn());
+
+  // Also verify document-level Escape closes openSnippet before closing the sheet.
+  await t.click(expandBtn());
+  const dialog2 = findAll([t.dom.document.body], el => el.tag === "dialog" && hasClass("snippet")(el))[0]!;
+  expect(dialog2.open).toBe(true);
+  for (const fn of t.dom.documentListeners.keydown ?? []) {
+    fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+  }
+  expect(dialog2.open).toBe(false);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.body.value).toBe("Unsent note g47");
+  expect(t.dom.document.activeElement).toBe(expandBtn());
+
+  // 3. Dynamic dock clearance updates --traffic-bottom for folded, expanded, and answering dock heights (viewport h=800).
+  const dockEl = t.dom.byId.get("needs")! as unknown as { getBoundingClientRect?: () => { top: number; bottom: number; height: number } };
+  const trafficBtn = t.dom.byId.get("traffic-btn")!;
+  // Folded dock (top 728, height 46 at 800px viewport) -> 800 - 728 + 12 = 84px.
+  dockEl.getBoundingClientRect = () => ({ top: 728, bottom: 774, height: 46 });
+  await t.click(trafficBtn);
+  expect(t.dom.document.body.styles.get("--traffic-bottom")).toBe("84px");
+  // Expanded dock (height 240, top 534) -> 800 - 534 + 12 = 278px.
+  dockEl.getBoundingClientRect = () => ({ top: 534, bottom: 774, height: 240 });
+  await t.click(t.dom.byId.get("needs-toggle")!);
+  expect(t.dom.document.body.styles.get("--traffic-bottom")).toBe("278px");
+  // Answering dock (height 340, top 434) -> 800 - 434 + 12 = 378px.
+  dockEl.getBoundingClientRect = () => ({ top: 434, bottom: 774, height: 340 });
+  await t.resize();
+  expect(t.dom.document.body.styles.get("--traffic-bottom")).toBe("378px");
+
+  // 4. cap-seats and map-alert glide with room-orb during motion (before rAF settles).
+  const glideSnap = fixtureSnapshot();
+  glideSnap.rooms.splice(1);
+  glideSnap.rooms[0]!.id = "room-glide";
+  glideSnap.rooms[0]!.name = "glide-a";
+  glideSnap.rooms[0]!.keeper = "keeper-one";
+  glideSnap.rooms[0]!.counts.open_blockers = 1;
+  glideSnap.needs = [{
+    ...glideSnap.needs[0]!,
+    id: "blocker:glide-1",
+    kind: "blocker",
+    room_id: "room-glide",
+    subject_id: "B1",
+    summary: "Approve glide",
+    actions: []
+  }];
+  const queuedRaf: Array<() => void> = [];
+  const gView = await loadTheme({
+    snapshot: glideSnap,
+    width: 1360,
+    globals: {
+      innerHeight: 850,
+      requestAnimationFrame: (cb: () => void) => { queuedRaf.push(cb); return queuedRaf.length; },
+      cancelAnimationFrame: () => {},
+      matchMedia: () => ({ matches: false })
+    }
+  });
+  while (queuedRaf.length) queuedRaf.shift()!();
+  // Add a second room to keeper-one's orbit so room-glide shifts position around the ring.
+  const addedRoom = { ...glideSnap.rooms[0]!, id: "room-glide-2", name: "glide-b", counts: { ...glideSnap.rooms[0]!.counts, open_blockers: 0 } };
+  await gView.pushFrame("room", addedRoom);
+  // Step 1 frame: runs render(), sets is-glide-prep + --glide-x/--glide-y, and queues frame 2 to release the glide.
+  if (queuedRaf.length) queuedRaf.shift()!();
+  // Inspect mid-glide (before frame 2 clears is-glide-prep): orb, cap-seats, and map-alert must all carry matching glide offsets.
+  const orb = gView.byKey("room:room-glide")!;
+  const orbitRoomLi = findAll([gView.dom.byId.get("stage")!], hasClass("orbit-room")).find(li => li.children.includes(orb))!;
+  const seats = findAll([orbitRoomLi], hasClass("cap-seats"))[0]!;
+  const alertBtn = findAll([orbitRoomLi], hasClass("map-alert"))[0]!;
+  expect(orb.classList.contains("is-glide-prep")).toBe(true);
+  expect(seats.classList.contains("is-glide-prep")).toBe(true);
+  expect(alertBtn.classList.contains("is-glide-prep")).toBe(true);
+  const gx = orb.styles.get("--glide-x") ?? "";
+  const gy = orb.styles.get("--glide-y") ?? "";
+  expect(gx !== "" || gy !== "").toBe(true);
+  expect(seats.styles.get("--glide-x")).toBe(gx);
+  expect(seats.styles.get("--glide-y")).toBe(gy);
+  expect(alertBtn.styles.get("--glide-x")).toBe(gx);
+  expect(alertBtn.styles.get("--glide-y")).toBe(gy);
+  // Step remaining frames: glide settles cleanly to 0px and removes is-glide-prep on all three nodes.
+  while (queuedRaf.length) queuedRaf.shift()!();
+  expect(orb.classList.contains("is-glide-prep")).toBe(false);
+  expect(seats.classList.contains("is-glide-prep")).toBe(false);
+  expect(alertBtn.classList.contains("is-glide-prep")).toBe(false);
 });
