@@ -2488,9 +2488,12 @@
     var s0 = Math.max(0.25, tr.from.scale);
     var s1 = Math.max(0.25, tr.to.scale);
     var s = Math.exp(lerpNum(Math.log(s0), Math.log(s1), e));
+    var wx = lerpNum(tr.fromWorldPt.x, tr.worldPt.x, e);
+    var wy = lerpNum(tr.fromWorldPt.y, tr.worldPt.y, e);
+    tr.currentWorldPt = { x: wx, y: wy };
     var cam = {
-      x: tr.worldPt.x - (x - vw / 2) / s,
-      y: tr.worldPt.y - (y - vh / 2) / s,
+      x: wx - (x - vw / 2) / s,
+      y: wy - (y - vh / 2) / s,
       scale: s
     };
     var focusDim = lerpNum(tr.from.focusDim, tr.to.focusDim, e);
@@ -2653,11 +2656,16 @@
     var token = ++ui.motionToken;
     var startTime = motionNow();
     var viewNow = viewport();
+    var fromWorld = spec.fromWorldPt
+      ? { x: spec.fromWorldPt.x, y: spec.fromWorldPt.y }
+      : { x: spec.worldPt.x, y: spec.worldPt.y };
     var tr = {
       token: token,
       mode: spec.mode,
       roomId: spec.roomId,
+      fromWorldPt: fromWorld,
       worldPt: { x: spec.worldPt.x, y: spec.worldPt.y },
+      currentWorldPt: { x: fromWorld.x, y: fromWorld.y },
       viewW: viewNow.w,
       viewH: viewNow.h,
       dockH: measureDockH(),
@@ -2723,7 +2731,9 @@
       return;
     }
     var view = viewport();
+    tr.fromWorldPt = tr.currentWorldPt ? { x: tr.currentWorldPt.x, y: tr.currentWorldPt.y } : { x: slot.x, y: slot.y };
     tr.worldPt = { x: slot.x, y: slot.y };
+    tr.currentWorldPt = { x: tr.fromWorldPt.x, y: tr.fromWorldPt.y };
     tr.viewW = view.w;
     tr.viewH = view.h;
     tr.dockH = measureDockH();
@@ -2791,21 +2801,28 @@
 
   // ── Navigation ────────────────────────────────────────────────────────
   function openRoom(roomId) {
-    var wasExit = Boolean(ui.focusTransition && ui.focusTransition.mode === "exit-back");
-    var wasWorldFocus = Boolean(isWorldMode() && ui.camera.initialized && ui.roomId && !ui.showMap && !wasExit);
-    var wasSameRoom = ui.roomId === roomId;
+    var prevRoomId = ui.roomId;
+    var prevTr = ui.focusTransition;
+    var wasExit = Boolean(prevTr && prevTr.mode === "exit-back");
+    var wasWorldFocus = Boolean(isWorldMode() && ui.camera.initialized && prevRoomId && !ui.showMap && !wasExit);
+    var wasSameRoom = prevRoomId === roomId;
     var wasSheetOpen = sheetOpen() && !wasExit;
     var startDisk = null;
+    var fromWorldPt = null;
     if (isWorldMode() && ui.camera.initialized && worldRoomSlot(roomId)) {
       if (wasWorldFocus && !wasSameRoom) {
-        // Explicit Focus A -> Focus B identity handoff: start B's disk from B's projected position in current pose.
-        var curCam = cloneCam(activeRenderCamera());
-        var bSlot = worldRoomSlot(roomId);
-        var viewNow = viewport();
-        var bPt = projectWorldPoint(bSlot.x, bSlot.y, curCam, viewNow.w, viewNow.h);
-        startDisk = { x: bPt.x, y: bPt.y, d: capDiameterForScale(curCam.scale), cam: curCam, focusDim: 1 };
+        // Focus A -> Focus B: keep the single disk on screen starting from the exact painted Focus disk,
+        // interpolate world anchor A -> B so terrain & boundaries glide continuously with explicit B identity handoff.
+        startDisk = capturePaintedFocusCore(prevRoomId);
+        var prevSlot = (prevTr && prevTr.currentWorldPt)
+          ? { x: prevTr.currentWorldPt.x, y: prevTr.currentWorldPt.y }
+          : worldRoomSlot(prevRoomId);
+        if (prevSlot) fromWorldPt = { x: prevSlot.x, y: prevSlot.y };
       } else {
         startDisk = capturePaintedRoomDisk(roomId);
+        if (prevTr && prevTr.currentWorldPt) {
+          fromWorldPt = { x: prevTr.currentWorldPt.x, y: prevTr.currentWorldPt.y };
+        }
       }
     }
     if (ui.focusTransition) cancelFocusTransitionHard();
@@ -2832,9 +2849,10 @@
 
     var slot = worldRoomSlot(roomId);
     var targetCore = slot ? computeFocusCoreTarget(roomId, null) : null;
+    // Always derive settled Focus zoom from the stable Map baseline camera, never compounding prior Focus zoom.
     var baseCam = ui.savedUserCamera || ui.camera;
     var targetCam = slot && targetCore
-      ? computeFocusTargetCamera(roomId, startDisk ? startDisk.cam : baseCam, targetCore, startDisk ? startDisk.d : capDiameterForScale(baseCam.scale))
+      ? computeFocusTargetCamera(roomId, baseCam, targetCore, capDiameterForScale(baseCam.scale))
       : null;
     ui.focusCamera = targetCam;
 
@@ -2843,6 +2861,7 @@
       startFocusTransition({
         mode: mode,
         roomId: roomId,
+        fromWorldPt: fromWorldPt || { x: slot.x, y: slot.y },
         worldPt: { x: slot.x, y: slot.y },
         duration: mode === "switch" ? 280 : 320,
         from: {
@@ -2896,6 +2915,9 @@
       ui.framingOverride = false;
       captureSavedUserCamera();
       var startCore = slot ? capturePaintedFocusCore(roomId) : null;
+      var prevAnchor = ui.focusTransition && ui.focusTransition.currentWorldPt
+        ? { x: ui.focusTransition.currentWorldPt.x, y: ui.focusTransition.currentWorldPt.y }
+        : { x: slot.x, y: slot.y };
       if (ui.focusTransition) cancelFocusTransitionHard();
       var mapCam = slot ? computeMapSelectionCamera(roomId) : null;
       if (shouldAnimateFocusTransition() && slot && startCore && mapCam) {
@@ -2904,6 +2926,7 @@
         startFocusTransition({
           mode: "to-map",
           roomId: roomId,
+          fromWorldPt: prevAnchor,
           worldPt: { x: slot.x, y: slot.y },
           duration: 300,
           from: {
@@ -2942,9 +2965,10 @@
     ui.showMap = false;
     ui.sheetExpanded = false;
     ui.framingOverride = false;
+    var mapBaseCam = ui.savedUserCamera || ui.camera;
     var targetCore = slot ? computeFocusCoreTarget(roomId, null) : null;
     var targetCam = slot && targetCore
-      ? computeFocusTargetCamera(roomId, startCap ? startCap.cam : ui.camera, targetCore, startCap ? startCap.d : capDiameterForScale(ui.camera.scale))
+      ? computeFocusTargetCamera(roomId, mapBaseCam, targetCore, capDiameterForScale(mapBaseCam.scale))
       : null;
     ui.focusCamera = targetCam;
     if (shouldAnimateFocusTransition() && slot && startCap && targetCore && targetCam) {
@@ -3223,11 +3247,15 @@
       var view = viewport();
       var destPt = projectWorldPoint(slot.x, slot.y, destCam, view.w, view.h);
       var returnKey = "room:" + activeRoomId;
+      var exitFromWorld = ui.focusTransition && ui.focusTransition.currentWorldPt
+        ? { x: ui.focusTransition.currentWorldPt.x, y: ui.focusTransition.currentWorldPt.y }
+        : { x: slot.x, y: slot.y };
       if (ui.focusTransition) cancelFocusTransitionHard();
       if (startCore) {
         startFocusTransition({
           mode: "exit-back",
           roomId: activeRoomId,
+          fromWorldPt: exitFromWorld,
           worldPt: { x: slot.x, y: slot.y },
           duration: 280,
           from: {

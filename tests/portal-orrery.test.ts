@@ -7715,11 +7715,12 @@ test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-re
   expect(Math.abs(exitEnd.cam.scale - baseState.cam.scale)).toBeLessThan(0.0001);
   expect(t.dom.document.activeElement).toBe(t.byKey("room:room-east"));
 
-  // 4. Focus A -> Focus B switch keeps sheet steady, single disk carries B's identity, settles on B's Focus pose.
+  // 4. Widely separated Focus A <-> Focus B Find room switches (and interrupted switch) keep single disk onscreen & clear of sheet without compounding zoom (#51052).
   await t.click(t.byKey("room:room-west")!);
   stepTo(2600);
-  expect(orrery.getMotionState().active).toBe(false);
-  expect(orrery.getMotionState().roomId).toBe("room-west");
+  const settledWest = orrery.getMotionState();
+  expect(settledWest.active).toBe(false);
+  expect(settledWest.roomId).toBe("room-west");
   const finder = t.dom.byId.get("room-find")!;
   finder.value = "room-east";
   for (const fn of finder.listeners.change ?? []) fn({ target: finder });
@@ -7729,9 +7730,43 @@ test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-re
   expect(switchStart.roomId).toBe("room-east");
   expect(styleOf(sheet).transform).toBe("");
   expect(flightDisk.hidden).toBe(false);
+  // Starts from exact painted Focus disk (strictly onscreen and clear of sheet), never projected offscreen.
+  expect(switchStart.disk!.x - switchStart.disk!.d / 2).toBeGreaterThanOrEqual(0);
+  expect(switchStart.disk!.x + switchStart.disk!.d / 2).toBeLessThanOrEqual(settledSheetLeft);
   // Explicit identity handoff: disk shows room-east, never room-west.
   const coreNameEl = findAll([flightDisk], hasClass("core-name"))[0]!;
   expect(coreNameEl.textContent).toBe("east-room");
+  stepTo(2720);
+  const switchMid = orrery.getMotionState();
+  expect(switchMid.active).toBe(true);
+  expect(switchMid.disk!.x - switchMid.disk!.d / 2).toBeGreaterThanOrEqual(0);
+  expect(switchMid.disk!.x + switchMid.disk!.d / 2).toBeLessThanOrEqual(settledSheetLeft);
+  // Camera smoothly glides across world X from west (-300) toward east (420).
+  expect(switchMid.cam.x).toBeGreaterThan(settledWest.cam.x);
+  stepTo(2950);
+  const settledEastAfterSwitch = orrery.getMotionState();
+  expect(settledEastAfterSwitch.active).toBe(false);
+  expect(settledEastAfterSwitch.roomId).toBe("room-east");
+  // Settled B zoom derives from stable Map baseline, never compounding A's Focus scale.
+  expect(Math.abs(settledEastAfterSwitch.cam.scale - enterEnd.cam.scale)).toBeLessThan(0.01);
+
+  // Reverse switch east -> west interrupted mid-flight back to east: disk stays onscreen, zero jump.
+  finder.value = "room-west";
+  for (const fn of finder.listeners.change ?? []) fn({ target: finder });
+  stepTo(3060);
+  const midBackToWest = orrery.getMotionState();
+  expect(midBackToWest.active).toBe(true);
+  expect(midBackToWest.disk!.x - midBackToWest.disk!.d / 2).toBeGreaterThanOrEqual(0);
+  expect(midBackToWest.disk!.x + midBackToWest.disk!.d / 2).toBeLessThanOrEqual(settledSheetLeft);
+  finder.value = "room-east";
+  for (const fn of finder.listeners.change ?? []) fn({ target: finder });
+  const interruptedStart = orrery.getMotionState();
+  expect(interruptedStart.active).toBe(true);
+  expect(interruptedStart.mode).toBe("switch");
+  expect(Math.abs(interruptedStart.disk!.x - midBackToWest.disk!.x)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(interruptedStart.disk!.y - midBackToWest.disk!.y)).toBeLessThanOrEqual(0.5);
+  expect(interruptedStart.disk!.x - interruptedStart.disk!.d / 2).toBeGreaterThanOrEqual(0);
+  expect(interruptedStart.disk!.x + interruptedStart.disk!.d / 2).toBeLessThanOrEqual(settledSheetLeft);
   // Hidden tab immediately settles active transition (Claude R1).
   (t.dom.document as unknown as { visibilityState: string }).visibilityState = "hidden";
   for (const fn of t.dom.documentListeners.visibilitychange ?? []) fn({});
@@ -7742,7 +7777,7 @@ test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-re
 
   // 5. Genuine zoom above Map max scale (2.4) uses shared unclamped projection for both slot and terrain landmark.
   await t.click(t.byKey("back")!);
-  stepTo(3000);
+  stepTo(3500);
   const maxCamTest = await loadTheme({
     snapshot: snap as unknown as ReturnType<typeof fixtureSnapshot>,
     width: 1105,
@@ -7751,7 +7786,7 @@ test("G50 spatial continuity: continuous bidirectional camera/disk zoom, zero-re
   const maxOrrery = (maxCamTest.context as unknown as { RoomsOrrery: typeof orrery }).RoomsOrrery;
   maxOrrery.setMotionClock(clock);
   await maxCamTest.click(maxCamTest.byKey("room:room-east")!);
-  stepTo(3500);
+  stepTo(4000);
   const maxEnd = maxOrrery.getMotionState();
   expect(maxEnd.active).toBe(false);
   expect(maxEnd.cam.scale).toBeGreaterThan(2.4);
