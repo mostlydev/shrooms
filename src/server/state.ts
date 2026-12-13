@@ -16,8 +16,10 @@ export interface WorkerModelChangeState {
   mode: ModelChangeMode;
   /** Requested model id, or null when resetting to the harness default. */
   requested_model: string | null;
-  /** Concrete model id sent to the harness (including the proved effective default on reset). */
+  /** Concrete model id sent to the harness (or null when resetting via native default control). */
   target_model: string | null;
+  /** Concrete resolved model id pinned from the live catalog at request time for confirmation. */
+  expected_resolved_model?: string | null;
   /** Previous configured spec.model before this change, for honest rollback/audit. */
   previous_model: string | null;
   status: ModelChangeStatus;
@@ -26,8 +28,8 @@ export interface WorkerModelChangeState {
   requested_at: string;
   updated_at: string;
   applied_generation: number | null;
-  /** Distinguishes startup/restart applying from a claimed live next-turn override. */
-  applying_phase?: "startup" | "turn" | null;
+  /** Distinguishes startup/restart applying, live next-turn turn override, and live control set_model. */
+  applying_phase?: "startup" | "turn" | "control" | null;
   /** Generation currently applying this change. */
   applying_generation?: number | null;
   /** Native turn id once bound for an in-flight next-turn override. */
@@ -860,7 +862,7 @@ export class ServerStore {
   claimQueuedNextTurnModel(
     workerId: string,
     generation: number,
-    phase: "startup" | "turn",
+    phase: "startup" | "turn" | "control",
     at: string
   ): WorkerModelChangeState | null {
     return this.transaction(() => {
@@ -897,7 +899,7 @@ export class ServerStore {
         change.request_id !== requestId ||
         change.mode !== "next_turn" ||
         change.status !== "applying" ||
-        change.applying_phase !== "turn" ||
+        (change.applying_phase !== "turn" && change.applying_phase !== "control") ||
         change.applying_turn_id
       ) {
         return false;

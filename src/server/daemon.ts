@@ -258,6 +258,8 @@ export class Server {
   }>();
   /** Completed native turn ids per worker generation, so duplicate completions never consume newer claims. */
   private completedTurns = new Map<string, Set<string>>();
+  /** Workers currently executing an in-flight live set_model control request. */
+  private modelSwitching = new Set<string>();
 
   constructor(options: ServerOptions) {
     this.store = options.store;
@@ -309,10 +311,14 @@ export class Server {
     this.refreshPriorGenerations("gone_at_startup");
     for (const worker of this.store.workers()) {
       const change = parseWorkerModelChange(worker.model_change_json);
-      if (change?.status === "applying" && change.applying_phase === "turn" && change.applying_generation != null) {
+      if (
+        change?.status === "applying" &&
+        (change.applying_phase === "turn" || change.applying_phase === "control") &&
+        change.applying_generation != null
+      ) {
         const gen = this.store.generation(worker.worker_id, change.applying_generation);
         if (!gen || gen.ended_at !== null) {
-          this.failInFlightTurnModelChange(
+          this.failInFlightModelChange(
             worker.worker_id,
             change.applying_generation,
             "Server restarted before confirming the in-flight model change."
@@ -1434,6 +1440,7 @@ export class Server {
           await this.stopHandle(worker.worker_id, handle);
           return;
         }
+        await this.applyLiveModelChange(worker.worker_id, handle);
       }
       this.bootstrapWorker(handle, worker.worker_id);
       this.drain(worker.worker_id);
@@ -1628,15 +1635,26 @@ export class Server {
     let handle: WorkerHandle;
     const claimedStartupModel = this.store.claimQueuedNextTurnModel(worker.worker_id, generation, "startup", this.at());
     const pendingModelChange = claimedStartupModel ?? parseWorkerModelChange(this.store.worker(worker.worker_id)?.model_change_json);
-    const modelOverride = pendingModelChange &&
+    const isStartupModelChange = Boolean(
+      pendingModelChange &&
       pendingModelChange.status === "applying" &&
       pendingModelChange.applying_phase !== "turn" &&
-      pendingModelChange.target_model
-      ? pendingModelChange.target_model
+      pendingModelChange.applying_phase !== "control"
+    );
+    const modelOverride = isStartupModelChange && pendingModelChange!.target_model
+      ? pendingModelChange!.target_model
+      : undefined;
+    const modelOverrideReset = isStartupModelChange && pendingModelChange!.requested_model === null
+      ? true
+      : undefined;
+    const expectedResolvedModel = isStartupModelChange
+      ? (pendingModelChange!.expected_resolved_model ?? pendingModelChange!.target_model ?? null)
       : undefined;
     try {
       handle = await adapter.start({ ...spec, ...(resume ? { resume_session_id: resume } : { resume_session_id: undefined }),
         ...(modelOverride ? { model_override: modelOverride } : {}),
+        ...(modelOverrideReset ? { model_override_reset: true } : {}),
+        ...(expectedResolvedModel !== undefined ? { expected_resolved_model: expectedResolvedModel } : {}),
         ...(this.stateDir ? { state_dir: this.stateDir } : {}),
         ...(supervised || this.dataDir ? { server_env: {
           ...(this.dataDir ? { TALKING_STICK_DATA_DIR: this.dataDir } : {}),
@@ -2115,6 +2133,7 @@ export class Server {
         this.onFreshTurnCompletedForModel(workerId, generation, event.native_turn_id, event.outcome, at);
         report("idle", { last_model_activity_at: at, last_progress_at: null, turn_started_at: null, turn_phase: null, tool_started_at: null });
         checkBootstrap();
+        void this.applyLiveModelChange(workerId, handle);
         this.drain(workerId);
         break;
       }
@@ -2220,6 +2239,9 @@ export class Server {
         if (event.state === "wrong_auth_mode") {
           this.store.hold(workerId, "wrong_auth_mode", at);
           this.stopHandle(workerId, handle).catch(() => {});
+        } else if (event.state === "idle") {
+          void this.applyLiveModelChange(workerId, handle);
+          this.drain(workerId);
         }
         break;
       case "resume_failed":
@@ -2258,7 +2280,7 @@ export class Server {
     this.queueEpisodes.delete(workerId);
     this.turnLogs.delete(workerId);
     this.denying.delete(`${workerId}\u0000${handle.generation}`);
-    this.failInFlightTurnModelChange(workerId, handle.generation, "Worker exited before confirming the requested model change.");
+    this.failInFlightModelChange(workerId, handle.generation, "Worker exited before confirming the requested model change.");
     const delivery = this.deliveryTokens.get(workerId);
     if (delivery?.generation === handle.generation) {
       this.deliveryTokens.delete(workerId);
@@ -2343,8 +2365,8 @@ export class Server {
       const token = this.deliveryTokens.get(workerId);
       if (!handle || !worker || !token || token.generation !== handle.generation || !this.bridge) return;
       if (worker.desired !== "running" || worker.hold_reason || this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
-          this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.blockedControlHandles.has(handle) ||
-          handle.pendingControlWrite?.()) return;
+          this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.modelSwitching.has(workerId) ||
+          this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) return;
       const input = this.store.nextIntake(workerId, handle.generation);
       if (!input) return;
       const text = this.intakeText.get(input.input_id);
@@ -2355,6 +2377,10 @@ export class Server {
       // unauthenticated worker, gets nothing until its state changes.
       const busy = state === "busy";
       if (!(state === "idle" || (busy && spec.harness === "codex" && this.activeTurn.has(workerId)))) return;
+      if (!busy && handle.setModel && parseWorkerModelChange(worker.model_change_json)?.status === "queued") {
+        await this.applyLiveModelChange(workerId, handle);
+        continue;
+      }
       const fence = (transition: "writing" | "written" | "unsent") => this.bridge!.fence({ endpoint_address: token.address,
         delivery_secret: token.token, batch_token: input.batch_token!, transition });
       // Fenced before any byte is written; a refused fence means nothing was.
@@ -2472,6 +2498,33 @@ export class Server {
 
   private async dispatchInput(handle: WorkerHandle, workerId: string, inputId: string, text: string, mode: InputMode): Promise<{ input_id: string; outcome: InputOutcome }> {
     const generation = handle.generation;
+    // Serialize with any in-flight live control write (e.g. Claude set_model) so
+    // prompt submission and model control never race on stdin.
+    const pendingControl = handle.pendingControlWrite?.();
+    if (pendingControl) {
+      await pendingControl.catch(() => {});
+      const currentWorker = this.store.worker(workerId);
+      if (
+        this.handles.get(workerId) !== handle || !currentWorker ||
+        currentWorker.desired !== "running" || currentWorker.hold_reason ||
+        this.stopping.has(workerId) || this.modelSwitching.has(workerId)
+      ) {
+        this.store.updateInput(inputId, workerId, generation, "rejected", this.at());
+        return { input_id: inputId, outcome: "rejected" };
+      }
+    }
+    if (mode === "start_turn" && handle.setModel) {
+      await this.applyLiveModelChange(workerId, handle);
+      const afterModelWorker = this.store.worker(workerId);
+      if (
+        this.handles.get(workerId) !== handle || !afterModelWorker ||
+        afterModelWorker.desired !== "running" || afterModelWorker.hold_reason ||
+        this.stopping.has(workerId) || this.modelSwitching.has(workerId)
+      ) {
+        this.store.updateInput(inputId, workerId, generation, "rejected", this.at());
+        return { input_id: inputId, outcome: "rejected" };
+      }
+    }
     const version = this.stateVersion.get(workerId) ?? 0;
     const busy = (this.reportedState.get(workerId) ?? "idle") === "busy";
     // Recorded before the write, so a crash while writing leaves it uncertain.
@@ -2514,7 +2567,108 @@ export class Server {
       return { status: "failed" };
     }
   }
+  private async applyLiveModelChange(workerId: string, handle: WorkerHandle): Promise<void> {
+    if (!handle.setModel) return;
+    if (
+      this.shuttingDown || this.stopping.has(workerId) || this.promptWriting.has(workerId) ||
+      this.modelSwitching.has(workerId) || this.interrupting.has(workerId) ||
+      this.probeUnknown.has(workerId) || this.blockedControlHandles.has(handle) ||
+      handle.pendingControlWrite?.()
+    ) {
+      return;
+    }
+    if ((this.reportedState.get(workerId) ?? "idle") !== "idle" || this.activeTurn.has(workerId)) return;
+    const preWorker = this.store.worker(workerId);
+    if (!preWorker || preWorker.desired !== "running" || preWorker.hold_reason || preWorker.restart_next) return;
+    const preChange = parseWorkerModelChange(preWorker.model_change_json);
+    if (!preChange || preChange.mode !== "next_turn" || preChange.status !== "queued") return;
+
+    const claimed = this.store.claimQueuedNextTurnModel(workerId, handle.generation, "control", this.at());
+    if (!claimed) return;
+
+    const expectedGen = handle.generation;
+    const expectedSession = handle.sessionId();
+    const expectedRev = claimed.revision;
+    const expectedConcrete = claimed.expected_resolved_model ?? claimed.target_model ?? null;
+
+    this.modelSwitching.add(workerId);
+    let result:
+      | { status: "applied"; model: string }
+      | { status: "busy"; error?: string }
+      | { status: "rejected"; error: string }
+      | { status: "uncertain"; error: string };
+    try {
+      result = await handle.setModel({ model: claimed.requested_model });
+    } catch (error) {
+      result = { status: "uncertain", error: error instanceof Error ? error.message : "Model control failed." };
+    } finally {
+      this.modelSwitching.delete(workerId);
+    }
+
+    const at = this.at();
+    const worker = this.store.worker(workerId);
+    const current = parseWorkerModelChange(worker?.model_change_json);
+    // Fence response strictly by handle, generation, session, request_id, and revision.
+    if (
+      !worker || !current ||
+      this.handles.get(workerId) !== handle ||
+      handle.generation !== expectedGen ||
+      handle.sessionId() !== expectedSession ||
+      current.request_id !== claimed.request_id ||
+      current.revision !== expectedRev ||
+      current.status !== "applying" ||
+      current.applying_phase !== "control"
+    ) {
+      return;
+    }
+
+    const fail = (message: string, invalidateObservedThread: boolean, observed: string | null = null) => {
+      const reverted = this.revertedSpecForChange(worker, current);
+      if (invalidateObservedThread) {
+        this.store.updateGeneration(workerId, expectedGen, { thread_model: null, thread_model_source: "unknown" });
+      }
+      this.store.updateWorkerModelChange(workerId, {
+        ...current, status: "failed", error: message, updated_at: at, applying_phase: null
+      }, reverted);
+      this.store.audit(at, "server", "worker_model_failed", workerId, {
+        request_id: current.request_id, generation: expectedGen, observed,
+        target: current.target_model, expected: expectedConcrete, error: message
+      });
+    };
+
+    if (result.status === "applied") {
+      this.store.updateGeneration(workerId, expectedGen, { thread_model: result.model, thread_model_source: "observed" });
+      const matches = expectedConcrete !== null
+        ? result.model === expectedConcrete || (current.target_model !== null && result.model === current.target_model)
+        : Boolean(result.model);
+      if (matches) {
+        this.store.updateWorkerModelChange(workerId, {
+          ...current, status: "applied", error: null, updated_at: at, applied_generation: expectedGen,
+          applying_phase: null, applied_evidence: "thread_settings"
+        });
+        this.store.audit(at, "server", "worker_model_applied", workerId, {
+          request_id: current.request_id, generation: expectedGen, model: result.model,
+          mode: current.mode, evidence: "thread_settings"
+        });
+      } else {
+        fail(`Harness switched to ${result.model} instead of expected ${expectedConcrete}.`, false, result.model);
+      }
+    } else if (result.status === "busy") {
+      fail(result.error || "Worker became busy before the model change could be applied.", false);
+    } else if (result.status === "rejected") {
+      fail(result.error || "Harness rejected the requested model change.", false);
+    } else {
+      // Unconfirmed timeout/error: restore desired spec AND invalidate stale observed
+      // thread model until fresh observed evidence arrives, with no replay.
+      fail(result.error || "Model change timed out unconfirmed.", true);
+    }
+
+    if (!this.shuttingDown && this.handles.get(workerId) === handle) this.drain(workerId);
+  }
+
   private prepareNextTurnModel(workerId: string, handle: WorkerHandle): WorkerModelChangeState | null {
+    // Handles with live setModel apply via applyLiveModelChange, not per-turn turn/start params.
+    if (handle.setModel) return null;
     const claimed = this.store.claimQueuedNextTurnModel(workerId, handle.generation, "turn", this.at());
     if (claimed) {
       this.turnModelEvidence.set(workerId, {
@@ -2634,8 +2788,16 @@ export class Server {
   private settleModelChangeOnStartupThread(workerId: string, generation: number, observed: string | null, at: string): void {
     const worker = this.store.worker(workerId);
     const change = parseWorkerModelChange(worker?.model_change_json);
-    if (!worker || !change || change.status !== "applying" || change.applying_phase === "turn") return;
-    if (observed && (change.target_model === null || observed === change.target_model)) {
+    if (!worker || !change || change.status !== "applying" || change.applying_phase === "turn" || change.applying_phase === "control") return;
+    const expectedConcrete = change.expected_resolved_model ?? change.target_model ?? null;
+    const matches = Boolean(
+      observed && (
+        expectedConcrete === null ||
+        observed === expectedConcrete ||
+        (change.target_model !== null && observed === change.target_model)
+      )
+    );
+    if (matches) {
       this.store.updateWorkerModelChange(workerId, {
         ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
         applying_phase: null, applied_evidence: "startup"
@@ -2644,14 +2806,15 @@ export class Server {
         request_id: change.request_id, generation, model: observed, mode: change.mode, evidence: "startup"
       });
     } else {
+      const expectedLabel = expectedConcrete ?? change.target_model ?? "requested model";
       const message = observed
-        ? `Harness started on ${observed} instead of requested ${change.target_model}.`
+        ? `Harness started on ${observed} instead of requested ${expectedLabel}.`
         : "Harness did not confirm the requested model after restart.";
       this.store.updateWorkerModelChange(workerId, {
         ...change, status: "failed", error: message, updated_at: at, applying_phase: null
       });
       this.store.audit(at, "server", "worker_model_failed", workerId, {
-        request_id: change.request_id, generation, observed, target: change.target_model, error: message
+        request_id: change.request_id, generation, observed, target: change.target_model, expected: expectedConcrete, error: message
       });
     }
   }
@@ -2726,13 +2889,13 @@ export class Server {
     );
   }
 
-  private failInFlightTurnModelChange(workerId: string, generation: number, reason: string): void {
+  private failInFlightModelChange(workerId: string, generation: number, reason: string): void {
     const worker = this.store.worker(workerId);
     const change = parseWorkerModelChange(worker?.model_change_json);
     if (
       !worker || !change ||
       change.status !== "applying" ||
-      change.applying_phase !== "turn" ||
+      (change.applying_phase !== "turn" && change.applying_phase !== "control") ||
       change.applying_generation !== generation
     ) {
       return;
@@ -2750,19 +2913,20 @@ export class Server {
   private failApplyingModelChange(workerId: string, reason: string): void {
     const worker = this.store.worker(workerId);
     const change = parseWorkerModelChange(worker?.model_change_json);
-    if (!change || change.status !== "applying" || change.applying_phase === "turn") return;
+    if (!worker || !change || change.status !== "applying" || change.applying_phase === "turn" || change.applying_phase === "control") return;
     const at = this.at();
     const message = displayText(reason, 240) || "Worker failed to start with the requested model.";
+    const reverted = this.revertedSpecForChange(worker, change);
     this.store.updateWorkerModelChange(workerId, {
       ...change, status: "failed", error: message, updated_at: at, applying_phase: null
-    });
+    }, reverted);
     this.store.audit(at, "server", "worker_model_failed", workerId, {
       request_id: change.request_id, mode: change.mode, target: change.target_model, error: message
     });
   }
 }
 
-export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder", "worker_model"] as const;
+export const SERVER_CONTROL_CAPABILITIES = ["ack_reminder", "worker_model", "worker_model_claude"] as const;
 export type ServerControlCapability = (typeof SERVER_CONTROL_CAPABILITIES)[number];
 
 function isSteerRequest(request: Pick<ControlRequestRow, "kind">): boolean {

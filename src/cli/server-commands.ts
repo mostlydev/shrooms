@@ -37,7 +37,7 @@ import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTE
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
-import { buildWorkerModelSnapshot, requestWorkerModelChange, workerModelFingerprint, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
+import { buildWorkerModelSnapshot, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
@@ -1278,18 +1278,14 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       }
       const lockPath = serverPaths(root.dir).lock;
       const owner = readServerOwnerLock(lockPath);
+      const requiredCap = requiredModelCapability(spec.harness);
       if (typeof owner === "object" && (options.liveness ?? systemProcessLiveness())(owner.pid, owner.process_started_at) === "alive" &&
-          !(owner.capabilities ?? []).includes("worker_model")) {
-        fail("Restart the rooms server to enable live worker model switching.");
+          !(owner.capabilities ?? []).includes(requiredCap)) {
+        fail(spec.harness === "claude"
+          ? "Restart the rooms server to enable live Claude model switching."
+          : "Restart the rooms server to enable live worker model switching.");
       }
-      const fence = getStringOption(parsed, "fence") ?? workerModelFingerprint({
-        worker_id: row.worker_id,
-        created_at: row.created_at,
-        desired_version: row.desired_version,
-        model_revision: row.model_revision ?? 0,
-        generation: latest?.generation ?? null,
-        session_id: latest?.session_id ?? null
-      });
+      const fence = getStringOption(parsed, "fence") ?? modelSnap.fence!;
       const result = requestWorkerModelChange(store, {
         worker_id: workerId,
         model: cancelQueued || useDefault ? null : positionalModel!,

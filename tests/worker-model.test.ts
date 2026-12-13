@@ -6,6 +6,7 @@ import { runCli } from "../src/cli.js";
 import { buildPortalSnapshot } from "../src/portal-model.js";
 import { PortalActions } from "../src/portal/actions.js";
 import { CodexAdapter } from "../src/server/adapters/codex.js";
+import { ClaudeAdapter } from "../src/server/adapters/claude.js";
 import type { WorkerEvent, WorkerSpec } from "../src/server/adapter.js";
 import { acquireOwnerLock, SERVER_CONTROL_CAPABILITIES, Server } from "../src/server/daemon.js";
 import { prepareServerRoot } from "../src/server/root.js";
@@ -17,6 +18,14 @@ import { TalkingStickService } from "../src/service.js";
 import { getCurrentProcessStartedAt } from "../src/process-utils.js";
 
 const FIXTURE = path.resolve("tests/fixtures/codex-app-server.cjs");
+const CLAUDE_FIXTURE = path.resolve("tests/fixtures/claude-stream.cjs");
+const CLAUDE_MODELS = [
+  { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default (recommended)", description: "Use the default model" },
+  { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus", description: "Opus 5.5" },
+  { value: "claude-fable-5-2[1m]", resolvedModel: "claude-fable-5-2", displayName: "Fable", description: "Fable 5.2" },
+  { value: "sonnet", resolvedModel: "claude-sonnet-5-5", displayName: "Sonnet", description: "Sonnet 5.5" },
+  { value: "haiku", resolvedModel: "claude-haiku-5-5", displayName: "Haiku", description: "Haiku 5.5" }
+];
 const OPERATOR = "human:operator";
 const HOST = "fixture-host";
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -166,6 +175,7 @@ test("ServerDaemon applies next-turn switch, cancel/revert, same-session restart
 
   daemon.reconcileStartup();
   await daemon.tick();
+  await daemon.tick();
   await waitFor(() => {
     const worker = readServerWorkers(store.db).find(w => w.worker_id === "w-codex");
     return Boolean(worker?.model?.thread === "gpt-6.3-astra" && worker.model.choices.length === 3);
@@ -260,7 +270,7 @@ test("fencing catches worker incarnation recreation, busy workers, unproved defa
   cleanups.push(() => service.close());
   const room = service.joinPath({ context_path: roomDir, agent_id: "codex:wk" });
 
-  // Add Codex worker + Claude worker + managed Codex keeper.
+  // Add Codex worker + Grok worker (unsupported) + managed Codex keeper.
   store.addWorker(codexSpec("w-codex", roomDir), OPERATOR, at);
   store.recordGeneration({
     worker_id: "w-codex", generation: 1, pid: 1001, process_started_at: at, pgid: 1001,
@@ -268,8 +278,8 @@ test("fencing catches worker incarnation recreation, busy workers, unproved defa
   });
   store.updateGeneration("w-codex", 1, { thread_model: "gpt-6.3-astra", thread_model_source: "observed" });
   store.addWorker({
-    worker_id: "w-claude", harness: "claude", cwd: roomDir,
-    permissions: { harness: "claude", mode: "default" }, env: []
+    worker_id: "w-grok", harness: "grok", cwd: roomDir,
+    permissions: { harness: "grok", mode: "default" }, env: []
   }, OPERATOR, at);
   store.addWorker(codexSpec("keeper-ops", roomDir, { keeper: { alias: "ops", remote_control: false } }), OPERATOR, at);
   store.recordGeneration({
@@ -327,13 +337,13 @@ test("fencing catches worker incarnation recreation, busy workers, unproved defa
   })).toThrow(/Worker is busy/);
   store.updateGeneration("w-codex", 1, { state: "idle" });
 
-  // Claude worker is honestly unsupported.
-  const claudeSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
-  expect(claudeSnap.model.supported).toBe(false);
-  expect(claudeSnap.model.unsupported_reason).toContain("Claude");
+  // Grok worker is honestly unsupported.
+  const grokSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-grok")!;
+  expect(grokSnap.model.supported).toBe(false);
+  expect(grokSnap.model.unsupported_reason).toContain("Grok");
   expect(() => requestWorkerModelChange(store, {
-    worker_id: "w-claude", model: "claude-sonnet", mode: "next_turn",
-    fence: claudeSnap.model.fence!, request_id: "r-claude", actor: OPERATOR, at
+    worker_id: "w-grok", model: "grok-4", mode: "next_turn",
+    fence: grokSnap.model.fence!, request_id: "r-grok", actor: OPERATOR, at
   })).toThrow(/not supported yet/);
 
   // PortalActions: non-operator forbidden, restart modes require confirmation, older daemon rejected.
@@ -478,6 +488,7 @@ test("ServerDaemon catches ignored and rerouted next-turn overrides, closes defe
   cleanups.push(() => daemon.shutdown());
 
   daemon.reconcileStartup();
+  await daemon.tick();
   await daemon.tick();
   await waitFor(() => {
     const worker = readServerWorkers(store.db).find(w => w.worker_id === "w-codex");
@@ -667,4 +678,361 @@ test("ServerDaemon catches ignored and rerouted next-turn overrides, closes defe
   expect(snap.model.change?.status).toBe("failed");
   expect(snap.model.change?.error).toContain("reported thread model");
   expect(snap.model.configured).toBe("gpt-6.2-sol");
+});
+
+function claudeSpec(workerId: string, cwd: string, extra: Partial<WorkerSpec> = {}): WorkerSpec {
+  return {
+    worker_id: workerId,
+    harness: "claude",
+    cwd,
+    permissions: { harness: "claude", mode: "default" },
+    env: [],
+    ...extra
+  };
+}
+
+test("Claude adapter discovers live catalog with exact specifiers and resolved models, excludes Task subagents and synthetic models from Last turn, and never calls set_model on ordinary start", async () => {
+  const { roomDir, serverRoot } = makeRoot();
+  const trace = path.join(roomDir, "claude-trace.jsonl");
+  const adapter = new ClaudeAdapter({ command: process.execPath, argsPrefix: [CLAUDE_FIXTURE], startTimeoutMs: 5_000, requestTimeoutMs: 5_000 });
+  expect(adapter.capabilities().model_switch).toBe("next_turn");
+  const events: WorkerEvent[] = [];
+  const handle = await adapter.start(
+    claudeSpec("w-claude", roomDir, {
+      state_dir: serverRoot.dir,
+      env: [
+        { name: "FIXTURE_TRACE", from: "literal", value: trace },
+        { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(CLAUDE_MODELS) }
+      ]
+    }),
+    1,
+    () => {}
+  );
+  cleanups.push(() => handle.stop(200));
+  handle.onEvent(event => events.push(event));
+
+  // Ordinary start emits live catalog with exact values (preserving [1m]) and default_model,
+  // never infers opus as is_default, and never invokes set_model.
+  const catalogEv = events.find(e => e.type === "model" && e.catalog);
+  expect(catalogEv?.type === "model" && catalogEv.catalog?.default_model).toBe("claude-opus-5-5");
+  expect(catalogEv?.type === "model" && catalogEv.catalog?.models.map(m => [m.id, m.resolved_model, m.is_default])).toEqual([
+    ["opus", "claude-opus-5-5", false],
+    ["claude-fable-5-2[1m]", "claude-fable-5-2", false],
+    ["sonnet", "claude-sonnet-5-5", false],
+    ["haiku", "claude-haiku-5-5", false]
+  ]);
+  expect(events.some(e => e.type === "model" && e.thread_model)).toBe(false);
+  const startTrace = fs.readFileSync(trace, "utf8").trim().split("\n").map(l => JSON.parse(l));
+  expect(startTrace.some(m => m.type === "control_request" && m.request?.subtype === "set_model")).toBe(false);
+
+  // Live setModel("sonnet") returns concrete resolved model without restarting.
+  expect(await handle.setModel!({ model: "sonnet" })).toEqual({ status: "applied", model: "claude-sonnet-5-5" });
+
+  // Subagent turn: top-level assistant runs claude-sonnet-5-5 while nested Task subagent runs claude-haiku-5-5
+  // and result.modelUsage mixes both. Last turn MUST report claude-sonnet-5-5 only.
+  expect(await handle.submit({ input_id: "c-1", text: "subagent", mode: "start_turn" })).toBe("written");
+  await waitFor(() => events.some(e => e.type === "turn_completed" && e.native_turn_id === "c-1"));
+  expect(events.some(e => e.type === "model" && e.thread_model === "claude-sonnet-5-5" && e.thread_model_source === "observed")).toBe(true);
+  expect(events.some(e => e.type === "model" && e.last_turn_model === "claude-sonnet-5-5" && e.last_turn_model_source === "observed")).toBe(true);
+  expect(events.some(e => e.type === "model" && e.last_turn_model === "claude-haiku-5-5")).toBe(false);
+
+  // Synthetic-only assistant model clears stale last_turn_model to null on success.
+  const beforeSynth = events.length;
+  expect(await handle.submit({ input_id: "c-2", text: "synthetic-only", mode: "start_turn" })).toBe("written");
+  await waitFor(() => events.slice(beforeSynth).some(e => e.type === "turn_completed" && e.native_turn_id === "c-2"));
+  expect(events.slice(beforeSynth).some(e => e.type === "model" && e.last_turn_model === null && e.last_turn_model_source === null)).toBe(true);
+  expect(events.slice(beforeSynth).some(e => e.type === "model" && e.last_turn_model === "<synthetic>")).toBe(false);
+
+  // Ambiguous mixed top-level models clear last_turn_model to null.
+  const beforeMixed = events.length;
+  expect(await handle.submit({ input_id: "c-3", text: "mixed-top-level", mode: "start_turn" })).toBe("written");
+  await waitFor(() => events.slice(beforeMixed).some(e => e.type === "turn_completed" && e.native_turn_id === "c-3"));
+  expect(events.slice(beforeMixed).some(e => e.type === "model" && e.last_turn_model === null && e.last_turn_model_source === null)).toBe(true);
+
+  // Unobserved assistant turn clears stale last_turn_model to null.
+  const beforeUnobs = events.length;
+  expect(await handle.submit({ input_id: "c-4", text: "unobserved", mode: "start_turn" })).toBe("written");
+  await waitFor(() => events.slice(beforeUnobs).some(e => e.type === "turn_completed" && e.native_turn_id === "c-4"));
+  expect(events.slice(beforeUnobs).some(e => e.type === "model" && e.last_turn_model === null && e.last_turn_model_source === null)).toBe(true);
+});
+
+test("ServerDaemon drives Claude live set_model, serializes submit/cancel races, invalidates stale thread on timeout/late response, guards foreign keeper turns, and verifies startup resume/reset/mismatch", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const setGate = path.join(roomDir, "set-model.gate");
+  const keeperGate = path.join(roomDir, "keeper-turn.gate");
+  const trace = path.join(roomDir, "claude-daemon-trace.jsonl");
+
+  store.addWorker(claudeSpec("w-claude", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: trace },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(CLAUDE_MODELS) },
+      { name: "FIXTURE_SET_MODEL_GATE", from: "literal", value: setGate }
+    ]
+  }), OPERATOR, at);
+
+  const claudeAdapter = new ClaudeAdapter({ command: process.execPath, argsPrefix: [CLAUDE_FIXTURE], startTimeoutMs: 5_000, requestTimeoutMs: 350 });
+  const daemon = new Server({
+    store,
+    adapters: { claude: claudeAdapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-claude");
+    return Boolean(w?.model?.choices.length === 4);
+  });
+
+  // 1. Live set_model + cancel race + submit serialization while gated.
+  let snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.model.modes[0]).toMatchObject({ timing: "Applies before the next turn", continuity: "same session · no restart" });
+  const qSonnet = requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: "sonnet", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "cl-1", actor: OPERATOR, at
+  });
+  const tickPromise = daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "w-claude")?.model?.change?.status === "applying");
+  const applyingSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(applyingSnap.model.change?.applying_phase).toBe("control");
+  // Cancel fails with BOTH stale and fresh fence while applying on the wire.
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: null, mode: "cancel_queued",
+    fence: qSonnet.fence, request_id: "cl-cancel-stale", actor: OPERATOR, at
+  })).toThrow(/changed since you opened it/);
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: null, mode: "cancel_queued",
+    fence: applyingSnap.model.fence!, request_id: "cl-cancel-fresh", actor: OPERATOR, at
+  })).toThrow(/already being applied/);
+
+  // Submit racing set_model serializes cleanly behind set_model (never writes user turn before set_model settles).
+  const racingSubmit = daemon.submit("w-claude", "normal-turn", "start_turn", "operator");
+  await new Promise(r => setTimeout(r, 30));
+  const midTrace = fs.readFileSync(trace, "utf8").trim().split("\n").map(l => JSON.parse(l));
+  expect(midTrace.some(m => m.type === "user")).toBe(false);
+  fs.writeFileSync(setGate, "go");
+  await tickPromise;
+  await racingSubmit;
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-claude");
+    return w?.generation?.state === "idle" && w.model?.last_turn === "claude-sonnet-5-5" && w.model?.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.model.thread).toBe("claude-sonnet-5-5");
+  expect(snap.model.thread_source).toBe("observed");
+  expect(snap.model.last_turn).toBe("claude-sonnet-5-5");
+  expect(snap.model.change?.applied_evidence).toBe("thread_settings");
+  expect(snap.generation?.generation).toBe(1);
+
+  // 2. Timeout invalidates stale observed thread_model, restores spec.model, and ignores late post-timeout response.
+  fs.unlinkSync(setGate);
+  requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: "haiku", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "cl-timeout", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "w-claude")?.model?.change?.status === "failed");
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.model.change?.status).toBe("failed");
+  expect(snap.model.configured).toBe("sonnet");
+  expect(snap.model.thread).toBe("sonnet");
+  expect(snap.model.thread_source).toBe("configured");
+  // Release gate so the late control_response arrives after timeout: must NOT overwrite failed state or observed thread.
+  fs.writeFileSync(setGate, "go");
+  await new Promise(r => setTimeout(r, 60));
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.model.change?.status).toBe("failed");
+  expect(snap.model.thread_source).toBe("configured");
+
+  // 3. Live reset to default sends "default" and confirms concrete default_model (claude-opus-5-5) while clearing spec.model.
+  requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: null, mode: "next_turn",
+    fence: snap.model.fence!, request_id: "cl-reset-live", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "w-claude")?.model?.change?.status === "applied");
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.model.configured).toBeNull();
+  expect(snap.model.thread).toBe("claude-opus-5-5");
+  expect(snap.model.thread_source).toBe("observed");
+
+  // 4. Managed Claude keeper: foreign turn makes keeper busy (model switch rejected), then idle allows live set_model.
+  store.addWorker(claudeSpec("keeper-claude", roomDir, {
+    keeper: { alias: "ops-claude", remote_control: true },
+    env: [
+      { name: "FIXTURE_MODE", from: "literal", value: "remote-turn" },
+      { name: "FIXTURE_STEER_GATE", from: "literal", value: keeperGate },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(CLAUDE_MODELS) }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => {
+    const k = readServerWorkers(store.db).find(w => w.worker_id === "keeper-claude");
+    return Boolean(k?.model?.choices.length === 4 && k?.generation?.state === "busy");
+  });
+  let keeperSnap = readServerWorkers(store.db).find(w => w.worker_id === "keeper-claude")!;
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "keeper-claude", model: "haiku", mode: "next_turn",
+    fence: keeperSnap.model.fence!, request_id: "k-busy", actor: OPERATOR, at
+  })).toThrow(/Worker is busy/);
+  fs.writeFileSync(keeperGate, "go");
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "keeper-claude")?.generation?.state === "idle");
+  keeperSnap = readServerWorkers(store.db).find(w => w.worker_id === "keeper-claude")!;
+  requestWorkerModelChange(store, {
+    worker_id: "keeper-claude", model: "haiku", mode: "next_turn",
+    fence: keeperSnap.model.fence!, request_id: "k-haiku", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(w => w.worker_id === "keeper-claude")?.model?.change?.status === "applied");
+  keeperSnap = readServerWorkers(store.db).find(w => w.worker_id === "keeper-claude")!;
+  expect(keeperSnap.model.thread).toBe("claude-haiku-5-5");
+  expect(keeperSnap.model.change?.applied_evidence).toBe("thread_settings");
+
+  // 5. Same-session restart preserving exact session_id and [1m] specifier, followed by startup reset and startup mismatch.
+  const originalSession = snap.generation?.session_id;
+  requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: "claude-fable-5-2[1m]", mode: "restart_same_session",
+    fence: snap.model.fence!, request_id: "cl-restart-fable", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-claude");
+    return w?.generation?.generation === 2 && w.model?.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.generation?.session_id).toBe(originalSession);
+  expect(snap.model.configured).toBe("claude-fable-5-2[1m]");
+  expect(snap.model.thread).toBe("claude-fable-5-2");
+  expect(snap.model.change?.applied_evidence).toBe("startup");
+
+  // Startup reset to default omits --model and confirms default_model on same session.
+  requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: null, mode: "restart_same_session",
+    fence: snap.model.fence!, request_id: "cl-restart-reset", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-claude");
+    return w?.generation?.generation === 3 && w.model?.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.generation?.session_id).toBe(originalSession);
+  expect(snap.model.configured).toBeNull();
+  expect(snap.model.thread).toBe("claude-opus-5-5");
+
+  // Startup mismatch fails the change, holds the worker (no queued work released to unintended model), and reverts spec.
+  const mismatchSpec = JSON.parse(store.worker("w-claude")!.spec_json) as WorkerSpec;
+  mismatchSpec.env.push({ name: "FIXTURE_SET_MODEL_MODE", from: "literal", value: "mismatch" });
+  store.db.prepare("UPDATE workers SET spec_json = ? WHERE worker_id = 'w-claude'").run(JSON.stringify(mismatchSpec));
+  requestWorkerModelChange(store, {
+    worker_id: "w-claude", model: "sonnet", mode: "restart_same_session",
+    fence: snap.model.fence!, request_id: "cl-restart-mismatch", actor: OPERATOR, at
+  });
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(x => x.worker_id === "w-claude");
+    return w?.hold_reason === "protocol_error" && w.model?.change?.status === "failed";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(snap.model.change?.error).toContain("claude-wrong-1-0");
+  expect(snap.model.configured).toBeNull();
+  expect(snap.generation?.ended_at).not.toBeNull();
+});
+
+test("Claude capability gate rejects #538 daemon lacking worker_model_claude while allowing Codex, and catalog alias drift invalidates fences", async () => {
+  const { dataDir, roomDir, paths, store } = makeRoot();
+  const at = new Date().toISOString();
+  const service = new TalkingStickService({ dataDir, hostId: HOST, processLivenessChecker: () => "alive" });
+  cleanups.push(() => service.close());
+  const room = service.joinPath({ context_path: roomDir, agent_id: "claude:wk" });
+
+  store.addWorker(codexSpec("w-codex", roomDir), OPERATOR, at);
+  store.recordGeneration({
+    worker_id: "w-codex", generation: 1, pid: 3001, process_started_at: at, pgid: 3001,
+    session_id: "thr-1", state: "idle", started_at: at
+  });
+  store.updateWorkerModelCatalog("w-codex", {
+    models: [{ id: "gpt-6.3-astra", label: "GPT-6.3-Astra", is_default: true }, { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" }],
+    default_model: "gpt-6.3-astra",
+    fetched_at: at
+  });
+
+  store.addWorker(claudeSpec("w-claude", roomDir), OPERATOR, at);
+  store.recordGeneration({
+    worker_id: "w-claude", generation: 1, pid: 3002, process_started_at: at, pgid: 3002,
+    session_id: "cls-1", state: "idle", started_at: at
+  });
+  store.updateWorkerModelCatalog("w-claude", {
+    models: [
+      { id: "opus", label: "Opus (claude-opus-5-5)", is_default: false, resolved_model: "claude-opus-5-5" },
+      { id: "sonnet", label: "Sonnet (claude-sonnet-5-5)", is_default: false, resolved_model: "claude-sonnet-5-5" }
+    ],
+    default_model: "claude-opus-5-5",
+    fetched_at: at
+  });
+
+  // Daemon advertising only #538 worker_model (without worker_model_claude): Codex succeeds, Claude fails closed!
+  const startedAt = getCurrentProcessStartedAt() ?? at;
+  const release538Lock = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: ["ack_reminder", "worker_model"]
+  }, systemProcessLiveness());
+  const actions = new PortalActions(dataDir, new Set(["worker.set_model"]), Date.now, 1000, undefined, { agent_id: OPERATOR, process_metadata: {} });
+  cleanups.push(() => actions.close());
+
+  const codexSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  const claudeSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(await actions.run("worker.set_model", {
+    request_id: "cap-codex-ok",
+    args: { worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn", fence: codexSnap.model.fence!, room_id: room.room_id }
+  })).toMatchObject({ status: 200 });
+  expect(await actions.run("worker.set_model", {
+    request_id: "cap-claude-old-daemon",
+    args: { worker_id: "w-claude", model: "sonnet", mode: "next_turn", fence: claudeSnap.model.fence!, room_id: room.room_id }
+  })).toMatchObject({ status: 409, body: { code: "daemon_upgrade_required" } });
+  await expect(runCli(["server", "model", "w-claude", "sonnet"])).rejects.toThrow(/live Claude model switching/);
+  release538Lock();
+
+  // Upgraded daemon with worker_model_claude allows Claude, and catalog alias drift invalidates stale fence.
+  const releaseNewLock = acquireOwnerLock(paths.lock, {
+    pid: process.pid, process_started_at: startedAt, socket_path: paths.legacySocket,
+    capabilities: [...SERVER_CONTROL_CAPABILITIES]
+  }, systemProcessLiveness());
+  cleanups.push(() => releaseNewLock());
+
+  const staleFenceBeforeDrift = claudeSnap.model.fence!;
+  store.updateWorkerModelCatalog("w-claude", {
+    models: [
+      { id: "opus", label: "Opus (claude-opus-5-5)", is_default: false, resolved_model: "claude-opus-5-5" },
+      { id: "sonnet", label: "Sonnet (claude-sonnet-5-6)", is_default: false, resolved_model: "claude-sonnet-5-6" }
+    ],
+    default_model: "claude-opus-5-5",
+    fetched_at: at
+  });
+  expect(await actions.run("worker.set_model", {
+    request_id: "cap-claude-drift",
+    args: { worker_id: "w-claude", model: "sonnet", mode: "next_turn", fence: staleFenceBeforeDrift, room_id: room.room_id }
+  })).toMatchObject({ status: 409, body: { code: "target_active" } });
+
+  const freshClaudeSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-claude")!;
+  expect(freshClaudeSnap.model.fence).not.toBe(staleFenceBeforeDrift);
+  expect(await actions.run("worker.set_model", {
+    request_id: "cap-claude-ok",
+    args: { worker_id: "w-claude", model: "sonnet", mode: "next_turn", fence: freshClaudeSnap.model.fence!, room_id: room.room_id }
+  })).toMatchObject({ status: 200 });
+
+  // Non-operator still forbidden on managed Claude keeper.
+  const agentActions = new PortalActions(dataDir, new Set(["worker.set_model"]), Date.now, 1000, undefined, { agent_id: "codex:peer", process_metadata: {} });
+  cleanups.push(() => agentActions.close());
+  expect(await agentActions.run("worker.set_model", {
+    request_id: "cap-non-op",
+    args: { worker_id: "w-claude", model: "opus", mode: "next_turn", fence: freshClaudeSnap.model.fence!, room_id: room.room_id }
+  })).toMatchObject({ status: 403, body: { code: "operator_only" } });
 });

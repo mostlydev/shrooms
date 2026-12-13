@@ -12,7 +12,7 @@ import { readServerOwnerLock } from "../server/daemon.js";
 import { systemProcessLiveness } from "../server/run.js";
 import { inspectServerState } from "../server/root.js";
 import { ARCHIVED_ROOM_WORKER_REASON } from "../server/worker-control.js";
-import { requestWorkerModelChange, type WorkerModelActionMode } from "../server/worker-model.js";
+import { requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
 import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
 import { formatProfileGc } from "./gc.js";
@@ -2814,9 +2814,12 @@ export async function runChatSession(
         }
         const lockPath = `${state.root.dir}/owner.lock`;
         const owner = readServerOwnerLock(lockPath);
+        const requiredCap = requiredModelCapability(target.harness);
         if (typeof owner === "object" && systemProcessLiveness()(owner.pid, owner.process_started_at) === "alive" &&
-            !(owner.capabilities ?? []).includes("worker_model")) {
-          print("! Restart the rooms server to enable live worker model switching.");
+            !(owner.capabilities ?? []).includes(requiredCap)) {
+          print(target.harness === "claude"
+            ? "! Restart the rooms server to enable live Claude model switching."
+            : "! Restart the rooms server to enable live worker model switching.");
           return;
         }
         const fence = target.model?.fence;

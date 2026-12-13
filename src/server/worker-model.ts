@@ -46,7 +46,17 @@ const HARNESS_LABELS: Record<Harness, string> = {
   opencode: "OpenCode"
 };
 
-/** Exact single-target fence covering worker incarnation, desired version, model revision, generation and session. */
+/** Deterministic digest of live catalog alias/default bindings so drift invalidates stale fences. */
+export function catalogBindingDigest(catalog: WorkerModelCatalog | null | undefined): string | null {
+  if (!catalog) return null;
+  const payload = JSON.stringify([
+    catalog.default_model ?? null,
+    catalog.models.map((entry) => [entry.id, entry.resolved_model ?? null])
+  ]);
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}
+
+/** Exact single-target fence covering worker incarnation, desired version, model revision, generation, session and catalog bindings. */
 export function workerModelFingerprint(input: {
   worker_id: string;
   created_at: string;
@@ -54,6 +64,7 @@ export function workerModelFingerprint(input: {
   model_revision: number;
   generation: number | null;
   session_id: string | null;
+  catalog_digest?: string | null;
 }): string {
   const payload = JSON.stringify([
     input.worker_id,
@@ -61,7 +72,8 @@ export function workerModelFingerprint(input: {
     input.desired_version,
     input.model_revision,
     input.generation,
-    input.session_id
+    input.session_id,
+    input.catalog_digest ?? null
   ]);
   return createHash("sha256").update(payload).digest("hex").slice(0, 24);
 }
@@ -90,6 +102,20 @@ export function externalModelSnapshot(
 
 export function codexModelSwitchingSupported(): boolean {
   return process.platform !== "win32";
+}
+
+export function claudeModelSwitchingSupported(): boolean {
+  return process.platform !== "win32";
+}
+
+export function workerModelSwitchingSupported(harness: Harness): boolean {
+  if (harness === "codex") return codexModelSwitchingSupported();
+  if (harness === "claude") return claudeModelSwitchingSupported();
+  return false;
+}
+
+export function requiredModelCapability(harness: string): "worker_model" | "worker_model_claude" {
+  return harness === "claude" ? "worker_model_claude" : "worker_model";
 }
 
 export interface WorkerModelSnapshotInput {
@@ -149,10 +175,11 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
     desired_version: input.desired_version,
     model_revision: input.model_revision,
     generation: input.generation?.generation ?? null,
-    session_id: input.generation?.session_id ?? null
+    session_id: input.generation?.session_id ?? null,
+    catalog_digest: catalogBindingDigest(catalog)
   });
 
-  if (input.harness !== "codex" || !codexModelSwitchingSupported()) {
+  if (!workerModelSwitchingSupported(input.harness)) {
     const label = HARNESS_LABELS[input.harness] ?? input.harness;
     return {
       worker_id: input.worker_id,
@@ -165,8 +192,8 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
       choices: catalog?.models ?? [],
       catalog_fetched_at: catalog?.fetched_at ?? null,
       supported: false,
-      unsupported_reason: input.harness === "codex"
-        ? "Managed Codex model switching is unavailable on this platform."
+      unsupported_reason: (input.harness === "codex" || input.harness === "claude")
+        ? `Managed ${label} model switching is unavailable on this platform.`
         : `Live model switching for ${label} is not supported yet.`,
       modes: [],
       change: input.model_change,
@@ -195,8 +222,10 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
     {
       mode: "next_turn",
       label: stopped ? "Next start" : "Next turn",
-      timing: stopped ? "Applies when the worker starts" : "Applies on the next turn",
-      continuity: stopped ? "Keeps saved conversation" : "Keeps this session · no restart",
+      timing: stopped ? "Applies when the worker starts"
+        : input.harness === "claude" ? "Applies before the next turn" : "Applies on the next turn",
+      continuity: stopped ? "Keeps saved conversation"
+        : input.harness === "claude" ? "same session · no restart" : "Keeps this session · no restart",
       enabled: nextTurnReason === null,
       reason: nextTurnReason,
       requires_confirmation: false,
@@ -288,30 +317,32 @@ export function requestWorkerModelChange(
     const worker: WorkerRow | null = store.worker(input.worker_id);
     if (!worker) throw new ProtocolError("invalid_input", `No worker named ${input.worker_id}.`);
     const latest = store.latestGeneration(input.worker_id);
+    const catalog = parseWorkerModelCatalog(worker.model_catalog_json);
+    const catalogDigest = catalogBindingDigest(catalog);
     const currentFence = workerModelFingerprint({
       worker_id: worker.worker_id,
       created_at: worker.created_at,
       desired_version: worker.desired_version,
       model_revision: worker.model_revision,
       generation: latest?.generation ?? null,
-      session_id: latest?.session_id ?? null
+      session_id: latest?.session_id ?? null,
+      catalog_digest: catalogDigest
     });
     if (input.fence !== currentFence) {
       throw new ProtocolError("target_active", "The worker changed since you opened it. Refresh and try again.");
     }
 
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
-    if (spec.harness !== "codex" || !codexModelSwitchingSupported()) {
+    if (!workerModelSwitchingSupported(spec.harness)) {
       const label = HARNESS_LABELS[spec.harness] ?? spec.harness;
-      throw new ProtocolError("unsupported", spec.harness === "codex"
-        ? "Managed Codex model switching is unavailable on this platform."
+      throw new ProtocolError("unsupported", (spec.harness === "codex" || spec.harness === "claude")
+        ? `Managed ${label} model switching is unavailable on this platform.`
         : `Live model switching for ${label} is not supported yet.`);
     }
 
     input.roomCheck?.(spec.cwd);
 
     const existingChange = parseWorkerModelChange(worker.model_change_json);
-    const catalog = parseWorkerModelCatalog(worker.model_catalog_json);
     const liveGen = liveGenerationForWorker(store, input.worker_id);
 
     if (input.mode === "cancel_queued") {
@@ -350,7 +381,8 @@ export function requestWorkerModelChange(
           desired_version: worker.desired_version,
           model_revision: nextRevision,
           generation: latest?.generation ?? null,
-          session_id: latest?.session_id ?? null
+          session_id: latest?.session_id ?? null,
+          catalog_digest: catalogDigest
         })
       };
     }
@@ -379,33 +411,37 @@ export function requestWorkerModelChange(
       throw new ProtocolError("target_active", "Worker has no resumable session id yet.");
     }
 
+    const label = HARNESS_LABELS[spec.harness] ?? spec.harness;
     const requestedModel = input.model === null ? null : validateModelName(input.model);
+    let targetModel: string | null = requestedModel;
+    let expectedResolvedModel: string | null = requestedModel;
+
     if (requestedModel !== null) {
       if (!catalog || catalog.models.length === 0) {
         throw new ProtocolError(
           "invalid_input",
-          "Cannot switch to an explicit model until the worker's live Codex model list is discovered."
+          `Cannot switch to an explicit model until the worker's live ${label} model list is discovered.`
         );
       }
-      const known = catalog.models.some((entry) => entry.id === requestedModel);
-      if (!known) {
-        throw new ProtocolError("invalid_input", `Model "${requestedModel}" is not in this worker's verified Codex model list.`);
+      const entry = catalog.models.find((item) => item.id === requestedModel);
+      if (!entry) {
+        throw new ProtocolError("invalid_input", `Model "${requestedModel}" is not in this worker's verified ${label} model list.`);
       }
-    }
-
-    let targetModel: string | null = requestedModel;
-    if (requestedModel === null) {
-      // Never send null blindly when resetting an existing thread: Codex preserves
-      // a thread's persisted model unless an explicit effective default is sent.
+      targetModel = entry.id;
+      expectedResolvedModel = entry.resolved_model ?? entry.id;
+    } else {
+      // Never reset an existing session blindly without verifying the harness's effective default.
       const effectiveDefault = catalog?.default_model ?? null;
-      if (effectiveDefault) {
-        targetModel = effectiveDefault;
-      } else if (input.mode !== "restart_fresh") {
+      if (!effectiveDefault && input.mode !== "restart_fresh") {
         throw new ProtocolError(
           "invalid_input",
           "Cannot reset to default until the harness default model is verified from its live catalog."
         );
       }
+      // Codex persists the prior model on thread/resume unless the proved default is sent explicitly;
+      // Claude has a verified native "default" reset control that clears the pinned model.
+      targetModel = spec.harness === "claude" ? null : effectiveDefault;
+      expectedResolvedModel = effectiveDefault;
     }
 
     // Preserve the original baseline when replacing an unapplied queued or failed change
@@ -418,11 +454,11 @@ export function requestWorkerModelChange(
       input.mode === "next_turn" &&
       running &&
       existingChange?.status !== "queued" &&
-      targetModel !== null &&
-      currentObserved === targetModel &&
+      expectedResolvedModel !== null &&
+      currentObserved === expectedResolvedModel &&
       (spec.model ?? null) === requestedModel
     ) {
-      throw new ProtocolError("invalid_input", `Worker is already using ${targetModel}.`);
+      throw new ProtocolError("invalid_input", `Worker is already using ${expectedResolvedModel}.`);
     }
 
     const nextSpec: WorkerSpec = { ...spec };
@@ -438,6 +474,7 @@ export function requestWorkerModelChange(
       mode: input.mode,
       requested_model: requestedModel,
       target_model: targetModel,
+      expected_resolved_model: expectedResolvedModel,
       previous_model: previousModel,
       status: needsRestart ? "applying" : "queued",
       error: null,
@@ -491,7 +528,8 @@ export function requestWorkerModelChange(
         desired_version: nextDesiredVersion,
         model_revision: nextRevision,
         generation: latest?.generation ?? null,
-        session_id: latest?.session_id ?? null
+        session_id: latest?.session_id ?? null,
+        catalog_digest: catalogDigest
       })
     };
   });

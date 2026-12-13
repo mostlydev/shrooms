@@ -393,8 +393,10 @@ describe("read-only server snapshots", () => {
         model: {
           worker_id: "w1", configured: null, thread: null, thread_source: "unknown",
           last_turn: null, last_turn_source: null, default_model: null, choices: [], catalog_fetched_at: null,
-          supported: false, unsupported_reason: "Live model switching for Claude is not supported yet.",
-          modes: [], change: null, fence: expect.any(String), revision: 0
+          supported: process.platform !== "win32",
+          unsupported_reason: process.platform !== "win32" ? null : "Managed Claude model switching is unavailable on this platform.",
+          modes: process.platform !== "win32" ? expect.any(Array) : [],
+          change: null, fence: expect.any(String), revision: 0
         }
       }]
     });

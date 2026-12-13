@@ -4474,11 +4474,18 @@
 
   function modelDefaultSelection(model) {
     if (!model) return "";
-    if (model.configured) return model.configured;
-    if (model.thread) return model.thread;
-    if (model.default_model) return MODEL_DEFAULT_VALUE;
     var choices = list(model.choices);
+    if (model.configured && choices.some(function (c) { return c.id === model.configured; })) return model.configured;
+    if (!model.configured && model.thread && choices.some(function (c) { return c.id === model.thread; })) return model.thread;
+    if (model.default_model) return MODEL_DEFAULT_VALUE;
     return choices.length ? str(choices[0].id) : "";
+  }
+
+  function resolvedModelForChoice(model, selectedValue) {
+    if (!model || !selectedValue) return null;
+    if (selectedValue === MODEL_DEFAULT_VALUE) return model.default_model ? str(model.default_model) : null;
+    var choice = list(model.choices).find(function (c) { return c.id === selectedValue; });
+    return choice ? str(choice.resolved_model || choice.id) : null;
   }
 
   function modelViewState(key, model, workerId) {
@@ -4489,6 +4496,7 @@
         selectedWorkerId: null,
         selectedFence: null,
         selectedDefaultModel: null,
+        selectedResolvedModel: null,
         selectedModel: modelDefaultSelection(model),
         mode: "next_turn",
         userTouchedModel: false,
@@ -4508,6 +4516,7 @@
     state.selectedWorkerId = null;
     state.selectedFence = null;
     state.selectedDefaultModel = null;
+    state.selectedResolvedModel = null;
     state.selectedModel = "";
     state.userTouchedModel = true;
     state.note = "";
@@ -4534,6 +4543,7 @@
         state.selectedWorkerId = null;
         state.selectedFence = null;
         state.selectedDefaultModel = null;
+        state.selectedResolvedModel = null;
         state.userTouchedModel = false;
         state.userTouchedMode = false;
         state.error = "";
@@ -4583,10 +4593,12 @@
     if (change) {
       var statusCls = "model-status is-" + str(change.status);
       var statusRow = el("div", statusCls);
+      var resolvedNote = change.expected_resolved_model || change.target_model || null;
       var targetLabel = change.requested_model ? str(change.requested_model)
-        : "default" + (change.target_model ? " (" + str(change.target_model) + ")" : "");
+        : "default" + (resolvedNote ? " (" + str(resolvedNote) + ")" : "");
       var applyingLabel = change.mode === "restart_fresh" ? "new session"
-        : change.mode === "restart_same_session" ? "same session" : "current turn";
+        : change.mode === "restart_same_session" ? "same session"
+        : change.applying_phase === "control" ? "applying now" : "current turn";
       var appliedPrefix = (change.applied_evidence === "thread_settings" || change.applied_evidence === "startup")
         ? "Applied to thread: " : "Applied: ";
       var text = change.status === "queued" ? "Queued: " + targetLabel + " (next turn)"
@@ -4607,7 +4619,8 @@
         statusRow.appendChild(cancelBtn);
       }
       if (change.status === "failed" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
-        var expectedPrev = change.previous_model || model.default_model || null;
+        var prevChoice = change.previous_model ? list(model.choices).find(function (c) { return c.id === change.previous_model; }) : null;
+        var expectedPrev = (prevChoice && prevChoice.resolved_model) || change.previous_model || model.default_model || null;
         var needsRevert = (model.configured || null) !== (change.previous_model || null) ||
           Boolean(expectedPrev && model.thread && model.thread !== expectedPrev);
         if (expectedPrev && needsRevert) {
@@ -4638,12 +4651,13 @@
     var modes = list(model.modes);
     var currentFence = str(model.fence);
     var currentDefault = model.default_model ? str(model.default_model) : null;
+    var currentResolved = resolvedModelForChoice(model, state.selectedModel);
 
     var selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
       choices.some(function (c) { return c.id === state.selectedModel; });
     var selectedModeObj = modes.find(function (m) { return m.mode === state.mode; }) || null;
 
-    // Detect worker identity replacement or fence/option/default drift since selection or confirmation.
+    // Detect worker identity replacement or fence/option/default/alias-binding drift since selection or confirmation.
     if (state.targetWorkerId && state.targetWorkerId !== workerId) {
       var hadPinned = Boolean(state.confirmation || state.selectedFence);
       state.targetWorkerId = workerId;
@@ -4657,6 +4671,7 @@
         state.note = "";
         state.error = "";
       }
+      currentResolved = resolvedModelForChoice(model, state.selectedModel);
       selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
         choices.some(function (c) { return c.id === state.selectedModel; });
       selectedModeObj = modes.find(function (m) { return m.mode === state.mode; }) || null;
@@ -4671,6 +4686,7 @@
         conf.fence === currentFence &&
         conf.selectedModel === state.selectedModel &&
         conf.mode === state.mode &&
+        conf.resolvedModel === currentResolved &&
         selectedStillValid &&
         Boolean(selectedModeObj && selectedModeObj.enabled && selectedModeObj.requires_confirmation) &&
         (conf.selectedModel !== MODEL_DEFAULT_VALUE || conf.defaultModel === currentDefault);
@@ -4680,6 +4696,9 @@
       }
     } else if (state.selectedFence && state.selectedFence !== currentFence) {
       invalidateModelSelection(state, "Worker state changed — review and select again.");
+      selectedStillValid = false;
+    } else if (state.userTouchedModel && state.selectedResolvedModel !== null && state.selectedResolvedModel !== currentResolved) {
+      invalidateModelSelection(state, "Model catalog binding changed — review and select again.");
       selectedStillValid = false;
     } else if (state.userTouchedModel && state.selectedModel === MODEL_DEFAULT_VALUE &&
       state.selectedDefaultModel !== null && state.selectedDefaultModel !== currentDefault) {
@@ -4735,6 +4754,7 @@
       state.selectedWorkerId = workerId;
       state.selectedFence = currentFence;
       state.selectedDefaultModel = currentDefault;
+      state.selectedResolvedModel = resolvedModelForChoice(model, modelSelect.value);
       state.confirmation = null;
       state.error = "";
       render();
@@ -4764,6 +4784,7 @@
       state.selectedWorkerId = workerId;
       state.selectedFence = currentFence;
       state.selectedDefaultModel = currentDefault;
+      state.selectedResolvedModel = resolvedModelForChoice(model, state.selectedModel);
       state.confirmation = null;
       state.error = "";
       render();
@@ -4794,12 +4815,14 @@
       keep(confirmBtn, keyPrefix + ":confirm");
       confirmBtn.addEventListener("click", function () {
         var pinned = state.confirmation;
+        var resolvedNow = resolvedModelForChoice(model, state.selectedModel);
         if (
           !pinned ||
           pinned.workerId !== workerId ||
           pinned.fence !== currentFence ||
           pinned.selectedModel !== state.selectedModel ||
           pinned.mode !== state.mode ||
+          pinned.resolvedModel !== resolvedNow ||
           (pinned.selectedModel === MODEL_DEFAULT_VALUE && pinned.defaultModel !== currentDefault) ||
           !canCommit
         ) {
@@ -4837,17 +4860,20 @@
           return;
         }
         if (activeMode.requires_confirmation) {
+          var resolvedAtConfirm = resolvedModelForChoice(model, state.selectedModel);
           state.confirmation = {
             workerId: workerId,
             fence: currentFence,
             selectedModel: state.selectedModel,
             commitValue: commitValue,
             defaultModel: currentDefault,
+            resolvedModel: resolvedAtConfirm,
             mode: activeMode.mode
           };
           state.selectedWorkerId = workerId;
           state.selectedFence = currentFence;
           state.selectedDefaultModel = currentDefault;
+          state.selectedResolvedModel = resolvedAtConfirm;
           state.error = "";
           render();
           focusKey(keyPrefix + ":confirm");
