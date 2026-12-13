@@ -45,6 +45,7 @@ tt move <new-path> [--print] [--timeout D]              # move the current room;
 tt park --attempt ID --git-state clean|dirty|unknown --unpushed REF|none [--status TEXT] [--next-action TEXT]
 tt set list | show <name> | remove <name> [--json]        # list, inspect, or remove saved room sets
 tt liaison set <agent> | clear [--in ROOM]                # pin or clear the member answering room-wide outside questions
+tt keeper inbox [--limit N] [--timeout 30] [--json]       # read outstanding deliveries for this keeper session
 tt keeper list [--json]                                   # every keeper inbox: live or UNREACHABLE, last ack, rooms and sets it keeps
 tt keeper register <alias> | unregister <alias>           # register or remove a native keeper inbox outside rooms
 tt archive <room> [--confirm TOKEN]          # close the room and retain its history
@@ -648,10 +649,36 @@ tt keeper clear --in api
 
 The designated session receives newly raised blockers, resolutions,
 withdrawals, and goal closures. Each notification has the same event sequence
-as the room record. Native delivery queues behind an active keeper turn. An
+as the room record. For an external Codex keeper, notices and visitor replies bound
+to that registration use `turn/steer` when the exact thread has an active turn.
+A definite non-send falls back to a fixed queue hint. Concurrent fallbacks to the same
+registration in one process can share that hint for 50 ms before spawn. A later
+delivery can wake again. Starting the hint leaves the items queued and unacknowledged.
+Uncertain writes stay fenced.
+Private operator chat and ordinary visitors keep their existing delivery routes. An
 envelope supplies its `tt ack` command, which records receipt. A queued or
 unconfirmed attempt is sent once. Reassignment applies to new events and
 cancels pending notifications for the previous inbox.
+
+From the registered session, `tt keeper inbox --json` reads unacknowledged notices for
+current designations and replies to requests bound to that inbox, including questions
+asked outside those rooms. It excludes private operator conversations. It reads up to
+20 entries (1–100 with `--limit`). Use `--timeout 30` for a bounded wait (maximum 60 seconds).
+The wait checks at 500 ms intervals plus database and process-check time.
+After reading each item, use `tt ack <token>` and read again if `has_more` is true.
+Check later corrections and current blocker state before acting. A delayed push with
+the same token represents the same work. Check failed pushes through `tt room brief`
+and `tt room replies`. In human chat, `/keeper inbox` shows routing and receipt guidance.
+
+A working Desktop session can appear as `notLoaded` on the supported control socket.
+Use inbox catch-up at tool boundaries even when no notification arrives. If an operator
+has already configured and trusted a synchronous [Codex PostToolUse hook](https://learn.chatgpt.com/docs/hooks#posttooluse)
+running `tt codex-inbox-hook`, it can emit a fixed inbox hint after a tool completes.
+The hint requires matching local keeper process and session evidence. It carries no
+message text, token or authority. The command stores no tool input or response.
+This optional integration requires an upgraded database. Installation leaves this
+hook opt-in. Without active-turn access or such a hook, delivery during a long turn
+depends on the keeper checking the inbox.
 
 The keeper also receives one notice when a headless server worker in its room is held, such as
 `bootstrap_failed`, `wrong_auth_mode`, `resume_failed`, `crash_loop` or `folder_missing`. The
@@ -769,8 +796,9 @@ a session with a `claude_inbox` or `codex_queue` endpoint in its environment, `t
 records that endpoint as a return address on the request without creating a room membership.
 A member answers with `tt msg reply <request-id>`; answers are room messages that wake nobody in
 the room, and when a return address is recorded (and the asker is not a member of that room), each
-reply `event_seq` is pushed once to the return address — queued behind any active turn rather than
-steered — and stays unconfirmed until the asker acknowledges its token with `tt ack <token>`.
+reply `event_seq` is pushed once to the return address and stays unconfirmed until the asker
+acknowledges its token with `tt ack <token>`. Ordinary visitors queue behind an active turn.
+A verified external Codex keeper can receive replies on its current active turn as described above.
 Whether or not a return address is present (or if the push fails), the visitor can always read the
 exact same answers with `tt room replies <request-id>`, oldest first, 20 at a time (`--limit` up to 200),
 with `recipient_status` reporting, per recipient, whether it is still in the room, the wake attempt

@@ -80,7 +80,7 @@ test("captures only the explicit designation and sends every lifecycle event onc
   expect(rows).toHaveLength(4);
   expect(rows.map(row => row.event_seq)).toEqual(expect.arrayContaining([resolved.event_seq, closed.closure_event_seq]));
   expect(f.requests).toHaveLength(4);
-  for (const request of f.requests) expect(request).toMatchObject({ address: "alpha", steer: false, interrupt: false, start_queued: true });
+  for (const request of f.requests) expect(request).toMatchObject({ address: "alpha", steer: true, interrupt: false, start_queued: true });
   const text = f.requests.map(request => request.text).join("\n");
   expect(text).toContain("B2 · goal G1 · opened");
   expect(text).toContain("B2 · goal G1 · withdrawn");
@@ -608,3 +608,120 @@ test("a server-run keeper counts as registered only for the exact local Claude p
   expect(f.service.listKeepers()).toEqual([]);
   expect(f.service.getRoomKeeper(f.roomId)).toBeNull();
 });
+
+const keeperCaller = {
+  agent_id: ALPHA, process_metadata: { harness_session_id: "harness:alpha", harness_host_id: HOST,
+    harness_pid: 1005, harness_process_started_at: "exact start", harness_name: "codex" }
+};
+
+test("active Codex keeper fences notices and registered visitor replies, reads without consuming and ACKs separately", async () => {
+  const sent: string[] = [];
+  const f = setup(request => {
+    expect(request).toMatchObject({ steer: true, interrupt: false, start_queued: true });
+    expect(request.on_steer_target?.("active")).toBe(true);
+    sent.push(request.text);
+    return { outcome: "steered" };
+  });
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  const asked = await f.service.askRoom({ ...keeperCaller, room_id: f.roomId, to: [MEMBER], body: "Status?",
+    return_address: f.endpoint("alpha") });
+  f.open("Blocker text");
+  await f.service.flushWakes();
+  for (const body of ["First", "Correction"]) {
+    await f.service.replyToRequestAndWake({ agent_id: MEMBER, request_id: asked.request_id, body });
+  }
+  const all = f.service.keeperInboxCatchUp(keeperCaller);
+  expect(sent).toHaveLength(3);
+  expect(all.items.map(i => i.text)).toEqual(sent);
+  expect(all.items.map(i => i.status)).toEqual(["woken", "woken", "woken"]);
+  expect(f.service.keeperInboxCatchUp(keeperCaller, 1)).toEqual({ items: all.items.slice(0, 1), has_more: true });
+  expect(f.service.keeperInboxCatchUp(keeperCaller)).toEqual(all);
+  expect(() => f.service.keeperInboxCatchUp({ ...keeperCaller, agent_id: BETA })).toThrow(/registered/);
+  expect(() => f.service.keeperInboxCatchUp({ ...keeperCaller, process_metadata: {
+    ...keeperCaller.process_metadata, harness_pid: 8888 } })).toThrow(/registered/);
+  for (const table of ["keeper_deliveries", "visitor_reply_deliveries"]) {
+    expect(f.service.db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE delivery_mode='codex_queue_held'
+      AND acknowledged_at IS NULL`).get()).toEqual({ n: table === "keeper_deliveries" ? 1 : 2 });
+  }
+  for (const item of all.items) {
+    f.service.acknowledgeNativeDelivery({ agent_id: ALPHA, token: item.token, host_id: HOST, harness_session_id: "harness:alpha" });
+  }
+  expect(f.service.keeperInboxCatchUp(keeperCaller).items).toEqual([]);
+  await f.service.flushWakes();
+  expect(sent).toHaveLength(3);
+});
+
+test("keeper hook coalesces a burst without consuming and excludes moved rooms", async () => {
+  const f = setup();
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.open("First");
+  f.open("Second");
+  await f.service.flushWakes();
+  const target = { sessionId: "alpha", pid: 1005, processStartedAt: "exact start" };
+  expect(f.service.claimKeeperHint({ ...target, pid: 456 })).toBe(false);
+  expect(f.service.claimKeeperHint(target)).toBe(true);
+  expect(f.service.claimKeeperHint(target)).toBe(false);
+  expect(f.service.keeperInboxCatchUp(keeperCaller).items).toHaveLength(2);
+  f.designate(null);
+  expect(f.service.keeperInboxCatchUp(keeperCaller).items).toEqual([]);
+});
+
+test("Codex outside sends reject drift at the steer boundary and never retry uncertainty", async () => {
+  const attempted: boolean[] = [];
+  let beforeWrite = () => {};
+  const f = setup(request => {
+    beforeWrite();
+    const admitted = request.on_steer_target?.("active") ?? false;
+    attempted.push(admitted);
+    return { outcome: admitted ? "ambiguous" : "failed" };
+  });
+  f.register("alpha", ALPHA);
+  f.designate("alpha");
+  f.open("Uncertain");
+  await f.service.flushWakes();
+  expect(f.service.keeperInboxCatchUp(keeperCaller).items[0].status).toBe("ambiguous");
+  beforeWrite = () => { f.designate(null); };
+  f.open("Stale");
+  await f.service.flushWakes();
+  const asked = await f.service.askRoom({ ...keeperCaller, room_id: f.roomId, to: [MEMBER], body: "Status?",
+    return_address: f.endpoint("alpha") });
+  beforeWrite = () => { f.service.db.prepare("UPDATE visitor_requests SET return_address='other'").run(); };
+  await f.service.replyToRequestAndWake({ agent_id: MEMBER, request_id: asked.request_id, body: "Changed" });
+  await f.service.flushWakes();
+  expect(attempted).toEqual([true, false, false]);
+});
+
+test("compiled keeper inbox waits on an existing profile without flushing pending work or consuming the item", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tt-inbox-cli-"));
+  cleanup.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dataDir = path.join(dir, "data");
+  const env = { PATH: process.env.PATH, HOME: dir, TALKING_STICK_DATA_DIR: dataDir,
+    TALKING_STICK_DISABLE_SKILL_SYNC: "1", TALKING_STICK_DISABLE_SKILLER: "1",
+    CODEX_THREAD_ID: "11111111-2222-3333-4444-555555555555" };
+  const run = async (...args: string[]) => {
+    const result = await promisify(execFile)(process.execPath,
+      [path.resolve("dist/cli.js"), "keeper", ...args, "--json"], { cwd: dir, env, timeout: 8000 });
+    return JSON.parse(result.stdout);
+  };
+  await run("register", "fixture");
+  const service = new TalkingStickService({ dataDir, nativeWakeTransport: { deliver: () => ({ outcome: "queued" }) } });
+  cleanup.push(() => service.close());
+  const { room_id } = service.joinPath({ agent_id: MEMBER, context_path: dir });
+  service.setRoomKeeper({ agent_id: OPERATOR, room_id, alias: "fixture" });
+  const pending = run("inbox", "--timeout", "4");
+  await new Promise(resolve => setTimeout(resolve, 300));
+  service.addBlocker({ agent_id: MEMBER, room_id, body: "Read only fixture" });
+  await service.flushWakes();
+  const page = await pending;
+  expect(page.items).toHaveLength(1);
+  expect(page.items[0].text).toContain("Read only fixture");
+  service.addBlocker({ agent_id: MEMBER, room_id, body: "Must remain pending" });
+  expect(await run("inbox")).toEqual(page);
+  expect(service.getRoomKeeper(room_id)).toMatchObject({ unconfirmed: 1, pending: 1 });
+  await expect(run("inbox", "--agent", MEMBER)).rejects.toThrow();
+  await expect(run("inbox", "--timeout", "61")).rejects.toThrow();
+}, 15000);

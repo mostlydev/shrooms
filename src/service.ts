@@ -76,6 +76,7 @@ import {
 import { HUMAN_CHAT_SESSION_KIND } from "./types.js";
 import type { WakeTransport } from "./wake.js";
 import {
+  KeeperHintQueue,
   NATIVE_WAKE_TRANSPORTS,
   eventInNativeRecipientScope,
   formatNativeWakeText,
@@ -815,6 +816,7 @@ export class TalkingStickService {
   // Batches this process already failed to deliver for local reasons. Another
   // process may retry them; this one never repeats the same attempt.
   private readonly localWakeFailures = new Set<string>();
+  private readonly keeperHints = new KeeperHintQueue();
   private readonly wakeJobs = new Map<Promise<unknown>, { room: string; agent: string }>();
   private readonly now: () => Date;
   private readonly ownsDatabase: boolean;
@@ -5842,7 +5844,7 @@ export class TalkingStickService {
     if (Buffer.byteLength(envelope, "utf8") > NATIVE_EVENT_TEXT_MAX_BYTES) return finish("refused");
     const result = await this.deliverOutsideWake({
       transport: inbox.transport, address: inbox.address, secret: inbox.secret, text: envelope
-    }, isCurrent, isCurrent);
+    }, null, isCurrent, isCurrent);
     return finish(result.outcome === "failed" ? "refused" :
       result.outcome === "ambiguous" ? "held" : result.outcome === "queued" ? "queued" : "delivered");
   }
@@ -7611,6 +7613,86 @@ export class TalkingStickService {
     );
   }
 
+  // Read only rows that could already have reached this registered endpoint.
+  // Recheck ownership on every read. Negative startup digests are real deliveries
+  // too, so a positive event high-water mark alone cannot represent unread work.
+  private keeperCatchUpRows(inbox: KeeperInboxRow, limit: number, hint = false) {
+    const eligible = (table: string) => `${table}.acknowledged_at IS NULL AND
+      (${table}.status IN ('queued','ambiguous'${hint ? "" : ",'woken'"}) OR
+      (${table}.status = 'dispatching' AND ${table}.delivery_mode = 'codex_queue_held'))
+      ${hint ? `AND ${table}.keeper_hint_sent = 0` : ""}`;
+    return this.db.prepare<unknown[], {
+      event_seq: number; room_id: string; token: string; request_id: string | null; status: string;
+      digest_body: string | null; canonical_path: string;
+    }>(`
+      SELECT d.event_seq, d.room_id, d.token, NULL AS request_id, d.status, d.digest_body, p.canonical_path
+      FROM keeper_deliveries d JOIN path_rooms p USING(room_id)
+      JOIN room_keepers k ON k.room_id=d.room_id AND k.inbox_id=d.inbox_id
+      WHERE d.inbox_id=? AND d.agent_id=? AND d.host_id=? AND d.harness_session_id=?
+        AND ${eligible("d")} AND ${keeperDeliverySendable("d")}
+      UNION ALL
+      SELECT v.event_seq, v.room_id, v.token, v.request_id, v.status, NULL, p.canonical_path
+      FROM visitor_reply_deliveries v JOIN path_rooms p USING(room_id)
+      JOIN visitor_requests r ON r.request_id=v.request_id AND r.room_id=v.room_id
+      WHERE v.keeper_inbox=? AND r.return_keeper_inbox=v.keeper_inbox AND r.return_address=?
+        AND r.requester_agent_id=v.requester_agent_id AND r.return_transport=v.transport
+        AND r.return_host_id=v.host_id AND r.return_harness_session_id=v.harness_session_id
+        AND v.requester_agent_id=? AND v.host_id=? AND v.harness_session_id=? AND p.archived_at IS NULL
+        AND v.transport=? AND ${eligible("v")}
+      ORDER BY event_seq LIMIT ?`).all(inbox.inbox_id, inbox.agent_id, inbox.host_id, inbox.harness_session_id,
+        this.keeperConversationInbox(inbox), inbox.address, inbox.agent_id, inbox.host_id, inbox.harness_session_id,
+        inbox.transport, limit);
+  }
+
+  keeperInboxCatchUp(input: { agent_id: string; process_metadata?: ProcessMetadata }, limit = 20) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new ProtocolError("invalid_input", "Use a limit of 1–100.");
+    this.db.exec("BEGIN");
+    try {
+      const keeper = this.verifiedRegisteredKeeper(input);
+      if (!keeper || keeper.row.host_id !== this.hostId) {
+        throw new ProtocolError("invalid_input", "Read this inbox from its registered keeper session.");
+      }
+      const rows = this.keeperCatchUpRows(keeper.row, limit + 1);
+      const items = rows.slice(0, limit).map(row => {
+        const event = row.digest_body ? undefined : this.getEventBySeq(row.event_seq);
+        if (!row.digest_body && (!event || event.room_id !== row.room_id)) {
+          throw new ProtocolError("invalid_input", "Inbox event unavailable. Check room history.");
+        }
+        const text = row.digest_body
+          ? formatKeeperDigestText({ token: row.token, body: row.digest_body,
+              ...(row.event_seq < 0 ? {} : { label: "worker attention" }) })
+          : formatNativeEventText({ token: row.token, room_id: row.room_id, path: row.canonical_path,
+              recipient: input.agent_id, events: [{ ...this.mapEvent(event!), to_agent_id: input.agent_id }] });
+        return { event_seq: row.event_seq, room_id: row.room_id, request_id: row.request_id,
+          status: row.status, token: row.token, text: text ??
+            `Read oversized reply with tt room replies ${row.request_id} --after ${row.event_seq - 1} before tt ack ${row.token}` };
+      });
+      return { items, has_more: rows.length > limit };
+    } finally {
+      this.db.exec("ROLLBACK");
+    }
+  }
+
+  // A hook may report one bit only. Coalesce a burst across processes without
+  // acknowledging or changing delivery state. No tool inputs or turn IDs stored.
+  claimKeeperHint(input: { sessionId: string; pid: number; processStartedAt: string }): boolean {
+    const lookup = () => this.db.prepare<[string, string, string, number, string], KeeperInboxRow>(`
+      SELECT * FROM keeper_inboxes WHERE transport='codex_queue' AND address=? AND host_id=?
+        AND harness_session_id=? AND pid=? AND trim(process_started_at)=?`)
+      .get(input.sessionId, this.hostId, `harness:${input.sessionId}`, input.pid, input.processStartedAt.trim());
+    if (!lookup()) return false;
+    return this.writeTransaction(() => {
+      const keeper = lookup();
+      if (!keeper || !this.keeperAlive(keeper)) return false;
+      const rows = this.keeperCatchUpRows(keeper, 100, true);
+      for (const row of rows) {
+        const table = row.request_id ? "visitor_reply_deliveries" : "keeper_deliveries";
+        this.db.prepare(`UPDATE ${table} SET keeper_hint_sent=1 WHERE token=?`).run(row.token);
+      }
+      return rows.length > 0;
+    });
+  }
+
   private async dispatchKeeperEvent(row: KeeperDeliveryRow, retryOnReattach = true): Promise<void> {
     if (this.getRoomRow(row.room_id)?.archived_at) return;
     const finish = (result: NativeWakeResult) => {
@@ -7667,11 +7749,17 @@ export class TalkingStickService {
     const { transport, address, secret } = claimed.inbox;
     let settledInCanSend = false;
     let shouldRedispatch = false;
-    const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, () =>
-      Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
+    const incarnation = transport === "codex_queue" ? this.keeperIncarnation(claimed.inbox) : null;
+    const fence = () => this.writeTransaction(() => {
+      const current = this.designatedKeeper(row.room_id);
+      if (!current || current.inbox_id !== row.inbox_id || !this.sameKeeperIncarnation(current, claimed.inbox) ||
+          !this.keeperAlive(current) || !this.keeperDigestSendable(row.event_seq)) return false;
+      return Boolean(this.db.prepare(`UPDATE keeper_deliveries SET delivery_mode = 'codex_queue_held'
         WHERE event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL AND EXISTS (
           SELECT 1 FROM room_keepers WHERE room_id = ? AND inbox_id = ?)`)
-        .run(row.event_seq, row.room_id, row.inbox_id).changes), () => {
+        .run(row.event_seq, row.room_id, row.inbox_id).changes);
+    });
+    const result = await this.deliverOutsideWake({ transport, address, secret, text: claimed.text }, incarnation, fence, () => {
       try {
         return this.writeTransaction(() => {
           const current = this.designatedKeeper(row.room_id);
@@ -7724,16 +7812,22 @@ export class TalkingStickService {
 
   private async deliverOutsideWake(
     input: { transport: VisitorReturnTransportName; address: string; secret: string | null; text: string },
+    keeperIncarnation: string | null,
     onQueue: () => boolean,
     canSend?: () => boolean
   ): Promise<NativeWakeResult> {
+    const steer = keeperIncarnation !== null;
     try {
       if (!this.nativeWakeTransport) return { outcome: "failed", error: "native_wake_unavailable" };
-      return await this.nativeWakeTransport.deliver({ ...input, interrupt: false, steer: false, start_queued: true,
+      // turn/steer bypasses the queue callbacks. Fence the same durable delivery
+      // before either write, including fallback after a definite rejection.
+      return await this.nativeWakeTransport.deliver({ ...input, interrupt: false, steer, start_queued: true,
+        ...(keeperIncarnation ? { keeper_hint: { queue: this.keeperHints, incarnation: keeperIncarnation },
+          on_steer_target: () => (!canSend || canSend()) && onQueue() } : {}),
         ...(canSend ? { can_send: canSend } : {}),
         ...(input.transport === "codex_queue" ? { on_queue: onQueue } : {}) });
     } catch {
-      return { outcome: "failed", error: "native_wake_error" };
+      return { outcome: steer ? "ambiguous" : "failed", error: "native_wake_error" };
     }
   }
 
@@ -7835,10 +7929,41 @@ export class TalkingStickService {
       };
     });
     if (!claimed) return;
-    finish(await this.deliverOutsideWake(claimed, () => Boolean(this.db.prepare(`UPDATE visitor_reply_deliveries
-      SET delivery_mode = 'codex_queue_held'
-      WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
-      .run(row.request_id, row.event_seq).changes)));
+    const bound = claimed.transport === "codex_queue" && row.keeper_inbox;
+    const currentKeeper = () => this.db.prepare<[string, string], KeeperInboxRow>(
+      "SELECT * FROM keeper_inboxes WHERE host_id = ? AND harness_session_id = ?"
+    ).get(row.host_id, row.harness_session_id);
+    const original = bound ? currentKeeper() : undefined;
+    if (bound && (!original || this.keeperConversationInbox(original) !== bound)) {
+      finish({ outcome: "failed", error: "keeper_changed" });
+      return;
+    }
+    const fence = () => this.writeTransaction(() => {
+      if (original) {
+        const keeper = currentKeeper();
+        const request = this.db.prepare<[string], VisitorRequestRow>(
+          "SELECT * FROM visitor_requests WHERE request_id = ?"
+        ).get(row.request_id);
+        const room = this.getRoomRow(row.room_id);
+        if (!room || room.archived_at || this.getMember(row.room_id, row.requester_agent_id) ||
+            !keeper || !this.sameKeeperIncarnation(original, keeper) || keeper.agent_id !== row.requester_agent_id || !this.keeperAlive(keeper) ||
+            this.keeperConversationInbox(keeper) !== row.keeper_inbox ||
+            !request || request.room_id !== row.room_id || request.requester_agent_id !== row.requester_agent_id ||
+            request.return_host_id !== row.host_id || request.return_harness_session_id !== row.harness_session_id ||
+            request.return_transport !== claimed.transport || request.return_keeper_inbox !== row.keeper_inbox ||
+            request.return_address !== claimed.address ||
+            !this.matchesKeeperReturnEndpoint(keeper, {
+              transport: claimed.transport, address: claimed.address, host_id: row.host_id,
+              harness_session_id: row.harness_session_id, pid: request.return_pid,
+              process_started_at: request.return_process_started_at
+            })) return false;
+      }
+      return Boolean(this.db.prepare(`UPDATE visitor_reply_deliveries
+        SET delivery_mode = 'codex_queue_held'
+        WHERE request_id = ? AND event_seq = ? AND status = 'dispatching' AND acknowledged_at IS NULL`)
+        .run(row.request_id, row.event_seq).changes);
+    });
+    finish(await this.deliverOutsideWake(claimed, original ? this.keeperIncarnation(original) : null, fence));
   }
 
   // The endpoint row holds only its latest attempt. Report it only when it

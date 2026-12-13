@@ -3,6 +3,7 @@ import http from "node:http";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { WebSocketServer } from "ws";
+import { TalkingStickService } from "../src/service.js";
 import { deliverCodexQueue } from "../src/native-wake.js";
 import { codexControlSocket } from "../src/codex-queue-start.js";
 
@@ -85,5 +86,47 @@ describe.skipIf(process.platform === "win32")("Codex queue wake routing", () => 
       text: "held until native resume", start_queued: true }, { env: f.env, timeout_ms: 2_000 })).toEqual({ outcome: "queued", error: "codex_turn_start_unconfirmed" });
     expect(f.argv()).toHaveLength(1);
     expect(f.requests.map(r => r.method)).toEqual(["initialize", "initialized", "thread/read"]);
+  });
+
+  test.each(["idle", "notLoaded"] as const)("keeper queue stores only a hint on %s and late hints find no ACKed work", async status => {
+    const f = await fixture(status);
+    const service = new TalkingStickService({ dataDir: path.join(f.home, "data"),
+      processLivenessChecker: () => "alive", hostId: "test",
+      nativeWakeTransport: { deliver: request => deliverCodexQueue(request, { env: f.env, timeout_ms: 2_000 }) } });
+    cleanup.push(async () => service.close());
+    const endpoint = { transport: "codex_queue" as const, address: thread, secret: null,
+      harness_session_id: `harness:${thread}`, host_id: "test", pid: 222, process_started_at: "start" };
+    const keeper = { agent_id: "codex:alpha", process_metadata: endpoint };
+    const { room_id } = service.joinPath({ agent_id: "agy:member", context_path: f.home });
+    service.registerKeeper({ ...keeper, endpoint, alias: "alpha" });
+    service.setRoomKeeper({ room_id, agent_id: "human:operator", alias: "alpha" });
+    const { request_id } = await service.askRoom({ ...keeper, room_id, to: ["agy:member"], body: "Status?",
+      return_address: endpoint });
+    service.addBlocker({ room_id, agent_id: "agy:member", body: "Sensitive blocker" });
+    service.addBlocker({ room_id, agent_id: "agy:member", body: "Another blocker" });
+    service.addBlocker({ room_id, agent_id: "agy:member", body: "Third blocker" });
+    await service.flushWakes();
+    expect(f.argv()).toHaveLength(1);
+    await service.replyToRequestAndWake({ agent_id: "agy:member", request_id, body: "Sensitive reply" });
+    const page = service.keeperInboxCatchUp(keeper);
+    expect(page.items.map(i => i.status)).toEqual(Array(4).fill("queued"));
+    expect(page.items[0].text).toContain("Sensitive blocker");
+    expect(page.items[3].text).toContain("Sensitive reply");
+    expect(f.argv()).toHaveLength(2);
+    for (const argv of f.argv()) {
+      expect(argv).toEqual(["queue", "--thread", thread, "--message",
+        "Shrooms keeper inbox changed. Run tt keeper inbox --json. If empty, take no action. Read and acknowledge each new item once. On older versions check room briefs and request replies."]);
+    }
+    expect(f.requests.filter(r => r.method === "thread/queue/start")).toHaveLength(status === "idle" ? 2 : 0);
+    for (const item of page.items) {
+      expect(service.acknowledgeNativeDelivery({ agent_id: keeper.agent_id, host_id: "test",
+        harness_session_id: endpoint.harness_session_id, token: item.token }).status).toBe("acknowledged");
+    }
+    // An old Desktop queue item can surface after catch-up. Its only instruction
+    // reads the same inbox again. No text or token remains to apply a second time.
+    expect(service.keeperInboxCatchUp(keeper)).toEqual({ items: [], has_more: false });
+    await service.flushWakes();
+    expect(f.argv()).toHaveLength(2);
+    expect(f.requests.some(r => ["thread/resume", "turn/steer", "thread/queue/delete", "thread/queue/update"].includes(r.method))).toBe(false);
   });
 });

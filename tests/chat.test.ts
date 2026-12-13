@@ -4235,6 +4235,9 @@ describe("/keeper list and the /keeper set picker", () => {
     const { input, state, session } = startChat(service, root);
     try {
       await until(() => state.out.includes("Room"));
+      input.write("/keeper inbox\r");
+      await until(() => state.out.includes("tt keeper inbox --json"));
+      expect(state.out).toContain("Only the registered keeper");
       input.write("/keeper list\r");
       await until(() => state.out.includes("To remove a stale inbox"));
       expect(state.out).toContain("alpha · codex:alpha · codex/codex_queue · live · no ack yet · keeps nothing");

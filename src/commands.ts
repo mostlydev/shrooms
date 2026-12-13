@@ -238,6 +238,10 @@ export class TalkingStickCommands {
     return this.service.getRoomKeeper(roomId);
   }
 
+  keeperInboxCatchUp(identity: DerivedIdentity, limit?: number) {
+    return this.service.keeperInboxCatchUp(identity, limit);
+  }
+
   listKeepers(options?: { conversationTokens?: boolean }) {
     return this.service.listKeepers(options);
   }

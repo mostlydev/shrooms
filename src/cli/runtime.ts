@@ -2,6 +2,8 @@ import {
   TalkingStickCommands,
   TalkingStickService
 } from "../index.js";
+import { openSqlite } from "../sqlite.js";
+import { resolveDatabasePath } from "../db.js";
 import { createSystemNativeWakeTransport } from "../native-wake.js";
 import { createSystemWakeTransport } from "../wake.js";
 
@@ -10,6 +12,11 @@ import type { DerivedIdentity } from "../identity.js";
 export interface Runtime {
   commands: TalkingStickCommands;
   close: () => void;
+}
+
+export function createInboxReader(): Runtime {
+  const db = openSqlite(resolveDatabasePath(), { readonly: true, timeout: 1000 });
+  return { commands: new TalkingStickCommands(new TalkingStickService({ db })), close: () => db.close() };
 }
 
 export function createRuntime(): Runtime {

@@ -23,7 +23,7 @@ import { isSetGoalId } from "../room-sets.js";
 import { setGoalRollupLabel } from "./set-status.js";
 import { describeLossCause, describeLossCauseShort, isDormant } from "../lost-member.js";
 import { formatRelativeTime, printResult } from "./output.js";
-import { getStringOption, hasOption, parseOptionalInteger, type ParsedCommand } from "./parser.js";
+import { getStringOption, hasOption, parseOptionalInteger, parseWaitTimeout, type ParsedCommand } from "./parser.js";
 import { resolveRoomSelector, roomShortName, selectedRoom } from "./room-selector.js";
 import type { Runtime } from "./runtime.js";
 import { deriveCliIdentity, isKnownHarnessCliEnv } from "./identity.js";
@@ -106,6 +106,7 @@ async function sendResolution(runtime: Runtime, parsed: ParsedCommand, target: s
 }
 
 export const KEEPER_USAGE = [
+  "tt keeper inbox [--limit 1..100] [--timeout 0..60s] [--json] (registered session only)",
   "tt keeper list | register <alias> | unregister <alias> | rename <alias> <new-alias>",
   "tt keeper start <alias> [--restricted|--full] [--no-remote] | stop <alias> | restart <alias>",
   "tt keeper open <alias> [--harness claude|codex] [--print]",
@@ -123,6 +124,28 @@ export async function handleKeeperCommand(
   runtime: Runtime, parsed: ParsedCommand, prompt: ApprovalPrompter = requestKeeperApproval
 ): Promise<void> {
   const [action, alias, ...rest] = parsed.positionals;
+  if (action === "inbox") {
+    if (alias || rest.length || ["agent", "in", "set", "after", "before"].some(key => hasOption(parsed, key))) {
+      throw new Error("Read only your own registered inbox with tt keeper inbox [--timeout 30] [--limit 20].");
+    }
+    const identity = deriveCliIdentity(parsed);
+    const wait = parseWaitTimeout(parsed) ?? 0;
+    if (wait > 60_000) throw new Error("--timeout is at most 60 seconds.");
+    const limit = parseOptionalInteger(parsed, "limit");
+    const deadline = Date.now() + wait;
+    for (;;) {
+      const page = runtime.commands.keeperInboxCatchUp(identity, limit);
+      const left = deadline - Date.now();
+      if (page.items.length || left <= 0) {
+        printResult(parsed, page, () => page.items.length ? [
+          ...page.items.map(item => sanitizeChatText(item.text)),
+          ...(page.has_more ? ["More deliveries remain. Read again after acknowledging these."] : [])
+        ].join("\n") : "No unacknowledged keeper deliveries.");
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(left, 500)));
+    }
+  }
   if (action === "list") {
     if (alias || rest.length) throw new Error(KEEPER_USAGE);
     if (hasOption(parsed, "in") || hasOption(parsed, "set")) {

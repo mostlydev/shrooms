@@ -96,6 +96,16 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     return;
   }
 
+  // Catch-up must also work against an existing Desktop profile before an
+  // upgrade. No migration, startup maintenance, or unrelated wake flush.
+  if (command.name === "keeper" && parsed.positionals[0] === "inbox") {
+    const { createInboxReader } = await import("./cli/runtime.js");
+    const runtime = createInboxReader();
+    try { await command.handler({ parsed, runtime, cliEntryUrl: import.meta.url }); }
+    finally { runtime.close(); }
+    return;
+  }
+
   const lifecyclePreview = hasOption(parsed, "print") &&
     (["down", "move"].includes(command.name) ||
       (command.name === "room" && ["down", "move"].includes(parsed.positionals[0])));
