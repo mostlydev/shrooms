@@ -95,6 +95,23 @@ describe("G51 Slice 1: persistent map world storage and automatic placement", ()
     expect(service.db.prepare("SELECT * FROM map_patches ORDER BY patch_key").all()).toEqual(rowsBefore);
     expect(service.db.prepare("SELECT * FROM map_room_slots ORDER BY room_id").all()).toEqual(slotsBefore);
 
+    // Reopening the same DB preserves the exact persisted opaque world_id.
+    const reopened = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: () => "alive",
+      receiverLivenessChecker: () => "gone"
+    });
+    cleanup.push(() => reopened.close());
+    expect(reopened.readMapWorld(new Set([r1.room_id, r2.room_id]), new Set([k1.alias, k2.alias]))?.world_id)
+      .toBe(before!.world_id);
+
+    // Two independent fresh DBs (even empty at initial migration) receive distinct opaque world_ids.
+    const envB = makeEnv();
+    const snapB = readPortalSnapshot(envB.dataDir);
+    expect(snapB.world?.world_id).toBeTruthy();
+    expect(snapB.world?.world_id).not.toBe(before!.world_id);
+
     // Delete a synthetic slot row directly to prove read-only snapshots never repair or write.
     service.db.prepare("DELETE FROM map_room_slots WHERE room_id = ?").run(r2.room_id);
     const snap = readPortalSnapshot(dataDir);
@@ -392,12 +409,44 @@ describe("G51 Regions geometry, caching, camera invertibility, and theme isolati
     ]);
     expect(collinear[0]!.segments.length).toBeGreaterThan(20);
 
-    // Foreign node sitting directly between keeper A and its room suppresses crossing arm/spoke without moving nodes.
-    const foreign = { key: "foreign", isKeeper: true, x: 120, y: 0, rooms: [] };
-    const bridged = { key: "bridged", isKeeper: true, x: 0, y: 0, rooms: [{ x: 240, y: 0 }] };
-    const res = api.computeRegionsGeometry([bridged, foreign]);
-    expect(res[0]!.spokes).toHaveLength(0);
-    expect(res[0]!.segments.length).toBeGreaterThan(20);
+    // Foreign node sitting directly between keeper A and its room suppresses crossing arm/spoke without moving nodes,
+    // AND neighbor repulsion uses the actual suppressed field so the foreign cap stays strictly inside its own contour!
+    const pointInsideSegments = (px: number, py: number, segs: number[][]): boolean => {
+      let crossings = 0;
+      for (const s of segs) {
+        const [x1, y1, x2, y2] = s as [number, number, number, number];
+        if ((y1 > py) !== (y2 > py)) {
+          const xInt = x1 + ((py - y1) * (x2 - x1)) / (y2 - y1);
+          if (xInt > px) crossings += 1;
+        }
+      }
+      return crossings % 2 === 1;
+    };
+    const keeperBridge = { key: "keeper-bridge", isKeeper: true, x: 0, y: 0, rooms: [{ x: 300, y: 0 }] };
+    const midUnassigned = { key: "unassigned", isKeeper: false, x: 0, y: 500, rooms: [{ x: 150, y: 5 }] };
+    const warmCache = new Map<string, unknown>();
+    // Warm the cache with keeperBridge alone first (unblocked arm), then introduce midUnassigned in BOTH orders.
+    api.computeRegionsGeometry([keeperBridge], warmCache);
+    for (const pair of [[keeperBridge, midUnassigned], [midUnassigned, keeperBridge]] as const) {
+      const res = api.computeRegionsGeometry([...pair], warmCache);
+      const kGeom = res.find(g => g.key === "keeper-bridge")!;
+      const uGeom = res.find(g => g.key === "unassigned")!;
+      expect(kGeom.spokes).toHaveLength(0);
+      expect(kGeom.segments.length).toBeGreaterThan(20);
+      expect(uGeom.segments.length).toBeGreaterThan(20);
+      // Unassigned contour must strictly contain its own cap center (150, 5) — no phantom arm repulsion.
+      expect(pointInsideSegments(150, 5, uGeom.segments)).toBe(true);
+      // Keeper contour must contain its anchor (0, 0) and separated room lobe (300, 0), with zero crossings against unassigned.
+      expect(pointInsideSegments(0, 0, kGeom.segments)).toBe(true);
+      expect(pointInsideSegments(300, 0, kGeom.segments)).toBe(true);
+      let crossCount = 0;
+      for (const s1 of kGeom.segments) {
+        for (const s2 of uGeom.segments) {
+          if (segmentsIntersect(s1, s2)) crossCount += 1;
+        }
+      }
+      expect(crossCount).toBe(0);
+    }
   });
 
   test("terrain tiles are camera-independent, camera transforms are strictly invertible, and Lens/Basic remain untouched", () => {
@@ -420,11 +469,17 @@ describe("G51 Regions geometry, caching, camera invertibility, and theme isolati
     expect(anchorAfter.x).toBeCloseTo(anchorBefore.x, 6);
     expect(anchorAfter.y).toBeCloseTo(anchorBefore.y, 6);
 
-    // Camera preference key matches Portal.preference naming rule and stays scoped per world_id.
+    // Camera preference key matches Portal.preference naming rule, stays scoped per world_id,
+    // and avoids prefix truncation collisions for long world IDs.
     const keyA = api.worldCameraStorageKey("a1b2c3d4e5f60708");
     const keyB = api.worldCameraStorageKey("9988776655443322");
-    expect(keyA).toMatch(/^[a-z][a-z0-9.-]{0,40}$/);
+    const keyLongA = api.worldCameraStorageKey("shared-long-prefix-0123456789abcdef-alpha");
+    const keyLongB = api.worldCameraStorageKey("shared-long-prefix-0123456789abcdef-beta");
+    for (const k of [keyA, keyB, keyLongA, keyLongB]) {
+      expect(k).toMatch(/^[a-z][a-z0-9.-]{0,40}$/);
+    }
     expect(keyA).not.toBe(keyB);
+    expect(keyLongA).not.toBe(keyLongB);
 
     // Lens and Basic manifests remain completely untouched (do not request world).
     expect(resolveBuiltinThemeByName("lens").allowedData.has("world")).toBe(false);

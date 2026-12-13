@@ -584,7 +584,7 @@ async function loadTheme(options: {
     for (const fn of windowListeners.resize ?? []) fn();
     await sleep(10);
   };
-  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced };
+  return { dom, context, portal, roots, click, byKey, snapshot, pushFrame, resize, keeperReads, threadCalls, storage, replaced, windowListeners };
 }
 
 test("a page that is given no animation frames is still drawn, once per change", async () => {
@@ -7131,4 +7131,65 @@ test("G47 slash parity verifies /help, /bottom, /invite, /restore, /kick, keeper
   await phoneT.submit();
   expect(findAll([phoneT.dom.document.body], hasClass("object-menu"))[0]!.hidden).toBe(false);
   expect(phoneT.calls).toHaveLength(0);
+});
+
+test("G51 Regions camera restores and persists per world_id via Portal.preference, isolates different worlds, and flushes on pagehide", async () => {
+  const makeWorldSnap = (worldId: string) => ({
+    ...fixtureSnapshot(),
+    world: {
+      world_id: worldId,
+      layout_version: 1,
+      terrain_seed: "seed-1",
+      topology_revision: 1,
+      patches: [
+        { key: "keeper:k1", kind: "keeper", alias: "keeper-one", x: 0, y: 0, radius: 136, version: 1 },
+        { key: "unassigned", kind: "unassigned", alias: null, x: 320, y: 0, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-a": { patch_key: "keeper:k1", slot_index: 0, x: -120, y: -40, dx: -120, dy: -40 },
+        "room-b": { patch_key: "unassigned", slot_index: 0, x: 320, y: 0, dx: 0, dy: 0 }
+      }
+    }
+  });
+
+  // 1. Pre-saved preference for world "abc" restores 70% immediately on load.
+  const t1 = await loadTheme({
+    snapshot: makeWorldSnap("abc") as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: { "rooms.portal.pref.orrery.cam.abc": "0,0,0.7" }
+  });
+  expect(t1.dom.byId.get("camera-zoom-readout")!.textContent).toBe("70%");
+
+  // 2. Clicking zoom-out updates the readout and persists to Portal.preference immediately.
+  const zoomOut = t1.dom.byId.get("camera-zoom-out")!;
+  await t1.click(zoomOut);
+  const savedAfterZoomOut = t1.storage.get("rooms.portal.pref.orrery.cam.abc");
+  expect(savedAfterZoomOut).toBeDefined();
+  expect(savedAfterZoomOut).not.toBe("0,0,0.7");
+  const expectedZoomOutPct = `${Math.round(Number(savedAfterZoomOut!.split(",")[2]) * 100)}%`;
+  expect(t1.dom.byId.get("camera-zoom-readout")!.textContent).toBe(expectedZoomOutPct);
+
+  // 3. Reloading the same tab and world restores the exact saved zoom.
+  const t2 = await loadTheme({
+    snapshot: makeWorldSnap("abc") as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: Object.fromEntries(t1.storage.entries())
+  });
+  expect(t2.dom.byId.get("camera-zoom-readout")!.textContent).toBe(expectedZoomOutPct);
+
+  // 4. Opening a different world_id ignores "abc"'s saved camera and performs independent Fit.
+  const tOther = await loadTheme({
+    snapshot: makeWorldSnap("xyz") as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: Object.fromEntries(t1.storage.entries())
+  });
+  expect(tOther.dom.byId.get("camera-zoom-readout")!.textContent).not.toBe(expectedZoomOutPct);
+  expect(tOther.storage.get("rooms.portal.pref.orrery.cam.xyz")).toBeUndefined();
+
+  // 5. Immediate pagehide during a debounced pointer pan flushes the pending camera save.
+  const stage = t2.dom.byId.get("stage")!;
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 1, button: 0, clientX: 200, clientY: 200, target: stage });
+  for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 1, clientX: 260, clientY: 240, target: stage });
+  // Before the 120ms debounce timer fires, fire pagehide on window.
+  for (const fn of t2.windowListeners.pagehide ?? []) fn();
+  const savedAfterPan = t2.storage.get("rooms.portal.pref.orrery.cam.abc");
+  expect(savedAfterPan).toBeDefined();
+  expect(savedAfterPan).not.toBe(savedAfterZoomOut);
 });

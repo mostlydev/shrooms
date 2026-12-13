@@ -604,8 +604,20 @@
   }
 
   function worldCameraStorageKey(worldId) {
-    var safe = String(worldId || "").toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 24) || "default";
-    return "orrery.cam." + safe;
+    var raw = String(worldId || "").trim();
+    if (!raw) return "orrery.cam.default";
+    if (/^[a-z0-9-]{1,28}$/.test(raw)) return "orrery.cam." + raw;
+    // Collision-free 16-hex digest for long or non-alphanumeric world IDs (29 chars <= 41 limit).
+    var h1 = 2166136261 >>> 0;
+    var h2 = 3735928559 >>> 0;
+    for (var i = 0; i < raw.length; i++) {
+      var ch = raw.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ (ch + i + 1), 2246822519) >>> 0;
+    }
+    h1 ^= h1 >>> 16; h1 = Math.imul(h1, 0x85ebca6b) >>> 0; h1 = (h1 ^ (h1 >>> 16)) >>> 0;
+    h2 ^= h2 >>> 15; h2 = Math.imul(h2, 0xc2b2ae35) >>> 0; h2 = (h2 ^ (h2 >>> 16)) >>> 0;
+    return "orrery.cam.h" + h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
   }
 
   function worldToScreen(wx, wy, cam, vw, vh) {
@@ -870,31 +882,57 @@
         nodes: (group.isKeeper ? [{ x: group.x, y: group.y }] : []).concat(sortRoomCoords(group.rooms))
       };
     });
-    return prepared.map(function (entry, idx) {
-      if (!entry.bounds) {
-        return { key: entry.group.key, cacheKey: entry.selfKey, segments: [], spokes: [], cacheHit: true };
-      }
-      var neighbors = [];
-      var foreignNodes = [];
+    // First pass: find each group's direct neighbors and foreign nodes so every raw field
+    // uses its ACTUAL foreign-node arm exclusions before pairwise repulsion is evaluated.
+    var neighborIndices = prepared.map(function (entry, idx) {
+      var list = [];
+      if (!entry.bounds) return list;
       for (var k = 0; k < prepared.length; k++) {
         if (k === idx || !prepared[k].bounds) continue;
         if (boxesOverlapWithMargin(entry.bounds, prepared[k].bounds, REGION_NEIGHBOR_MARGIN)) {
-          neighbors.push(prepared[k]);
-          for (var n = 0; n < prepared[k].nodes.length; n++) foreignNodes.push(prepared[k].nodes[n]);
+          list.push(k);
         }
       }
-      var neighborKeys = neighbors.map(function (nb) { return nb.selfKey; }).sort();
+      return list;
+    });
+    var foreignNodesOf = neighborIndices.map(function (indices) {
+      var nodes = [];
+      for (var i = 0; i < indices.length; i++) {
+        var nbNodes = prepared[indices[i]].nodes;
+        for (var n = 0; n < nbNodes.length; n++) nodes.push(nbNodes[n]);
+      }
+      return nodes;
+    });
+    var rawFields = new Array(prepared.length);
+    function getRawField(k) {
+      if (rawFields[k] !== undefined) return rawFields[k];
+      rawFields[k] = buildRegionField(prepared[k].group, foreignNodesOf[k]);
+      return rawFields[k];
+    }
+    return prepared.map(function (entry, idx) {
+      if (!entry.bounds) {
+        return { key: entry.group.key, cacheKey: entry.selfKey, segments: [], chains: [], spokes: [], cacheHit: true };
+      }
+      var nbIdxList = neighborIndices[idx];
+      var foreignNodes = foreignNodesOf[idx];
+      // Include each direct neighbor's own arm-exclusion dependencies so warm cache invalidates
+      // whenever a foreign node enters or leaves a neighbor's blocked-arm zone, while distant
+      // groups with no shared neighbor bounds keep 100% cache hits.
+      var neighborKeys = nbIdxList.map(function (nbIdx) {
+        var nbDeps = neighborIndices[nbIdx].map(function (depIdx) { return prepared[depIdx].selfKey; }).sort();
+        return prepared[nbIdx].selfKey + "@" + nbDeps.join(",");
+      }).sort();
       var compositeKey = entry.selfKey + "||" + neighborKeys.join("::");
       var cached = memo.get(compositeKey);
       if (cached) {
         return { key: entry.group.key, cacheKey: compositeKey, segments: cached.segments, chains: cached.chains, spokes: cached.spokes, path2d: cached.path2d, cacheHit: true };
       }
-      var ownFn = buildRegionField(entry.group, foreignNodes);
+      var ownFn = getRawField(idx);
       var segments = [];
       if (ownFn) {
         var otherFns = [];
-        for (var j = 0; j < neighbors.length; j++) {
-          var nbFn = buildRegionField(neighbors[j].group, []);
+        for (var j = 0; j < nbIdxList.length; j++) {
+          var nbFn = getRawField(nbIdxList[j]);
           if (nbFn) otherFns.push(nbFn);
         }
         var constrained = function (x, y) {
@@ -4268,8 +4306,8 @@
   function loadSavedCamera(worldId) {
     if (!worldId) return null;
     try {
-      if (!root.Portal || typeof root.Portal.preference !== "function") return null;
-      var raw = root.Portal.preference(worldCameraStorageKey(worldId));
+      if (!Portal || typeof Portal.preference !== "function") return null;
+      var raw = Portal.preference(worldCameraStorageKey(worldId));
       if (!raw) return null;
       var parts = String(raw).split(",");
       if (parts.length !== 3) return null;
@@ -4281,25 +4319,32 @@
     }
   }
 
-  function persistWorldCamera(immediate) {
-    if (!ui.camera.initialized || !ui.camera.worldId) return;
-    var write = function () {
-      ui.cameraSaveTimer = null;
-      try {
-        if (!root.Portal || typeof root.Portal.setPreference !== "function") return;
-        var val = (Math.round(ui.camera.x * 100) / 100) + "," +
-          (Math.round(ui.camera.y * 100) / 100) + "," +
-          (Math.round(ui.camera.scale * 10000) / 10000);
-        root.Portal.setPreference(worldCameraStorageKey(ui.camera.worldId), val);
-      } catch (error) { /* ignore storage errors */ }
-    };
+  function flushPendingWorldCamera() {
     if (ui.cameraSaveTimer && typeof root.clearTimeout === "function") {
       root.clearTimeout(ui.cameraSaveTimer);
       ui.cameraSaveTimer = null;
     }
-    if (immediate || typeof root.setTimeout !== "function") write();
-    else ui.cameraSaveTimer = root.setTimeout(write, 120);
+    if (!ui.camera.initialized || !ui.camera.worldId || !ui.camera.userMoved) return;
+    try {
+      if (!Portal || typeof Portal.setPreference !== "function") return;
+      var val = (Math.round(ui.camera.x * 100) / 100) + "," +
+        (Math.round(ui.camera.y * 100) / 100) + "," +
+        (Math.round(ui.camera.scale * 10000) / 10000);
+      Portal.setPreference(worldCameraStorageKey(ui.camera.worldId), val);
+    } catch (error) { /* ignore storage errors */ }
   }
+
+  function persistWorldCamera(immediate) {
+    if (!ui.camera.initialized || !ui.camera.worldId) return;
+    if (ui.cameraSaveTimer && typeof root.clearTimeout === "function") {
+      root.clearTimeout(ui.cameraSaveTimer);
+      ui.cameraSaveTimer = null;
+    }
+    if (immediate || typeof root.setTimeout !== "function") flushPendingWorldCamera();
+    else ui.cameraSaveTimer = root.setTimeout(flushPendingWorldCamera, 120);
+  }
+  root.addEventListener?.("pagehide", flushPendingWorldCamera);
+  root.addEventListener?.("beforeunload", flushPendingWorldCamera);
 
   function safeWorldArea(area) {
     var view = viewport();

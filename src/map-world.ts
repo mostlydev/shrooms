@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { SqliteDatabase } from "./sqlite.js";
 
 export const MAP_LAYOUT_VERSION = 1 as const;
@@ -165,17 +165,8 @@ export function hasMapWorldTables(db: SqliteDatabase): boolean {
   );
 }
 
-function deterministicWorldSeeds(db: SqliteDatabase): { worldId: string; terrainSeed: string } {
-  const rooms = db.prepare<[], { room_id: string }>(
-    "SELECT room_id FROM path_rooms ORDER BY room_id ASC"
-  ).all();
-  const inboxes = db.prepare<[], { inbox_id: string }>(
-    "SELECT inbox_id FROM keeper_inboxes ORDER BY inbox_id ASC"
-  ).all();
-  const worldId = createHash("sha256")
-    .update(JSON.stringify(["shrooms-world-v1", rooms.map(r => r.room_id), inboxes.map(k => k.inbox_id)]))
-    .digest("hex")
-    .slice(0, 16);
+function generateFreshWorldSeeds(): { worldId: string; terrainSeed: string } {
+  const worldId = randomBytes(8).toString("hex");
   const terrainSeed = createHash("sha256")
     .update(JSON.stringify(["shrooms-terrain-v1", worldId]))
     .digest("hex")
@@ -284,7 +275,7 @@ function allocateFreeRoomSlot(
 export function ensureWorldRow(db: SqliteDatabase, nowIso: string): MapWorldRow {
   const existing = db.prepare<[], MapWorldRow>("SELECT * FROM map_world WHERE id = 1").get();
   if (existing) return existing;
-  const { worldId, terrainSeed } = deterministicWorldSeeds(db);
+  const { worldId, terrainSeed } = generateFreshWorldSeeds();
   db.prepare(`INSERT OR IGNORE INTO map_world (id, world_id, layout_version, terrain_seed, topology_revision, updated_at)
     VALUES (1, ?, ?, ?, 1, ?)`).run(worldId, MAP_LAYOUT_VERSION, terrainSeed, nowIso);
   return db.prepare<[], MapWorldRow>("SELECT * FROM map_world WHERE id = 1").get()!;
