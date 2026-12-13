@@ -134,14 +134,19 @@ describe("G36: chat /invite --model discoverability, validation, and first-start
       launchctl: () => {}
     };
 
-    // Shared CLI/service path refuses explicit Grok --model with restart guidance and ZERO DB writes!
-    await expect(
-      inviteToRoom({ commands, close: () => {} } as never, room.room_id, "grok", identity, {
+    // Shared CLI/service path refuses explicit Grok --model with upgrade/restart guidance (not worker restart) and ZERO DB writes!
+    let refusedMessage = "";
+    try {
+      await inviteToRoom({ commands, close: () => {} } as never, room.room_id, "grok", identity, {
         ...inviteOpts,
         mode: "headless",
         model: "grok-4.6"
-      })
-    ).rejects.toThrow(/Restart the rooms server.*tt server restart/i);
+      });
+    } catch (error) {
+      refusedMessage = error instanceof Error ? error.message : String(error);
+    }
+    expect(refusedMessage).toMatch(/Upgrade and restart the rooms server before retrying with --model, or omit --model/i);
+    expect(refusedMessage).not.toContain("tt server restart");
 
     // Same check through runChatSession!
     const input = new PassThrough();
@@ -164,7 +169,8 @@ describe("G36: chat /invite --model discoverability, validation, and first-start
     try {
       await until(() => transcript.includes("In the room") || transcript.includes("room"));
       input.write("/invite grok --headless --model grok-4.6\n");
-      await until(() => transcript.includes("tt server restart"), 4_000, () => transcript);
+      await until(() => transcript.includes("Upgrade and restart the rooms server"), 4_000, () => transcript);
+      expect(transcript).not.toContain("tt server restart");
 
       // Verify ZERO worker rows and ZERO room_invites rows were written!
       const storeBefore = new ServerStore(paths.database);

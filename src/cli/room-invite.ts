@@ -193,7 +193,7 @@ function assertLiveServerSupportsInviteModel(
     !(owner.capabilities ?? []).includes(requiredCap)
   ) {
     throw new Error(
-      "The running rooms server does not support Grok --model pins yet. Restart the rooms server (tt server restart) before inviting Grok with --model, or omit --model to use Grok's default."
+      "The running rooms server does not support Grok --model pins yet. Upgrade and restart the rooms server before retrying with --model, or omit --model to use Grok's default."
     );
   }
 }
