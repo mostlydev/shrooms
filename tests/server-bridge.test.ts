@@ -634,8 +634,6 @@ describe("crashes", () => {
     handle.emit({ type: "turn_completed", native_turn_id: "busy", outcome: "success" });
     handle.emit({ type: "state", state: "idle" });
     await until(() => store.auditRows("w1").some(row => row.action === "intake_refused"));
-    expect(handle.submitted).toEqual([]);
-    expect(await service.flushServerWakes(socketPath)).toBe(1);
     await until(() => handle.submitted.length === 1);
     expect(handle.submitted[0].text).toContain("wait behind it");
     expect(handle.submitted[0].text).not.toContain("read just this one");

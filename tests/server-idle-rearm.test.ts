@@ -1,0 +1,689 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import {
+  TalkingStickCommands,
+  TalkingStickService,
+  createSystemNativeWakeTransport,
+  type ProcessMetadata
+} from "../src/index.js";
+import { BOOT_STAGGER_MS, Server } from "../src/server/daemon.js";
+import { startIntakeServer } from "../src/server/intake.js";
+import { createRoomBridge, type RoomBridge } from "../src/server/room-bridge.js";
+import { ServerStore, serverDatabasePath } from "../src/server/state.js";
+import type { WorkerSpec } from "../src/server/adapter.js";
+import { FakeAdapter, type FakeHandle } from "./fixtures/server-fake.js";
+
+const HOST = "host-rearm";
+const OP = "human:op:chat:1";
+const cleanup: Array<() => void | Promise<void>> = [];
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
+
+async function until(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for condition.");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+async function settle(ms = 40): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function setup(options: {
+  harness?: "claude" | "codex";
+  wrapBridge?: (bridge: RoomBridge, ctx: { service: TalkingStickService; store: ServerStore }) => RoomBridge;
+} = {}) {
+  const harness = options.harness ?? "claude";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-rearm-"));
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  const project = path.join(root, "project");
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, "package.json"), "{}\n");
+  let clock = new Date("2026-12-13T14:00:00.000Z");
+  const service = new TalkingStickService({
+    dataDir,
+    hostId: HOST,
+    now: () => clock,
+    processLivenessChecker: () => "alive",
+    receiverLivenessChecker: () => "gone",
+    nativeWakeTransport: createSystemNativeWakeTransport(),
+    wakeTransport: { deliver() { return { delivered: false, definite_failure: true }; } }
+  });
+  cleanup.push(() => service.close());
+  const store = new ServerStore(serverDatabasePath(dataDir));
+  cleanup.push(() => store.close());
+  const socketPath = path.join(dataDir, "sv", "c.sock");
+  const adapter = new FakeAdapter(harness);
+  let ids = 0;
+  const baseBridge = createRoomBridge(service, { dataDir, hostId: HOST });
+  const bridge = options.wrapBridge ? options.wrapBridge(baseBridge, { service, store }) : baseBridge;
+  const server = new Server({
+    store,
+    adapters: { [harness]: adapter },
+    processLiveness: () => "alive",
+    now: () => clock,
+    newId: () => `id-${++ids}`,
+    bridge,
+    socketPath
+  });
+  const intake = await startIntakeServer(socketPath, (message) => server.acceptIntake(message));
+  cleanup.push(() => intake.close());
+  server.reconcileStartup();
+  const roomId = service.joinPath({
+    agent_id: OP,
+    context_path: project,
+    process_metadata: { host_id: HOST, pid: 10, process_started_at: "t", session_kind: "human_chat", display_name: "op" }
+  }).room_id;
+  const spec: WorkerSpec = {
+    worker_id: "w1",
+    harness,
+    cwd: project,
+    permissions: harness === "codex"
+      ? { harness: "codex", sandbox: "workspace-write", approval: "on-request" }
+      : { harness: "claude", mode: "default" },
+    env: []
+  };
+  store.addWorker(spec, "human:op", "t");
+  const commands = new TalkingStickCommands(service);
+  const agent = `${harness}:wk`;
+  const identity = (handle: FakeHandle) => {
+    const meta: ProcessMetadata = {
+      host_id: HOST,
+      pid: handle.pid,
+      process_started_at: handle.processStartedAt,
+      session_kind: "harness_cli",
+      display_name: harness,
+      harness_name: harness,
+      harness_session_id: "harness:native-1",
+      harness_host_id: HOST,
+      harness_pid: handle.pid,
+      harness_process_started_at: handle.processStartedAt
+    };
+    return { agent_id: agent, process_metadata: meta };
+  };
+  const workerJoins = (handle: FakeHandle) => {
+    const joined = service.joinPath({
+      agent_id: agent,
+      context_path: project,
+      process_metadata: identity(handle).process_metadata,
+      recover: true
+    });
+    commands.registerNativeWakeEndpoints(identity(handle), {
+      room_id: roomId,
+      env: handle.spec.server_env ?? {},
+      host_id: HOST
+    });
+    return joined;
+  };
+  const startWorker = async () => {
+    await server.tick();
+    const handle = adapter.last;
+    handle.emit({ type: "session", session_id: "native-1" });
+    return handle;
+  };
+  const direct = async (body: string) => {
+    const sent = await service.sendMessageAndWake({ agent_id: OP, room_id: roomId, to_agent_id: agent, body });
+    await service.flushWakes();
+    return sent.event_seq;
+  };
+  const ack = (text: string) => {
+    const token = /tt ack (\S+)/.exec(text)![1];
+    return service.acknowledgeNativeDelivery({
+      agent_id: agent,
+      token,
+      harness_session_id: "harness:native-1",
+      host_id: HOST
+    });
+  };
+  const standby = () => service.registerStandby({ agent_id: agent, room_id: roomId, transport: "manual" });
+  const endpoint = () => service.db.prepare(
+    "SELECT wake_pending, awaiting_wait, batch_id, address, secret, generation FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'server'"
+  ).get(roomId, agent) as {
+    wake_pending: number;
+    awaiting_wait: number;
+    batch_id: string | null;
+    address: string;
+    secret: string | null;
+    generation: number;
+  } | undefined;
+  const unreadSeqs = () => (service.db.prepare(
+    "SELECT event_seq FROM native_event_receipts WHERE room_id = ? AND agent_id = ? AND consumed_at IS NULL ORDER BY event_seq"
+  ).all(roomId, agent) as Array<{ event_seq: number }>).map(row => row.event_seq);
+  const openBatches = () => service.db.prepare(
+    "SELECT token, delivery_mode, event_seqs_json FROM native_delivery_batches WHERE room_id = ? AND agent_id = ? AND acknowledged_at IS NULL ORDER BY rowid"
+  ).all(roomId, agent) as Array<{ token: string; delivery_mode: string | null; event_seqs_json: string }>;
+  const enqueueStaleBatch = (handle: FakeHandle, token: string, seqs: number[], text: string) => {
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json)
+      VALUES (?, ?, ?, 'harness:native-1', ?, ?)`).run(token, roomId, agent, HOST, JSON.stringify(seqs));
+    const outcome = server.acceptIntake({
+      type: "deliver",
+      worker_id: "w1",
+      generation: handle.generation,
+      token: handle.spec.server_env!.TT_SERVER_TOKEN,
+      batch_token: token,
+      text
+    });
+    expect(outcome).toEqual({ outcome: "queued" });
+  };
+  const advance = (ms: number) => { clock = new Date(clock.getTime() + ms); };
+  return {
+    root, service, store, server, adapter, roomId, project, agent, socketPath,
+    workerJoins, startWorker, direct, ack, standby, endpoint, unreadSeqs, openBatches, enqueueStaleBatch, advance
+  };
+}
+
+describe("G49-1 idle worker recovery after overlapping stale refusals", () => {
+  test("real daemon drainOnce recovers remaining unread work after ACK + standby + two overlapping stale envelopes with no subsequent event", async () => {
+    const wakePendingAfterRefusal: number[] = [];
+    const flushCalls: Array<{ endpoint_address: string; delivery_secret: string }> = [];
+    const ctx = await setup({
+      wrapBridge: (bridge, { service }) => ({
+        ...bridge,
+        fence(input) {
+          try {
+            bridge.fence(input);
+          } catch (error) {
+            const ep = service.db.prepare(
+              "SELECT wake_pending FROM member_wake_endpoints WHERE transport = 'server'"
+            ).get() as { wake_pending: number } | undefined;
+            wakePendingAfterRefusal.push(ep?.wake_pending ?? -1);
+            throw error;
+          }
+        },
+        async flushServerEndpointWake(input) {
+          flushCalls.push(input);
+          return bridge.flushServerEndpointWake!(input);
+        }
+      })
+    });
+    const { service, store, socketPath, workerJoins, startWorker, direct, ack, standby, endpoint, unreadSeqs, enqueueStaleBatch } = ctx;
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const m1 = await direct("first task");
+    await until(() => handle.submitted.length === 1 && ctx.openBatches()[0]?.delivery_mode === "managed_written");
+    expect(handle.submitted[0].text).toContain(`#${m1} `);
+
+    // m2 and m3 arrive while worker is busy on B1 (endpoint awaiting_wait=1 -> no new batch yet).
+    const m2 = service.sendMessage({ agent_id: OP, room_id: ctx.roomId, to_agent_id: ctx.agent, body: "second secret payload" }).event_seq;
+    const m3 = service.sendMessage({ agent_id: OP, room_id: ctx.roomId, to_agent_id: ctx.agent, body: "third secret payload" }).event_seq;
+
+    // Two overlapping unfenced batches sit in daemon intake: B2 ([m1, m2]) and B3 ([m1, m2, m3]).
+    enqueueStaleBatch(handle, "stale-b2", [m1, m2], `stale envelope b2 #${m1} #${m2}`);
+    enqueueStaleBatch(handle, "stale-b3", [m1, m2, m3], `stale envelope b3 #${m1} #${m2} #${m3}`);
+
+    // Worker ACKs B1 (m1 consumed) and calls standby -> endpoint.batch_id = NULL, wake_pending = 0.
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+    standby();
+    expect(endpoint()).toMatchObject({ wake_pending: 0, awaiting_wait: 0, batch_id: null });
+
+    // Worker finishes turn 1 and becomes idle with NO subsequent event ever arriving.
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    // Daemon rejects both stale batches, rearms ONLY after the last covering batch (B3) is released,
+    // and flushes ONCE to deliver ONE fresh envelope containing ONLY m2 and m3.
+    await until(() => handle.submitted.length === 2);
+    expect(store.auditRows("w1").filter(row => row.action === "intake_refused")).toHaveLength(2);
+    // B2 left m2/m3 covered by open B3 -> wake_pending stayed 0; B3 released -> wake_pending armed to 1.
+    expect(wakePendingAfterRefusal).toEqual([0, 1]);
+    expect(flushCalls).toHaveLength(1);
+    expect(handle.submitted).toHaveLength(2);
+    expect(handle.submitted[1].text).toContain(`#${m2} `);
+    expect(handle.submitted[1].text).toContain(`#${m3} `);
+    expect(handle.submitted[1].text).not.toContain(`#${m1} `);
+    expect(handle.submitted[1].text).not.toContain("stale envelope");
+    expect(unreadSeqs()).toEqual([m2, m3]);
+
+    // Audit records counts/generation only — never message bodies or delivery secrets.
+    await until(() => store.auditRows("w1").some(row => row.action === "intake_rearm_flushed"));
+    const rearmAudits = store.auditRows("w1").filter(row => row.action === "intake_rearm_flushed");
+    expect(rearmAudits).toHaveLength(1);
+    expect(JSON.parse(rearmAudits[0].detail!)).toEqual({ generation: 1, flushed: 1 });
+    for (const row of store.auditRows("w1")) {
+      expect(row.detail ?? "").not.toContain("secret payload");
+      expect(row.detail ?? "").not.toContain(handle.spec.server_env!.TT_SERVER_TOKEN);
+    }
+
+    // No second sweep and no periodic nudge needed.
+    await settle();
+    expect(handle.submitted).toHaveLength(2);
+    expect(flushCalls).toHaveLength(1);
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+  });
+
+  test("standby + send on a supervised worker builds disjoint batches instead of overlapping stale envelopes", async () => {
+    const { workerJoins, startWorker, direct, ack, standby, store, openBatches } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+
+    const m2 = await direct("second");
+    standby();
+    const m3 = await direct("third");
+    standby();
+    const m4 = await direct("fourth");
+    expect(handle.submitted).toHaveLength(1);
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => handle.submitted.length === 2);
+    expect(handle.submitted[1].text).toContain(`#${m2} `);
+    expect(handle.submitted[1].text).not.toContain(`#${m3} `);
+
+    expect(ack(handle.submitted[1].text).status).toBe("acknowledged");
+    standby();
+    handle.emit({ type: "turn_completed", native_turn_id: "t2", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => handle.submitted.length === 3);
+    expect(handle.submitted[2].text).toContain(`#${m3} `);
+    expect(handle.submitted[2].text).not.toContain(`#${m2} `);
+
+    expect(ack(handle.submitted[2].text).status).toBe("acknowledged");
+    standby();
+    handle.emit({ type: "turn_completed", native_turn_id: "t3", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+    await until(() => handle.submitted.length === 4);
+    expect(handle.submitted[3].text).toContain(`#${m4} `);
+    expect(handle.submitted[3].text).not.toContain(`#${m3} `);
+    expect(store.auditRows("w1").filter(row => row.action === "intake_refused")).toHaveLength(0);
+  });
+
+  test("unsent release after ACK + standby rearms wake_pending=1 and delivers remaining unread once", async () => {
+    const { service, roomId, agent, workerJoins, startWorker, direct, ack, standby, endpoint, openBatches } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    // Start and ACK first batch.
+    await direct("first");
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    // Create a second unread event and a managed_writing batch whose endpoint.batch_id was cleared by standby.
+    const m2 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "unsent recovery" }).event_seq;
+    const ep = endpoint()!;
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('b-unsent', ?, ?, 'harness:native-1', ?, ?, 'managed_writing')`)
+      .run(roomId, agent, HOST, JSON.stringify([m2]));
+    service.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 0, batch_id = NULL WHERE room_id = ? AND agent_id = ?")
+      .run(roomId, agent);
+    standby();
+    // Covered by open managed_writing batch -> standby must NOT rearm.
+    expect(endpoint()?.wake_pending).toBe(0);
+
+    // Release b-unsent as definitely unsent -> must atomically set wake_pending = 1 even with batch_id = NULL.
+    expect(service.fenceManagedDelivery({
+      room_id: roomId,
+      agent_id: agent,
+      endpoint_address: ep.address,
+      delivery_secret: ep.secret!,
+      batch_token: "b-unsent",
+      transition: "unsent"
+    })).toEqual({ status: "unsent" });
+    expect(endpoint()?.wake_pending).toBe(1);
+
+    await service.flushWakes();
+    await until(() => handle.submitted.length === 2);
+    expect(handle.submitted[1].text).toContain(`#${m2} `);
+    expect(handle.submitted[1].text).toContain("unsent recovery");
+    await settle();
+    expect(handle.submitted).toHaveLength(2);
+  });
+
+  test("registerStandby rearms uncovered unread work and does not rearm when only open fenced or unfenced batches cover it", async () => {
+    const { service, roomId, agent, workerJoins, startWorker, standby, endpoint, openBatches } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    // 1. Unread event with NO open batch and wake_pending=0 -> standby must rearm and deliver on flush.
+    const m1 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "uncovered standby" }).event_seq;
+    service.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 0, batch_id = NULL WHERE room_id = ? AND agent_id = ?")
+      .run(roomId, agent);
+    standby();
+    expect(endpoint()?.wake_pending).toBe(1);
+    await service.flushWakes();
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(handle.submitted[0].text).toContain(`#${m1} `);
+
+    // 2. Only unread is covered by an open managed_written batch -> standby must NOT rearm.
+    standby();
+    expect(endpoint()?.wake_pending).toBe(0);
+    await service.flushWakes();
+    await settle();
+    expect(handle.submitted).toHaveLength(1);
+
+    // 3. Only unread is covered by an open codex_queue_held batch -> standby must NOT rearm.
+    const m2 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "held batch" }).event_seq;
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('b-held', ?, ?, 'harness:native-1', ?, ?, 'codex_queue_held')`)
+      .run(roomId, agent, HOST, JSON.stringify([m2]));
+    service.db.prepare("UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 0, batch_id = NULL WHERE room_id = ? AND agent_id = ?")
+      .run(roomId, agent);
+    standby();
+    expect(endpoint()?.wake_pending).toBe(0);
+
+    // 4. Only unread is covered by an open unfenced (NULL-mode) batch -> standby must NOT rearm.
+    const m3 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "open null mode" }).event_seq;
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('b-null', ?, ?, 'harness:native-1', ?, ?, NULL)`)
+      .run(roomId, agent, HOST, JSON.stringify([m3]));
+    standby();
+    expect(endpoint()?.wake_pending).toBe(0);
+  });
+
+  test("already-read receipts and pre-consumed worker_approval_denied alone produce zero rearm and zero wakes", async () => {
+    const { service, store, roomId, agent, socketPath, workerJoins, startWorker, direct, ack, standby, endpoint, openBatches, enqueueStaleBatch } = await setup({ harness: "codex" });
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const m1 = await direct("already read");
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+
+    // Record a worker_approval_denied notice and mark it pre-consumed as prepareNativeEnvelope does.
+    service.recordWorkerApprovalDenied({
+      endpoint_address: handle.spec.server_env!.TT_SERVER_ENDPOINT,
+      session_id: "native-1",
+      pid: handle.pid,
+      process_started_at: handle.processStartedAt,
+      approval_id: "app-1",
+      body: "shell request refused"
+    });
+    const denialSeq = (service.db.prepare(
+      "SELECT event_seq FROM room_events WHERE room_id = ? AND event_type = 'worker_approval_denied'"
+    ).get(roomId) as { event_seq: number }).event_seq;
+    service.db.prepare(
+      "INSERT OR IGNORE INTO native_event_receipts (room_id, agent_id, event_seq, consumed_at) VALUES (?, ?, ?, ?)"
+    ).run(roomId, agent, denialSeq, "2026-12-13T14:00:01.000Z");
+
+    enqueueStaleBatch(handle, "stale-read-only", [m1], "stale read only");
+    enqueueStaleBatch(handle, "stale-denial-only", [m1, denialSeq], "stale with pre-consumed denial");
+    standby();
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    await until(() => store.auditRows("w1").filter(row => row.action === "intake_refused").length === 2);
+    await settle();
+    expect(endpoint()?.wake_pending).toBe(0);
+    expect(handle.submitted).toHaveLength(1);
+    expect(store.auditRows("w1").filter(row => row.action === "intake_rearm_flushed")).toHaveLength(0);
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+
+    // A fresh unreceipted denial notice may still ride along once an ordinary unread message arrives.
+    service.recordWorkerApprovalDenied({
+      endpoint_address: handle.spec.server_env!.TT_SERVER_ENDPOINT,
+      session_id: "native-1",
+      pid: handle.pid,
+      process_started_at: handle.processStartedAt,
+      approval_id: "app-2",
+      body: "second request refused"
+    });
+    const m2 = await direct("ordinary follow-up");
+    await until(() => handle.submitted.length === 2);
+    expect(handle.submitted[1].text).toContain(`#${m2} `);
+    expect(handle.submitted[1].text).toContain("second request refused");
+  });
+
+  test("reconstruction excludes receipts covered by another open batch (including NULL-mode and fenced modes)", async () => {
+    const { service, store, roomId, agent, workerJoins, startWorker, direct, ack, standby, openBatches, enqueueStaleBatch } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+
+    const mHeld = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "fenced held" }).event_seq;
+    const mOpen = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "reserved null mode" }).event_seq;
+    const mFree = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: agent, body: "free uncovered" }).event_seq;
+
+    // mHeld is in a codex_queue_held batch; mOpen is in an open NULL-mode batch (not in intake yet); mFree is only in stale-b.
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('b-held-2', ?, ?, 'harness:native-1', ?, ?, 'codex_queue_held')`)
+      .run(roomId, agent, HOST, JSON.stringify([mHeld]));
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('b-open-null', ?, ?, 'harness:native-1', ?, ?, NULL)`)
+      .run(roomId, agent, HOST, JSON.stringify([mOpen]));
+    enqueueStaleBatch(handle, "stale-mixed", [m1, mFree], "stale mixed");
+    standby();
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    await until(() => handle.submitted.length === 2);
+    expect(store.auditRows("w1").filter(row => row.action === "intake_refused")).toHaveLength(1);
+    expect(handle.submitted[1].text).toContain(`#${mFree} `);
+    expect(handle.submitted[1].text).not.toContain(`#${m1} `);
+    expect(handle.submitted[1].text).not.toContain(`#${mHeld} `);
+    expect(handle.submitted[1].text).not.toContain(`#${mOpen} `);
+  });
+
+  test("out-of-scope private messages never trigger rearm or leak into reconstructed envelopes", async () => {
+    const { service, store, roomId, project, agent, workerJoins, startWorker, direct, ack, standby, endpoint, openBatches, enqueueStaleBatch } = await setup();
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const peer = "claude:peer";
+    service.joinPath({ agent_id: peer, context_path: project });
+
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+
+    // Directed DM to peer + synthetic stray receipt row for agent -> must remain strictly out of scope.
+    const dm = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: peer, body: "private peer secret" }).event_seq;
+    service.db.prepare("INSERT OR IGNORE INTO native_event_receipts (room_id, agent_id, event_seq) VALUES (?, ?, ?)").run(roomId, agent, dm);
+
+    enqueueStaleBatch(handle, "stale-scope", [m1], "stale scope");
+    standby();
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    await until(() => store.auditRows("w1").filter(row => row.action === "intake_refused").length === 1);
+    await settle();
+    expect(endpoint()?.wake_pending).toBe(0);
+    expect(handle.submitted).toHaveLength(1);
+  });
+
+  test("replaced endpoint/generation or held worker prevents stale-drain flush for the old generation", async () => {
+    const flushCalls: Array<{ endpoint_address: string; delivery_secret: string }> = [];
+    const ctx = await setup({
+      wrapBridge: (bridge, { service }) => ({
+        ...bridge,
+        fence(input) {
+          try {
+            bridge.fence(input);
+          } catch (error) {
+            // Simulate endpoint secret rotation / replacement right between refusal and post-drain flush.
+            service.registerNativeWakeEndpoint({
+              agent_id: "claude:wk",
+              room_id: ctx.roomId,
+              transport: "server",
+              address: `${ctx.socketPath}#w1@2`,
+              secret: "rotated-secret-gen-2",
+              harness_session_id: "harness:native-1",
+              host_id: HOST
+            });
+            throw error;
+          }
+        },
+        async flushServerEndpointWake(input) {
+          flushCalls.push(input);
+          return bridge.flushServerEndpointWake!(input);
+        }
+      })
+    });
+    const { service, store, workerJoins, startWorker, direct, ack, standby, enqueueStaleBatch } = ctx;
+    const handle = await startWorker();
+    workerJoins(handle);
+    const oldAddress = handle.spec.server_env!.TT_SERVER_ENDPOINT;
+    const oldSecret = handle.spec.server_env!.TT_SERVER_TOKEN;
+
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && ctx.openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+    const m2 = service.sendMessage({ agent_id: OP, room_id: ctx.roomId, to_agent_id: ctx.agent, body: "after rotate" }).event_seq;
+    enqueueStaleBatch(handle, "stale-rotate", [m1, m2], "stale rotate");
+    standby();
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    await until(() => store.auditRows("w1").filter(row => row.action === "intake_refused").length === 1);
+    await settle();
+    // Even if daemon invokes flushServerEndpointWake with old generation's address/secret, service refuses it (returns 0).
+    expect(await service.flushServerEndpointWakes({ endpoint_address: oldAddress, delivery_secret: oldSecret })).toBe(0);
+    // Gen 1 handle must NOT receive m2.
+    expect(handle.submitted).toHaveLength(1);
+    expect(store.auditRows("w1").filter(row => row.action === "intake_rearm_flushed")).toHaveLength(0);
+  });
+
+  test("daemon skips stale-drain flush when worker becomes held or restart_next before flush runs", async () => {
+    const flushCalls: Array<{ endpoint_address: string; delivery_secret: string }> = [];
+    const ctx = await setup({
+      wrapBridge: (bridge, { store }) => ({
+        ...bridge,
+        fence(input) {
+          try {
+            bridge.fence(input);
+          } catch (error) {
+            store.requestRestart("w1", false, OP, "2026-12-13T14:00:05.000Z");
+            throw error;
+          }
+        },
+        async flushServerEndpointWake(input) {
+          flushCalls.push(input);
+          return bridge.flushServerEndpointWake!(input);
+        }
+      })
+    });
+    const { service, store, workerJoins, startWorker, direct, ack, standby, enqueueStaleBatch } = ctx;
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && ctx.openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+    const m2 = service.sendMessage({ agent_id: OP, room_id: ctx.roomId, to_agent_id: ctx.agent, body: "held behind restart" }).event_seq;
+    enqueueStaleBatch(handle, "stale-restart", [m1, m2], "stale restart");
+    standby();
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    await until(() => store.auditRows("w1").filter(row => row.action === "intake_refused").length === 1);
+    await settle();
+    expect(flushCalls).toHaveLength(0);
+    expect(handle.submitted).toHaveLength(1);
+  });
+
+  test("worker restart cleans dead-generation unfenced batches while keeping managed_written fenced", async () => {
+    const { service, store, server, adapter, roomId, socketPath, workerJoins, startWorker, direct, standby, endpoint, openBatches, advance } = await setup();
+    const first = await startWorker();
+    workerJoins(first);
+
+    // 1. Written batch on generation 1 stays fenced across restart (uncertain, never replayed).
+    first.submitOutcome = "written";
+    const mWritten = await direct("written on gen1");
+    await until(() => first.submitted.length === 1 && openBatches()[0]?.delivery_mode === "managed_written");
+    // 2. Unwritten queued batch on generation 1 arrives while worker is busy.
+    const mUnwritten = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: "claude:wk", body: "unwritten gen1" }).event_seq;
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('gen1-unfenced', ?, 'claude:wk', 'harness:native-1', ?, ?, NULL)`)
+      .run(roomId, HOST, JSON.stringify([mUnwritten]));
+
+    // Crash gen 1 -> restart into gen 2.
+    first.emit({ type: "exited", code: null, signal: "SIGKILL" });
+    advance(BOOT_STAGGER_MS + 10_000);
+    await server.tick();
+    const second = adapter.last;
+    expect(second.generation).toBe(2);
+    workerJoins(second);
+
+    // Dead gen-1 unfenced batch is gone; managed_written batch remains fenced.
+    expect(service.db.prepare("SELECT token FROM native_delivery_batches WHERE token = 'gen1-unfenced'").get()).toBeUndefined();
+    expect(service.db.prepare("SELECT delivery_mode FROM native_delivery_batches WHERE delivery_mode = 'managed_written'").get())
+      .toEqual({ delivery_mode: "managed_written" });
+
+    // Gen 2 standby + flush delivers ONLY mUnwritten once and never replays mWritten.
+    standby();
+    expect(endpoint()?.wake_pending).toBe(1);
+    expect(await service.flushServerWakes(socketPath)).toBe(1);
+    await until(() => second.submitted.length === 1);
+    expect(second.submitted[0].text).toContain(`#${mUnwritten} `);
+    expect(second.submitted[0].text).not.toContain(`#${mWritten} `);
+    expect(await service.flushServerWakes(socketPath)).toBe(0);
+    expect(store.worker("w1")?.hold_reason).toBeNull();
+  });
+
+  test("concurrent arrival during stale drain delivers every unread event once with zero duplication or loss", async () => {
+    let injectedConcurrent = false;
+    let mConcurrent = 0;
+    const ctx = await setup({
+      wrapBridge: (bridge, { service }) => ({
+        ...bridge,
+        fence(input) {
+          try {
+            bridge.fence(input);
+          } catch (error) {
+            if (!injectedConcurrent) {
+              injectedConcurrent = true;
+              // Simulate a concurrent sender posting a new event mid-drain.
+              mConcurrent = service.sendMessage({
+                agent_id: OP,
+                room_id: ctx.roomId,
+                to_agent_id: ctx.agent,
+                body: "concurrent arrival mid-drain"
+              }).event_seq;
+            }
+            throw error;
+          }
+        }
+      })
+    });
+    const { service, workerJoins, startWorker, direct, ack, standby, enqueueStaleBatch } = ctx;
+    const handle = await startWorker();
+    workerJoins(handle);
+
+    const m1 = await direct("first");
+    await until(() => handle.submitted.length === 1 && ctx.openBatches()[0]?.delivery_mode === "managed_written");
+    expect(ack(handle.submitted[0].text).status).toBe("acknowledged");
+
+    const m2 = service.sendMessage({ agent_id: OP, room_id: ctx.roomId, to_agent_id: ctx.agent, body: "remaining unread" }).event_seq;
+    enqueueStaleBatch(handle, "stale-concurrent-1", [m1, m2], "stale concurrent 1");
+    standby();
+
+    handle.emit({ type: "turn_completed", native_turn_id: "t1", outcome: "success" });
+    handle.emit({ type: "state", state: "idle" });
+
+    await until(() => handle.submitted.length === 2);
+    expect(mConcurrent).toBeGreaterThan(m2);
+    const delivered = handle.submitted.slice(1).map(s => s.text).join("\n");
+    expect(delivered).toContain(`#${m2} `);
+    expect(delivered).toContain(`#${mConcurrent} `);
+    expect(delivered).not.toContain(`#${m1} `);
+    // Each remaining unread event appears exactly once.
+    expect(delivered.match(new RegExp(`#${m2} `, "g"))).toHaveLength(1);
+    expect(delivered.match(new RegExp(`#${mConcurrent} `, "g"))).toHaveLength(1);
+    await settle();
+    expect(handle.submitted).toHaveLength(2);
+  });
+});

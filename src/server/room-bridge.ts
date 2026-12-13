@@ -22,6 +22,8 @@ export interface RoomBridge {
   /** fenceManagedDelivery for one batch, proven by this generation's endpoint and token. */
   fence(input: { endpoint_address: string; delivery_secret: string; batch_token: string;
     transition: "writing" | "written" | "unsent" }): void;
+  /** Flushes eligible pending server wakes for one exact verified generation endpoint. */
+  flushServerEndpointWake?(input: { endpoint_address: string; delivery_secret: string }): Promise<number>;
   /** This endpoint's written delivery that is still unacknowledged while unread work waits behind it. */
   heldDelivery?(endpointAddress: string): HeldDelivery | null;
   /** Claims the single reminder for that held delivery; false when it was already reminded or is no longer held. */
@@ -242,6 +244,7 @@ export function createRoomBridge(service: TalkingStickService, options: { dataDi
   return {
     workerTurnRoom: input => service.workerTurnRoom(input),
     fence: (input) => { service.fenceManagedBatch(input); },
+    flushServerEndpointWake: (input) => service.flushServerEndpointWakes(input),
     heldDelivery: (endpointAddress) => service.heldDeliveries(endpointAddress)[0] ?? null,
     claimHeldDeliveryReminder: (endpointAddress, token) => service.claimHeldDeliveryReminder(endpointAddress, token),
     recover(input) {

@@ -210,6 +210,9 @@ export class Server {
   /** Envelope text is kept in memory only, never in the journal. */
   private readonly intakeText = new Map<string, string>();
   private readonly draining = new Map<string, Promise<void>>();
+  /** Exact endpoint/generation that refused a stale batch and awaits one idle rearm flush. */
+  private readonly pendingRearmFlush = new Map<string, { address: string; token: string; generation: number }>();
+  private readonly rearmFlushing = new Set<string>();
   private readonly recoveryRefused = new Set<string>();
   private readonly sessionsStarted = new Set<string>();
   /** Bumped by every state a generation's own events report, so a late submit result never overrides it. */
@@ -1816,6 +1819,7 @@ export class Server {
     this.turnObservation.delete(worker.worker_id);
     this.turnLogs.delete(worker.worker_id);
     this.probeUnknown.delete(worker.worker_id);
+    this.pendingRearmFlush.delete(worker.worker_id);
     if (supervised) this.deliveryTokens.set(worker.worker_id, { generation, ...supervised });
     handle.onEvent((event) => this.onEvent(worker.worker_id, generation, event));
     // A control change while it started wins: the start was for an older version.
@@ -2288,6 +2292,7 @@ export class Server {
     const delivery = this.deliveryTokens.get(workerId);
     if (delivery?.generation === handle.generation) {
       this.deliveryTokens.delete(workerId);
+      this.pendingRearmFlush.delete(workerId);
       this.forgetRoomGeneration(delivery.address, hashToken(delivery.token), workerId);
     }
     for (const request of this.store.workerSteers(workerId, handle.generation)) {
@@ -2373,7 +2378,18 @@ export class Server {
           this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.modelSwitching.has(workerId) ||
           this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) return;
       const input = this.store.nextIntake(workerId, handle.generation);
-      if (!input) return;
+      if (!input) {
+        const pending = this.pendingRearmFlush.get(workerId);
+        if (pending) {
+          if (pending.generation !== handle.generation || pending.address !== token.address || pending.token !== token.token) {
+            this.pendingRearmFlush.delete(workerId);
+          } else if ((this.reportedState.get(workerId) ?? "idle") === "idle" && !this.rearmFlushing.has(workerId)) {
+            this.pendingRearmFlush.delete(workerId);
+            void this.flushRefusedEndpoint(workerId, handle, pending);
+          }
+        }
+        return;
+      }
       const text = this.intakeText.get(input.input_id);
       const spec = JSON.parse(worker.spec_json) as WorkerSpec;
       const state = this.reportedState.get(workerId) ?? "idle";
@@ -2395,9 +2411,22 @@ export class Server {
         if (!text) throw new ServerError("The envelope's text is gone.");
         fence("writing");
       } catch (error) {
+        const code = (error as { code?: string })?.code;
         this.store.updateInput(input.input_id, workerId, handle.generation, "rejected", this.at());
-        this.store.audit(this.at(), "server", "intake_refused", workerId, { batch_token: input.batch_token, error: String(error) });
+        this.store.audit(this.at(), "server", "intake_refused", workerId, {
+          generation: handle.generation,
+          batch_token: input.batch_token,
+          ...(code ? { code } : {}),
+          error: String(error)
+        });
         this.intakeText.delete(input.input_id);
+        if (code === "stale_batch") {
+          this.pendingRearmFlush.set(workerId, {
+            address: token.address,
+            token: token.token,
+            generation: handle.generation
+          });
+        }
         continue;
       }
       this.store.setInputMode(input.input_id, busy ? "steer" : "start_turn");
@@ -2434,6 +2463,58 @@ export class Server {
         const at = this.at();
         this.startTurnLog(workerId, handle, at);
         this.observeTurn(workerId, handle.generation, at, undefined, "busy");
+      }
+    }
+  }
+
+  /**
+   * Flushes eligible rearmed wakes for one exact verified worker endpoint after
+   * its stale intake has finished draining, only while still idle on the same
+   * generation/address/secret with no queued intake or live control in flight.
+   */
+  private async flushRefusedEndpoint(
+    workerId: string,
+    expectedHandle: WorkerHandle,
+    expected: { address: string; token: string; generation: number }
+  ): Promise<void> {
+    if (this.rearmFlushing.has(workerId)) return;
+    const canFlush = (): boolean => {
+      if (this.shuttingDown || !this.bridge?.flushServerEndpointWake) return false;
+      const handle = this.handles.get(workerId);
+      const worker = this.store.worker(workerId);
+      const token = this.deliveryTokens.get(workerId);
+      if (!handle || handle !== expectedHandle || !worker || !token) return false;
+      if (handle.generation !== expected.generation || token.generation !== expected.generation ||
+          token.address !== expected.address || token.token !== expected.token) return false;
+      if (worker.desired !== "running" || worker.hold_reason || worker.restart_next ||
+          this.stopping.has(workerId) || this.probeUnknown.has(workerId) ||
+          this.interrupting.has(workerId) || this.promptWriting.has(workerId) || this.modelSwitching.has(workerId) ||
+          this.blockedControlHandles.has(handle) || handle.pendingControlWrite?.()) return false;
+      if ((this.reportedState.get(workerId) ?? "idle") !== "idle") return false;
+      if (this.store.nextIntake(workerId, handle.generation)) return false;
+      return true;
+    };
+    if (!canFlush()) return;
+    this.rearmFlushing.add(workerId);
+    try {
+      await Promise.resolve();
+      if (!canFlush()) return;
+      const flushed = await this.bridge!.flushServerEndpointWake!({
+        endpoint_address: expected.address,
+        delivery_secret: expected.token
+      });
+      if (flushed > 0) {
+        this.store.audit(this.at(), "server", "intake_rearm_flushed", workerId, {
+          generation: expected.generation,
+          flushed
+        });
+      }
+    } catch {
+      // Rearmed wake stays durable in SQLite; never crash on transient flush error.
+    } finally {
+      this.rearmFlushing.delete(workerId);
+      if (this.pendingRearmFlush.has(workerId) && !this.shuttingDown) {
+        this.drain(workerId);
       }
     }
   }
