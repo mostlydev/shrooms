@@ -4467,6 +4467,61 @@ describe("/keeper list and the /keeper set picker", () => {
     }
   });
 
+  test("/keeper set picker blocks blind y on a short terminal and succeeds after resizing taller", async () => {
+    const { root, service, roomId } = keeperRoom();
+    service.joinPath({ agent_id: "codex:member", context_path: root });
+    service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "alpha" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 1" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "in flight" });
+    service.db.prepare(
+      "UPDATE keeper_deliveries SET status = 'dispatching' WHERE room_id = ? AND event_seq = (SELECT MAX(event_seq) FROM keeper_deliveries WHERE room_id = ?)"
+    ).run(roomId, roomId);
+
+    const commands = new TalkingStickCommands(service);
+    commands.flushWakes = async () => {};
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 40, rows: 10 });
+    const state = { out: "" };
+    output.on("data", chunk => { state.out += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands, close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    try {
+      await until(() => state.out.includes("Room"));
+      state.out = "";
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keepers · 2"));
+      state.out = "";
+      input.write("\u001b[B\r");
+      await until(() => state.out.includes("taller panel"));
+      expect(state.out).not.toContain("y confirms");
+      // Pressing y while the confirmation cannot fit does nothing.
+      input.write("y");
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // Enlarging the terminal renders the complete confirmation and then y succeeds.
+      state.out = "";
+      output.columns = 100;
+      output.rows = 24;
+      output.emit("resize");
+      await until(() =>
+        state.out.includes("Move keeper: alpha -> beta?") &&
+        state.out.includes("1 pending keeper delivery will fail.") &&
+        state.out.includes("1 in-flight delivery continues on alpha.") &&
+        state.out.includes("beta is currently unreachable.") &&
+        state.out.includes("y confirms move")
+      );
+      input.write("y");
+      await until(() => service.getRoomKeeper(roomId)?.alias === "beta");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
   test.each([[100, true], [40, true], [100, false], [40, false]])(
     "the picker keeps a blank row above it at %i columns (inline=%s)", async (columns, inline) => {
       const { root, service } = keeperRoom();

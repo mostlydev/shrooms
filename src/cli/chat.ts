@@ -1239,7 +1239,7 @@ export async function runChatSession(
     if (!keeperPicker) return;
     const picker = keeperPicker;
     try {
-      const action = keeperPickerKey(picker, key);
+      const action = keeperPickerKey(picker, key, { height: panelHeight(), width: Math.max(1, dimensions().columns - 1) });
       if (action.kind === "close") closeKeeperPicker();
       else if (action.kind === "designate") {
         // Use the snapshotted room move fence and displayed destination inbox so drift or alias rebinding fails closed.
