@@ -2102,7 +2102,8 @@ test("managed Grok ACP discovers pinned default, switches live with _meta.model.
   expect(afterFresh.model.configured).toBeNull();
   expect(afterFresh.model.thread).toBeNull();
   expect(afterFresh.model.thread_source).toBe("unknown");
-  expect(afterFresh.model.change?.applied_evidence).toBe("startup");
+  expect(afterFresh.model.change?.applied_evidence).toBe("config_cleared");
+  expect(formatWorkerModelLines("w-grok-resumed", afterFresh.model).join("\n")).toContain("configuration cleared; thread model unknown");
   expect(readTraceJsonl(traceUnproved).filter(m => m.method === "session/set_model")).toHaveLength(0);
 });
 
@@ -2333,4 +2334,198 @@ test("managed Antigravity ACP proves compound model+thinking via fresh post-writ
   await daemon.tick();
   await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-auth")?.hold_reason === "wrong_auth_mode");
   expect(fs.existsSync(traceAuth)).toBe(false);
+});
+
+test("ACP enforces configured pins fail-closed on empty/omitted/missing catalog, skips no-op set_model when session currentModelId matches pin, and vetoes contradictory config_option_updates in both orders on live and startup", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const grokHome = path.join(roomDir, "grok-home");
+  fs.mkdirSync(grokHome, { recursive: true });
+
+  const grokAdapter = new GrokAdapter({
+    command: process.execPath, argsPrefix: [GROK_FIXTURE], home: grokHome,
+    startTimeoutMs: 5_000, requestTimeoutMs: 350
+  });
+  const agyAdapter = new AntigravityAdapter({
+    command: process.execPath, argsPrefix: [AGY_FIXTURE],
+    startTimeoutMs: 5_000, requestTimeoutMs: 350
+  });
+  const daemon = new Server({
+    store,
+    adapters: { grok: grokAdapter, antigravity: agyAdapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+  daemon.reconcileStartup();
+
+  // 1a. Empty catalog with differing currentModelId MUST fail closed before ready (hold protocol_error, names configured ID + recovery, zero prompts).
+  const traceEmptyCat = path.join(roomDir, "grok-empty-cat.jsonl");
+  store.addWorker(grokSpec("w-pin-empty", roomDir, {
+    model: "grok-4.6",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceEmptyCat },
+      { name: "FIXTURE_MODELS", from: "literal", value: "[]" },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-pin-empty" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-pin-empty")?.hold_reason === "protocol_error");
+  const heldEmpty = readServerWorkers(store.db).find(x => x.worker_id === "w-pin-empty")!;
+  const heldEmptyExit = JSON.parse(store.latestGeneration("w-pin-empty")?.exit_json ?? "{}") as { error?: string };
+  expect(heldEmpty.generation?.ended_at).not.toBeNull();
+  expect(heldEmptyExit.error).toContain("grok-4.6");
+  expect(heldEmptyExit.error).toContain("tt server stop w-pin-empty");
+  expect(heldEmptyExit.error).toContain("tt server remove w-pin-empty");
+  await expect(daemon.submit("w-pin-empty", "must not run", "start_turn", "operator")).rejects.toThrow();
+  expect(readTraceJsonl(traceEmptyCat).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 1b. Omitted catalog with absent currentModelId MUST fail closed before ready.
+  const traceOmittedCat = path.join(roomDir, "grok-omitted-cat.jsonl");
+  store.addWorker(grokSpec("w-pin-omitted", roomDir, {
+    model: "grok-4.6",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceOmittedCat },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-pin-omitted" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-pin-omitted")?.hold_reason === "protocol_error");
+  const heldOmittedExit = JSON.parse(store.latestGeneration("w-pin-omitted")?.exit_json ?? "{}") as { error?: string };
+  expect(heldOmittedExit.error).toContain("grok-4.6");
+  expect(readTraceJsonl(traceOmittedCat).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 1c. Configured pin missing from non-empty catalog MUST fail closed before ready with clear hold naming pin + recovery.
+  const traceMissingPin = path.join(roomDir, "grok-missing-pin.jsonl");
+  store.addWorker(grokSpec("w-pin-missing", roomDir, {
+    model: "grok-retired",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceMissingPin },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(GROK_MODELS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4.7" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-pin-missing" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-pin-missing")?.hold_reason === "protocol_error");
+  const heldMissingExit = JSON.parse(store.latestGeneration("w-pin-missing")?.exit_json ?? "{}") as { error?: string };
+  expect(heldMissingExit.error).toContain("grok-retired");
+  expect(heldMissingExit.error).toContain("tt server resume w-pin-missing");
+  expect(readTraceJsonl(traceMissingPin).filter(m => m.method === "session/prompt")).toHaveLength(0);
+
+  // 1d. Unpinned worker with empty catalog still starts cleanly with zero set_model writes.
+  const traceUnpinned = path.join(roomDir, "grok-unpinned-empty.jsonl");
+  store.addWorker(grokSpec("w-unpinned-empty", roomDir, {
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceUnpinned },
+      { name: "FIXTURE_MODELS", from: "literal", value: "[]" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "grok-unpinned-empty" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-unpinned-empty")?.generation?.state === "idle");
+  expect(readTraceJsonl(traceUnpinned).filter(m => m.method === "session/set_model")).toHaveLength(0);
+
+  // 2. No-op startup skip (F2): exact session-scoped currentModelId matching spec.model skips session/set_model on BOTH fresh and resumed sessions,
+  //    proving Thread directly with zero writes and no Last turn claim.
+  const traceFreshNoop = path.join(roomDir, "agy-fresh-noop.jsonl");
+  store.addWorker(antigravitySpec("w-agy-noop", roomDir, {
+    model: "gemini-4-neon-high",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: traceFreshNoop },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+      { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_RESUME_MODEL", from: "literal", value: "gemini-4-neon-high" },
+      { name: "FIXTURE_SET_MODEL_REJECT", from: "literal", value: "1" },
+      { name: "FIXTURE_SESSION_ID", from: "literal", value: "agy-noop-sess" }
+    ]
+  }), OPERATOR, at);
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")?.generation?.state === "idle");
+  let noopSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")!;
+  expect(noopSnap.model.thread).toBe("gemini-4-neon-high");
+  expect(noopSnap.model.thread_source).toBe("observed");
+  expect(noopSnap.model.last_turn).toBeNull();
+  expect(readTraceJsonl(traceFreshNoop).filter(m => m.method === "session/set_model")).toHaveLength(0);
+
+  // Resume with matching currentModelId also skips session/set_model (zero writes).
+  store.requestRestart("w-agy-noop", false, OPERATOR, at);
+  await daemon.tick();
+  await daemon.tick();
+  await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")?.generation?.generation === 2 &&
+    readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")?.generation?.state === "idle");
+  noopSnap = readServerWorkers(store.db).find(x => x.worker_id === "w-agy-noop")!;
+  expect(noopSnap.model.thread).toBe("gemini-4-neon-high");
+  expect(noopSnap.model.last_turn).toBeNull();
+  expect(readTraceJsonl(traceFreshNoop).filter(m => m.method === "session/set_model")).toHaveLength(0);
+
+  // 3a. Contradictory complete updates BEFORE `{}` on LIVE switch: [match, mismatch] AND [mismatch, match] both veto success,
+  //     quarantine, fail/revert, clear Thread to unknown, and reject queued prompts.
+  for (const [label, updates] of [
+    ["match-then-mismatch", [{ model: "gemini-4-carbon", thought_level: "medium" }, { model: "gemini-4-carbon", thought_level: "low" }]],
+    ["mismatch-then-match", [{ model: "gemini-4-carbon", thought_level: "low" }, { model: "gemini-4-carbon", thought_level: "medium" }]]
+  ] as const) {
+    const wid = `w-agy-live-${label}`;
+    const traceFile = path.join(roomDir, `${wid}.jsonl`);
+    store.addWorker(antigravitySpec(wid, roomDir, {
+      env: [
+        { name: "FIXTURE_TRACE", from: "literal", value: traceFile },
+        { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+        { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+        { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+        { name: "FIXTURE_SET_MODEL_UPDATES", from: "literal", value: JSON.stringify(updates) },
+        { name: "FIXTURE_SESSION_ID", from: "literal", value: `${wid}-sess` }
+      ]
+    }), OPERATOR, at);
+    await daemon.tick();
+    await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === wid)?.model?.choices.length === 3);
+    const snap = readServerWorkers(store.db).find(x => x.worker_id === wid)!;
+    requestWorkerModelChange(store, {
+      worker_id: wid, model: "gemini-4-carbon-medium", mode: "next_turn",
+      fence: snap.model.fence!, request_id: `req-${wid}`, actor: OPERATOR, at
+    });
+    await daemon.tick();
+    await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === wid)?.hold_reason === "protocol_error");
+    const after = readServerWorkers(store.db).find(x => x.worker_id === wid)!;
+    expect(after.model.change?.status).toBe("failed");
+    expect(after.model.change?.error).toContain("thought_level=low");
+    expect(after.model.configured).toBeNull();
+    expect(after.model.thread).toBeNull();
+    expect(after.model.thread_source).toBe("unknown");
+    await expect(daemon.submit(wid, "must not run", "start_turn", "operator")).rejects.toThrow();
+    expect(readTraceJsonl(traceFile).filter(m => m.method === "session/set_model")).toHaveLength(1);
+    expect(readTraceJsonl(traceFile).filter(m => m.method === "session/prompt")).toHaveLength(0);
+  }
+
+  // 3b. Contradictory complete updates BEFORE `{}` on STARTUP enforcement: both orders fail closed before ready!
+  for (const [label, updates] of [
+    ["match-then-mismatch", [{ model: "gemini-4-carbon", thought_level: "medium" }, { model: "gemini-4-carbon", thought_level: "low" }]],
+    ["mismatch-then-match", [{ model: "gemini-4-carbon", thought_level: "low" }, { model: "gemini-4-carbon", thought_level: "medium" }]]
+  ] as const) {
+    const wid = `w-agy-boot-${label}`;
+    const traceFile = path.join(roomDir, `${wid}.jsonl`);
+    store.addWorker(antigravitySpec(wid, roomDir, {
+      model: "gemini-4-carbon-medium",
+      env: [
+        { name: "FIXTURE_TRACE", from: "literal", value: traceFile },
+        { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(AGY_MODELS) },
+        { name: "FIXTURE_CONFIG_OPTIONS", from: "literal", value: JSON.stringify(AGY_CONFIG_OPTIONS) },
+        { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "gemini-4-neon-high" },
+        { name: "FIXTURE_SET_MODEL_UPDATES", from: "literal", value: JSON.stringify(updates) },
+        { name: "FIXTURE_SESSION_ID", from: "literal", value: `${wid}-sess` }
+      ]
+    }), OPERATOR, at);
+    await daemon.tick();
+    await waitFor(() => readServerWorkers(store.db).find(x => x.worker_id === wid)?.hold_reason === "protocol_error");
+    const after = readServerWorkers(store.db).find(x => x.worker_id === wid)!;
+    const afterExit = JSON.parse(store.latestGeneration(wid)?.exit_json ?? "{}") as { error?: string };
+    expect(after.generation?.ended_at).not.toBeNull();
+    expect(afterExit.error).toContain("thought_level=low");
+    expect(store.latestGeneration(wid)?.thread_model).toBeNull();
+    expect(after.model.thread_source).toBe("configured");
+    expect(readTraceJsonl(traceFile).filter(m => m.method === "session/prompt")).toHaveLength(0);
+  }
 });

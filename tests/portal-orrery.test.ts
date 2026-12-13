@@ -6162,6 +6162,52 @@ test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders com
   expect(t.byKey("member-model:grok:1111aaaa:apply")!._text).toBe("Apply now");
   expect(t.body.value).toBe("Keep ACP draft");
 
+  // 1b. Switching timing to New session (restart_fresh) for Harness default drops "· pinned" and explains new-session default without pinning grok-4.7.
+  grokSelect.value = "__shrooms_default__";
+  t.fire(grokSelect, "change", {});
+  await sleep(10);
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Pins this session to grok-4.7");
+  const grokModeSel = t.byKey("member-model:grok:1111aaaa:mode")!;
+  grokModeSel.value = "restart_fresh";
+  t.fire(grokModeSel, "change", {});
+  await sleep(10);
+  const freshGrokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
+  expect(freshGrokSelect.children.map((o: any) => o._text)).toContain("Harness default (new session default)");
+  expect(freshGrokSelect.children.map((o: any) => o._text)).not.toContain("Harness default (grok-4.7 · pinned)");
+  const freshText = t.dom.byId.get("sheet-body")!.textContent;
+  expect(freshText).toContain("Uses the new session's harness default without pinning grok-4.7");
+  // Open confirmation and verify fresh reset disclosure persists at confirm step without pinning X.
+  await t.click(t.byKey("member-model:grok:1111aaaa:apply")!);
+  expect(t.byKey("member-model:grok:1111aaaa:confirm")!._text).toBe("Confirm new session");
+  expect(t.dom.byId.get("sheet-body")!.textContent).toContain("Uses the new session's harness default without pinning grok-4.7");
+  await t.click(t.byKey("member-model:grok:1111aaaa:cancel-confirm")!);
+
+  // 1c. When session/new omits currentModelId on fresh reset (applied_evidence: "config_cleared"), Orrery distinguishes "Configuration cleared; thread model unknown." from "Applied to thread".
+  await t.pushFrame("room", {
+    ...snapshot.rooms[0],
+    agents: snapshot.rooms[0]!.agents.map((a: any) => a.id !== "grok:1111aaaa" ? a : {
+      ...a,
+      model: {
+        ...grokModel,
+        thread: null,
+        thread_source: "unknown",
+        change: {
+          ...grokModel.change,
+          mode: "restart_fresh",
+          requested_model: null,
+          target_model: null,
+          expected_resolved_model: null,
+          status: "applied",
+          applying_phase: null,
+          applied_evidence: "config_cleared"
+        }
+      }
+    })
+  });
+  const clearedText = t.dom.byId.get("sheet-body")!.textContent;
+  expect(clearedText).toContain("Configuration cleared; thread model unknown.");
+  expect(clearedText).not.toContain("Applied to thread:");
+
   // 2. Resumed Antigravity card (default_model: null): hides default option, shows compound model+thinking label, dispatches exact id.
   await t.click(t.byKey("member:agy:2222bbbb")!);
   const agySelect = t.byKey("member-model:agy:2222bbbb:model")!;

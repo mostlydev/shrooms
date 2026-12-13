@@ -1174,7 +1174,9 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const name = getStringOption(parsed, "harness");
       const harness = name === "agy" ? "antigravity" : name;
       if (harness !== "claude" && harness !== "codex" && harness !== "grok" && harness !== "antigravity" && harness !== "opencode") fail("--harness must be claude, codex, grok, agy or opencode.");
-      if (harness === "antigravity" && getStringOption(parsed, "model")) fail("Set the model in Antigravity settings.");
+      if (harness === "antigravity" && getStringOption(parsed, "model")) {
+        fail("Antigravity does not accept --model at add time. Start the worker first, then switch its model with tt server model or Orrery.");
+      }
       const model = getStringOption(parsed, "model");
       if (harness === "opencode" && hasOption(parsed, "model")) {
         if (!model) fail("--model needs a value.");
@@ -1327,7 +1329,10 @@ export function formatWorkerModelLines(workerId: string, model: WorkerModelSnaps
     const resolved = model.change.expected_resolved_model ?? model.change.target_model ?? null;
     const pinnedSuffix = model.default_pinned && model.change.mode !== "restart_fresh" ? " · pinned" : "";
     const label = model.change.requested_model ?? (resolved ? `default (${resolved}${pinnedSuffix})` : "default");
-    lines.push(`  change: ${model.change.status} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
+    const statusText = model.change.status === "applied" && model.change.applied_evidence === "config_cleared"
+      ? "applied (configuration cleared; thread model unknown)"
+      : model.change.status;
+    lines.push(`  change: ${statusText} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
   }
   if (!model.supported) {
     lines.push(`  switching: unsupported — ${model.unsupported_reason ?? "not supported"}`);
@@ -1356,6 +1361,9 @@ export function formatWorkerModelChangeResult(result: ReturnType<typeof requestW
   }
   if (result.mode === "restart_same_session") {
     return `${result.worker_id}: graceful restart queued to apply ${target} in the same conversation.`;
+  }
+  if (result.mode === "restart_fresh" && result.change?.requested_model === null && !result.change?.target_model) {
+    return `${result.worker_id}: fresh restart queued to clear the model pin and use the new session's harness default.`;
   }
   return `${result.worker_id}: fresh restart queued to apply ${target} in a new conversation.`;
 }

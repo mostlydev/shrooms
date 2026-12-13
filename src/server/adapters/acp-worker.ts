@@ -6,6 +6,7 @@ import type { ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
 
 export interface AcpStartupModelSpec {
+  workerId?: string;
   configuredModel?: string;
   overrideModel?: string;
   overrideReset?: boolean;
@@ -225,11 +226,13 @@ export class AcpWorkerHandle implements WorkerHandle {
         return "match";
       };
       const checkBuffered = (): "match" | "mismatch" | null => {
+        let hasMatch = false;
         for (const u of waiter.updates) {
           const verdict = matchesUpdate(u);
-          if (verdict === "match" || verdict === "mismatch") return verdict;
+          if (verdict === "mismatch") return "mismatch";
+          if (verdict === "match") hasMatch = true;
         }
-        return null;
+        return hasMatch ? "match" : null;
       };
       let verdict = checkBuffered();
       const postRpcGraceMs = Math.min(2_000, Math.max(50, deadline - Date.now()));
@@ -251,9 +254,10 @@ export class AcpWorkerHandle implements WorkerHandle {
         verdict = checkBuffered();
       }
       if (verdict !== "match") {
-        const last = waiter.updates[waiter.updates.length - 1];
-        const detail = last
-          ? `reported model=${last.modelValue ?? "none"}, thought_level=${last.thoughtLevelValue ?? "none"}`
+        const bad = waiter.updates.find((u) => matchesUpdate(u) === "mismatch")
+          ?? waiter.updates[waiter.updates.length - 1];
+        const detail = bad
+          ? `reported model=${bad.modelValue ?? "none"}, thought_level=${bad.thoughtLevelValue ?? "none"}`
           : "sent no post-write config_option_update confirmation";
         throw new AcpError(
           `Antigravity did not confirm "${modelId}" (${detail}).`,
@@ -328,21 +332,28 @@ export class AcpWorkerHandle implements WorkerHandle {
     // Startup model enforcement:
     // 1. Explicit startup override (restart_same_session / restart_fresh explicit / stopped next_start)
     // 2. Explicit fresh-session reset (overrideReset && !overrideModel): ZERO set_model write, observe session/new only
-    // 3. Ordinary pinned start or pinned resume whose observed model differs from spec.model
-    // 4. Ordinary unpinned start or unpinned resume: ZERO set_model write
+    // 3. Ordinary configured pin (spec.model):
+    //    - If session-scoped currentModelId already matches the pin, skip the no-op set_model write
+    //      and publish Thread directly from that session-scoped evidence (zero writes, no Last turn claim).
+    //    - Otherwise, enforce strictly: fail closed with a clear hold naming the configured ID and
+    //      valid recovery commands whenever the catalog is empty/missing or omits the configured ID.
+    // 4. Ordinary unpinned boot or resume: ZERO set_model write
     const explicitOverride = startupModel?.overrideModel;
     const isFreshReset = Boolean(startupModel?.overrideReset && !explicitOverride);
-    const targetToEnforce = explicitOverride
-      ?? (!isFreshReset && catalog.models.length > 0 && startupModel?.configuredModel && (!resume || observedCurrent !== startupModel.configuredModel)
-        ? startupModel.configuredModel
-        : undefined);
+    const configuredPin = !explicitOverride && !isFreshReset ? startupModel?.configuredModel : undefined;
+    const pinAlreadyMatched = Boolean(configuredPin && observedCurrent === configuredPin);
+    const targetToEnforce = explicitOverride ?? (configuredPin && !pinAlreadyMatched ? configuredPin : undefined);
 
     if (targetToEnforce !== undefined) {
       if (catalog.models.length === 0 || !catalog.models.some((entry) => entry.id === targetToEnforce)) {
-        throw new StartProtocolError(
-          `Model "${targetToEnforce}" is not in ${this.native.name}'s live model list.`,
-          { method: "session/set_model", phase: "rejected" }
-        );
+        const workerRef = startupModel?.workerId ?? "<worker-id>";
+        const recovery = explicitOverride
+          ? `Model "${targetToEnforce}" is not in ${this.native.name}'s live model list.`
+          : `Configured model "${targetToEnforce}" cannot be verified in ${this.native.name}'s live model list` +
+            ` (${catalog.models.length === 0 ? "catalog empty or omitted" : "model unavailable"}).` +
+            ` Stop and recreate this worker without --model (tt server stop ${workerRef} && tt server remove ${workerRef}),` +
+            ` or run tt server resume ${workerRef} once "${targetToEnforce}" is available.`;
+        throw new StartProtocolError(recovery, { method: "session/set_model", phase: "rejected" });
       }
       if (explicitOverride && startupModel?.expectedResolved && targetToEnforce !== startupModel.expectedResolved) {
         throw new StartProtocolError(

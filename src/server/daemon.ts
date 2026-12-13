@@ -2894,10 +2894,10 @@ export class Server {
     if (spec.harness !== "grok" && spec.harness !== "antigravity") return;
     this.store.updateWorkerModelChange(workerId, {
       ...change, status: "applied", error: null, updated_at: at, applied_generation: generation,
-      applying_phase: null, applied_evidence: "startup"
+      applying_phase: null, applied_evidence: "config_cleared"
     });
     this.store.audit(at, "server", "worker_model_applied", workerId, {
-      request_id: change.request_id, generation, model: null, mode: change.mode, evidence: "startup"
+      request_id: change.request_id, generation, model: null, mode: change.mode, evidence: "config_cleared"
     });
   }
 

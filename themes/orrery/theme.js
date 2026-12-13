@@ -5021,19 +5021,22 @@
       var statusCls = "model-status is-" + str(change.status);
       var statusRow = el("div", statusCls);
       var resolvedNote = change.expected_resolved_model || change.target_model || null;
+      var pinnedResetNote = Boolean(model.default_pinned && change.mode !== "restart_fresh");
       var targetLabel = change.requested_model ? str(change.requested_model)
-        : "default" + (resolvedNote ? " (" + str(resolvedNote) + (model.default_pinned ? " · pinned" : "") + ")" : "");
+        : "default" + (resolvedNote ? " (" + str(resolvedNote) + (pinnedResetNote ? " · pinned" : "") + ")" : "");
       var applyingLabel = change.mode === "restart_fresh" ? "new session"
         : change.mode === "restart_same_session" ? "same session"
         : change.applying_phase === "control" ? "applying now" : "current turn";
-      var appliedPrefix = (change.applied_evidence === "thread_settings" || change.applied_evidence === "startup")
-        ? "Applied to thread: " : "Applied: ";
+      var appliedText = change.applied_evidence === "config_cleared"
+        ? "Configuration cleared; thread model unknown."
+        : ((change.applied_evidence === "thread_settings" || change.applied_evidence === "startup")
+          ? "Applied to thread: " : "Applied: ") + targetLabel;
       var queuedText = nextTurnTimingKind === "now" ? "Pending: " + targetLabel + " (applying now)"
         : nextTurnTimingKind === "next_start" ? "Queued: " + targetLabel + " (next start)"
         : "Queued: " + targetLabel + " (next turn)";
       var text = change.status === "queued" ? queuedText
         : change.status === "applying" ? "Applying: " + targetLabel + " (" + applyingLabel + ")"
-        : change.status === "applied" ? appliedPrefix + targetLabel
+        : change.status === "applied" ? appliedText
         : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
       statusRow.appendChild(el("span", "model-status-text", text));
       if (change.status === "queued" && change.mode === "next_turn" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
@@ -5202,7 +5205,11 @@
         modelSelect.appendChild(chooseOpt);
       }
       if (currentDefault) {
-        var defOpt = el("option", null, "Harness default (" + currentDefault + (model.default_pinned ? " · pinned" : "") + ")");
+        var freshModeActive = Boolean(activeMode && activeMode.mode === "restart_fresh");
+        var defLabel = "Harness default" + (model.default_pinned
+          ? (freshModeActive ? " (new session default)" : " (" + currentDefault + " · pinned)")
+          : " (" + currentDefault + ")");
+        var defOpt = el("option", null, defLabel);
         defOpt.value = MODEL_DEFAULT_VALUE;
         modelSelect.appendChild(defOpt);
       }
@@ -5264,8 +5271,13 @@
     form.appendChild(selectRow);
 
     if (activeMode) {
+      var resetDisclosure = (activeMode.enabled && state.selectedModel === MODEL_DEFAULT_VALUE && model.default_pinned && currentDefault)
+        ? (activeMode.mode === "restart_fresh"
+          ? "Uses the new session's harness default without pinning " + currentDefault
+          : "Pins this session to " + currentDefault)
+        : "";
       var previewText = activeMode.enabled
-        ? str(activeMode.timing) + " · " + str(activeMode.continuity)
+        ? str(activeMode.timing) + (resetDisclosure ? " · " + resetDisclosure : "") + " · " + str(activeMode.continuity)
         : str(activeMode.reason) || "Unavailable right now.";
       form.appendChild(el("p", "model-preview" + (activeMode.enabled ? "" : " is-disabled"), previewText));
       if (activeMode.enabled && activeMode.warning) {

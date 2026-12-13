@@ -87,31 +87,52 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
           });
         }
         if (process.env.FIXTURE_SET_MODEL_NO_UPDATE !== "1") {
-          const override = process.env.FIXTURE_SET_MODEL_UPDATE_OVERRIDE
-            ? JSON.parse(process.env.FIXTURE_SET_MODEL_UPDATE_OVERRIDE)
+          const batch = process.env.FIXTURE_SET_MODEL_UPDATES
+            ? JSON.parse(process.env.FIXTURE_SET_MODEL_UPDATES)
             : null;
-          let base = target;
-          let thought = "high";
-          for (const lvl of ["xhigh", "high", "medium", "low"]) {
-            if (typeof target === "string" && target.endsWith(`-${lvl}`)) {
-              base = target.slice(0, -(lvl.length + 1));
-              thought = lvl;
-              break;
+          if (Array.isArray(batch)) {
+            for (const entry of batch) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId: entry.sessionId ?? message.params.sessionId,
+                  update: {
+                    sessionUpdate: "config_option_update",
+                    configOptions: [
+                      { id: "model", category: "model", currentValue: entry.model },
+                      { id: "thought_level", category: "thought_level", currentValue: entry.thought_level }
+                    ]
+                  }
+                }
+              });
             }
-          }
-          send({
-            method: "session/update",
-            params: {
-              sessionId: message.params.sessionId,
-              update: {
-                sessionUpdate: "config_option_update",
-                configOptions: [
-                  { id: "model", category: "model", currentValue: override?.model ?? base },
-                  { id: "thought_level", category: "thought_level", currentValue: override?.thought_level ?? thought }
-                ]
+          } else {
+            const override = process.env.FIXTURE_SET_MODEL_UPDATE_OVERRIDE
+              ? JSON.parse(process.env.FIXTURE_SET_MODEL_UPDATE_OVERRIDE)
+              : null;
+            let base = target;
+            let thought = "high";
+            for (const lvl of ["xhigh", "high", "medium", "low"]) {
+              if (typeof target === "string" && target.endsWith(`-${lvl}`)) {
+                base = target.slice(0, -(lvl.length + 1));
+                thought = lvl;
+                break;
               }
             }
-          });
+            send({
+              method: "session/update",
+              params: {
+                sessionId: message.params.sessionId,
+                update: {
+                  sessionUpdate: "config_option_update",
+                  configOptions: [
+                    { id: "model", category: "model", currentValue: override?.model ?? base },
+                    { id: "thought_level", category: "thought_level", currentValue: override?.thought_level ?? thought }
+                  ]
+                }
+              }
+            });
+          }
         }
         reply({});
       };

@@ -89,6 +89,10 @@ describe("starting a Grok worker", () => {
     fs.writeFileSync(path.join(userHome, "auth.json"), '{"secret":true}\n', { mode: 0o600 });
     const f = fixture("", { home: userHome });
     f.spec.model = "grok-4";
+    f.spec.env.push(
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify([{ modelId: "grok-4", name: "Grok 4" }]) },
+      { name: "FIXTURE_DEFAULT_MODEL", from: "literal", value: "grok-4" }
+    );
     const handle = await f.start();
     const startup = f.lines()[0];
     expect(startup.argv).toEqual(["agent", "--no-leader", "stdio"]);

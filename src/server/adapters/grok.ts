@@ -87,6 +87,7 @@ export class GrokAdapter implements HarnessAdapter {
         onOverflow: () => handle.fail({ type: "overflow" }) });
       handle.attach(child);
       await handle.initialize(spec.cwd, spec.resume_session_id, this.options.startTimeoutMs ?? 15_000, {
+        workerId: spec.worker_id,
         configuredModel: spec.model,
         overrideModel: spec.model_override,
         overrideReset: spec.model_override_reset,
