@@ -7238,18 +7238,28 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
     ]
   });
   const stage = t.dom.byId.get("stage")!;
+  const overlays = findAll([t.dom.document.body], hasClass("fleet-overlays"))[0]!;
+  const pressEsc = (inst: typeof t) => {
+    for (const fn of inst.dom.documentListeners.keydown ?? []) {
+      fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+    }
+  };
   expect(findAll([stage], hasClass("room-start-orb"))).toHaveLength(0);
+  // Every rendered inline + sits inside a single visually joined .orbit-control-pill.has-inline-start.
   const inlineBtns = findAll([stage], hasClass("room-start-inline"));
-  expect(inlineBtns).toHaveLength(3); // west-keeper, east-keeper, No keeper
-  const eastInline = t.byKey("room-start:east-keeper")!;
-  expect(eastInline).toBeDefined();
-  await t.click(eastInline);
+  expect(inlineBtns.length).toBeGreaterThanOrEqual(1);
+  const joinedPills = findAll([stage], hasClass("orbit-control-pill")).filter(p => p.classList.contains("has-inline-start"));
+  expect(joinedPills).toHaveLength(inlineBtns.length);
+  const freeInline = t.byKey("room-start:unassigned")!;
+  expect(freeInline).toBeDefined();
+  await t.click(freeInline);
   expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(overlays.hidden).toBe(false);
+  expect(overlays.classList.contains("has-start-panel")).toBe(true);
   expect(findAll([t.dom.document.body], hasClass("room-start-panel")).some(n => !n.hidden)).toBe(true);
-  // Dismiss panel via Escape before testing framing.
-  for (const fn of t.dom.documentListeners.keydown ?? []) {
-    fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
-  }
+  pressEsc(t);
+  expect(findAll([t.dom.document.body], hasClass("room-start-panel"))).toHaveLength(0);
+  expect(t.dom.document.activeElement).toBe(t.byKey("room-start:unassigned"));
 
   // 2. Pending debounced pan + open right-edge east-keeper + pagehide MUST NOT serialize temporary framing coordinates.
   for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 1, button: 0, clientX: 300, clientY: 300, target: stage });
@@ -7259,9 +7269,25 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   const savedAfterOpen = t.storage.get("rooms.portal.pref.orrery.cam.g50world1")!;
   expect(savedAfterOpen).toBeDefined();
   expect(savedAfterOpen).not.toBe("0,0,0.95"); // flushed the user's pre-selection pan
-  // Keeper sheet exposes + Start room fallback bound to the same keeper.
+  // Keeper sheet exposes + Start room fallback bound to the same keeper; clicking it (even if bubbled to document) opens #room-start-panel and Escape returns focus to it while keeping the sheet open.
   const sheetStartBtn = t.byKey("keeper-start-room:east-keeper")!;
   expect(sheetStartBtn).toBeDefined();
+  let sheetStartStopped = false;
+  for (const fn of sheetStartBtn.listeners.click ?? []) {
+    fn({ stopPropagation() { sheetStartStopped = true; }, preventDefault() {} });
+  }
+  expect(sheetStartStopped).toBe(true);
+  for (const fn of t.dom.documentListeners.click ?? []) {
+    fn({ target: { closest: (sel: string) => (sel.includes(".keeper-sheet-start") ? sheetStartBtn : null) } });
+  }
+  expect(overlays.hidden).toBe(false);
+  expect(overlays.classList.contains("has-start-panel")).toBe(true);
+  expect(findAll([overlays], hasClass("room-start-panel"))).toHaveLength(1);
+  expect(t.dom.document.activeElement).toBe(t.byKey("room-start:path"));
+  pressEsc(t);
+  expect(findAll([overlays], hasClass("room-start-panel"))).toHaveLength(0);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.document.activeElement).toBe(t.byKey("keeper-start-room:east-keeper"));
   // Fire pagehide while framed -> stored camera must NOT change to temporary framed coordinates.
   for (const fn of t.windowListeners.pagehide ?? []) fn();
   expect(t.storage.get("rooms.portal.pref.orrery.cam.g50world1")).toBe(savedAfterOpen);
@@ -7276,12 +7302,22 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   expect(findAll([t.dom.byId.get("focus-layer")!], hasClass("member-orb")).length).toBeGreaterThan(0);
   expect(t.byKey("tab-map")!.textContent).toBe("Map");
 
-  // Type draft, switch to Map tab: draft persists, Map mode active, and traffic routes remain eligible while room is open.
+  // Type draft, switch to Map tab: draft persists, Map mode active, Room->Map inline + opens visible panel, and Escape keeps room sheet open.
   t.type("Unsent G50 draft");
   await t.click(t.byKey("tab-map")!);
   expect(t.dom.document.body.classList.contains("map-open")).toBe(true);
   expect(t.byKey("tab-map")!.textContent).toBe("Focus");
   expect(t.body.value).toBe("Unsent G50 draft");
+  await t.click(t.byKey("room-start:unassigned")!);
+  expect(overlays.hidden).toBe(false);
+  expect((overlays as unknown as { inert?: boolean }).inert).toBe(false);
+  expect(overlays.classList.contains("has-start-panel")).toBe(true);
+  expect(findAll([overlays], hasClass("room-start-panel"))).toHaveLength(1);
+  expect(t.dom.document.activeElement).toBe(t.byKey("room-start:path"));
+  pressEsc(t);
+  expect(findAll([overlays], hasClass("room-start-panel"))).toHaveLength(0);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(t.dom.document.activeElement).toBe(t.byKey("room-start:unassigned"));
 
   // Trigger a live authorized traffic event while room-east is open in Map mode -> packet animates on the map!
   await t.pushFrame("traffic", {
@@ -7304,7 +7340,29 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
   expect(t.storage.get("rooms.portal.pref.orrery.cam.g50world1")).toBe(savedAfterOpen);
 
-  // 4. Narrow breakpoint (899px): Focus by default, Map tab present, Expand toggle present, draft survives.
+  // 4. Narrow breakpoint (899px): Focus by default, Map tab present, Expand toggle present, keeper sheet + Start room works with Escape focus return, and room.start authority hides both controls.
+  const narrowStart = await themeWithActions({
+    snapshot: makeG50WorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 899,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "keeper.message", confirm: false },
+      { name: "room.start", confirm: false }
+    ]
+  });
+  await narrowStart.click(narrowStart.byKey("orbit:east-keeper")!);
+  const narrowSheetStart = narrowStart.byKey("keeper-start-room:east-keeper")!;
+  expect(narrowSheetStart).toBeDefined();
+  await narrowStart.click(narrowSheetStart);
+  const narrowOverlays = findAll([narrowStart.dom.document.body], hasClass("fleet-overlays"))[0]!;
+  expect(narrowOverlays.hidden).toBe(false);
+  expect(narrowOverlays.classList.contains("has-start-panel")).toBe(true);
+  expect(findAll([narrowOverlays], hasClass("room-start-panel"))).toHaveLength(1);
+  pressEsc(narrowStart);
+  expect(findAll([narrowOverlays], hasClass("room-start-panel"))).toHaveLength(0);
+  expect(narrowStart.dom.byId.get("sheet")!.hidden).toBe(false);
+  expect(narrowStart.dom.document.activeElement).toBe(narrowStart.byKey("keeper-start-room:east-keeper"));
+
   const narrow = await themeWithActions({
     snapshot: makeG50WorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
     width: 899,

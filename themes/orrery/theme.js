@@ -5013,7 +5013,7 @@
     if (worldMode) ensureWorldCamera(area);
     syncCameraControls(Boolean(emptyTitle));
     stageEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open"));
-    fleetOverlaysEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open"));
+    fleetOverlaysEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open")) && !ui.startRoom;
     if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) {
       stageEl.textContent = "";
       fleetOverlaysEl.textContent = "";
@@ -5044,7 +5044,8 @@
     if (sig !== null && sig === ui.lastStageSig && ui.layout && (stageEl.children || []).length > 0) {
       retainKeys(stageEl);
       retainKeys(fleetOverlaysEl);
-      fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || Boolean(ui.roomId);
+      fleetOverlaysEl.classList.toggle("has-start-panel", Boolean(ui.startRoom));
+      fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || (Boolean(ui.roomId && !ui.showMap) && !ui.startRoom);
       syncFleetSelectionAndPan();
       return;
     }
@@ -5237,10 +5238,6 @@
         if (orbit.keeper?.inbox) label.setAttribute("data-keeper-inbox", orbit.keeper.inbox);
         wireManagement(label, { kind: "keeper", id: orbit.alias, label: orbit.alias });
         if (worldMode) {
-          var dWrap = el("span", "region-diamond-wrap");
-          dWrap.setAttribute("aria-hidden", "true");
-          dWrap.appendChild(el("span", "region-diamond"));
-          label.appendChild(dWrap);
           (function (wx, wy) {
             label.addEventListener("focus", function () { ensureTargetInSafeViewport(wx, wy); });
           })(pos.wx, pos.wy);
@@ -5256,8 +5253,9 @@
       label.style.setProperty("--center-w", px(pos.centerWidth));
       label.style.setProperty("--center-y", px(pos.r + (pos.centerY || 0)));
       label.appendChild(el("span", "orbit-title", labelText));
-      var allCapRects = [];
+
       if (worldMode) {
+        var allCapRects = [];
         var capHalfW = Math.max(26, layout.orbD / 2 + 4);
         var capTopPad = Math.max(26, layout.orbD / 2 + 4);
         var capBotPad = Math.max(40, layout.orbD / 2 + 22);
@@ -5268,88 +5266,137 @@
             allCapRects.push({ left: rx - capHalfW, top: ry - capTopPad, right: rx + capHalfW, bottom: ry + capBotPad });
           });
         });
-      }
-      function pickInlineStartPos(isKeeper, textStr, ax, ay) {
-        var halfLabel = Math.min(72, Math.max(36, str(textStr).length * 4.2 + 12));
-        var btnHalf = 14;
-        var candidates = isKeeper
-          ? [
-              { pos: "right", x: ax + halfLabel + 16, y: ay + 24 },
-              { pos: "bottom", x: ax, y: ay + 52 },
-              { pos: "left", x: ax - halfLabel - 16, y: ay + 24 },
-              { pos: "top", x: ax, y: ay - 26 }
-            ]
-          : [
-              { pos: "right", x: ax + halfLabel + 16, y: ay },
-              { pos: "bottom", x: ax, y: ay + 30 },
-              { pos: "left", x: ax - halfLabel - 16, y: ay }
-            ];
-        for (var ci = 0; ci < candidates.length; ci++) {
-          var c = candidates[ci];
-          var bl = c.x - btnHalf, bt = c.y - btnHalf, br = c.x + btnHalf, bb = c.y + btnHalf;
-          var hit = false;
+        var worldView = viewport();
+        var regionGeoms = (ui.regionGroups && ui.regionGroups.length)
+          ? computeRegionsGeometry(ui.regionGroups, regionContourCache)
+          : [];
+        var myGroupKey = (orbit.keeper && orbit.keeper.inbox) || orbit.id;
+        var myGeom = null;
+        for (var gi = 0; gi < regionGeoms.length; gi++) {
+          if (regionGeoms[gi] && regionGeoms[gi].key === myGroupKey) { myGeom = regionGeoms[gi]; break; }
+        }
+        function pointInsideContourWithMargin(wx, wy, segs, minDistWorld) {
+          var crossings = 0;
+          var minDistSq = Infinity;
+          for (var si = 0; si < segs.length; si++) {
+            var s = segs[si];
+            var x1 = s[0], y1 = s[1], x2 = s[2], y2 = s[3];
+            if (((y1 > wy) !== (y2 > wy))) {
+              var xInt = x1 + ((wy - y1) * (x2 - x1)) / (y2 - y1);
+              if (wx < xInt) crossings += 1;
+            }
+            var dx = x2 - x1, dy = y2 - y1;
+            var lenSq = dx * dx + dy * dy;
+            var t = lenSq > 0 ? Math.max(0, Math.min(1, ((wx - x1) * dx + (wy - y1) * dy) / lenSq)) : 0;
+            var pxDist = wx - (x1 + t * dx);
+            var pyDist = wy - (y1 + t * dy);
+            var dSq = pxDist * pxDist + pyDist * pyDist;
+            if (dSq < minDistSq) minDistSq = dSq;
+          }
+          return (crossings % 2 === 1) && minDistSq >= minDistWorld * minDistWorld;
+        }
+        function joinedControlFits() {
+          if (!startable) return false;
+          if (ui.camera.scale < 0.46) return false;
+          var compactZoom = ui.camera.scale < 0.62;
+          var fontPx = compactZoom ? 11 : 12.5;
+          var textW = Math.min(132, Math.max(36, str(labelText).length * (fontPx * 0.62)));
+          var pillW = textW + 18 + (compactZoom ? 22 : 24);
+          var pillH = compactZoom ? 22 : 26;
+          var pillTop = orbit.alias ? (y + (compactZoom ? 11 : 13)) : (y - pillH / 2);
+          var pillRect = {
+            left: x - pillW / 2 - 2,
+            top: pillTop - 2,
+            right: x + pillW / 2 + 2,
+            bottom: pillTop + pillH + 2
+          };
           for (var ri = 0; ri < allCapRects.length; ri++) {
             var cr = allCapRects[ri];
-            if (!(br <= cr.left || cr.right <= bl || bb <= cr.top || cr.bottom <= bt)) {
-              hit = true;
-              break;
+            if (!(pillRect.right <= cr.left || cr.right <= pillRect.left || pillRect.bottom <= cr.top || cr.bottom <= pillRect.top)) {
+              return false;
             }
           }
-          if (!hit) return c;
+          if (orbit.alias && myGeom && Array.isArray(myGeom.segments) && myGeom.segments.length > 0) {
+            var minMarginWorld = 5 / Math.max(0.35, ui.camera.scale);
+            var cxP = (pillRect.left + pillRect.right) / 2;
+            var cyP = (pillRect.top + pillRect.bottom) / 2;
+            var samples = [
+              [pillRect.left, pillRect.top],
+              [cxP, pillRect.top],
+              [pillRect.right, pillRect.top],
+              [pillRect.right, cyP],
+              [pillRect.right, pillRect.bottom],
+              [cxP, pillRect.bottom],
+              [pillRect.left, pillRect.bottom],
+              [pillRect.left, cyP],
+              [cxP, cyP]
+            ];
+            for (var sp = 0; sp < samples.length; sp++) {
+              var wPt = screenToWorld(samples[sp][0], samples[sp][1], ui.camera, worldView.w, worldView.h);
+              if (!pointInsideContourWithMargin(wPt.x, wPt.y, myGeom.segments, minMarginWorld)) {
+                return false;
+              }
+            }
+          }
+          return true;
         }
-        return null;
-      }
-
-      if (worldMode) {
-        var anchorStack = el("div", "orbit-anchor-stack" + (orbit.alias ? " is-keeper-anchor" : " is-unassigned-anchor"));
+        var showJoinedStart = joinedControlFits();
+        var anchorStack = el("div", "orbit-anchor-stack" + (orbit.alias ? " is-keeper-anchor" : " is-unassigned-anchor") + (showJoinedStart ? " has-inline-start" : ""));
         anchorStack.style.setProperty("--center-y", px(pos.r + (pos.centerY || 0)));
-        anchorStack.appendChild(label);
-        if (startable) {
-          var chosenStart = pickInlineStartPos(Boolean(orbit.alias), labelText, x, y);
-          if (chosenStart) {
-            var isInlineOpen = Boolean(ui.startRoom && ui.startRoom.orbitKey === orbitKey);
-            var inlineStart = el("button", "room-start-inline" + (isInlineOpen ? " is-open" : ""));
-            inlineStart.type = "button";
-            inlineStart.appendChild(svgPlusIcon());
-            var inlineLabel = orbit.alias ? "Start room under " + orbit.alias : "Start room with no keeper";
-            if (!isInlineOpen) inlineStart.title = inlineLabel;
-            inlineStart.setAttribute("aria-label", inlineLabel);
-            inlineStart.setAttribute("aria-expanded", isInlineOpen ? "true" : "false");
-            inlineStart.setAttribute("aria-controls", "room-start-panel");
-            inlineStart.setAttribute("data-orbit-start", orbitKey);
-            inlineStart.setAttribute("data-start-pos", chosenStart.pos);
-            keep(inlineStart, "room-start:" + orbitKey);
-            var inlineAnchorX = chosenStart.x;
-            var inlineAnchorY = chosenStart.y;
-            nextPositions.startSlots.set(orbitKey, { x: inlineAnchorX, y: inlineAnchorY });
-            if (isInlineOpen) {
-              ui.startRoom.anchorX = inlineAnchorX;
-              ui.startRoom.anchorY = inlineAnchorY;
-            }
-            (function (boundOrbit, boundKey, fallbackX, fallbackY, btn) {
-              btn.addEventListener("pointerdown", function (event) {
-                if (typeof event.stopPropagation === "function") event.stopPropagation();
-              });
-              btn.addEventListener("click", function (event) {
-                if (typeof event.stopPropagation === "function") event.stopPropagation();
-                if (ui.startRoom && ui.startRoom.orbitKey === boundKey) {
-                  dismissFleetPanel(true);
-                  return;
-                }
-                var ax = fallbackX, ay = fallbackY;
-                if (typeof btn.getBoundingClientRect === "function") {
-                  var br = btn.getBoundingClientRect();
-                  if (br && (br.width > 0 || br.height > 0)) {
-                    ax = br.left + br.width / 2;
-                    ay = br.top + br.height / 2;
-                  }
-                }
-                openStartRoom(boundOrbit, ax, ay);
-              });
-            })(orbit, orbitKey, inlineAnchorX, inlineAnchorY, inlineStart);
-            anchorStack.appendChild(inlineStart);
-          }
+        if (orbit.alias) {
+          var dPin = el("span", "orbit-diamond-pin");
+          dPin.setAttribute("aria-hidden", "true");
+          var dWrap = el("span", "region-diamond-wrap");
+          dWrap.appendChild(el("span", "region-diamond"));
+          dPin.appendChild(dWrap);
+          dPin.addEventListener("click", function () { openKeeper(orbit.alias); });
+          anchorStack.appendChild(dPin);
         }
+        var controlPill = el("div", "orbit-control-pill" + (showJoinedStart ? " has-inline-start" : ""));
+        controlPill.appendChild(label);
+        if (showJoinedStart) {
+          var isInlineOpen = Boolean(ui.startRoom && ui.startRoom.orbitKey === orbitKey);
+          var inlineStart = el("button", "room-start-inline" + (isInlineOpen ? " is-open" : ""));
+          inlineStart.type = "button";
+          inlineStart.appendChild(svgPlusIcon());
+          var inlineLabel = orbit.alias ? "Start room under " + orbit.alias : "Start room with no keeper";
+          if (!isInlineOpen) inlineStart.title = inlineLabel;
+          inlineStart.setAttribute("aria-label", inlineLabel);
+          inlineStart.setAttribute("aria-expanded", isInlineOpen ? "true" : "false");
+          inlineStart.setAttribute("aria-controls", "room-start-panel");
+          inlineStart.setAttribute("data-orbit-start", orbitKey);
+          keep(inlineStart, "room-start:" + orbitKey);
+          var inlineAnchorX = x + 36;
+          var inlineAnchorY = orbit.alias ? (y + 26) : y;
+          nextPositions.startSlots.set(orbitKey, { x: inlineAnchorX, y: inlineAnchorY });
+          if (isInlineOpen) {
+            ui.startRoom.anchorX = inlineAnchorX;
+            ui.startRoom.anchorY = inlineAnchorY;
+          }
+          (function (boundOrbit, boundKey, fallbackX, fallbackY, btn) {
+            btn.addEventListener("pointerdown", function (event) {
+              if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+            });
+            btn.addEventListener("click", function (event) {
+              if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+              if (ui.startRoom && ui.startRoom.orbitKey === boundKey) {
+                dismissFleetPanel(true);
+                return;
+              }
+              var ax = fallbackX, ay = fallbackY;
+              if (typeof btn.getBoundingClientRect === "function") {
+                var br = btn.getBoundingClientRect();
+                if (br && (br.width > 0 || br.height > 0)) {
+                  ax = br.left + br.width / 2;
+                  ay = br.top + br.height / 2;
+                }
+              }
+              openStartRoom(boundOrbit, ax, ay, "room-start:" + boundKey);
+            });
+          })(orbit, orbitKey, inlineAnchorX, inlineAnchorY, inlineStart);
+          controlPill.appendChild(inlineStart);
+        }
+        anchorStack.appendChild(controlPill);
         group.appendChild(anchorStack);
       } else {
         group.appendChild(label);
@@ -5500,7 +5547,8 @@
     }
     renderNewKeeper(area, rooms);
     renderArchive(area);
-    fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || Boolean(ui.roomId);
+    fleetOverlaysEl.classList.toggle("has-start-panel", Boolean(ui.startRoom));
+    fleetOverlaysEl.hidden = fleetOverlaysEl.children.length === 0 || (Boolean(ui.roomId && !ui.showMap) && !ui.startRoom);
     if (ui.archivePanelEl && archiveScroll) ui.archivePanelEl.scrollTop = archiveScroll;
     if (ui.keeperPanelEl && keeperScroll) ui.keeperPanelEl.scrollTop = keeperScroll;
     if (ui.startRoomPanelEl && startScroll) ui.startRoomPanelEl.scrollTop = startScroll;
@@ -5517,7 +5565,7 @@
     }
   }
 
-  function openStartRoom(orbit, anchorX, anchorY) {
+  function openStartRoom(orbit, anchorX, anchorY, openerKey) {
     clearStartRoomQueryTimer();
     ui.archiveOpen = false;
     ui.keeperOpen = false;
@@ -5526,6 +5574,7 @@
     var orbitKey = orbit.alias || UNASSIGNED;
     ui.startRoom = {
       orbitKey: orbitKey,
+      openerKey: openerKey || ("room-start:" + orbitKey),
       keeper: orbit.alias || null,
       keeperInbox: orbit.alias ? keeperInbox(orbit.alias) : "",
       path: "",
@@ -6001,8 +6050,9 @@
 
   function dismissFleetPanel(returnFocus) {
     if (!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) return;
-    var opener = ui.startRoom ? "room-start:" + ui.startRoom.orbitKey
+    var opener = ui.startRoom ? (ui.startRoom.openerKey || ("room-start:" + ui.startRoom.orbitKey))
       : ui.archiveOpen ? "archive:toggle" : "keeper-plus";
+    var fallbackOpener = ui.startRoom && ui.startRoom.keeper ? ("orbit:" + ui.startRoom.keeper) : null;
     clearStartRoomQueryTimer();
     ui.archiveOpen = false;
     ui.keeperOpen = false;
@@ -6011,7 +6061,9 @@
     ui.keeperPanelEl = null;
     ui.startRoomPanelEl = null;
     render();
-    if (returnFocus) focusKey(opener);
+    if (returnFocus) {
+      if (!focusKey(opener) && fallbackOpener) focusKey(fallbackOpener);
+    }
   }
 
   function fleetPanelHeader(id, title) {
@@ -8713,7 +8765,11 @@
         sheetStartBtn.setAttribute("aria-expanded", Boolean(ui.startRoom && ui.startRoom.orbitKey === alias) ? "true" : "false");
         sheetStartBtn.setAttribute("aria-controls", "room-start-panel");
         keep(sheetStartBtn, "keeper-start-room:" + alias);
-        sheetStartBtn.addEventListener("click", function () {
+        sheetStartBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        sheetStartBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
           if (ui.startRoom && ui.startRoom.orbitKey === alias) {
             dismissFleetPanel(true);
             return;
@@ -8721,7 +8777,7 @@
           var br = typeof sheetStartBtn.getBoundingClientRect === "function" ? sheetStartBtn.getBoundingClientRect() : null;
           var ax = br && br.width > 0 ? br.left : Math.max(24, viewport().w - sheetWidth() - 36);
           var ay = br && br.height > 0 ? br.bottom + 8 : 110;
-          openStartRoom({ id: alias, alias: alias, keeper: keeper }, ax, ay);
+          openStartRoom({ id: alias, alias: alias, keeper: keeper }, ax, ay, "keeper-start-room:" + alias);
         });
         sheetSub.appendChild(sheetStartBtn);
       }
@@ -8908,7 +8964,7 @@
       closeTrafficPanel(false);
     }
     if ((!ui.archiveOpen && !ui.keeperOpen && !ui.startRoom) || ui.dragging ||
-        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-panel")) return;
+        event.target?.closest?.(".keeper-plus, .keeper-open-panel, .archive-box, .archive-panel, .room-start-orb, .room-start-inline, .keeper-sheet-start, .room-start-panel")) return;
     if (ui.keeperOpen && Portal.hasKeeperNameDraft(ui.keeperOpenView)) return;
     if (ui.startRoom && (ui.startRoom.pending || str(ui.startRoom.path).trim())) return;
     dismissFleetPanel(false);
@@ -9055,7 +9111,7 @@
       if (!focusKey(inviteReturn)) focusKey("invite-sheet");
       return;
     }
-    if ((ui.archiveOpen || ui.keeperOpen || ui.startRoom) && !ui.roomId && (!ui.keeperAlias || viewport().w >= 900)) {
+    if (ui.startRoom || ((ui.archiveOpen || ui.keeperOpen) && (!ui.roomId || ui.showMap) && (!ui.keeperAlias || viewport().w >= 900))) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       dismissFleetPanel(true);
       return;
@@ -9679,7 +9735,7 @@
   function isCameraGroundTarget(target) {
     if (!target || typeof target.closest !== "function") return true;
     return !target.closest(
-      "button, a, input, select, textarea, .orbit-ring, .orbit-label, .orbit-anchor-stack, .room-start-inline, .room-orb, .cap-seat, " +
+      "button, a, input, select, textarea, .orbit-ring, .orbit-label, .orbit-anchor-stack, .orbit-control-pill, .orbit-diamond-pin, .room-start-inline, .room-orb, .cap-seat, " +
       ".map-alert, .room-start-orb, .keeper-plus, .archive-box, .keeper-open-panel, .archive-panel, .room-start-panel, .overlap-chooser"
     );
   }
