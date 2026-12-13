@@ -1190,22 +1190,22 @@ describe("G9 Slice 3: stale holds and the post-boot keeper digest", () => {
     // Byte-cap truncation preserves whole pin_unavailable entries under maxBytes and omits remove.
     const capped = heldWorkerDigestText([
       {
-        worker_id: "w-pin-1", generation: 1, hold_reason: "protocol_error", cwd: a, harness: "grok",
+        worker_id: "w-pin-1", generation: 1, hold_reason: "protocol_error", cwd: "/rooms/alpha", harness: "grok",
         rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
-        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: a, room_open: true
+        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: "/rooms/alpha", room_open: true
       },
       {
-        worker_id: "w-pin-2", generation: 1, hold_reason: "protocol_error", cwd: a, harness: "grok",
+        worker_id: "w-pin-2", generation: 1, hold_reason: "protocol_error", cwd: "/rooms/alpha", harness: "grok",
         rpc: { method: "session/set_model", phase: "unsent", pin_unavailable: true },
-        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: a, room_open: true
+        folder_missing: false, hold_boot_count: 3, desired: "running", room_path: "/rooms/alpha", room_open: true
       },
       {
-        worker_id: "w-other-3", generation: 1, hold_reason: "crash_loop", cwd: a, harness: "grok",
-        folder_missing: false, hold_boot_count: 0, desired: "running", room_path: a, room_open: true
+        worker_id: "w-other-3", generation: 1, hold_reason: "crash_loop", cwd: "/rooms/alpha", harness: "grok",
+        folder_missing: false, hold_boot_count: 0, desired: "running", room_path: "/rooms/alpha", room_open: true
       }
     ], 520);
     expect(Buffer.byteLength(capped, "utf8")).toBeLessThanOrEqual(520);
-    expect(capped).toContain("- w-pin-1 in ");
+    expect(capped).toContain("- w-pin-1 in /rooms/alpha");
     expect(capped).toContain("tt server resume w-pin-1");
     expect(capped).toContain("... and 2 more held workers. Run tt server status for the full list.");
     expect(capped).not.toMatch(/or remove it|tt server stop|tt server remove/i);
