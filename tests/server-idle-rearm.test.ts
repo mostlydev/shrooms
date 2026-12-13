@@ -790,4 +790,186 @@ describe("G49-1 idle worker recovery after overlapping stale refusals", () => {
     await settle();
     expect(handle.submitted).toHaveLength(2);
   });
+
+  test("non-server hook ACK with unrelated unread and standby arm no wake, while batch-scoped ACK stays intact", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-nonserver-f2-"));
+    cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const roomDir = path.join(root, "room");
+    fs.mkdirSync(roomDir, { recursive: true });
+
+    let wakeDeliveries = 0;
+    const service = new TalkingStickService({
+      dataDir: path.join(root, "data"),
+      hostId: HOST,
+      processLivenessChecker: () => "alive",
+      receiverLivenessChecker: () => "gone",
+      nativeWakeTransport: {
+        deliver() {
+          wakeDeliveries += 1;
+          return { outcome: "queued" };
+        }
+      },
+      wakeTransport: { deliver() { return { delivered: false, definite_failure: true }; } }
+    });
+    cleanup.push(() => service.close());
+
+    const roomId = service.joinPath({
+      agent_id: OP,
+      context_path: roomDir,
+      process_metadata: { host_id: HOST, pid: 10, process_started_at: "t", session_kind: "human_chat", display_name: "op" }
+    }).room_id;
+    const codexAgent = "codex:nonserver";
+    service.joinPath({
+      agent_id: codexAgent,
+      context_path: roomDir,
+      process_metadata: {
+        host_id: HOST,
+        pid: 20,
+        process_started_at: "t2",
+        session_kind: "harness_cli",
+        display_name: "codex",
+        harness_name: "codex",
+        harness_session_id: "codex-sess-1",
+        harness_host_id: HOST,
+        harness_pid: 20,
+        harness_process_started_at: "t2"
+      }
+    });
+    service.registerNativeWakeEndpoint({
+      room_id: roomId,
+      agent_id: codexAgent,
+      transport: "codex_queue",
+      address: "codex-thread-1",
+      secret: null,
+      harness_session_id: "codex-sess-1",
+      host_id: HOST
+    });
+
+    const m1 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: codexAgent, body: "hook batch msg" }).event_seq;
+    const m2 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: codexAgent, body: "unrelated unread" }).event_seq;
+    // Clear wake_pending on the non-server endpoint so we test whether hook ACK or standby arms it.
+    service.db.prepare(
+      "UPDATE member_wake_endpoints SET wake_pending = 0, awaiting_wait = 0, batch_id = NULL WHERE room_id = ? AND agent_id = ?"
+    ).run(roomId, codexAgent);
+
+    // Seed a hook batch (no endpoint batch_id) covering m1 only.
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, source)
+      VALUES ('hook-batch-1', ?, ?, 'codex-sess-1', ?, ?, 'codex_hook')`)
+      .run(roomId, codexAgent, HOST, JSON.stringify([m1]));
+
+    // 1. Hook ACK with unrelated unread (m2) must NOT arm the non-server endpoint or dispatch a wake.
+    const acked = service.acknowledgeNativeDelivery({
+      token: "hook-batch-1",
+      agent_id: codexAgent,
+      harness_session_id: "codex-sess-1",
+      host_id: HOST
+    });
+    expect(acked.status).toBe("acknowledged");
+    const epAfterHookAck = service.db.prepare(
+      "SELECT wake_pending, awaiting_wait, batch_id FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'codex_queue'"
+    ).get(roomId, codexAgent) as { wake_pending: number; awaiting_wait: number; batch_id: string | null };
+    expect(epAfterHookAck).toEqual({ wake_pending: 0, awaiting_wait: 0, batch_id: null });
+    await service.flushWakes(roomId, codexAgent);
+    expect(wakeDeliveries).toBe(0);
+
+    // 2. registerStandby must NOT arm the non-server endpoint either.
+    service.registerStandby({ room_id: roomId, agent_id: codexAgent, transport: "manual" });
+    const epAfterStandby = service.db.prepare(
+      "SELECT wake_pending, awaiting_wait, batch_id FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'codex_queue'"
+    ).get(roomId, codexAgent) as { wake_pending: number; awaiting_wait: number; batch_id: string | null };
+    expect(epAfterStandby).toEqual({ wake_pending: 0, awaiting_wait: 0, batch_id: null });
+
+    // 3. Batch-scoped non-server ACK still preserves master behavior when batch_id matches.
+    const m3 = service.sendMessage({ agent_id: OP, room_id: roomId, to_agent_id: codexAgent, body: "after batch" }).event_seq;
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, source)
+      VALUES ('queue-batch-1', ?, ?, 'codex-sess-1', ?, ?, 'native_wake')`)
+      .run(roomId, codexAgent, HOST, JSON.stringify([m2]));
+    service.db.prepare(`UPDATE member_wake_endpoints
+      SET wake_pending = 0, awaiting_wait = 1, batch_id = 'queue-batch-1'
+      WHERE room_id = ? AND agent_id = ? AND transport = 'codex_queue'`)
+      .run(roomId, codexAgent);
+    service.acknowledgeNativeDelivery({
+      token: "queue-batch-1",
+      agent_id: codexAgent,
+      harness_session_id: "codex-sess-1",
+      host_id: HOST
+    });
+    const epAfterBatchAck = service.db.prepare(
+      "SELECT wake_pending, awaiting_wait, batch_id, wake_event_seq FROM member_wake_endpoints WHERE room_id = ? AND agent_id = ? AND transport = 'codex_queue'"
+    ).get(roomId, codexAgent) as { wake_pending: number; awaiting_wait: number; batch_id: string | null; wake_event_seq: number | null };
+    expect(epAfterBatchAck).toEqual({ wake_pending: 1, awaiting_wait: 0, batch_id: null, wake_event_seq: m3 });
+  });
+
+  test("steered Codex batch is not fenced out of shared UNFENCED_WAKE_RECEIPT for interrupts", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-nonserver-f1-"));
+    cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+    const roomDir = path.join(root, "room");
+    fs.mkdirSync(roomDir, { recursive: true });
+
+    const service = new TalkingStickService({
+      dataDir: path.join(root, "data"),
+      hostId: HOST,
+      processLivenessChecker: () => "alive",
+      receiverLivenessChecker: () => "gone",
+      nativeWakeTransport: { deliver() { return { outcome: "queued" }; } },
+      wakeTransport: { deliver() { return { delivered: false, definite_failure: true }; } }
+    });
+    cleanup.push(() => service.close());
+
+    const roomId = service.joinPath({
+      agent_id: OP,
+      context_path: roomDir,
+      process_metadata: { host_id: HOST, pid: 10, process_started_at: "t", session_kind: "human_chat", display_name: "op" }
+    }).room_id;
+    const codexAgent = "codex:steered";
+    service.joinPath({
+      agent_id: codexAgent,
+      context_path: roomDir,
+      process_metadata: {
+        host_id: HOST,
+        pid: 21,
+        process_started_at: "t3",
+        session_kind: "harness_cli",
+        display_name: "codex",
+        harness_name: "codex",
+        harness_session_id: "codex-steer-1",
+        harness_host_id: HOST,
+        harness_pid: 21,
+        harness_process_started_at: "t3"
+      }
+    });
+    service.registerNativeWakeEndpoint({
+      room_id: roomId,
+      agent_id: codexAgent,
+      transport: "codex_queue",
+      address: "codex-thread-steer",
+      secret: null,
+      harness_session_id: "codex-steer-1",
+      host_id: HOST
+    });
+
+    const m1 = service.sendMessage({
+      agent_id: OP,
+      room_id: roomId,
+      to_agent_id: codexAgent,
+      body: "urgent steered note",
+      delivery_hint: "interrupt"
+    }).event_seq;
+    // Mark m1 inside an open 'steered' batch (non-server Codex steer mode).
+    service.db.prepare(`INSERT INTO native_delivery_batches
+      (token, room_id, agent_id, harness_session_id, host_id, event_seqs_json, delivery_mode)
+      VALUES ('steered-batch-1', ?, ?, 'codex-steer-1', ?, ?, 'steered')`)
+      .run(roomId, codexAgent, HOST, JSON.stringify([m1]));
+    service.db.prepare(
+      "UPDATE interrupt_deliveries SET status = 'pending', error = NULL WHERE room_id = ? AND agent_id = ? AND event_seq = ?"
+    ).run(roomId, codexAgent, m1);
+
+    await service.flushWakes(roomId, codexAgent);
+    const interrupt = service.db.prepare(
+      "SELECT status, error FROM interrupt_deliveries WHERE room_id = ? AND agent_id = ? AND event_seq = ?"
+    ).get(roomId, codexAgent, m1) as { status: string; error: string | null };
+    expect(interrupt).toEqual({ status: "queued", error: null });
+  });
 });
