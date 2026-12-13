@@ -202,7 +202,7 @@ export type WorkerEvent =
       thread_model?: string | null;
       thread_model_source?: "observed" | "configured" | "unknown";
       last_turn_model?: string | null;
-      last_turn_model_source?: "observed" | "rerouted";
+      last_turn_model_source?: "observed" | "rerouted" | null;
       catalog?: WorkerModelCatalog;
     }
   | { type: "input"; input_id: string; outcome: InputOutcome; native_turn_id?: string }

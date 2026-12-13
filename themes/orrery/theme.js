@@ -4472,19 +4472,46 @@
 
   var MODEL_DEFAULT_VALUE = "__shrooms_default__";
 
-  function modelViewState(key, model) {
+  function modelDefaultSelection(model) {
+    if (!model) return "";
+    if (model.configured) return model.configured;
+    if (model.thread) return model.thread;
+    if (model.default_model) return MODEL_DEFAULT_VALUE;
+    var choices = list(model.choices);
+    return choices.length ? str(choices[0].id) : "";
+  }
+
+  function modelViewState(key, model, workerId) {
     var current = ui.modelViews.get(key);
-    var defaultSelected = model && model.configured ? model.configured
-      : (model && model.thread ? model.thread : (model && model.default_model ? MODEL_DEFAULT_VALUE : ""));
     if (!current) {
-      current = { selectedModel: defaultSelected, mode: "next_turn", confirming: false, pending: false, note: "", error: "" };
+      current = {
+        targetWorkerId: workerId || null,
+        selectedWorkerId: null,
+        selectedFence: null,
+        selectedDefaultModel: null,
+        selectedModel: modelDefaultSelection(model),
+        mode: "next_turn",
+        userTouchedModel: false,
+        userTouchedMode: false,
+        confirmation: null,
+        pending: false,
+        note: "",
+        error: ""
+      };
       ui.modelViews.set(key, current);
     }
-    var choices = list(model && model.choices);
-    if (current.selectedModel === "" && choices.length > 0) {
-      current.selectedModel = defaultSelected || choices[0].id;
-    }
     return current;
+  }
+
+  function invalidateModelSelection(state, message) {
+    state.confirmation = null;
+    state.selectedWorkerId = null;
+    state.selectedFence = null;
+    state.selectedDefaultModel = null;
+    state.selectedModel = "";
+    state.userTouchedModel = true;
+    state.note = "";
+    state.error = message;
   }
 
   function submitModelChange(state, key, workerId, roomId, fence, modelValue, mode, confirmed) {
@@ -4502,8 +4529,13 @@
     if (roomId) args.room_id = roomId;
     Promise.resolve(Portal.act("worker.set_model", args, { confirmed: Boolean(confirmed) })).then(function (answer) {
       state.pending = false;
-      state.confirming = false;
+      state.confirmation = null;
       if (answer && answer.ok) {
+        state.selectedWorkerId = null;
+        state.selectedFence = null;
+        state.selectedDefaultModel = null;
+        state.userTouchedModel = false;
+        state.userTouchedMode = false;
         state.error = "";
         state.note = mode === "cancel_queued" ? "Cancelled queued switch."
           : mode === "next_turn" ? "Queued for the next turn."
@@ -4517,7 +4549,7 @@
       focusKey(key + ":apply");
     }, function (error) {
       state.pending = false;
-      state.confirming = false;
+      state.confirmation = null;
       state.note = "";
       state.error = str(error && error.message) || "Could not update model.";
       render();
@@ -4546,37 +4578,45 @@
     }
     wrap.appendChild(turnRow);
 
-    var state = modelViewState(keyPrefix, model);
+    var state = modelViewState(keyPrefix, model, workerId);
     var change = model.change || null;
     if (change) {
       var statusCls = "model-status is-" + str(change.status);
       var statusRow = el("div", statusCls);
       var targetLabel = change.requested_model ? str(change.requested_model)
         : "default" + (change.target_model ? " (" + str(change.target_model) + ")" : "");
+      var applyingLabel = change.mode === "restart_fresh" ? "new session"
+        : change.mode === "restart_same_session" ? "same session" : "current turn";
       var text = change.status === "queued" ? "Queued: " + targetLabel + " (next turn)"
-        : change.status === "applying" ? "Applying: " + targetLabel + " (" + (change.mode === "restart_fresh" ? "new session" : "same session") + ")"
+        : change.status === "applying" ? "Applying: " + targetLabel + " (" + applyingLabel + ")"
         : change.status === "applied" ? "Applied: " + targetLabel
         : "Failed: " + (str(change.error) || "could not switch to " + targetLabel);
       statusRow.appendChild(el("span", "model-status-text", text));
       if (change.status === "queued" && change.mode === "next_turn" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
+        var cancelFence = model.fence;
+        var cancelWorker = workerId;
         var cancelBtn = el("button", "pill-btn model-inline-btn", "Cancel");
         cancelBtn.type = "button";
         cancelBtn.disabled = state.pending;
         keep(cancelBtn, keyPrefix + ":cancel-queued");
         cancelBtn.addEventListener("click", function () {
-          submitModelChange(state, keyPrefix, workerId, roomId, model.fence, null, "cancel_queued", false);
+          submitModelChange(state, keyPrefix, cancelWorker, roomId, cancelFence, null, "cancel_queued", false);
         });
         statusRow.appendChild(cancelBtn);
       }
       if (change.status === "failed" && model.supported && workerId && model.fence && actionAvailable("worker.set_model")) {
-        var revertTarget = change.previous_model || model.default_model || null;
-        if (revertTarget) {
+        var expectedPrev = change.previous_model || model.default_model || null;
+        var needsRevert = (model.configured || null) !== (change.previous_model || null) ||
+          Boolean(expectedPrev && model.thread && model.thread !== expectedPrev);
+        if (expectedPrev && needsRevert) {
+          var revertFence = model.fence;
+          var revertWorker = workerId;
           var revertBtn = el("button", "pill-btn model-inline-btn", "Revert to " + (change.previous_model || "default"));
           revertBtn.type = "button";
           revertBtn.disabled = state.pending;
           keep(revertBtn, keyPrefix + ":revert");
           revertBtn.addEventListener("click", function () {
-            submitModelChange(state, keyPrefix, workerId, roomId, model.fence, change.previous_model, "next_turn", false);
+            submitModelChange(state, keyPrefix, revertWorker, roomId, revertFence, change.previous_model, "next_turn", false);
           });
           statusRow.appendChild(revertBtn);
         }
@@ -4594,36 +4634,106 @@
 
     var choices = list(model.choices);
     var modes = list(model.modes);
+    var currentFence = str(model.fence);
+    var currentDefault = model.default_model ? str(model.default_model) : null;
+
+    var selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
+      choices.some(function (c) { return c.id === state.selectedModel; });
+    var selectedModeObj = modes.find(function (m) { return m.mode === state.mode; }) || null;
+
+    // Detect worker identity replacement or fence/option/default drift since selection or confirmation.
+    if (state.targetWorkerId && state.targetWorkerId !== workerId) {
+      var hadPinned = Boolean(state.confirmation || state.selectedFence);
+      state.targetWorkerId = workerId;
+      if (hadPinned) {
+        invalidateModelSelection(state, "Worker changed — review and select again.");
+      } else {
+        state.selectedModel = modelDefaultSelection(model);
+        state.mode = "next_turn";
+        state.userTouchedModel = false;
+        state.userTouchedMode = false;
+        state.note = "";
+        state.error = "";
+      }
+      selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
+        choices.some(function (c) { return c.id === state.selectedModel; });
+      selectedModeObj = modes.find(function (m) { return m.mode === state.mode; }) || null;
+    } else {
+      state.targetWorkerId = workerId;
+    }
+
+    if (state.confirmation) {
+      var conf = state.confirmation;
+      var confValid =
+        conf.workerId === workerId &&
+        conf.fence === currentFence &&
+        conf.selectedModel === state.selectedModel &&
+        conf.mode === state.mode &&
+        selectedStillValid &&
+        Boolean(selectedModeObj && selectedModeObj.enabled && selectedModeObj.requires_confirmation) &&
+        (conf.selectedModel !== MODEL_DEFAULT_VALUE || conf.defaultModel === currentDefault);
+      if (!confValid) {
+        invalidateModelSelection(state, "Worker state or model options changed — review and select again before confirming.");
+        selectedStillValid = false;
+      }
+    } else if (state.selectedFence && state.selectedFence !== currentFence) {
+      invalidateModelSelection(state, "Worker state changed — review and select again.");
+      selectedStillValid = false;
+    } else if (state.userTouchedModel && state.selectedModel === MODEL_DEFAULT_VALUE &&
+      state.selectedDefaultModel !== null && state.selectedDefaultModel !== currentDefault) {
+      invalidateModelSelection(state, "Harness default model changed — review and select again.");
+      selectedStillValid = false;
+    } else if (state.userTouchedModel && state.selectedModel !== "" && !selectedStillValid) {
+      invalidateModelSelection(state, "Previously selected model is no longer available — choose another model.");
+      selectedStillValid = false;
+    }
+
+    if (!state.userTouchedModel && !selectedStillValid) {
+      state.selectedModel = modelDefaultSelection(model);
+      selectedStillValid = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(currentDefault)) ||
+        choices.some(function (c) { return c.id === state.selectedModel; });
+    }
+
+    var activeMode = selectedModeObj || (!state.userTouchedMode && modes.length ? modes[0] : null);
+    if (!state.userTouchedMode && activeMode) state.mode = activeMode.mode;
+
     var form = el("div", "model-form");
     var selectRow = el("div", "model-selects");
 
     var modelSelect = el("select", "model-select");
     modelSelect.setAttribute("aria-label", "Choose model");
     keep(modelSelect, keyPrefix + ":model");
-    if (model.default_model) {
-      var defOpt = el("option", null, "Harness default (" + str(model.default_model) + ")");
-      defOpt.value = MODEL_DEFAULT_VALUE;
-      modelSelect.appendChild(defOpt);
-    }
-    choices.forEach(function (choice) {
-      var opt = el("option", null, str(choice.label || choice.id) + (choice.is_default ? " · default" : ""));
-      opt.value = str(choice.id);
-      modelSelect.appendChild(opt);
-    });
-    if (!choices.length && !model.default_model) {
+    if (!choices.length && !currentDefault) {
       var emptyOpt = el("option", null, "Waiting for live model list…");
       emptyOpt.value = "";
       modelSelect.appendChild(emptyOpt);
       modelSelect.disabled = true;
     } else {
-      var hasVal = (state.selectedModel === MODEL_DEFAULT_VALUE && Boolean(model.default_model)) ||
-        choices.some(function (c) { return c.id === state.selectedModel; });
-      if (!hasVal) state.selectedModel = choices.length ? choices[0].id : MODEL_DEFAULT_VALUE;
-      modelSelect.value = state.selectedModel;
+      if (!selectedStillValid) {
+        var chooseOpt = el("option", null, "Choose a model…");
+        chooseOpt.value = "";
+        chooseOpt.disabled = true;
+        modelSelect.appendChild(chooseOpt);
+      }
+      if (currentDefault) {
+        var defOpt = el("option", null, "Harness default (" + currentDefault + ")");
+        defOpt.value = MODEL_DEFAULT_VALUE;
+        modelSelect.appendChild(defOpt);
+      }
+      choices.forEach(function (choice) {
+        var opt = el("option", null, str(choice.label || choice.id) + (choice.is_default ? " · default" : ""));
+        opt.value = str(choice.id);
+        modelSelect.appendChild(opt);
+      });
+      modelSelect.value = selectedStillValid ? state.selectedModel : "";
     }
     modelSelect.addEventListener("change", function () {
       state.selectedModel = modelSelect.value;
-      state.confirming = false;
+      state.userTouchedModel = true;
+      state.selectedWorkerId = workerId;
+      state.selectedFence = currentFence;
+      state.selectedDefaultModel = currentDefault;
+      state.confirmation = null;
       state.error = "";
       render();
       focusKey(keyPrefix + ":model");
@@ -4633,18 +4743,26 @@
     var modeSelect = el("select", "model-select model-mode-select");
     modeSelect.setAttribute("aria-label", "Switch timing");
     keep(modeSelect, keyPrefix + ":mode");
-    var activeMode = modes.find(function (m) { return m.mode === state.mode; }) || modes[0] || null;
-    if (activeMode) state.mode = activeMode.mode;
+    if (!activeMode) {
+      var chooseModeOpt = el("option", null, "Choose timing…");
+      chooseModeOpt.value = "";
+      chooseModeOpt.disabled = true;
+      modeSelect.appendChild(chooseModeOpt);
+    }
     modes.forEach(function (mode) {
       var opt = el("option", null, str(mode.label));
       opt.value = str(mode.mode);
       if (!mode.enabled) opt.disabled = true;
       modeSelect.appendChild(opt);
     });
-    if (activeMode) modeSelect.value = activeMode.mode;
+    modeSelect.value = activeMode ? activeMode.mode : "";
     modeSelect.addEventListener("change", function () {
       state.mode = modeSelect.value;
-      state.confirming = false;
+      state.userTouchedMode = true;
+      state.selectedWorkerId = workerId;
+      state.selectedFence = currentFence;
+      state.selectedDefaultModel = currentDefault;
+      state.confirmation = null;
       state.error = "";
       render();
       focusKey(keyPrefix + ":mode");
@@ -4662,25 +4780,39 @@
       }
     }
 
-    var canCommit = Boolean(activeMode && activeMode.enabled && (choices.length > 0 || model.default_model) && state.selectedModel !== "");
+    var canCommit = Boolean(activeMode && activeMode.enabled && selectedStillValid && state.selectedModel !== "");
     var commitValue = state.selectedModel === MODEL_DEFAULT_VALUE ? null : state.selectedModel;
 
     var btnRow = el("div", "model-actions");
-    if (state.confirming && activeMode && activeMode.requires_confirmation) {
+    if (state.confirmation && activeMode && activeMode.requires_confirmation) {
       var confirmBtn = el("button", "pill-btn " + (activeMode.mode === "restart_fresh" ? "is-danger" : "is-primary"),
         activeMode.mode === "restart_fresh" ? "Confirm new session" : "Confirm restart");
       confirmBtn.type = "button";
       confirmBtn.disabled = state.pending || !canCommit;
       keep(confirmBtn, keyPrefix + ":confirm");
       confirmBtn.addEventListener("click", function () {
-        submitModelChange(state, keyPrefix, workerId, roomId, model.fence, commitValue, activeMode.mode, true);
+        var pinned = state.confirmation;
+        if (
+          !pinned ||
+          pinned.workerId !== workerId ||
+          pinned.fence !== currentFence ||
+          pinned.selectedModel !== state.selectedModel ||
+          pinned.mode !== state.mode ||
+          (pinned.selectedModel === MODEL_DEFAULT_VALUE && pinned.defaultModel !== currentDefault) ||
+          !canCommit
+        ) {
+          invalidateModelSelection(state, "Worker state or model options changed — review and select again before confirming.");
+          render();
+          return;
+        }
+        submitModelChange(state, keyPrefix, pinned.workerId, roomId, pinned.fence, pinned.commitValue, pinned.mode, true);
       });
       var backBtnModel = el("button", "pill-btn", "Cancel");
       backBtnModel.type = "button";
       backBtnModel.disabled = state.pending;
       keep(backBtnModel, keyPrefix + ":cancel-confirm");
       backBtnModel.addEventListener("click", function () {
-        state.confirming = false;
+        state.confirmation = null;
         render();
         focusKey(keyPrefix + ":apply");
       });
@@ -4697,13 +4829,28 @@
       keep(applyBtn, keyPrefix + ":apply");
       applyBtn.addEventListener("click", function () {
         if (!activeMode || !canCommit) return;
+        if (state.selectedFence && state.selectedFence !== currentFence) {
+          invalidateModelSelection(state, "Worker state changed — review and select again.");
+          render();
+          return;
+        }
         if (activeMode.requires_confirmation) {
-          state.confirming = true;
+          state.confirmation = {
+            workerId: workerId,
+            fence: currentFence,
+            selectedModel: state.selectedModel,
+            commitValue: commitValue,
+            defaultModel: currentDefault,
+            mode: activeMode.mode
+          };
+          state.selectedWorkerId = workerId;
+          state.selectedFence = currentFence;
+          state.selectedDefaultModel = currentDefault;
           state.error = "";
           render();
           focusKey(keyPrefix + ":confirm");
         } else {
-          submitModelChange(state, keyPrefix, workerId, roomId, model.fence, commitValue, activeMode.mode, false);
+          submitModelChange(state, keyPrefix, workerId, roomId, currentFence, commitValue, activeMode.mode, false);
         }
       });
       btnRow.appendChild(applyBtn);

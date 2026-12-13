@@ -26,6 +26,12 @@ export interface WorkerModelChangeState {
   requested_at: string;
   updated_at: string;
   applied_generation: number | null;
+  /** Distinguishes startup/restart applying from a claimed live next-turn override. */
+  applying_phase?: "startup" | "turn" | null;
+  /** Generation currently applying this change. */
+  applying_generation?: number | null;
+  /** Native turn id once bound for an in-flight next-turn override. */
+  applying_turn_id?: string | null;
 }
 
 export function parseWorkerModelChange(raw: string | null | undefined): WorkerModelChangeState | null {
@@ -834,9 +840,100 @@ export class ServerStore {
       .run(JSON.stringify(catalog), workerId);
   }
 
-  updateWorkerModelChange(workerId: string, change: WorkerModelChangeState | null): void {
-    this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
-      .run(change ? JSON.stringify(change) : null, workerId);
+  updateWorkerModelChange(workerId: string, change: WorkerModelChangeState | null, nextSpec?: WorkerSpec): void {
+    if (nextSpec) {
+      this.db.prepare("UPDATE workers SET spec_json = ?, model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
+        .run(JSON.stringify(nextSpec), change ? JSON.stringify(change) : null, workerId);
+    } else {
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = model_revision + 1 WHERE worker_id = ?")
+        .run(change ? JSON.stringify(change) : null, workerId);
+    }
+  }
+
+  /**
+   * Atomically claims a queued next-turn model change right before dispatch so
+   * concurrent cancel_queued or replacement requests cannot race an in-flight
+   * override already on the wire.
+   */
+  claimQueuedNextTurnModel(
+    workerId: string,
+    generation: number,
+    phase: "startup" | "turn",
+    at: string
+  ): WorkerModelChangeState | null {
+    return this.transaction(() => {
+      const worker = this.worker(workerId);
+      const change = parseWorkerModelChange(worker?.model_change_json);
+      if (!worker || !change || change.mode !== "next_turn" || change.status !== "queued") return null;
+      const nextRevision = worker.model_revision + 1;
+      const claimed: WorkerModelChangeState = {
+        ...change,
+        revision: nextRevision,
+        status: "applying",
+        updated_at: at,
+        applying_phase: phase,
+        applying_generation: generation,
+        applying_turn_id: null
+      };
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = ? WHERE worker_id = ?")
+        .run(JSON.stringify(claimed), nextRevision, workerId);
+      return claimed;
+    });
+  }
+
+  /**
+   * Releases a claimed next-turn model change back to queued ONLY if the turn
+   * submit was provably unsent (rejected locally before writing) and no native
+   * turn id was bound.
+   */
+  unclaimQueuedNextTurnModel(workerId: string, requestId: string, at: string): boolean {
+    return this.transaction(() => {
+      const worker = this.worker(workerId);
+      const change = parseWorkerModelChange(worker?.model_change_json);
+      if (
+        !worker || !change ||
+        change.request_id !== requestId ||
+        change.mode !== "next_turn" ||
+        change.status !== "applying" ||
+        change.applying_phase !== "turn" ||
+        change.applying_turn_id
+      ) {
+        return false;
+      }
+      const nextRevision = worker.model_revision + 1;
+      const restored: WorkerModelChangeState = {
+        ...change,
+        revision: nextRevision,
+        status: "queued",
+        updated_at: at,
+        applying_phase: null,
+        applying_generation: null,
+        applying_turn_id: null
+      };
+      this.db.prepare("UPDATE workers SET model_change_json = ?, model_revision = ? WHERE worker_id = ?")
+        .run(JSON.stringify(restored), nextRevision, workerId);
+      return true;
+    });
+  }
+
+  /** Records the exact native turn id executing a claimed next-turn model change. */
+  bindApplyingModelTurn(workerId: string, generation: number, nativeTurnId: string): void {
+    this.transaction(() => {
+      const worker = this.worker(workerId);
+      const change = parseWorkerModelChange(worker?.model_change_json);
+      if (
+        !worker || !change ||
+        change.status !== "applying" ||
+        change.applying_phase !== "turn" ||
+        change.applying_generation !== generation ||
+        change.applying_turn_id
+      ) {
+        return;
+      }
+      const bound: WorkerModelChangeState = { ...change, applying_turn_id: nativeTurnId };
+      this.db.prepare("UPDATE workers SET model_change_json = ? WHERE worker_id = ?")
+        .run(JSON.stringify(bound), workerId);
+    });
   }
 
   /**

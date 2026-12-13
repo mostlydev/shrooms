@@ -179,6 +179,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   const stopped = input.desired !== "running" && liveGen === null;
   let globalBlock: string | null = null;
   if (input.restart_next) globalBlock = "Worker is already restarting.";
+  else if (input.model_change?.status === "applying") globalBlock = "A model change is already being applied. Wait for it to settle.";
   else if (input.hold_reason) globalBlock = "Resolve the worker hold before switching models.";
   else if (liveGen) globalBlock = generationBusyReason(liveGen.state);
   else if (input.desired === "running") globalBlock = "Worker is starting. Wait until it is idle before switching models.";
@@ -314,8 +315,15 @@ export function requestWorkerModelChange(
     const liveGen = liveGenerationForWorker(store, input.worker_id);
 
     if (input.mode === "cancel_queued") {
+      if (existingChange?.status === "applying") {
+        throw new ProtocolError("worker_busy", "This model change is already being applied and can no longer be cancelled.");
+      }
       if (!existingChange || existingChange.status !== "queued" || existingChange.mode !== "next_turn") {
         throw new ProtocolError("target_active", "There is no queued next-turn model change to cancel.");
+      }
+      if (liveGen) {
+        const busy = generationBusyReason(liveGen.state);
+        if (busy) throw new ProtocolError("worker_busy", busy);
       }
       const revertedSpec: WorkerSpec = { ...spec };
       if (existingChange.previous_model) revertedSpec.model = existingChange.previous_model;
@@ -349,6 +357,9 @@ export function requestWorkerModelChange(
 
     if (worker.restart_next) {
       throw new ProtocolError("target_active", "Worker is already restarting.");
+    }
+    if (existingChange?.status === "applying") {
+      throw new ProtocolError("worker_busy", "A model change is already being applied. Wait for it to settle.");
     }
     if (worker.hold_reason) {
       throw new ProtocolError("target_active", "Resolve the worker hold before switching models.");
@@ -391,7 +402,11 @@ export function requestWorkerModelChange(
       }
     }
 
-    const previousModel = spec.model ?? null;
+    // Preserve the original baseline when replacing an unapplied queued or failed change
+    // so A -> B -> C -> cancel always restores A rather than unobserved B.
+    const previousModel = existingChange && (existingChange.status === "queued" || existingChange.status === "failed")
+      ? existingChange.previous_model
+      : (spec.model ?? null);
     const currentObserved = liveGen?.thread_model ?? null;
     if (
       input.mode === "next_turn" &&
@@ -399,7 +414,7 @@ export function requestWorkerModelChange(
       existingChange?.status !== "queued" &&
       targetModel !== null &&
       currentObserved === targetModel &&
-      previousModel === requestedModel
+      (spec.model ?? null) === requestedModel
     ) {
       throw new ProtocolError("invalid_input", `Worker is already using ${targetModel}.`);
     }
@@ -423,7 +438,10 @@ export function requestWorkerModelChange(
       actor: input.actor,
       requested_at: input.at,
       updated_at: input.at,
-      applied_generation: null
+      applied_generation: null,
+      applying_phase: needsRestart ? "startup" : null,
+      applying_generation: null,
+      applying_turn_id: null
     };
 
     if (needsRestart) {

@@ -5471,3 +5471,157 @@ test("Orrery member inspect displays Thread vs Last turn models, switches Codex 
     .flatMap(n => findAll([n], () => true).map(c => c._text)).join(" ");
   expect(extText).toContain("External session — shrooms cannot inspect or switch its model.");
 });
+
+test("Orrery pins worker fence, choice, mode, and default during model confirmation and invalidates with zero dispatch on re-render drift", async () => {
+  const makeModel = (overrides: Record<string, unknown> = {}) => ({
+    worker_id: "w-codex",
+    configured: null,
+    thread: "gpt-6.3-astra",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "gpt-6.3-astra",
+    choices: [
+      { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", is_default: true },
+      { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" },
+      { id: "gpt-6-luna", label: "GPT-6-Luna" }
+    ],
+    catalog_fetched_at: "2026-12-12T10:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", label: "Next turn", timing: "Applies on the next turn", continuity: "Keeps this session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: null,
+    fence: "fence-gen-1",
+    revision: 0,
+    ...overrides
+  });
+
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  const roomWithModel = (model: Record<string, unknown>, workerId = "w-codex") => ({
+    ...baseRoom,
+    agents: baseRoom.agents.map((a: Record<string, unknown>) =>
+      a.id === "codex:5e6f7a8b" ? { ...a, worker_id: workerId, model } : a
+    )
+  });
+  snapshot.rooms[0] = roomWithModel(makeModel()) as typeof baseRoom;
+
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
+  await t.click(t.byKey("room:room-a")!);
+  await t.click(t.byKey("member:codex:5e6f7a8b")!);
+
+  // 1. Replace generation/fence while confirming restart_fresh -> invalidates confirmation with ZERO dispatch until reselected.
+  const modelSelect = t.byKey("member-model:codex:5e6f7a8b:model")!;
+  modelSelect.value = "gpt-6-luna";
+  t.fire(modelSelect, "change", {});
+  await sleep(10);
+  const modeSelect = t.byKey("member-model:codex:5e6f7a8b:mode")!;
+  modeSelect.value = "restart_fresh";
+  t.fire(modeSelect, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  const staleConfirmBtn = t.byKey("member-model:codex:5e6f7a8b:confirm")!;
+  expect(staleConfirmBtn).toBeDefined();
+  expect(t.calls).toHaveLength(0);
+
+  // Live re-render delivers a new generation/fence under the same agent ID.
+  await t.pushFrame("room", roomWithModel(makeModel({ fence: "fence-gen-2" })));
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
+  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
+  expect(t.byKey("member-model:codex:5e6f7a8b:model")!.value).toBe("");
+  const errTexts = findAll([t.dom.byId.get("sheet-body")!], hasClass("model-error")).map(n => n._text).join(" ");
+  expect(errTexts).toContain("changed");
+  // Even clicking the previously captured stale confirm node must dispatch zero actions.
+  await t.click(staleConfirmBtn);
+  expect(t.calls).toHaveLength(0);
+
+  // 2. Reselect on fence-gen-2, then remove the chosen model from choices while confirming -> invalidates instead of falling back to choices[0].
+  const sel2 = t.byKey("member-model:codex:5e6f7a8b:model")!;
+  sel2.value = "gpt-6-luna";
+  t.fire(sel2, "change", {});
+  await sleep(10);
+  const mod2 = t.byKey("member-model:codex:5e6f7a8b:mode")!;
+  mod2.value = "restart_same_session";
+  t.fire(mod2, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeDefined();
+
+  await t.pushFrame("room", roomWithModel(makeModel({
+    fence: "fence-gen-2",
+    choices: [
+      { id: "gpt-6.3-astra", label: "GPT-6.3-Astra", is_default: true },
+      { id: "gpt-6.2-sol", label: "GPT-6.2-Sol" }
+    ]
+  })));
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
+  expect(t.byKey("member-model:codex:5e6f7a8b:model")!.value).toBe("");
+  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
+  expect(t.calls).toHaveLength(0);
+
+  // 3. Reselect Harness default, confirm, then change resolved default_model -> invalidates confirmation.
+  const sel3 = t.byKey("member-model:codex:5e6f7a8b:model")!;
+  sel3.value = "__shrooms_default__";
+  t.fire(sel3, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeDefined();
+
+  await t.pushFrame("room", roomWithModel(makeModel({
+    fence: "fence-gen-2",
+    default_model: "gpt-6.2-sol"
+  })));
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
+  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
+  expect(t.calls).toHaveLength(0);
+
+  // 3b. Reselect valid option and mode, confirm, then remove/disable the chosen mode -> invalidates without falling back to modes[0].
+  const sel3b = t.byKey("member-model:codex:5e6f7a8b:model")!;
+  sel3b.value = "gpt-6.2-sol";
+  t.fire(sel3b, "change", {});
+  await sleep(10);
+  const mod3b = t.byKey("member-model:codex:5e6f7a8b:mode")!;
+  mod3b.value = "restart_same_session";
+  t.fire(mod3b, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeDefined();
+
+  await t.pushFrame("room", roomWithModel(makeModel({
+    fence: "fence-gen-2",
+    modes: [
+      { mode: "next_turn", label: "Next turn", timing: "Applies on the next turn", continuity: "Keeps this session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ]
+  })));
+  expect(t.byKey("member-model:codex:5e6f7a8b:confirm")).toBeUndefined();
+  expect(t.byKey("member-model:codex:5e6f7a8b:mode")!.value).toBe("");
+  expect(t.byKey("member-model:codex:5e6f7a8b:apply")!.disabled).toBe(true);
+  expect(t.calls).toHaveLength(0);
+
+  // Restore full modes before step 4.
+  await t.pushFrame("room", roomWithModel(makeModel({ fence: "fence-gen-2" })));
+
+  // 4. Reselect valid option and mode on current fence -> dispatches exact pinned fence-gen-2.
+  const sel4 = t.byKey("member-model:codex:5e6f7a8b:model")!;
+  sel4.value = "gpt-6.2-sol";
+  t.fire(sel4, "change", {});
+  await sleep(10);
+  const mod4 = t.byKey("member-model:codex:5e6f7a8b:mode")!;
+  mod4.value = "restart_same_session";
+  t.fire(mod4, "change", {});
+  await sleep(10);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:apply")!);
+  await t.click(t.byKey("member-model:codex:5e6f7a8b:confirm")!);
+  expect(t.calls).toHaveLength(1);
+  expect(t.calls[0]).toEqual({
+    name: "worker.set_model",
+    args: { worker_id: "w-codex", model: "gpt-6.2-sol", mode: "restart_same_session", fence: "fence-gen-2", room_id: "room-a" },
+    options: { confirmed: true }
+  });
+  await t.answer({ ok: true, result: { worker_id: "w-codex", mode: "restart_same_session" }, request_id: "m-pin-1" });
+});

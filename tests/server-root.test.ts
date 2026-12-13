@@ -389,7 +389,13 @@ describe("read-only server snapshots", () => {
           started_at: "generation start", ended_at: null, last_model_activity_at: null },
         generation_process_started_at: "process start", queued_inputs: 0, waiting_steers: 0, oldest_queued_at: null, uncertain_inputs: 1, denied_requests: 1,
         // This fixture never creates the worker's folder.
-        folder_missing: true, hold_boot_count: 0, stale: true, stale_reason: "folder_missing"
+        folder_missing: true, hold_boot_count: 0, stale: true, stale_reason: "folder_missing",
+        model: {
+          worker_id: "w1", configured: null, thread: null, thread_source: "unknown",
+          last_turn: null, last_turn_source: null, default_model: null, choices: [], catalog_fetched_at: null,
+          supported: false, unsupported_reason: "Live model switching for Claude is not supported yet.",
+          modes: [], change: null, fence: expect.any(String), revision: 0
+        }
       }]
     });
     store.updateGeneration("w1", 2, { last_model_activity_at: "2026-04-01T10:00:00.000Z" });

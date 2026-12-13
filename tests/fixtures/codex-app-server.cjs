@@ -96,64 +96,89 @@ input.on("line", line => {
   if (m.method === "thread/read") return reply(m.id, { thread: { id: thread, ...(activeModel ? { model: activeModel } : {}), status: { type: unloaded ? "notLoaded" : turn ? "active" : "idle" } } });
   if (m.method === "turn/start") {
     if (mode === "no-reply") return;
-    turn = `turn-${++counter}`;
-    const id = turn, text = m.params.input[0].text;
-    if (m.params.model) {
-      activeModel = m.params.model;
-      notify("thread/settings/updated", { threadSettings: { model: activeModel } });
-    }
-    notify("turn/started", { turn: { id, status: "inProgress" } });
-    if (text === "reroute" && process.env.FIXTURE_REROUTE_TO) {
-      notify("model/rerouted", { turnId: id, fromModel: activeModel, toModel: process.env.FIXTURE_REROUTE_TO, reason: "highRiskCyberActivity" });
-    }
-    if (text === "fast" || text === "reroute") complete("completed");
-    reply(m.id, { turn: { id, status: "inProgress" } });
-    if (text === "late-tool-output") {
-      const item = { type: "commandExecution", id: "tool-1", command: "echo 1" };
-      notify("item/started", { turnId: id, item });
-      notify("item/completed", { turnId: id, item });
-      notify("item/commandExecution/outputDelta", { turnId: id, itemId: "tool-1", delta: "late-output" });
-      notify("item/commandExecution/outputDelta", { turnId: id, itemId: "tool-unknown", delta: "unknown-output" });
-      complete("completed");
-    } else if (text === "activity") {
-      notify("item/agentMessage/delta", { turnId: "foreign", delta: "private-foreign" });
-      notify("item/agentMessage/delta", { turnId: id, delta: "private-text" });
-      const item = { type: "commandExecution", id: "tool-1", command: "private-tool" };
-      notify("item/started", { turnId: id, item });
-      notify("item/commandExecution/outputDelta", { turnId: id, itemId: item.id, delta: "private-output" });
-      notify("item/completed", { turnId: id, item });
-      complete("completed");
-    } else if (text === "activity-extra") {
-      notify("turn/diff/updated", { turnId: "foreign", diff: "ignore" });
-      output({ method: "thread/tokenUsage/updated", params: { threadId: "other-thread" } });
-      notify("item/started", { turnId: id, item: { type: "agentMessage", id: "msg-1" } });
-      notify("turn/diff/updated", { turnId: id, diff: "+1" });
-      notify("thread/tokenUsage/updated", { tokenUsage: { total: 10 } });
-      notify("item/commandExecution/outputDelta", { itemId: "phantom-tool", delta: "unattributed-secret" });
-      notify("item/commandExecution/outputDelta", { turnId: id, delta: "no-item-id" });
-      notify("error", { turnId: id, error: { message: "transient retry" }, willRetry: true });
-      output({ id: 701, method: "item/tool/requestUserInput", params: { threadId: thread, turnId: id } });
-      output({ id: 702, method: "item/tool/requestUserInput", params: { threadId: "other-thread" } });
-      output({ id: 703, method: "item/tool/requestUserInput", params: { threadId: thread, turnId: "foreign" } });
-      complete("completed");
-    } else if (text === "two-approvals") {
-      for (const id of [1, 2]) {
-        pendingPair.add(id);
-        output({ id, method: "item/commandExecution/requestApproval", params: { threadId: thread,
-          turnId: turn, command: `synthetic harmless command ${id}`, availableDecisions: ["accept", "decline", "cancel"] } });
+    const text = m.params.input[0].text;
+    const finishStart = () => {
+      turn = `turn-${++counter}`;
+      const id = turn;
+      if (m.params.model && text !== "ignore-model") {
+        activeModel = m.params.model;
+        notify("thread/settings/updated", { threadSettings: { model: activeModel } });
       }
-    } else if (text === "approval") {
-      approval = true;
-      const amendment = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["synthetic"] } };
-      const choices = mode === "cancel-only" ? ["accept", amendment, "cancel"]
-        : mode === "no-refusal" ? ["accept", amendment] : ["accept", "decline", "cancel"];
-      output({ id: 0, method: "item/commandExecution/requestApproval", params: { threadId: thread,
-        turnId: turn, command: "synthetic command private-argument", ...(mode === "legacy-approval" ? {} : { availableDecisions: choices }) } });
-    } else if (text === "unload" || text === "busy-unload") {
-      if (text === "unload") complete("completed");
-      unloaded = true;
-      notify(mode === "closed" ? "thread/closed" : "thread/status/changed", { status: { type: "notLoaded" } });
-    } else if (text !== "busy" && text !== "fast") setTimeout(() => complete("completed"), 5);
+      notify("turn/started", { turn: { id, status: "inProgress" } });
+      if ((text === "reroute" || text === "reroute-slow") && process.env.FIXTURE_REROUTE_TO) {
+        notify("model/rerouted", { turnId: id, fromModel: activeModel, toModel: process.env.FIXTURE_REROUTE_TO, reason: "highRiskCyberActivity" });
+      }
+      if (text === "late-reroute" && counter > 1 && process.env.FIXTURE_REROUTE_TO) {
+        notify("model/rerouted", { turnId: `turn-${counter - 1}`, fromModel: activeModel, toModel: process.env.FIXTURE_REROUTE_TO, reason: "highRiskCyberActivity" });
+      }
+      if (text === "explicit-turn-model") {
+        notify("turn/completed", { turn: { id, status: "completed", model: activeModel } });
+        turn = null;
+      } else if (text === "fast" || text === "reroute" || text === "ignore-model" || text === "late-reroute") {
+        complete("completed");
+      }
+      reply(m.id, { turn: { id, status: "inProgress" } });
+      if (text === "reroute-slow") {
+        setTimeout(() => complete("completed"), 60);
+      } else if (text === "late-tool-output") {
+        const item = { type: "commandExecution", id: "tool-1", command: "echo 1" };
+        notify("item/started", { turnId: id, item });
+        notify("item/completed", { turnId: id, item });
+        notify("item/commandExecution/outputDelta", { turnId: id, itemId: "tool-1", delta: "late-output" });
+        notify("item/commandExecution/outputDelta", { turnId: id, itemId: "tool-unknown", delta: "unknown-output" });
+        complete("completed");
+      } else if (text === "activity") {
+        notify("item/agentMessage/delta", { turnId: "foreign", delta: "private-foreign" });
+        notify("item/agentMessage/delta", { turnId: id, delta: "private-text" });
+        const item = { type: "commandExecution", id: "tool-1", command: "private-tool" };
+        notify("item/started", { turnId: id, item });
+        notify("item/commandExecution/outputDelta", { turnId: id, itemId: item.id, delta: "private-output" });
+        notify("item/completed", { turnId: id, item });
+        complete("completed");
+      } else if (text === "activity-extra") {
+        notify("turn/diff/updated", { turnId: "foreign", diff: "ignore" });
+        output({ method: "thread/tokenUsage/updated", params: { threadId: "other-thread" } });
+        notify("item/started", { turnId: id, item: { type: "agentMessage", id: "msg-1" } });
+        notify("turn/diff/updated", { turnId: id, diff: "+1" });
+        notify("thread/tokenUsage/updated", { tokenUsage: { total: 10 } });
+        notify("item/commandExecution/outputDelta", { itemId: "phantom-tool", delta: "unattributed-secret" });
+        notify("item/commandExecution/outputDelta", { turnId: id, delta: "no-item-id" });
+        notify("error", { turnId: id, error: { message: "transient retry" }, willRetry: true });
+        output({ id: 701, method: "item/tool/requestUserInput", params: { threadId: thread, turnId: id } });
+        output({ id: 702, method: "item/tool/requestUserInput", params: { threadId: "other-thread" } });
+        output({ id: 703, method: "item/tool/requestUserInput", params: { threadId: thread, turnId: "foreign" } });
+        complete("completed");
+      } else if (text === "two-approvals") {
+        for (const id of [1, 2]) {
+          pendingPair.add(id);
+          output({ id, method: "item/commandExecution/requestApproval", params: { threadId: thread,
+            turnId: turn, command: `synthetic harmless command ${id}`, availableDecisions: ["accept", "decline", "cancel"] } });
+        }
+      } else if (text === "approval") {
+        approval = true;
+        const amendment = { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["synthetic"] } };
+        const choices = mode === "cancel-only" ? ["accept", amendment, "cancel"]
+          : mode === "no-refusal" ? ["accept", amendment] : ["accept", "decline", "cancel"];
+        output({ id: 0, method: "item/commandExecution/requestApproval", params: { threadId: thread,
+          turnId: turn, command: "synthetic command private-argument", ...(mode === "legacy-approval" ? {} : { availableDecisions: choices }) } });
+      } else if (text === "unload" || text === "busy-unload") {
+        if (text === "unload") complete("completed");
+        unloaded = true;
+        notify(mode === "closed" ? "thread/closed" : "thread/status/changed", { status: { type: "notLoaded" } });
+      } else if (text !== "busy" && text !== "fast" && text !== "reroute" && text !== "ignore-model" && text !== "late-reroute" && text !== "explicit-turn-model") {
+        setTimeout(() => complete("completed"), 5);
+      }
+    };
+    if (text === "defer-start" && process.env.FIXTURE_START_GATE) {
+      const gate = setInterval(() => {
+        if (!fs.existsSync(process.env.FIXTURE_START_GATE)) return;
+        clearInterval(gate);
+        finishStart();
+      }, 10);
+      gate.unref();
+      return;
+    }
+    finishStart();
     return;
   }
   if (m.method === "turn/steer") {

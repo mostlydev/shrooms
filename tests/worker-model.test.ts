@@ -76,7 +76,7 @@ async function waitFor(check: () => boolean, timeoutMs = 4_000): Promise<void> {
   throw new Error("Timed out waiting for condition.");
 }
 
-test("Codex adapter discovers paginated model/list, observes thread vs last-turn/rerouted models, and sends next-turn override", async () => {
+test("Codex adapter proves Thread vs Last turn separately, defers turn-fenced reroutes, rejects late prior-turn reroutes, and clears stale last-turn on unobserved success", async () => {
   const { roomDir, serverRoot } = makeRoot();
   const trace = path.join(roomDir, "trace.jsonl");
   const adapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE], startTimeoutMs: 5_000, requestTimeoutMs: 5_000 });
@@ -108,16 +108,40 @@ test("Codex adapter discovers paginated model/list, observes thread vs last-turn
   expect(catalogEvent.type === "model" && catalogEvent.catalog?.default_model).toBe("gpt-6.3-astra");
   expect(catalogEvent.type === "model" && catalogEvent.catalog?.models.map(m => m.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"]);
 
-  // Arm native next-turn switch without restarting.
+  // 1. Real Codex next-turn override: thread/settings/updated proves Thread ONLY, never Last turn.
   handle.setNextTurnModel?.("gpt-6.2-sol");
   expect(await handle.submit({ input_id: "in-1", text: "fast", mode: "start_turn" })).toBe("accepted");
-  await waitFor(() => events.some(e => e.type === "model" && e.last_turn_model === "gpt-6.2-sol"));
+  await waitFor(() => events.some(e => e.type === "turn_completed" && e.native_turn_id === "turn-1"));
   expect(events.some(e => e.type === "model" && e.thread_model === "gpt-6.2-sol" && e.thread_model_source === "observed")).toBe(true);
+  // A successful turn without correlated per-turn model evidence must NOT publish last_turn_model = "gpt-6.2-sol".
+  expect(events.some(e => e.type === "model" && e.last_turn_model === "gpt-6.2-sol")).toBe(false);
+  expect(events.some(e => e.type === "model" && e.last_turn_model === null && e.last_turn_model_source === null)).toBe(true);
+
+  // 2. Explicit turn-correlated model evidence on turn/completed publishes observed last_turn_model.
+  expect(await handle.submit({ input_id: "in-2", text: "explicit-turn-model", mode: "start_turn" })).toBe("accepted");
+  await waitFor(() => events.some(e => e.type === "turn_completed" && e.native_turn_id === "turn-2"));
   expect(events.some(e => e.type === "model" && e.last_turn_model === "gpt-6.2-sol" && e.last_turn_model_source === "observed")).toBe(true);
 
-  // Subsequent rerouted turn records last_turn_model as rerouted while keeping thread_model separate.
-  expect(await handle.submit({ input_id: "in-2", text: "reroute", mode: "start_turn" })).toBe("accepted");
-  await waitFor(() => events.some(e => e.type === "model" && e.last_turn_model === "gpt-6-luna" && e.last_turn_model_source === "rerouted"));
+  // 3. Reroute is fenced by active turnId and deferred until matching turn/completed (never published mid-turn).
+  const beforeReroute = events.length;
+  expect(await handle.submit({ input_id: "in-3", text: "reroute-slow", mode: "start_turn" })).toBe("accepted");
+  await waitFor(() => events.slice(beforeReroute).some(e => e.type === "turn_started" && e.native_turn_id === "turn-3"));
+  // Still mid-turn before 60ms completion: reroute must not be published early.
+  expect(events.slice(beforeReroute).some(e => e.type === "model" && e.last_turn_model === "gpt-6-luna")).toBe(false);
+  await waitFor(() => events.slice(beforeReroute).some(e => e.type === "turn_completed" && e.native_turn_id === "turn-3"));
+  const rerouteEvents = events.slice(beforeReroute);
+  const rerouteIdx = rerouteEvents.findIndex(e => e.type === "model" && e.last_turn_model === "gpt-6-luna" && e.last_turn_model_source === "rerouted");
+  const completeIdx = rerouteEvents.findIndex(e => e.type === "turn_completed" && e.native_turn_id === "turn-3");
+  expect(rerouteIdx).toBeGreaterThanOrEqual(0);
+  expect(completeIdx).toBeGreaterThan(rerouteIdx);
+
+  // 4. Delayed reroute referencing prior turn-3 during turn-4 is ignored, AND unobserved success on turn-4 clears stale last_turn_model.
+  const beforeLate = events.length;
+  expect(await handle.submit({ input_id: "in-4", text: "late-reroute", mode: "start_turn" })).toBe("accepted");
+  await waitFor(() => events.slice(beforeLate).some(e => e.type === "turn_completed" && e.native_turn_id === "turn-4"));
+  const lateEvents = events.slice(beforeLate);
+  expect(lateEvents.some(e => e.type === "model" && e.last_turn_model === "gpt-6-luna")).toBe(false);
+  expect(lateEvents.some(e => e.type === "model" && e.last_turn_model === null && e.last_turn_model_source === null)).toBe(true);
 });
 
 test("ServerDaemon applies next-turn switch, cancel/revert, same-session restart with proved reset default, and honest failure without auto-escalation", async () => {
@@ -405,4 +429,150 @@ test("CLI tt server model inspects, switches next-turn, cancels, and requires --
   const fresh = JSON.parse(chunks.join(""));
   expect(fresh.mode).toBe("restart_fresh");
   expect(fresh.restart_pending).toBe(true);
+});
+
+test("ServerDaemon catches ignored and rerouted next-turn overrides, closes deferred submit cancel race, and preserves A->B->C cancel baseline", async () => {
+  const { dataDir, roomDir, serverRoot, store } = makeRoot();
+  const at = new Date().toISOString();
+  const startGate = path.join(roomDir, "start.gate");
+  const trace = path.join(roomDir, "daemon-trace.jsonl");
+  store.addWorker(codexSpec("w-codex", roomDir, {
+    model: "gpt-6.3-astra",
+    env: [
+      { name: "FIXTURE_TRACE", from: "literal", value: trace },
+      { name: "FIXTURE_START_GATE", from: "literal", value: startGate },
+      { name: "FIXTURE_MODELS", from: "literal", value: JSON.stringify(SAMPLE_MODELS) },
+      { name: "FIXTURE_CONFIG_MODEL", from: "literal", value: "gpt-6.3-astra" },
+      { name: "FIXTURE_REROUTE_TO", from: "literal", value: "gpt-6-luna" }
+    ]
+  }), OPERATOR, at);
+
+  const codexAdapter = new CodexAdapter({ command: process.execPath, argsPrefix: [FIXTURE], startTimeoutMs: 5_000, requestTimeoutMs: 5_000 });
+  const daemon = new Server({
+    store,
+    adapters: { codex: codexAdapter },
+    dataDir,
+    stateDir: serverRoot.dir,
+    processLiveness: systemProcessLiveness()
+  });
+  cleanups.push(() => daemon.shutdown());
+
+  daemon.reconcileStartup();
+  await daemon.tick();
+  await waitFor(() => {
+    const worker = readServerWorkers(store.db).find(w => w.worker_id === "w-codex");
+    return Boolean(worker?.model?.thread === "gpt-6.3-astra" && worker.model.choices.length === 3);
+  });
+
+  // 1. Baseline preservation: A -> queue B -> replace with C -> cancel restores A (not unobserved B).
+  let snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  const qB = requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-b", actor: OPERATOR, at
+  });
+  expect(qB.configured_model).toBe("gpt-6.2-sol");
+  expect(qB.change?.previous_model).toBe("gpt-6.3-astra");
+
+  const qC = requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6-luna", mode: "next_turn",
+    fence: qB.fence, request_id: "q-c", actor: OPERATOR, at
+  });
+  expect(qC.configured_model).toBe("gpt-6-luna");
+  expect(qC.change?.previous_model).toBe("gpt-6.3-astra");
+
+  const cancelledC = requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: null, mode: "cancel_queued",
+    fence: qC.fence, request_id: "cancel-c", actor: OPERATOR, at
+  });
+  expect(cancelledC.change).toBeNull();
+  expect(cancelledC.configured_model).toBe("gpt-6.3-astra");
+
+  // 2. Ignored next-turn override settles to failed (never stays queued or re-arms on a later turn).
+  const qIgnored = requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn",
+    fence: cancelledC.fence, request_id: "q-ignored", actor: OPERATOR, at
+  });
+  expect(qIgnored.change?.status).toBe("queued");
+  await daemon.submit("w-codex", "ignore-model", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "failed";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.change?.status).toBe("failed");
+  expect(snap.model.change?.error).toContain("ignored or unconfirmed");
+  expect(snap.model.configured).toBe("gpt-6.3-astra");
+  expect(snap.model.thread).toBe("gpt-6.3-astra");
+  expect(snap.model.last_turn).toBeNull();
+
+  // Subsequent normal turn must NOT re-arm the failed override.
+  await daemon.submit("w-codex", "fast", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle";
+  });
+  const traceEntries = fs.readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const turnStarts = traceEntries.filter(entry => entry.method === "turn/start");
+  expect(turnStarts[0].params.model).toBe("gpt-6.2-sol");
+  expect(turnStarts[1].params.model).toBeUndefined();
+
+  // 3. Rerouted next-turn override settles to failed even if thread/settings/updated fired, while reporting rerouted last_turn.
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.2-sol", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-rerouted", actor: OPERATOR, at
+  });
+  await daemon.submit("w-codex", "reroute", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "failed" && w.model?.last_turn === "gpt-6-luna";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.change?.error).toContain("rerouted");
+  expect(snap.model.last_turn).toBe("gpt-6-luna");
+  expect(snap.model.last_turn_source).toBe("rerouted");
+
+  // 4. Deferred submit + concurrent cancel race: claiming before wire dispatch disallows cancel AND replacement once applying.
+  const qRace = requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6-luna", mode: "next_turn",
+    fence: snap.model.fence!, request_id: "q-race", actor: OPERATOR, at
+  });
+  const pendingSubmit = daemon.submit("w-codex", "defer-start", "start_turn", "operator");
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.model?.change?.status === "applying";
+  });
+  const applyingSnap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(applyingSnap.model.change?.status).toBe("applying");
+  expect(applyingSnap.model.modes.every(m => !m.enabled)).toBe(true);
+  // Stale fence cancel fails.
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: null, mode: "cancel_queued",
+    fence: qRace.fence, request_id: "cancel-stale", actor: OPERATOR, at
+  })).toThrow(/changed since you opened it/);
+  // Fresh fence cancel ALSO fails while applying on the wire.
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: null, mode: "cancel_queued",
+    fence: applyingSnap.model.fence!, request_id: "cancel-fresh", actor: OPERATOR, at
+  })).toThrow(/already being applied/);
+  // Replacement while applying ALSO fails.
+  expect(() => requestWorkerModelChange(store, {
+    worker_id: "w-codex", model: "gpt-6.3-astra", mode: "next_turn",
+    fence: applyingSnap.model.fence!, request_id: "replace-while-applying", actor: OPERATOR, at
+  })).toThrow(/already being applied/);
+  // Spec remains intact while on the wire.
+  expect(applyingSnap.model.configured).toBe("gpt-6-luna");
+
+  // Release the gate: turn executes, confirms thread_model = gpt-6-luna, settles to applied, and clears stale last_turn.
+  fs.writeFileSync(startGate, "go");
+  await pendingSubmit;
+  await waitFor(() => {
+    const w = readServerWorkers(store.db).find(entry => entry.worker_id === "w-codex");
+    return w?.generation?.state === "idle" && w.model?.change?.status === "applied";
+  });
+  snap = readServerWorkers(store.db).find(w => w.worker_id === "w-codex")!;
+  expect(snap.model.thread).toBe("gpt-6-luna");
+  expect(snap.model.thread_source).toBe("observed");
+  expect(snap.model.last_turn).toBeNull();
+  expect(snap.model.change?.status).toBe("applied");
 });
