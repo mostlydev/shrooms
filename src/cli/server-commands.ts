@@ -37,7 +37,7 @@ import { createFileLog, runServer, serverPaths, systemProcessLiveness, TICK_INTE
 import { acquireOwnerLock, readServerOwnerLock, resolveLiveServerSocket, type ProcessLivenessReader } from "../server/daemon.js";
 import { createSystemProcessInspector, getCurrentProcessStartedAt, type ProcessInspector } from "../process-utils.js";
 import { ARCHIVED_ROOM_WORKER_REASON, removeStoppedWorker, requestWorkerControl, type WorkerControlAction } from "../server/worker-control.js";
-import { buildWorkerModelSnapshot, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
+import { buildWorkerModelSnapshot, modelUpgradeMessage, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode, type WorkerModelSnapshot } from "../server/worker-model.js";
 import { parseWorkerModelCatalog, parseWorkerModelChange, ServerStore, type ControlRequestRow, type GenerationRow, type SteerMode, type SteerOutcome } from "../server/state.js";
 import { findWorkerGcTarget, listReleasedManagedGuards, sharedHostBlocks } from "../server/membership-gc.js";
 import { keeperServerBackupPath, resolveDatabasePath } from "../db.js";
@@ -1281,11 +1281,7 @@ export async function handleServerCommand(parsed: ParsedCommand, options: Server
       const requiredCap = requiredModelCapability(spec.harness);
       if (typeof owner === "object" && (options.liveness ?? systemProcessLiveness())(owner.pid, owner.process_started_at) === "alive" &&
           !(owner.capabilities ?? []).includes(requiredCap)) {
-        fail(spec.harness === "claude"
-          ? "Restart the rooms server to enable live Claude model switching."
-          : spec.harness === "opencode"
-            ? "Restart the rooms server to enable live OpenCode model switching."
-            : "Restart the rooms server to enable live worker model switching.");
+        fail(modelUpgradeMessage(spec.harness));
       }
       const fence = getStringOption(parsed, "fence") ?? modelSnap.fence!;
       const result = requestWorkerModelChange(store, {
@@ -1324,10 +1320,13 @@ export function formatWorkerModelLines(workerId: string, model: WorkerModelSnaps
     : "none observed yet";
   lines.push(`${workerId} · Thread: ${threadText} · Last turn: ${lastTurnText}`);
   if (model.configured) lines.push(`  configured: ${model.configured}`);
-  else if (model.default_model) lines.push(`  configured: harness default (${model.default_model})`);
+  else if (model.default_model) {
+    lines.push(`  configured: harness default (${model.default_model}${model.default_pinned ? " · pinned" : ""})`);
+  }
   if (model.change) {
-    const resolved = model.change.expected_resolved_model ?? model.change.target_model ?? "pending";
-    const label = model.change.requested_model ?? `default (${resolved})`;
+    const resolved = model.change.expected_resolved_model ?? model.change.target_model ?? null;
+    const pinnedSuffix = model.default_pinned && model.change.mode !== "restart_fresh" ? " · pinned" : "";
+    const label = model.change.requested_model ?? (resolved ? `default (${resolved}${pinnedSuffix})` : "default");
     lines.push(`  change: ${model.change.status} · ${label} via ${model.change.mode}${model.change.error ? ` — ${model.change.error}` : ""}`);
   }
   if (!model.supported) {

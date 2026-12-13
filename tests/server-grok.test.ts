@@ -50,7 +50,14 @@ describe("Grok capabilities", () => {
   test("advertises only the proven capabilities, and the built-in registry includes the adapter", () => {
     const adapter = new GrokAdapter();
     const supported = process.platform !== "win32";
-    expect(adapter.capabilities()).toEqual({ prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: false });
+    expect(adapter.capabilities()).toEqual({
+      prompt: supported,
+      steer: false,
+      resume: supported,
+      interrupt: supported,
+      approvals: false,
+      ...(supported ? { model_switch: "next_turn" } : {})
+    });
     expect(builtinAdapters().grok?.capabilities()).toEqual(adapter.capabilities());
     expect(builtinAdapters().grok?.harness).toBe("grok");
   });

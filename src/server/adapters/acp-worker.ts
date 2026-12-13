@@ -1,9 +1,68 @@
 import { createSystemProcessInspector } from "../../process-utils.js";
-import type { InputOutcome, InterruptOutcome, WorkerEvent, WorkerHandle } from "../adapter.js";
+import { StartProtocolError, type InputOutcome, type InterruptOutcome, type WorkerEvent, type WorkerHandle, type WorkerModelCatalog, type WorkerModelOption } from "../adapter.js";
 import { approvalDetail, approvalSummary } from "../approval-detail.js";
 import { AcpError, AcpRpc, acpObject, type AcpObject } from "./acp-rpc.js";
 import type { ManagedProcess } from "./process.js";
 import { turnDetail } from "./turn-content.js";
+
+export interface AcpStartupModelSpec {
+  configuredModel?: string;
+  overrideModel?: string;
+  overrideReset?: boolean;
+  expectedResolved?: string | null;
+}
+
+interface ParsedConfigValues {
+  modelValue: string | null;
+  thoughtLevelValue: string | null;
+  modelOptions: string[];
+  thoughtOptions: string[];
+}
+
+function parseAcpConfigOptions(raw: unknown): ParsedConfigValues {
+  const out: ParsedConfigValues = { modelValue: null, thoughtLevelValue: null, modelOptions: [], thoughtOptions: [] };
+  if (!Array.isArray(raw)) return out;
+  for (const item of raw) {
+    const opt = acpObject(item);
+    const id = typeof opt.id === "string" ? opt.id : "";
+    const current = typeof opt.currentValue === "string" && opt.currentValue.trim() ? opt.currentValue.trim() : null;
+    const values = Array.isArray(opt.options)
+      ? opt.options
+        .map((entry) => acpObject(entry).value)
+        .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+        .map((value) => value.trim())
+      : [];
+    if (id === "model") {
+      out.modelValue = current;
+      out.modelOptions = values;
+    } else if (id === "thought_level") {
+      out.thoughtLevelValue = current;
+      out.thoughtOptions = values;
+    }
+  }
+  return out;
+}
+
+function parseAcpAvailableModels(raw: unknown): WorkerModelOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const options: WorkerModelOption[] = [];
+  for (const item of raw) {
+    const obj = acpObject(item);
+    const id = typeof obj.modelId === "string" ? obj.modelId.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id;
+    const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim() : undefined;
+    options.push({
+      id,
+      label: name,
+      ...(description ? { description } : {}),
+      resolved_model: id
+    });
+  }
+  return options;
+}
 
 interface Turn {
   id: string;
@@ -28,16 +87,34 @@ export class AcpWorkerHandle implements WorkerHandle {
   private terminal = false;
   /** Tracks an in-flight session/cancel transport write independently of confirmation timeout. */
   private pendingCancelWrite: Promise<void> | null = null;
+  /** Tracks an in-flight session/set_model write so prompts and controls serialize against it. */
+  private pendingModelWrite: Promise<void> | null = null;
+  /** Quarantined after an uncertain or unproved model write so late updates cannot prove later work. */
+  private quarantined = false;
+  /** Live catalog discovered during initialize / session open. */
+  private catalog: WorkerModelCatalog | null = null;
+  /** Known Antigravity config option values for compound model + thought_level proof. */
+  private agyModelValues = new Set<string>();
+  private agyThoughtValues = new Set<string>();
+  /** Post-write session-scoped config_option_update waiter armed ONLY during an active set_model call. */
+  private activeModelWaiter: {
+    updates: ParsedConfigValues[];
+    notify?: () => void;
+  } | null = null;
 
   constructor(generation: number, private readonly native: {
-    name: string; resumeEchoesSession: boolean; journalPermissions: boolean; requestTimeoutMs?: number;
+    name: string;
+    resumeEchoesSession: boolean;
+    journalPermissions: boolean;
+    requestTimeoutMs?: number;
+    modelProtocol?: "grok" | "antigravity";
   }) { this.generation = generation; }
   get pid(): number { return this.child!.pid; }
   get processStartedAt(): string { return this.child!.processStartedAt; }
   get pgid(): number { return this.child!.pgid; }
   attach(child: ManagedProcess): void { this.child = child; this.rpc.process = child; }
   sessionId(): string | null { return this.session; }
-  pendingControlWrite(): Promise<void> | null { return this.pendingCancelWrite; }
+  pendingControlWrite(): Promise<void> | null { return this.pendingCancelWrite ?? this.pendingModelWrite; }
 
   onEvent(listener: (event: WorkerEvent) => void): void {
     this.listener = listener;
@@ -71,7 +148,131 @@ export class AcpWorkerHandle implements WorkerHandle {
     this.emit({ type: "exited", code, signal });
   }
 
-  async initialize(cwd: string, resume: string | undefined, timeout: number): Promise<void> {
+  private recordConfigOptions(raw: unknown): ParsedConfigValues {
+    const parsed = parseAcpConfigOptions(raw);
+    if (parsed.modelOptions.length) this.agyModelValues = new Set(parsed.modelOptions);
+    if (parsed.thoughtOptions.length) this.agyThoughtValues = new Set(parsed.thoughtOptions);
+    return parsed;
+  }
+
+  private resolveAntigravityExpectation(modelId: string): { baseModel: string; thoughtLevel: string | null } | null {
+    if (this.agyModelValues.has(modelId)) {
+      return { baseModel: modelId, thoughtLevel: null };
+    }
+    const thoughts = [...this.agyThoughtValues].sort((a, b) => b.length - a.length);
+    for (const thought of thoughts) {
+      const suffix = `-${thought}`;
+      if (modelId.endsWith(suffix)) {
+        const base = modelId.slice(0, -suffix.length);
+        if (this.agyModelValues.has(base)) {
+          return { baseModel: base, thoughtLevel: thought };
+        }
+      }
+    }
+    return null;
+  }
+
+  private async executeSetModel(modelId: string, timeoutMs: number): Promise<void> {
+    if (!this.session) throw new Error(`${this.native.name} has no active session.`);
+    const protocol = this.native.modelProtocol;
+    if (!protocol) throw new Error(`${this.native.name} does not support model switching.`);
+    let agyExpected: { baseModel: string; thoughtLevel: string | null } | null = null;
+    if (protocol === "antigravity") {
+      agyExpected = this.resolveAntigravityExpectation(modelId);
+      if (!agyExpected) {
+        throw new AcpError(
+          `Cannot verify Antigravity model/thinking mapping for "${modelId}".`,
+          "rejected",
+          false,
+          "session/set_model"
+        );
+      }
+    }
+    const waiter: { updates: ParsedConfigValues[]; notify?: () => void } = { updates: [] };
+    this.activeModelWaiter = waiter;
+    const deadline = Date.now() + timeoutMs;
+    try {
+      const result = await this.rpc.request("session/set_model", { sessionId: this.session, modelId }, timeoutMs);
+      if (protocol === "grok") {
+        const okModel = acpObject(acpObject(result._meta).model).Ok;
+        if (typeof okModel !== "string" || okModel !== modelId) {
+          throw new AcpError(
+            `${this.native.name} did not confirm model "${modelId}" after session/set_model.`,
+            "uncertain",
+            false,
+            "session/set_model"
+          );
+        }
+        const conflicting = waiter.updates.find((u) => u.modelValue !== null && u.modelValue !== modelId);
+        if (conflicting) {
+          throw new AcpError(
+            `${this.native.name} reported conflicting config model "${conflicting.modelValue}" instead of "${modelId}".`,
+            "uncertain",
+            false,
+            "session/set_model"
+          );
+        }
+        return;
+      }
+
+      // Antigravity returns `{}` and proves the switch via a fresh post-write
+      // session-scoped `config_option_update` naming BOTH model and thought_level.
+      const matchesUpdate = (u: ParsedConfigValues): "match" | "mismatch" | "incomplete" => {
+        if (u.modelValue === null) return "incomplete";
+        if (agyExpected!.thoughtLevel !== null && u.thoughtLevelValue === null) return "incomplete";
+        if (u.modelValue !== agyExpected!.baseModel) return "mismatch";
+        if (agyExpected!.thoughtLevel !== null && u.thoughtLevelValue !== agyExpected!.thoughtLevel) return "mismatch";
+        return "match";
+      };
+      const checkBuffered = (): "match" | "mismatch" | null => {
+        for (const u of waiter.updates) {
+          const verdict = matchesUpdate(u);
+          if (verdict === "match" || verdict === "mismatch") return verdict;
+        }
+        return null;
+      };
+      let verdict = checkBuffered();
+      const postRpcGraceMs = Math.min(2_000, Math.max(50, deadline - Date.now()));
+      if (verdict === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            waiter.notify = undefined;
+            resolve();
+          }, postRpcGraceMs);
+          waiter.notify = () => {
+            verdict = checkBuffered();
+            if (verdict !== null) {
+              clearTimeout(timer);
+              waiter.notify = undefined;
+              resolve();
+            }
+          };
+        });
+        verdict = checkBuffered();
+      }
+      if (verdict !== "match") {
+        const last = waiter.updates[waiter.updates.length - 1];
+        const detail = last
+          ? `reported model=${last.modelValue ?? "none"}, thought_level=${last.thoughtLevelValue ?? "none"}`
+          : "sent no post-write config_option_update confirmation";
+        throw new AcpError(
+          `Antigravity did not confirm "${modelId}" (${detail}).`,
+          "uncertain",
+          false,
+          "session/set_model"
+        );
+      }
+    } finally {
+      if (this.activeModelWaiter === waiter) this.activeModelWaiter = null;
+    }
+  }
+
+  async initialize(
+    cwd: string,
+    resume: string | undefined,
+    timeout: number,
+    startupModel?: AcpStartupModelSpec
+  ): Promise<void> {
     const initialized = await this.rpc.request("initialize", {
       protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "talking_stick_server", version: "0" }
     }, timeout);
@@ -87,6 +288,138 @@ export class AcpWorkerHandle implements WorkerHandle {
     }
     this.session = session;
     this.emit({ type: "session", session_id: this.session });
+
+    if (!this.native.modelProtocol) return;
+
+    this.recordConfigOptions(result.configOptions);
+    const modelsObj = acpObject(result.models);
+    const initModelState = acpObject(acpObject(initialized._meta).modelState);
+    const available = parseAcpAvailableModels(modelsObj.availableModels);
+    const observedCurrent = typeof modelsObj.currentModelId === "string" && modelsObj.currentModelId.trim()
+      ? modelsObj.currentModelId.trim()
+      : null;
+
+    // Default provenance: NEVER derive default from a resumed session's currentModelId!
+    // Grok advertises the harness default in initialize._meta.modelState.currentModelId;
+    // Antigravity only proves its default on a fresh session/new (which carries no model flag).
+    let candidateDefault: string | null = null;
+    if (this.native.modelProtocol === "grok") {
+      const initDefault = typeof initModelState.currentModelId === "string" && initModelState.currentModelId.trim()
+        ? initModelState.currentModelId.trim()
+        : null;
+      candidateDefault = initDefault ?? (!resume ? observedCurrent : null);
+    } else if (!resume) {
+      candidateDefault = observedCurrent;
+    }
+    const verifiedDefault = candidateDefault && available.some((entry) => entry.id === candidateDefault)
+      ? candidateDefault
+      : null;
+    const catalog: WorkerModelCatalog = {
+      models: available.map((entry) => (verifiedDefault === entry.id ? { ...entry, is_default: true } : entry)),
+      default_model: verifiedDefault,
+      ...(verifiedDefault ? { default_pinned: true } : {}),
+      fetched_at: new Date().toISOString()
+    };
+    this.catalog = catalog;
+    // Always publish the current generation's catalog (even when empty) so restarts
+    // never inherit stale choices from an earlier generation.
+    this.emit({ type: "model", catalog });
+
+    // Startup model enforcement:
+    // 1. Explicit startup override (restart_same_session / restart_fresh explicit / stopped next_start)
+    // 2. Explicit fresh-session reset (overrideReset && !overrideModel): ZERO set_model write, observe session/new only
+    // 3. Ordinary pinned start or pinned resume whose observed model differs from spec.model
+    // 4. Ordinary unpinned start or unpinned resume: ZERO set_model write
+    const explicitOverride = startupModel?.overrideModel;
+    const isFreshReset = Boolean(startupModel?.overrideReset && !explicitOverride);
+    const targetToEnforce = explicitOverride
+      ?? (!isFreshReset && catalog.models.length > 0 && startupModel?.configuredModel && (!resume || observedCurrent !== startupModel.configuredModel)
+        ? startupModel.configuredModel
+        : undefined);
+
+    if (targetToEnforce !== undefined) {
+      if (catalog.models.length === 0 || !catalog.models.some((entry) => entry.id === targetToEnforce)) {
+        throw new StartProtocolError(
+          `Model "${targetToEnforce}" is not in ${this.native.name}'s live model list.`,
+          { method: "session/set_model", phase: "rejected" }
+        );
+      }
+      if (explicitOverride && startupModel?.expectedResolved && targetToEnforce !== startupModel.expectedResolved) {
+        throw new StartProtocolError(
+          `${this.native.name} model "${targetToEnforce}" does not match expected ${startupModel.expectedResolved}; retry to confirm.`,
+          { method: "session/set_model", phase: "rejected" }
+        );
+      }
+      try {
+        await this.executeSetModel(targetToEnforce, timeout);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : `${this.native.name} did not confirm the requested startup model.`;
+        throw new StartProtocolError(message, {
+          method: "session/set_model",
+          phase: error instanceof AcpError ? error.phase : "rejected"
+        });
+      }
+      this.emit({ type: "model", thread_model: targetToEnforce, thread_model_source: "observed" });
+    } else if (observedCurrent) {
+      this.emit({ type: "model", thread_model: observedCurrent, thread_model_source: "observed" });
+    }
+  }
+
+  async setModel(input: { model: string | null; expectedResolved?: string | null }): Promise<
+    | { status: "applied"; model: string }
+    | { status: "busy"; error?: string }
+    | { status: "rejected"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
+    | { status: "uncertain"; error: string; quarantine?: "protocol_error" | "wrong_auth_mode" }
+  > {
+    if (!this.native.modelProtocol) {
+      return { status: "rejected", error: `${this.native.name} does not support live model switching.` };
+    }
+    if (
+      this.turn || this.terminal || this.quarantined ||
+      !this.session || this.pendingCancelWrite !== null || this.pendingModelWrite !== null
+    ) {
+      return { status: "busy", error: `${this.native.name} worker is not idle for a live model switch.` };
+    }
+    const catalog = this.catalog;
+    if (!catalog || catalog.models.length === 0) {
+      return { status: "rejected", error: `${this.native.name} live model list is unavailable.` };
+    }
+    const targetId = input.model === null ? catalog.default_model : input.model;
+    if (!targetId || !catalog.models.some((entry) => entry.id === targetId)) {
+      return {
+        status: "rejected",
+        error: input.model === null
+          ? `Cannot reset to default until ${this.native.name}'s default model is verified in its live catalog.`
+          : `Model "${targetId}" is not in ${this.native.name}'s live model list.`
+      };
+    }
+    if (input.expectedResolved && targetId !== input.expectedResolved) {
+      return {
+        status: "rejected",
+        error: `${this.native.name} model changed from ${input.expectedResolved} to ${targetId} before applying; retry to confirm.`
+      };
+    }
+
+    let releaseWrite!: () => void;
+    const writePromise = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    this.pendingModelWrite = writePromise;
+    try {
+      await this.executeSetModel(targetId, this.native.requestTimeoutMs ?? 10_000);
+      this.emit({ type: "model", thread_model: targetId, thread_model_source: "observed" });
+      return { status: "applied", model: targetId };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : `${this.native.name} model switch failed.`;
+      if (error instanceof AcpError && (error.phase === "unsent" || error.phase === "rejected")) {
+        return { status: "rejected", error: message };
+      }
+      // Timeout, transport drop, `{}` with no fresh proof, or mismatched proof:
+      // quarantine handle so late notifications cannot prove a later request.
+      this.quarantined = true;
+      return { status: "uncertain", error: message, quarantine: "protocol_error" };
+    } finally {
+      if (this.pendingModelWrite === writePromise) this.pendingModelWrite = null;
+      releaseWrite();
+    }
   }
 
   receive(line: string): void {
@@ -110,6 +443,13 @@ export class AcpWorkerHandle implements WorkerHandle {
     if (message.method === "session/update") {
       const update = acpObject(params.update);
       const kind = update.sessionUpdate;
+      if (params.sessionId === this.session && kind === "config_option_update" && Array.isArray(update.configOptions)) {
+        const parsed = this.recordConfigOptions(update.configOptions);
+        if (!this.quarantined && this.activeModelWaiter) {
+          this.activeModelWaiter.updates.push(parsed);
+          this.activeModelWaiter.notify?.();
+        }
+      }
       const turn = this.turn;
       if (params.sessionId !== this.session || !turn) return;
       // Metadata must not prove a turn started, yet it still proves the session is alive.
@@ -209,7 +549,10 @@ export class AcpWorkerHandle implements WorkerHandle {
   }
 
   submit(input: Parameters<WorkerHandle["submit"]>[0]): Promise<InputOutcome> {
-    if (input.mode !== "start_turn" || this.turn || !this.session || this.terminal || this.pendingCancelWrite !== null) {
+    if (
+      input.mode !== "start_turn" || this.turn || !this.session || this.terminal ||
+      this.quarantined || this.pendingCancelWrite !== null || this.pendingModelWrite !== null
+    ) {
       return Promise.resolve("rejected");
     }
     const turn: Turn = { id: input.input_id, inputId: input.input_id, started: false, seenTools: new Set(), waiters: [] };

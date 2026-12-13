@@ -12,7 +12,7 @@ import { readServerOwnerLock } from "../server/daemon.js";
 import { systemProcessLiveness } from "../server/run.js";
 import { inspectServerState } from "../server/root.js";
 import { ARCHIVED_ROOM_WORKER_REASON } from "../server/worker-control.js";
-import { requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
+import { modelUpgradeMessage, requestWorkerModelChange, requiredModelCapability, type WorkerModelActionMode } from "../server/worker-model.js";
 import { readPortalSnapshot } from "../portal-model.js";
 import { collectProfileGarbage } from "../profile-gc.js";
 import { formatProfileGc } from "./gc.js";
@@ -2817,11 +2817,7 @@ export async function runChatSession(
         const requiredCap = requiredModelCapability(target.harness);
         if (typeof owner === "object" && systemProcessLiveness()(owner.pid, owner.process_started_at) === "alive" &&
             !(owner.capabilities ?? []).includes(requiredCap)) {
-          print(target.harness === "claude"
-            ? "! Restart the rooms server to enable live Claude model switching."
-            : target.harness === "opencode"
-              ? "! Restart the rooms server to enable live OpenCode model switching."
-              : "! Restart the rooms server to enable live worker model switching.");
+          print(`! ${modelUpgradeMessage(target.harness)}`);
           return;
         }
         const fence = target.model?.fence;

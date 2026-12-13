@@ -27,6 +27,8 @@ export interface WorkerModelCatalog {
    * Never sent directly as a Claude specifier (Claude resets use literal "default").
    */
   default_model: string | null;
+  /** True when resetting to default pins the thread to the concrete default model id (no native "default" reset control). */
+  default_pinned?: boolean;
   /** Normalized default variant when the harness scopes model identity by variant. */
   default_variant?: string | null;
   /** Providers allowed by the current running generation's policy (e.g. OpenCode OAuth provider policy). */

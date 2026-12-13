@@ -6070,3 +6070,119 @@ test("Orrery respects explicit applies timing field, enforces per-choice applies
   expect(t.byKey("member-model:opencode:1a2b9f00:confirm")).toBeUndefined();
   expect(t.calls).toHaveLength(0);
 });
+
+test("Orrery discloses pinned ACP defaults for Grok and Antigravity, renders compound thinking labels, and hides unproved resumed defaults", async () => {
+  const grokModel = {
+    worker_id: "w-grok",
+    configured: null,
+    thread: "grok-4.7",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: "grok-4.7",
+    default_pinned: true,
+    choices: [
+      { id: "grok-4.7", label: "Grok 4.7", resolved_model: "grok-4.7", is_default: true },
+      { id: "grok-4.6", label: "Grok 4.6", resolved_model: "grok-4.6" }
+    ],
+    catalog_fetched_at: "2026-12-13T07:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "now", label: "Now", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", applies: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: {
+      request_id: "req-grok-reset",
+      revision: 1,
+      mode: "next_turn",
+      requested_model: null,
+      target_model: "grok-4.7",
+      expected_resolved_model: "grok-4.7",
+      previous_model: "grok-4.6",
+      status: "applying",
+      applying_phase: "control",
+      applied_evidence: null,
+      error: null,
+      requested_at: "2026-12-13T07:01:00.000Z",
+      updated_at: "2026-12-13T07:01:00.000Z"
+    },
+    fence: "fence-grok-1",
+    revision: 1
+  };
+  const agyModel = {
+    worker_id: "w-agy",
+    configured: "gemini-4-neon-high",
+    thread: "gemini-4-neon-high",
+    thread_source: "observed",
+    last_turn: null,
+    last_turn_source: null,
+    default_model: null,
+    choices: [
+      { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", resolved_model: "gemini-4-neon-high" },
+      { id: "gemini-4-carbon-medium", label: "Gemini 4 Carbon (Medium)", resolved_model: "gemini-4-carbon-medium" }
+    ],
+    catalog_fetched_at: "2026-12-13T07:00:00.000Z",
+    supported: true,
+    unsupported_reason: null,
+    modes: [
+      { mode: "next_turn", applies: "now", label: "Now", timing: "Changes the thread now", continuity: "same session · no restart", enabled: true, reason: null, requires_confirmation: false, warning: null },
+      { mode: "restart_same_session", applies: "restart_same_session", label: "Restart (same session)", timing: "Graceful restart now", continuity: "Keeps this conversation and queued work", enabled: true, reason: null, requires_confirmation: true, warning: null },
+      { mode: "restart_fresh", applies: "restart_fresh", label: "New session", timing: "Restart into a new session now", continuity: "Starts a brand-new conversation", enabled: true, reason: null, requires_confirmation: true, warning: "Starts a brand-new conversation and clears prior session context." }
+    ],
+    change: null,
+    fence: "fence-agy-1",
+    revision: 1
+  };
+
+  const snapshot = fixtureSnapshot();
+  const baseRoom = snapshot.rooms[0]!;
+  snapshot.rooms[0] = {
+    ...baseRoom,
+    agents: [
+      ...baseRoom.agents.filter((a: Record<string, unknown>) => a.id !== "claude:1a2b9f00"),
+      { ...baseRoom.agents[0]!, id: "grok:1111aaaa", harness: "grok", display_name: "grok", worker_id: "w-grok", model: grokModel },
+      { ...baseRoom.agents[0]!, id: "agy:2222bbbb", harness: "antigravity", display_name: "agy", worker_id: "w-agy", model: agyModel }
+    ]
+  } as typeof baseRoom;
+
+  const t = await themeWithActions({ snapshot, actions: () => [...FULL_CATALOGUE(), { name: "worker.set_model", confirm: false }] });
+  await t.click(t.byKey("room:room-a")!);
+  t.type("Keep ACP draft");
+
+  // 1. Grok card: pinned default disclosed in both dropdown and applying banner, immediate "Apply now" timing, honest Last turn.
+  await t.click(t.byKey("member:grok:1111aaaa")!);
+  const detailTextGrok = t.dom.byId.get("sheet-body")!.textContent;
+  expect(detailTextGrok).toContain("Applying: default (grok-4.7 · pinned) (applying now)");
+  expect(detailTextGrok).toContain("Changes the thread now · same session · no restart");
+  expect(detailTextGrok).toContain("none observed yet");
+  const grokSelect = t.byKey("member-model:grok:1111aaaa:model")!;
+  expect(grokSelect.children.map((o: any) => o._text)).toContain("Harness default (grok-4.7 · pinned)");
+  expect(t.byKey("member-model:grok:1111aaaa:apply")!._text).toBe("Apply now");
+  expect(t.body.value).toBe("Keep ACP draft");
+
+  // 2. Resumed Antigravity card (default_model: null): hides default option, shows compound model+thinking label, dispatches exact id.
+  await t.click(t.byKey("member:agy:2222bbbb")!);
+  const agySelect = t.byKey("member-model:agy:2222bbbb:model")!;
+  const agyLabels = agySelect.children.map((o: any) => o._text);
+  expect(agyLabels.some((l: string) => l.includes("Harness default"))).toBe(false);
+  expect(agyLabels).toContain("Gemini 4 Carbon (Medium)");
+  agySelect.value = "gemini-4-carbon-medium";
+  t.fire(agySelect, "change", {});
+  await sleep(10);
+  expect(t.byKey("member-model:agy:2222bbbb:apply")!._text).toBe("Apply now");
+  await t.click(t.byKey("member-model:agy:2222bbbb:apply")!);
+  expect(t.calls).toEqual([{
+    name: "worker.set_model",
+    args: {
+      worker_id: "w-agy",
+      room_id: "room-a",
+      fence: "fence-agy-1",
+      model: "gemini-4-carbon-medium",
+      mode: "next_turn"
+    },
+    options: { confirmed: false }
+  }]);
+  expect(t.body.value).toBe("Keep ACP draft");
+});

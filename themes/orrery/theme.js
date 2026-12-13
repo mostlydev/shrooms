@@ -5022,7 +5022,7 @@
       var statusRow = el("div", statusCls);
       var resolvedNote = change.expected_resolved_model || change.target_model || null;
       var targetLabel = change.requested_model ? str(change.requested_model)
-        : "default" + (resolvedNote ? " (" + str(resolvedNote) + ")" : "");
+        : "default" + (resolvedNote ? " (" + str(resolvedNote) + (model.default_pinned ? " · pinned" : "") + ")" : "");
       var applyingLabel = change.mode === "restart_fresh" ? "new session"
         : change.mode === "restart_same_session" ? "same session"
         : change.applying_phase === "control" ? "applying now" : "current turn";
@@ -5202,7 +5202,7 @@
         modelSelect.appendChild(chooseOpt);
       }
       if (currentDefault) {
-        var defOpt = el("option", null, "Harness default (" + currentDefault + ")");
+        var defOpt = el("option", null, "Harness default (" + currentDefault + (model.default_pinned ? " · pinned" : "") + ")");
         defOpt.value = MODEL_DEFAULT_VALUE;
         modelSelect.appendChild(defOpt);
       }

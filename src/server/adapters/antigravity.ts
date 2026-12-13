@@ -67,7 +67,14 @@ export class AntigravityAdapter implements HarnessAdapter {
   constructor(private readonly options: AntigravityAdapterOptions = {}) {}
   capabilities(): Capabilities {
     const supported = process.platform !== "win32";
-    return { prompt: supported, steer: false, resume: supported, interrupt: supported, approvals: supported };
+    return {
+      prompt: supported,
+      steer: false,
+      resume: supported,
+      interrupt: supported,
+      approvals: supported,
+      ...(supported ? { model_switch: "next_turn" as const } : {})
+    };
   }
 
   async start(spec: WorkerSpec, generation: number, onSpawn: (child: SpawnedProcess) => void,
@@ -85,7 +92,8 @@ export class AntigravityAdapter implements HarnessAdapter {
     if (evidence) env.TT_SERVER_PROCESS_FILE = evidence.file;
     const handle = new AcpWorkerHandle(generation, {
       name: "Antigravity", resumeEchoesSession: true, journalPermissions: true,
-      requestTimeoutMs: this.options.requestTimeoutMs
+      requestTimeoutMs: this.options.requestTimeoutMs,
+      modelProtocol: "antigravity"
     });
     try {
       const child = await spawnManagedProcess({
@@ -107,7 +115,12 @@ export class AntigravityAdapter implements HarnessAdapter {
         onOverflow: () => handle.fail({ type: "overflow" })
       });
       handle.attach(child);
-      await handle.initialize(spec.cwd, spec.resume_session_id, this.options.startTimeoutMs ?? 15_000);
+      await handle.initialize(spec.cwd, spec.resume_session_id, this.options.startTimeoutMs ?? 15_000, {
+        configuredModel: spec.model,
+        overrideModel: spec.model_override,
+        overrideReset: spec.model_override_reset,
+        expectedResolved: spec.expected_resolved_model
+      });
       if (signal?.aborted) throw new Error("Antigravity start aborted.");
       return handle;
     } catch (error) {

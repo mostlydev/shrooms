@@ -36,6 +36,8 @@ export interface WorkerModelSnapshot {
   last_turn: string | null;
   last_turn_source: "observed" | "rerouted" | null;
   default_model: string | null;
+  /** True when resetting to default sends the concrete default model id and pins the thread to it. */
+  default_pinned?: boolean;
   choices: WorkerModelOption[];
   catalog_fetched_at: string | null;
   supported: boolean;
@@ -59,6 +61,7 @@ export function catalogBindingDigest(catalog: WorkerModelCatalog | null | undefi
   if (!catalog) return null;
   const payload = JSON.stringify([
     catalog.default_model ?? null,
+    Boolean(catalog.default_pinned),
     catalog.default_variant ?? null,
     catalog.allowed_providers ? [...catalog.allowed_providers].sort() : null,
     catalog.models.map((entry) => [
@@ -127,17 +130,39 @@ export function opencodeModelSwitchingSupported(): boolean {
   return process.platform === "darwin" || process.platform === "linux";
 }
 
+export function grokModelSwitchingSupported(): boolean {
+  return process.platform !== "win32";
+}
+
+export function antigravityModelSwitchingSupported(): boolean {
+  return process.platform !== "win32";
+}
+
 export function workerModelSwitchingSupported(harness: Harness): boolean {
   if (harness === "codex") return codexModelSwitchingSupported();
   if (harness === "claude") return claudeModelSwitchingSupported();
   if (harness === "opencode") return opencodeModelSwitchingSupported();
+  if (harness === "grok") return grokModelSwitchingSupported();
+  if (harness === "antigravity") return antigravityModelSwitchingSupported();
   return false;
 }
 
-export function requiredModelCapability(harness: string): "worker_model" | "worker_model_claude" | "worker_model_opencode" {
+export function requiredModelCapability(
+  harness: string
+): "worker_model" | "worker_model_claude" | "worker_model_opencode" | "worker_model_grok" | "worker_model_antigravity" {
   if (harness === "claude") return "worker_model_claude";
   if (harness === "opencode") return "worker_model_opencode";
+  if (harness === "grok") return "worker_model_grok";
+  if (harness === "antigravity") return "worker_model_antigravity";
   return "worker_model";
+}
+
+export function modelUpgradeMessage(harness: string | null | undefined): string {
+  if (harness === "claude") return "Restart the rooms server to enable live Claude model switching.";
+  if (harness === "opencode") return "Restart the rooms server to enable live OpenCode model switching.";
+  if (harness === "grok") return "Restart the rooms server to enable live Grok model switching.";
+  if (harness === "antigravity") return "Restart the rooms server to enable live Antigravity model switching.";
+  return "Restart the rooms server to enable live worker model switching.";
 }
 
 /** Extracts the provider prefix from a `providerID/modelID` identifier, or null if not provider-scoped. */
@@ -228,9 +253,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
       choices: catalog?.models ?? [],
       catalog_fetched_at: catalog?.fetched_at ?? null,
       supported: false,
-      unsupported_reason: (input.harness === "codex" || input.harness === "claude" || input.harness === "opencode")
-        ? `Managed ${label} model switching is unavailable on this platform.`
-        : `Live model switching for ${label} is not supported yet.`,
+      unsupported_reason: `Managed ${label} model switching is unavailable on this platform.`,
       modes: [],
       change: input.model_change,
       fence,
@@ -254,7 +277,12 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
   const freshReason = globalBlock
     ?? (!running ? "Worker is not running. Use next start instead." : null);
 
-  const immediateHarness = input.harness === "claude" || input.harness === "opencode";
+  const immediateHarness = input.harness === "claude" || input.harness === "opencode" ||
+    input.harness === "grok" || input.harness === "antigravity";
+  const defaultPinned = Boolean(
+    catalog?.default_model &&
+    (catalog.default_pinned || input.harness === "grok" || input.harness === "antigravity")
+  );
   const modes: WorkerModelModeOption[] = [
     {
       mode: "next_turn",
@@ -301,6 +329,7 @@ export function buildWorkerModelSnapshot(input: WorkerModelSnapshotInput): Worke
     last_turn,
     last_turn_source,
     default_model: catalog?.default_model ?? null,
+    ...(defaultPinned ? { default_pinned: true } : {}),
     choices: catalog?.models ?? [],
     catalog_fetched_at: catalog?.fetched_at ?? null,
     supported: true,
@@ -378,9 +407,7 @@ export function requestWorkerModelChange(
     const spec = JSON.parse(worker.spec_json) as WorkerSpec;
     if (!workerModelSwitchingSupported(spec.harness)) {
       const label = HARNESS_LABELS[spec.harness] ?? spec.harness;
-      throw new ProtocolError("unsupported", (spec.harness === "codex" || spec.harness === "claude" || spec.harness === "opencode")
-        ? `Managed ${label} model switching is unavailable on this platform.`
-        : `Live model switching for ${label} is not supported yet.`);
+      throw new ProtocolError("unsupported", `Managed ${label} model switching is unavailable on this platform.`);
     }
 
     input.roomCheck?.(spec.cwd);
@@ -500,8 +527,11 @@ export function requestWorkerModelChange(
       targetModel = entry.id;
       expectedResolvedModel = entry.resolved_model ?? entry.id;
     } else {
-      // Never reset without verifying the harness's effective default. For Claude and OpenCode,
-      // even fresh restarts require a proved default because startup revalidates the route.
+      // Never reset without verifying the harness's effective default on any path that
+      // writes an explicit model id. For Claude and OpenCode, even fresh restarts require
+      // a proved default because startup revalidates the route. For ACP (Grok/Antigravity),
+      // restart_fresh may clear spec.model without a wire write (and without claiming a thread model).
+      const isAcp = spec.harness === "grok" || spec.harness === "antigravity";
       const effectiveDefault = catalog?.default_model ?? null;
       if (!effectiveDefault && (spec.harness === "claude" || spec.harness === "opencode" || input.mode !== "restart_fresh")) {
         throw new ProtocolError(
@@ -512,6 +542,14 @@ export function requestWorkerModelChange(
       const defaultEntry = effectiveDefault
         ? (catalog?.models.find((item) => item.id === effectiveDefault) ?? null)
         : null;
+      if (isAcp && input.mode !== "restart_fresh") {
+        if (!catalog || catalog.models.length === 0 || !defaultEntry) {
+          throw new ProtocolError(
+            "invalid_input",
+            `Cannot reset to default until the verified ${label} default model is present in the live model list.`
+          );
+        }
+      }
       const badDefaultVariant = unsupportedModelVariant(catalog?.default_variant) ?? unsupportedModelVariant(defaultEntry?.variant);
       if (badDefaultVariant !== null) {
         throw new ProtocolError(
@@ -536,10 +574,16 @@ export function requestWorkerModelChange(
           }
         }
       }
-      // Codex and OpenCode send the proved default route explicitly;
-      // Claude has a verified native "default" reset control that clears the pinned model.
-      targetModel = spec.harness === "claude" ? null : effectiveDefault;
-      expectedResolvedModel = effectiveDefault;
+      // Claude has a verified native "default" reset control that clears the pinned model;
+      // ACP restart_fresh clears spec.model with zero wire write (no guessed specifier);
+      // Codex, OpenCode, and non-fresh ACP resets send the proved concrete default id.
+      if (spec.harness === "claude" || (isAcp && input.mode === "restart_fresh")) {
+        targetModel = null;
+        expectedResolvedModel = spec.harness === "claude" ? effectiveDefault : null;
+      } else {
+        targetModel = effectiveDefault;
+        expectedResolvedModel = effectiveDefault;
+      }
     }
 
     // Preserve the original baseline when replacing an unapplied queued or failed change
@@ -617,7 +661,7 @@ export function requestWorkerModelChange(
       harness: spec.harness,
       mode: input.mode,
       running,
-      applies_immediately: (spec.harness === "claude" || spec.harness === "opencode") && input.mode === "next_turn" && running,
+      applies_immediately: (spec.harness === "claude" || spec.harness === "opencode" || spec.harness === "grok" || spec.harness === "antigravity") && input.mode === "next_turn" && running,
       change,
       configured_model: nextSpec.model ?? null,
       desired_version: nextDesiredVersion,

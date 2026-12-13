@@ -25,6 +25,13 @@ trace({
   configCopied: home ? fs.existsSync(path.join(home, "config.toml")) : false,
 });
 const respond = (id, result) => out({ jsonrpc: "2.0", id, result });
+const modelPersistFile = process.env.FIXTURE_MODEL_PERSIST;
+const fixtureModels = process.env.FIXTURE_MODELS ? JSON.parse(process.env.FIXTURE_MODELS) : null;
+const fixtureDefaultModel = process.env.FIXTURE_DEFAULT_MODEL ?? null;
+let currentModel = (modelPersistFile && fs.existsSync(modelPersistFile))
+  ? fs.readFileSync(modelPersistFile, "utf8").trim()
+  : (fixtureDefaultModel ?? fixtureModels?.[0]?.modelId ?? null);
+const saveModel = () => { if (modelPersistFile && currentModel) fs.writeFileSync(modelPersistFile, currentModel); };
 let pending;
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   let message;
@@ -48,21 +55,79 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   }
   if (message.method === "initialize") {
     out({ jsonrpc: "2.0", method: "session/update", params: { phase: "init" } });
-    respond(message.id, { protocolVersion: 1 });
+    const initMeta = fixtureModels && process.env.FIXTURE_OMIT_INIT_DEFAULT !== "1"
+      ? { _meta: { modelState: { currentModelId: fixtureDefaultModel ?? fixtureModels[0]?.modelId, availableModels: fixtureModels } } }
+      : {};
+    respond(message.id, { protocolVersion: 1, ...initMeta });
     return;
   }
   if (message.method === "session/new") {
     out({ jsonrpc: "2.0", method: "session/update", params: { phase: "new" } });
     if (mode === "no-session") { respond(message.id, {}); return; }
-    respond(message.id, { sessionId: "grok-session-1" });
+    const newModels = fixtureModels && process.env.FIXTURE_OMIT_NEW_MODELS !== "1"
+      ? {
+          models: {
+            ...(process.env.FIXTURE_OMIT_CURRENT_MODEL === "1" ? {} : { currentModelId: fixtureDefaultModel ?? fixtureModels[0]?.modelId }),
+            availableModels: fixtureModels
+          }
+        }
+      : {};
+    currentModel = fixtureDefaultModel ?? fixtureModels?.[0]?.modelId ?? null;
+    saveModel();
+    respond(message.id, { sessionId: process.env.FIXTURE_SESSION_ID ?? "grok-session-1", ...newModels });
     if (mode === "server-request") {
       out({ jsonrpc: "2.0", id: 900, method: "fs/readTextFile", params: { path: "secret" } });
     }
     return;
   }
   if (message.method === "session/resume") {
-    if (message.params.sessionId === "grok-session-1") respond(message.id, {});
-    else out({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown session" } });
+    const expectedSid = process.env.FIXTURE_SESSION_ID ?? "grok-session-1";
+    if (message.params.sessionId === expectedSid) {
+      const resumeModels = fixtureModels
+        ? { models: { currentModelId: currentModel, availableModels: fixtureModels } }
+        : {};
+      respond(message.id, resumeModels);
+    } else out({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "unknown session" } });
+    return;
+  }
+  if (message.method === "session/set_model") {
+    const target = message.params?.modelId;
+    const finishSet = () => {
+      if (process.env.FIXTURE_SET_MODEL_HANG === "1") return;
+      if (process.env.FIXTURE_SET_MODEL_EMPTY_ACK === "1") {
+        respond(message.id, {});
+        return;
+      }
+      if (process.env.FIXTURE_SET_MODEL_REJECT === "1" || (fixtureModels && !fixtureModels.some((m) => m.modelId === target))) {
+        out({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "Invalid params", data: "unknown model id" } });
+        return;
+      }
+      currentModel = target;
+      saveModel();
+      out({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: message.params.sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [{ id: "model", category: "model", type: "select", currentValue: target }]
+          }
+        }
+      });
+      respond(message.id, { _meta: { model: { Ok: target } } });
+    };
+    const gate = process.env.FIXTURE_SET_MODEL_GATE;
+    if (gate && !fs.existsSync(gate)) {
+      const poll = setInterval(() => {
+        if (fs.existsSync(gate)) {
+          clearInterval(poll);
+          finishSet();
+        }
+      }, 15);
+      return;
+    }
+    finishSet();
     return;
   }
   if (message.method === "session/prompt") {
@@ -95,6 +160,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (message.method === "session/list") {
-    respond(message.id, mode === "missing-session" ? { sessions: [] } : mode === "wrong-session" ? { sessions: [{ sessionId: "some-other-session" }] } : { sessions: [{ sessionId: "grok-session-1" }] });
+    const expectedSid = process.env.FIXTURE_SESSION_ID ?? "grok-session-1";
+    respond(message.id, mode === "missing-session" ? { sessions: [] } : mode === "wrong-session" ? { sessions: [{ sessionId: "some-other-session" }] } : { sessions: [{ sessionId: expectedSid }] });
   }
 }).on("close", () => process.exit(0));
