@@ -7193,3 +7193,143 @@ test("G51 Regions camera restores and persists per world_id via Portal.preferenc
   expect(savedAfterPan).toBeDefined();
   expect(savedAfterPan).not.toBe(savedAfterZoomOut);
 });
+
+test("G50 Focus-by-default, non-destructive selection framing, inline + and keeper sheet fallback, Map traffic retention, and narrow breakpoint", async () => {
+  const base = fixtureSnapshot();
+  const eastInbox = "e".repeat(64);
+  const westInbox = "w".repeat(64);
+  const makeG50WorldSnap = () => ({
+    ...base,
+    keepers: [
+      { ...base.keepers[0]!, alias: "west-keeper", inbox: westInbox },
+      { ...base.keepers[0]!, alias: "east-keeper", inbox: eastInbox }
+    ],
+    rooms: [
+      { ...base.rooms[0]!, id: "room-west", name: "cedar", keeper: "west-keeper" },
+      { ...base.rooms[0]!, id: "room-east", name: "maple", keeper: "east-keeper" },
+      { ...base.rooms[1]!, id: "room-free", name: "meadow", keeper: null }
+    ],
+    world: {
+      world_id: "g50world1",
+      layout_version: 1,
+      terrain_seed: "seed-g50",
+      topology_revision: 1,
+      patches: [
+        { key: westInbox, kind: "keeper", alias: "west-keeper", x: -420, y: -60, radius: 136, version: 1 },
+        { key: eastInbox, kind: "keeper", alias: "east-keeper", x: 480, y: -20, radius: 136, version: 1 },
+        { key: "unassigned", kind: "unassigned", alias: null, x: -240, y: 220, radius: 136, version: 1 }
+      ],
+      rooms: {
+        "room-west": { patch_key: westInbox, slot_index: 0, x: -520, y: -120, dx: -100, dy: -60 },
+        "room-east": { patch_key: eastInbox, slot_index: 0, x: 580, y: 40, dx: 100, dy: 60 },
+        "room-free": { patch_key: "unassigned", slot_index: 0, x: -240, y: 220, dx: 0, dy: 0 }
+      }
+    }
+  });
+
+  // 1. Inline + replaces phantom start slot, opens Start room without opening keeper sheet, and respects room.start authority.
+  const t = await themeWithActions({
+    snapshot: makeG50WorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: { "rooms.portal.pref.orrery.cam.g50world1": "0,0,0.95" },
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "keeper.message", confirm: false },
+      { name: "room.start", confirm: false }
+    ]
+  });
+  const stage = t.dom.byId.get("stage")!;
+  expect(findAll([stage], hasClass("room-start-orb"))).toHaveLength(0);
+  const inlineBtns = findAll([stage], hasClass("room-start-inline"));
+  expect(inlineBtns).toHaveLength(3); // west-keeper, east-keeper, No keeper
+  const eastInline = t.byKey("room-start:east-keeper")!;
+  expect(eastInline).toBeDefined();
+  await t.click(eastInline);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(findAll([t.dom.document.body], hasClass("room-start-panel")).some(n => !n.hidden)).toBe(true);
+  // Dismiss panel via Escape before testing framing.
+  for (const fn of t.dom.documentListeners.keydown ?? []) {
+    fn({ key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {} });
+  }
+
+  // 2. Pending debounced pan + open right-edge east-keeper + pagehide MUST NOT serialize temporary framing coordinates.
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 1, button: 0, clientX: 300, clientY: 300, target: stage });
+  for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 1, clientX: 340, clientY: 310, target: stage });
+  // Open east-keeper immediately before the 120ms save debounce expires.
+  await t.click(t.byKey("orbit:east-keeper")!);
+  const savedAfterOpen = t.storage.get("rooms.portal.pref.orrery.cam.g50world1")!;
+  expect(savedAfterOpen).toBeDefined();
+  expect(savedAfterOpen).not.toBe("0,0,0.95"); // flushed the user's pre-selection pan
+  // Keeper sheet exposes + Start room fallback bound to the same keeper.
+  const sheetStartBtn = t.byKey("keeper-start-room:east-keeper")!;
+  expect(sheetStartBtn).toBeDefined();
+  // Fire pagehide while framed -> stored camera must NOT change to temporary framed coordinates.
+  for (const fn of t.windowListeners.pagehide ?? []) fn();
+  expect(t.storage.get("rooms.portal.pref.orrery.cam.g50world1")).toBe(savedAfterOpen);
+
+  // 3. Rapid A -> B -> Room C (Focus by default!) -> Map tab -> Back restores exact saved user camera & keeps draft.
+  await t.click(t.byKey("orbit:west-keeper")!);
+  await t.click(t.byKey("room:room-east")!);
+  expect(t.dom.document.body.classList.contains("is-focused")).toBe(true);
+  expect(t.dom.document.body.classList.contains("map-open")).toBe(false);
+  expect(t.dom.byId.get("focus-layer")!.hidden).toBe(false);
+  expect(findAll([t.dom.byId.get("focus-layer")!], hasClass("focus-core"))).toHaveLength(1);
+  expect(findAll([t.dom.byId.get("focus-layer")!], hasClass("member-orb")).length).toBeGreaterThan(0);
+  expect(t.byKey("tab-map")!.textContent).toBe("Map");
+
+  // Type draft, switch to Map tab: draft persists, Map mode active, and traffic routes remain eligible while room is open.
+  t.type("Unsent G50 draft");
+  await t.click(t.byKey("tab-map")!);
+  expect(t.dom.document.body.classList.contains("map-open")).toBe(true);
+  expect(t.byKey("tab-map")!.textContent).toBe("Focus");
+  expect(t.body.value).toBe("Unsent G50 draft");
+
+  // Trigger a live authorized traffic event while room-east is open in Map mode -> packet animates on the map!
+  await t.pushFrame("traffic", {
+    item: {
+      id: "ka:501", event_seq: 501, route_kind: "keeper_ask", cursor: "501:keeper_ask:ka:501",
+      at: "2026-12-13T10:00:00Z", updated_at: "2026-12-13T10:00:00Z",
+      room_id: "room-east", event_type: "message_sent",
+      from: { kind: "keeper", inbox: westInbox, alias: "west-keeper", label: "west-keeper" },
+      to: { kind: "room", room_id: "room-east", label: "maple" },
+      actor: "west-keeper", summary: "Map-mode route", body: "Map-mode route",
+      delivery_state: "delivered", attempted_at: "2026-12-13T10:00:00Z", acknowledged_at: null,
+      request_id: "req-g50", routable: true, cross_group: true
+    },
+    animate: true
+  });
+  expect(findAll([t.dom.byId.get("traffic-layer")!], hasClass("traffic-packet")).length).toBeGreaterThanOrEqual(1);
+
+  // Back restores the original saved user camera (never overwritten by temporary selection framing).
+  await t.click(t.byKey("back")!);
+  expect(t.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(t.storage.get("rooms.portal.pref.orrery.cam.g50world1")).toBe(savedAfterOpen);
+
+  // 4. Narrow breakpoint (899px): Focus by default, Map tab present, Expand toggle present, draft survives.
+  const narrow = await themeWithActions({
+    snapshot: makeG50WorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 899,
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "keeper.message", confirm: false }
+    ]
+  });
+  // Without room.start in offered actions, BOTH inline + and Keeper sheet + Start room are absent.
+  expect(findAll([narrow.dom.byId.get("stage")!], hasClass("room-start-inline"))).toHaveLength(0);
+  await narrow.click(narrow.byKey("orbit:east-keeper")!);
+  expect(narrow.byKey("keeper-start-room:east-keeper")).toBeUndefined();
+  await narrow.click(narrow.byKey("room:room-east")!);
+  expect(narrow.dom.document.body.classList.contains("is-focused")).toBe(true);
+  expect(narrow.dom.document.body.classList.contains("map-open")).toBe(false);
+  expect(narrow.byKey("tab-map")!.textContent).toBe("Map");
+  expect(narrow.byKey("sheet-expand")!.textContent).toBe("Expand");
+  narrow.type("Narrow draft");
+  await narrow.click(narrow.byKey("sheet-expand")!);
+  expect(narrow.dom.document.body.classList.contains("sheet-expanded")).toBe(true);
+  expect(narrow.byKey("sheet-expand")!.textContent).toBe("Show room");
+  expect(narrow.body.value).toBe("Narrow draft");
+  await narrow.click(narrow.byKey("tab-map")!);
+  expect(narrow.dom.document.body.classList.contains("map-open")).toBe(true);
+  expect(narrow.dom.document.body.classList.contains("sheet-expanded")).toBe(false);
+  expect(narrow.byKey("tab-map")!.textContent).toBe("Focus");
+  expect(narrow.body.value).toBe("Narrow draft");
+});

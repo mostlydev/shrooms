@@ -2030,7 +2030,7 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
   z-index: var(--popover-z);
   pointer-events: none;
 }
-.fleet-overlays[hidden], body.is-focused .fleet-overlays { display: none; }
+.fleet-overlays[hidden], body.is-focused:not(.map-open) .fleet-overlays { display: none; }
 .fleet-overlays > .keeper-open-panel,
 .fleet-overlays > .archive-panel {
   position: absolute;
@@ -2928,9 +2928,19 @@ button.need-summary:hover .need-text { text-decoration: underline; text-underlin
 .room-tabs .reader-button:first-child { margin-right: 0; }
 .room-tabs .reader-button:last-child { margin-left: auto; }
 .room-sheet-tools:has(> :only-child[hidden]) { display: none; }
-@media (min-width: 900px) {
-  body.map-open .stage { opacity: 1; transform: none; filter: none; pointer-events: auto; }
-  body.map-open .focus-layer { display: none; }
+body.is-focused.map-open .stage,
+body.map-open .stage { display: block; opacity: 1; transform: none; filter: none; pointer-events: auto; }
+body.map-open .focus-layer { display: none; }
+@keyframes focus-zoom-in {
+  from { opacity: 0; transform: scale(0.32); }
+  to { opacity: 1; transform: scale(1); }
+}
+.focus-layer.is-entering {
+  transform-origin: var(--focus-origin-x, 50%) var(--focus-origin-y, 50%);
+  animation: focus-zoom-in 210ms cubic-bezier(0.2, 0.85, 0.25, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .focus-layer.is-entering { animation: none; }
 }
 .room-find {
   font-size: 12px;
@@ -2958,7 +2968,30 @@ body.has-world .orbit-group {
 body.has-world .orbit-group > .orbit-ring {
   display: none;
 }
+/* Anchor wrapper keeps the 20px keeper diamond centered at (cx, cy) so spokes meet it directly,
+   while placing the compact inline Start room (+) right beside the keeper name as one measured group. */
+body.has-world .orbit-anchor-stack {
+  position: absolute;
+  top: var(--center-y, 50%);
+  left: 50%;
+  z-index: 4;
+  pointer-events: none;
+}
+body.has-world .orbit-anchor-stack.is-keeper-anchor {
+  transform: translate(-50%, -10px);
+  display: inline-flex;
+  align-items: flex-end;
+}
+body.has-world .orbit-anchor-stack.is-unassigned-anchor {
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+}
 body.has-world .orbit-group .orbit-label.is-centered {
+  position: static;
+  top: auto;
+  left: auto;
+  transform: none;
   pointer-events: auto;
   flex-direction: column;
   align-items: center;
@@ -2973,14 +3006,78 @@ body.has-world .orbit-group .orbit-label.is-centered {
   border-radius: 10px;
   color: var(--patch-tone, var(--accent));
 }
-/* Align the exact center of the 20px keeper diamond (top: 10px) onto (cx, cy) so spokes meet the diamond directly. */
-body.has-world .orbit-group.is-keeper .orbit-label.is-centered {
-  transform: translate(-50%, -10px);
-}
 body.has-world .orbit-group.is-unassigned .orbit-label.is-centered {
   padding: 4px 8px;
   min-height: 32px;
-  transform: translate(-50%, -50%);
+}
+body.has-world .room-start-inline {
+  position: absolute;
+  pointer-events: auto;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(138, 179, 214, 0.42);
+  background: rgba(11, 22, 36, 0.92);
+  color: var(--patch-tone, #cfe6fa);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease, transform 140ms ease;
+}
+body.has-world .orbit-anchor-stack.is-keeper-anchor .room-start-inline[data-start-pos="right"],
+body.has-world .orbit-anchor-stack.is-keeper-anchor .room-start-inline:not([data-start-pos]) {
+  left: calc(100% + 4px);
+  bottom: 4px;
+}
+body.has-world .orbit-anchor-stack.is-keeper-anchor .room-start-inline[data-start-pos="left"] {
+  right: calc(100% + 4px);
+  bottom: 4px;
+}
+body.has-world .orbit-anchor-stack.is-keeper-anchor .room-start-inline[data-start-pos="bottom"] {
+  left: 50%;
+  top: calc(100% + 4px);
+  transform: translateX(-50%);
+}
+body.has-world .orbit-anchor-stack.is-keeper-anchor .room-start-inline[data-start-pos="top"] {
+  left: 50%;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%);
+}
+body.has-world .orbit-anchor-stack.is-unassigned-anchor .room-start-inline[data-start-pos="right"],
+body.has-world .orbit-anchor-stack.is-unassigned-anchor .room-start-inline:not([data-start-pos]) {
+  left: calc(100% + 4px);
+  top: 50%;
+  transform: translateY(-50%);
+}
+body.has-world .orbit-anchor-stack.is-unassigned-anchor .room-start-inline[data-start-pos="left"] {
+  right: calc(100% + 4px);
+  top: 50%;
+  transform: translateY(-50%);
+}
+body.has-world .orbit-anchor-stack.is-unassigned-anchor .room-start-inline[data-start-pos="bottom"] {
+  left: 50%;
+  top: calc(100% + 4px);
+  transform: translateX(-50%);
+}
+body.has-world .room-start-inline svg {
+  width: 12px;
+  height: 12px;
+}
+body.has-world .room-start-inline:is(:hover, :focus-visible, .is-open) {
+  border-color: var(--patch-tone, var(--accent));
+  background: rgba(20, 38, 60, 0.98);
+  color: #eef7ff;
+  outline: none;
+}
+body.has-world .room-start-inline:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.keeper-sheet-start {
+  margin-left: 4px;
 }
 body.has-world .orbit-group .orbit-label.is-centered:is(:hover, :focus-visible) {
   background: rgba(14, 28, 46, 0.56);
@@ -3098,12 +3195,57 @@ body.has-world .room-orb.is-region-cap .orb-label {
 body.has-world.is-zoom-overview .region-cap-count { font-size: 11px; }
 body.has-world.is-zoom-overview .region-diamond-wrap { width: 16px; height: 16px; }
 body.has-world.is-zoom-overview .region-diamond { width: 9px; height: 9px; }
-body.has-world.is-zoom-overview .orbit-group.is-keeper .orbit-label.is-centered { transform: translate(-50%, -8px); }
+body.has-world.is-zoom-overview .orbit-anchor-stack.is-keeper-anchor { transform: translate(-50%, -8px); }
+body.has-world.is-zoom-overview .room-start-inline { width: 20px; height: 20px; min-width: 20px; min-height: 20px; }
+body.has-world.is-zoom-overview .room-start-inline svg { width: 10px; height: 10px; }
 body.has-world.is-zoom-overview .orbit-group .orbit-label.is-centered .orbit-title { font-size: 11px; max-width: 96px; padding: 1px 4px; }
 body.has-world.is-zoom-overview .room-orb.is-region-cap .orb-label { font-size: 10px; max-width: 68px; padding: 0 4px; }
 body.has-world.is-zoom-overview .map-alert.is-region-alert:not(.at-edge) { width: 15px; height: 15px; min-width: 15px; min-height: 15px; }
 body.has-world.is-zoom-overview .map-alert.is-region-alert:not(.at-edge)::before { font-size: 9.5px; }
 body.has-world.is-zoom-far .room-orb.is-region-cap .orb-label { display: none; }
+body.has-world.is-zoom-far .room-start-inline { display: none; }
+@media (max-width: 899px) {
+  /* G50 narrow breakpoint: keep real Focus member targets or Map visible above the bottom sheet,
+     with an explicit Expand toggle for full-screen reading space. */
+  body.has-world.is-focused:not(.map-open):not(.sheet-expanded) .focus-layer {
+    display: block;
+    position: fixed;
+    top: var(--top-bar-h, 56px);
+    left: 0;
+    right: 0;
+    height: var(--focus-band-h, 38dvh);
+    z-index: var(--focus-z);
+  }
+  body.has-world.is-focused:not(.map-open):not(.sheet-expanded) .sheet {
+    top: calc(var(--top-bar-h, 56px) + var(--focus-band-h, 38dvh));
+    left: 0;
+    right: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 16px 16px 0 0;
+  }
+  body.has-world.map-open:not(.sheet-expanded) .sheet,
+  body.has-world.keeper-open:not(.sheet-expanded) .sheet {
+    top: 44dvh;
+    left: 0;
+    right: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 16px 16px 0 0;
+  }
+  body.has-world.sheet-expanded .sheet {
+    inset: 0;
+    border-radius: 0;
+  }
+  body.has-world .room-start-panel {
+    position: fixed !important;
+    left: 12px !important;
+    right: 12px !important;
+    top: calc(var(--top-bar-h, 56px) + 12px) !important;
+    width: auto;
+    max-height: calc(100dvh - var(--top-bar-h, 56px) - 24px);
+    overflow-y: auto;
+    z-index: calc(var(--sheet-z) + 2);
+  }
+}
 body.has-world .room-orb.is-region-cap:is(:hover, :focus-visible) .region-cap-ring {
   background: #0e1c2e;
 }

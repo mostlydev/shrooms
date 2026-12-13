@@ -1136,13 +1136,6 @@
       var cx = center.x - area.x;
       var cy = center.y - area.y;
       var startSlot = null;
-      if (startable) {
-        var nextSlot = 0;
-        while (usedSlots.has(nextSlot)) nextSlot += 1;
-        var sOff = worldSlotWorldOffset(nextSlot, worldR);
-        var sPt = worldToScreen(patch.x + sOff.dx, patch.y + sOff.dy, cam, viewW, viewH);
-        startSlot = { x: sPt.x - area.x, y: sPt.y - area.y, angle: Math.atan2(sOff.dy, sOff.dx), detached: false };
-      }
       result.regionGroups.push({
         key: inbox || orbit.id,
         isKeeper: Boolean(orbit.alias),
@@ -1309,8 +1302,9 @@
     }
 
     // 3. Cached world-space unfilled colored region contours + thin solid ownership spokes.
+    // Retain full region outlines and spokes when viewing the Map with a room open.
     var regionGroups = (ui.regionGroups && ui.regionGroups.length) ? ui.regionGroups : [];
-    if (regionGroups.length > 0 && !ui.roomId) {
+    if (regionGroups.length > 0 && (!ui.roomId || ui.showMap)) {
       var geoms = computeRegionsGeometry(regionGroups, regionContourCache);
       for (var gi = 0; gi < regionGroups.length; gi++) {
         var grp = regionGroups[gi];
@@ -1341,7 +1335,7 @@
     ctx.restore();
 
     // 4. Dashed curved routes ONLY for real authorized traffic exchanges (never ambient).
-    if (!ui.roomId) {
+    if (!ui.roomId || ui.showMap) {
       var activeTraffic = [];
       if (!prefersReducedMotion()) {
         for (var ti = 0; ti < ui.trafficPackets.length; ti++) {
@@ -1514,6 +1508,11 @@
     cancelGlide: null,
     dragging: false,
     camera: { worldId: null, x: 0, y: 0, scale: 1, initialized: false, userMoved: false },
+    savedUserCamera: null,
+    framingOverride: false,
+    sheetExpanded: false,
+    focusOrigin: null,
+    focusEnterRoomId: null,
     cameraSaveTimer: null,
     cameraPanning: false,
     regionGroups: [],
@@ -2040,7 +2039,25 @@
   }
 
   // ── Navigation ────────────────────────────────────────────────────────
+  function captureRoomCapOrigin(roomId) {
+    if (!roomId) return null;
+    try {
+      var capEl = keyed.get("room:" + roomId) ||
+        (typeof stageEl.querySelector === "function" ? stageEl.querySelector('.room-orb[data-room-id="' + roomId + '"]') : null);
+      if (capEl && typeof capEl.getBoundingClientRect === "function") {
+        var r = capEl.getBoundingClientRect();
+        if (r && (r.width > 0 || r.height > 0)) {
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }
+      }
+    } catch (error) { /* ignore */ }
+    var pos = ui.fleetPositions && ui.fleetPositions.rooms ? ui.fleetPositions.rooms.get(roomId) : null;
+    return pos ? { x: pos.x, y: pos.y } : null;
+  }
+
   function openRoom(roomId) {
+    captureSavedUserCamera();
+    var capOrigin = captureRoomCapOrigin(roomId);
     closeManagement();
     ui.inviteRoom = null;
     ui.inviteOpener = null;
@@ -2048,7 +2065,12 @@
     ui.startRoomPanelEl = null;
     ui.roomId = roomId;
     ui.showRoster = false;
-    ui.showMap = viewport().w >= 900;
+    // G50: Focus by default on all viewports, with Map one click away.
+    ui.showMap = false;
+    ui.framingOverride = false;
+    ui.sheetExpanded = false;
+    ui.focusOrigin = capOrigin;
+    ui.focusEnterRoomId = roomId;
     ui.keeperAlias = null;
     ui.memberId = null;
     ui.keeperChoice = null;
@@ -2070,6 +2092,7 @@
   }
 
   function openKeeper(alias) {
+    captureSavedUserCamera();
     closeManagement();
     ui.inviteRoom = null;
     ui.inviteOpener = null;
@@ -2077,6 +2100,11 @@
     ui.startRoomPanelEl = null;
     var from = ui.roomId;
     ui.roomId = null;
+    ui.showMap = false;
+    ui.framingOverride = false;
+    ui.sheetExpanded = false;
+    ui.focusOrigin = null;
+    ui.focusEnterRoomId = null;
     ui.keeperAlias = alias;
     ui.memberId = null;
     ui.field = null;
@@ -2196,10 +2224,16 @@
     ui.roomId = null;
     ui.keeperAlias = null;
     ui.memberId = null;
+    ui.showMap = false;
+    ui.framingOverride = false;
+    ui.sheetExpanded = false;
+    ui.focusOrigin = null;
+    ui.focusEnterRoomId = null;
     ui.field = null;
     ui.composeNote = "";
     ui.completions = [];
     ui.completionDismissed = false;
+    restoreSavedUserCamera();
     render();
     if (returnKey) focusKey(returnKey);
   }
@@ -2482,11 +2516,37 @@
     return { x: 0, y: top, w: Math.max(0, view.w), h: Math.max(0, view.h - top - dockH) };
   }
 
+  function measureTopBarBottom() {
+    var topBarEl = typeof doc.querySelector === "function" ? doc.querySelector(".top-bar") : null;
+    if (topBarEl && typeof topBarEl.getBoundingClientRect === "function") {
+      var rect = topBarEl.getBoundingClientRect();
+      if (rect && rect.bottom > 0) return Math.ceil(rect.bottom);
+    }
+    return 56;
+  }
+
+  function computeNarrowFocusBandH(viewH, topBarH) {
+    var avail = Math.max(220, viewH - topBarH);
+    return Math.max(188, Math.min(340, Math.round(avail * 0.42)));
+  }
+
   function freeArea() {
     var view = viewport();
+    var topBarH = measureTopBarBottom();
+    if (view.w < 900 && isWorldMode() && ui.roomId && !ui.showMap && !ui.sheetExpanded) {
+      return { x: 0, y: 0, w: view.w, h: computeNarrowFocusBandH(view.h, topBarH) };
+    }
     var otherAlerts = ui.alerts.size - (ui.alerts.has(ui.roomId) ? 1 : 0);
-    var top = ui.roomId && !ui.visit && otherAlerts > 0 ? 108 : 70;
-    var sheetW = sheetOpen() && view.w >= 900 ? sheetWidth() + 40 : 0;
+    var top = ui.roomId && !ui.visit && otherAlerts > 0 ? Math.max(108, topBarH + 44) : Math.max(70, topBarH + 14);
+    var sheetW = 0;
+    if (sheetOpen() && view.w >= 900) {
+      var sRect = sheetEl && !sheetEl.hidden && typeof sheetEl.getBoundingClientRect === "function"
+        ? sheetEl.getBoundingClientRect()
+        : null;
+      sheetW = sRect && sRect.width > 0 && sRect.left > 0
+        ? Math.max(0, view.w - sRect.left + 12)
+        : sheetWidth() + 40;
+    }
     var dockH = measureDockH();
     return { x: 0, y: top, w: Math.max(0, view.w - sheetW), h: Math.max(0, view.h - top - dockH) };
   }
@@ -3551,7 +3611,8 @@
     var previous = activeKey();
     var caret = activeCaret();
     keyed = new Map();
-    if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; }
+    var hadSelection = Boolean(ui.roomId || ui.keeperAlias);
+    if (ui.roomId && !data.rooms.has(ui.roomId)) { ui.roomId = null; ui.memberId = null; ui.showMap = false; ui.sheetExpanded = false; }
     // Re-validate any pinned private keeper draft against live room roster and keeper inboxes.
     ui.roomKeeperBindings.forEach(function (binding, roomId) {
       validateRoomKeeperBinding(roomById(roomId), binding);
@@ -3563,16 +3624,26 @@
       closeManagement();
       ui.keeperAlias = null;
       ui.keeperSeen = null;
+      ui.sheetExpanded = false;
       ui.field = null;
     } else if (!ui.keeperAlias) ui.keeperSeen = null;
+    if (hadSelection && !ui.roomId && !ui.keeperAlias) {
+      ui.framingOverride = false;
+      restoreSavedUserCamera();
+    }
     if (ui.memberId) {
       var openRoomNow = roomById(ui.roomId);
       if (!openRoomNow || !list(openRoomNow.agents).some(function (a) { return a.id === ui.memberId; })) ui.memberId = null;
     }
     body.classList.toggle("is-focused", Boolean(ui.roomId));
-    body.classList.toggle("map-open", Boolean(ui.roomId && ui.showMap && viewport().w >= 900));
+    body.classList.toggle("map-open", Boolean(ui.roomId && ui.showMap));
+    body.classList.toggle("keeper-open", Boolean(!ui.roomId && ui.keeperAlias));
+    body.classList.toggle("sheet-expanded", Boolean(ui.sheetExpanded && sheetOpen()));
     body.classList.toggle("has-sheet", sheetOpen());
     applySheetWidth();
+    var topBarHNow = measureTopBarBottom();
+    body.style.setProperty("--top-bar-h", px(topBarHNow));
+    body.style.setProperty("--focus-band-h", px(computeNarrowFocusBandH(viewport().h, topBarHNow)));
     backBtn.hidden = !sheetOpen() || Boolean(ui.visit);
     keep(backBtn, "back");
     keep(sheetClose, "sheet-close");
@@ -3584,16 +3655,18 @@
     ui.alerts = attentionByRoom();
     renderNeeds();
     syncDockClearance();
+    syncKeeperThread();
+    renderSheet();
     ui.fleetArea = fleetArea();
     ui.area = freeArea();
+    // Apply temporary non-destructive framing against measured sheet/dock/toolbar before painting stage & canvas.
+    syncSelectionFraming();
     renderStage(ui.fleetArea);
     renderFocus(ui.area);
     renderEdges();
     syncTrafficMotion();
     renderTrafficUi();
     try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
-    syncKeeperThread();
-    renderSheet();
     renderManagement();
     renderMovePreview();
     // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
@@ -3680,6 +3753,7 @@
       ui.camera.y = saved.camera.y;
       ui.camera.scale = saved.camera.scale;
       ui.camera.initialized = true;
+      if (!ui.roomId && !ui.keeperAlias) ui.savedUserCamera = null;
     }
     render();
     ui.returnPosition = null;
@@ -4320,23 +4394,159 @@
   }
 
   function flushPendingWorldCamera() {
-    if (ui.cameraSaveTimer && typeof root.clearTimeout === "function") {
+    if (ui.cameraSaveTimer !== null && typeof root.clearTimeout === "function") {
       root.clearTimeout(ui.cameraSaveTimer);
       ui.cameraSaveTimer = null;
     }
-    if (!ui.camera.initialized || !ui.camera.worldId || !ui.camera.userMoved) return;
+    // Never serialize temporary selection framing coordinates; always persist the user's true camera.
+    var src = ui.savedUserCamera || ui.camera;
+    if (!ui.camera.initialized || !ui.camera.worldId || !src.userMoved) return;
     try {
       if (!Portal || typeof Portal.setPreference !== "function") return;
-      var val = (Math.round(ui.camera.x * 100) / 100) + "," +
-        (Math.round(ui.camera.y * 100) / 100) + "," +
-        (Math.round(ui.camera.scale * 10000) / 10000);
+      var val = (Math.round(src.x * 100) / 100) + "," +
+        (Math.round(src.y * 100) / 100) + "," +
+        (Math.round(src.scale * 10000) / 10000);
       Portal.setPreference(worldCameraStorageKey(ui.camera.worldId), val);
     } catch (error) { /* ignore storage errors */ }
   }
 
+  function captureSavedUserCamera() {
+    if (!isWorldMode() || !ui.camera.initialized || ui.savedUserCamera) return;
+    if (ui.cameraSaveTimer !== null) flushPendingWorldCamera();
+    ui.savedUserCamera = {
+      x: ui.camera.x,
+      y: ui.camera.y,
+      scale: ui.camera.scale,
+      userMoved: Boolean(ui.camera.userMoved)
+    };
+  }
+
+  function restoreSavedUserCamera() {
+    if (!ui.savedUserCamera) return;
+    ui.camera.x = ui.savedUserCamera.x;
+    ui.camera.y = ui.savedUserCamera.y;
+    ui.camera.scale = ui.savedUserCamera.scale;
+    ui.camera.userMoved = ui.savedUserCamera.userMoved;
+    ui.savedUserCamera = null;
+  }
+
+  function unobscuredMapRect() {
+    var view = viewport();
+    var top = measureTopBarBottom() + 10;
+    var left = 12;
+    var right = view.w - 12;
+    var bottom = view.h - 14;
+    if (dockEl && !dockEl.hidden && !dockEl.classList.contains("is-empty") && typeof dockEl.getBoundingClientRect === "function") {
+      var dRect = dockEl.getBoundingClientRect();
+      if (dRect && dRect.height > 0 && dRect.top > top + 60) {
+        bottom = Math.min(bottom, dRect.top - 12);
+      }
+    }
+    if (sheetOpen()) {
+      var sRect = sheetEl && !sheetEl.hidden && typeof sheetEl.getBoundingClientRect === "function"
+        ? sheetEl.getBoundingClientRect()
+        : null;
+      if (view.w >= 900) {
+        var settledLeft = view.w - sheetWidth() - 16;
+        var sheetLeft = sRect && sRect.width > 0 && sRect.left > 0
+          ? Math.min(sRect.left, settledLeft)
+          : settledLeft;
+        right = Math.min(right, sheetLeft - 14);
+      } else {
+        var settledTop = Math.round(view.h * 0.44);
+        var sheetTop = sRect && sRect.height > 0 && sRect.top > top + 40
+          ? Math.min(sRect.top, settledTop)
+          : settledTop;
+        bottom = Math.min(bottom, sheetTop - 12);
+      }
+    }
+    var w = Math.max(80, right - left);
+    var h = Math.max(80, bottom - top);
+    return { left: left, top: top, right: left + w, bottom: top + h, w: w, h: h };
+  }
+
+  function selectedWorldBounds() {
+    if (!isWorldMode() || !data.world) return null;
+    var world = data.world;
+    var byPatch = worldPatchMap(world);
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    function include(x, y, padX, padTop, padBottom) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      if (x - padX < minX) minX = x - padX;
+      if (x + padX > maxX) maxX = x + padX;
+      if (y - padTop < minY) minY = y - padTop;
+      if (y + padBottom > maxY) maxY = y + padBottom;
+    }
+    if (ui.keeperAlias && !ui.roomId) {
+      var inbox = keeperInbox(ui.keeperAlias);
+      var patch = (inbox && byPatch.byKey.get(inbox)) || byPatch.byAlias.get(ui.keeperAlias) || null;
+      if (!patch) return null;
+      // Include keeper diamond, name, inline +, and contour padding.
+      include(patch.x, patch.y, 128, 52, 68);
+      Object.keys(world.rooms || {}).forEach(function (rid) {
+        var slot = world.rooms[rid];
+        if (slot && slot.patch_key === patch.key) {
+          include(slot.x, slot.y, 72, 54, 66);
+        }
+      });
+    } else if (ui.roomId && ui.showMap) {
+      var rSlot = world.rooms ? world.rooms[ui.roomId] : null;
+      if (!rSlot) return null;
+      include(rSlot.x, rSlot.y, 82, 58, 68);
+      var ownerPatch = rSlot.patch_key ? byPatch.byKey.get(rSlot.patch_key) : null;
+      if (ownerPatch && ownerPatch.kind === "keeper") {
+        include(ownerPatch.x, ownerPatch.y, 112, 42, 56);
+      }
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(minX)) return null;
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
+  }
+
+  function syncSelectionFraming() {
+    if (!isWorldMode() || !ui.camera.initialized || ui.sheetExpanded || ui.framingOverride) return;
+    if (!ui.keeperAlias && !(ui.roomId && ui.showMap)) return;
+    var bounds = selectedWorldBounds();
+    if (!bounds) return;
+    var avail = unobscuredMapRect();
+    var view = viewport();
+    var base = ui.savedUserCamera || ui.camera;
+    var boxW = Math.max(1, bounds.maxX - bounds.minX);
+    var boxH = Math.max(1, bounds.maxY - bounds.minY);
+    // Start from user's baseline zoom; zoom out ONLY as needed to fit the selected region bounds.
+    var scale = base.scale;
+    if (boxW * scale > avail.w || boxH * scale > avail.h) {
+      scale = clampCameraScale(Math.min(base.scale, avail.w / boxW, avail.h / boxH));
+    }
+    // Minimal pan from baseline camera so the entire bounding box sits inside the unobscured rect.
+    var tl = worldToScreen(bounds.minX, bounds.minY, { x: base.x, y: base.y, scale: scale }, view.w, view.h);
+    var br = worldToScreen(bounds.maxX, bounds.maxY, { x: base.x, y: base.y, scale: scale }, view.w, view.h);
+    var dx = 0;
+    var dy = 0;
+    if (br.x - tl.x > avail.w) {
+      dx = (avail.left + avail.w / 2) - (tl.x + br.x) / 2;
+    } else if (tl.x < avail.left) {
+      dx = avail.left - tl.x;
+    } else if (br.x > avail.right) {
+      dx = avail.right - br.x;
+    }
+    if (br.y - tl.y > avail.h) {
+      dy = (avail.top + avail.h / 2) - (tl.y + br.y) / 2;
+    } else if (tl.y < avail.top) {
+      dy = avail.top - tl.y;
+    } else if (br.y > avail.bottom) {
+      dy = avail.bottom - br.y;
+    }
+    ui.camera.x = base.x - dx / scale;
+    ui.camera.y = base.y - dy / scale;
+    ui.camera.scale = scale;
+    syncCameraControls(false);
+  }
+
   function persistWorldCamera(immediate) {
     if (!ui.camera.initialized || !ui.camera.worldId) return;
-    if (ui.cameraSaveTimer && typeof root.clearTimeout === "function") {
+    if (ui.cameraSaveTimer !== null && typeof root.clearTimeout === "function") {
       root.clearTimeout(ui.cameraSaveTimer);
       ui.cameraSaveTimer = null;
     }
@@ -4382,6 +4592,8 @@
     if (!isWorldMode()) return;
     var world = data.world;
     if (ui.camera.initialized && ui.camera.worldId === world.world_id) return;
+    ui.savedUserCamera = null;
+    ui.framingOverride = false;
     var view = viewport();
     var safe = safeWorldArea(area);
     var saved = loadSavedCamera(world.world_id);
@@ -4410,7 +4622,7 @@
       body.classList.toggle("is-zoom-far", activeWorld && ui.camera.scale < 0.46);
     }
     if (!cameraControlsEl) return;
-    var show = isWorldMode() && ui.loaded && !hasEmptyState && !ui.roomId;
+    var show = isWorldMode() && ui.loaded && !hasEmptyState && (!ui.roomId || ui.showMap);
     cameraControlsEl.hidden = !show;
     if (show && cameraZoomReadout && ui.camera.initialized) {
       cameraZoomReadout.textContent = Math.round(ui.camera.scale * 100) + "%";
@@ -4465,6 +4677,11 @@
   function applyCameraChange(immediatePersist) {
     if (!isWorldMode() || !ui.camera.initialized) return;
     closeOverlapChooser();
+    // Explicit user camera manipulation overrides temporary selection framing and becomes the new saved camera.
+    if (ui.keeperAlias || (ui.roomId && ui.showMap)) {
+      ui.framingOverride = true;
+      ui.savedUserCamera = null;
+    }
     ui.camera.userMoved = true;
     persistWorldCamera(Boolean(immediatePersist));
     if (ui.fleetArea) {
@@ -4796,7 +5013,7 @@
     if (worldMode) ensureWorldCamera(area);
     syncCameraControls(Boolean(emptyTitle));
     stageEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open"));
-    fleetOverlaysEl.inert = Boolean(ui.roomId);
+    fleetOverlaysEl.inert = Boolean(ui.roomId && !body.classList.contains("map-open"));
     if (emptyTitle && (ui.phase === "no_token" || ui.phase === "failed" || !ui.loaded)) {
       stageEl.textContent = "";
       fleetOverlaysEl.textContent = "";
@@ -5039,7 +5256,104 @@
       label.style.setProperty("--center-w", px(pos.centerWidth));
       label.style.setProperty("--center-y", px(pos.r + (pos.centerY || 0)));
       label.appendChild(el("span", "orbit-title", labelText));
-      group.appendChild(label);
+      var allCapRects = [];
+      if (worldMode) {
+        var capHalfW = Math.max(26, layout.orbD / 2 + 4);
+        var capTopPad = Math.max(26, layout.orbD / 2 + 4);
+        var capBotPad = Math.max(40, layout.orbD / 2 + 22);
+        layout.orbits.forEach(function (oPos) {
+          (oPos.rooms || []).forEach(function (rPt) {
+            var rx = area.x + rPt.x;
+            var ry = area.y + rPt.y;
+            allCapRects.push({ left: rx - capHalfW, top: ry - capTopPad, right: rx + capHalfW, bottom: ry + capBotPad });
+          });
+        });
+      }
+      function pickInlineStartPos(isKeeper, textStr, ax, ay) {
+        var halfLabel = Math.min(72, Math.max(36, str(textStr).length * 4.2 + 12));
+        var btnHalf = 14;
+        var candidates = isKeeper
+          ? [
+              { pos: "right", x: ax + halfLabel + 16, y: ay + 24 },
+              { pos: "bottom", x: ax, y: ay + 52 },
+              { pos: "left", x: ax - halfLabel - 16, y: ay + 24 },
+              { pos: "top", x: ax, y: ay - 26 }
+            ]
+          : [
+              { pos: "right", x: ax + halfLabel + 16, y: ay },
+              { pos: "bottom", x: ax, y: ay + 30 },
+              { pos: "left", x: ax - halfLabel - 16, y: ay }
+            ];
+        for (var ci = 0; ci < candidates.length; ci++) {
+          var c = candidates[ci];
+          var bl = c.x - btnHalf, bt = c.y - btnHalf, br = c.x + btnHalf, bb = c.y + btnHalf;
+          var hit = false;
+          for (var ri = 0; ri < allCapRects.length; ri++) {
+            var cr = allCapRects[ri];
+            if (!(br <= cr.left || cr.right <= bl || bb <= cr.top || cr.bottom <= bt)) {
+              hit = true;
+              break;
+            }
+          }
+          if (!hit) return c;
+        }
+        return null;
+      }
+
+      if (worldMode) {
+        var anchorStack = el("div", "orbit-anchor-stack" + (orbit.alias ? " is-keeper-anchor" : " is-unassigned-anchor"));
+        anchorStack.style.setProperty("--center-y", px(pos.r + (pos.centerY || 0)));
+        anchorStack.appendChild(label);
+        if (startable) {
+          var chosenStart = pickInlineStartPos(Boolean(orbit.alias), labelText, x, y);
+          if (chosenStart) {
+            var isInlineOpen = Boolean(ui.startRoom && ui.startRoom.orbitKey === orbitKey);
+            var inlineStart = el("button", "room-start-inline" + (isInlineOpen ? " is-open" : ""));
+            inlineStart.type = "button";
+            inlineStart.appendChild(svgPlusIcon());
+            var inlineLabel = orbit.alias ? "Start room under " + orbit.alias : "Start room with no keeper";
+            if (!isInlineOpen) inlineStart.title = inlineLabel;
+            inlineStart.setAttribute("aria-label", inlineLabel);
+            inlineStart.setAttribute("aria-expanded", isInlineOpen ? "true" : "false");
+            inlineStart.setAttribute("aria-controls", "room-start-panel");
+            inlineStart.setAttribute("data-orbit-start", orbitKey);
+            inlineStart.setAttribute("data-start-pos", chosenStart.pos);
+            keep(inlineStart, "room-start:" + orbitKey);
+            var inlineAnchorX = chosenStart.x;
+            var inlineAnchorY = chosenStart.y;
+            nextPositions.startSlots.set(orbitKey, { x: inlineAnchorX, y: inlineAnchorY });
+            if (isInlineOpen) {
+              ui.startRoom.anchorX = inlineAnchorX;
+              ui.startRoom.anchorY = inlineAnchorY;
+            }
+            (function (boundOrbit, boundKey, fallbackX, fallbackY, btn) {
+              btn.addEventListener("pointerdown", function (event) {
+                if (typeof event.stopPropagation === "function") event.stopPropagation();
+              });
+              btn.addEventListener("click", function (event) {
+                if (typeof event.stopPropagation === "function") event.stopPropagation();
+                if (ui.startRoom && ui.startRoom.orbitKey === boundKey) {
+                  dismissFleetPanel(true);
+                  return;
+                }
+                var ax = fallbackX, ay = fallbackY;
+                if (typeof btn.getBoundingClientRect === "function") {
+                  var br = btn.getBoundingClientRect();
+                  if (br && (br.width > 0 || br.height > 0)) {
+                    ax = br.left + br.width / 2;
+                    ay = br.top + br.height / 2;
+                  }
+                }
+                openStartRoom(boundOrbit, ax, ay);
+              });
+            })(orbit, orbitKey, inlineAnchorX, inlineAnchorY, inlineStart);
+            anchorStack.appendChild(inlineStart);
+          }
+        }
+        group.appendChild(anchorStack);
+      } else {
+        group.appendChild(label);
+      }
 
       var roomsUl = el("ul", "orbit-rooms");
       if (orbit.alias) {
@@ -5168,7 +5482,7 @@
         }
       }
       group.appendChild(roomsUl);
-      if (ui.startRoom && ui.startRoom.orbitKey === orbitKey && viewport().w < 900) {
+      if (ui.startRoom && ui.startRoom.orbitKey === orbitKey && viewport().w < 900 && !worldMode) {
         var narrowPanel = renderStartRoomPanel(keepers);
         if (narrowPanel) {
           group.appendChild(narrowPanel);
@@ -5177,7 +5491,7 @@
       }
       stageEl.appendChild(group);
     });
-    if (ui.startRoom && viewport().w >= 900) {
+    if (ui.startRoom && (viewport().w >= 900 || worldMode)) {
       var widePanel = renderStartRoomPanel(keepers);
       if (widePanel) {
         fleetOverlaysEl.appendChild(widePanel);
@@ -5963,11 +6277,28 @@
 
   function renderFocus(area) {
     var room = roomById(ui.roomId);
-    focusLayer.hidden = !room;
-    if (!room) {
-      if ((focusLayer.children || []).length > 0) focusLayer.textContent = "";
-      ui.lastFocusSig = "";
+    var showFocus = Boolean(room && !ui.showMap && !(viewport().w < 900 && ui.sheetExpanded));
+    focusLayer.hidden = !showFocus;
+    if (!showFocus) {
+      if (!room && (focusLayer.children || []).length > 0) focusLayer.textContent = "";
+      if (!room) ui.lastFocusSig = "";
       return;
+    }
+    if (ui.focusEnterRoomId === room.id) {
+      ui.focusEnterRoomId = null;
+      if (ui.focusOrigin && !prefersReducedMotion()) {
+        var view = viewport();
+        var topOffset = view.w < 900 && isWorldMode() ? measureTopBarBottom() : 0;
+        var ox = Math.max(0, Math.min(view.w, ui.focusOrigin.x));
+        var oy = Math.max(0, Math.min(view.h, ui.focusOrigin.y - topOffset));
+        focusLayer.style.setProperty("--focus-origin-x", px(ox));
+        focusLayer.style.setProperty("--focus-origin-y", px(oy));
+        focusLayer.classList.remove("is-entering");
+        if (typeof focusLayer.offsetWidth === "number") void focusLayer.offsetWidth;
+        focusLayer.classList.add("is-entering");
+      } else {
+        focusLayer.classList.remove("is-entering");
+      }
     }
     var agents = orderedSeats(room);
     var add = roomInviteMenu(room);
@@ -8297,6 +8628,19 @@
         button.setAttribute("aria-pressed", String(active));
         tabs.appendChild(button);
       }
+      if (narrow && isWorldMode()) {
+        var expandRoomBtn = el("button", "pill-btn sheet-expand-btn", ui.sheetExpanded ? (ui.showMap ? "Show map" : "Show room") : "Expand");
+        expandRoomBtn.type = "button";
+        expandRoomBtn.setAttribute("aria-pressed", ui.sheetExpanded ? "true" : "false");
+        keep(expandRoomBtn, "sheet-expand");
+        expandRoomBtn.addEventListener("click", function () {
+          ui.sheetExpanded = !ui.sheetExpanded;
+          render();
+          focusKey("sheet-expand");
+        });
+        if (typeof sheetActions.prepend === "function") sheetActions.prepend(expandRoomBtn);
+        else sheetActions.appendChild(expandRoomBtn);
+      }
       tab("Conversation", "tab-conversation", !ui.showRoster, function () {
         ui.showRoster = false;
         ui.memberId = null;
@@ -8306,8 +8650,11 @@
       tab("Members · " + list(room.agents).length, "tab-members", Boolean(ui.showRoster), function () {
         ui.showRoster = true;
       });
-      if (!narrow) tab(ui.showMap ? "Focus" : "Map", "tab-map", !ui.showMap, function () {
+      tab(ui.showMap ? "Focus" : "Map", "tab-map", Boolean(ui.showMap), function () {
         ui.showMap = !ui.showMap;
+        ui.sheetExpanded = false;
+        ui.framingOverride = false;
+        if (ui.showMap) captureSavedUserCamera();
       });
       sheetBody.appendChild(tabs);
       if (narrow || ui.showRoster) {
@@ -8345,8 +8692,39 @@
       var mark = keeper ? Portal.keeperMark(keeper, true) : null;
       if (mark) sheetSub.appendChild(mark);
       else sheetSub.appendChild(el("span", "reach is-offline", "not registered"));
+      if (viewport().w < 900 && isWorldMode()) {
+        var expandKeeperBtn = el("button", "pill-btn sheet-expand-btn", ui.sheetExpanded ? "Show map" : "Expand");
+        expandKeeperBtn.type = "button";
+        expandKeeperBtn.setAttribute("aria-pressed", ui.sheetExpanded ? "true" : "false");
+        keep(expandKeeperBtn, "sheet-expand");
+        expandKeeperBtn.addEventListener("click", function () {
+          ui.sheetExpanded = !ui.sheetExpanded;
+          render();
+          focusKey("sheet-expand");
+        });
+        sheetActions.appendChild(expandKeeperBtn);
+      }
       var keeperMenu = keeper ? managementTrigger({ kind: "keeper", id: alias, label: alias }) : null;
       if (keeperMenu) sheetSub.appendChild(keeperMenu);
+      if (keeper && canStartRooms()) {
+        var sheetStartBtn = el("button", "pill-btn keeper-sheet-start", "+ Start room");
+        sheetStartBtn.type = "button";
+        sheetStartBtn.setAttribute("aria-label", "Start room under " + alias);
+        sheetStartBtn.setAttribute("aria-expanded", Boolean(ui.startRoom && ui.startRoom.orbitKey === alias) ? "true" : "false");
+        sheetStartBtn.setAttribute("aria-controls", "room-start-panel");
+        keep(sheetStartBtn, "keeper-start-room:" + alias);
+        sheetStartBtn.addEventListener("click", function () {
+          if (ui.startRoom && ui.startRoom.orbitKey === alias) {
+            dismissFleetPanel(true);
+            return;
+          }
+          var br = typeof sheetStartBtn.getBoundingClientRect === "function" ? sheetStartBtn.getBoundingClientRect() : null;
+          var ax = br && br.width > 0 ? br.left : Math.max(24, viewport().w - sheetWidth() - 36);
+          var ay = br && br.height > 0 ? br.bottom + 8 : 110;
+          openStartRoom({ id: alias, alias: alias, keeper: keeper }, ax, ay);
+        });
+        sheetSub.appendChild(sheetStartBtn);
+      }
       if (ui.rename && ui.rename.note) {
         var renameNote = el("span", "keeper-rename-note", ui.rename.note);
         renameNote.setAttribute("role", "alert");
@@ -8689,10 +9067,23 @@
   });
   if (typeof root.addEventListener === "function") root.addEventListener("resize", scheduleRender);
   if (typeof root.ResizeObserver === "function") {
-    var dockClearObserver = new root.ResizeObserver(function () { syncDockClearance(); });
+    var dockClearObserver = new root.ResizeObserver(function () {
+      syncDockClearance();
+      if (isWorldMode() && (ui.keeperAlias || (ui.roomId && ui.showMap)) && !ui.sheetExpanded) {
+        scheduleRender();
+      }
+    });
     if (dockEl) dockClearObserver.observe(dockEl);
+    if (sheetEl) dockClearObserver.observe(sheetEl);
     var headerEl = typeof doc.querySelector === "function" ? doc.querySelector(".top-bar") : null;
     if (headerEl) dockClearObserver.observe(headerEl);
+  }
+  if (sheetEl && typeof sheetEl.addEventListener === "function") {
+    sheetEl.addEventListener("transitionend", function () {
+      if (isWorldMode() && (ui.keeperAlias || (ui.roomId && ui.showMap)) && !ui.sheetExpanded) {
+        scheduleRender();
+      }
+    });
   }
   installSheetGrip();
 
@@ -8767,7 +9158,7 @@
 
   function resolveTrafficAnchors(item) {
     if (!item || item.routable !== true || !ui.layout || !ui.layout.rooms || !Array.isArray(ui.layout.orbits)) return null;
-    if ((!isWorldMode() && viewport().w < 900) || ui.roomId) return null;
+    if ((!isWorldMode() && viewport().w < 900) || (ui.roomId && !ui.showMap)) return null;
     if (!data.rooms.has(item.room_id)) return null;
     var roomSpot = ui.layout.rooms.get(item.room_id);
     var kEnd = trafficKeeperEndpoint(item);
@@ -8978,7 +9369,7 @@
     }
     var fresh = portal.takeTrafficMotion();
     if (!fresh.length) {
-      if (prefersReducedMotion() || viewport().w < 900 || ui.roomId) clearTrafficPackets();
+      if (prefersReducedMotion() || (!isWorldMode() && viewport().w < 900) || (ui.roomId && !ui.showMap)) clearTrafficPackets();
       return;
     }
     if (prefersReducedMotion()) {
@@ -9219,6 +9610,9 @@
           : ""
       );
     }
+    if (isWorldMode() && (!ui.roomId || ui.showMap)) {
+      try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+    }
   }
 
   if (trafficPanelEl) {
@@ -9285,7 +9679,7 @@
   function isCameraGroundTarget(target) {
     if (!target || typeof target.closest !== "function") return true;
     return !target.closest(
-      "button, a, input, select, textarea, .orbit-ring, .orbit-label, .room-orb, .cap-seat, " +
+      "button, a, input, select, textarea, .orbit-ring, .orbit-label, .orbit-anchor-stack, .room-start-inline, .room-orb, .cap-seat, " +
       ".map-alert, .room-start-orb, .keeper-plus, .archive-box, .keeper-open-panel, .archive-panel, .room-start-panel, .overlap-chooser"
     );
   }
@@ -9294,7 +9688,7 @@
       if (ui.overlapOpen && overlapChooserEl && !overlapChooserEl.hidden && (!event.target || !event.target.closest || !event.target.closest(".overlap-chooser"))) {
         closeOverlapChooser();
       }
-      if (!isWorldMode() || ui.roomId || ui.dragging) return;
+      if (!isWorldMode() || (ui.roomId && !ui.showMap) || ui.dragging) return;
       if (event.pointerType === "mouse" && event.button !== 0) return;
       if (!isCameraGroundTarget(event.target)) return;
       cameraPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
@@ -9377,7 +9771,7 @@
     stageEl.addEventListener("pointerup", endCameraPointer);
     stageEl.addEventListener("pointercancel", endCameraPointer);
     stageEl.addEventListener("wheel", function (event) {
-      if (!isWorldMode() || ui.roomId || !ui.camera.initialized) return;
+      if (!isWorldMode() || (ui.roomId && !ui.showMap) || !ui.camera.initialized) return;
       if (event.target && typeof event.target.closest === "function" &&
           event.target.closest(".archive-panel, .keeper-open-panel, .room-start-panel")) return;
       if (typeof event.preventDefault === "function") event.preventDefault();
