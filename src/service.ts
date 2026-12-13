@@ -65,9 +65,12 @@ import {
 import { ProtocolError } from "./errors.js";
 import { describeLossCause } from "./lost-member.js";
 import {
+  MAP_COORD_LIMIT,
   bumpTopologyRevision,
   ensureKeeperMapPatch,
   ensureRoomMapSlot,
+  keeperPatchKey,
+  placeKeeperMapPatch,
   readMapWorldSnapshot,
   relocateKeeperRoomsAndFreePatch,
   type PortalWorldSnapshot
@@ -11100,6 +11103,65 @@ export class TalkingStickService {
       });
     }
     return readMapWorldSnapshot(this.db, visibleRoomIds, visibleKeepers);
+  }
+
+  /**
+   * Operator-only explicit placement of one keeper patch on the persistent map.
+   * Resolves the opaque conversation_inbox token inside the write transaction,
+   * validates world/layout/topology/patch-version fences and occupied
+   * footprints, and never exposes internal inbox_id values.
+   */
+  placeKeeperMapPatch(input: {
+    agent_id: AgentId;
+    world_id: string;
+    layout_version: number;
+    topology_revision: number;
+    conversation_inbox: string;
+    expected_version: number;
+    x: number;
+    y: number;
+  }): { conversation_inbox: string; alias: string; x: number; y: number; version: number } {
+    if (!input.agent_id.startsWith("human:")) {
+      throw new ProtocolError("operator_only", "Only the operator can place a keeper patch.");
+    }
+    if (!Number.isFinite(input.x) || !Number.isFinite(input.y) ||
+        Math.abs(input.x) > MAP_COORD_LIMIT || Math.abs(input.y) > MAP_COORD_LIMIT) {
+      throw new ProtocolError("invalid_input", "Choose finite coordinates within map bounds.");
+    }
+    if (!Number.isSafeInteger(input.expected_version) || input.expected_version < 1) {
+      throw new ProtocolError("invalid_input", "expected_version must be a positive integer.");
+    }
+    if (input.conversation_inbox === "unassigned") {
+      throw new ProtocolError("invalid_input", "Only keeper patches can be placed; No keeper stays fixed.");
+    }
+    return this.writeTransaction(() => {
+      const rows = this.db.prepare<[], KeeperInboxRow>("SELECT * FROM keeper_inboxes ORDER BY inbox_id ASC").all();
+      const matched = rows.find((row) => this.keeperConversationInbox(row) === input.conversation_inbox);
+      if (!matched) {
+        throw new ProtocolError("stale_patch", "That keeper is no longer registered. Refresh before placing its patch.");
+      }
+      const res = placeKeeperMapPatch(
+        this.db,
+        {
+          world_id: input.world_id,
+          layout_version: input.layout_version,
+          topology_revision: input.topology_revision,
+          patch_key: keeperPatchKey(matched.inbox_id),
+          expected_version: input.expected_version,
+          x: input.x,
+          y: input.y
+        },
+        this.now().toISOString()
+      );
+      if (!res.ok) throw new ProtocolError(res.code, res.message);
+      return {
+        conversation_inbox: input.conversation_inbox,
+        alias: matched.alias,
+        x: res.x,
+        y: res.y,
+        version: res.version
+      };
+    });
   }
 
   private upsertMember(

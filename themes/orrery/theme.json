@@ -21,6 +21,7 @@
       "keeper.stop",
       "keeper.remove",
       "keeper.rename",
+      "map.place_patch",
       "goal.confirm",
       "goal.close",
       "worker.resume",

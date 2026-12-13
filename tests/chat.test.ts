@@ -4249,6 +4249,46 @@ describe("/keeper list and the /keeper set picker", () => {
     }
   });
 
+  test("/keeper place shows patch coordinates, places keeper patches, and refuses unassigned or colliding targets", async () => {
+    const { root, service } = keeperRoom();
+    const { input, state, session } = startChat(service, root);
+    try {
+      await until(() => state.out.includes("Room"));
+      input.write("/keeper place\r");
+      await until(() => state.out.includes("Usage: /keeper place <alias> <x> <y>"));
+      expect(state.out).toContain("alpha · (");
+      expect(state.out).toContain("No keeper · (");
+
+      // Unassigned refusal writes nothing.
+      const beforeUnassigned = service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all();
+      input.write("/keeper place unassigned 1200 800\r");
+      await until(() => state.out.includes("No keeper stays fixed"));
+      expect(service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all()).toEqual(beforeUnassigned);
+
+      // Invalid non-finite coordinate refuses with zero writes.
+      input.write("/keeper place alpha NaN 800\r");
+      await until(() => state.out.includes("Choose finite coordinates within map bounds."));
+      expect(service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all()).toEqual(beforeUnassigned);
+
+      // Colliding with beta's anchor refuses with zero writes.
+      const worldBefore = service.readMapWorld(new Set(), new Set(["alpha", "beta"]))!;
+      const betaPatch = worldBefore.patches.find(p => p.alias === "beta")!;
+      input.write(`/keeper place alpha ${betaPatch.x} ${betaPatch.y}\r`);
+      await until(() => state.out.includes("too close to another patch"));
+      expect(service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all()).toEqual(beforeUnassigned);
+
+      // Valid open spot moves only alpha and bumps its version.
+      input.write("/keeper place alpha 1850 -925\r");
+      await until(() => state.out.includes("Placed keeper alpha patch at (1850, -925) (v2)."));
+      const worldAfter = service.readMapWorld(new Set(), new Set(["alpha", "beta"]))!;
+      expect(worldAfter.patches.find(p => p.alias === "alpha")).toMatchObject({ x: 1850, y: -925, version: 2 });
+      expect(worldAfter.patches.find(p => p.alias === "beta")).toMatchObject({ x: betaPatch.x, y: betaPatch.y, version: betaPatch.version });
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
   test("/keeper message and messages show a private conversation without a room event", async () => {
     const { root, service, roomId } = keeperRoom();
     const { input, state, session } = startChat(service, root);

@@ -2851,6 +2851,65 @@ export async function runChatSession(
           } catch (error) {
             print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
           }
+        } else if (verb === "place") {
+          const world = runtime.commands.readMapWorld();
+          if (!world) {
+            print("! Map world state is not initialized.");
+            return;
+          }
+          const keeperPatches = world.patches.filter(patch => patch.kind === "keeper");
+          const unassignedPatch = world.patches.find(patch => patch.kind === "unassigned");
+          if (!alias) {
+            const lines = [
+              ...keeperPatches.map(patch => `  ${sanitizeChatText(patch.alias ?? "keeper")} · (${patch.x}, ${patch.y}) · v${patch.version}`),
+              ...(unassignedPatch ? [`  No keeper · (${unassignedPatch.x}, ${unassignedPatch.y}) · fixed`] : []),
+              "Usage: /keeper place <alias> <x> <y>"
+            ];
+            print(lines.join("\n"));
+            return;
+          }
+          const lowerAlias = alias.trim().toLowerCase();
+          if (lowerAlias === "unassigned" || lowerAlias === "none" || lowerAlias === "no-keeper") {
+            print("! Only keeper patches can be placed; No keeper stays fixed.");
+            return;
+          }
+          const patch = keeperPatches.find(entry => (entry.alias ?? "").toLowerCase() === lowerAlias);
+          if (!patch) {
+            print("! No registered keeper matches that alias.");
+            return;
+          }
+          if (rest.length === 0) {
+            print(`Keeper ${sanitizeChatText(patch.alias ?? alias)} patch · (${patch.x}, ${patch.y}) · v${patch.version}\nUsage: /keeper place <alias> <x> <y>`);
+            return;
+          }
+          if (rest.length !== 2) {
+            print("Usage: /keeper place <alias> <x> <y>");
+            return;
+          }
+          if (!selfId.startsWith("human:")) {
+            print("! Only the operator can place a keeper patch.");
+            return;
+          }
+          const x = Number(rest[0]);
+          const y = Number(rest[1]);
+          if (!Number.isFinite(x) || !Number.isFinite(y)) {
+            print("! Choose finite coordinates within map bounds.");
+            return;
+          }
+          try {
+            const placed = runtime.commands.placeKeeperMapPatch(identity, {
+              world_id: world.world_id,
+              layout_version: world.layout_version,
+              topology_revision: world.topology_revision,
+              conversation_inbox: patch.key,
+              expected_version: patch.version,
+              x,
+              y
+            });
+            print(`Placed keeper ${sanitizeChatText(placed.alias)} patch at (${placed.x}, ${placed.y}) (v${placed.version}).`);
+          } catch (error) {
+            print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+          }
         } else if (verb === "message" && alias && rest.length) {
           const body = args.trim().replace(/^message\s+\S+\s+/, "");
           void runtime.commands.messageKeeper(identity, { alias, body })
@@ -2933,7 +2992,7 @@ export async function runChatSession(
           refreshMembers();
           redraw();
         } else {
-          print("Usage: /keeper [list|inbox|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|message <alias> <text>|messages <alias>]");
+          print("Usage: /keeper [list|inbox|set [alias]|clear|start <alias>|stop <alias>|restart <alias>|rename <alias> <new-alias>|place [<alias> [<x> <y>]]|message <alias> <text>|messages <alias>]");
         }
         return;
       }

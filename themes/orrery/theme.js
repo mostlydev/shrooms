@@ -33,6 +33,7 @@
     "room.message": "Send",
     "keeper.message": "Send",
     "keeper.assign": "Assign",
+    "map.place_patch": "Place patch",
     "worker.resume": "Resume",
     "worker.restart": "Restart…",
     "worker.ack_reminder": "Send ack reminder…",
@@ -1401,6 +1402,67 @@
         }
       }
     }
+    // 3b. Live keeper-patch placement preview (outline, ghost diamond, ghost own rooms, guide line).
+    if (ui.placePatch && (!ui.roomId || ui.showMap)) {
+      var pp = ui.placePatch;
+      var ppCheck = evaluatePlacePatchCollision(pp);
+      var ppValid = Boolean(ppCheck.ok && !pp.staleReason);
+      var ppColor = ppValid ? "#7ce0c3" : "#ffbe6b";
+      ctx.save();
+      // Dashed guide line from original anchor to candidate anchor.
+      ctx.strokeStyle = ppColor;
+      ctx.globalAlpha = 0.52;
+      ctx.lineWidth = Math.max(1.0, 1.3 * invScale);
+      ctx.setLineDash([6 * invScale, 5 * invScale]);
+      ctx.beginPath();
+      ctx.moveTo(pp.origX, pp.origY);
+      ctx.lineTo(pp.x, pp.y);
+      ctx.stroke();
+
+      // Ghost outer footprint outline (anchor + own rooms).
+      var maxDist = 96;
+      for (var ppi = 0; ppi < pp.ownOffsets.length; ppi++) {
+        var o = pp.ownOffsets[ppi];
+        maxDist = Math.max(maxDist, Math.hypot(o.dx, o.dy) + 56);
+      }
+      ctx.strokeStyle = ppColor;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = Math.max(1.4, 1.8 * invScale);
+      ctx.setLineDash([8 * invScale, 6 * invScale]);
+      ctx.beginPath();
+      ctx.arc(pp.x, pp.y, maxDist, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Ghost spokes + ghost own-room circles.
+      ctx.globalAlpha = 0.58;
+      ctx.lineWidth = Math.max(0.9, 1.15 * invScale);
+      for (var ppr = 0; ppr < pp.ownOffsets.length; ppr++) {
+        var off = pp.ownOffsets[ppr];
+        var rx = pp.x + off.dx;
+        var ry = pp.y + off.dy;
+        ctx.beginPath();
+        ctx.moveTo(pp.x, pp.y);
+        ctx.lineTo(rx, ry);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(rx, ry, 24, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Ghost keeper anchor diamond at candidate (x, y).
+      var dm = Math.max(8, 10 * invScale);
+      ctx.fillStyle = ppColor;
+      ctx.globalAlpha = 0.92;
+      ctx.beginPath();
+      ctx.moveTo(pp.x, pp.y - dm);
+      ctx.lineTo(pp.x + dm, pp.y);
+      ctx.lineTo(pp.x, pp.y + dm);
+      ctx.lineTo(pp.x - dm, pp.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
     ctx.restore();
 
     // 4. Dashed curved routes ONLY for real authorized traffic exchanges (never ambient, never fabricated in Focus).
@@ -1576,6 +1638,7 @@
     startHoverCloseTimer: null,
     cancelGlide: null,
     dragging: false,
+    placePatch: null,
     camera: { worldId: null, x: 0, y: 0, scale: 1, initialized: false, userMoved: false },
     savedUserCamera: null,
     focusCamera: null,
@@ -2875,6 +2938,7 @@
       }
     }
     if (ui.focusTransition) cancelFocusTransitionHard();
+    ui.placePatch = null;
     captureSavedUserCamera();
     closeManagement();
     ui.inviteRoom = null;
@@ -3059,6 +3123,7 @@
   function openKeeper(alias) {
     if (ui.focusTransition) cancelFocusTransitionHard();
     ui.focusCamera = null;
+    ui.placePatch = null;
     captureSavedUserCamera();
     closeManagement();
     ui.inviteRoom = null;
@@ -3177,6 +3242,342 @@
     return field;
   }
 
+  // ── Explicit keeper-patch placement mode (operator-only, fenced) ──────
+  var PLACE_PATCH_CLEARANCE = 360;
+  var PLACE_PATCH_ROOM_CLEARANCE = 186;
+  var PLACE_ROOM_CLEARANCE = 112;
+  var PLACE_ANCHOR_CLEARANCE = 76;
+  var PLACE_COORD_LIMIT = 50000;
+  var placePatchBarEl = null;
+
+  function roundWorldCoord(v) {
+    var r = Math.round(Number(v) * 100) / 100;
+    return Object.is(r, -0) ? 0 : r;
+  }
+
+  function findKeeperWorldPatch(alias) {
+    if (!isWorldMode() || !alias || !data.world) return null;
+    var byPatch = worldPatchMap(data.world);
+    var inbox = keeperInbox(alias);
+    var patch = (inbox && byPatch.byKey.get(inbox)) || byPatch.byAlias.get(alias) || null;
+    if (!patch || patch.kind !== "keeper") return null;
+    return patch;
+  }
+
+  function canPlacePatch(alias) {
+    if (!isWorldMode() || !actionAvailable("map.place_patch")) return false;
+    return Boolean(findKeeperWorldPatch(alias));
+  }
+
+  function evaluatePlacePatchCollision(p) {
+    if (!p || !data.world) return { ok: false, message: "Map world state is unavailable." };
+    var nx = roundWorldCoord(p.x);
+    var ny = roundWorldCoord(p.y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny) || Math.abs(nx) > PLACE_COORD_LIMIT || Math.abs(ny) > PLACE_COORD_LIMIT) {
+      return { ok: false, message: "Choose finite coordinates within map bounds." };
+    }
+    var patches = list(data.world.patches);
+    var otherPatches = [];
+    for (var i = 0; i < patches.length; i++) {
+      var entry = patches[i];
+      if (entry && entry.key !== p.conversationInbox) otherPatches.push(entry);
+    }
+    var roomsObj = data.world.rooms || {};
+    var otherRooms = [];
+    var rids = Object.keys(roomsObj);
+    for (var j = 0; j < rids.length; j++) {
+      var slot = roomsObj[rids[j]];
+      if (slot && slot.patch_key !== p.conversationInbox && Number.isFinite(slot.x) && Number.isFinite(slot.y)) {
+        otherRooms.push(slot);
+      }
+    }
+    for (var a = 0; a < otherPatches.length; a++) {
+      var other = otherPatches[a];
+      if (Math.hypot(nx - other.x, ny - other.y) < PLACE_PATCH_CLEARANCE) {
+        return { ok: false, message: "Too close to " + (other.alias || "No keeper") + "." };
+      }
+    }
+    for (var b = 0; b < otherRooms.length; b++) {
+      if (Math.hypot(nx - otherRooms[b].x, ny - otherRooms[b].y) < PLACE_PATCH_ROOM_CLEARANCE) {
+        return { ok: false, message: "Overlaps another patch's rooms." };
+      }
+    }
+    for (var c = 0; c < p.ownOffsets.length; c++) {
+      var off = p.ownOffsets[c];
+      var rx = nx + off.dx;
+      var ry = ny + off.dy;
+      for (var d = 0; d < otherRooms.length; d++) {
+        if (Math.hypot(rx - otherRooms[d].x, ry - otherRooms[d].y) < PLACE_ROOM_CLEARANCE) {
+          return { ok: false, message: "Moving this patch here would overlap another room." };
+        }
+      }
+      for (var e = 0; e < otherPatches.length; e++) {
+        if (Math.hypot(rx - otherPatches[e].x, ry - otherPatches[e].y) < PLACE_ANCHOR_CLEARANCE) {
+          return { ok: false, message: "Moving this patch here would overlap another patch anchor." };
+        }
+      }
+    }
+    return { ok: true, message: "" };
+  }
+
+  function syncPlacePatchDrift() {
+    var p = ui.placePatch;
+    if (!p || p.pending) return;
+    if (!isWorldMode() || !data.world) {
+      p.staleReason = "Map world state changed. Cancel and start again to refresh.";
+      return;
+    }
+    if (
+      data.world.world_id !== p.worldId ||
+      data.world.layout_version !== p.layoutVersion ||
+      data.world.topology_revision !== p.topologyRevision
+    ) {
+      p.staleReason = "The map changed while placing. Cancel and start again to refresh.";
+      return;
+    }
+    var patches = list(data.world.patches);
+    var live = null;
+    for (var i = 0; i < patches.length; i++) {
+      if (patches[i] && patches[i].key === p.conversationInbox) { live = patches[i]; break; }
+    }
+    if (!live) {
+      p.staleReason = "That keeper changed or is no longer registered. Cancel to refresh.";
+      return;
+    }
+    if (live.version !== p.expectedVersion) {
+      p.staleReason = "That keeper patch moved elsewhere. Cancel and start again to refresh.";
+    }
+  }
+
+  function startPlacePatch(alias, openerKey) {
+    if (!canPlacePatch(alias)) return false;
+    var patch = findKeeperWorldPatch(alias);
+    if (!patch || !data.world) return false;
+    closeManagement();
+    dismissFleetPanel(false);
+    ui.rename = null;
+    ui.movePreview = null;
+    if (ui.trafficOpen) closeTrafficPanel(false);
+    var ownOffsets = [];
+    var roomsObj = data.world.rooms || {};
+    Object.keys(roomsObj).forEach(function (rid) {
+      var slot = roomsObj[rid];
+      if (slot && slot.patch_key === patch.key) {
+        var dx = Number.isFinite(slot.dx) ? slot.dx : (slot.x - patch.x);
+        var dy = Number.isFinite(slot.dy) ? slot.dy : (slot.y - patch.y);
+        ownOffsets.push({ roomId: rid, dx: roundWorldCoord(dx), dy: roundWorldCoord(dy) });
+      }
+    });
+    var returnAlias = ui.keeperAlias === alias ? alias : null;
+    ui.roomId = null;
+    ui.keeperAlias = null;
+    ui.memberId = null;
+    ui.showMap = false;
+    ui.sheetExpanded = false;
+    ui.framingOverride = false;
+    restoreSavedUserCamera();
+    ui.placePatch = {
+      alias: patch.alias || alias,
+      conversationInbox: patch.key,
+      worldId: data.world.world_id,
+      layoutVersion: data.world.layout_version,
+      topologyRevision: data.world.topology_revision,
+      expectedVersion: patch.version,
+      origX: roundWorldCoord(patch.x),
+      origY: roundWorldCoord(patch.y),
+      x: roundWorldCoord(patch.x),
+      y: roundWorldCoord(patch.y),
+      ownOffsets: ownOffsets,
+      openerKey: openerKey || ("keeper-place-patch:" + alias),
+      returnKeeperAlias: returnAlias,
+      pending: false,
+      requestId: null,
+      requestArgsKey: null,
+      staleReason: "",
+      note: "",
+      pointerId: null
+    };
+    render();
+    focusKey("place-patch-confirm");
+    return true;
+  }
+
+  function setPlacePatchWorldPos(wx, wy) {
+    var p = ui.placePatch;
+    if (!p || p.pending) return;
+    var nx = roundWorldCoord(wx);
+    var ny = roundWorldCoord(wy);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+    if (nx === p.x && ny === p.y) return;
+    p.x = nx;
+    p.y = ny;
+    p.note = "";
+    p.requestId = null;
+    p.requestArgsKey = null;
+    renderPlacePatchBar();
+    try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
+  }
+
+  function nudgePlacePatch(dx, dy) {
+    var p = ui.placePatch;
+    if (!p || p.pending) return;
+    setPlacePatchWorldPos(p.x + dx, p.y + dy);
+  }
+
+  function cancelPlacePatch(restoreFocus) {
+    var p = ui.placePatch;
+    if (!p || p.pending) return false;
+    ui.placePatch = null;
+    if (p.returnKeeperAlias && data.keepers.has(p.returnKeeperAlias)) {
+      openKeeper(p.returnKeeperAlias);
+      if (restoreFocus && p.openerKey) focusKey(p.openerKey);
+      return true;
+    }
+    render();
+    if (restoreFocus) focusKey(keyed.has("orbit:" + p.alias) ? "orbit:" + p.alias : "camera-fit");
+    return true;
+  }
+
+  async function confirmPlacePatch() {
+    var p = ui.placePatch;
+    if (!p || p.pending) return;
+    syncPlacePatchDrift();
+    if (p.staleReason) {
+      renderPlacePatchBar();
+      return;
+    }
+    var check = evaluatePlacePatchCollision(p);
+    if (!check.ok) {
+      p.note = check.message;
+      renderPlacePatchBar();
+      return;
+    }
+    var args = {
+      world_id: p.worldId,
+      layout_version: p.layoutVersion,
+      topology_revision: p.topologyRevision,
+      conversation_inbox: p.conversationInbox,
+      expected_version: p.expectedVersion,
+      x: roundWorldCoord(p.x),
+      y: roundWorldCoord(p.y)
+    };
+    var argsKey = JSON.stringify(args);
+    var options = { confirmed: false };
+    if (p.requestId && p.requestArgsKey === argsKey) options.requestId = p.requestId;
+    else {
+      p.requestId = null;
+      p.requestArgsKey = null;
+    }
+    p.pending = true;
+    p.note = "";
+    renderPlacePatchBar();
+    var answer;
+    try {
+      answer = await Portal.act("map.place_patch", args, options);
+    } catch (error) {
+      answer = { ok: false, retry: true, message: "Could not reach the portal." };
+    }
+    if (ui.placePatch !== p) return;
+    p.pending = false;
+    if (answer && answer.ok) {
+      var res = answer.result || args;
+      ui.placePatch = null;
+      ui.managementNotice = "Placed " + p.alias + " patch at (" + roundWorldCoord(res.x) + ", " + roundWorldCoord(res.y) + ").";
+      render();
+      focusKey(keyed.has("orbit:" + p.alias) ? "orbit:" + p.alias : "camera-fit");
+      return;
+    }
+    if (answer && answer.retry === true && answer.request_id) {
+      p.requestId = answer.request_id;
+      p.requestArgsKey = argsKey;
+      p.note = "It is not known whether this placement went through. Check the map or press Confirm to retry safely.";
+    } else if (answer && (answer.code === "stale_world" || answer.code === "stale_patch")) {
+      p.staleReason = str(answer.message) || "The map changed. Cancel and start again to refresh.";
+    } else {
+      p.note = str(answer && answer.message) || "Could not place this keeper patch.";
+    }
+    renderPlacePatchBar();
+  }
+
+  function ensurePlacePatchBar() {
+    if (placePatchBarEl) return placePatchBarEl;
+    placePatchBarEl = el("section", "place-patch-bar");
+    placePatchBarEl.id = "place-patch-bar";
+    placePatchBarEl.setAttribute("role", "region");
+    placePatchBarEl.setAttribute("aria-label", "Place keeper patch");
+    placePatchBarEl.hidden = true;
+    placePatchBarEl.addEventListener("pointerdown", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    placePatchBarEl.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    });
+    body.appendChild(placePatchBarEl);
+    return placePatchBarEl;
+  }
+
+  function renderPlacePatchBar() {
+    var p = ui.placePatch;
+    if (body && body.classList) body.classList.toggle("is-placing-patch", Boolean(p));
+    if (!p) {
+      if (placePatchBarEl) {
+        placePatchBarEl.hidden = true;
+        placePatchBarEl.textContent = "";
+      }
+      return;
+    }
+    syncPlacePatchDrift();
+    var bar = ensurePlacePatchBar();
+    var check = evaluatePlacePatchCollision(p);
+    var blocked = Boolean(p.pending || p.staleReason || !check.ok);
+    bar.hidden = false;
+    bar.textContent = "";
+    bar.classList.toggle("is-stale", Boolean(p.staleReason));
+    bar.classList.toggle("is-blocked", !check.ok || Boolean(p.staleReason));
+
+    var info = el("div", "place-patch-info");
+    info.appendChild(el("strong", "place-patch-title", "Place " + p.alias));
+    info.appendChild(el("span", "place-patch-coords", "(" + Math.round(p.x) + ", " + Math.round(p.y) + ")"));
+    var statusText = p.staleReason || p.note || (!check.ok ? check.message : "Tap, drag, or use arrow keys to position, then Confirm.");
+    var statusElNode = el("span", "place-patch-status" + (p.staleReason || !check.ok || p.note ? " is-warn" : ""), statusText);
+    if (p.staleReason || !check.ok || p.note) statusElNode.setAttribute("role", "alert");
+    info.appendChild(statusElNode);
+    bar.appendChild(info);
+
+    var controls = el("div", "place-patch-actions");
+    var nudges = [
+      { key: "left", label: "←", title: "Move left", dx: -40, dy: 0 },
+      { key: "up", label: "↑", title: "Move up", dx: 0, dy: -40 },
+      { key: "down", label: "↓", title: "Move down", dx: 0, dy: 40 },
+      { key: "right", label: "→", title: "Move right", dx: 40, dy: 0 }
+    ];
+    nudges.forEach(function (n) {
+      var btn = el("button", "pill-btn place-patch-nudge", n.label);
+      btn.type = "button";
+      btn.disabled = Boolean(p.pending || p.staleReason);
+      btn.setAttribute("aria-label", n.title);
+      keep(btn, "place-patch-nudge:" + n.key);
+      btn.addEventListener("click", function () { nudgePlacePatch(n.dx, n.dy); });
+      controls.appendChild(btn);
+    });
+    var cancelBtn = el("button", "pill-btn place-patch-cancel", "Cancel");
+    cancelBtn.type = "button";
+    cancelBtn.disabled = Boolean(p.pending);
+    keep(cancelBtn, "place-patch-cancel");
+    cancelBtn.addEventListener("click", function () { cancelPlacePatch(true); });
+    controls.appendChild(cancelBtn);
+
+    var confirmBtn = el("button", "pill-btn place-patch-confirm", p.pending ? "Placing…" : (p.requestId ? "Retry confirm" : "Confirm"));
+    confirmBtn.id = "place-patch-confirm";
+    confirmBtn.type = "button";
+    confirmBtn.disabled = blocked;
+    keep(confirmBtn, "place-patch-confirm");
+    confirmBtn.addEventListener("click", function () { confirmPlacePatch(); });
+    controls.appendChild(confirmBtn);
+
+    bar.appendChild(controls);
+  }
+
   function isReturnTargetOnScreen(returnKey) {
     if (!returnKey) return false;
     var node = keyed.get(returnKey);
@@ -3235,6 +3636,7 @@
   }
 
   function commitCloseAll(exitState) {
+    ui.placePatch = null;
     if (ui.visit) {
       ui.visit = null;
       ui.dockAnswer = null;
@@ -4189,6 +4591,16 @@
         managementBox.appendChild(workerMenu);
       });
     }
+    if (target.kind === "keeper" && canPlacePatch(target.id)) {
+      var placeMenuBtn = el("button", "pill-btn", "Place patch");
+      placeMenuBtn.type = "button";
+      keep(placeMenuBtn, "manage:" + key + ":place-patch");
+      placeMenuBtn.addEventListener("click", function () {
+        var openerKey = ui.manage ? (ui.manage.focusKey || ui.manage.opener) : null;
+        startPlacePatch(target.id, openerKey);
+      });
+      managementBox.appendChild(placeMenuBtn);
+    }
     if (destructiveGroup) {
       if ((managementBox.children || []).length > 0) {
         var sep = el("div", "menu-sep");
@@ -4798,6 +5210,7 @@
     } else if (!ui.focusTransition) {
       try { drawRegionsCanvas(clearingCanvas); } catch (error) { /* ignore */ }
     }
+    renderPlacePatchBar();
     renderManagement();
     renderMovePreview();
     // The field that had the focus may have been rebuilt: the node now kept under its key is the one to focus.
@@ -9967,6 +10380,20 @@
         });
         sheetSub.appendChild(sheetStartBtn);
       }
+      if (keeper && canPlacePatch(alias)) {
+        var sheetPlaceBtn = el("button", "pill-btn keeper-sheet-place", "Place patch");
+        sheetPlaceBtn.type = "button";
+        sheetPlaceBtn.setAttribute("aria-label", "Place " + alias + " patch on map");
+        keep(sheetPlaceBtn, "keeper-place-patch:" + alias);
+        sheetPlaceBtn.addEventListener("pointerdown", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+        });
+        sheetPlaceBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+          startPlacePatch(alias, "keeper-place-patch:" + alias);
+        });
+        sheetSub.appendChild(sheetPlaceBtn);
+      }
       if (ui.rename && ui.rename.note) {
         var renameNote = el("span", "keeper-rename-note", ui.rename.note);
         renameNote.setAttribute("role", "alert");
@@ -10218,6 +10645,13 @@
     if (ui.portalUpdate.confirm || ui.portalRestart.confirm) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       closePortalConfirm(true);
+      return;
+    }
+    if (ui.placePatch) {
+      if (!ui.placePatch.pending) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        cancelPlacePatch(true);
+      }
       return;
     }
     if (ui.movePreview) {
@@ -10930,7 +11364,7 @@
     if (!target || typeof target.closest !== "function") return true;
     return !target.closest(
       "button, a, input, select, textarea, .orbit-ring, .orbit-label, .orbit-anchor-stack, .orbit-control-pill, .orbit-diamond-pin, .room-start-inline, .room-orb, .cap-seat, " +
-      ".map-alert, .room-start-orb, .keeper-plus, .archive-box, .keeper-open-panel, .archive-panel, .room-start-panel, .overlap-chooser"
+      ".map-alert, .room-start-orb, .keeper-plus, .archive-box, .keeper-open-panel, .archive-panel, .room-start-panel, .overlap-chooser, .place-patch-bar"
     );
   }
   if (stageEl && typeof stageEl.addEventListener === "function") {
@@ -10940,6 +11374,33 @@
       }
       if (!isWorldMode() || (ui.roomId && !ui.showMap) || ui.dragging) return;
       if (event.pointerType === "mouse" && event.button !== 0) return;
+      if (ui.placePatch) {
+        if (event.target && typeof event.target.closest === "function" && event.target.closest(".place-patch-bar, .camera-controls")) return;
+        cameraPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (typeof stageEl.setPointerCapture === "function") {
+          try { stageEl.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+        }
+        if (cameraPointers.size === 1 && !ui.placePatch.pending) {
+          ui.placePatch.pointerId = event.pointerId;
+          var pView = viewport();
+          var wp = screenToWorld(event.clientX, event.clientY, ui.camera, pView.w, pView.h);
+          setPlacePatchWorldPos(wp.x, wp.y);
+          cameraPanAnchor = null;
+          cameraPinch = null;
+        } else if (cameraPointers.size === 2) {
+          ui.placePatch.pointerId = null;
+          var pPts = Array.from(cameraPointers.values());
+          cameraPinch = {
+            dist: Math.max(1, Math.hypot(pPts[1].x - pPts[0].x, pPts[1].y - pPts[0].y)),
+            midX: (pPts[0].x + pPts[1].x) / 2,
+            midY: (pPts[0].y + pPts[1].y) / 2
+          };
+          cameraPanAnchor = null;
+          ui.cameraPanning = true;
+          body.classList.add("is-camera-panning");
+        }
+        return;
+      }
       if (!isCameraGroundTarget(event.target)) return;
       cameraPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       if (typeof stageEl.setPointerCapture === "function") {
@@ -10988,6 +11449,12 @@
         applyCameraChange(false);
         return;
       }
+      if (ui.placePatch && ui.placePatch.pointerId === event.pointerId && cameraPointers.size === 1) {
+        var pmView = viewport();
+        var pmWorld = screenToWorld(event.clientX, event.clientY, ui.camera, pmView.w, pmView.h);
+        setPlacePatchWorldPos(pmWorld.x, pmWorld.y);
+        return;
+      }
       if (cameraPanAnchor && cameraPanAnchor.pointerId === event.pointerId) {
         var dx = event.clientX - cameraPanAnchor.lastX;
         var dy = event.clientY - cameraPanAnchor.lastY;
@@ -11008,6 +11475,9 @@
     var endCameraPointer = function (event) {
       if (!cameraPointers.has(event.pointerId)) return;
       cameraPointers.delete(event.pointerId);
+      if (ui.placePatch && ui.placePatch.pointerId === event.pointerId) {
+        ui.placePatch.pointerId = null;
+      }
       if (cameraPanAnchor && cameraPanAnchor.pointerId === event.pointerId) {
         if (cameraPanAnchor.moved) persistWorldCamera(true);
         cameraPanAnchor = null;
@@ -11036,6 +11506,54 @@
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (!isWorldMode() || !ui.camera.initialized || ui.roomId || ui.manage || ui.movePreview || ui.trafficOpen) return;
     var active = doc.activeElement;
+    if (ui.placePatch) {
+      if (active && typeof active.closest === "function" &&
+          active.closest("input, textarea, select, [contenteditable], dialog")) return;
+      var pKey = event.key;
+      var pStep = event.shiftKey ? 160 : 40;
+      if (pKey === "ArrowLeft") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        nudgePlacePatch(-pStep, 0);
+        return;
+      }
+      if (pKey === "ArrowRight") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        nudgePlacePatch(pStep, 0);
+        return;
+      }
+      if (pKey === "ArrowUp") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        nudgePlacePatch(0, -pStep);
+        return;
+      }
+      if (pKey === "ArrowDown") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        nudgePlacePatch(0, pStep);
+        return;
+      }
+      if (pKey === "Enter") {
+        if (active && typeof active.closest === "function" && active.closest("button, a")) return;
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        confirmPlacePatch();
+        return;
+      }
+      if (pKey === "+" || pKey === "=") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        zoomCameraByFactor(1.2, null, null, true);
+        return;
+      }
+      if (pKey === "-" || pKey === "_") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        zoomCameraByFactor(1 / 1.2, null, null, true);
+        return;
+      }
+      if (pKey === "0") {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+        fitCameraNow();
+        return;
+      }
+      return;
+    }
     if (active && typeof active.closest === "function" &&
         active.closest("input, textarea, select, [contenteditable], dialog, .sheet, .dock, .traffic-panel, .manage-menu, .move-preview, .overlap-chooser")) return;
     var key = event.key;

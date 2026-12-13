@@ -13,6 +13,7 @@ import {
   slotOffset
 } from "../src/map-world.js";
 import { readPortalSnapshot } from "../src/portal-model.js";
+import { PortalActions } from "../src/portal/actions.js";
 import { filterPortalSnapshot } from "../src/portal/stream.js";
 import { PORTAL_DATA_SECTIONS, resolveBuiltinThemeByName, type PortalDataSection } from "../src/portal/theme.js";
 
@@ -28,11 +29,13 @@ function makeEnv() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "tt-map-world-"));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, "data");
+  const deadPids = new Set<number>();
   const service = new TalkingStickService({
     dataDir,
     hostId: HOST,
-    processLivenessChecker: () => "alive",
-    receiverLivenessChecker: () => "gone"
+    processLivenessChecker: (proc) => (typeof proc.pid === "number" && deadPids.has(proc.pid) ? "gone" : "alive"),
+    receiverLivenessChecker: () => "gone",
+    keeperSessionProof: () => true
   });
   cleanup.push(() => service.close());
 
@@ -69,12 +72,12 @@ function makeEnv() {
     return { ...summary, inbox_id: row.inbox_id, sessionId: sess };
   };
 
-  return { root, dataDir, service, makeRoom, registerKeeper };
+  return { root, dataDir, service, deadPids, makeRoom, registerKeeper };
 }
 
 describe("G51 Slice 1: persistent map world storage and automatic placement", () => {
   test("seeding is deterministic, idempotent, and read-only snapshots never write", () => {
-    const { dataDir, service, makeRoom, registerKeeper } = makeEnv();
+    const { dataDir, service, deadPids, makeRoom, registerKeeper } = makeEnv();
     const k1 = registerKeeper("alpha-keeper");
     const k2 = registerKeeper("beta-keeper");
     const r1 = makeRoom("one");
@@ -122,7 +125,7 @@ describe("G51 Slice 1: persistent map world storage and automatic placement", ()
   });
 
   test("world snapshots expose only opaque conversation_inbox and gate on world + rooms + keepers", () => {
-    const { dataDir, service, makeRoom, registerKeeper } = makeEnv();
+    const { dataDir, service, deadPids, makeRoom, registerKeeper } = makeEnv();
     const k = registerKeeper("garden-keeper");
     const r = makeRoom("meadow");
     service.setRoomKeeper({ room_id: r.room_id, agent_id: OP, alias: k.alias });
@@ -283,6 +286,291 @@ describe("G51 Slice 1: persistent map world storage and automatic placement", ()
     }).toThrow("simulated failure");
     expect(service.db.prepare("SELECT * FROM map_patches ORDER BY patch_key").all()).toEqual(patchesBefore);
     expect(service.db.prepare("SELECT * FROM map_room_slots ORDER BY room_id").all()).toEqual(slotsBefore);
+  });
+
+  test("map.place_patch enforces operator-only, fences, ABA rejection, occupied footprint refusal, and moves only the target patch", async () => {
+    const { dataDir, service, deadPids, makeRoom, registerKeeper } = makeEnv();
+    const k1 = registerKeeper("north-keeper", "harness:thread-north", "thread-north");
+    const k2 = registerKeeper("south-keeper", "harness:thread-south", "thread-south");
+    const r1 = makeRoom("north-room");
+    const r2 = makeRoom("south-room");
+    service.setRoomKeeper({ room_id: r1.room_id, agent_id: OP, alias: k1.alias });
+    service.setRoomKeeper({ room_id: r2.room_id, agent_id: OP, alias: k2.alias });
+    // Archive r2 to verify occupied-footprint checks include archived room footprints too.
+    service.setRoomArchived({ room_id: r2.room_id, archived: true, agent_id: OP });
+
+    const snap = readPortalSnapshot(dataDir);
+    const world = snap.world!;
+    const k1Patch = world.patches.find(p => p.alias === k1.alias)!;
+    const k2Patch = world.patches.find(p => p.alias === k2.alias)!;
+    const baseArgs = {
+      world_id: world.world_id,
+      layout_version: world.layout_version,
+      topology_revision: world.topology_revision,
+      conversation_inbox: k1Patch.key,
+      expected_version: k1Patch.version
+    };
+
+    const patchesSnapshot = () => service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all();
+    const slotsSnapshot = () => service.db.prepare("SELECT room_id, patch_key, slot_index, dx, dy FROM map_room_slots ORDER BY room_id").all();
+    const beforePatches = patchesSnapshot();
+    const beforeSlots = slotsSnapshot();
+
+    // 1. Non-operator rejected with zero writes.
+    expect(() => service.placeKeeperMapPatch({ agent_id: "codex:worker", ...baseArgs, x: 1800, y: 1800 })).toThrow(/Only the operator/);
+    // 2. Unassigned patch is fixed and cannot be placed.
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, conversation_inbox: "unassigned", x: 1800, y: 1800 })).toThrow(/No keeper stays fixed/);
+    // 3. Stale world_id, layout_version, topology_revision, and expected_version all fail with zero writes.
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, world_id: "wrong-world", x: 1800, y: 1800 })).toThrow(/map changed/i);
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, layout_version: 99, x: 1800, y: 1800 })).toThrow(/map changed/i);
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, topology_revision: world.topology_revision + 1, x: 1800, y: 1800 })).toThrow(/map changed/i);
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, expected_version: k1Patch.version + 1, x: 1800, y: 1800 })).toThrow(/moved or changed/i);
+    // 4. Occupied footprint (on top of k2 anchor OR k2's archived room) refuses with zero writes and moves no neighbor.
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, x: k2Patch.x + 10, y: k2Patch.y + 10 })).toThrow(/too close|overlap/i);
+    const r2Slot = service.db.prepare("SELECT dx, dy FROM map_room_slots WHERE room_id = ?").get(r2.room_id) as { dx: number; dy: number };
+    expect(() => service.placeKeeperMapPatch({ agent_id: OP, ...baseArgs, x: k2Patch.x + r2Slot.dx, y: k2Patch.y + r2Slot.dy })).toThrow(/too close|overlap/i);
+
+    expect(patchesSnapshot()).toEqual(beforePatches);
+    expect(slotsSnapshot()).toEqual(beforeSlots);
+
+    // 5. Valid explicit placement via PortalActions moves ONLY k1Patch, bumps version, keeps room offsets rigid & neighbors untouched.
+    const actions = new PortalActions(
+      dataDir,
+      new Set(["map.place_patch"]),
+      Date.now,
+      60_000,
+      undefined,
+      {
+        agent_id: OP,
+        process_metadata: { host_id: HOST, pid: 10, process_started_at: "t0", session_kind: "human_chat", display_name: "op" }
+      }
+    );
+    cleanup.push(() => actions.close());
+    const reply = await actions.run("map.place_patch", {
+      request_id: "place-k1-1",
+      args: { ...baseArgs, x: 2400, y: -1200 }
+    });
+    expect(reply.status).toBe(200);
+    expect(reply.body).toEqual({
+      ok: true,
+      result: {
+        conversation_inbox: k1Patch.key,
+        alias: k1.alias,
+        x: 2400,
+        y: -1200,
+        version: k1Patch.version + 1
+      }
+    });
+    // Room slots kept exact rigid dx/dy offsets; neighbor k2 patch stayed completely untouched.
+    expect(slotsSnapshot()).toEqual(beforeSlots);
+    const k2After = service.db.prepare("SELECT x, y, version FROM map_patches WHERE patch_key = ?").get(keeperPatchKey(k2.inbox_id));
+    expect(k2After).toEqual({ x: k2Patch.x, y: k2Patch.y, version: k2Patch.version });
+
+    // 6. Stale old expected_version now fails (409); ABA reattach (unregister + new registration under same alias) fails with old opaque token and never leaks inbox_id.
+    const staleReply = await actions.run("map.place_patch", {
+      request_id: "place-k1-stale",
+      args: { ...baseArgs, x: 3000, y: -1200 }
+    });
+    expect(staleReply.status).toBe(409);
+    service.unregisterKeeper({ alias: k1.alias, agent_id: OP });
+    const k1New = registerKeeper(k1.alias, "harness:thread-new", "thread-new");
+    const snapAfterAba = readPortalSnapshot(dataDir);
+    const abaReply = await actions.run("map.place_patch", {
+      request_id: "place-k1-aba",
+      args: {
+        world_id: snapAfterAba.world!.world_id,
+        layout_version: snapAfterAba.world!.layout_version,
+        topology_revision: snapAfterAba.world!.topology_revision,
+        conversation_inbox: k1Patch.key, // old opaque inbox from before ABA!
+        expected_version: 1,
+        x: 3400,
+        y: -1200
+      }
+    });
+    expect(abaReply.status).toBe(409);
+    expect(JSON.stringify(abaReply.body)).not.toContain(k1.inbox_id);
+    expect(JSON.stringify(abaReply.body)).not.toContain(k1New.inbox_id);
+  });
+
+  test("map.place_patch supports idempotent retry, rejects racing clients and in-place reattach drift, validates bounds, and persists across restart", async () => {
+    const { dataDir, service, deadPids, makeRoom, registerKeeper } = makeEnv();
+    const k1 = registerKeeper("east-keeper", "harness:thread-east", "thread-east");
+    const k2 = registerKeeper("west-keeper", "harness:thread-west", "thread-west");
+    const r1 = makeRoom("east-room");
+    const r2 = makeRoom("west-room");
+    service.setRoomKeeper({ room_id: r1.room_id, agent_id: OP, alias: k1.alias });
+    service.setRoomKeeper({ room_id: r2.room_id, agent_id: OP, alias: k2.alias });
+
+    const snap0 = readPortalSnapshot(dataDir);
+    const world0 = snap0.world!;
+    const k1Patch0 = world0.patches.find(p => p.alias === k1.alias)!;
+    const k2Patch0 = world0.patches.find(p => p.alias === k2.alias)!;
+    const makeActions = () => {
+      const instance = new PortalActions(
+        dataDir,
+        new Set(["map.place_patch"]),
+        Date.now,
+        60_000,
+        undefined,
+        {
+          agent_id: OP,
+          process_metadata: { host_id: HOST, pid: 10, process_started_at: "t0", session_kind: "human_chat", display_name: "op" }
+        }
+      );
+      cleanup.push(() => instance.close());
+      return instance;
+    };
+    const clientA = makeActions();
+    const clientB = makeActions();
+
+    // Non-finite and out-of-bounds coordinates fail with 400 invalid_input and zero writes.
+    const beforeInvalid = service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all();
+    for (const bad of [{ x: Number.NaN, y: 0 }, { x: Number.POSITIVE_INFINITY, y: 0 }, { x: 60_000, y: 0 }, { x: 0, y: -50_001 }]) {
+      const badReply = await clientA.run("map.place_patch", {
+        request_id: `bad-${bad.x}-${bad.y}`,
+        args: {
+          world_id: world0.world_id,
+          layout_version: world0.layout_version,
+          topology_revision: world0.topology_revision,
+          conversation_inbox: k1Patch0.key,
+          expected_version: k1Patch0.version,
+          x: bad.x,
+          y: bad.y
+        }
+      });
+      expect(badReply.status).toBe(400);
+      expect(badReply.body).toMatchObject({ ok: false, code: "invalid_input" });
+    }
+    expect(service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all()).toEqual(beforeInvalid);
+
+    // Own-room collision against another patch's room footprint refuses with 409 map_space_occupied and zero writes.
+    const r1Slot = service.db.prepare("SELECT dx, dy FROM map_room_slots WHERE room_id = ?").get(r1.room_id) as { dx: number; dy: number };
+    const r2Slot = service.db.prepare("SELECT dx, dy FROM map_room_slots WHERE room_id = ?").get(r2.room_id) as { dx: number; dy: number };
+    const ownRoomCollision = await clientA.run("map.place_patch", {
+      request_id: "own-room-overlap",
+      args: {
+        world_id: world0.world_id,
+        layout_version: world0.layout_version,
+        topology_revision: world0.topology_revision,
+        conversation_inbox: k1Patch0.key,
+        expected_version: k1Patch0.version,
+        x: k2Patch0.x + r2Slot.dx - r1Slot.dx,
+        y: k2Patch0.y + r2Slot.dy - r1Slot.dy
+      }
+    });
+    expect(ownRoomCollision.status).toBe(409);
+    expect(ownRoomCollision.body).toMatchObject({ ok: false, code: "map_space_occupied" });
+    expect(service.db.prepare("SELECT patch_key, x, y, version FROM map_patches ORDER BY patch_key").all()).toEqual(beforeInvalid);
+
+    // Idempotent retry with exact same request_id returns cached 200 without bumping version twice; altered args -> 409 request_id_conflict.
+    const placeArgs = {
+      world_id: world0.world_id,
+      layout_version: world0.layout_version,
+      topology_revision: world0.topology_revision,
+      conversation_inbox: k1Patch0.key,
+      expected_version: k1Patch0.version,
+      x: 2100.25,
+      y: -1450.5
+    };
+    const first = await clientA.run("map.place_patch", { request_id: "idemp-1", args: placeArgs });
+    const replay = await clientA.run("map.place_patch", { request_id: "idemp-1", args: placeArgs });
+    expect(first.status).toBe(200);
+    expect(replay).toEqual(first);
+    const conflict = await clientA.run("map.place_patch", {
+      request_id: "idemp-1",
+      args: { ...placeArgs, x: 2200 }
+    });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body).toMatchObject({ ok: false, code: "request_id_conflict" });
+
+    // Two racing clients on the same expected_version: exactly one wins (200), the other fails 409 stale_patch with zero extra writes.
+    const snap1 = readPortalSnapshot(dataDir);
+    const world1 = snap1.world!;
+    const k1Patch1 = world1.patches.find(p => p.alias === k1.alias)!;
+    expect(k1Patch1.version).toBe(k1Patch0.version + 1);
+    const [raceA, raceB] = await Promise.all([
+      clientA.run("map.place_patch", {
+        request_id: "race-a",
+        args: {
+          world_id: world1.world_id,
+          layout_version: world1.layout_version,
+          topology_revision: world1.topology_revision,
+          conversation_inbox: k1Patch1.key,
+          expected_version: k1Patch1.version,
+          x: 2600,
+          y: -1600
+        }
+      }),
+      clientB.run("map.place_patch", {
+        request_id: "race-b",
+        args: {
+          world_id: world1.world_id,
+          layout_version: world1.layout_version,
+          topology_revision: world1.topology_revision,
+          conversation_inbox: k1Patch1.key,
+          expected_version: k1Patch1.version,
+          x: 3100,
+          y: -1600
+        }
+      })
+    ]);
+    const statuses = [raceA.status, raceB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+    const loser = raceA.status === 409 ? raceA : raceB;
+    const winner = raceA.status === 200 ? raceA : raceB;
+    expect(loser.body).toMatchObject({ ok: false, code: "stale_patch" });
+    const winnerResult = (winner.body as { ok: true; result: { x: number; y: number; version: number } }).result;
+    expect(winnerResult.version).toBe(k1Patch1.version + 1);
+
+    // In-place keeper reattach bumps topology_revision so a stale fence fails 409 stale_world with zero writes.
+    const snap2 = readPortalSnapshot(dataDir);
+    const world2 = snap2.world!;
+    const k1Patch2 = world2.patches.find(p => p.alias === k1.alias)!;
+    deadPids.add(101);
+    const reattached = service.registerKeeper({
+      alias: k1.alias,
+      agent_id: k1.agent_id,
+      endpoint: {
+        transport: "codex_queue",
+        address: "thread-east",
+        secret: null,
+        harness_session_id: "harness:thread-east",
+        host_id: HOST,
+        pid: 199,
+        process_started_at: "t1"
+      }
+    });
+    expect(reattached.reattached).toBe(true);
+    const afterReattach = await clientA.run("map.place_patch", {
+      request_id: "reattach-stale",
+      args: {
+        world_id: world2.world_id,
+        layout_version: world2.layout_version,
+        topology_revision: world2.topology_revision,
+        conversation_inbox: k1Patch2.key,
+        expected_version: k1Patch2.version,
+        x: 3600,
+        y: -1600
+      }
+    });
+    expect(afterReattach.status).toBe(409);
+    expect(afterReattach.body).toMatchObject({ ok: false, code: "stale_world" });
+
+    // Fresh service reopen / readPortalSnapshot preserves the exact persisted placed coordinates and version.
+    const reopened = new TalkingStickService({
+      dataDir,
+      hostId: HOST,
+      processLivenessChecker: () => "alive",
+      receiverLivenessChecker: () => "gone"
+    });
+    cleanup.push(() => reopened.close());
+    const persisted = reopened.readMapWorld(new Set([r1.room_id, r2.room_id]), new Set([k1.alias, k2.alias]))!;
+    const persistedK1 = persisted.patches.find(p => p.alias === k1.alias)!;
+    expect(persistedK1.x).toBe(winnerResult.x);
+    expect(persistedK1.y).toBe(winnerResult.y);
+    expect(persistedK1.version).toBe(winnerResult.version);
+    expect(persisted.rooms[r1.room_id]!.x).toBeCloseTo(winnerResult.x + r1Slot.dx, 2);
+    expect(persisted.rooms[r1.room_id]!.y).toBeCloseTo(winnerResult.y + r1Slot.dy, 2);
   });
 });
 
@@ -487,7 +775,7 @@ describe("G51 Regions geometry, caching, camera invertibility, and theme isolati
   });
 
   test("deletion bumps topology_revision via trigger, and PortalStream gates world SSE frames on world + rooms + keepers", async () => {
-    const { dataDir, service, makeRoom, registerKeeper } = makeEnv();
+    const { dataDir, service, deadPids, makeRoom, registerKeeper } = makeEnv();
     const { PortalStream } = await import("../src/portal/stream.js");
     const k = registerKeeper("stream-keeper");
     const r = makeRoom("stream-room");

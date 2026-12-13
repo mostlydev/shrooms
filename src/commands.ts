@@ -246,6 +246,19 @@ export class TalkingStickCommands {
     return this.service.listKeepers(options);
   }
 
+  readMapWorld(visibleRoomIds?: ReadonlySet<string>, visibleKeeperAliases?: ReadonlySet<string>) {
+    const rooms = visibleRoomIds ?? new Set(this.service.listRooms({ include_archived: true, read_only: true }).rooms.map((room) => room.room_id));
+    const keepers = visibleKeeperAliases ?? new Set(this.service.listKeepers().map((keeper) => keeper.alias));
+    return this.service.readMapWorld(rooms, keepers);
+  }
+
+  placeKeeperMapPatch(
+    identity: DerivedIdentity,
+    input: Omit<Parameters<TalkingStickService["placeKeeperMapPatch"]>[0], "agent_id">
+  ) {
+    return this.service.placeKeeperMapPatch({ ...input, agent_id: identity.agent_id });
+  }
+
   getRoomReconfirmation(roomId: string) {
     return this.service.getRoomReconfirmation(roomId);
   }
