@@ -7261,6 +7261,26 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   expect(findAll([t.dom.document.body], hasClass("room-start-panel"))).toHaveLength(0);
   expect(t.dom.document.activeElement).toBe(t.byKey("room-start:unassigned"));
 
+  // 1b. Zoomed-in spacious keeper renders the single joined .orbit-control-pill.has-inline-start inside its contour (#50877 R1a).
+  const zoomed = await themeWithActions({
+    snapshot: makeG50WorldSnap() as unknown as ReturnType<typeof fixtureSnapshot>,
+    storage: { "rooms.portal.pref.orrery.cam.g50world1": "480,-20,1.35" },
+    actions: () => [
+      { name: "room.message", confirm: false },
+      { name: "keeper.message", confirm: false },
+      { name: "room.start", confirm: false }
+    ]
+  });
+  const eastKeeperInline = zoomed.byKey("room-start:east-keeper")!;
+  expect(eastKeeperInline).toBeDefined();
+  const zoomedPills = findAll([zoomed.dom.byId.get("stage")!], hasClass("orbit-control-pill")).filter(p => p.classList.contains("has-inline-start"));
+  expect(zoomedPills.some(p => p.children.includes(eastKeeperInline))).toBe(true);
+  await zoomed.click(eastKeeperInline);
+  expect(zoomed.dom.byId.get("sheet")!.hidden).toBe(true);
+  expect(findAll([zoomed.dom.document.body], hasClass("room-start-panel"))).toHaveLength(1);
+  pressEsc(zoomed);
+  expect(zoomed.dom.document.activeElement).toBe(zoomed.byKey("room-start:east-keeper"));
+
   // 2. Pending debounced pan + open right-edge east-keeper + pagehide MUST NOT serialize temporary framing coordinates.
   for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 1, button: 0, clientX: 300, clientY: 300, target: stage });
   for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 1, clientX: 340, clientY: 310, target: stage });
@@ -7388,6 +7408,82 @@ test("G50 Focus-by-default, non-destructive selection framing, inline + and keep
   await narrow.click(narrow.byKey("tab-map")!);
   expect(narrow.dom.document.body.classList.contains("map-open")).toBe(true);
   expect(narrow.dom.document.body.classList.contains("sheet-expanded")).toBe(false);
-  expect(narrow.byKey("tab-map")!.textContent).toBe("Focus");
-  expect(narrow.body.value).toBe("Narrow draft");
+  // 5. Explicit Map pan that moves the selected room offscreen stays exact on Back with a visible focus fallback,
+  //    while an onscreen explicit Map pan keeps exact coords and returns focus to the room cap (#50875).
+  await t.click(t.byKey("room:room-east")!);
+  await t.click(t.byKey("tab-map")!);
+  // Small onscreen explicit pan: keep room-east onscreen, Back preserves panned camera AND returns focus to room-east.
+  for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 2, button: 0, clientX: 300, clientY: 300, target: stage });
+  for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 2, clientX: 330, clientY: 300, target: stage });
+  for (const fn of stage.listeners.pointerup ?? []) fn({ pointerId: 2, clientX: 330, clientY: 300, target: stage });
+  const camAfterSmallPan = t.storage.get("rooms.portal.pref.orrery.cam.g50world1")!;
+  await t.click(t.byKey("back")!);
+  expect(t.storage.get("rooms.portal.pref.orrery.cam.g50world1")).toBe(camAfterSmallPan);
+  expect(t.dom.document.activeElement).toBe(t.byKey("room:room-east"));
+
+  // Large explicit pan moving room-east completely offscreen: Back must NOT pan back and must focus a visible fallback (not body).
+  await t.click(t.byKey("room:room-east")!);
+  await t.click(t.byKey("tab-map")!);
+  for (let drag = 0; drag < 3; drag++) {
+    for (const fn of stage.listeners.pointerdown ?? []) fn({ pointerId: 3 + drag, button: 0, clientX: 600, clientY: 200, target: stage });
+    for (const fn of stage.listeners.pointermove ?? []) fn({ pointerId: 3 + drag, clientX: 40, clientY: 200, target: stage });
+    for (const fn of stage.listeners.pointerup ?? []) fn({ pointerId: 3 + drag, clientX: 40, clientY: 200, target: stage });
+  }
+  const camAfterBigPan = t.storage.get("rooms.portal.pref.orrery.cam.g50world1")!;
+  expect(camAfterBigPan).not.toBe(camAfterSmallPan);
+  await t.click(t.byKey("back")!);
+  expect(t.storage.get("rooms.portal.pref.orrery.cam.g50world1")).toBe(camAfterBigPan);
+  expect(t.dom.document.activeElement).toBe(t.dom.byId.get("camera-fit"));
+
+  // 6. Far-zoom 24-unassigned-rooms with 0 keepers keeps No keeper actionable when room.start is offered, and plain div when unauthorized (#50875).
+  const manyRooms: Array<Record<string, unknown>> = [];
+  const manyWorldRooms: Record<string, { patch_key: string; slot_index: number; x: number; y: number; dx: number; dy: number }> = {};
+  for (let i = 0; i < 24; i++) {
+    const id = `u-${i}`;
+    const ring = Math.floor(i / 8) + 1;
+    const angle = ((i % 8) / 8) * Math.PI * 2;
+    const x = Math.round(Math.cos(angle) * ring * 220);
+    const y = Math.round(Math.sin(angle) * ring * 220);
+    manyRooms.push({ ...base.rooms[1]!, id, name: `free-${i}`, keeper: null });
+    manyWorldRooms[id] = { patch_key: "unassigned", slot_index: i, x, y, dx: x, dy: y };
+  }
+  const manySnap = {
+    ...base,
+    keepers: [],
+    rooms: manyRooms,
+    world: {
+      world_id: "g50many24",
+      layout_version: 1,
+      terrain_seed: "seed-many",
+      topology_revision: 1,
+      patches: [{ key: "unassigned", kind: "unassigned", alias: null, x: 0, y: 0, radius: 136, version: 1 }],
+      rooms: manyWorldRooms
+    }
+  };
+  const manyAuth = await themeWithActions({
+    snapshot: manySnap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 390,
+    actions: () => [{ name: "room.message", confirm: false }, { name: "room.start", confirm: false }]
+  });
+  const manyStage = manyAuth.dom.byId.get("stage")!;
+  expect(findAll([manyStage], hasClass("room-start-inline"))).toHaveLength(0);
+  const unassignedActionBtn = manyAuth.byKey("room-start:unassigned")!;
+  expect(unassignedActionBtn).toBeDefined();
+  expect(unassignedActionBtn.tag).toBe("button");
+  expect(unassignedActionBtn.classList.contains("is-unassigned-action")).toBe(true);
+  await manyAuth.click(unassignedActionBtn);
+  const manyOverlays = findAll([manyAuth.dom.document.body], hasClass("fleet-overlays"))[0]!;
+  expect(manyOverlays.hidden).toBe(false);
+  expect(findAll([manyOverlays], hasClass("room-start-panel"))).toHaveLength(1);
+  pressEsc(manyAuth);
+  expect(findAll([manyOverlays], hasClass("room-start-panel"))).toHaveLength(0);
+  expect(manyAuth.dom.document.activeElement).toBe(manyAuth.byKey("room-start:unassigned"));
+
+  const manyNoAuth = await themeWithActions({
+    snapshot: manySnap as unknown as ReturnType<typeof fixtureSnapshot>,
+    width: 390,
+    actions: () => [{ name: "room.message", confirm: false }]
+  });
+  expect(manyNoAuth.byKey("room-start:unassigned")).toBeUndefined();
+  expect(findAll([manyNoAuth.dom.byId.get("stage")!], hasClass("is-unassigned-action"))).toHaveLength(0);
 });

@@ -3037,6 +3037,23 @@ body.has-world .orbit-group.is-unassigned .orbit-label.is-centered {
   padding: 2px 8px;
   min-height: 26px;
 }
+body.has-world .orbit-group.is-unassigned button.orbit-label.is-unassigned-action {
+  cursor: pointer;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid rgba(138, 179, 214, 0.34);
+  background: rgba(8, 15, 25, 0.88);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+body.has-world .orbit-group.is-unassigned button.orbit-label.is-unassigned-action:is(:hover, :focus-visible, .is-open) {
+  border-color: var(--accent);
+  background: rgba(20, 38, 60, 0.96);
+  color: #eef7ff;
+  outline: none;
+}
+body.has-world .orbit-group.is-unassigned button.orbit-label.is-unassigned-action:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent);
+}
 body.has-world .orbit-control-pill.has-inline-start .orbit-label.is-centered .orbit-title {
   background: transparent;
   padding: 0;
