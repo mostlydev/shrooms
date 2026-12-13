@@ -77,5 +77,10 @@ export function renderMemberMenu(state: MemberMenu, maxLines: number, nameOf: (i
       row = bg + row.replace(/\u001b\[0m/g, `\u001b[0m${bg}`) + "\u001b[0m";
     }
     return row;
-  }), paint(themeStyle("muted", options.color_mode), "↑↓ choose · Enter select · Esc cancel")];
+  }), paint(
+    themeStyle("muted", options.color_mode),
+    state.phase === "invite"
+      ? "↑↓ choose · Enter select · Esc cancel · model: /invite <harness> --headless --model <model>"
+      : "↑↓ choose · Enter select · Esc cancel"
+  )];
 }

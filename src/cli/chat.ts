@@ -73,6 +73,7 @@ import {
 } from "./chat-server.js";
 import { createDeclaredRoom, formatReconfirmed, serverKeeperStartLines } from "./room-admin.js";
 import { inviteToRoom, parseInviteHarness, renderHeadlessInvite, renderChatPaneInvite, type InviteCommandOptions } from "./room-invite.js";
+import type { InviteMode } from "../types.js";
 import type { LaunchAgent } from "../workspace-launch.js";
 import { resolveChatKick } from "./chat-kick.js";
 import { kickAndStop, previewKickStop } from "./kick-stop.js";
@@ -390,6 +391,62 @@ export { createChatIdentity } from "../identity.js";
 // An operator console for a room: joins as a `human_chat` observer (never
 // part of turn scheduling), prints recent conversation, then streams every
 // room event as chat lines while reading messages from the input.
+export interface ParsedChatInviteArgs {
+  harness: LaunchAgent;
+  model?: string;
+  mode?: InviteMode;
+  restricted?: boolean;
+}
+
+const CHAT_INVITE_USAGE = "Usage: /invite <harness> [--model <model>] [--headless|--pane] [--restricted]";
+
+export function parseChatInviteArgs(raw: string): ParsedChatInviteArgs {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  let harnessRaw: string | undefined;
+  let model: string | undefined;
+  let sawModel = false;
+  let wantHeadless = false;
+  let wantPane = false;
+  let restricted = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token === "--headless") {
+      wantHeadless = true;
+    } else if (token === "--pane") {
+      wantPane = true;
+    } else if (token === "--restricted") {
+      restricted = true;
+    } else if (token === "--model" || token.startsWith("--model=")) {
+      if (sawModel) throw new Error("Pass --model at most once.");
+      sawModel = true;
+      const value = token === "--model" ? tokens[++i] : token.slice("--model=".length);
+      if (!value || value.startsWith("-")) throw new Error("--model needs a value.");
+      model = value;
+    } else if (token.startsWith("-")) {
+      throw new Error(`Unknown option ${token}. ${CHAT_INVITE_USAGE}`);
+    } else {
+      if (harnessRaw !== undefined) throw new Error(CHAT_INVITE_USAGE);
+      harnessRaw = token;
+    }
+  }
+
+  if (wantHeadless && wantPane) {
+    throw new Error("--headless and --pane are mutually exclusive.");
+  }
+  if (!harnessRaw) {
+    throw new Error(CHAT_INVITE_USAGE);
+  }
+  const harness = parseInviteHarness(harnessRaw);
+  const mode: InviteMode | undefined = wantHeadless ? "headless" : wantPane ? "pane" : undefined;
+  return {
+    harness,
+    ...(model !== undefined ? { model } : {}),
+    ...(mode !== undefined ? { mode } : {}),
+    ...(restricted ? { restricted: true } : {})
+  };
+}
+
 export async function runChatSession(
   options: ChatSessionOptions
 ): Promise<ChatSessionExit> {
@@ -856,11 +913,16 @@ export async function runChatSession(
   const showHeadlessAccessNotice = (dataDir: string) => {
     if (!hasHeadlessAccessAcknowledgment(dataDir)) print(HEADLESS_ACCESS_NOTICE);
   };
-  const invite = (harness: LaunchAgent) => {
+  const invite = (request: LaunchAgent | ParsedChatInviteArgs) => {
+    const parsed: ParsedChatInviteArgs = typeof request === "string" ? { harness: request } : request;
     if (pendingInvite) { print("An invite is already in progress."); return; }
-    print(`Inviting ${seatHarnessLabel(harness)}…`);
-    pendingInvite = inviteToRoom(runtime, roomId, harness, identity, {
+    const modelNote = parsed.model ? ` (configured model ${sanitizeChatText(parsed.model)})` : "";
+    print(`Inviting ${seatHarnessLabel(parsed.harness)}${modelNote}…`);
+    pendingInvite = inviteToRoom(runtime, roomId, parsed.harness, identity, {
       ...options.inviteOptions,
+      ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+      ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+      ...(parsed.restricted ? { restricted: true } : {}),
       signal: inviteAbort.signal,
       confirmFullAccess: showHeadlessAccessNotice
     }).then((result) => {
@@ -914,7 +976,7 @@ export async function runChatSession(
     if (roomTree) { print("Close /rooms before opening member actions."); return; }
     if (rolesPanel || blockersPanel || setPanel || keeperPicker) { print("Close the current menu before opening member actions."); return; }
     if (!editor) {
-      print(pickInvite ? "Usage: /invite <harness>" : "Use /who to list members, /kick <agent> to remove one, or /invite <harness> to add one.");
+      print(pickInvite ? CHAT_INVITE_USAGE : "Use /who to list members, /kick <agent> to remove one, or /invite <harness> [--model <model>] to add one.");
       return;
     }
     refreshMembers();
@@ -3267,10 +3329,9 @@ export async function runChatSession(
         return;
       }
       case "invite": {
-        const harness = args.trim();
-        if (!harness) openMemberMenu(undefined, true);
-        else if (/\s/.test(harness)) print("Usage: /invite <harness>");
-        else invite(parseInviteHarness(harness));
+        const raw = args.trim();
+        if (!raw) openMemberMenu(undefined, true);
+        else invite(parseChatInviteArgs(raw));
         return;
       }
       case "members": {

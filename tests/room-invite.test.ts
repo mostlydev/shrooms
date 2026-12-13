@@ -364,8 +364,12 @@ describe("tt invite headless path (keeper / outside pane host)", () => {
 
   test("validates --model per harness and rejects unknown flags", async () => {
     const t = createTestEnv({ installed: ["claude", "codex", "grok", "agy", "opencode"] });
-    await expect(t.runInvite(["agy", "--model", "gemini-2.5-pro"])).rejects.toThrow(/Antigravity does not accept --model at add time.*tt server model or Orrery/);
-    await expect(t.runInvite(["grok", "--model", "grok-4"])).rejects.toThrow(/Grok headless workers do not support --model/);
+    await expect(t.runInvite(["agy", "--model", "gemini-2.5-pro"])).rejects.toThrow(/Antigravity does not accept --model at add time.*\/model, tt server model or Orrery/);
+    const grokResult = await t.runInvite(["grok", "--model", "grok-4.6"]);
+    expect(grokResult.mode).toBe("headless");
+    expect(grokResult.model).toBe("grok-4.6");
+    expect(renderHeadlessInvite(grokResult as Extract<typeof grokResult, { mode: "headless" }>)).toContain("configured model grok-4.6");
+    await expect(t.runInvite(["claude", "--model", "--headless"])).rejects.toThrow(/--model needs a value/);
     await expect(t.runInvite(["opencode", "--model", "bad-ref"])).rejects.toThrow(/<provider>\/<model>/i);
     await expect(t.runInvite(["claude", "--bogus"])).rejects.toThrow(/Unknown option --bogus/);
     await expect(t.runInvite(["claude", "--headless", "--pane"])).rejects.toThrow(/mutually exclusive/);

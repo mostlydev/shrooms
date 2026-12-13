@@ -164,15 +164,12 @@ export function parseInviteHarness(raw: string | undefined): LaunchAgent {
 function validateModelForInvite(harness: LaunchAgent, mode: InviteMode, model: string | undefined): string | undefined {
   if (model === undefined) return undefined;
   const trimmed = model.trim();
-  if (!trimmed) throw new Error("--model needs a value.");
+  if (!trimmed || trimmed.startsWith("-")) throw new Error("--model needs a value.");
   if (harness === "opencode") {
     parseOpenCodeModelRef(trimmed);
   }
   if (mode === "headless" && harness === "antigravity") {
-    throw new Error("Antigravity does not accept --model at add time. Start the worker first, then switch its model with tt server model or Orrery.");
-  }
-  if (mode === "headless" && harness === "grok") {
-    throw new Error("Grok headless workers do not support --model; set the default model in Grok settings.");
+    throw new Error("Antigravity does not accept --model at add time. Start the worker first, then switch its model with /model, tt server model or Orrery.");
   }
   return trimmed;
 }
@@ -861,7 +858,7 @@ export function renderHeadlessInvite(result: InviteHeadlessResult): string {
     : result.worker_action === "restart" ? `would restart stopped headless worker ${result.worker_id}`
     : `restarted stopped headless worker ${result.worker_id}`;
   const perms = result.restricted ? "restricted" : "unrestricted";
-  const modelText = result.model ? ` · model ${result.model}` : "";
+  const modelText = result.model ? ` · configured model ${result.model}` : "";
   lines.push(`${heading} ${label} to #${result.room} (${result.canonical_path}): ${verb} · ${perms}${modelText}`);
   if (result.restricted) {
     lines.push(RESTRICTED_WORKER_NOTE);
@@ -878,7 +875,7 @@ export function renderPaneInvite(
   trustDisplay: Pick<FolderTrustOptions, "env" | "homeDir"> = {}
 ): string {
   const label = seatHarnessLabel(result.harness);
-  const modelText = result.model ? ` · model ${result.model}` : "";
+  const modelText = result.model ? ` · configured model ${result.model}` : "";
   if (result.status === "preview" && result.plan) {
     const lines = [`Invite preview: ${label} in a pane for #${result.room} (${result.canonical_path})${modelText}`];
     const previewTrust = result.folder_trust ?? result.plan.folder_trust;
