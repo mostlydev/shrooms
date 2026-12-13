@@ -406,13 +406,6 @@ PATH needs to be re-added with the corrected setting.
 
 **Subscriptions only, checked before any input.** A worker must show a supported subscription
 login before it can take a prompt. An unsigned-in Claude worker is held as `auth_required`.
-For each new managed Codex chat the server requests the worker ID as its title
-(or the keeper alias for a keeper) before sending the first prompt. Resuming
-a session preserves its existing name, including an empty name. A rejected
-or timed-out title request leaves the worker usable. For isolated app-server
-probes, set a descriptive `Shrooms test · <purpose>` name on the fresh test
-thread before any prompt and check it with `thread/read`.
-
 A Codex worker without a login waits in `auth_required` and rechecks the login before accepting
 input. Unsupported auth modes are held as `wrong_auth_mode`. An unreadable Claude auth status
 also produces `wrong_auth_mode`. The server leaves the worker's credentials in place.
@@ -427,6 +420,13 @@ also produces `wrong_auth_mode`. The server leaves the worker's credentials in p
   appears.
 
 ### Codex
+
+For each new managed Codex chat the server requests the worker ID as its title
+(or the keeper alias for a keeper) before sending the first prompt. Resuming
+a session preserves its existing name, including an empty name. A rejected
+or timed-out title request leaves the worker usable. For isolated app-server
+probes, set a descriptive `Shrooms test · <purpose>` name on the fresh test
+thread before any prompt and check it with `thread/read`.
 
 The POSIX adapter owns a native `codex app-server --listen stdio://` process group. It resolves
 an official npm wrapper to its native binary rather than recording the wrapper's PID. For a

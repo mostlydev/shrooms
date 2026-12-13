@@ -70,7 +70,7 @@ Then keep it open in one place only. The app lists the session under the title C
 
 Preserve existing Codex chat titles on resume, including custom names. The server names a new managed Codex thread before its first prompt. For a fresh isolated Codex test, use a descriptive `Shrooms test · <purpose>` title before sending any test prompt.
 
-For a new keeper chat, use your own keeper alias so the operator can find the session. Find it by matching your agent id in `rooms keeper list --json` or checking that `rooms keeper show --in <room> --json` names your session. Never use another keeper's alias. After registration or an alias change, rename once if needed using your harness's own rename facility. Skip this on resumed Codex chats and when the harness has no rename facility. There is no `rooms` rename command for chat titles.
+On startup and resume, find your own keeper alias by matching your agent id in `rooms keeper list --json` or checking that `rooms keeper show --in <room> --json` names your session. Never use another keeper's alias. On startup, resume, registration or alias change, rename your own chat once if its title differs from that alias. Use your harness's rename facility if available. Skip renaming on resumed Codex chats, even when the title is blank. There is no `rooms` rename command for chat titles.
 
 `rooms keeper clear` is operator-only (`operator_only` from a native keeper session). Ask the operator to run `rooms keeper clear --in <room>` before you join that room, or run `rooms keeper unregister <alias>` yourself to tear down your inbox across all rooms and saved sets.
 
