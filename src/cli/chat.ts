@@ -1242,12 +1242,13 @@ export async function runChatSession(
       const action = keeperPickerKey(picker, key);
       if (action.kind === "close") closeKeeperPicker();
       else if (action.kind === "designate") {
-        // The same fenced designation as /keeper set <alias>.
-        const moveBefore = runtime.commands.getRoomKeeperMoveState(roomId);
+        // Use the snapshotted room move fence and displayed destination inbox so drift or alias rebinding fails closed.
+        const moveBefore = action.moveState ?? runtime.commands.getRoomKeeperMoveState(roomId);
         const nextKeeper = runtime.commands.setRoomKeeper(identity, {
           room_id: roomId,
           alias: action.alias,
           expected: {
+            ...(action.inbox ? { inbox: action.inbox } : {}),
             move_fence: {
               v: 1,
               current_inbox: moveBefore.keeper_inbox,
@@ -1256,7 +1257,8 @@ export async function runChatSession(
             }
           }
         });
-        const changed = moveBefore.keeper_alias !== (nextKeeper?.alias ?? null);
+        const moveAfter = runtime.commands.getRoomKeeperMoveState(roomId);
+        const changed = moveBefore.keeper_inbox !== moveAfter.keeper_inbox || moveBefore.keeper_alias !== (nextKeeper?.alias ?? null);
         if (changed && moveBefore.pending_deliveries > 0) {
           print(`${moveBefore.pending_deliveries} pending keeper ${moveBefore.pending_deliveries === 1 ? "delivery" : "deliveries"} failed.`);
         }
@@ -1275,27 +1277,40 @@ export async function runChatSession(
             : outcome === "replaced" ? `${action.alias} was registered again by another session; nothing was removed.`
               : `${action.alias} is live again; nothing was removed.`;
         refreshMembers();
-        const keepers = runtime.commands.listKeepers();
+        const keepers = runtime.commands.listKeepers({ conversationTokens: true });
         if (!keepers.length) {
           closeKeeperPicker();
           print(`${said} ${keeperListLines(keepers)[0]}`);
         } else {
-          refreshKeeperPicker(picker, keepers, keeper?.alias ?? null);
+          const freshMove = runtime.commands.getRoomKeeperMoveState(roomId);
+          refreshKeeperPicker(picker, keepers, freshMove.keeper_alias, freshMove);
           picker.notice = said;
         }
       }
     } catch (error) {
-      if (keeperPicker) keeperPicker.notice = sanitizeChatText(error instanceof Error ? error.message : String(error));
+      if (keeperPicker) {
+        refreshMembers();
+        const keepers = runtime.commands.listKeepers({ conversationTokens: true });
+        if (!keepers.length) {
+          closeKeeperPicker();
+          print(`! ${sanitizeChatText(error instanceof Error ? error.message : String(error))}`);
+        } else {
+          const freshMove = runtime.commands.getRoomKeeperMoveState(roomId);
+          refreshKeeperPicker(keeperPicker, keepers, freshMove.keeper_alias, freshMove);
+          keeperPicker.notice = sanitizeChatText(error instanceof Error ? error.message : String(error));
+        }
+      }
     }
     redraw();
   };
   const openKeeperPicker = () => {
-    const keepers = runtime.commands.listKeepers();
+    const keepers = runtime.commands.listKeepers({ conversationTokens: true });
     if (!keepers.length) { print(keeperListLines(keepers)[0]); return; }
     if (!editor) { print([...keeperListLines(keepers), "Use /keeper set <alias>."].join("\n")); return; }
     if (roomTree || memberMenu || rolesPanel || blockersPanel || setPanel) { print("Close the current menu first."); return; }
     refreshMembers();
-    keeperPicker = createKeeperPicker(keepers, keeper?.alias ?? null);
+    const moveState = runtime.commands.getRoomKeeperMoveState(roomId);
+    keeperPicker = createKeeperPicker(keepers, moveState.keeper_alias, moveState);
     editor.setModal(onKeeperPickerKey);
     redraw();
   };
@@ -2705,7 +2720,8 @@ export async function runChatSession(
               }
             }
           });
-          const changed = moveBefore.keeper_alias !== (nextKeeper?.alias ?? null);
+          const moveAfter = runtime.commands.getRoomKeeperMoveState(roomId);
+          const changed = moveBefore.keeper_inbox !== moveAfter.keeper_inbox || moveBefore.keeper_alias !== (nextKeeper?.alias ?? null);
           if (changed && moveBefore.pending_deliveries > 0) {
             print(`${moveBefore.pending_deliveries} pending keeper ${moveBefore.pending_deliveries === 1 ? "delivery" : "deliveries"} failed.`);
           }

@@ -238,8 +238,8 @@ export class TalkingStickCommands {
     return this.service.getRoomKeeper(roomId);
   }
 
-  listKeepers() {
-    return this.service.listKeepers();
+  listKeepers(options?: { conversationTokens?: boolean }) {
+    return this.service.listKeepers(options);
   }
 
   getRoomReconfirmation(roomId: string) {

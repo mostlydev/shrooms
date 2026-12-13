@@ -3,7 +3,7 @@ import { sanitizeChatText, type ChatFormatContext } from "./chat-format.js";
 import { textWidth, truncateStyled } from "./chat-view.js";
 import { formatRelativeTime } from "./output.js";
 import { agentStyle, paintStyle, themeStyle } from "./theme.js";
-import type { KeeperListEntry } from "../types.js";
+import type { KeeperListEntry, RoomKeeperMoveState } from "../types.js";
 
 // The registered keeper inboxes, as `rooms keeper list` and `/keeper list`
 // print them, and chat's `/keeper set` picker over the same list. Pure:
@@ -50,31 +50,54 @@ export interface KeeperPicker {
   /** Alias of the current room's keeper. */
   current: string | null;
   selected: number;
+  /** Room keeper fence and delivery impact captured when the picker opened or refreshed. */
+  moveState: RoomKeeperMoveState | null;
   /** The exact registration waiting for the unregister confirmation key. */
   confirm: { alias: string; incarnation: string } | null;
+  /** The bound destination and snapshotted impact waiting for move confirmation. */
+  confirmDesignate: { alias: string; inbox: string | null; reachable: boolean; moveState: RoomKeeperMoveState } | null;
   notice: string | null;
 }
 
 export type KeeperPickerAction =
   | { kind: "none" }
   | { kind: "close" }
-  | { kind: "designate"; alias: string }
+  | { kind: "designate"; alias: string; inbox?: string | null; moveState?: RoomKeeperMoveState | null }
   | { kind: "unregister"; alias: string; incarnation: string };
 
-export function createKeeperPicker(keepers: KeeperListEntry[], current: string | null): KeeperPicker {
-  return { keepers, current, selected: Math.max(0, keepers.findIndex((keeper) => keeper.alias === current)), confirm: null, notice: null };
+export function createKeeperPicker(keepers: KeeperListEntry[], current: string | null, moveState: RoomKeeperMoveState | null = null): KeeperPicker {
+  return {
+    keepers,
+    current,
+    selected: Math.max(0, keepers.findIndex((keeper) => keeper.alias === current)),
+    moveState,
+    confirm: null,
+    confirmDesignate: null,
+    notice: null
+  };
 }
 
 /** Swap in a fresh list, keeping the selection on the same alias when it is still there. */
-export function refreshKeeperPicker(picker: KeeperPicker, keepers: KeeperListEntry[], current: string | null): void {
+export function refreshKeeperPicker(picker: KeeperPicker, keepers: KeeperListEntry[], current: string | null, moveState?: RoomKeeperMoveState | null): void {
   const alias = picker.keepers[picker.selected]?.alias;
   const index = keepers.findIndex((keeper) => keeper.alias === alias);
   picker.keepers = keepers;
   picker.current = current;
+  if (moveState !== undefined) picker.moveState = moveState;
+  picker.confirmDesignate = null;
   picker.selected = Math.max(0, Math.min(index >= 0 ? index : picker.selected, keepers.length - 1));
 }
 
 export function keeperPickerKey(picker: KeeperPicker, key: ChatModalKey): KeeperPickerAction {
+  if (picker.confirmDesignate) {
+    const target = picker.confirmDesignate;
+    picker.confirmDesignate = null;
+    if (key === "yes") {
+      return { kind: "designate", alias: target.alias, inbox: target.inbox, moveState: target.moveState };
+    }
+    picker.notice = `Cancelled move to ${target.alias}.`;
+    return { kind: "none" };
+  }
   if (picker.confirm) {
     const target = picker.confirm;
     picker.confirm = null;
@@ -92,7 +115,28 @@ export function keeperPickerKey(picker: KeeperPicker, key: ChatModalKey): Keeper
   }
   const keeper = picker.keepers[picker.selected];
   if (!keeper) return { kind: "none" };
-  if (key === "enter") return { kind: "designate", alias: keeper.alias };
+  if (key === "enter") {
+    if (picker.moveState) {
+      const sameAlias = keeper.alias === picker.moveState.keeper_alias;
+      const sameInbox = !keeper.conversation_inbox || keeper.conversation_inbox === picker.moveState.keeper_inbox;
+      if (sameAlias && sameInbox) {
+        picker.notice = `Already kept by ${keeper.alias}.`;
+        return { kind: "none" };
+      }
+      picker.confirmDesignate = {
+        alias: keeper.alias,
+        inbox: keeper.conversation_inbox ?? null,
+        reachable: keeper.reachable,
+        moveState: picker.moveState
+      };
+      return { kind: "none" };
+    }
+    return {
+      kind: "designate",
+      alias: keeper.alias,
+      ...(keeper.conversation_inbox ? { inbox: keeper.conversation_inbox } : {})
+    };
+  }
   if (key === "undo") {
     if (keeper.reachable) picker.notice = `${keeper.alias} is live; only an unreachable inbox can be removed here.`;
     else picker.confirm = { alias: keeper.alias, incarnation: keeper.incarnation };
@@ -168,10 +212,32 @@ export function renderKeeperPicker(picker: KeeperPicker, height: number, width: 
   // On a narrow row the confirmation key comes first so truncation never cuts it off.
   // The confirmation names its whole target, wrapped when it has to be, so two
   // aliases with a long shared start cannot be confused.
-  const footer = picker.confirm
-    ? [...wrapPlain(`Unregister ${picker.confirm.alias}?`, width), narrow ? "y unregisters · other key keeps" : "y unregisters · any other key keeps it"].map(warn)
-    : picker.notice ? wrapPlain(sanitizeChatText(picker.notice), width).map(warn)
-      : [muted(narrow ? "↑↓ · Enter set · u remove · Esc" : "↑↓ choose · Enter set for this room · u remove unreachable · Esc cancel")];
+  const confirmDesignateFooter = (): string[] => {
+    const target = picker.confirmDesignate!;
+    const from = target.moveState.keeper_alias ?? "No keeper";
+    const pending = target.moveState.pending_deliveries;
+    const dispatching = target.moveState.dispatching_deliveries;
+    const parts = [
+      `Move keeper: ${from} -> ${target.alias}?`,
+      pending > 0
+        ? `${pending} pending keeper ${pending === 1 ? "delivery" : "deliveries"} will fail.`
+        : "No pending keeper deliveries will fail.",
+      ...(dispatching > 0
+        ? [`${dispatching} in-flight ${dispatching === 1 ? "delivery continues" : "deliveries continue"} on ${from}.`]
+        : []),
+      ...(!target.reachable ? [`${target.alias} is currently unreachable.`] : [])
+    ];
+    return [
+      ...parts.flatMap((part) => wrapPlain(part, width)),
+      narrow ? "y confirms · other key cancels" : "y confirms move · any other key cancels"
+    ].map(warn);
+  };
+  const footer = picker.confirmDesignate
+    ? confirmDesignateFooter()
+    : picker.confirm
+      ? [...wrapPlain(`Unregister ${picker.confirm.alias}?`, width), narrow ? "y unregisters · other key keeps" : "y unregisters · any other key keeps it"].map(warn)
+      : picker.notice ? wrapPlain(sanitizeChatText(picker.notice), width).map(warn)
+        : [muted(narrow ? "↑↓ · Enter set · u remove · Esc" : "↑↓ choose · Enter set for this room · u remove unreachable · Esc cancel")];
   const title = accent(narrow ? `Keepers · ${picker.keepers.length}` : `Keeper inboxes · ${picker.keepers.length} registered`);
   const capacity = Math.max(1, height - 1 - footer.length);
   const start = Math.min(selectedStart, Math.max(0, selectedEnd - capacity + 1));

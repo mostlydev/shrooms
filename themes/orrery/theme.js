@@ -1055,6 +1055,7 @@
     "room.message": ["room_id", "to_agent_id", "to_agent_ids"],
     "keeper.message": ["alias", "inbox"],
     "keeper.assign": ["room_id"],
+    "keeper.unassign": ["room_id"],
     "goal.confirm": ["room_id", "goal_id"],
     "goal.close": ["room_id", "goal_id"],
     "worker.ack_reminder": ["room_id", "worker_id", "token"]
@@ -1765,38 +1766,124 @@
   managementNotice.hidden = true;
   body.appendChild(managementNotice);
 
-  function buildMovePreviewState(roomId, targetAlias, opener, composeDraft) {
+  function readCompleteMoveState(room) {
+    if (!room || !room.keeper_move || typeof room.keeper_move !== "object") return null;
+    var km = room.keeper_move;
+    var roomAlias = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
+    var kmAlias = km.keeper_alias === null ? null : (typeof km.keeper_alias === "string" && km.keeper_alias ? km.keeper_alias : undefined);
+    var kmInbox = km.keeper_inbox === null ? null : (typeof km.keeper_inbox === "string" && km.keeper_inbox ? km.keeper_inbox : undefined);
+    if (kmAlias === undefined || kmInbox === undefined) return null;
+    if (kmAlias !== roomAlias) return null;
+    if (roomAlias !== null && kmInbox === null) return null;
+    if (roomAlias === null && kmInbox !== null) return null;
+    var currentKeeper = roomAlias ? data.keepers.get(roomAlias) || null : null;
+    if (currentKeeper && typeof currentKeeper.inbox === "string" && currentKeeper.inbox && currentKeeper.inbox !== kmInbox) return null;
+    if (km.revision !== null && (typeof km.revision !== "number" || !Number.isInteger(km.revision) || km.revision < 0)) return null;
+    if (typeof km.pending_deliveries !== "number" || !Number.isInteger(km.pending_deliveries) || km.pending_deliveries < 0) return null;
+    if (typeof km.dispatching_deliveries !== "number" || !Number.isInteger(km.dispatching_deliveries) || km.dispatching_deliveries < 0) return null;
+    if (typeof km.pending_digest !== "string" || !km.pending_digest) return null;
+    return {
+      keeperAlias: kmAlias,
+      keeperInbox: kmInbox,
+      revision: km.revision,
+      pendingDeliveries: km.pending_deliveries,
+      dispatchingDeliveries: km.dispatching_deliveries,
+      pendingDigest: km.pending_digest
+    };
+  }
+
+  var INCOMPLETE_MOVE_MESSAGE = "Move preview data is incomplete. Refresh or upgrade the portal before confirming this move.";
+
+  function buildMovePreviewState(roomId, targetAlias, opener, composeDraft, opts) {
     var room = roomById(roomId);
     if (!room) return null;
-    var target = typeof targetAlias === "string" && targetAlias ? targetAlias : null;
+    var action = opts && opts.action === "keeper.unassign" ? "keeper.unassign" : "keeper.assign";
+    var expectedAlias = opts && typeof opts.expectedAlias === "string" && opts.expectedAlias ? opts.expectedAlias : null;
+    var target = action === "keeper.unassign" ? null : (typeof targetAlias === "string" && targetAlias ? targetAlias : null);
     var currentAlias = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
-    // Suppress no-op moves onto the room's current keeper (or unassigned -> unassigned).
-    if (target === currentAlias) return null;
     var targetKeeper = target ? data.keepers.get(target) || null : null;
+    var targetInbox = targetKeeper && typeof targetKeeper.inbox === "string" && targetKeeper.inbox ? targetKeeper.inbox : null;
+    var km = readCompleteMoveState(room);
+
+    // If unassigning from a specific keeper menu item and the room's keeper already changed, disclose staleness without dispatching.
+    if (expectedAlias && currentAlias !== expectedAlias) {
+      return {
+        action: action,
+        expectedAlias: expectedAlias,
+        roomId: room.id,
+        roomName: str(room.name) || room.id,
+        currentAlias: currentAlias,
+        currentInbox: km ? km.keeperInbox : null,
+        revision: km ? km.revision : null,
+        pendingDigest: km ? km.pendingDigest : null,
+        pendingCount: km ? km.pendingDeliveries : null,
+        dispatchingCount: km ? km.dispatchingDeliveries : null,
+        targetAlias: null,
+        targetInbox: null,
+        targetReachable: true,
+        moveFence: null,
+        args: null,
+        opener: opener || null,
+        composeDraft: composeDraft || null,
+        incomplete: false,
+        incompleteMessage: "",
+        stale: true,
+        staleMessage: "This room is no longer assigned to " + expectedAlias + ". Review current state before changing its keeper."
+      };
+    }
+
+    // Suppress no-op moves onto the room's current keeper (or unassigned -> unassigned) when the identity matches.
+    if (target === currentAlias && (target === null || !km || !targetInbox || targetInbox === km.keeperInbox)) return null;
     if (target && !targetKeeper) return null;
-    var km = room.keeper_move && typeof room.keeper_move === "object" ? room.keeper_move : null;
-    var currentKeeper = currentAlias ? data.keepers.get(currentAlias) || null : null;
-    var currentInbox = km ? (km.keeper_inbox || null) : (currentKeeper && typeof currentKeeper.inbox === "string" ? currentKeeper.inbox : null);
-    var revision = km && km.revision !== undefined ? km.revision : null;
-    var pendingDigest = km && typeof km.pending_digest === "string" ? km.pending_digest : null;
-    var pendingCount = km && typeof km.pending_deliveries === "number" ? km.pending_deliveries : 0;
-    var dispatchingCount = km && typeof km.dispatching_deliveries === "number" ? km.dispatching_deliveries : 0;
-    var targetInbox = targetKeeper && typeof targetKeeper.inbox === "string" ? targetKeeper.inbox : null;
-    var moveFence = pendingDigest !== null
-      ? { v: 1, current_inbox: currentInbox, revision: revision, pending_digest: pendingDigest }
-      : null;
-    var args = { room_id: room.id, alias: target };
-    if (target && targetInbox) args.inbox = targetInbox;
-    if (moveFence) args.move_fence = moveFence;
+
+    if (!km || (target !== null && !targetInbox)) {
+      return {
+        action: action,
+        expectedAlias: expectedAlias,
+        roomId: room.id,
+        roomName: str(room.name) || room.id,
+        currentAlias: currentAlias,
+        currentInbox: null,
+        revision: null,
+        pendingDigest: null,
+        pendingCount: null,
+        dispatchingCount: null,
+        targetAlias: target,
+        targetInbox: targetInbox,
+        targetReachable: targetKeeper ? targetKeeper.reachable !== false : true,
+        moveFence: null,
+        args: null,
+        opener: opener || null,
+        composeDraft: composeDraft || null,
+        incomplete: true,
+        incompleteMessage: INCOMPLETE_MOVE_MESSAGE,
+        stale: false,
+        staleMessage: ""
+      };
+    }
+
+    var moveFence = {
+      v: 1,
+      current_inbox: km.keeperInbox,
+      revision: km.revision,
+      pending_digest: km.pendingDigest
+    };
+    var args = action === "keeper.unassign"
+      ? { room_id: room.id, alias: currentAlias, move_fence: moveFence }
+      : (target !== null
+        ? { room_id: room.id, alias: target, inbox: targetInbox, move_fence: moveFence }
+        : { room_id: room.id, alias: null, move_fence: moveFence });
     return {
+      action: action,
+      expectedAlias: expectedAlias,
       roomId: room.id,
       roomName: str(room.name) || room.id,
       currentAlias: currentAlias,
-      currentInbox: currentInbox,
-      revision: revision,
-      pendingDigest: pendingDigest,
-      pendingCount: pendingCount,
-      dispatchingCount: dispatchingCount,
+      currentInbox: km.keeperInbox,
+      revision: km.revision,
+      pendingDigest: km.pendingDigest,
+      pendingCount: km.pendingDeliveries,
+      dispatchingCount: km.dispatchingDeliveries,
       targetAlias: target,
       targetInbox: targetInbox,
       targetReachable: targetKeeper ? targetKeeper.reachable !== false : true,
@@ -1804,31 +1891,32 @@
       args: args,
       opener: opener || null,
       composeDraft: composeDraft || null,
+      incomplete: false,
+      incompleteMessage: "",
       stale: false,
       staleMessage: ""
     };
   }
 
   function movePreviewDrift(preview) {
-    if (!preview) return null;
+    if (!preview || preview.incomplete) return null;
     var room = roomById(preview.roomId);
     if (!room) return "This room is no longer available.";
-    var currentAlias = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
-    var km = room.keeper_move && typeof room.keeper_move === "object" ? room.keeper_move : null;
-    var currentKeeper = currentAlias ? data.keepers.get(currentAlias) || null : null;
-    var currentInbox = km ? (km.keeper_inbox || null) : (currentKeeper && typeof currentKeeper.inbox === "string" ? currentKeeper.inbox : null);
-    var revision = km && km.revision !== undefined ? km.revision : null;
-    var pendingDigest = km && typeof km.pending_digest === "string" ? km.pending_digest : null;
+    var km = readCompleteMoveState(room);
+    if (!km) return INCOMPLETE_MOVE_MESSAGE;
     var targetKeeper = preview.targetAlias ? data.keepers.get(preview.targetAlias) || null : null;
-    var targetInbox = targetKeeper && typeof targetKeeper.inbox === "string" ? targetKeeper.inbox : null;
-    if (currentAlias !== preview.currentAlias || currentInbox !== preview.currentInbox || revision !== preview.revision) {
+    var targetInbox = targetKeeper && typeof targetKeeper.inbox === "string" && targetKeeper.inbox ? targetKeeper.inbox : null;
+    if (km.keeperAlias !== preview.currentAlias || km.keeperInbox !== preview.currentInbox || km.revision !== preview.revision) {
       return "The room's keeper changed since this preview opened. Review and confirm again.";
     }
-    if (pendingDigest !== preview.pendingDigest) {
+    if (km.pendingDigest !== preview.pendingDigest) {
       return "Pending keeper deliveries changed since this preview opened. Review and confirm again.";
     }
     if (preview.targetAlias && !targetKeeper) {
       return "Keeper " + preview.targetAlias + " is no longer registered.";
+    }
+    if (preview.targetAlias && !targetInbox) {
+      return INCOMPLETE_MOVE_MESSAGE;
     }
     if (preview.targetAlias && targetInbox !== preview.targetInbox) {
       return "Keeper " + preview.targetAlias + " now belongs to a different session. Review and confirm again.";
@@ -1836,15 +1924,16 @@
     return null;
   }
 
-  function openMovePreview(roomId, targetAlias, opener, composeDraft) {
-    if (!actionAvailable("keeper.assign")) return false;
-    var next = buildMovePreviewState(roomId, targetAlias, opener, composeDraft);
+  function openMovePreview(roomId, targetAlias, opener, composeDraft, opts) {
+    var action = opts && opts.action === "keeper.unassign" ? "keeper.unassign" : "keeper.assign";
+    if (!actionAvailable(action)) return false;
+    var next = buildMovePreviewState(roomId, targetAlias, opener, composeDraft, opts);
     if (!next) return false;
     closeManagement();
     ui.keeperChoice = null;
     ui.movePreview = next;
     render();
-    focusKey("move-preview:confirm");
+    focusKey(next.incomplete || next.stale ? "move-preview:cancel" : "move-preview:confirm");
     return true;
   }
 
@@ -1867,16 +1956,17 @@
       movePreviewBox.hidden = true;
       return;
     }
-    var intent = intentOf("keeper.assign", p.args);
+    var action = p.action || "keeper.assign";
+    var intent = p.args ? intentOf(action, p.args) : null;
     var pending = Boolean(intent && intent.pending);
-    if (!pending && !p.stale) {
+    if (!pending && !p.stale && !p.incomplete) {
       var drift = movePreviewDrift(p);
       if (drift) {
         p.stale = true;
         p.staleMessage = drift;
       }
     }
-    var retryIntent = !p.stale ? retryFor("keeper.assign", p.args) : null;
+    var retryIntent = !p.stale && !p.incomplete && p.args ? retryFor(action, p.args) : null;
     var canRetry = Boolean(retryIntent);
     movePreviewBox.hidden = false;
     movePreviewBox.setAttribute("aria-label", "Move " + p.roomName);
@@ -1887,48 +1977,70 @@
       "From " + (p.currentAlias || "No keeper") + " → " + (p.targetAlias || "No keeper")));
     movePreviewBox.appendChild(head);
 
-    var pendingText = p.pendingCount > 0
-      ? p.pendingCount + " pending keeper " + (p.pendingCount === 1 ? "delivery" : "deliveries") + " will fail."
-      : "No pending keeper deliveries will fail.";
-    movePreviewBox.appendChild(el("p", "move-preview-impact" + (p.pendingCount > 0 ? " is-warn" : ""), pendingText));
-
-    if (p.dispatchingCount > 0) {
-      movePreviewBox.appendChild(el("p", "move-preview-detail",
-        p.dispatchingCount + " in-flight " + (p.dispatchingCount === 1 ? "delivery continues" : "deliveries continue") +
-        " on " + (p.currentAlias || "the previous keeper") + "."));
-    }
-    if (p.targetAlias && !p.targetReachable) {
-      movePreviewBox.appendChild(el("p", "move-preview-detail is-warn", p.targetAlias + " is currently unreachable."));
-    }
-    if (p.stale) {
-      var staleEl = el("p", "reason move-preview-error", p.staleMessage || "Room state changed — review the updated preview.");
-      staleEl.setAttribute("role", "alert");
-      movePreviewBox.appendChild(staleEl);
+    if (p.incomplete) {
+      var incompleteEl = el("p", "reason move-preview-error", p.incompleteMessage || INCOMPLETE_MOVE_MESSAGE);
+      incompleteEl.setAttribute("role", "alert");
+      movePreviewBox.appendChild(incompleteEl);
     } else {
-      var note = pending ? "Moving…" : noteFor("keeper.assign", p.args);
-      if (note) movePreviewBox.appendChild(el("p", "reason move-preview-note", note));
+      if (typeof p.pendingCount === "number") {
+        var pendingText = p.pendingCount > 0
+          ? p.pendingCount + " pending keeper " + (p.pendingCount === 1 ? "delivery" : "deliveries") + " will fail."
+          : "No pending keeper deliveries will fail.";
+        movePreviewBox.appendChild(el("p", "move-preview-impact" + (p.pendingCount > 0 ? " is-warn" : ""), pendingText));
+      }
+      if (typeof p.dispatchingCount === "number" && p.dispatchingCount > 0) {
+        movePreviewBox.appendChild(el("p", "move-preview-detail",
+          p.dispatchingCount + " in-flight " + (p.dispatchingCount === 1 ? "delivery continues" : "deliveries continue") +
+          " on " + (p.currentAlias || "the previous keeper") + "."));
+      }
+      if (p.targetAlias && !p.targetReachable) {
+        movePreviewBox.appendChild(el("p", "move-preview-detail is-warn", p.targetAlias + " is currently unreachable."));
+      }
+      if (p.stale) {
+        var staleEl = el("p", "reason move-preview-error", p.staleMessage || "Room state changed — review the updated preview.");
+        staleEl.setAttribute("role", "alert");
+        movePreviewBox.appendChild(staleEl);
+      } else if (p.args) {
+        var note = pending ? "Moving…" : noteFor(action, p.args);
+        if (note) movePreviewBox.appendChild(el("p", "reason move-preview-note", note));
+      }
     }
 
     var actions = el("div", "move-preview-actions");
+    var liveKm = readCompleteMoveState(room);
     var liveCurrent = typeof room.keeper === "string" && room.keeper ? room.keeper : null;
     var liveTarget = p.targetAlias ? data.keepers.get(p.targetAlias) || null : null;
-    var canRefresh = Boolean(p.stale && (p.targetAlias === null || liveTarget) && liveCurrent !== p.targetAlias);
+    var liveTargetInbox = liveTarget && typeof liveTarget.inbox === "string" && liveTarget.inbox ? liveTarget.inbox : null;
+    var expectedMatches = !p.expectedAlias || liveCurrent === p.expectedAlias;
+    var canRefresh = Boolean(
+      p.stale &&
+      !p.incomplete &&
+      liveKm &&
+      expectedMatches &&
+      (p.targetAlias === null || (liveTarget && liveTargetInbox)) &&
+      (liveCurrent !== p.targetAlias || (p.targetAlias !== null && liveTargetInbox !== liveKm.keeperInbox))
+    );
 
-    if (p.stale) {
+    if (p.incomplete) {
+      // Incomplete preview data: never dispatch; only offer Close.
+    } else if (p.stale) {
       if (canRefresh) {
         var refreshBtn = el("button", "pill-btn is-primary", "Review updated move");
         refreshBtn.type = "button";
         keep(refreshBtn, "move-preview:refresh");
         refreshBtn.addEventListener("click", function () {
-          var fresh = buildMovePreviewState(p.roomId, p.targetAlias, p.opener, p.composeDraft);
+          var fresh = buildMovePreviewState(p.roomId, p.targetAlias, p.opener, p.composeDraft, {
+            action: action,
+            expectedAlias: p.expectedAlias
+          });
           if (!fresh) { closeMovePreview(true); return; }
           ui.movePreview = fresh;
           render();
-          focusKey("move-preview:confirm");
+          focusKey(fresh.incomplete || fresh.stale ? "move-preview:cancel" : "move-preview:confirm");
         });
         actions.appendChild(refreshBtn);
       }
-    } else {
+    } else if (p.args) {
       var confirmBtn = el("button", "pill-btn is-primary", canRetry ? "Try again" : "Confirm move");
       confirmBtn.type = "button";
       confirmBtn.disabled = pending;
@@ -1938,7 +2050,7 @@
         confirmBtn.setAttribute("aria-busy", "true");
       }
       confirmBtn.addEventListener("click", function () {
-        if (ui.movePreview !== p || pending) return;
+        if (ui.movePreview !== p || pending || !p.args) return;
         var driftNow = movePreviewDrift(p);
         if (driftNow) {
           p.stale = true;
@@ -1946,7 +2058,7 @@
           render();
           return;
         }
-        requestAction("keeper.assign", p.args, function () {
+        requestAction(action, p.args, function () {
           if (p.composeDraft) {
             clearCurrentComposeDraft(p.composeDraft.draftKey, p.composeDraft.rawText);
             showComposeSend();
@@ -1965,7 +2077,7 @@
       actions.appendChild(confirmBtn);
     }
 
-    var cancelBtn = el("button", "pill-btn", p.stale && !canRefresh ? "Close" : "Cancel");
+    var cancelBtn = el("button", "pill-btn", p.incomplete || (p.stale && !canRefresh) ? "Close" : "Cancel");
     cancelBtn.type = "button";
     cancelBtn.disabled = pending;
     keep(cancelBtn, "move-preview:cancel");
@@ -2038,6 +2150,18 @@
       return;
     }
     if (!ui.managementViews.has(key)) ui.managementViews.set(key, {});
+    // Route keeper.unassign menu items through the same fenced Move preview instead of direct dispatch.
+    ui.managementViews.get(key).intercept = function (item) {
+      if (item && item.action === "keeper.unassign" && item.args && typeof item.args.room_id === "string") {
+        var expectedAlias = typeof item.args.alias === "string" && item.args.alias ? item.args.alias : null;
+        openMovePreview(item.args.room_id, null, ui.manage ? (ui.manage.focusKey || ui.manage.opener) : null, null, {
+          action: "keeper.unassign",
+          expectedAlias: expectedAlias
+        });
+        return true;
+      }
+      return false;
+    };
     // Rename is typed in place, where the keeper's name is shown.
     if (target.kind === "keeper") ui.managementViews.get(key).ask = function (item) { closeManagement(); startRename(item); };
     managementBox.setAttribute("aria-label", target.label + " actions");
@@ -6681,14 +6805,9 @@
         }
         if (actionAvailable("keeper.unassign")) {
           ui.composeNote = "";
-          var km = room.keeper_move && typeof room.keeper_move === "object" ? room.keeper_move : null;
-          var unassignArgs = { room_id: room.id, alias: room.keeper };
-          if (km && typeof km.pending_digest === "string") {
-            unassignArgs.move_fence = { v: 1, current_inbox: km.keeper_inbox || null, revision: km.revision ?? null, pending_digest: km.pending_digest };
-          }
-          requestAction("keeper.unassign", unassignArgs, function () {
-            clearCurrentComposeDraft(draftKey, rawText);
-            showComposeSend();
+          openMovePreview(room.id, null, "compose-body", { draftKey: draftKey, rawText: rawText }, {
+            action: "keeper.unassign",
+            expectedAlias: room.keeper
           });
           return;
         }
@@ -7296,7 +7415,7 @@
       return;
     }
     if (ui.movePreview) {
-      var moveIntent = intentOf("keeper.assign", ui.movePreview.args);
+      var moveIntent = ui.movePreview.args ? intentOf(ui.movePreview.action || "keeper.assign", ui.movePreview.args) : null;
       if (!(moveIntent && moveIntent.pending)) {
         if (typeof event.preventDefault === "function") event.preventDefault();
         closeMovePreview(true);

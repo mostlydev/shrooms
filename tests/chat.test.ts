@@ -4311,6 +4311,8 @@ describe("/keeper list and the /keeper set picker", () => {
       input.write("/keeper set\r");
       await until(() => state.out.includes("Keeper inboxes · 2 registered"));
       input.write("\u001b[B\r");
+      await until(() => state.out.includes("Move keeper: No keeper -> beta?") && state.out.includes("No pending keeper deliveries will fail."));
+      input.write("y");
       await until(() => service.getRoomKeeper(roomId)?.alias === "beta");
       state.out = "";
       input.write("/keeper set\r");
@@ -4375,6 +4377,90 @@ describe("/keeper list and the /keeper set picker", () => {
       input.write("/keeper set\r");
       await until(() => state.out.includes("No keeper inboxes are registered."));
       expect(state.out).not.toContain("Keeper inboxes ·");
+    } finally {
+      input.write("/quit\r");
+      await session;
+    }
+  });
+
+  test("/keeper set picker previews pending and in-flight impact before confirmation and rejects alias replacement or pending drift", async () => {
+    const { root, service, roomId } = keeperRoom();
+    service.joinPath({ agent_id: "codex:member", context_path: root });
+    service.setRoomKeeper({ room_id: roomId, agent_id: "human:op", alias: "alpha" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 1" });
+    service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "in flight" });
+    service.db.prepare(
+      "UPDATE keeper_deliveries SET status = 'dispatching' WHERE room_id = ? AND event_seq = (SELECT MAX(event_seq) FROM keeper_deliveries WHERE room_id = ?)"
+    ).run(roomId, roomId);
+
+    // Keep pending deliveries undrained during the interactive test so the picker observes live pending rows.
+    const commands = new TalkingStickCommands(service);
+    commands.flushWakes = async () => {};
+    const input = new PassThrough();
+    const output = Object.assign(new PassThrough(), { columns: 120, rows: 24 });
+    const state = { out: "" };
+    output.on("data", chunk => { state.out += chunk.toString(); });
+    const session = runChatSession({
+      runtime: { commands, close() {} },
+      identity: observerIdentity(), context_path: root, input, output,
+      terminal: true, inline: false, color: false, history: 0, show_turn_events: false, poll_ms: 5
+    });
+    try {
+      await until(() => state.out.includes("Room"));
+      // 1. Enter shows pending/in-flight impact before moving; Esc cancels without changing keeper.
+      state.out = "";
+      input.write("/keeper set\r");
+      await until(() => state.out.includes("Keeper inboxes · 2 registered"));
+      state.out = "";
+      input.write("\u001b[B\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?") &&
+        state.out.includes("1 pending keeper delivery will fail.") &&
+        state.out.includes("1 in-flight delivery continues on alpha."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+      state.out = "";
+      input.write("\u001b");
+      await until(() => state.out.includes("Cancelled move to beta."));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 2. Pending delivery drift while confirmation is open rejects the move with keeper_changed and refreshes.
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?"));
+      service.addBlocker({ room_id: roomId, agent_id: "codex:member", body: "pending 2 while open" });
+      state.out = "";
+      input.write("y");
+      await until(() => state.out.includes("pending deliveries changed since the preview"));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 3. Alias replacement while picker is open rejects moving to the unseen replacement session.
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("2 pending keeper deliveries will fail."));
+      service.unregisterKeeper({ alias: "beta", agent_id: "human:op" });
+      service.registerKeeper({
+        alias: "beta",
+        agent_id: "codex:beta-replacement",
+        endpoint: {
+          transport: "codex_queue",
+          address: "beta-replacement",
+          secret: null,
+          harness_session_id: "harness:beta-replacement",
+          host_id: KEEPER_HOST,
+          pid: 4399,
+          process_started_at: "exact start"
+        }
+      });
+      state.out = "";
+      input.write("y");
+      await until(() => state.out.includes("now belongs to a different session"));
+      expect(service.getRoomKeeper(roomId)?.alias).toBe("alpha");
+
+      // 4. After refresh inside the picker, selecting the new beta and confirming succeeds.
+      state.out = "";
+      input.write("\r");
+      await until(() => state.out.includes("Move keeper: alpha -> beta?") && state.out.includes("2 pending keeper deliveries will fail."));
+      input.write("y");
+      await until(() => service.getRoomKeeper(roomId)?.agent_id === "codex:beta-replacement");
     } finally {
       input.write("/quit\r");
       await session;

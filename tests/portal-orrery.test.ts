@@ -336,6 +336,7 @@ function fixtureSnapshot() {
     rooms: [
       {
         id: "room-a", name: "alpha", path: "/fixture/alpha", state: "open", keeper: "keeper-one",
+        keeper_move: { keeper_alias: "keeper-one" as string | null, keeper_inbox: "inbox-one" as string | null, revision: 1 as number | null, pending_deliveries: 0, dispatching_deliveries: 0, pending_digest: "empty-a" },
         stick_holder: "claude:1a2b3c4d",
         agents: [
           { id: "agy:1111aaaa", harness: "agy", state: "dreaming", hold: null, worker_id: null, doing: null, since: null },
@@ -356,6 +357,7 @@ function fixtureSnapshot() {
       },
       {
         id: "room-b", name: "beta", path: "/fixture/beta", state: "open", keeper: null, stick_holder: null,
+        keeper_move: { keeper_alias: null as string | null, keeper_inbox: null as string | null, revision: null as number | null, pending_deliveries: 0, dispatching_deliveries: 0, pending_digest: "empty-b" },
         agents: [
           { id: "claude:7c7c7c7c", harness: "claude", state: "lost", hold: null, worker_id: null, doing: null, since: minutesAgo(30) },
           { id: "grok:2222bbbb", harness: "grok", state: "held", hold: grokHold, worker_id: "w-grok", doing: null, since: null }
@@ -971,7 +973,10 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   expect(calls.at(-1)?.[0]).toBe("goal.close");
   await click(byKey("move-preview:confirm")!);
   await sleep(20);
-  expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: "keeper-two", inbox: "inbox-two" }, { confirmed: false }]);
+  expect(calls.at(-1)).toEqual(["keeper.assign", {
+    room_id: "room-a", alias: "keeper-two", inbox: "inbox-two",
+    move_fence: { v: 1, current_inbox: "inbox-one", revision: 1, pending_digest: "empty-a" }
+  }, { confirmed: false }]);
   // Preview closed on success; reopen room menu to clear keeper.
   expect(byKey("move-preview:confirm")).toBeUndefined();
   expect(findAll(roots(), hasClass("object-menu"))[0]!.hidden).toBe(true);
@@ -981,7 +986,10 @@ test("orrery sends each action with the pinned arguments, only when the catalogu
   await sleep(20);
   await click(byKey("move-preview:confirm")!);
   await sleep(20);
-  expect(calls.at(-1)).toEqual(["keeper.assign", { room_id: "room-a", alias: null }, { confirmed: false }]);
+  expect(calls.at(-1)).toEqual(["keeper.assign", {
+    room_id: "room-a", alias: null,
+    move_fence: { v: 1, current_inbox: "inbox-one", revision: 1, pending_digest: "empty-a" }
+  }, { confirmed: false }]);
   expect(findAll(roots(), hasClass("object-menu"))[0]!.hidden).toBe(true);
 
   // Messages to the room, to one member and to the keeper via console-style addressing; nothing is echoed locally.
@@ -1419,7 +1427,14 @@ test("an assignment is offered again only for the keeper that was asked for", as
   await choose("keeper-two");
   expect(t.calls).toHaveLength(0);
   await t.click(t.byKey("move-preview:confirm")!);
-  expect(t.calls[0]).toEqual({ name: "keeper.assign", args: { room_id: "room-a", alias: "keeper-two", inbox: "inbox-two" }, options: { confirmed: false } });
+  expect(t.calls[0]).toEqual({
+    name: "keeper.assign",
+    args: {
+      room_id: "room-a", alias: "keeper-two", inbox: "inbox-two",
+      move_fence: { v: 1, current_inbox: "inbox-one", revision: 1, pending_digest: "empty-a" }
+    },
+    options: { confirmed: false }
+  });
   await t.answer({ ok: false, code: "unreachable", message: "No answer.", request_id: "k-1", retry: true });
   expect(t.byKey("move-preview:retry")!._text).toBe("Try again");
   // Cancel preview and choose a different target (""): sends as a fresh request after confirming, not reusing k-1.
@@ -1429,7 +1444,14 @@ test("an assignment is offered again only for the keeper that was asked for", as
   expect(t.byKey("move-preview:retry")).toBeUndefined();
   expect(t.byKey("move-preview:confirm")!._text).toBe("Confirm move");
   await t.click(t.byKey("move-preview:confirm")!);
-  expect(t.calls[1]).toEqual({ name: "keeper.assign", args: { room_id: "room-a", alias: null }, options: { confirmed: false } });
+  expect(t.calls[1]).toEqual({
+    name: "keeper.assign",
+    args: {
+      room_id: "room-a", alias: null,
+      move_fence: { v: 1, current_inbox: "inbox-one", revision: 1, pending_digest: "empty-a" }
+    },
+    options: { confirmed: false }
+  });
 });
 
 test("a room with a keeper shows a way to message it privately; the message goes to the keeper's inbox, not the room", async () => {
@@ -1927,7 +1949,14 @@ test("a drag survives stream frames and resizes and assigns once on drop", async
   expect(stage.children[0]).not.toBe(firstGroup);
   expect(findAll([stage], hasClass("is-dragging"))).toHaveLength(0);
   await t.click(t.byKey("move-preview:confirm")!);
-  expect(t.calls).toEqual([{ name: "keeper.assign", args: { room_id: "room-a", alias: "keeper-two", inbox: "inbox-two" }, options: { confirmed: false } }]);
+  expect(t.calls).toEqual([{
+    name: "keeper.assign",
+    args: {
+      room_id: "room-a", alias: "keeper-two", inbox: "inbox-two",
+      move_fence: { v: 1, current_inbox: "inbox-one", revision: 1, pending_digest: "empty-a" }
+    },
+    options: { confirmed: false }
+  }]);
   await t.answer({ ok: true, result: {}, request_id: "d-1" });
   // Escape works again, which it does not during a drag.
   await t.click(t.byKey("room:room-a")!);
@@ -6440,4 +6469,149 @@ test("G47-C: drag and Move share one fenced preview disclosing pending vs dispat
   expect(dialog.textContent).toContain("Pending deliveries changed.");
   // Draft untouched through the entire sequence!
   expect(t.body.value).toBe("Keep my room draft intact");
+});
+
+test("G47-C: incomplete preview data blocks confirmation with zero dispatch, and keeper sheet Unassign + /keeper clear route through Move preview", async () => {
+  // 1. Missing room.keeper_move: dragging alpha onto keeper-two shows refresh/upgrade alert, no Confirm, zero calls.
+  const withoutMove = fixtureSnapshot();
+  delete (withoutMove.rooms[0] as Record<string, unknown>).keeper_move;
+  const tOld = await themeWithActions({ snapshot: withoutMove });
+  const stageOld = tOld.dom.byId.get("stage")!;
+  const dropOld = orbitCenter(stageOld, "keeper-two");
+  const alphaOld = tOld.byKey("room:room-a")!;
+  tOld.fire(alphaOld, "pointerdown", { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+  tOld.fire(alphaOld, "pointermove", { pointerId: 1, clientX: dropOld.x, clientY: dropOld.y });
+  tOld.fire(alphaOld, "pointerup", { pointerId: 1, clientX: dropOld.x, clientY: dropOld.y });
+  tOld.fire(alphaOld, "click");
+  await sleep(10);
+  const oldDialog = findAll(tOld.roots(), hasClass("move-preview-dialog"))[0]!;
+  expect(oldDialog.hidden).toBe(false);
+  expect(oldDialog.textContent).toContain("Refresh or upgrade the portal");
+  expect(oldDialog.textContent).not.toContain("No pending keeper deliveries will fail.");
+  expect(tOld.byKey("move-preview:confirm")).toBeUndefined();
+  expect(tOld.calls).toHaveLength(0);
+  await tOld.click(tOld.byKey("move-preview:cancel")!);
+  expect(oldDialog.hidden).toBe(true);
+
+  // 2. Missing destination keeper inbox: also refuses to confirm with zero calls.
+  const withoutInbox = fixtureSnapshot();
+  delete (withoutInbox.keepers[1] as Record<string, unknown>).inbox;
+  const tNoInbox = await themeWithActions({ snapshot: withoutInbox });
+  const stageNoInbox = tNoInbox.dom.byId.get("stage")!;
+  const dropNoInbox = orbitCenter(stageNoInbox, "keeper-two");
+  const alphaNoInbox = tNoInbox.byKey("room:room-a")!;
+  tNoInbox.fire(alphaNoInbox, "pointerdown", { button: 0, pointerId: 2, clientX: 100, clientY: 100 });
+  tNoInbox.fire(alphaNoInbox, "pointermove", { pointerId: 2, clientX: dropNoInbox.x, clientY: dropNoInbox.y });
+  tNoInbox.fire(alphaNoInbox, "pointerup", { pointerId: 2, clientX: dropNoInbox.x, clientY: dropNoInbox.y });
+  tNoInbox.fire(alphaNoInbox, "click");
+  await sleep(10);
+  const noInboxDialog = findAll(tNoInbox.roots(), hasClass("move-preview-dialog"))[0]!;
+  expect(noInboxDialog.hidden).toBe(false);
+  expect(noInboxDialog.textContent).toContain("Refresh or upgrade the portal");
+  expect(tNoInbox.byKey("move-preview:confirm")).toBeUndefined();
+  expect(tNoInbox.calls).toHaveLength(0);
+
+  // 3. Keeper sheet Unassign menu item routes through #move-preview with pending deliveries, Cancel, stale check, and fenced confirm.
+  const snap = fixtureSnapshot();
+  snap.rooms[0] = {
+    ...snap.rooms[0]!,
+    keeper_move: {
+      keeper_alias: "keeper-one",
+      keeper_inbox: "inbox-one",
+      revision: 9,
+      pending_deliveries: 2,
+      dispatching_deliveries: 1,
+      pending_digest: "digest-unassign-2"
+    }
+  };
+  (snap.keepers[0] as Record<string, unknown>).menu = [
+    {
+      action: "keeper.unassign",
+      args: { room_id: "room-a", alias: "keeper-one" },
+      label: "Unassign from alpha",
+      effect: "Unassign keeper-one from alpha",
+      enabled: true,
+      reason: null
+    }
+  ];
+  const t = await themeWithActions({
+    snapshot: snap,
+    actions: () => [{ name: "keeper.assign", confirm: false }, { name: "keeper.unassign", confirm: false }]
+  });
+  await t.click(t.byKey("orbit:keeper-one")!);
+  await t.click(t.byKey("manage-trigger:keeper||keeper-one")!);
+  const unassignBtn = () => findAll(t.roots(), n => n.tag === "button" && n._text === "Unassign from alpha")[0]!;
+  expect(unassignBtn()).toBeDefined();
+  await t.click(unassignBtn());
+  expect(t.calls).toHaveLength(0);
+  const dialog = findAll(t.roots(), hasClass("move-preview-dialog"))[0]!;
+  expect(dialog.hidden).toBe(false);
+  expect(dialog.textContent).toContain("From keeper-one → No keeper");
+  expect(dialog.textContent).toContain("2 pending keeper deliveries will fail.");
+  expect(dialog.textContent).toContain("1 in-flight delivery continues on keeper-one.");
+
+  // Cancel sends zero calls.
+  await t.click(t.byKey("move-preview:cancel")!);
+  expect(dialog.hidden).toBe(true);
+  expect(t.calls).toHaveLength(0);
+
+  // Re-open Unassign preview, then stale drift invalidates confirmation and blocks dispatch.
+  await t.click(t.byKey("manage-trigger:keeper||keeper-one")!);
+  await t.click(unassignBtn());
+  expect(dialog.hidden).toBe(false);
+  await t.pushFrame("room", {
+    ...snap.rooms[0]!,
+    keeper: "keeper-two",
+    keeper_move: {
+      keeper_alias: "keeper-two",
+      keeper_inbox: "inbox-two",
+      revision: 10,
+      pending_deliveries: 0,
+      dispatching_deliveries: 0,
+      pending_digest: "digest-empty"
+    }
+  });
+  expect(t.byKey("move-preview:confirm")).toBeUndefined();
+  expect(t.byKey("move-preview:refresh")).toBeUndefined();
+  expect(t.calls).toHaveLength(0);
+  await t.click(t.byKey("move-preview:cancel")!);
+
+  // Restore keeper-one and confirm fenced keeper.unassign from the keeper sheet menu.
+  await t.pushFrame("room", snap.rooms[0]!);
+  await t.click(t.byKey("manage-trigger:keeper||keeper-one")!);
+  await t.click(unassignBtn());
+  await t.click(t.byKey("move-preview:confirm")!);
+  expect(t.calls).toHaveLength(1);
+  expect(t.calls[0]).toMatchObject({
+    name: "keeper.unassign",
+    args: {
+      room_id: "room-a",
+      alias: "keeper-one",
+      move_fence: { v: 1, current_inbox: "inbox-one", revision: 9, pending_digest: "digest-unassign-2" }
+    }
+  });
+  await t.answer({ ok: true, result: { room_id: "room-a", alias: null } });
+
+  // 4. /keeper clear when only keeper.unassign is available still routes through #move-preview (never direct dispatch).
+  const tUnassignOnly = await themeWithActions({
+    snapshot: snap,
+    actions: () => [{ name: "keeper.unassign", confirm: false }]
+  });
+  await tUnassignOnly.click(tUnassignOnly.byKey("room:room-a")!);
+  tUnassignOnly.type("/keeper clear");
+  await tUnassignOnly.submit();
+  expect(tUnassignOnly.calls).toHaveLength(0);
+  const clearDialog = findAll(tUnassignOnly.roots(), hasClass("move-preview-dialog"))[0]!;
+  expect(clearDialog.hidden).toBe(false);
+  expect(clearDialog.textContent).toContain("2 pending keeper deliveries will fail.");
+  await tUnassignOnly.click(tUnassignOnly.byKey("move-preview:confirm")!);
+  expect(tUnassignOnly.calls).toHaveLength(1);
+  expect(tUnassignOnly.calls[0]).toMatchObject({
+    name: "keeper.unassign",
+    args: {
+      room_id: "room-a",
+      alias: "keeper-one",
+      move_fence: { v: 1, current_inbox: "inbox-one", revision: 9, pending_digest: "digest-unassign-2" }
+    }
+  });
 });

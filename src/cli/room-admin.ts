@@ -211,7 +211,8 @@ export async function handleKeeperCommand(
           }
         }
       });
-  const changed = moveBefore !== null && moveBefore.keeper_alias !== (inbox?.alias ?? null);
+  const moveAfter = action === "show" ? null : runtime.commands.getRoomKeeperMoveState(room.room_id);
+  const changed = moveBefore !== null && moveAfter !== null && (moveBefore.keeper_inbox !== moveAfter.keeper_inbox || moveBefore.keeper_alias !== (inbox?.alias ?? null));
   const failedPending = changed ? moveBefore.pending_deliveries : 0;
   const dispatching = changed ? moveBefore.dispatching_deliveries : 0;
   printResult(parsed, {

@@ -1701,6 +1701,7 @@
       if (retainFocus) retainFocus(button, key);
       button.addEventListener("click", async function () {
         if (view.pending || button.disabled) return;
+        if (typeof view.intercept === "function" && view.intercept(item)) return;
         if (item.input) { view.ask(item); return; }
         if (catalogue.confirm && view.confirm !== key && !retry) {
           view.confirm = key;

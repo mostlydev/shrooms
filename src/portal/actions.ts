@@ -442,10 +442,15 @@ function parseRequest(name: ActionName, value: unknown): Request {
       if (alias === null && (args.if_unassigned !== undefined || args.inbox !== undefined)) {
         throw new ProtocolError("invalid_input", "Clearing a keeper takes no if_unassigned or inbox.");
       }
+      const inbox = args.inbox === undefined ? undefined : string(args, "inbox", 128);
+      const moveFence = args.move_fence === undefined ? undefined : parseMoveFence(args.move_fence);
+      if (moveFence !== undefined && alias !== null && inbox === undefined) {
+        throw new ProtocolError("invalid_input", "A fenced keeper assignment requires the destination inbox.");
+      }
       input = { name, args: { room_id: scope(args), alias,
         ...(args.if_unassigned === true ? { if_unassigned: true as const } : {}),
-        ...(args.inbox === undefined ? {} : { inbox: string(args, "inbox", 128) }),
-        ...(args.move_fence === undefined ? {} : { move_fence: parseMoveFence(args.move_fence) }) } };
+        ...(inbox === undefined ? {} : { inbox }),
+        ...(moveFence === undefined ? {} : { move_fence: moveFence }) } };
       break;
     }
     case "keeper.open": {

@@ -2543,6 +2543,12 @@ test("G47-C: keeper.assign and keeper.unassign validate move_fence transactional
     revision: room3.keeper_move.revision,
     pending_digest: room3.keeper_move.pending_digest
   };
+  // A fenced non-null keeper.assign omitting destination inbox is rejected (400 invalid_input) without moving the room.
+  const missingInbox = await post("keeper.assign", { room_id: roomId, alias: "second", move_fence: fence3 });
+  expect(missingInbox.status).toBe(400);
+  expect(JSON.parse(missingInbox.body)).toMatchObject({ ok: false, code: "invalid_input" });
+  expect(service.getRoomKeeper(roomId)?.alias).toBe("first");
+
   const moved = await post("keeper.assign", { room_id: roomId, alias: "second", inbox: secondInbox, move_fence: fence3 }, "req-same");
   expect(moved.status).toBe(200);
   expect(service.getRoomKeeper(roomId)?.alias).toBe("second");
